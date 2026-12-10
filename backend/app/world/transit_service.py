@@ -1,0 +1,548 @@
+"""In-memory async character walking state machine with atomic SQLite arrival commits.
+
+Pure in-memory timers (zero DB migrations); server restart falls back to persisted
+``schedule_slots``. Generates smooth floor/corridor/stairs/town-road waypoints normalized
+to ``t_start..t_end in [0.0, 1.0]`` with mid-walk rerouting and early arrival.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+import math
+import re
+import sqlite3
+import uuid
+from contextlib import suppress
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from app.db.database import Database, utc_now_iso
+from app.db.migrations import DEFAULT_FALLBACK_FLOORS, DEFAULT_PLACE_FLOORS
+
+logger = logging.getLogger(__name__)
+Point = tuple[float, float]
+Leg = tuple[str, str, str | None, list[Point]]
+
+_VALID_BASIS = frozenset({"planned", "observed", "confirmed"})
+_VALID_SLEEP = frozenset({"awake", "drowsy", "asleep"})
+_FLOOR_NUM_RE = re.compile(r"^(\d+)f$")
+_BASEMENT_FLOOR_NUM_RE = re.compile(r"^b(\d+)f?$")
+_HOME_1F_X, _HOME_2F_Y = 50.0, 55.0
+_HOME_STAIRS: dict[str, Point] = {
+    "1f": (50.0, 28.0),
+    "2f": (50.0, 72.0),
+    "b1": (50.0, 24.0),
+}
+_HOME_1F_BASEMENT_STAIRS: Point = (50.0, 62.0)
+_DEFAULT_STAIRS: Point = (50.0, 50.0)
+_BUILDING_DOOR: Point = (50.0, 90.0)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _to_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _iso_utc(dt: datetime) -> str:
+    return _to_utc(dt).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _norm_enum(raw: str | None, valid: frozenset[str], default: str, label: str, silent: frozenset[str] = frozenset()) -> str:
+    val = str(raw or "").strip().lower()
+    if val in valid:
+        return val
+    if val and val not in silent:
+        logger.warning("Invalid %s=%r in transit_service; normalizing to %r", label, raw, default)
+    return default
+
+
+def _floor_level_for_id(fid: str, ordered: list[str], ground: str) -> int:
+    if fid == ground:
+        return 0
+    if bm := _BASEMENT_FLOOR_NUM_RE.fullmatch(fid):
+        return -max(1, int(bm.group(1)))
+    if fm := _FLOOR_NUM_RE.fullmatch(fid):
+        return max(0, int(fm.group(1)) - 1)
+    above_ground = [f for f in ordered if not _BASEMENT_FLOOR_NUM_RE.fullmatch(f)]
+    if fid in above_ground:
+        return above_ground.index(fid)
+    return ordered.index(fid) if fid in ordered else 0
+
+
+def _resolve_floor_meta(place_id: str, raw_floors_json: Any, raw_floor_id: Any) -> tuple[str, int, str]:
+    parsed: Any = raw_floors_json if isinstance(raw_floors_json, list) else None
+    if isinstance(raw_floors_json, str) and (s := raw_floors_json.strip()) not in ("", "[]"):
+        with suppress(json.JSONDecodeError):
+            parsed = json.loads(s)
+    rows: dict[str, tuple[int, int]] = {}
+    for i, it in enumerate(parsed if isinstance(parsed, list) else ()):
+        if isinstance(it, dict) and isinstance(it.get("id"), str) and (fid := it["id"].strip().lower()) and fid not in rows:
+            so = it.get("sort_order")
+            rows[fid] = (so if isinstance(so, int) and not isinstance(so, bool) else i + 1, i)
+    ordered = [fid for fid, _ in sorted(rows.items(), key=lambda kv: kv[1])]
+    has_explicit = bool(ordered)
+    if not ordered:
+        preset = DEFAULT_PLACE_FLOORS.get(place_id)
+        ordered, has_explicit = [str(f["id"]).lower() for f in (preset or DEFAULT_FALLBACK_FLOORS)], preset is not None
+    if "1f" in ordered:
+        ground = "1f"
+    else:
+        ground = next((f for f in ordered if not _BASEMENT_FLOOR_NUM_RE.fullmatch(f)), ordered[0] if ordered else "1f")
+    cand = str(raw_floor_id or "").strip().lower()
+    if cand in ordered:
+        return cand, _floor_level_for_id(cand, ordered, ground), ground
+    if cand and (bm := _BASEMENT_FLOOR_NUM_RE.fullmatch(cand)):
+        return cand, -max(1, int(bm.group(1))), ground
+    if cand and not has_explicit and (m := _FLOOR_NUM_RE.fullmatch(cand)):
+        return cand, max(0, int(m.group(1)) - 1), ground
+    return ground, 0, ground
+
+
+def _floor_polyline(place_id: str, floor_id: str, start: Point, end: Point) -> list[Point]:
+    sx, sy, ex, ey = start[0], start[1], end[0], end[1]
+    if math.hypot(ex - sx, ey - sy) < 0.25:
+        return [(round(sx, 2), round(sy, 2)), (round(ex, 2), round(ey, 2))]
+    raw: list[Point] = [start, end]
+    if place_id == "home" and floor_id == "1f":
+        raw = [start, *([(_HOME_1F_X, sy)] if abs(sx - _HOME_1F_X) >= 1.0 else []), *([(_HOME_1F_X, ey)] if abs(ex - _HOME_1F_X) >= 1.0 else []), end]
+    elif place_id == "home" and floor_id == "2f":
+        raw = [start, *([(sx, _HOME_2F_Y)] if abs(sy - _HOME_2F_Y) >= 1.0 else []), *([(ex, _HOME_2F_Y)] if abs(ey - _HOME_2F_Y) >= 1.0 else []), end]
+    out: list[Point] = []
+    for x, y in raw:
+        pt = (round(float(x), 2), round(float(y), 2))
+        if not out or math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) >= 0.25:
+            out.append(pt)
+    return out
+
+
+def _build_waypoints(legs: list[Leg], fallback: tuple[str, str, str | None, Point, Point]) -> list[dict[str, Any]]:
+    def _seg(sc: str, pid: str, fid: str | None, p0: Point, p1: Point, t0: float, t1: float) -> dict[str, Any]:
+        d: dict[str, Any] = {"scope": sc, "place_id": pid, "from_x": round(p0[0], 2), "from_y": round(p0[1], 2), "to_x": round(p1[0], 2), "to_y": round(p1[1], 2), "t_start": round(t0, 4), "t_end": round(t1, 4)}
+        if sc == "floor" and fid is not None:
+            d["floor_id"] = fid
+        return d
+
+    active = [
+        (sc, pid, fid, segs) for sc, pid, fid, pts in legs
+        if (segs := [(pts[i], pts[i + 1], d) for i in range(len(pts) - 1) if (d := math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])) >= 0.05])
+    ]
+    if not active:
+        return [_seg(*fallback, 0.0, 1.0)]
+    n, out = len(active), []
+    for i, (sc, pid, fid, segs) in enumerate(active):
+        t0, t1, total_d, cur = i / n, (1.0 if i == n - 1 else (i + 1) / n), (sum(d for _, _, d in segs) or 1.0), i / n
+        for j, (p0, p1, dist) in enumerate(segs):
+            nxt = t1 if j == len(segs) - 1 else cur + (t1 - t0) * (dist / total_d)
+            out.append(_seg(sc, pid, fid, p0, p1, cur, nxt))
+            cur = nxt
+    out[0]["t_start"], out[-1]["t_end"] = 0.0, 1.0
+    for k in range(1, len(out)):
+        out[k]["t_start"] = out[k - 1]["t_end"]
+    return out
+
+
+def _stairs(pid: str, fid: str, *, toward_basement: bool = False) -> Point:
+    if pid != "home":
+        return _DEFAULT_STAIRS
+    if fid == "1f" and toward_basement:
+        return _HOME_1F_BASEMENT_STAIRS
+    if fid in _HOME_STAIRS:
+        return _HOME_STAIRS[fid]
+    if _BASEMENT_FLOOR_NUM_RE.fullmatch(fid):
+        return _HOME_STAIRS["b1"]
+    return _DEFAULT_STAIRS
+
+
+def _building_legs(pid: str, fid: str, fidx: int, gid: str, xy: Point, *, entering: bool) -> list[Leg]:
+    if fid == gid or fidx == 0:
+        a, b = (_BUILDING_DOOR, xy) if entering else (xy, _BUILDING_DOOR)
+        return [("floor", pid, fid, _floor_polyline(pid, fid, a, b))]
+    is_basement = fidx < 0
+    g_st = _stairs(pid, gid, toward_basement=is_basement)
+    u_st = _stairs(pid, fid)
+    pair = [(gid, _BUILDING_DOOR, g_st), (fid, u_st, xy)] if entering else [(fid, xy, u_st), (gid, g_st, _BUILDING_DOOR)]
+    return [("floor", pid, fl, _floor_polyline(pid, fl, a, b)) for fl, a, b in pair]
+
+
+def _assemble_route(
+    s_scope: str, s_place: str, s_floor: str | None, s_fidx: int, s_ground: str,
+    s_xy: Point, s_map_xy: Point, dest: dict[str, Any], max_hops: int,
+) -> tuple[int, list[dict[str, Any]]]:
+    d_pid, d_fid, d_fidx, d_gid = dest["place_id"], dest["floor_id"], dest["floor_idx"], dest["ground_floor_id"]
+    dest_xy, dest_map, fid = (dest["room_x"], dest["room_y"]), (dest["map_x"], dest["map_y"]), s_floor or s_ground
+    if s_scope == "town":
+        hops = min(max_hops, 1 + (1 if d_fidx == 0 else 2))
+        legs = [("town", "", None, [s_xy, dest_map]), *_building_legs(d_pid, d_fid, d_fidx, d_gid, dest_xy, entering=True)]
+    elif s_place == d_pid and fid == d_fid:
+        hops, legs = 1, [("floor", d_pid, d_fid, _floor_polyline(d_pid, d_fid, s_xy, dest_xy))]
+    elif s_place == d_pid:
+        hops = min(max_hops, 1 + abs(s_fidx - d_fidx))
+        if (s_fidx > 0 and d_fidx < 0) or (s_fidx < 0 and d_fidx > 0):
+            g_from = _stairs(s_place, s_ground, toward_basement=(s_fidx < 0))
+            g_to = _stairs(d_pid, d_gid, toward_basement=(d_fidx < 0))
+            legs = [
+                ("floor", s_place, fid, _floor_polyline(s_place, fid, s_xy, _stairs(s_place, fid))),
+                ("floor", s_place, s_ground, _floor_polyline(s_place, s_ground, g_from, g_to)),
+                ("floor", d_pid, d_fid, _floor_polyline(d_pid, d_fid, _stairs(d_pid, d_fid), dest_xy)),
+            ]
+        else:
+            going_basement = s_fidx < 0 or d_fidx < 0
+            legs = [
+                ("floor", s_place, fid, _floor_polyline(s_place, fid, s_xy, _stairs(s_place, fid, toward_basement=going_basement))),
+                ("floor", d_pid, d_fid, _floor_polyline(d_pid, d_fid, _stairs(d_pid, d_fid, toward_basement=going_basement), dest_xy)),
+            ]
+    else:
+        hops = min(max_hops, (1 if s_fidx == 0 else 2) + 1 + (1 if d_fidx == 0 else 2))
+        legs = [
+            *_building_legs(s_place, fid, s_fidx, s_ground, s_xy, entering=False),
+            ("town", "", None, [s_map_xy, dest_map]),
+            *_building_legs(d_pid, d_fid, d_fidx, d_gid, dest_xy, entering=True),
+        ]
+    return hops, _build_waypoints(legs, ("floor", d_pid, d_fid, s_xy, dest_xy))
+
+
+@dataclass(slots=True)
+class _ActiveTransit:
+    walk_id: str
+    character_id: str
+    character_name: str
+    from_meta: tuple[str, str, str, str, str]
+    to_geo: dict[str, Any]
+    started_at: datetime
+    arrive_at: datetime
+    duration_ms: int
+    hops: int
+    source: str
+    waypoints: list[dict[str, Any]]
+    target_activity: str
+    target_sleep_state: str
+    target_activity_basis: str
+    callbacks: list[Callable[..., Any]] = field(default_factory=list)
+    task: asyncio.Task[None] | None = None
+    committing: bool = False
+
+    def sample_position(self, now_utc: datetime) -> tuple[str, str, str | None, float, float]:
+        prog = max(0.0, min(1.0, (now_utc - self.started_at).total_seconds() / max(1e-6, self.duration_ms / 1000.0)))
+        seg = next((s for s in self.waypoints if s["t_start"] <= prog <= s["t_end"]), self.waypoints[-1])
+        span = seg["t_end"] - seg["t_start"]
+        t = (prog - seg["t_start"]) / span if span > 1e-9 else 1.0
+        return (str(seg["scope"]), str(seg["place_id"]), seg.get("floor_id"), round(seg["from_x"] + (seg["to_x"] - seg["from_x"]) * t, 2), round(seg["from_y"] + (seg["to_y"] - seg["from_y"]) * t, 2))
+
+    def to_dict(self, now: datetime | None = None) -> dict[str, Any]:
+        cur = _utc_now() if now is None else _to_utc(now)
+        started_utc, arrive_utc = _to_utc(self.started_at), _to_utc(self.arrive_at)
+        elapsed_ms = int(max(0, min(self.duration_ms, round((cur - started_utc).total_seconds() * 1000))))
+        remaining_ms = int(max(0, round((arrive_utc - cur).total_seconds() * 1000)))
+        fr_id, fr_name, fp_id, fp_name, ff_id = self.from_meta
+        to = self.to_geo
+        return {
+            "walk_id": self.walk_id, "character_id": self.character_id, "character_name": self.character_name,
+            "from_room_id": fr_id, "from_room_name": fr_name, "from_place_id": fp_id, "from_place_name": fp_name, "from_floor_id": ff_id,
+            "to_room_id": to["room_id"], "to_room_name": to["room_name"], "to_place_id": to["place_id"], "to_place_name": to["place_name"], "to_floor_id": to["floor_id"],
+            "started_at": _iso_utc(started_utc),
+            "arrive_at": _iso_utc(arrive_utc),
+            "server_now": _iso_utc(cur),
+            "elapsed_ms": elapsed_ms,
+            "remaining_ms": remaining_ms,
+            "duration_ms": self.duration_ms, "hops": self.hops, "source": self.source, "waypoints": [dict(seg) for seg in self.waypoints],
+        }
+
+
+def _is_db_closed_error(exc: BaseException) -> bool:
+    if isinstance(exc, sqlite3.ProgrammingError):
+        return "closed" in str(exc).lower()
+    if isinstance(exc, ValueError):
+        msg = str(exc).lower()
+        return "no active connection" in msg or "closed" in msg
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return "not connected" in msg or "closed" in msg
+    return False
+
+
+async def _cancel_and_await(task: asyncio.Task[None] | None) -> None:
+    if task is not None and task is not asyncio.current_task():
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+async def _invoke_callback(cb: Callable[..., Any], moved_event: dict[str, Any]) -> None:
+    try:
+        has_arg = any(p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL) for p in inspect.signature(cb).parameters.values())
+        res = cb(moved_event) if has_arg else cb()
+    except (TypeError, ValueError):
+        res = cb(moved_event)
+    if inspect.isawaitable(res):
+        await res
+
+
+class CharacterTransitService:
+    """Manages active character walking transits, WS broadcasts, and atomic arrival commits."""
+
+    def __init__(self, db: Database, ws_hub: Any = None, seconds_per_hop: float = 5.0, *, max_hops: int = 5) -> None:
+        self.db, self.ws_hub = db, ws_hub
+        ok = isinstance(seconds_per_hop, (int, float)) and not isinstance(seconds_per_hop, bool) and math.isfinite(float(seconds_per_hop)) and float(seconds_per_hop) >= 0.0
+        self.seconds_per_hop, self.max_hops = (float(seconds_per_hop) if ok else 5.0), max(1, int(max_hops))
+        self._active: dict[str, _ActiveTransit] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._committing_tasks: set[asyncio.Task[None]] = set()
+        self._stopping: bool = False
+
+    def is_enabled(self) -> bool:
+        return self.seconds_per_hop > 0.0
+
+    def _is_db_open(self) -> bool:
+        if hasattr(self.db, "_conn"):
+            return getattr(self.db, "_conn", None) is not None
+        return True
+
+    def _is_transit_active(self, tr: _ActiveTransit, now: datetime) -> bool:
+        if now < tr.arrive_at:
+            return True
+        if tr.committing:
+            return True
+        return tr.task is not None and not tr.task.done()
+
+    def _get_lock(self, character_id: str) -> asyncio.Lock:
+        return self._locks.setdefault(character_id, asyncio.Lock())
+
+    async def _broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        if callable(fn := getattr(self.ws_hub, "broadcast", None)):
+            try:
+                if inspect.isawaitable(res := fn(event_type, payload)):
+                    await res
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("CharacterTransitService broadcast(%s) failed: %r", event_type, exc)
+
+    async def _load_room_geo(self, room_id: str) -> dict[str, Any] | None:
+        row = await self.db.fetchone(
+            "SELECT r.id AS room_id, r.name AS room_name, r.place_id, r.floor_id, r.room_x, r.room_y, p.name AS place_name, p.map_x, p.map_y, p.floors_json "
+            "FROM rooms r JOIN town_places p ON p.id = r.place_id WHERE r.id = ?", (room_id,),
+        )
+        if row is None:
+            return None
+        pid = str(row["place_id"])
+        fid, fidx, gid = _resolve_floor_meta(pid, row["floors_json"], row["floor_id"])
+        return {"room_id": str(row["room_id"]), "room_name": str(row["room_name"]), "place_id": pid, "place_name": str(row["place_name"]), "floor_id": fid, "floor_idx": fidx, "ground_floor_id": gid, "room_x": float(row["room_x"]), "room_y": float(row["room_y"]), "map_x": float(row["map_x"]), "map_y": float(row["map_y"])}
+
+    def get_transit(self, character_id: str) -> dict[str, Any] | None:
+        tr = self._active.get(character_id)
+        if tr is None:
+            return None
+        now = _utc_now()
+        return tr.to_dict(now=now) if self._is_transit_active(tr, now) else None
+
+    def get_all_transits(self) -> dict[str, dict[str, Any]]:
+        now = _utc_now()
+        return {cid: tr.to_dict(now=now) for cid, tr in list(self._active.items()) if self._is_transit_active(tr, now)}
+
+    def get_characters_heading_to(self, room_id: str) -> list[str]:
+        now = _utc_now()
+        return [cid for cid, tr in list(self._active.items()) if tr.to_geo["room_id"] == room_id and self._is_transit_active(tr, now)]
+
+    async def start_walk(
+        self, character_id: str, from_room_id: str | None, to_room_id: str, *,
+        target_activity: str = "", target_sleep_state: str = "awake",
+        target_activity_basis: str = "schedule", source: str = "schedule",
+        on_arrived: Callable[..., Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if self._stopping or not self.is_enabled() or not from_room_id or not to_room_id or from_room_id == to_room_id:
+            return None
+        char_row = await self.db.fetchone("SELECT id, name FROM characters WHERE id = ?", (character_id,))
+        from_geo, to_geo = await self._load_room_geo(from_room_id), await self._load_room_geo(to_room_id)
+        if char_row is None or from_geo is None or to_geo is None:
+            logger.warning("start_walk skipped: invalid entity char=%s from=%s to=%s", character_id, from_room_id, to_room_id)
+            return None
+        norm_basis = _norm_enum(target_activity_basis, _VALID_BASIS, "planned", "activity_basis", frozenset({"schedule"}))
+        norm_sleep = _norm_enum(target_sleep_state, _VALID_SLEEP, "awake", "sleep_state")
+        char_name, old_task = str(char_row["name"]), None
+
+        async with self._get_lock(character_id):
+            if self._stopping:
+                return None
+            now, existing = _utc_now(), self._active.get(character_id)
+            if existing is not None and self._is_transit_active(existing, now) and existing.to_geo["room_id"] == to_room_id:
+                existing.target_activity, existing.target_sleep_state, existing.target_activity_basis = str(target_activity or ""), norm_sleep, norm_basis
+                if on_arrived is not None and on_arrived not in existing.callbacks:
+                    existing.callbacks.append(on_arrived)
+                return existing.to_dict(now=now)
+
+            s_scope, s_place, s_floor, s_fidx, s_ground = "floor", from_geo["place_id"], from_geo["floor_id"], from_geo["floor_idx"], from_geo["ground_floor_id"]
+            s_xy, s_map_xy = (from_geo["room_x"], from_geo["room_y"]), (from_geo["map_x"], from_geo["map_y"])
+            from_meta = (from_geo["room_id"], from_geo["room_name"], from_geo["place_id"], from_geo["place_name"], from_geo["floor_id"])
+            if existing is not None:
+                if (old_task := existing.task) is not None and not old_task.done():
+                    old_task.cancel()
+                if now < existing.arrive_at:
+                    s_scope, cur_place, cur_floor, cx, cy = existing.sample_position(now)
+                    s_xy = (cx, cy)
+                    if s_scope == "floor" and cur_place and (prow := await self.db.fetchone("SELECT map_x, map_y, floors_json FROM town_places WHERE id = ?", (cur_place,))):
+                        s_floor, s_fidx, s_ground = _resolve_floor_meta(cur_place, prow["floors_json"], cur_floor)
+                        s_place, s_map_xy, et = cur_place, (float(prow["map_x"]), float(prow["map_y"])), existing.to_geo
+                        from_meta = (et["room_id"], et["room_name"], et["place_id"], et["place_name"], s_floor) if cur_place == et["place_id"] else (*existing.from_meta[:4], s_floor)
+
+            hops, waypoints = _assemble_route(s_scope, s_place, s_floor, s_fidx, s_ground, s_xy, s_map_xy, to_geo, self.max_hops)
+            duration_ms = int(round(hops * self.seconds_per_hop * 1000))
+            if hops <= 0 or duration_ms <= 0:
+                self._active.pop(character_id, None)
+                return None
+
+            walk_id = f"walk_{uuid.uuid4().hex[:12]}"
+            started_at = _utc_now()
+            transit = _ActiveTransit(
+                walk_id, character_id, char_name, from_meta, to_geo, started_at, started_at + timedelta(milliseconds=duration_ms),
+                duration_ms, hops, str(source or "schedule"), waypoints, str(target_activity or ""),
+                norm_sleep, norm_basis, [on_arrived] if on_arrived is not None else [],
+            )
+            task = asyncio.create_task(self._timer_worker(character_id, walk_id, duration_ms / 1000.0), name=f"transit-{character_id}-{walk_id}")
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            transit.task = task
+            self._active[character_id] = transit
+            payload = transit.to_dict(now=started_at)
+
+        await _cancel_and_await(old_task)
+        logger.info("Character walking: char=%s (%s) %s -> %s hops=%d duration_ms=%d source=%s walk_id=%s", character_id, char_name, from_meta[0], to_geo["room_id"], hops, duration_ms, source, walk_id)
+        await self._broadcast("character.walking", payload)
+        return payload
+
+    async def _timer_worker(self, character_id: str, walk_id: str, delay_s: float) -> None:
+        try:
+            await asyncio.sleep(delay_s)
+            if self._stopping:
+                return
+            await self._commit_arrival(character_id, walk_id, early=False)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            if _is_db_closed_error(exc):
+                logger.debug("Transit arrival timer skipped (database closed): char=%s walk_id=%s err=%r", character_id, walk_id, exc)
+                return
+            logger.exception("Transit arrival commit failed: char=%s walk_id=%s err=%r", character_id, walk_id, exc)
+
+    async def _commit_arrival(self, character_id: str, expected_walk_id: str | None, *, early: bool) -> dict[str, Any] | None:
+        cancelled_task, transit = None, None
+        cur_task = asyncio.current_task()
+        async with self._get_lock(character_id):
+            cur = self._active.get(character_id)
+            if cur is None or (expected_walk_id is not None and cur.walk_id != expected_walk_id):
+                return None
+            if self._stopping or not self._is_db_open():
+                if self._active.get(character_id) is cur:
+                    self._active.pop(character_id, None)
+                logger.debug("Transit arrival commit skipped (stopping=%s, db_open=%s): char=%s walk_id=%s", self._stopping, self._is_db_open(), character_id, cur.walk_id)
+                return None
+            cur.committing = True
+            if cur_task is not None:
+                self._committing_tasks.add(cur_task)
+            if early and cur.task is not None and cur.task is not cur_task and not cur.task.done():
+                cancelled_task = cur.task
+                cancelled_task.cancel()
+            now_iso, to_room_id = utc_now_iso(), cur.to_geo["room_id"]
+            committed = False
+            try:
+                async with self.db.write_transaction() as conn:
+                    async with conn.execute("SELECT (SELECT 1 FROM characters WHERE id=?) AS c, (SELECT 1 FROM rooms WHERE id=?) AS r", (character_id, to_room_id)) as c:
+                        chk = await c.fetchone()
+                    if chk is None or chk["c"] is None or chk["r"] is None:
+                        logger.warning("Transit arrival skipped DB write (entity removed): char=%s room=%s", character_id, to_room_id)
+                    else:
+                        await conn.execute(
+                            "INSERT INTO character_states (character_id, room_id, activity_text, activity_basis, sleep_state, mood_updated_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(character_id) DO UPDATE SET room_id=excluded.room_id, "
+                            "activity_text=excluded.activity_text, activity_basis=excluded.activity_basis, sleep_state=excluded.sleep_state, updated_at=excluded.updated_at",
+                            (character_id, to_room_id, cur.target_activity, cur.target_activity_basis, cur.target_sleep_state, now_iso, now_iso),
+                        )
+                        committed = True
+            except Exception as exc:  # noqa: BLE001
+                if _is_db_closed_error(exc):
+                    logger.debug("Transit arrival commit aborted (database closed): char=%s walk_id=%s err=%r", character_id, cur.walk_id, exc)
+                    return None
+                raise
+            finally:
+                # Pop from _active ONLY after DB write_transaction has committed (or exited)
+                if self._active.get(character_id) is cur:
+                    self._active.pop(character_id, None)
+                cur.committing = False
+                if cur_task is not None:
+                    self._committing_tasks.discard(cur_task)
+            transit = cur if committed else None
+        if cancelled_task is not None:
+            await _cancel_and_await(cancelled_task)
+        if transit is None or self._stopping:
+            return None
+        to = transit.to_geo
+        moved_event: dict[str, Any] = {
+            "character_id": transit.character_id, "character_name": transit.character_name,
+            "from_room_id": transit.from_meta[0], "to_room_id": to["room_id"], "final_room_id": to["room_id"],
+            "to_place_id": to["place_id"], "to_place_name": to["place_name"], "to_floor_id": to["floor_id"], "to_room_name": to["room_name"],
+            "activity_text": transit.target_activity, "sleep_state": transit.target_sleep_state,
+            "reason": transit.source, "via_walk": True, "hops": transit.hops, "walk_id": transit.walk_id, "early_arrival": early,
+        }
+        logger.info("Character arrived: char=%s -> %s hops=%d early=%s walk_id=%s", transit.character_id, to["room_id"], transit.hops, early, transit.walk_id)
+        await self._broadcast("character.moved", moved_event)
+        for cb in list(transit.callbacks):
+            try:
+                await _invoke_callback(cb, moved_event)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Transit on_arrived callback failed: char=%s walk_id=%s err=%r", transit.character_id, transit.walk_id, exc)
+        return moved_event
+
+    async def arrive_immediately(self, character_id: str) -> dict[str, Any] | None:
+        return await self._commit_arrival(character_id, None, early=True)
+
+    async def arrive_immediately_for_room(self, room_id: str) -> list[dict[str, Any]]:
+        return [evt for cid in [c for c, tr in list(self._active.items()) if tr.to_geo["room_id"] == room_id] if (evt := await self.arrive_immediately(cid)) is not None]
+
+    async def cancel_walk(self, character_id: str) -> None:
+        old_task, walk_id = None, None
+        async with self._get_lock(character_id):
+            if (old := self._active.pop(character_id, None)) is not None:
+                old_task, walk_id = old.task, old.walk_id
+        await _cancel_and_await(old_task)
+        if walk_id is not None:
+            logger.info("Character walk cancelled: char=%s walk_id=%s", character_id, walk_id)
+
+    async def stop(self) -> None:
+        self._stopping = True
+        cur_task = asyncio.current_task()
+        tracked: set[asyncio.Task[None]] = {
+            t for t in self._tasks if not t.done() and t is not cur_task
+        }
+        for entry in list(self._active.values()):
+            if entry.task is not None and not entry.task.done() and entry.task is not cur_task:
+                tracked.add(entry.task)
+        committing: set[asyncio.Task[None]] = {
+            t for t in self._committing_tasks if not t.done() and t is not cur_task
+        }
+        self._active.clear()
+
+        to_cancel = [t for t in tracked if t not in committing]
+        for task in to_cancel:
+            task.cancel()
+        if to_cancel:
+            await asyncio.gather(*to_cancel, return_exceptions=True)
+
+        if committing:
+            _, pending = await asyncio.wait(committing, timeout=2.0)
+            if pending:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        if to_cancel or committing:
+            logger.info(
+                "CharacterTransitService stopped (cancelled=%d, drained_commits=%d)",
+                len(to_cancel),
+                len(committing),
+            )

@@ -1,0 +1,1976 @@
+"""AI wardrobe engine: starter wardrobe generation, vision outfit recognition, and Plan B chat outfit/gift processing.
+
+Design guarantees:
+- Lazy imports from ``app.world.schedule_service`` inside functions to avoid circular imports.
+- Vision memory downscaling (max edge 1024px) via Pillow when installed; transparent fallback to
+  original bytes when Pillow is unavailable. Disk copies always keep original unscaled bytes.
+- Vision routing prioritizes ``schedule_revisor`` and automatically falls back to ``chat_main``
+  with structured warning logs when unconfigured, rejected (4xx/unsupported image), or unparseable.
+  Never fabricates results when both routes fail.
+- Plan B multi-character gift attribution: in multi-character rooms, unaddressed gifts NEVER
+  auto-write to any character's wardrobe; instead they create a persistent pending gift and
+  broadcast ``wardrobe.gift_pending`` for explicit user confirmation.
+"""
+
+from __future__ import annotations
+
+import base64
+import inspect
+import io
+import json
+import logging
+import re
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from app.chat.timeline_service import detect_image_magic, resolve_upload_file
+from app.config import AppError, Settings
+from app.db.database import Database
+from app.world.wardrobe_store import (
+    WARDROBE_ASSET_MAX_BYTES,
+    WARDROBE_CATEGORIES,
+    WARDROBE_SEASONS,
+    build_compact_wardrobe_catalog,
+    build_wardrobe_asset_url,
+    copy_chat_upload_to_wardrobe,
+    create_pending_gift,
+    create_wardrobe_item,
+    format_outfit_one_line,
+    get_current_outfit,
+    get_wardrobe_item,
+    needs_outfit_processing,
+    needs_photo_lookback,
+    resolve_wardrobe_asset,
+    wear_outfit,
+)
+
+logger = logging.getLogger(__name__)
+
+VISION_MAX_EDGE_PX = 1024
+CHAT_LOOKBACK_WINDOW_SECONDS = 180
+CHAT_LOOKBACK_MAX_MESSAGES = 3
+CHAT_MAX_IMAGES = 2
+STARTER_MIN_ITEMS = 4
+STARTER_MAX_ITEMS = 6
+
+_VALID_CATEGORY_SET = frozenset(WARDROBE_CATEGORIES)
+
+_CATEGORY_ALIASES: dict[str, str] = {
+    "outdoor": "outdoor",
+    "外出": "outdoor",
+    "日常": "outdoor",
+    "外出装": "outdoor",
+    "通勤": "outdoor",
+    "休闲": "outdoor",
+    "casual": "outdoor",
+    "daily": "outdoor",
+    "homewear": "homewear",
+    "home": "homewear",
+    "居家": "homewear",
+    "居家服": "homewear",
+    "家居": "homewear",
+    "家居服": "homewear",
+    "loungewear": "homewear",
+    "sleepwear": "sleepwear",
+    "pajamas": "sleepwear",
+    "sleep": "sleepwear",
+    "睡衣": "sleepwear",
+    "睡裙": "sleepwear",
+    "formal": "formal",
+    "礼服": "formal",
+    "正装": "formal",
+    "晚礼服": "formal",
+    "dress": "formal",
+    "special": "special",
+    "特别": "special",
+    "特别装": "special",
+    "主题": "special",
+    "制服": "special",
+    "cosplay": "special",
+    "女仆装": "special",
+    "泳装": "special",
+    "泳衣": "special",
+    "节日": "special",
+    "accessory": "accessory",
+    "accessories": "accessory",
+    "配饰": "accessory",
+    "饰品": "accessory",
+    "首饰": "accessory",
+    "鞋袜": "accessory",
+    "帽饰": "accessory",
+}
+
+_SEASON_ALIASES: dict[str, tuple[str, ...]] = {
+    "spring": ("spring",),
+    "春": ("spring",),
+    "春季": ("spring",),
+    "春天": ("spring",),
+    "summer": ("summer",),
+    "夏": ("summer",),
+    "夏季": ("summer",),
+    "夏天": ("summer",),
+    "autumn": ("autumn",),
+    "fall": ("autumn",),
+    "秋": ("autumn",),
+    "秋季": ("autumn",),
+    "秋天": ("autumn",),
+    "winter": ("winter",),
+    "冬": ("winter",),
+    "冬季": ("winter",),
+    "冬天": ("winter",),
+    "all": ("spring", "summer", "autumn", "winter"),
+    "四季": ("spring", "summer", "autumn", "winter"),
+    "全年": ("spring", "summer", "autumn", "winter"),
+    "全季": ("spring", "summer", "autumn", "winter"),
+    "春秋": ("spring", "autumn"),
+    "春夏": ("spring", "summer"),
+    "秋冬": ("autumn", "winter"),
+}
+
+_GROUP_GIFT_KEYWORDS: tuple[str, ...] = (
+    "你们俩",
+    "你们两",
+    "你们两个",
+    "你们都",
+    "都给你们",
+    "每人一套",
+    "每人一件",
+    "各一套",
+    "各一件",
+    "人手一套",
+    "人手一件",
+    "姐妹装",
+    "闺蜜装",
+    "情侣装",
+    "给你们买",
+    "送你们",
+    "给你们带",
+    "给你们挑",
+    "给你们准备",
+    "你们一人",
+    "双份",
+)
+
+_CHOICE_QUESTION_KEYWORDS: tuple[str, ...] = (
+    "谁想穿",
+    "给谁穿",
+    "谁要穿",
+    "谁先穿",
+    "给谁好",
+    "谁适合",
+    "适合谁",
+    "给哪位",
+    "谁来穿",
+    "谁收",
+    "谁拿",
+    "谁喜欢",
+    "送给谁",
+    "给你们谁",
+    "你们谁",
+)
+
+_VISION_UNSUPPORTED_RE = re.compile(
+    r"(?:"
+    r"无法(?:查看|识别|读取|看到|解析|处理|浏览)(?:图片|图像|照片|这张图)|"
+    r"(?:看不见|看不到|不支持)(?:图片|图像|视觉|多模态)|"
+    r"纯文本模型|没有视觉(?:能力|功能)|"
+    r"(?:cannot|can't|unable\s+to)\s+(?:see|view|read|inspect|analyze|process)\s+(?:the\s+)?images?|"
+    r"don't\s+have\s+(?:the\s+ability\s+to\s+view|vision|image)\s|"
+    r"as\s+a\s+text-?(?:only|based)\s+(?:ai|model)"
+    r")",
+    re.IGNORECASE,
+)
+
+_MODERATION_ERR_HINT_RE = re.compile(
+    r"(?:content[_\s-]?filter|moderation|safety|prohibited|敏感|风控|审核|违规)",
+    re.IGNORECASE,
+)
+
+
+# ---------------------------------------------------------------------------
+# Generic Helpers & Normalization
+# ---------------------------------------------------------------------------
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_json_list(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "y", "是"):
+            return True
+        if low in ("false", "0", "no", "n", "否", ""):
+            return False
+    return default
+
+
+def _clean_text(value: Any, max_chars: int) -> str:
+    if value is None:
+        return ""
+    cleaned = re.sub(r"\s+", " ", str(value).strip())
+    if max_chars > 0 and len(cleaned) > max_chars:
+        return cleaned[:max_chars].rstrip()
+    return cleaned
+
+
+def _normalize_category(value: Any, default: str = "outdoor") -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return default
+    low = raw.lower()
+    if low in _VALID_CATEGORY_SET:
+        return low
+    if low in _CATEGORY_ALIASES:
+        return _CATEGORY_ALIASES[low]
+    if raw in _CATEGORY_ALIASES:
+        return _CATEGORY_ALIASES[raw]
+    for alias, mapped in _CATEGORY_ALIASES.items():
+        if len(alias) >= 2 and alias in raw:
+            return mapped
+    return default
+
+
+def _normalize_seasons(value: Any) -> list[str]:
+    tokens: list[str] = []
+    if isinstance(value, list):
+        tokens = [str(x).strip() for x in value if str(x).strip()]
+    elif isinstance(value, str) and value.strip():
+        tokens = [s.strip() for s in re.split(r"[,，、/\s]+", value.strip()) if s.strip()]
+
+    found: set[str] = set()
+    for tok in tokens:
+        mapped = _SEASON_ALIASES.get(tok.lower()) or _SEASON_ALIASES.get(tok)
+        if mapped:
+            found.update(mapped)
+        else:
+            if "春" in tok:
+                found.add("spring")
+            if "夏" in tok:
+                found.add("summer")
+            if "秋" in tok:
+                found.add("autumn")
+            if "冬" in tok:
+                found.add("winter")
+
+    return [s for s in WARDROBE_SEASONS if s in found]
+
+
+def _normalize_weather_tags(value: Any, max_tags: int = 8) -> list[str]:
+    tokens: list[str] = []
+    if isinstance(value, list):
+        tokens = [str(x).strip() for x in value if str(x).strip()]
+    elif isinstance(value, str) and value.strip():
+        tokens = [s.strip() for s in re.split(r"[,，、;/\n]+", value.strip()) if s.strip()]
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in tokens:
+        cleaned = _clean_text(tok, 16)
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+            if len(out) >= max_tags:
+                break
+    return out
+
+
+def _normalize_visual_tags(value: Any, max_chars: int = 300) -> str:
+    if isinstance(value, list):
+        parts = [_clean_text(v, 48) for v in value]
+        joined = ", ".join(p for p in parts if p)
+        return _clean_text(joined, max_chars)
+    return _clean_text(value, max_chars)
+
+
+def _extract_json_value(raw_text: str) -> Any:
+    """Tolerantly extract a JSON object or array from LLM output (strips markdown fences/prose)."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("Empty LLM response")
+
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    obj_pos = text.find("{")
+    arr_pos = text.find("[")
+    starts: list[tuple[int, str, str]] = []
+    if obj_pos != -1:
+        starts.append((obj_pos, "{", "}"))
+    if arr_pos != -1:
+        starts.append((arr_pos, "[", "]"))
+    starts.sort(key=lambda item: item[0])
+
+    for start, open_ch, close_ch in starts:
+        depth = 0
+        in_string = False
+        escape = False
+        for idx in range(start, len(text)):
+            ch = text[idx]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        candidate = text[start : idx + 1]
+                        try:
+                            return json.loads(candidate)
+                        except json.JSONDecodeError:
+                            break
+
+    raise ValueError("Failed to parse valid JSON from LLM response")
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    val = _extract_json_value(raw_text)
+    if isinstance(val, dict):
+        return val
+    raise ValueError("Expected JSON object from LLM response")
+
+
+def _is_vision_unavailable_reply(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    if "{" in stripped and "}" in stripped and ('"is_clothing"' in stripped or '"changes"' in stripped):
+        return False
+    return bool(_VISION_UNSUPPORTED_RE.search(stripped))
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _unpack_wear_result(result: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not isinstance(result, dict):
+        return None, None
+    if "current_outfit" in result:
+        cur = result.get("current_outfit")
+        log = result.get("log")
+        return (cur if isinstance(cur, dict) else None), (log if isinstance(log, dict) else None)
+    return result, None
+
+
+async def _broadcast_ws(ws_hub: Any, event_type: str, payload: dict[str, Any]) -> None:
+    """Safely broadcast a WebSocket event, compatible with both WSHub and 1-arg test stubs."""
+    if ws_hub is None:
+        return
+    broadcast_fn = getattr(ws_hub, "broadcast", None)
+    if not callable(broadcast_fn):
+        return
+
+    safe_payload = dict(payload)
+    try:
+        use_single_dict = False
+        try:
+            sig = inspect.signature(broadcast_fn)
+            positional = [
+                p
+                for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            if not has_varargs and len(positional) == 1:
+                use_single_dict = True
+        except (TypeError, ValueError):
+            use_single_dict = False
+
+        if use_single_dict:
+            frame = {"type": event_type, "payload": safe_payload, **safe_payload}
+            res = broadcast_fn(frame)
+        else:
+            res = broadcast_fn(event_type, safe_payload)
+
+        if inspect.isawaitable(res):
+            await res
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ws_hub.broadcast(%s) failed: %s", event_type, exc)
+
+
+# ---------------------------------------------------------------------------
+# Image Memory Resize Helper (Pillow Optional, Disk Copy Always Untouched)
+# ---------------------------------------------------------------------------
+
+
+def prepare_vision_data_uri(
+    raw_bytes: bytes,
+    mime: str | None = None,
+    *,
+    max_edge: int = VISION_MAX_EDGE_PX,
+) -> tuple[str, dict[str, Any]]:
+    """Resize image in memory if Pillow is installed and longest edge > max_edge; return (data_uri, meta).
+
+    Never modifies disk copies and never raises ImportError when Pillow is not installed.
+    """
+    detected = detect_image_magic(raw_bytes)
+    resolved_mime = (mime or "").strip().lower()
+    if not resolved_mime and detected is not None:
+        resolved_mime = detected[0]
+    if not resolved_mime:
+        resolved_mime = "image/png"
+
+    orig_size = len(raw_bytes)
+    send_bytes = raw_bytes
+    send_mime = resolved_mime
+    resized = False
+    orig_dims: tuple[int, int] | None = None
+    sent_dims: tuple[int, int] | None = None
+
+    try:
+        from PIL import Image, ImageOps  # type: ignore[import-not-found]
+    except ImportError:
+        logger.debug(
+            "Pillow not installed; encoding original image bytes (%d bytes, %s) for vision call",
+            orig_size,
+            resolved_mime,
+        )
+    else:
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as opened:
+                img = ImageOps.exif_transpose(opened)
+                width, height = img.size
+                orig_dims = (width, height)
+                sent_dims = (width, height)
+
+                if max(width, height) > max_edge:
+                    resampling = getattr(Image, "Resampling", Image)
+                    lanczos = getattr(resampling, "LANCZOS", getattr(Image, "BICUBIC", 3))
+                    img = img.copy()
+                    img.thumbnail((max_edge, max_edge), lanczos)
+                    sent_dims = img.size
+
+                    has_alpha = (
+                        img.mode in ("RGBA", "LA")
+                        or (img.mode == "P" and "transparency" in img.info)
+                    )
+                    buf = io.BytesIO()
+                    if has_alpha:
+                        out_img = img.convert("RGBA") if img.mode != "RGBA" else img
+                        out_img.save(buf, format="PNG", optimize=True)
+                        send_mime = "image/png"
+                    else:
+                        out_img = img.convert("RGB") if img.mode != "RGB" else img
+                        out_img.save(buf, format="JPEG", quality=85, optimize=True)
+                        send_mime = "image/jpeg"
+
+                    send_bytes = buf.getvalue()
+                    resized = True
+                    logger.debug(
+                        "Resized image in memory for vision: %dx%d -> %dx%d (%d -> %d bytes, %s)",
+                        orig_dims[0],
+                        orig_dims[1],
+                        sent_dims[0],
+                        sent_dims[1],
+                        orig_size,
+                        len(send_bytes),
+                        send_mime,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "In-memory Pillow resize failed (%s); falling back to original image bytes (%d bytes)",
+                exc,
+                orig_size,
+            )
+            send_bytes = raw_bytes
+            send_mime = resolved_mime
+            resized = False
+
+    b64 = base64.b64encode(send_bytes).decode("ascii")
+    data_uri = f"data:{send_mime};base64,{b64}"
+    meta = {
+        "resized": resized,
+        "orig_bytes": orig_size,
+        "sent_bytes": len(send_bytes),
+        "mime": send_mime,
+        "orig_dims": orig_dims,
+        "sent_dims": sent_dims,
+    }
+    return data_uri, meta
+
+
+# ---------------------------------------------------------------------------
+# Vision Route Resolution & Auto-Fallback (schedule_revisor -> chat_main)
+# ---------------------------------------------------------------------------
+
+
+async def _peek_route_identity(llm_client: Any, purpose: str) -> tuple[str, str] | None:
+    resolve_fn = getattr(llm_client, "resolve_route", None)
+    if not callable(resolve_fn):
+        return None
+    try:
+        provider, model_id, _params = await resolve_fn(purpose)
+        prov_id = str(provider.get("id") or "") if isinstance(provider, dict) else ""
+        return (prov_id, str(model_id or ""))
+    except Exception:
+        return None
+
+
+async def _complete_with_vision_fallback(
+    llm_client: Any,
+    *,
+    system_prompt: str,
+    messages: list[dict[str, Any]],
+    manifest: dict[str, Any],
+    character_id: str | None = None,
+    params: dict[str, Any] | None = None,
+    validator: Callable[[str], Any] | None = None,
+) -> tuple[Any, Any, str]:
+    """Call multimodal vision LLM: prefer ``schedule_revisor``, auto-fallback to ``chat_main``.
+
+    Returns ``(llm_result, validated_payload_or_content, purpose_used)``.
+    Raises ``AppError`` with a clear Chinese message if both routes fail.
+    """
+    from app.world.schedule_service import _is_moderation_refusal, _preview_llm_text
+
+    if llm_client is None:
+        raise AppError(
+            "ERR_VISION_UNAVAILABLE",
+            "模型客户端尚未初始化，无法执行视觉识图，请检查后端模型配置。",
+            status_code=503,
+        )
+
+    errors: list[dict[str, Any]] = []
+    all_unconfigured = True
+    first_identity: tuple[str, str] | None = None
+    first_rate_limited = False
+
+    for idx, purpose in enumerate(("schedule_revisor", "chat_main")):
+        route_identity = await _peek_route_identity(llm_client, purpose)
+        if idx == 1 and first_rate_limited and first_identity and route_identity == first_identity:
+            logger.warning(
+                "Skipping chat_main vision fallback because it shares the exact rate-limited route %s",
+                route_identity,
+            )
+            errors.append(
+                {
+                    "purpose": purpose,
+                    "code": "ERR_UPSTREAM_RATE_LIMITED",
+                    "reason": "与已触发 429 限流的辅助路由指向同一供应商与模型，严格遵守 0 重试策略",
+                }
+            )
+            break
+
+        call_manifest = dict(manifest)
+        call_manifest["purpose"] = purpose
+        call_manifest["vision_fallback_attempt"] = idx + 1
+
+        try:
+            llm_res = await llm_client.complete(
+                purpose=purpose,
+                system_prompt=system_prompt,
+                messages=messages,
+                manifest=call_manifest,
+                character_id=character_id,
+                params=params,
+            )
+        except AppError as exc:
+            if exc.code != "ERR_MODEL_ROUTE_UNCONFIGURED":
+                all_unconfigured = False
+            if idx == 0:
+                first_identity = route_identity
+                first_rate_limited = exc.code == "ERR_UPSTREAM_RATE_LIMITED"
+            errors.append({"purpose": purpose, "code": exc.code, "reason": exc.message})
+            if idx == 0:
+                logger.warning(
+                    "Vision call via purpose=%s failed (code=%s, msg=%s); falling back to chat_main",
+                    purpose,
+                    exc.code,
+                    exc.message,
+                )
+            else:
+                logger.warning(
+                    "Vision fallback via purpose=%s also failed (code=%s, msg=%s)",
+                    purpose,
+                    exc.code,
+                    exc.message,
+                )
+            continue
+        except Exception as exc:  # noqa: BLE001
+            all_unconfigured = False
+            if idx == 0:
+                first_identity = route_identity
+            errors.append({"purpose": purpose, "code": type(exc).__name__, "reason": str(exc)})
+            if idx == 0:
+                logger.warning(
+                    "Vision call via purpose=%s raised %s (%s); falling back to chat_main",
+                    purpose,
+                    type(exc).__name__,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "Vision fallback via purpose=%s raised %s (%s)",
+                    purpose,
+                    type(exc).__name__,
+                    exc,
+                )
+            continue
+
+        all_unconfigured = False
+        raw_content = str(getattr(llm_res, "content", "") or "")
+
+        if _is_vision_unavailable_reply(raw_content):
+            preview = _preview_llm_text(raw_content, 120)
+            errors.append(
+                {
+                    "purpose": purpose,
+                    "code": "ERR_VISION_UNSUPPORTED_BY_MODEL",
+                    "reason": f"模型回复不支持识图或返回空内容（{preview}）",
+                }
+            )
+            logger.warning(
+                "Vision call via purpose=%s indicated vision unavailable (preview=%r); %s",
+                purpose,
+                preview,
+                "falling back to chat_main" if idx == 0 else "no further fallback",
+            )
+            continue
+
+        if _is_moderation_refusal(raw_content):
+            preview = _preview_llm_text(raw_content, 120)
+            errors.append(
+                {
+                    "purpose": purpose,
+                    "code": "ERR_VISION_MODERATION_REFUSED",
+                    "reason": f"模型安全风控拒答（{preview}）",
+                }
+            )
+            logger.warning(
+                "Vision call via purpose=%s hit moderation refusal (preview=%r); %s",
+                purpose,
+                preview,
+                "falling back to chat_main" if idx == 0 else "no further fallback",
+            )
+            continue
+
+        if validator is not None:
+            try:
+                parsed = validator(raw_content)
+                return llm_res, parsed, purpose
+            except Exception as exc:  # noqa: BLE001
+                preview = _preview_llm_text(raw_content, 120)
+                errors.append(
+                    {
+                        "purpose": purpose,
+                        "code": "ERR_VISION_PARSE_FAILED",
+                        "reason": f"JSON 解析失败：{exc}（{preview}）",
+                    }
+                )
+                logger.warning(
+                    "Vision response from purpose=%s failed validation (%s, preview=%r); %s",
+                    purpose,
+                    exc,
+                    preview,
+                    "falling back to chat_main" if idx == 0 else "no further fallback",
+                )
+                continue
+
+        return llm_res, raw_content, purpose
+
+    if all_unconfigured:
+        raise AppError(
+            "ERR_MODEL_ROUTE_UNCONFIGURED",
+            "尚未配置支持识图的模型路由，请先在「模型与路线」中配置日程修订或主对话模型。",
+            status_code=400,
+            detail={"errors": errors},
+        )
+
+    raise AppError(
+        "ERR_VISION_FAILED",
+        "日程修订模型与主对话模型均未能完成识图解析，请确认所选模型支持图片输入且服务正常后重试。",
+        status_code=502,
+        detail={"errors": errors},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Starter Wardrobe Generation (Preview Only, No DB Insert)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_starter_candidates(
+    raw_content: str,
+    *,
+    existing_names: set[str],
+) -> list[dict[str, Any]]:
+    parsed = _extract_json_value(raw_content)
+    raw_items: Any
+    if isinstance(parsed, dict):
+        raw_items = parsed.get("items") or parsed.get("outfits") or parsed.get("wardrobe")
+    elif isinstance(parsed, list):
+        raw_items = parsed
+    else:
+        raw_items = None
+
+    if not isinstance(raw_items, list):
+        raise ValueError("LLM starter wardrobe response missing 'items' list")
+
+    seen_names = {n.strip().lower() for n in existing_names if n.strip()}
+    candidates: list[dict[str, Any]] = []
+
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        name = _clean_text(entry.get("name"), 32)
+        description = _clean_text(entry.get("description"), 300)
+        if not name or not description:
+            continue
+        norm_key = name.lower()
+        if norm_key in seen_names:
+            logger.debug("Skipping duplicate starter wardrobe candidate name=%r", name)
+            continue
+        seen_names.add(norm_key)
+
+        candidates.append(
+            {
+                "name": name,
+                "category": _normalize_category(entry.get("category"), default="outdoor"),
+                "description": description,
+                "visual_tags": _normalize_visual_tags(entry.get("visual_tags"), max_chars=300),
+                "seasons": _normalize_seasons(entry.get("seasons")),
+                "weather_tags": _normalize_weather_tags(entry.get("weather_tags")),
+                "source": "ai",
+                "is_favorite": False,
+            }
+        )
+        if len(candidates) >= STARTER_MAX_ITEMS:
+            break
+
+    if not candidates:
+        raise ValueError("LLM starter wardrobe returned zero valid items")
+    return candidates
+
+
+async def generate_starter_wardrobe(
+    db: Database,
+    llm_client: Any,
+    character_id: str,
+) -> list[dict[str, Any]]:
+    """Generate 4~6 persona-aligned starter outfit candidates (preview only; never persists to DB)."""
+    from app.world.schedule_service import (
+        _extract_persona_profile,
+        _is_moderation_refusal,
+        _preview_llm_text,
+        _sanitize_persona_for_sfw_retry,
+    )
+
+    char_row = await db.fetchone("SELECT * FROM characters WHERE id = ?", (character_id,))
+    if char_row is None:
+        raise AppError(
+            "ERR_CHARACTER_NOT_FOUND",
+            f"角色 '{character_id}' 不存在",
+            status_code=404,
+            detail={"character_id": character_id},
+        )
+
+    if llm_client is None:
+        raise AppError(
+            "ERR_LLM_UNAVAILABLE",
+            "模型客户端未初始化，无法生成初始衣橱",
+            status_code=503,
+        )
+
+    char_name = str(char_row["name"] or character_id)
+    short_bio = str(char_row["short_bio"] or "").strip()
+    persona_profile = _extract_persona_profile(str(char_row["persona_text"] or ""), max_chars=3600)
+    default_routine = _parse_json_dict(char_row["default_routine_json"])
+
+    existing_rows = await db.fetchall(
+        "SELECT name FROM wardrobe_items WHERE character_id = ? AND archived = 0 ORDER BY created_at DESC LIMIT 60",
+        (character_id,),
+    )
+    existing_names = [str(r["name"]).strip() for r in existing_rows if r["name"] and str(r["name"]).strip()]
+    existing_name_set = set(existing_names)
+
+    system_prompt = (
+        "你是潮汐小镇的角色衣橱造型师。请根据角色人设与生活习惯，为其设计 4~6 套（推荐 5 套）"
+        "贴合性格、区分鲜明的初始衣橱套装预览。\n"
+        "严格要求：\n"
+        "1. 严格只输出一个合法 JSON 对象：`{\"items\": [...]}`，不要附加任何解释或多余文字。\n"
+        "2. 分类尽量多样，合理覆盖 outdoor（外出日常）、homewear（居家常服）、sleepwear（睡衣）、"
+        "special（特别场合/标志装扮，或 formal 礼服），必要时可包含 1 件 accessory（常戴配饰）。\n"
+        "3. **体貌/固定设定与可换衣物严格分离**：角色的发色、发型、瞳色、猫耳发箍或天生耳尾、"
+        "创可贴、纹身、房间家具摆件、宠物或随身工具都不是衣服，严禁把这些写进服装名称或当成衣物本体；"
+        "`description` 和 `visual_tags` 只描写这套可穿脱更换的服饰本身（版型、材质、配色、层次、鞋袜与本套自带配饰）。\n"
+        "4. 避开角色已有衣橱中已存在的套装名，避免雷同。\n"
+        "5. 每条必须包含字段：\n"
+        "   - name: 2~18 字简洁中文服装名\n"
+        "   - category: 严格取自 outdoor / homewear / sleepwear / formal / special / accessory\n"
+        "   - description: 30~140 字细腻自然的中文穿搭描写\n"
+        "   - visual_tags: 逗号分隔的简洁英文服饰视觉标签（4~10 词，仅服饰本身）\n"
+        "   - seasons: 数组，取自 spring / summer / autumn / winter\n"
+        "   - weather_tags: 2~4 个中文适用天气/场景标签数组（如 [\"晴朗\", \"微风\", \"室内\"]）"
+    )
+
+    def _build_user_prompt(persona_body: str, bio_body: str, *, sfw_mode: bool = False) -> str:
+        existing_block = "、".join(existing_names[:30]) if existing_names else "无（当前衣橱为空）"
+        routine_str = json.dumps(default_routine, ensure_ascii=False) if default_routine else "{}"
+        lines = [
+            f"角色：{char_name}（id={character_id}）",
+            f"角色简介：{bio_body or '无'}",
+        ]
+        if persona_body:
+            label = "角色日常风格摘要" if sfw_mode else "角色核心人设"
+            lines.append(f"{label}：\n{persona_body}")
+        lines.extend(
+            [
+                f"日常作息与默认偏好：{routine_str}",
+                f"已有衣橱名称（请勿重复）：{existing_block}",
+                f"请设计 {STARTER_MIN_ITEMS}~{STARTER_MAX_ITEMS} 套风格各异、便于日常轮换的服装，并严格输出 JSON。",
+            ]
+        )
+        return "\n".join(lines)
+
+    async def _invoke_planner(prompt_text: str, *, attempt_label: str) -> tuple[str, str]:
+        purpose_order = ("schedule_planner", "chat_main")
+        last_err: Exception | None = None
+        for idx, purpose in enumerate(purpose_order):
+            manifest = {
+                "purpose": purpose,
+                "task": "wardrobe_generate_starter",
+                "character_id": character_id,
+                "attempt": attempt_label,
+                "existing_item_count": len(existing_names),
+                "slots": [
+                    {"slot_key": "wardrobe_starter_system", "rendered_text": system_prompt},
+                    {"slot_key": "wardrobe_starter_input", "rendered_text": prompt_text},
+                ],
+            }
+            try:
+                res = await llm_client.complete(
+                    purpose=purpose,
+                    system_prompt=system_prompt,
+                    messages=[{"role": "user", "content": prompt_text}],
+                    manifest=manifest,
+                    character_id=character_id,
+                )
+                return str(getattr(res, "content", "") or ""), purpose
+            except AppError as exc:
+                last_err = exc
+                if exc.code == "ERR_MODEL_ROUTE_UNCONFIGURED" and idx == 0:
+                    logger.warning(
+                        "generate_starter_wardrobe: schedule_planner unconfigured for char=%s; falling back to chat_main",
+                        character_id,
+                    )
+                    continue
+                raise
+        if last_err is not None:
+            raise last_err
+        raise AppError("ERR_MODEL_ROUTE_UNCONFIGURED", "未配置可用模型路由", status_code=400)
+
+    primary_prompt = _build_user_prompt(persona_profile, short_bio, sfw_mode=False)
+    hit_moderation = False
+    raw_content = ""
+
+    try:
+        raw_content, _route_used = await _invoke_planner(primary_prompt, attempt_label="primary")
+        if _is_moderation_refusal(raw_content):
+            hit_moderation = True
+            logger.warning(
+                "generate_starter_wardrobe hit moderation refusal for char=%s (preview=%r); retrying once with SFW persona",
+                character_id,
+                _preview_llm_text(raw_content, 120),
+            )
+    except AppError as exc:
+        err_text = f"{exc.message} {json.dumps(exc.detail, ensure_ascii=False) if exc.detail else ''}"
+        if exc.code in ("ERR_UPSTREAM_HTTP", "ERR_PSEUDO_SUCCESS_ERROR") and _MODERATION_ERR_HINT_RE.search(err_text):
+            hit_moderation = True
+            logger.warning(
+                "generate_starter_wardrobe upstream moderation error for char=%s (%s); retrying once with SFW persona",
+                character_id,
+                exc.message,
+            )
+        else:
+            raise
+
+    if hit_moderation:
+        sfw_persona = _sanitize_persona_for_sfw_retry(persona_profile, max_chars=1600)
+        sfw_bio = _sanitize_persona_for_sfw_retry(short_bio, max_chars=300) or (
+            short_bio if len(short_bio) <= 80 and not _MODERATION_ERR_HINT_RE.search(short_bio) else ""
+        )
+        retry_prompt = _build_user_prompt(sfw_persona, sfw_bio, sfw_mode=True)
+        raw_content, _route_used = await _invoke_planner(retry_prompt, attempt_label="sfw_retry")
+        if _is_moderation_refusal(raw_content):
+            raise AppError(
+                "ERR_WARDROBE_AI_MODERATION",
+                "模型触发内容审核拒答，暂无法自动生成初始衣橱，请稍后重试或更换日程规划模型。",
+                status_code=502,
+                detail={"preview": _preview_llm_text(raw_content, 120)},
+            )
+
+    try:
+        return _normalize_starter_candidates(raw_content, existing_names=existing_name_set)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "generate_starter_wardrobe parse failed for char=%s: %s (preview=%r)",
+            character_id,
+            exc,
+            _preview_llm_text(raw_content, 160),
+        )
+        raise AppError(
+            "ERR_WARDROBE_AI_PARSE",
+            "AI 返回的初始衣橱格式异常，请稍后重试。",
+            status_code=502,
+            detail={"reason": str(exc)},
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
+# 2. Vision Outfit Recognition from Image
+# ---------------------------------------------------------------------------
+
+
+def _validate_recognize_payload(raw_content: str) -> dict[str, Any]:
+    parsed = _extract_json_object(raw_content)
+    # Require at least one recognized schema key so unrelated JSON objects trigger fallback
+    expected_keys = {"is_clothing", "name", "category", "description", "visual_tags"}
+    if not any(k in parsed for k in expected_keys):
+        raise ValueError("Vision JSON missing expected outfit fields")
+    return parsed
+
+
+async def recognize_outfit_from_image(
+    db: Database,
+    llm_client: Any,
+    settings: Settings,
+    *,
+    raw_bytes: bytes | None = None,
+    mime: str | None = None,
+    asset_id: str | None = None,
+    hint_text: str = "",
+    character_name: str = "",
+) -> dict[str, Any]:
+    """Recognize clothing attributes from image bytes or a stored wardrobe asset_id."""
+    _ = db  # Reserved for consistent signature and future context enrichment
+    resolved_bytes: bytes | None = raw_bytes
+    resolved_mime: str | None = mime
+    resolved_asset_id: str | None = asset_id.strip() if isinstance(asset_id, str) and asset_id.strip() else None
+    resolved_etag: str | None = None
+
+    if resolved_bytes is None:
+        if not resolved_asset_id:
+            raise AppError(
+                "ERR_INVALID_INPUT",
+                "请上传服饰图片或提供已上传的图片 asset_id",
+                status_code=400,
+            )
+        asset_info = resolve_wardrobe_asset(settings, resolved_asset_id)
+        if asset_info is None:
+            raise AppError(
+                "ERR_ASSET_NOT_FOUND",
+                f"衣橱图片资产不存在：{resolved_asset_id}",
+                status_code=404,
+                detail={"asset_id": resolved_asset_id},
+            )
+        path, asset_mime, asset_etag = asset_info
+        try:
+            resolved_bytes = path.read_bytes()
+        except OSError as exc:
+            logger.error("Failed reading wardrobe asset %s: %s", resolved_asset_id, exc)
+            raise AppError(
+                "ERR_IMAGE_READ_FAILED",
+                f"读取衣橱图片失败：{resolved_asset_id}",
+                status_code=500,
+            ) from exc
+        resolved_mime = asset_mime
+        resolved_etag = asset_etag
+    else:
+        if not resolved_bytes:
+            raise AppError("ERR_INVALID_IMAGE", "图片文件为空", status_code=400)
+        if len(resolved_bytes) > WARDROBE_ASSET_MAX_BYTES:
+            raise AppError(
+                "ERR_INVALID_IMAGE",
+                f"图片体积超过上限（最大 {WARDROBE_ASSET_MAX_BYTES // (1024 * 1024)} MB）",
+                status_code=400,
+            )
+        detected = detect_image_magic(resolved_bytes)
+        if detected is None:
+            raise AppError(
+                "ERR_INVALID_IMAGE",
+                "不支持的图片格式或文件已损坏（仅支持 PNG/JPEG/WEBP/GIF）",
+                status_code=400,
+            )
+        resolved_mime = detected[0]
+        if resolved_asset_id:
+            asset_info = resolve_wardrobe_asset(settings, resolved_asset_id)
+            if asset_info is not None:
+                resolved_etag = asset_info[2]
+
+    data_uri, img_meta = prepare_vision_data_uri(resolved_bytes, resolved_mime, max_edge=VISION_MAX_EDGE_PX)
+
+    system_prompt = (
+        "你是潮汐小镇的服饰视觉识别专家。请仔细观察图片中的服饰主体，严格只输出一个合法 JSON 对象，"
+        "不要附加任何解释或多余文字。\n"
+        "核心识别规范：\n"
+        "1. **严格忽略干扰元素**：完全忽略手机截图黑边、顶部状态栏/信号/电量/时间、电商页面文字与价格、"
+        "水印与店铺 Logo、铁丝或木质衣架、床铺/地板/室内背景杂物、以及假人模特或真人的五官、脸型、发色、发型与姿势；"
+        "只提取可穿戴的衣物、鞋袜与服饰配饰本身。\n"
+        "2. 诚实判断 `is_clothing`（布尔值）：只有当图片主体明显包含可穿戴的衣物、鞋袜或服饰配饰时才为 true；"
+        "若图片是风景、食物、宠物、聊天文字截图、表情包或家具等非服饰内容，必须返回 `\"is_clothing\": false`。\n"
+        "3. 严格输出如下 JSON 结构：\n"
+        "{\n"
+        '  "is_clothing": true,\n'
+        '  "name": "2~18字中文服饰名",\n'
+        '  "category": "outdoor|homewear|sleepwear|formal|special|accessory 之一",\n'
+        '  "description": "40~160字自然细腻的中文服饰描写，准确记录款式、领口袖型、颜色、面料质感、下装与可见配饰，严禁臆造图中未出现的细节，禁止描写人脸和头发",\n'
+        '  "visual_tags": "逗号分隔的英文服饰视觉标签（6~14个短词，仅服饰本身）",\n'
+        '  "seasons": ["spring", "summer", "autumn", "winter 中适用的季节"],\n'
+        '  "weather_tags": ["2~4个中文适用天气/场景标签，如 晴朗/微凉/暖阳/室内"]\n'
+        "}"
+    )
+
+    hint_lines: list[str] = ["请识别这张图片中的服饰主体并严格输出 JSON。"]
+    if character_name and character_name.strip():
+        hint_lines.append(
+            f"目标衣橱所属角色：{character_name.strip()}（仅作风格命名参考，切勿将角色固定发色/外貌写入服饰描写）。"
+        )
+    if hint_text and hint_text.strip():
+        hint_lines.append(f"用户补充线索：{_clean_text(hint_text, 160)}")
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "\n".join(hint_lines)},
+                {"type": "image_url", "image_url": {"url": data_uri}},
+            ],
+        }
+    ]
+    manifest = {
+        "task": "wardrobe_recognize_image",
+        "asset_id": resolved_asset_id,
+        "image_meta": img_meta,
+        "has_hint": bool(hint_text and hint_text.strip()),
+    }
+
+    llm_res, parsed, route_used = await _complete_with_vision_fallback(
+        llm_client,
+        system_prompt=system_prompt,
+        messages=messages,
+        manifest=manifest,
+        validator=_validate_recognize_payload,
+    )
+
+    name = _clean_text(parsed.get("name"), 32)
+    description = _clean_text(parsed.get("description"), 300)
+    is_clothing = _parse_bool(parsed.get("is_clothing"), default=bool(name or description))
+    category = _normalize_category(parsed.get("category"), default="outdoor")
+    visual_tags = _normalize_visual_tags(parsed.get("visual_tags"), max_chars=300)
+    seasons = _normalize_seasons(parsed.get("seasons"))
+    weather_tags = _normalize_weather_tags(parsed.get("weather_tags"))
+
+    if not is_clothing:
+        logger.info("recognize_outfit_from_image judged non-clothing image (asset_id=%s, route=%s)", resolved_asset_id, route_used)
+    else:
+        logger.info(
+            "recognize_outfit_from_image succeeded (asset_id=%s, route=%s, name=%r, category=%s)",
+            resolved_asset_id,
+            route_used,
+            name,
+            category,
+        )
+
+    return {
+        "asset_id": resolved_asset_id,
+        "etag": resolved_etag,
+        "image_url": build_wardrobe_asset_url(resolved_asset_id, resolved_etag) if resolved_asset_id else None,
+        "is_clothing": is_clothing,
+        "name": name,
+        "category": category,
+        "description": description,
+        "visual_tags": visual_tags,
+        "seasons": seasons,
+        "weather_tags": weather_tags,
+        "route_used": route_used,
+        "trace_id": getattr(llm_res, "trace_id", None),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Chat Interactive Outfit Revision & Plan B Gift Auto-Storage
+# ---------------------------------------------------------------------------
+
+
+def _extract_upload_ids_from_attachments(attachments: Any) -> list[str]:
+    if not isinstance(attachments, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in attachments:
+        uid = ""
+        if isinstance(item, dict):
+            uid = str(item.get("id") or item.get("upload_id") or "").strip()
+        elif isinstance(item, str):
+            uid = item.strip()
+        if uid and uid not in seen:
+            seen.add(uid)
+            out.append(uid)
+    return out
+
+
+async def _load_chat_images_with_lookback(
+    db: Database,
+    settings: Settings,
+    *,
+    room_key: str,
+    trigger_message_id: int | None,
+    user_text: str,
+    user_attachments: list[Any] | None,
+    character_id: str | None = None,
+    visible_char_ids: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], bool, int | None]:
+    """Resolve up to 2 valid chat images, looking back up to 3 recent visible user messages within 3 minutes when needed."""
+    upload_ids = _extract_upload_ids_from_attachments(user_attachments)
+    lookback_used = False
+    lookback_msg_id: int | None = None
+
+    filter_char_ids: list[str] = []
+    seen_filter_ids: set[str] = set()
+    for raw_cid in ([character_id] if character_id else []) + list(visible_char_ids or []):
+        cleaned_cid = str(raw_cid or "").strip()
+        if cleaned_cid and cleaned_cid not in seen_filter_ids:
+            seen_filter_ids.add(cleaned_cid)
+            filter_char_ids.append(cleaned_cid)
+
+    if not upload_ids and needs_photo_lookback(user_text):
+        anchor_dt = datetime.now(timezone.utc)
+        if trigger_message_id is not None:
+            anchor_row = await db.fetchone(
+                "SELECT created_at FROM timeline_messages WHERE id = ?",
+                (trigger_message_id,),
+            )
+            if anchor_row is not None:
+                parsed_anchor = _parse_iso_utc(anchor_row["created_at"])
+                if parsed_anchor is not None:
+                    anchor_dt = parsed_anchor
+
+        conditions = [
+            "room_key = ?",
+            "sender_type = 'user'",
+            "recalled_at IS NULL",
+        ]
+        params: list[Any] = [room_key]
+        if trigger_message_id is not None:
+            conditions.append("id < ?")
+            params.append(int(trigger_message_id))
+        for cid in filter_char_ids:
+            conditions.append(
+                "EXISTS (SELECT 1 FROM json_each(visible_char_ids_json) WHERE value = ?)"
+            )
+            params.append(cid)
+        params.append(CHAT_LOOKBACK_MAX_MESSAGES)
+
+        recent_rows = await db.fetchall(
+            f"""
+            SELECT id, attachments_json, visible_char_ids_json, created_at
+            FROM timeline_messages
+            WHERE {" AND ".join(conditions)}
+            ORDER BY seq DESC, id DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+
+        for row in recent_rows:
+            if filter_char_ids:
+                row_vis = {str(v) for v in _parse_json_list(row["visible_char_ids_json"]) if v}
+                if not all(cid in row_vis for cid in filter_char_ids):
+                    logger.warning(
+                        "Skipping photo lookback candidate msg=%s failing visibility double-check (required=%s actual=%s)",
+                        row["id"],
+                        filter_char_ids,
+                        sorted(row_vis),
+                    )
+                    continue
+            msg_dt = _parse_iso_utc(row["created_at"])
+            if msg_dt is not None:
+                delta_s = (anchor_dt - msg_dt).total_seconds()
+                if delta_s > CHAT_LOOKBACK_WINDOW_SECONDS or delta_s < -10:
+                    logger.debug(
+                        "Skipping photo lookback candidate msg=%s (delta=%.1fs > %ds)",
+                        row["id"],
+                        delta_s,
+                        CHAT_LOOKBACK_WINDOW_SECONDS,
+                    )
+                    continue
+            atts = _parse_json_list(row["attachments_json"])
+            cand_ids = _extract_upload_ids_from_attachments(atts)
+            if cand_ids:
+                upload_ids = cand_ids
+                lookback_used = True
+                lookback_msg_id = int(row["id"])
+                logger.info(
+                    "Photo lookback hit: room_key=%s trigger_msg=%s filter_chars=%s -> lookback_msg=%s (%d attachment(s))",
+                    room_key,
+                    trigger_message_id,
+                    filter_char_ids,
+                    lookback_msg_id,
+                    len(cand_ids),
+                )
+                break
+
+    images: list[dict[str, Any]] = []
+    for uid in upload_ids:
+        if len(images) >= CHAT_MAX_IMAGES:
+            break
+        try:
+            path, mime = resolve_upload_file(settings, uid)
+            raw = path.read_bytes()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Skipping unreadable chat attachment upload_id=%r: %s", uid, exc)
+            continue
+        data_uri, meta = prepare_vision_data_uri(raw, mime, max_edge=VISION_MAX_EDGE_PX)
+        images.append(
+            {
+                "upload_id": uid,
+                "mime": mime,
+                "data_uri": data_uri,
+                "meta": meta,
+            }
+        )
+
+    return images, lookback_used, lookback_msg_id
+
+
+def resolve_chat_outfit_attribution(
+    room_key: str,
+    room_chars: list[dict[str, Any]],
+    user_text: str,
+) -> tuple[bool, list[str], str]:
+    """Determine (ambiguous, target_char_ids, reason) strictly following Plan B multi-char rules.
+
+    Rules:
+    - Single character in room OR phone private chat (``phone:*``) -> unambiguous, targets that character.
+    - Multi-character room:
+      * Explicit single named character (without group-gift phrase) -> unambiguous, targets that character.
+      * Explicit group-gift phrase (e.g. 你们俩/都给你们/每人一套/姐妹装/给你们买/送你们) without a choice
+        question (谁想穿/给谁穿/适合谁...) -> unambiguous, targets all characters in room.
+      * Explicit multiple named characters without a choice question -> unambiguous, targets named characters.
+      * Unaddressed and not a group-gift phrase (or asks who wants it) -> ``ambiguous=True`` (Plan B!).
+    """
+    char_ids = [str(c["id"]) for c in room_chars if c.get("id")]
+    if not char_ids:
+        return True, [], "no_characters"
+
+    if len(char_ids) == 1 or (room_key or "").startswith("phone:"):
+        return False, char_ids[:1] if (room_key or "").startswith("phone:") else list(char_ids), "single_character"
+
+    text = user_text or ""
+    text_lower = text.lower()
+
+    # Build unique matching tokens per character (full name, aliases, and unique 2-char Chinese given-name suffix)
+    raw_tokens_by_char: dict[str, set[str]] = {}
+    short_suffix_owners: dict[str, set[str]] = {}
+
+    for ch in room_chars:
+        cid = str(ch["id"])
+        name = str(ch.get("name") or "").strip()
+        aliases = ch.get("aliases") if isinstance(ch.get("aliases"), list) else []
+        tokens: set[str] = set()
+        if name:
+            tokens.add(name)
+            # For 3~4 char Chinese full names (e.g. 林知夏), allow last 2 chars (知夏) if unique in room
+            if len(name) in (3, 4) and all("\u4e00" <= c <= "\u9fff" for c in name):
+                suffix = name[-2:]
+                short_suffix_owners.setdefault(suffix, set()).add(cid)
+        for al in aliases:
+            cleaned = str(al or "").strip()
+            if len(cleaned) >= 2:
+                tokens.add(cleaned)
+        raw_tokens_by_char[cid] = tokens
+
+    for suffix, owners in short_suffix_owners.items():
+        if len(owners) == 1:
+            only_cid = next(iter(owners))
+            raw_tokens_by_char[only_cid].add(suffix)
+
+    named_char_ids: list[str] = []
+    for ch in room_chars:
+        cid = str(ch["id"])
+        matched = False
+        for tok in raw_tokens_by_char.get(cid, ()):
+            if tok.isascii():
+                if len(tok) >= 2 and re.search(rf"(?<![a-z0-9]){re.escape(tok.lower())}(?![a-z0-9])", text_lower):
+                    matched = True
+                    break
+            elif tok in text:
+                matched = True
+                break
+        if matched:
+            named_char_ids.append(cid)
+
+    has_group_gift = any(kw in text for kw in _GROUP_GIFT_KEYWORDS)
+    has_choice_question = any(kw in text for kw in _CHOICE_QUESTION_KEYWORDS)
+
+    if has_choice_question:
+        return True, [], "choice_question_ambiguous"
+
+    if len(named_char_ids) == 1 and not has_group_gift:
+        return False, named_char_ids, "explicit_single_named"
+
+    if has_group_gift and not has_choice_question:
+        return False, list(char_ids), "explicit_group_gift"
+
+    if len(named_char_ids) >= 2 and not has_choice_question:
+        return False, named_char_ids, "explicit_multi_named"
+
+    return True, [], "multi_char_unaddressed"
+
+
+def _validate_chat_outfit_payload(raw_content: str) -> dict[str, Any]:
+    parsed = _extract_json_object(raw_content)
+    if "changes" not in parsed and "gift" not in parsed:
+        raise ValueError("Chat outfit revision JSON missing both 'changes' and 'gift'")
+    return parsed
+
+
+async def _load_room_characters(db: Database, room_char_ids: list[str]) -> list[dict[str, Any]]:
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for cid in room_char_ids:
+        cleaned = str(cid or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            deduped.append(cleaned)
+    if not deduped:
+        return []
+
+    placeholders = ",".join("?" for _ in deduped)
+    rows = await db.fetchall(
+        f"SELECT id, name, aliases_json FROM characters WHERE id IN ({placeholders})",
+        tuple(deduped),
+    )
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        cid = str(row["id"])
+        by_id[cid] = {
+            "id": cid,
+            "name": str(row["name"] or cid),
+            "aliases": [str(a).strip() for a in _parse_json_list(row["aliases_json"]) if str(a).strip()],
+        }
+    return [by_id[cid] for cid in deduped if cid in by_id]
+
+
+async def process_chat_outfit_turn(
+    db: Database,
+    llm_client: Any,
+    settings: Settings,
+    ws_hub: Any,
+    *,
+    room_key: str,
+    room_char_ids: list[str],
+    trigger_message_id: int | None,
+    user_text: str,
+    user_attachments: list[Any] | None = None,
+    reply_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Post-turn wardrobe & outfit processor supporting vision lookback and Plan B gift confirmation."""
+    from app.world.schedule_service import _preview_llm_text
+
+    clean_room_chars = await _load_room_characters(db, room_char_ids)
+    clean_char_ids = [c["id"] for c in clean_room_chars]
+    char_name_map = {c["id"]: c["name"] for c in clean_room_chars}
+
+    if not clean_char_ids:
+        logger.debug("process_chat_outfit_turn skipped: no valid characters in room_key=%s", room_key)
+        return {
+            "processed": False,
+            "skipped_reason": "no_room_characters",
+            "changes": [],
+            "gifts": [],
+            "pending_gift": None,
+        }
+
+    normalized_replies: list[dict[str, str]] = []
+    for item in reply_items or []:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("character_id") or item.get("sender_id") or "").strip()
+        content = str(item.get("content") or item.get("text") or "").strip()
+        if content:
+            normalized_replies.append(
+                {
+                    "character_id": cid,
+                    "character_name": str(item.get("character_name") or char_name_map.get(cid, cid)),
+                    "content": content,
+                }
+            )
+    reply_texts = [r["content"] for r in normalized_replies]
+
+    raw_upload_ids = _extract_upload_ids_from_attachments(user_attachments)
+    has_direct_images = bool(raw_upload_ids)
+
+    matched, gate_reason = needs_outfit_processing(user_text or "", reply_texts, has_direct_images)
+    if not matched and needs_photo_lookback(user_text or ""):
+        matched = True
+        gate_reason = "photo_lookback_phrase"
+
+    if not matched:
+        logger.debug(
+            "process_chat_outfit_turn skipped by 0ms gate: room_key=%s trigger_msg=%s reason=%s",
+            room_key,
+            trigger_message_id,
+            gate_reason,
+        )
+        return {
+            "processed": False,
+            "skipped_reason": "gate_not_matched",
+            "gate_reason": gate_reason,
+            "changes": [],
+            "gifts": [],
+            "pending_gift": None,
+        }
+
+    if llm_client is None:
+        logger.warning("process_chat_outfit_turn skipped: llm_client is None (room_key=%s)", room_key)
+        return {
+            "processed": False,
+            "skipped_reason": "llm_client_unconfigured",
+            "gate_reason": gate_reason,
+            "changes": [],
+            "gifts": [],
+            "pending_gift": None,
+        }
+
+    ambiguous, target_char_ids, attribution_reason = resolve_chat_outfit_attribution(
+        room_key=room_key,
+        room_chars=clean_room_chars,
+        user_text=user_text or "",
+    )
+    lookback_visible_ids = list(target_char_ids) if target_char_ids else list(clean_char_ids)
+    effective_images, lookback_used, lookback_msg_id = await _load_chat_images_with_lookback(
+        db,
+        settings,
+        room_key=room_key,
+        trigger_message_id=trigger_message_id,
+        user_text=user_text or "",
+        user_attachments=user_attachments,
+        character_id=lookback_visible_ids[0] if len(lookback_visible_ids) == 1 else None,
+        visible_char_ids=lookback_visible_ids,
+    )
+    logger.info(
+        "process_chat_outfit_turn gate=%s room_key=%s chars=%s images=%d lookback=%s ambiguous=%s targets=%s (%s)",
+        gate_reason,
+        room_key,
+        clean_char_ids,
+        len(effective_images),
+        lookback_used,
+        ambiguous,
+        target_char_ids,
+        attribution_reason,
+    )
+
+    # Build per-character current outfit + compact wardrobe catalog context
+    char_context_blocks: list[str] = []
+    current_outfit_map: dict[str, dict[str, Any] | None] = {}
+    for ch in clean_room_chars:
+        cid = ch["id"]
+        cname = ch["name"]
+        cur_outfit = await get_current_outfit(db, cid)
+        current_outfit_map[cid] = cur_outfit
+        cur_line = format_outfit_one_line(cur_outfit) if cur_outfit else "暂无记录"
+        catalog = await build_compact_wardrobe_catalog(db, cid, limit=12)
+        char_context_blocks.append(
+            f"【角色 {cname} (character_id={cid})】\n"
+            f"- 当前穿着：{cur_line}\n"
+            f"- 衣橱目录：\n{catalog or '（空）'}"
+        )
+
+    reply_block = (
+        "\n".join(
+            f"- {r['character_name']}({r['character_id']}): {_clean_text(r['content'], 400)}"
+            for r in normalized_replies
+        )
+        if normalized_replies
+        else "（本轮暂无角色回复文本）"
+    )
+
+    system_prompt = (
+        "你是潮汐小镇的聊天穿搭与赠衣状态提取器。请结合本轮对话、角色回复以及附图（如有），"
+        "严格只输出一个合法 JSON 对象，不要附加任何解释或多余文字。\n"
+        "判断原则（防误报优先）：\n"
+        "1. `changes`（角色实际换装/增减配饰/服饰状态变化）：\n"
+        "   - 只有当本轮对话中角色**确实已经换装、穿脱外套/鞋袜、增减配饰或衣物状态发生明确变化**时才填写；"
+        "如果只是闲聊夸赞、讨论以后买什么、或询问意见而尚未更换，必须返回 `\"changes\": []`。\n"
+        "   - 若换上了该角色衣橱目录中已有条目，使用 `\"action\": \"wear_item\"` 并填写精确的 `wardrobe_item_id`。\n"
+        "   - 若是目录外的新穿搭或仅微调配饰/状态（如披外套、摘围巾、微湿），使用 `\"action\": \"custom_change\"`。\n"
+        "2. `gift`（用户赠送/购入新衣物入库）：\n"
+        "   - 只有当用户明确给角色送衣/买衣/展示打算收入角色衣橱的**真实服饰或服饰配饰**时，才将 `is_clothing_gift` 设为 true。\n"
+        "   - 若附图是风景、食物、宠物、聊天截图、表情包等非服饰图片，或用户并非赠衣，必须将 `is_clothing_gift` 设为 false！\n"
+        "   - 若有附图且确为赠衣，提取服饰本身信息并**忽略截图黑边、状态栏、电商文字水印、衣架、背景与模特脸/发型**。\n"
+        "   - `wear_immediately`: 仅当用户明确要求立刻试穿/换上，或角色回复已明确表示当下换上时才为 true。\n"
+        "   - `recipient_char_ids`: 只能取自在场 character_id 列表。\n"
+        "严格 JSON 输出格式：\n"
+        "{\n"
+        '  "changes": [\n'
+        "    {\n"
+        '      "character_id": "角色ID",\n'
+        '      "action": "wear_item" | "custom_change",\n'
+        '      "wardrobe_item_id": "衣橱条目ID或null",\n'
+        '      "name": "服饰名",\n'
+        '      "category": "outdoor|homewear|sleepwear|formal|special|accessory",\n'
+        '      "description": "中文穿着描写",\n'
+        '      "visual_tags": "english clothing tags",\n'
+        '      "accessories_text": "配饰补充",\n'
+        '      "state_note": "服饰状态补充"\n'
+        "    }\n"
+        "  ],\n"
+        '  "gift": {\n'
+        '    "is_clothing_gift": false,\n'
+        '    "name": "",\n'
+        '    "category": "outdoor",\n'
+        '    "description": "",\n'
+        '    "visual_tags": "",\n'
+        '    "seasons": [],\n'
+        '    "weather_tags": [],\n'
+        '    "wear_immediately": false,\n'
+        '    "recipient_char_ids": []\n'
+        "  }\n"
+        "}"
+    )
+
+    photo_note = ""
+    if effective_images:
+        if lookback_used:
+            photo_note = f"（附带用户 3 分钟内刚发的 {len(effective_images)} 张关联图片，供识别是否为服饰赠衣）"
+        else:
+            photo_note = f"（附带本条消息的 {len(effective_images)} 张图片）"
+
+    user_prompt_text = (
+        f"房间标识：{room_key}\n"
+        f"在场角色列表：{', '.join(f'{c['name']}({c['id']})' for c in clean_room_chars)}\n\n"
+        + "\n\n".join(char_context_blocks)
+        + f"\n\n【本轮用户发言】{photo_note}\n{_clean_text(user_text or '（无文本，仅发送图片）', 800)}\n\n"
+        + f"【本轮角色回复】\n{reply_block}\n\n"
+        + "请严格按规范提取 changes 与 gift，输出纯 JSON。"
+    )
+
+    manifest = {
+        "task": "wardrobe_chat_outfit_turn",
+        "room_key": room_key,
+        "room_char_ids": clean_char_ids,
+        "trigger_message_id": trigger_message_id,
+        "gate_reason": gate_reason,
+        "image_count": len(effective_images),
+        "photo_lookback_used": lookback_used,
+        "photo_lookback_msg_id": lookback_msg_id,
+        "ambiguous": ambiguous,
+        "attribution_reason": attribution_reason,
+    }
+
+    parsed: dict[str, Any] | None = None
+    trace_id: str | None = None
+    route_used = "schedule_revisor"
+    raw_text_for_log = ""
+
+    try:
+        if effective_images:
+            content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_prompt_text}]
+            for img in effective_images:
+                content_parts.append({"type": "image_url", "image_url": {"url": img["data_uri"]}})
+            llm_res, parsed, route_used = await _complete_with_vision_fallback(
+                llm_client,
+                system_prompt=system_prompt,
+                messages=[{"role": "user", "content": content_parts}],
+                manifest=manifest,
+                character_id=clean_char_ids[0] if len(clean_char_ids) == 1 else None,
+                validator=_validate_chat_outfit_payload,
+            )
+            trace_id = getattr(llm_res, "trace_id", None)
+        else:
+            manifest["purpose"] = "schedule_revisor"
+            llm_res = await llm_client.complete(
+                purpose="schedule_revisor",
+                system_prompt=system_prompt,
+                messages=[{"role": "user", "content": user_prompt_text}],
+                manifest=manifest,
+                character_id=clean_char_ids[0] if len(clean_char_ids) == 1 else None,
+            )
+            trace_id = getattr(llm_res, "trace_id", None)
+            raw_text_for_log = str(getattr(llm_res, "content", "") or "")
+            parsed = _validate_chat_outfit_payload(raw_text_for_log)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "process_chat_outfit_turn LLM extraction failed (room_key=%s trigger_msg=%s preview=%r): %s",
+            room_key,
+            trigger_message_id,
+            _preview_llm_text(raw_text_for_log, 120),
+            exc,
+        )
+        return {
+            "processed": False,
+            "skipped_reason": "llm_failed",
+            "error": str(exc),
+            "gate_reason": gate_reason,
+            "photo_lookback_used": lookback_used,
+            "ambiguous": ambiguous,
+            "changes": [],
+            "gifts": [],
+            "pending_gift": None,
+        }
+
+    primary_upload_id = effective_images[0]["upload_id"] if effective_images else None
+    created_gifts: list[dict[str, Any]] = []
+    pending_gift_result: dict[str, Any] | None = None
+    applied_changes: list[dict[str, Any]] = []
+    gifted_and_worn_char_ids: set[str] = set()
+
+    # ---- Step A: Gift handling (strict Plan B split + idempotency) ----
+    raw_gift = parsed.get("gift")
+    if isinstance(raw_gift, dict) and _parse_bool(raw_gift.get("is_clothing_gift"), False):
+        gift_name = _clean_text(raw_gift.get("name"), 32)
+        gift_desc = _clean_text(raw_gift.get("description"), 300)
+        if not gift_name and gift_desc:
+            gift_name = _clean_text(gift_desc, 16)
+        if not gift_desc and gift_name:
+            gift_desc = gift_name
+
+        if not gift_name and not gift_desc:
+            logger.info("Ignoring empty clothing gift payload (room_key=%s msg=%s)", room_key, trigger_message_id)
+        else:
+            gift_category = _normalize_category(raw_gift.get("category"), default="outdoor")
+            gift_visual_tags = _normalize_visual_tags(raw_gift.get("visual_tags"), max_chars=300)
+            gift_seasons = _normalize_seasons(raw_gift.get("seasons"))
+            gift_weather_tags = _normalize_weather_tags(raw_gift.get("weather_tags"))
+            wear_immediately = _parse_bool(raw_gift.get("wear_immediately"), False)
+
+            if ambiguous:
+                # Plan B: NEVER auto-write to any character's wardrobe; create persistent pending gift!
+                existing_pending = None
+                if trigger_message_id is not None:
+                    existing_pending = await db.fetchone(
+                        """
+                        SELECT id FROM wardrobe_pending_gifts
+                        WHERE room_key = ? AND trigger_message_id = ?
+                          AND COALESCE(source_upload_id, '') = COALESCE(?, '')
+                        LIMIT 1
+                        """,
+                        (room_key, int(trigger_message_id), primary_upload_id),
+                    )
+                if existing_pending is not None:
+                    logger.info(
+                        "Skipping duplicate pending gift creation (room_key=%s msg=%s existing_id=%s)",
+                        room_key,
+                        trigger_message_id,
+                        existing_pending["id"],
+                    )
+                else:
+                    copied_asset = (
+                        copy_chat_upload_to_wardrobe(settings, primary_upload_id)
+                        if primary_upload_id
+                        else None
+                    )
+                    gift_item_payload = {
+                        "name": gift_name,
+                        "category": gift_category,
+                        "description": gift_desc,
+                        "visual_tags": gift_visual_tags,
+                        "seasons": gift_seasons,
+                        "weather_tags": gift_weather_tags,
+                    }
+                    pending_gift_result = await create_pending_gift(
+                        db,
+                        room_key=room_key,
+                        trigger_message_id=int(trigger_message_id or 0),
+                        source_upload_id=primary_upload_id,
+                        image_asset_id=copied_asset["asset_id"] if copied_asset else None,
+                        image_etag=copied_asset["etag"] if copied_asset else None,
+                        item=gift_item_payload,
+                        candidate_char_ids=clean_char_ids,
+                        wear_immediately=wear_immediately,
+                    )
+                    await _broadcast_ws(
+                        ws_hub,
+                        "wardrobe.gift_pending",
+                        {**pending_gift_result, "data": dict(pending_gift_result)},
+                    )
+                    logger.info(
+                        "Plan B pending gift created & broadcast: id=%s room_key=%s candidates=%s",
+                        pending_gift_result.get("id"),
+                        room_key,
+                        clean_char_ids,
+                    )
+            else:
+                # Explicit recipient(s): constrain LLM recipient_char_ids strictly inside target_char_ids
+                allowed_targets = set(target_char_ids)
+                llm_recipients_raw = raw_gift.get("recipient_char_ids")
+                llm_recipients = [
+                    str(x).strip()
+                    for x in (llm_recipients_raw if isinstance(llm_recipients_raw, list) else [])
+                    if str(x).strip() in allowed_targets
+                ]
+                final_recipients = (
+                    list(dict.fromkeys(llm_recipients))
+                    if (llm_recipients and attribution_reason == "explicit_multi_named")
+                    else list(target_char_ids)
+                )
+
+                for cid in final_recipients:
+                    # Idempotency check against duplicate (trigger_message_id, character_id, name)
+                    if trigger_message_id is not None:
+                        dup_row = await db.fetchone(
+                            """
+                            SELECT id FROM wardrobe_items
+                            WHERE character_id = ? AND source = 'gift'
+                              AND source_message_id = ? AND name = ?
+                            LIMIT 1
+                            """,
+                            (cid, int(trigger_message_id), gift_name),
+                        )
+                        if dup_row is not None:
+                            logger.info(
+                                "Skipping duplicate gift item for char=%s msg=%s name=%r (existing=%s)",
+                                cid,
+                                trigger_message_id,
+                                gift_name,
+                                dup_row["id"],
+                            )
+                            continue
+
+                    # Independent image copy per recipient so deleting one never affects another
+                    copied_asset = (
+                        copy_chat_upload_to_wardrobe(settings, primary_upload_id)
+                        if primary_upload_id
+                        else None
+                    )
+                    created_item = await create_wardrobe_item(
+                        db,
+                        cid,
+                        name=gift_name,
+                        description=gift_desc,
+                        category=gift_category,
+                        visual_tags=gift_visual_tags,
+                        seasons=gift_seasons,
+                        weather_tags=gift_weather_tags,
+                        image_asset_id=copied_asset["asset_id"] if copied_asset else None,
+                        image_etag=copied_asset["etag"] if copied_asset else None,
+                        source="gift",
+                        source_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
+                    )
+
+                    worn_now = False
+                    if wear_immediately:
+                        wear_res = await wear_outfit(
+                            db,
+                            cid,
+                            wardrobe_item_id=created_item["id"],
+                            source="chat_gift",
+                            trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
+                        )
+                        cur_outfit, _log = _unpack_wear_result(wear_res)
+                        worn_now = True
+                        gifted_and_worn_char_ids.add(cid)
+                        outfit_evt = {
+                            "character_id": cid,
+                            "current_outfit": cur_outfit,
+                            "room_key": room_key,
+                            "source": "chat_gift",
+                        }
+                        await _broadcast_ws(ws_hub, "outfit.updated", {**outfit_evt, "data": dict(outfit_evt)})
+
+                    gift_evt = {
+                        "action": "gift_added",
+                        "undo_item_id": created_item["id"],
+                        "item_id": created_item["id"],
+                        "character_id": cid,
+                        "character_name": char_name_map.get(cid, cid),
+                        "item_name": created_item["name"],
+                        "worn_now": worn_now,
+                        "room_key": room_key,
+                        "item": created_item,
+                    }
+                    await _broadcast_ws(ws_hub, "wardrobe.updated", {**gift_evt, "data": dict(gift_evt)})
+                    created_gifts.append(
+                        {
+                            "character_id": cid,
+                            "item_id": created_item["id"],
+                            "item_name": created_item["name"],
+                            "worn_now": worn_now,
+                        }
+                    )
+
+    # ---- Step B: Outfit change handling (only for unambiguously addressed characters) ----
+    raw_changes = parsed.get("changes")
+    if isinstance(raw_changes, list) and raw_changes:
+        if ambiguous:
+            logger.info(
+                "Skipped %d chat outfit change(s) due to ambiguous multi-char attribution (room_key=%s)",
+                len(raw_changes),
+                room_key,
+            )
+        else:
+            allowed_change_chars = set(target_char_ids)
+            for chg in raw_changes:
+                if not isinstance(chg, dict):
+                    continue
+                cid = str(chg.get("character_id") or "").strip()
+                if cid not in allowed_change_chars:
+                    logger.info(
+                        "Skipped chat outfit change for unaddressed char=%r (allowed=%s room_key=%s)",
+                        cid,
+                        sorted(allowed_change_chars),
+                        room_key,
+                    )
+                    continue
+                if cid in gifted_and_worn_char_ids:
+                    logger.debug(
+                        "Skipped redundant chat outfit change for char=%s already worn via gift",
+                        cid,
+                    )
+                    continue
+
+                action = str(chg.get("action") or "").strip()
+                acc_text = _clean_text(chg.get("accessories_text"), 160)
+                state_note = _clean_text(chg.get("state_note"), 160)
+
+                if action == "wear_item":
+                    wid = str(chg.get("wardrobe_item_id") or "").strip() or None
+                    item_rec = await get_wardrobe_item(db, wid) if wid else None
+                    if item_rec is not None and item_rec.get("character_id") == cid:
+                        wear_res = await wear_outfit(
+                            db,
+                            cid,
+                            wardrobe_item_id=wid,
+                            accessories_text=acc_text,
+                            state_note=state_note,
+                            source="chat_change",
+                            trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
+                        )
+                    else:
+                        logger.warning(
+                            "wear_item referenced invalid/foreign wardrobe_item_id=%r for char=%s; trying custom_change fallback",
+                            wid,
+                            cid,
+                        )
+                        fallback_name = _clean_text(chg.get("name"), 32)
+                        fallback_desc = _clean_text(chg.get("description"), 300)
+                        if not fallback_name and not fallback_desc:
+                            continue
+                        wear_res = await wear_outfit(
+                            db,
+                            cid,
+                            name=fallback_name,
+                            category=_normalize_category(chg.get("category"), default="outdoor"),
+                            description=fallback_desc or fallback_name,
+                            visual_tags=_normalize_visual_tags(chg.get("visual_tags"), max_chars=300),
+                            accessories_text=acc_text,
+                            state_note=state_note,
+                            source="chat_change",
+                            trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
+                        )
+                elif action == "custom_change":
+                    chg_name = _clean_text(chg.get("name"), 32)
+                    chg_desc = _clean_text(chg.get("description"), 300)
+                    chg_vtags = _normalize_visual_tags(chg.get("visual_tags"), max_chars=300)
+                    if not any((chg_name, chg_desc, acc_text, state_note)):
+                        logger.debug("Skipped empty custom_change for char=%s", cid)
+                        continue
+
+                    base = current_outfit_map.get(cid) or {}
+                    # If only accessories/state changed (no new garment description), preserve base outfit
+                    keep_base = bool(base) and not chg_desc and (not chg_name or chg_name == base.get("name"))
+                    wear_res = await wear_outfit(
+                        db,
+                        cid,
+                        wardrobe_item_id=base.get("wardrobe_item_id") if keep_base else None,
+                        name=chg_name or str(base.get("name") or ""),
+                        category=_normalize_category(
+                            chg.get("category") or (base.get("category") if keep_base else None),
+                            default="outdoor",
+                        ),
+                        description=chg_desc or str(base.get("description") or chg_name),
+                        visual_tags=chg_vtags or (str(base.get("visual_tags") or "") if keep_base else ""),
+                        accessories_text=acc_text,
+                        state_note=state_note,
+                        image_asset_id=base.get("image_asset_id") if keep_base else None,
+                        image_etag=base.get("image_etag") if keep_base else None,
+                        source="chat_change",
+                        trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
+                    )
+                else:
+                    logger.warning("Ignored unknown outfit change action=%r for char=%s", action, cid)
+                    continue
+
+                cur_outfit, _log = _unpack_wear_result(wear_res)
+                current_outfit_map[cid] = cur_outfit
+                outfit_evt = {
+                    "character_id": cid,
+                    "current_outfit": cur_outfit,
+                    "room_key": room_key,
+                    "source": "chat_change",
+                }
+                await _broadcast_ws(ws_hub, "outfit.updated", {**outfit_evt, "data": dict(outfit_evt)})
+                applied_changes.append(
+                    {
+                        "character_id": cid,
+                        "action": action,
+                        "current_outfit": cur_outfit,
+                    }
+                )
+
+    return {
+        "processed": True,
+        "gate_reason": gate_reason,
+        "route_used": route_used,
+        "photo_lookback_used": lookback_used,
+        "image_count": len(effective_images),
+        "ambiguous": ambiguous,
+        "attribution_reason": attribution_reason,
+        "target_char_ids": target_char_ids,
+        "changes": applied_changes,
+        "gifts": created_gifts,
+        "pending_gift": pending_gift_result,
+        "trace_id": trace_id,
+    }

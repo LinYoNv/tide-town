@@ -1,0 +1,476 @@
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  Calendar,
+  DoorOpen,
+  Download,
+  Edit3,
+  Image as ImageIcon,
+  Loader2,
+  MapPin,
+  MessageCircle,
+  MoreHorizontal,
+  Trash2,
+} from 'lucide-react';
+import { StorybookAvatar } from '../StorybookAvatar';
+import { buildApiUrl } from '../../lib/api';
+import type { Character } from '../../lib/types';
+
+export interface CharacterHeroPreviewPayload {
+  src: string;
+  alt?: string;
+  caption?: string;
+}
+
+export interface CharacterHeroCardProps {
+  character: Character;
+  onOpenRefDrawer: () => void;
+  onEdit: () => void;
+  onExport: () => void | Promise<void>;
+  onDelete: () => void | Promise<void>;
+  onPreviewImage?: (payload: CharacterHeroPreviewPayload) => void;
+  exporting?: boolean;
+  deleting?: boolean;
+}
+
+const FOCUS_RING_CLS =
+  'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
+
+/**
+ * Compact, deduplicated storybook character hero card (~170-195px on 390px mobile).
+ * - Left: vertical portrait (or dashed storybook placeholder + StorybookAvatar) with a frosted "管理参考图" badge
+ * - Right: identity, status cues, compact Edit + overflow menu (Export / Danger Delete), short bio, clickable location + activity
+ * - One-handed quick actions: 发消息 / 去房间 / 看日程
+ */
+export function CharacterHeroCard({
+  character,
+  onOpenRefDrawer,
+  onEdit,
+  onExport,
+  onDelete,
+  onPreviewImage,
+  exporting = false,
+  deleting = false,
+}: CharacterHeroCardProps) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [focusFirstMenuItem, setFocusFirstMenuItem] = useState(false);
+
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const menuListRef = useRef<HTMLDivElement | null>(null);
+
+  const moreBtnId = useId();
+  const moreMenuId = useId();
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [character.ref_image_url, character.id]);
+
+  useEffect(() => {
+    setMoreMenuOpen(false);
+    setFocusFirstMenuItem(false);
+  }, [character.id]);
+
+  // Focus first enabled item when opened via keyboard
+  useEffect(() => {
+    if (!moreMenuOpen || !focusFirstMenuItem) return;
+    const firstItem = menuListRef.current?.querySelector<HTMLButtonElement>(
+      '[role="menuitem"]:not([disabled])',
+    );
+    firstItem?.focus();
+    setFocusFirstMenuItem(false);
+  }, [moreMenuOpen, focusFirstMenuItem]);
+
+  // Close overflow menu on outside pointerdown, focus leaving the menu system, or Escape
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!menuContainerRef.current?.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+
+    const handleFocusIn = (event: FocusEvent) => {
+      if (!menuContainerRef.current?.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMoreMenuOpen(false);
+        moreBtnRef.current?.focus();
+      }
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('focusin', handleFocusIn);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('focusin', handleFocusIn);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [moreMenuOpen]);
+
+  const handleMoreBtnKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!moreMenuOpen) {
+        setFocusFirstMenuItem(true);
+        setMoreMenuOpen(true);
+      } else {
+        const items = Array.from(
+          menuListRef.current?.querySelectorAll<HTMLButtonElement>(
+            '[role="menuitem"]:not([disabled])',
+          ) ?? [],
+        );
+        if (items.length > 0) {
+          const target = event.key === 'ArrowUp' ? items[items.length - 1] : items[0];
+          target?.focus();
+        }
+      }
+    }
+  };
+
+  const handleMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const items = Array.from(
+      menuListRef.current?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled])',
+      ) ?? [],
+    );
+    if (items.length === 0) return;
+
+    event.preventDefault();
+    const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    let nextIdx = 0;
+    if (event.key === 'Home') {
+      nextIdx = 0;
+    } else if (event.key === 'End') {
+      nextIdx = items.length - 1;
+    } else if (event.key === 'ArrowDown') {
+      nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+    } else {
+      nextIdx = currentIdx <= 0 ? items.length - 1 : currentIdx - 1;
+    }
+    items[nextIdx]?.focus();
+  };
+
+  const refImageSrc = character.ref_image_url ? buildApiUrl(character.ref_image_url) : null;
+  const showRefImage = Boolean(refImageSrc) && !imgFailed;
+  const isAsleep = character.sleep_state === 'asleep';
+  const isDrowsy = character.sleep_state === 'drowsy';
+  const moodWhisper = character.mood_whisper?.trim() || '';
+  const aliasesLabel = character.aliases?.length ? character.aliases.join(' / ') : '';
+  const shortBio = character.short_bio?.trim() || '';
+  const activityText = character.activity_text?.trim() || '';
+  const locationLabel =
+    [character.place_name, character.room_name].filter(Boolean).join(' · ') ||
+    (character.room_id ? '当前房间' : '小镇 · 未分配房间');
+  const appearanceTags = character.appearance_tags?.trim() || '';
+
+  const handlePreviewPortrait = () => {
+    if (!refImageSrc || !onPreviewImage) return;
+    onPreviewImage({
+      src: refImageSrc,
+      alt: `${character.name} 角色立绘`,
+      caption: appearanceTags ? `${character.name} · ${appearanceTags}` : `${character.name} 角色立绘`,
+    });
+  };
+
+  return (
+    <section
+      data-testid={`character-card-${character.id}`}
+      className={`bg-[#FFFDFA] border border-[#E8E0D5] rounded-3xl p-3 sm:p-4 shadow-[0_2px_14px_rgba(44,37,32,0.04)] ${
+        character.enabled ? '' : 'opacity-85'
+      }`}
+    >
+      <div className="grid grid-cols-[84px_minmax(0,1fr)] sm:grid-cols-[112px_minmax(0,1fr)] gap-x-3 sm:gap-x-4 gap-y-2.5 items-start">
+        {/* Left Column: Vertical Portrait / Warm Dashed Placeholder + Frosted Manage Pill */}
+        <div className="relative sm:row-span-2 w-[84px] h-[112px] sm:w-[112px] sm:h-[148px] shrink-0 rounded-2xl">
+          {showRefImage && refImageSrc ? (
+            <button
+              type="button"
+              onClick={handlePreviewPortrait}
+              disabled={!onPreviewImage}
+              aria-label={`查看「${character.name}」角色立绘大图`}
+              className={`group relative block w-full h-full rounded-2xl overflow-hidden border border-[#E2D6C5] bg-[#F2ECE3] shadow-2xs ${
+                onPreviewImage ? 'cursor-zoom-in' : 'cursor-default'
+              } ${FOCUS_RING_CLS}`}
+            >
+              <img
+                src={refImageSrc}
+                alt={`${character.name} 角色立绘`}
+                decoding="async"
+                onError={() => setImgFailed(true)}
+                className="w-full h-full object-cover object-top motion-safe:group-hover:scale-105 motion-safe:transition-transform motion-safe:duration-200"
+              />
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-[#2C2520]/45 via-[#2C2520]/15 to-transparent"
+              />
+            </button>
+          ) : (
+            <div className="w-full h-full rounded-2xl border-2 border-dashed border-[#DFD2C0] bg-[#FAF7F2] flex items-center justify-center pb-5">
+              <StorybookAvatar char={character} size={44} showMoodDot={false} />
+            </div>
+          )}
+
+          <button
+            type="button"
+            data-testid="character-ref-manage-btn"
+            onClick={onOpenRefDrawer}
+            className={`absolute bottom-1.5 left-1/2 -translate-x-1/2 z-10 inline-flex items-center justify-center gap-1 max-w-[calc(100%-8px)] min-h-6 px-1.5 sm:px-2.5 py-0.5 rounded-full bg-[#FFFDFA]/90 hover:bg-[#FFFDFA] backdrop-blur-md border border-[#E6DACB] text-[10px] font-semibold text-[#3E352E] hover:text-[#B35B3D] shadow-xs whitespace-nowrap cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+          >
+            <ImageIcon
+              className="w-2.5 h-2.5 text-[#C86D4E] shrink-0 hidden sm:inline"
+              aria-hidden="true"
+            />
+            <span>管理参考图</span>
+          </button>
+        </div>
+
+        {/* Right Column Top: Identity, Status Indicators, Compact Actions, Bio, Location & Activity */}
+        <div className="min-w-0 space-y-1.5">
+          {/* Header Row */}
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 flex-1 pt-0.5">
+              <h2 className="text-[15px] sm:text-lg font-bold text-[#2C2520] leading-snug break-words [text-wrap:balance]">
+                {character.name}
+              </h2>
+
+              {aliasesLabel && (
+                <span
+                  title={`别名：${aliasesLabel}`}
+                  className="text-[11px] text-[#8C7F74] truncate max-w-[96px] sm:max-w-[180px]"
+                >
+                  {aliasesLabel}
+                </span>
+              )}
+
+              {isAsleep && showRefImage && (
+                <span
+                  title="熟睡中"
+                  className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#233348] text-[#FFD982] text-[10px] font-bold leading-none shrink-0"
+                >
+                  zZ
+                </span>
+              )}
+
+              {isDrowsy && (
+                <span
+                  title="有些犯困"
+                  className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#EEF1F7] border border-[#D5DDE9] text-[#4A5D7A] text-[10px] font-medium leading-none shrink-0"
+                >
+                  犯困
+                </span>
+              )}
+
+              {moodWhisper && (
+                <span
+                  title={moodWhisper}
+                  className="inline-flex items-center gap-1 rounded-full sm:px-2 sm:py-0.5 sm:bg-[#FFF4EC] sm:border sm:border-[#F3D8CC] text-[10px] font-medium text-[#A45035] max-w-[160px] shrink-0"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="w-2.5 h-2.5 sm:w-2 sm:h-2 rounded-full bg-[#E08A5E] ring-2 ring-[#FCEEE8] sm:ring-0 shrink-0"
+                  />
+                  <span className="hidden sm:inline truncate">{moodWhisper}</span>
+                  <span className="visually-hidden">心情：{moodWhisper}</span>
+                </span>
+              )}
+
+              {!character.enabled && (
+                <span className="px-1.5 py-0.5 rounded-md bg-[#EFE9DF] text-[#7D7066] text-[10px] font-medium leading-tight shrink-0">
+                  已停用
+                </span>
+              )}
+            </div>
+
+            {/* Compact Top-Right Action Controls: Edit + Overflow Menu */}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                data-testid="character-edit-btn"
+                onClick={onEdit}
+                aria-label={`编辑「${character.name}」人设与资料`}
+                className={`inline-flex items-center justify-center gap-1 min-w-8 min-h-8 px-2 sm:px-2.5 rounded-xl bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#E8E0D5] hover:border-[#E2BFA9] text-xs font-medium text-[#534A43] hover:text-[#B35B3D] cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+              >
+                <Edit3 className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">编辑</span>
+              </button>
+
+              <div ref={menuContainerRef} className="relative">
+                <button
+                  ref={moreBtnRef}
+                  id={moreBtnId}
+                  type="button"
+                  data-testid="character-more-btn"
+                  aria-haspopup="menu"
+                  aria-expanded={moreMenuOpen}
+                  aria-controls={moreMenuOpen ? moreMenuId : undefined}
+                  aria-label="更多角色操作"
+                  onClick={(event) => {
+                    const willOpen = !moreMenuOpen;
+                    if (willOpen && event.detail === 0) {
+                      setFocusFirstMenuItem(true);
+                    }
+                    setMoreMenuOpen(willOpen);
+                  }}
+                  onKeyDown={handleMoreBtnKeyDown}
+                  className={`inline-flex items-center justify-center min-w-8 min-h-8 p-1.5 rounded-xl border cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS} ${
+                    moreMenuOpen
+                      ? 'bg-[#FCEEE8] border-[#E2BFA9] text-[#B35B3D]'
+                      : 'bg-[#FAF7F2] hover:bg-[#F3ECE1] border-[#E8E0D5] text-[#6E6259] hover:text-[#2C2520]'
+                  }`}
+                >
+                  <MoreHorizontal className="w-4 h-4" aria-hidden="true" />
+                </button>
+
+                {moreMenuOpen && (
+                  <div
+                    ref={menuListRef}
+                    id={moreMenuId}
+                    role="menu"
+                    aria-labelledby={moreBtnId}
+                    onKeyDown={handleMenuKeyDown}
+                    className="absolute right-0 top-full mt-1.5 z-30 min-w-[152px] rounded-2xl bg-[#FFFDFA] border border-[#E6DACB] shadow-[0_10px_28px_rgba(44,37,32,0.14)] p-1.5"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="character-export-btn"
+                      disabled={exporting}
+                      aria-busy={exporting || undefined}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        void onExport();
+                      }}
+                      className={`w-full flex items-center gap-2 min-h-9 px-2.5 py-1.5 rounded-xl text-xs font-medium text-[#3E352E] hover:bg-[#FAF5EC] disabled:opacity-50 text-left whitespace-nowrap cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+                    >
+                      {exporting ? (
+                        <Loader2
+                          className="w-3.5 h-3.5 motion-safe:animate-spin text-[#5E836D] shrink-0"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Download className="w-3.5 h-3.5 text-[#5E836D] shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{exporting ? '导出中…' : '导出角色卡'}</span>
+                    </button>
+
+                    <hr aria-hidden="true" className="my-1 border-[#EFE8DC]" />
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="character-delete-btn"
+                      disabled={deleting}
+                      aria-busy={deleting || undefined}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        void onDelete();
+                      }}
+                      className={`w-full flex items-center gap-2 min-h-9 px-2.5 py-1.5 rounded-xl text-xs font-medium text-[#A63530] hover:bg-[#FDF0EF] disabled:opacity-50 text-left whitespace-nowrap cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+                    >
+                      {deleting ? (
+                        <Loader2
+                          className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{deleting ? '删除中…' : '删除角色'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Short Bio (max 2 lines) */}
+          {shortBio && (
+            <p className="text-xs sm:text-[13px] text-[#5C5148] leading-snug line-clamp-2 break-words [text-wrap:pretty]">
+              {shortBio}
+            </p>
+          )}
+
+          {/* Location Link Pill + Live Activity (Single Compact Row) */}
+          <div className="flex items-center gap-1.5 text-[11px] min-w-0">
+            {character.room_id ? (
+              <Link
+                to={`/room/${encodeURIComponent(character.room_id)}`}
+                data-testid="character-location-link"
+                title={locationLabel}
+                className={`inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded-full bg-[#EEF4F0] hover:bg-[#E1EDE5] border border-[#CFE3D6] text-[#3B6952] font-medium shrink-0 min-w-0 motion-safe:transition-colors ${FOCUS_RING_CLS} ${
+                  activityText ? 'max-w-[62%] sm:max-w-[55%]' : 'max-w-full'
+                }`}
+              >
+                <MapPin className="w-3 h-3 text-[#5E836D] shrink-0" aria-hidden="true" />
+                <span className="truncate">{locationLabel}</span>
+              </Link>
+            ) : (
+              <span
+                title={locationLabel}
+                className={`inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded-full bg-[#F4EFE6] border border-[#E6DDD0] text-[#7D7066] shrink-0 min-w-0 ${
+                  activityText ? 'max-w-[62%] sm:max-w-[55%]' : 'max-w-full'
+                }`}
+              >
+                <MapPin className="w-3 h-3 text-[#9C8F84] shrink-0" aria-hidden="true" />
+                <span className="truncate">{locationLabel}</span>
+              </span>
+            )}
+
+            {activityText && (
+              <span
+                title={activityText}
+                className="text-[#7D7066] truncate min-w-0 flex-1"
+              >
+                {activityText}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* One-Handed Quick Action Bar (full width on mobile, right column on sm+) */}
+        <div className="col-span-2 sm:col-span-1 sm:col-start-2 flex flex-wrap items-center gap-2">
+          <Link
+            to={`/phone/${encodeURIComponent(character.id)}`}
+            data-testid="character-quick-message-link"
+            className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-9 px-3 sm:px-3.5 py-1.5 rounded-full bg-[#FCEEE8] hover:bg-[#F7DFD3] border border-[#EBC5B3] text-xs font-semibold text-[#B35B3D] whitespace-nowrap motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+          >
+            <MessageCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>发消息</span>
+          </Link>
+
+          {character.room_id && (
+            <Link
+              to={`/room/${encodeURIComponent(character.room_id)}`}
+              data-testid="character-quick-room-link"
+              className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-9 px-3 sm:px-3.5 py-1.5 rounded-full bg-[#EEF4F0] hover:bg-[#E1EDE5] border border-[#CFE3D6] text-xs font-semibold text-[#3B6952] whitespace-nowrap motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+            >
+              <DoorOpen className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>去房间</span>
+            </Link>
+          )}
+
+          <Link
+            to={`/schedule?char=${encodeURIComponent(character.id)}`}
+            data-testid="character-quick-schedule-link"
+            className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-9 px-3 sm:px-3.5 py-1.5 rounded-full bg-[#FAF7F2] hover:bg-[#F1EAE0] border border-[#E5DACB] text-xs font-semibold text-[#534A43] whitespace-nowrap motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+          >
+            <Calendar className="w-3.5 h-3.5 text-[#8C6D58] shrink-0" aria-hidden="true" />
+            <span>看日程</span>
+          </Link>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export default CharacterHeroCard;

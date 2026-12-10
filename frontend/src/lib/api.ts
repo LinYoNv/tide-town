@@ -1,0 +1,4102 @@
+import { DEFAULT_NATIVE_API_BASE } from './serverPresets';
+import type {
+  ActiveChatDraft,
+  ActiveChatGenerationsResponse,
+  ApiErrorBody,
+  AuthMeResponse,
+  BackgroundTickResult,
+  Character,
+  CharacterCoreCard,
+  CharacterDefaultRoutine,
+  CharacterExportBundle,
+  CharacterRefImageOptions,
+  CharacterTransit,
+  CharacterTtsConfig,
+  CharacterUpsertPayload,
+  CharReferenceStatusFields,
+  ChatAttachment,
+  ChatSearchResultItem,
+  CoreCardUpsertPayload,
+  CurrentOutfit,
+  FloorItemInput,
+  FloorplanAssetResponse,
+  GenerateCharacterRefImagePayload,
+  GenerateCharacterRefImageResponse,
+  GenerateMessageImageResponse,
+  HolidayOverrideValue,
+  ImportantDateItem,
+  LlmCallTrace,
+  LoginRequest,
+  LoginResponse,
+  MapAssetRole,
+  MapAssetUploadResponse,
+  MapBgMode,
+  MapCharacterBrief,
+  MapConfig,
+  MemoirBackstageItem,
+  MemoirBookmarkItem,
+  MemoirDayGroup,
+  MemoirDiaryItem,
+  MemoirImageItem,
+  MemoirOutfitItem,
+  MemoirResponse,
+  MemoryBlockedCandidate,
+  MemoryItem,
+  MemoryRecallCandidate,
+  MemoryRecallTestResult,
+  MemoryReindexResult,
+  MemorySummarizeResult,
+  MemoryUndoResult,
+  MemoryUpsertPayload,
+  MessageBookmarkItem,
+  MessageReplyTo,
+  ModelRoute,
+  MultiCharReplyMode,
+  PhoneChannelSummary,
+  PhoneReadResponse,
+  PhoneSummariesResponse,
+  PlaceCreatePayload,
+  PlaceDetailResponse,
+  PlaceFloor,
+  PlaceFloorsUpdateResponse,
+  PlaceRoomDetail,
+  PlacesResponse,
+  PlaceUpdatePayload,
+  PromptManifest,
+  PromptSlot,
+  Provider,
+  ProviderKeyGroup,
+  ProviderKeyGroupCreatePayload,
+  ProviderKeyGroupDeleteResponse,
+  ProviderKeyGroupMutationResponse,
+  ProviderKeyGroupUpdatePayload,
+  ProviderProbeResponse,
+  ProviderUpsertPayload,
+  Room,
+  RoomCreatePayload,
+  RoomUpdatePayload,
+  ScheduleInvitePayload,
+  ScheduleInviteResponse,
+  ScheduleMergeHourPayload,
+  ScheduleResponse,
+  ScheduleRevision,
+  ScheduleRevisionSnapshot,
+  ScheduleSlot,
+  ScheduleSlotPatchPayload,
+  ScheduleSplitHourPayload,
+  StopChatGenerationResponse,
+  SystemConfig,
+  TimeOfDay,
+  TimelineMessage,
+  TimelineMessageMetadata,
+  TownDigestCharacter,
+  TownDigestResponse,
+  TownMapPlace,
+  TownMapResponse,
+  TownPlace,
+  TransitWaypoint,
+  UpcomingDateItem,
+  UserPersona,
+  UserRefImageDeleteResponse,
+  UserRefImageMutationResponse,
+  UserRefImageUploadOptions,
+  WardrobeItem,
+  WorldbookDroppedItem,
+  WorldbookEntry,
+  WorldbookEntryUpsertPayload,
+  WorldbookExportPayload,
+  WorldbookImportResult,
+  WorldbookInsertionSlot,
+  WorldbookMatchedEntry,
+  WorldbookSecondaryLogic,
+  WorldbookTestRequest,
+  WorldbookTestResult,
+  WorldbookTriggerMode,
+} from './types';
+
+declare global {
+  interface Window {
+    __RP_INFLIGHT_FETCHES__?: number;
+    __RP_TOTAL_FETCHES__?: number;
+  }
+}
+
+if (typeof window !== 'undefined') {
+  if (typeof window.__RP_INFLIGHT_FETCHES__ !== 'number') {
+    window.__RP_INFLIGHT_FETCHES__ = 0;
+  }
+  if (typeof window.__RP_TOTAL_FETCHES__ !== 'number') {
+    window.__RP_TOTAL_FETCHES__ = 0;
+  }
+}
+
+const API_BASE_STORAGE_KEY = 'rp_town_api_base';
+const TOKEN_STORAGE_KEY = 'rp_town_auth_token';
+
+export { DEFAULT_NATIVE_API_BASE };
+
+const INVALID_SERVER_RESPONSE_MESSAGE =
+  '连接到的地址返回的不是潮汐小镇服务端数据，请检查服务器地址设置';
+
+const MEDIA_ASSET_PATH_RE =
+  /^\/api\/(?:map\/assets|characters\/assets|system\/user-persona\/assets|image-gen\/assets|wardrobe\/assets|chat\/uploads|audio)\/[^/?#]+$/;
+const APP_RELEASE_DOWNLOAD_PATH = '/api/app/android/download';
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
+export function isCapacitorNative(): boolean {
+  if (typeof window === 'undefined') return false;
+  const cap = (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+  try {
+    return Boolean(cap?.isNativePlatform?.());
+  } catch {
+    return false;
+  }
+}
+
+export function getApiBase(): string {
+  const nativeFallback = isCapacitorNative() ? DEFAULT_NATIVE_API_BASE : '';
+  try {
+    const raw = localStorage.getItem(API_BASE_STORAGE_KEY);
+    if (raw === null) return nativeFallback;
+    const cleaned = raw.trim().replace(/\/+$/, '');
+    return cleaned || nativeFallback;
+  } catch {
+    return nativeFallback;
+  }
+}
+
+export function setApiBase(url: string): void {
+  const cleaned = url.trim().replace(/\/+$/, '');
+  try {
+    if (!cleaned) {
+      localStorage.removeItem(API_BASE_STORAGE_KEY);
+    } else {
+      localStorage.setItem(API_BASE_STORAGE_KEY, cleaned);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getStoredToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredToken(token: string | null): void {
+  try {
+    if (!token) {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    } else {
+      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function isMediaAssetPath(pathname: string): boolean {
+  if (!pathname) return false;
+  const cleanPath = pathname.split(/[?#]/, 1)[0];
+  return cleanPath === APP_RELEASE_DOWNLOAD_PATH || MEDIA_ASSET_PATH_RE.test(cleanPath);
+}
+
+function appendMediaToken(url: string, pathname: string): string {
+  if (!isMediaAssetPath(pathname)) return url;
+  const token = getStoredToken()?.trim();
+  if (!token) return url;
+
+  const hashIdx = url.indexOf('#');
+  const withoutHash = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const hashPart = hashIdx >= 0 ? url.slice(hashIdx) : '';
+  const queryIdx = withoutHash.indexOf('?');
+  const queryStr = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : '';
+  if (queryStr && /(?:^|&)token(?:=|&|$)/i.test(queryStr)) {
+    return url;
+  }
+
+  const sep = queryIdx < 0 ? '?' : queryStr === '' || queryStr.endsWith('&') ? '' : '&';
+  return `${withoutHash}${sep}token=${encodeURIComponent(token)}${hashPart}`;
+}
+
+function buildRequestUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const base = getApiBase();
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return `${base}${normalized}`;
+}
+
+export function buildApiUrl(path: string): string {
+  if (/^(?:blob:|data:)/i.test(path)) return path;
+  const base = getApiBase();
+  if (/^https?:\/\//i.test(path)) {
+    if (!base) return path;
+    try {
+      const targetUrl = new URL(path);
+      const baseUrl = new URL(base);
+      if (targetUrl.origin !== baseUrl.origin) return path;
+      const basePrefix = baseUrl.pathname.replace(/\/+$/, '');
+      const relPathname =
+        basePrefix && targetUrl.pathname.startsWith(`${basePrefix}/`)
+          ? targetUrl.pathname.slice(basePrefix.length)
+          : targetUrl.pathname;
+      return appendMediaToken(path, relPathname);
+    } catch {
+      return path;
+    }
+  }
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  const fullUrl = `${base}${normalized}`;
+  if (!base) return fullUrl;
+  return appendMediaToken(fullUrl, normalized);
+}
+
+function looksLikeHtmlDocument(text: string): boolean {
+  const trimmed = text.trimStart();
+  return /^<!doctype\b/i.test(trimmed) || /^<html\b/i.test(trimmed);
+}
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  detail?: unknown;
+
+  constructor(status: number, code: string, message: string, detail?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+function beginFetch(): void {
+  if (typeof window !== 'undefined') {
+    window.__RP_INFLIGHT_FETCHES__ = (window.__RP_INFLIGHT_FETCHES__ ?? 0) + 1;
+    window.__RP_TOTAL_FETCHES__ = (window.__RP_TOTAL_FETCHES__ ?? 0) + 1;
+  }
+}
+
+function endFetch(): void {
+  if (typeof window !== 'undefined') {
+    window.__RP_INFLIGHT_FETCHES__ = Math.max(0, (window.__RP_INFLIGHT_FETCHES__ ?? 1) - 1);
+  }
+}
+
+function buildHeaders(extra?: HeadersInit, isJson = true): Headers {
+  const headers = new Headers(extra);
+  if (isJson && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const token = getStoredToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  return headers;
+}
+
+async function parseErrorResponse(res: Response): Promise<ApiError> {
+  let code = `HTTP_${res.status}`;
+  let message = res.statusText || `请求失败 (${res.status})`;
+  let detail: unknown = undefined;
+
+  try {
+    const text = await res.text();
+    if (text) {
+      try {
+        const data = JSON.parse(text) as Record<string, unknown>;
+        if (data && typeof data === 'object') {
+          const errObj = data.error as Partial<ApiErrorBody> | undefined;
+          if (errObj && typeof errObj === 'object') {
+            if (typeof errObj.code === 'string' && errObj.code) code = errObj.code;
+            if (typeof errObj.message === 'string' && errObj.message) message = errObj.message;
+            detail = errObj.detail;
+          } else if (typeof data.detail === 'string') {
+            message = data.detail;
+          } else if (data.detail && typeof data.detail === 'object') {
+            const d = data.detail as Record<string, unknown>;
+            if (typeof d.code === 'string') code = d.code;
+            if (typeof d.message === 'string') message = d.message;
+            detail = d;
+          } else if (typeof data.message === 'string') {
+            message = data.message;
+          }
+        }
+      } catch {
+        message = text.slice(0, 240);
+      }
+    }
+  } catch {
+    // ignore read error
+  }
+
+  return new ApiError(res.status, code, message, detail);
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_SSE_IDLE_TIMEOUT_MS = 180_000;
+const UPLOAD_REQUEST_TIMEOUT_MS = 90_000;
+const LONG_REQUEST_TIMEOUT_MS = 180_000;
+
+export interface RequestOptions extends RequestInit {
+  skipAuthCallback?: boolean;
+  isFormData?: boolean;
+  /** Per-request timeout in ms (defaults to 30_000; pass 0 or Infinity to disable). */
+  timeoutMs?: number;
+}
+
+export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const {
+    skipAuthCallback,
+    isFormData,
+    headers,
+    timeoutMs,
+    signal: externalSignal,
+    ...rest
+  } = options;
+  const effectiveTimeout = timeoutMs === undefined ? DEFAULT_REQUEST_TIMEOUT_MS : timeoutMs;
+  const useTimeout =
+    typeof effectiveTimeout === 'number' &&
+    Number.isFinite(effectiveTimeout) &&
+    effectiveTimeout > 0;
+
+  const controller = useTimeout || externalSignal ? new AbortController() : null;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const onExternalAbort = () => {
+    controller?.abort(externalSignal?.reason);
+  };
+
+  if (controller && externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  if (controller && useTimeout) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, effectiveTimeout);
+  }
+
+  beginFetch();
+  try {
+    const res = await fetch(buildRequestUrl(path), {
+      ...rest,
+      credentials: 'include',
+      headers: buildHeaders(headers, !isFormData && rest.body !== undefined),
+      signal: controller ? controller.signal : undefined,
+    });
+
+    if (res.status === 401 && !skipAuthCallback && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+
+    if (res.status === 204) {
+      return undefined as T;
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('text/html')) {
+      throw new ApiError(0, 'INVALID_SERVER_RESPONSE', INVALID_SERVER_RESPONSE_MESSAGE);
+    }
+
+    if (!contentType.includes('application/json')) {
+      const txt = await res.text();
+      if (!txt) return undefined as T;
+      if (looksLikeHtmlDocument(txt)) {
+        throw new ApiError(0, 'INVALID_SERVER_RESPONSE', INVALID_SERVER_RESPONSE_MESSAGE);
+      }
+      try {
+        return JSON.parse(txt) as T;
+      } catch {
+        throw new ApiError(0, 'INVALID_SERVER_RESPONSE', INVALID_SERVER_RESPONSE_MESSAGE);
+      }
+    }
+
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new ApiError(0, 'INVALID_SERVER_RESPONSE', INVALID_SERVER_RESPONSE_MESSAGE);
+    }
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    if (timedOut) {
+      throw new ApiError(0, 'TIMEOUT', '请求超时，请检查网络或服务器连接后重试');
+    }
+    if (err instanceof DOMException && err.name === 'AbortError' && externalSignal?.aborted) {
+      throw err;
+    }
+    const msg = err instanceof Error ? err.message : '网络连接失败';
+    throw new ApiError(0, 'NETWORK_ERROR', `无法连接服务器：${msg}`);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    endFetch();
+  }
+}
+
+export interface SseEvent {
+  type: string;
+  data: Record<string, unknown>;
+}
+
+export async function apiStreamSSE(
+  path: string,
+  body: unknown,
+  onEvent: (evt: SseEvent) => void,
+  signal?: AbortSignal,
+  idleTimeoutMs = DEFAULT_SSE_IDLE_TIMEOUT_MS,
+): Promise<void> {
+  const useIdleTimeout =
+    typeof idleTimeoutMs === 'number' && Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0;
+  const controller = new AbortController();
+  let timedOut = false;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
+  const clearIdleTimer = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+  const armIdleTimer = () => {
+    clearIdleTimer();
+    if (!useIdleTimeout) return;
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      if (activeReader) {
+        void activeReader.cancel().catch(() => {});
+      }
+    }, idleTimeoutMs);
+  };
+
+  const onExternalAbort = () => {
+    controller.abort(signal?.reason);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      return;
+    }
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  beginFetch();
+  armIdleTimer();
+  try {
+    const res = await fetch(buildRequestUrl(path), {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildHeaders({ Accept: 'text/event-stream' }, true),
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    if (res.status === 401 && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+
+    if (!res.body) {
+      throw new ApiError(res.status, 'EMPTY_STREAM', '服务端未返回流式数据');
+    }
+
+    const reader = res.body.getReader();
+    activeReader = reader;
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+
+    const emitFrame = (rawFrame: string) => {
+      const trimmed = rawFrame.trim();
+      if (!trimmed) return;
+      let eventName = '';
+      const dataLines: string[] = [];
+      for (const line of trimmed.split(/\r?\n/)) {
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const joined = dataLines.join('\n').trim();
+      if (!joined || joined === '[DONE]') return;
+      try {
+        const parsed = JSON.parse(joined) as Record<string, unknown>;
+        const inferredType =
+          (typeof parsed.type === 'string' && parsed.type) ||
+          (typeof parsed.event === 'string' && parsed.event) ||
+          eventName ||
+          'message';
+        onEvent({ type: inferredType, data: parsed });
+      } catch {
+        onEvent({ type: eventName || 'message', data: { raw: joined } });
+      }
+    };
+
+    while (true) {
+      armIdleTimer();
+      const { value, done } = await reader.read();
+      if (timedOut) {
+        throw new ApiError(0, 'STREAM_TIMEOUT', '流式响应长时间无数据，连接已自动中断');
+      }
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+      armIdleTimer();
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const part of parts) {
+        emitFrame(part);
+      }
+    }
+
+    if (timedOut) {
+      throw new ApiError(0, 'STREAM_TIMEOUT', '流式响应长时间无数据，连接已自动中断');
+    }
+
+    if (buffer.trim()) {
+      emitFrame(buffer);
+    }
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(0, 'STREAM_TIMEOUT', '流式响应长时间无数据，连接已自动中断');
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return;
+    }
+    if (err instanceof ApiError) throw err;
+    const msg = err instanceof Error ? err.message : '流式连接中断';
+    throw new ApiError(0, 'STREAM_ERROR', msg);
+  } finally {
+    clearIdleTimer();
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
+    if (activeReader) {
+      try {
+        activeReader.releaseLock();
+      } catch {
+        // ignore release lock errors
+      }
+      activeReader = null;
+    }
+    endFetch();
+  }
+}
+
+// --- Normalizers (resilient against wrapped or direct JSON responses) ---
+
+function safeParseJson<T>(val: unknown, fallback: T): T {
+  if (val === null || val === undefined) return fallback;
+  if (typeof val === 'string') {
+    try {
+      return JSON.parse(val) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return val as T;
+}
+
+function asOptionalNumber(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const parsed = Number(val);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function asOptionalNullableBoolean(val: unknown): boolean | null | undefined {
+  if (val === undefined) return undefined;
+  if (val === null) return null;
+  if (typeof val === 'boolean') return val;
+  if (val === 1 || val === 'true') return true;
+  if (val === 0 || val === 'false') return false;
+  return undefined;
+}
+
+function asOptionalNullableString(val: unknown): string | null | undefined {
+  if (val === undefined) return undefined;
+  if (val === null) return null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    return trimmed ? trimmed : null;
+  }
+  return undefined;
+}
+
+/**
+ * Extract character-reference execution metadata from an attachment or gallery record,
+ * preferring top-level fields and falling back to nested `params` / `params_json`.
+ */
+export function extractCharReferenceFields(
+  raw: Record<string, unknown>,
+): CharReferenceStatusFields {
+  const parsedParams = safeParseJson<unknown>(raw.params ?? raw.params_json, null);
+  const params =
+    parsedParams && typeof parsedParams === 'object' && !Array.isArray(parsedParams)
+      ? (parsedParams as Record<string, unknown>)
+      : null;
+
+  const pick = (key: string): unknown => {
+    const top = raw[key];
+    if (top !== undefined && top !== null) return top;
+    if (params && params[key] !== undefined && params[key] !== null) {
+      return params[key];
+    }
+    return top !== undefined ? top : params?.[key];
+  };
+
+  const used = asOptionalNullableBoolean(pick('char_reference_used'));
+  const degraded = asOptionalNullableBoolean(pick('char_reference_degraded'));
+  const mode = asOptionalNullableString(pick('char_reference_mode'));
+  const reason = asOptionalNullableString(pick('char_reference_degrade_reason'));
+
+  const out: CharReferenceStatusFields = {};
+  if (used !== undefined) out.char_reference_used = used;
+  if (typeof degraded === 'boolean') out.char_reference_degraded = degraded;
+  if (mode !== undefined) out.char_reference_mode = mode;
+  if (reason !== undefined) out.char_reference_degrade_reason = reason;
+  return out;
+}
+
+function mergeCharReferenceFields(
+  primary: CharReferenceStatusFields,
+  fallback: CharReferenceStatusFields,
+): CharReferenceStatusFields {
+  const pick = <K extends keyof CharReferenceStatusFields>(key: K) => {
+    const a = primary[key];
+    if (a !== undefined && a !== null) return a;
+    const b = fallback[key];
+    if (b !== undefined && b !== null) return b;
+    return a !== undefined ? a : b;
+  };
+  const used = pick('char_reference_used');
+  const degraded = pick('char_reference_degraded');
+  const mode = pick('char_reference_mode');
+  const reason = pick('char_reference_degrade_reason');
+  const out: CharReferenceStatusFields = {};
+  if (used !== undefined) out.char_reference_used = used;
+  if (typeof degraded === 'boolean') out.char_reference_degraded = degraded;
+  if (mode !== undefined) out.char_reference_mode = mode;
+  if (reason !== undefined) out.char_reference_degrade_reason = reason;
+  return out;
+}
+
+function asStringArray(val: unknown): string[] {
+  const parsed = safeParseJson<unknown>(val, []);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.map((x) => (typeof x === 'string' ? x : String(x ?? ''))).filter((x) => x !== '');
+}
+
+function asNumberArray(val: unknown): number[] {
+  const parsed = safeParseJson<unknown>(val, []);
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .map((x) => Number(x))
+    .filter((n) => Number.isFinite(n));
+}
+
+function normalizeTrace(raw: Record<string, unknown>): LlmCallTrace {
+  const manifest = safeParseJson<PromptManifest>(
+    raw.manifest ?? raw.manifest_json,
+    {},
+  );
+  const wireRequest = safeParseJson<Record<string, unknown>>(
+    raw.wire_request ?? raw.wire_request_json,
+    {},
+  );
+  const wireMeta = safeParseJson<Record<string, unknown>>(
+    raw.wire_response_meta,
+    {},
+  );
+  return {
+    id: String(raw.id ?? ''),
+    purpose: String(raw.purpose ?? 'chat_main'),
+    character_id: (raw.character_id as string | null) ?? null,
+    provider_id: (raw.provider_id as string | null) ?? null,
+    model_id: (raw.model_id as string | null) ?? null,
+    manifest,
+    wire_request: wireRequest,
+    wire_response_meta: wireMeta,
+    status: String(raw.status ?? 'ok'),
+    created_at: String(raw.created_at ?? ''),
+  };
+}
+
+export function normalizeChatAttachment(raw: unknown): ChatAttachment | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const a = raw as Record<string, unknown>;
+  const id = String(a.id ?? a.asset_id ?? '').trim();
+  const rawUrl = typeof a.url === 'string' ? a.url.trim() : '';
+  const url = rawUrl || (id ? `/api/chat/uploads/${id}` : '');
+  if (!id && !url) return null;
+  return {
+    id: id || url,
+    path: typeof a.path === 'string' ? a.path : undefined,
+    mime: String(a.mime ?? a.mime_type ?? 'image/png'),
+    bytes: asOptionalNumber(a.bytes ?? a.byte_size) ?? 0,
+    sha256: typeof a.sha256 === 'string' ? a.sha256 : undefined,
+    filename: typeof a.filename === 'string' ? a.filename : undefined,
+    url,
+    width: asOptionalNumber(a.width),
+    height: asOptionalNumber(a.height),
+    source: typeof a.source === 'string' && a.source.trim() ? a.source.trim() : undefined,
+    mode: typeof a.mode === 'string' && a.mode.trim() ? a.mode.trim() : undefined,
+    image_prompt:
+      typeof a.image_prompt === 'string' && a.image_prompt.trim()
+        ? a.image_prompt.trim()
+        : undefined,
+    seed: asOptionalNumber(a.seed),
+    ...extractCharReferenceFields(a),
+  };
+}
+
+export function normalizeMessageReplyTo(raw: unknown): MessageReplyTo | null {
+  const parsed = safeParseJson<unknown>(raw, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const id = asOptionalNumber(obj.id ?? obj.message_id);
+  if (id === undefined || id <= 0) {
+    return null;
+  }
+  const recalled = Boolean(obj.recalled ?? obj.recalled_at);
+  const rawExcerpt =
+    typeof obj.excerpt === 'string'
+      ? obj.excerpt
+      : typeof obj.content_excerpt === 'string'
+        ? obj.content_excerpt
+        : '';
+  const excerpt = recalled ? '' : rawExcerpt;
+  const rawCount = asOptionalNumber(obj.attachment_count);
+  const attachmentCount = recalled
+    ? 0
+    : rawCount !== undefined
+      ? Math.max(0, Math.round(rawCount))
+      : obj.has_attachments
+        ? 1
+        : 0;
+  const hasAttachments = recalled
+    ? false
+    : obj.has_attachments !== undefined
+      ? Boolean(obj.has_attachments)
+      : attachmentCount > 0;
+  const seq = asOptionalNumber(obj.seq);
+  const createdAt =
+    typeof obj.created_at === 'string' && obj.created_at ? obj.created_at : undefined;
+
+  return {
+    id: Math.round(id),
+    seq: seq !== undefined ? Math.round(seq) : undefined,
+    sender_type: typeof obj.sender_type === 'string' ? obj.sender_type : '',
+    sender_id: typeof obj.sender_id === 'string' ? obj.sender_id : '',
+    sender_name: typeof obj.sender_name === 'string' ? obj.sender_name : '',
+    excerpt,
+    has_attachments: hasAttachments,
+    attachment_count: attachmentCount,
+    recalled,
+    created_at: createdAt,
+  };
+}
+
+function normalizeMessageMetadata(raw: unknown): TimelineMessageMetadata | null {
+  const parsed = safeParseJson<unknown>(raw, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const out: TimelineMessageMetadata = { ...obj };
+  if ('voice_only' in obj) {
+    out.voice_only = asOptionalNullableBoolean(obj.voice_only) === true;
+  }
+  if ('voice_text' in obj) {
+    out.voice_text = typeof obj.voice_text === 'string' ? obj.voice_text : null;
+  }
+  if ('voice_target_sec' in obj) {
+    const sec = asOptionalNumber(obj.voice_target_sec);
+    out.voice_target_sec = sec !== undefined && sec > 0 ? sec : null;
+  }
+  if ('voice_source' in obj) {
+    out.voice_source = asOptionalNullableString(obj.voice_source) ?? null;
+  }
+  return out;
+}
+
+export function normalizeMessage(raw: Record<string, unknown>): TimelineMessage {
+  const visible = safeParseJson<string[]>(
+    raw.visible_char_ids ?? raw.visible_char_ids_json,
+    [],
+  );
+  const attachmentsRaw = safeParseJson<Array<Record<string, unknown>>>(
+    raw.attachments ?? raw.attachments_json,
+    [],
+  );
+  const attachments: ChatAttachment[] = (Array.isArray(attachmentsRaw) ? attachmentsRaw : [])
+    .map((a) => normalizeChatAttachment(a))
+    .filter((a): a is ChatAttachment => a !== null);
+
+  const replyTo = normalizeMessageReplyTo(raw.reply_to);
+  const rawReplyToId = asOptionalNumber(raw.reply_to_message_id);
+  const replyToMessageId =
+    rawReplyToId !== undefined && rawReplyToId > 0
+      ? Math.round(rawReplyToId)
+      : replyTo
+        ? replyTo.id
+        : null;
+
+  const rawAudioDurationMs = asOptionalNumber(raw.audio_duration_ms);
+  const audioDurationMs =
+    rawAudioDurationMs !== undefined && rawAudioDurationMs >= 0
+      ? Math.round(rawAudioDurationMs)
+      : null;
+  const rawUsedDefaultVoice = asOptionalNullableBoolean(raw.audio_used_default_voice);
+  const audioUsedDefaultVoice =
+    rawUsedDefaultVoice === undefined || rawUsedDefaultVoice === null
+      ? undefined
+      : rawUsedDefaultVoice;
+  const metadata = normalizeMessageMetadata(raw.metadata ?? raw.metadata_json);
+
+  return {
+    id: Number(raw.id ?? 0),
+    seq: Number(raw.seq ?? 0),
+    channel: (raw.channel as TimelineMessage['channel']) ?? 'in_person',
+    room_key: String(raw.room_key ?? ''),
+    room_id: (raw.room_id as string | null) ?? null,
+    sender_type: (raw.sender_type as TimelineMessage['sender_type']) ?? 'user',
+    sender_id: String(raw.sender_id ?? ''),
+    visible_char_ids: Array.isArray(visible) ? visible : [],
+    content: typeof raw.content === 'string' ? raw.content : '',
+    attachments,
+    reply_to_message_id: replyToMessageId,
+    reply_to: replyTo,
+    thought_content: typeof raw.thought_content === 'string' ? raw.thought_content : null,
+    raw_reasoning: typeof raw.raw_reasoning === 'string' ? raw.raw_reasoning : null,
+    audio_asset_id: typeof raw.audio_asset_id === 'string' ? raw.audio_asset_id : null,
+    audio_duration_ms: audioDurationMs,
+    audio_used_default_voice: audioUsedDefaultVoice,
+    metadata,
+    is_proactive: Boolean(raw.is_proactive),
+    bookmarked: raw.bookmarked === undefined ? undefined : Boolean(raw.bookmarked),
+    recalled_at: typeof raw.recalled_at === 'string' ? raw.recalled_at : null,
+    trace_id: typeof raw.trace_id === 'string' ? raw.trace_id : null,
+    created_at: String(raw.created_at ?? ''),
+  };
+}
+
+function normalizeCharacterDefaultRoutine(raw: unknown): CharacterDefaultRoutine {
+  const parsed = safeParseJson<unknown>(raw, {});
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {};
+  }
+  const source = parsed as Record<string, unknown>;
+  const out: CharacterDefaultRoutine = { ...source };
+
+  if ('bedroom_room_id' in source) {
+    if (typeof source.bedroom_room_id === 'string') {
+      const cleaned = source.bedroom_room_id.trim();
+      out.bedroom_room_id = cleaned || null;
+    } else if (source.bedroom_room_id === null) {
+      out.bedroom_room_id = null;
+    } else {
+      delete out.bedroom_room_id;
+    }
+  }
+
+  for (const hourKey of ['wake_hour', 'sleep_hour'] as const) {
+    if (hourKey in source) {
+      const val = source[hourKey];
+      if (val === null) {
+        out[hourKey] = null;
+      } else if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= 23) {
+        out[hourKey] = val;
+      } else if (typeof val === 'string' && /^\d{1,2}$/.test(val.trim())) {
+        const parsedHour = Number.parseInt(val.trim(), 10);
+        if (parsedHour >= 0 && parsedHour <= 23) {
+          out[hourKey] = parsedHour;
+        } else {
+          delete out[hourKey];
+        }
+      } else {
+        delete out[hourKey];
+      }
+    }
+  }
+
+  if ('favorite_rooms' in source) {
+    if (Array.isArray(source.favorite_rooms)) {
+      const seen = new Set<string>();
+      const cleanedRooms: string[] = [];
+      for (const item of source.favorite_rooms) {
+        if (typeof item === 'string') {
+          const id = item.trim();
+          if (id && !seen.has(id)) {
+            seen.add(id);
+            cleanedRooms.push(id);
+          }
+        }
+      }
+      out.favorite_rooms = cleanedRooms;
+    } else {
+      delete out.favorite_rooms;
+    }
+  }
+
+  if ('default_outfit' in source) {
+    if (typeof source.default_outfit === 'string') {
+      out.default_outfit = source.default_outfit;
+    } else if (source.default_outfit === null) {
+      out.default_outfit = null;
+    } else {
+      delete out.default_outfit;
+    }
+  }
+
+  return out;
+}
+
+export function normalizeCurrentOutfit(raw: unknown): CurrentOutfit | null {
+  const parsed = safeParseJson<unknown>(raw, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const name =
+    typeof obj.name === 'string'
+      ? obj.name
+      : typeof obj.outfit_name === 'string'
+        ? obj.outfit_name
+        : '';
+  const description =
+    typeof obj.description === 'string'
+      ? obj.description
+      : typeof obj.outfit_description === 'string'
+        ? obj.outfit_description
+        : '';
+  const wardrobeItemId =
+    typeof obj.wardrobe_item_id === 'string' && obj.wardrobe_item_id ? obj.wardrobe_item_id : null;
+  const imageAssetId =
+    typeof obj.image_asset_id === 'string' && obj.image_asset_id ? obj.image_asset_id : null;
+  const imageUrl =
+    typeof obj.image_url === 'string' && obj.image_url ? obj.image_url : null;
+
+  if (!name && !description && !wardrobeItemId && !imageAssetId && !imageUrl) {
+    return null;
+  }
+
+  return {
+    local_date: typeof obj.local_date === 'string' ? obj.local_date : '',
+    wardrobe_item_id: wardrobeItemId,
+    name,
+    category: typeof obj.category === 'string' && obj.category ? obj.category : 'outdoor',
+    description,
+    visual_tags: typeof obj.visual_tags === 'string' ? obj.visual_tags : '',
+    accessories_text: typeof obj.accessories_text === 'string' ? obj.accessories_text : '',
+    state_note: typeof obj.state_note === 'string' ? obj.state_note : '',
+    image_asset_id: imageAssetId,
+    image_etag: typeof obj.image_etag === 'string' && obj.image_etag ? obj.image_etag : null,
+    image_url: imageUrl,
+    source: typeof obj.source === 'string' && obj.source ? obj.source : 'daily_gen',
+    locked_by_user: Boolean(obj.locked_by_user),
+    updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : '',
+  };
+}
+
+function normalizeCharacterTtsConfig(raw: unknown): CharacterTtsConfig | null {
+  const parsed = safeParseJson<unknown>(raw, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const src = parsed as Record<string, unknown>;
+  const out: CharacterTtsConfig = { ...src };
+  if ('speed' in src) {
+    const n = asOptionalNumber(src.speed);
+    if (n !== undefined) out.speed = n;
+    else delete out.speed;
+  }
+  if ('volume' in src) {
+    const n = asOptionalNumber(src.volume);
+    if (n !== undefined) out.volume = n;
+    else delete out.volume;
+  }
+  return out;
+}
+
+const TRANSIT_EXPIRY_GRACE_MS = 5_000;
+
+export function isCharacterTransitExpired(
+  transit: Pick<CharacterTransit, 'arrive_at'> | null | undefined,
+  graceMs = TRANSIT_EXPIRY_GRACE_MS,
+  nowMs = Date.now(),
+): boolean {
+  if (!transit || typeof transit.arrive_at !== 'string' || !transit.arrive_at.trim()) {
+    return true;
+  }
+  const arriveMs = Date.parse(transit.arrive_at);
+  if (!Number.isFinite(arriveMs)) return true;
+  return nowMs - arriveMs > graceMs;
+}
+
+function clampUnit(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+function normalizeTransitWaypoint(raw: unknown): TransitWaypoint | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const wp = raw as Record<string, unknown>;
+  const scope = wp.scope;
+  if (scope !== 'floor' && scope !== 'town') return null;
+
+  const placeId = typeof wp.place_id === 'string' ? wp.place_id.trim() : '';
+  if (scope === 'floor' && !placeId) return null;
+
+  const floorId =
+    typeof wp.floor_id === 'string' && wp.floor_id.trim()
+      ? wp.floor_id.trim().toLowerCase()
+      : null;
+
+  const fromX = asOptionalNumber(wp.from_x);
+  const fromY = asOptionalNumber(wp.from_y);
+  const toX = asOptionalNumber(wp.to_x);
+  const toY = asOptionalNumber(wp.to_y);
+  const rawTStart = asOptionalNumber(wp.t_start);
+  const rawTEnd = asOptionalNumber(wp.t_end);
+
+  if (
+    fromX === undefined ||
+    fromY === undefined ||
+    toX === undefined ||
+    toY === undefined ||
+    rawTStart === undefined ||
+    rawTEnd === undefined
+  ) {
+    return null;
+  }
+  if (rawTStart < -0.001 || rawTEnd > 1.001 || rawTEnd < rawTStart - 0.001) {
+    return null;
+  }
+
+  const tStart = clampUnit(rawTStart);
+  const tEnd = Math.max(tStart, clampUnit(rawTEnd));
+
+  return {
+    scope,
+    place_id: placeId,
+    floor_id: scope === 'floor' ? floorId : null,
+    from_x: fromX,
+    from_y: fromY,
+    to_x: toX,
+    to_y: toY,
+    t_start: tStart,
+    t_end: tEnd,
+  };
+}
+
+export function normalizeCharacterTransit(
+  raw: unknown,
+  nowMs = Date.now(),
+): CharacterTransit | null {
+  if (raw === null || raw === undefined) return null;
+  const parsed = safeParseJson<unknown>(raw, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    console.warn('[transit] ignored invalid transit payload (expected object):', { raw });
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+
+  const characterId = typeof obj.character_id === 'string' ? obj.character_id.trim() : '';
+  const fromRoomId = typeof obj.from_room_id === 'string' ? obj.from_room_id.trim() : '';
+  const toRoomId = typeof obj.to_room_id === 'string' ? obj.to_room_id.trim() : '';
+  const rawStartedAt = typeof obj.started_at === 'string' ? obj.started_at.trim() : '';
+  const rawArriveAt = typeof obj.arrive_at === 'string' ? obj.arrive_at.trim() : '';
+  const durationMs = asOptionalNumber(obj.duration_ms);
+
+  if (
+    !characterId ||
+    !fromRoomId ||
+    !toRoomId ||
+    !rawStartedAt ||
+    !rawArriveAt ||
+    durationMs === undefined ||
+    durationMs <= 0
+  ) {
+    console.warn('[transit] ignored invalid transit payload (missing required fields):', {
+      character_id: obj.character_id,
+      from_room_id: obj.from_room_id,
+      to_room_id: obj.to_room_id,
+      duration_ms: obj.duration_ms,
+    });
+    return null;
+  }
+
+  const rawStartMs = Date.parse(rawStartedAt);
+  const rawArriveMs = Date.parse(rawArriveAt);
+  if (!Number.isFinite(rawStartMs) || !Number.isFinite(rawArriveMs) || rawArriveMs < rawStartMs) {
+    console.warn('[transit] ignored invalid transit timestamps:', {
+      character_id: characterId,
+      started_at: rawStartedAt,
+      arrive_at: rawArriveAt,
+    });
+    return null;
+  }
+
+  const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const normalizedDurationMs = Math.max(1, Math.round(durationMs));
+
+  const remainingMs =
+    typeof obj.remaining_ms === 'number' && Number.isFinite(obj.remaining_ms)
+      ? obj.remaining_ms
+      : undefined;
+  const elapsedMs =
+    typeof obj.elapsed_ms === 'number' && Number.isFinite(obj.elapsed_ms)
+      ? obj.elapsed_ms
+      : undefined;
+  const serverNowStr =
+    typeof obj.server_now === 'string' && obj.server_now.trim()
+      ? obj.server_now.trim()
+      : undefined;
+  const fallbackTsStr =
+    typeof obj.ts === 'string' && obj.ts.trim()
+      ? obj.ts.trim()
+      : undefined;
+  const parsedServerNowMs = serverNowStr !== undefined ? Date.parse(serverNowStr) : Number.NaN;
+  const parsedFallbackTsMs = fallbackTsStr !== undefined ? Date.parse(fallbackTsStr) : Number.NaN;
+  const serverNowMs = Number.isFinite(parsedServerNowMs)
+    ? parsedServerNowMs
+    : Number.isFinite(parsedFallbackTsMs)
+      ? parsedFallbackTsMs
+      : Number.NaN;
+  const normalizedServerNow = Number.isFinite(parsedServerNowMs)
+    ? serverNowStr
+    : Number.isFinite(parsedFallbackTsMs)
+      ? fallbackTsStr
+      : undefined;
+
+  let localStartMs: number;
+  let localArriveMs: number;
+  let anchorMode: 'remaining_ms' | 'server_now' | 'raw_timestamps';
+
+  if (remainingMs !== undefined) {
+    if (remainingMs <= 0 && elapsedMs !== undefined && elapsedMs >= durationMs) {
+      console.warn('[transit] dropped expired transit', {
+        reason: 'server_completed',
+        character_id: characterId,
+        walk_id: obj.walk_id,
+        duration_ms: normalizedDurationMs,
+        elapsed_ms: elapsedMs,
+        remaining_ms: remainingMs,
+        server_now: normalizedServerNow,
+      });
+      return null;
+    }
+    anchorMode = 'remaining_ms';
+    localArriveMs = effectiveNowMs + Math.max(0, remainingMs);
+    localStartMs = localArriveMs - normalizedDurationMs;
+  } else if (Number.isFinite(serverNowMs)) {
+    anchorMode = 'server_now';
+    const skewMs = effectiveNowMs - serverNowMs;
+    localStartMs = rawStartMs + skewMs;
+    localArriveMs = rawArriveMs + skewMs;
+  } else {
+    anchorMode = 'raw_timestamps';
+    localStartMs = rawStartMs;
+    localArriveMs = rawArriveMs;
+  }
+
+  if (effectiveNowMs - localArriveMs > TRANSIT_EXPIRY_GRACE_MS) {
+    console.warn('[transit] dropped expired transit', {
+      reason: 'grace_exceeded',
+      character_id: characterId,
+      walk_id: obj.walk_id,
+      raw_started_at: rawStartedAt,
+      raw_arrive_at: rawArriveAt,
+      local_arrive_at: new Date(localArriveMs).toISOString(),
+      overdue_ms: Math.round(effectiveNowMs - localArriveMs),
+      grace_ms: TRANSIT_EXPIRY_GRACE_MS,
+      anchor_mode: anchorMode,
+    });
+    return null;
+  }
+
+  const rawWaypoints = safeParseJson<unknown>(obj.waypoints, null);
+  if (!Array.isArray(rawWaypoints) || rawWaypoints.length === 0) {
+    console.warn('[transit] ignored transit payload with missing waypoints:', {
+      character_id: characterId,
+      walk_id: obj.walk_id,
+    });
+    return null;
+  }
+
+  const waypoints: TransitWaypoint[] = [];
+  for (const item of rawWaypoints) {
+    const normalized = normalizeTransitWaypoint(item);
+    if (normalized) {
+      waypoints.push(normalized);
+    }
+  }
+  if (waypoints.length !== rawWaypoints.length) {
+    console.warn('[transit] dropped malformed transit waypoints:', {
+      character_id: characterId,
+      kept: waypoints.length,
+      total: rawWaypoints.length,
+    });
+  }
+  if (waypoints.length === 0) {
+    return null;
+  }
+
+  const walkId =
+    typeof obj.walk_id === 'string' && obj.walk_id.trim()
+      ? obj.walk_id.trim()
+      : `${characterId}:${rawStartedAt}`;
+  const rawHops = asOptionalNumber(obj.hops);
+  const hops =
+    rawHops !== undefined && rawHops >= 0 ? Math.round(rawHops) : Math.max(1, waypoints.length);
+
+  return {
+    walk_id: walkId,
+    character_id: characterId,
+    character_name: typeof obj.character_name === 'string' ? obj.character_name : '',
+    from_room_id: fromRoomId,
+    from_room_name: typeof obj.from_room_name === 'string' ? obj.from_room_name : '',
+    from_place_id: typeof obj.from_place_id === 'string' ? obj.from_place_id.trim() : '',
+    from_place_name: typeof obj.from_place_name === 'string' ? obj.from_place_name : '',
+    from_floor_id:
+      typeof obj.from_floor_id === 'string' && obj.from_floor_id.trim()
+        ? obj.from_floor_id.trim().toLowerCase()
+        : '',
+    to_room_id: toRoomId,
+    to_room_name: typeof obj.to_room_name === 'string' ? obj.to_room_name : '',
+    to_place_id: typeof obj.to_place_id === 'string' ? obj.to_place_id.trim() : '',
+    to_place_name: typeof obj.to_place_name === 'string' ? obj.to_place_name : '',
+    to_floor_id:
+      typeof obj.to_floor_id === 'string' && obj.to_floor_id.trim()
+        ? obj.to_floor_id.trim().toLowerCase()
+        : '',
+    started_at: new Date(localStartMs).toISOString(),
+    arrive_at: new Date(localArriveMs).toISOString(),
+    duration_ms: normalizedDurationMs,
+    ...(normalizedServerNow !== undefined ? { server_now: normalizedServerNow } : {}),
+    ...(elapsedMs !== undefined ? { elapsed_ms: Math.max(0, Math.round(elapsedMs)) } : {}),
+    ...(remainingMs !== undefined ? { remaining_ms: Math.max(0, Math.round(remainingMs)) } : {}),
+    hops,
+    source: typeof obj.source === 'string' && obj.source.trim() ? obj.source.trim() : undefined,
+    waypoints,
+  };
+}
+
+function normalizeCharacter(raw: Record<string, unknown>): Character {
+  const aliases = safeParseJson<string[]>(raw.aliases ?? raw.aliases_json, []);
+  const defaultRoutine = normalizeCharacterDefaultRoutine(
+    raw.default_routine ?? raw.default_routine_json,
+  );
+  const ttsConfig = normalizeCharacterTtsConfig(raw.tts_config ?? raw.tts_config_json);
+  const refImageAssetId =
+    typeof raw.ref_image_asset_id === 'string' && raw.ref_image_asset_id.trim()
+      ? raw.ref_image_asset_id.trim()
+      : null;
+  const refImageEtag =
+    typeof raw.ref_image_etag === 'string' && raw.ref_image_etag.trim()
+      ? raw.ref_image_etag.trim().replace(/^W\//i, '').replace(/^"+|"+$/g, '')
+      : null;
+  const rawRefImageUrl =
+    typeof raw.ref_image_url === 'string' && raw.ref_image_url.trim()
+      ? raw.ref_image_url.trim()
+      : null;
+  const refImageUrl =
+    rawRefImageUrl ??
+    (refImageAssetId
+      ? refImageEtag
+        ? `/api/characters/assets/${encodeURIComponent(refImageAssetId)}?v=${encodeURIComponent(refImageEtag)}`
+        : `/api/characters/assets/${encodeURIComponent(refImageAssetId)}`
+      : null);
+  const appearanceTags = typeof raw.appearance_tags === 'string' ? raw.appearance_tags : '';
+  const moodWhisper =
+    typeof raw.mood_whisper === 'string' && raw.mood_whisper.trim()
+      ? raw.mood_whisper.trim()
+      : null;
+
+  return {
+    id: String(raw.id ?? ''),
+    name: String(raw.name ?? ''),
+    aliases: Array.isArray(aliases) ? aliases : [],
+    avatar_url: typeof raw.avatar_url === 'string' ? raw.avatar_url : null,
+    ref_image_asset_id: refImageAssetId,
+    ref_image_etag: refImageEtag,
+    ref_image_url: refImageUrl,
+    appearance_tags: appearanceTags,
+    short_bio: typeof raw.short_bio === 'string' ? raw.short_bio : '',
+    // NEVER .trim() persona_text! Preserve every byte verbatim.
+    persona_text: typeof raw.persona_text === 'string' ? raw.persona_text : '',
+    default_routine: defaultRoutine,
+    tts_provider: typeof raw.tts_provider === 'string' ? raw.tts_provider : null,
+    tts_voice_id:
+      typeof raw.tts_voice_id === 'string' && raw.tts_voice_id ? raw.tts_voice_id : null,
+    tts_config: ttsConfig,
+    room_id: typeof raw.room_id === 'string' ? raw.room_id : null,
+    room_name: typeof raw.room_name === 'string' ? raw.room_name : null,
+    place_id: typeof raw.place_id === 'string' ? raw.place_id : null,
+    place_name: typeof raw.place_name === 'string' ? raw.place_name : null,
+    activity_text: typeof raw.activity_text === 'string' ? raw.activity_text : '',
+    sleep_state: typeof raw.sleep_state === 'string' ? raw.sleep_state : undefined,
+    mood_whisper: moodWhisper,
+    current_outfit: normalizeCurrentOutfit(raw.current_outfit ?? raw.current_outfit_json),
+    transit: normalizeCharacterTransit(raw.transit),
+    same_room_as_user: Boolean(raw.same_room_as_user),
+    enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+    sort_order: typeof raw.sort_order === 'number' ? raw.sort_order : 0,
+  };
+}
+
+function normalizeProviderKeyGroup(
+  raw: Record<string, unknown>,
+  fallbackProviderId = '',
+): ProviderKeyGroup {
+  const models = safeParseJson<string[]>(raw.models ?? raw.models_json, []);
+  const hasApiKey = Boolean(raw.has_api_key ?? raw.has_key);
+  const apiKeyMasked =
+    typeof raw.api_key_masked === 'string'
+      ? raw.api_key_masked
+      : typeof raw.key_hint === 'string'
+        ? raw.key_hint
+        : null;
+  return {
+    id: String(raw.id ?? ''),
+    provider_id: String(raw.provider_id ?? fallbackProviderId),
+    name: String(raw.name ?? '默认分组'),
+    has_api_key: hasApiKey,
+    api_key_masked: apiKeyMasked,
+    models: Array.isArray(models)
+      ? models.map((m) => String(m)).filter((m) => m.trim() !== '')
+      : [],
+    enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+    sort_order: asOptionalNumber(raw.sort_order) ?? 0,
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : undefined,
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
+  };
+}
+
+function normalizeProvider(raw: Record<string, unknown>): Provider {
+  const id = String(raw.id ?? '');
+  const models = safeParseJson<string[]>(raw.models ?? raw.models_json, []);
+  const extraHeaders = safeParseJson<Record<string, string>>(
+    raw.extra_headers ?? raw.extra_headers_json,
+    {},
+  );
+  const keyGroupsRaw = Array.isArray(raw.key_groups) ? raw.key_groups : undefined;
+  const keyGroups = keyGroupsRaw
+    ? keyGroupsRaw
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => normalizeProviderKeyGroup(item, id))
+    : undefined;
+  const hasKey = Boolean(raw.has_key ?? raw.has_api_key);
+  const keyHint =
+    typeof raw.key_hint === 'string'
+      ? raw.key_hint
+      : typeof raw.api_key_masked === 'string'
+        ? raw.api_key_masked
+        : null;
+  return {
+    id,
+    name: String(raw.name ?? ''),
+    protocol: (raw.protocol as Provider['protocol']) ?? 'openai_chat',
+    base_url: String(raw.base_url ?? ''),
+    is_aether_tunnel: Boolean(raw.is_aether_tunnel),
+    extra_headers: extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {},
+    models: Array.isArray(models) ? models : [],
+    key_groups: keyGroups,
+    enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+    has_key: hasKey,
+    key_hint: keyHint,
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : undefined,
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
+  };
+}
+
+function normalizeModelRoute(raw: Record<string, unknown>): ModelRoute {
+  const params = safeParseJson<Record<string, unknown>>(
+    raw.params ?? raw.params_json,
+    {},
+  );
+  return {
+    purpose: String(raw.purpose ?? 'chat_main') as ModelRoute['purpose'],
+    provider_id:
+      typeof raw.provider_id === 'string' && raw.provider_id ? raw.provider_id : null,
+    provider_key_id:
+      typeof raw.provider_key_id === 'string' && raw.provider_key_id
+        ? raw.provider_key_id
+        : null,
+    provider_key_name:
+      typeof raw.provider_key_name === 'string' && raw.provider_key_name
+        ? raw.provider_key_name
+        : null,
+    model_id: typeof raw.model_id === 'string' && raw.model_id ? raw.model_id : null,
+    params: params && typeof params === 'object' && !Array.isArray(params) ? params : {},
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
+  };
+}
+
+function normalizeImportantDateItem(raw: unknown): ImportantDateItem | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const title =
+    typeof obj.title === 'string' && obj.title.trim()
+      ? obj.title.trim()
+      : typeof obj.name === 'string' && obj.name.trim()
+        ? obj.name.trim()
+        : '';
+  const month = asOptionalNumber(obj.month);
+  const day = asOptionalNumber(obj.day);
+  if (!title || month === undefined || day === undefined) return null;
+  const isLunar =
+    typeof obj.is_lunar === 'boolean'
+      ? obj.is_lunar
+      : String(obj.calendar ?? 'solar').toLowerCase() === 'lunar';
+  return {
+    id: typeof obj.id === 'string' && obj.id ? obj.id : undefined,
+    title,
+    name: title,
+    month: Math.round(month),
+    day: Math.round(day),
+    is_lunar: isLunar,
+    calendar: isLunar ? 'lunar' : 'solar',
+    note: typeof obj.note === 'string' ? obj.note : '',
+  };
+}
+
+function normalizeUserPersona(raw: unknown): UserPersona {
+  const up =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  const refImageAssetId =
+    typeof up.ref_image_asset_id === 'string' && up.ref_image_asset_id.trim()
+      ? up.ref_image_asset_id.trim()
+      : null;
+  const refImageEtag =
+    typeof up.ref_image_etag === 'string' && up.ref_image_etag.trim()
+      ? up.ref_image_etag.trim().replace(/^W\//i, '').replace(/^"+|"+$/g, '')
+      : null;
+  const rawRefImageUrl =
+    typeof up.ref_image_url === 'string' && up.ref_image_url.trim()
+      ? up.ref_image_url.trim()
+      : null;
+  const refImageUrl =
+    rawRefImageUrl ??
+    (refImageAssetId
+      ? refImageEtag
+        ? `/api/system/user-persona/assets/${encodeURIComponent(refImageAssetId)}?v=${encodeURIComponent(refImageEtag)}`
+        : `/api/system/user-persona/assets/${encodeURIComponent(refImageAssetId)}`
+      : null);
+  return {
+    // NEVER .trim() name or description — preserve user text verbatim.
+    name: typeof up.name === 'string' ? up.name : '',
+    description: typeof up.description === 'string' ? up.description : '',
+    appearance_tags: typeof up.appearance_tags === 'string' ? up.appearance_tags : '',
+    ref_image_asset_id: refImageAssetId,
+    ref_image_etag: refImageEtag,
+    ref_image_url: refImageUrl,
+  };
+}
+
+function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfig {
+  const cfg = (raw.config ?? raw) as Record<string, unknown>;
+  const multiCharReplyMode: MultiCharReplyMode =
+    cfg.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial';
+  const importantDatesRaw = Array.isArray(cfg.important_dates) ? cfg.important_dates : [];
+  const importantDates = importantDatesRaw
+    .map((item) => normalizeImportantDateItem(item))
+    .filter((item): item is ImportantDateItem => item !== null);
+  const holidayOverrides =
+    cfg.holiday_overrides &&
+    typeof cfg.holiday_overrides === 'object' &&
+    !Array.isArray(cfg.holiday_overrides)
+      ? (cfg.holiday_overrides as Record<string, HolidayOverrideValue>)
+      : {};
+  return {
+    system_timezone: String(cfg.system_timezone ?? 'Asia/Shanghai'),
+    user_persona: normalizeUserPersona(cfg.user_persona),
+    town_world_prompt: typeof cfg.town_world_prompt === 'string' ? cfg.town_world_prompt : '',
+    user_room_id: typeof cfg.user_room_id === 'string' ? cfg.user_room_id : null,
+    history_max_turns: Number(cfg.history_max_turns ?? 20),
+    history_max_chars: Number(cfg.history_max_chars ?? 12000),
+    vision_recent_turns: Number(cfg.vision_recent_turns ?? 3),
+    phone_debounce_enabled: Boolean(cfg.phone_debounce_enabled ?? true),
+    phone_debounce_ms: Number(cfg.phone_debounce_ms ?? 2000),
+    aether_filter_english_cot: Boolean(cfg.aether_filter_english_cot ?? true),
+    sleep_gate_enabled:
+      cfg.sleep_gate_enabled === undefined ? undefined : Boolean(cfg.sleep_gate_enabled),
+    multi_char_reply_mode: multiCharReplyMode,
+    important_dates: importantDates,
+    holiday_overrides: holidayOverrides,
+    trace_max_rows: Number(cfg.trace_max_rows ?? 300),
+    trace_max_bytes: Number(cfg.trace_max_bytes ?? 52428800),
+  };
+}
+
+function normalizePlaceFloor(raw: Record<string, unknown>, fallbackIndex = 0): PlaceFloor {
+  const rawId = typeof raw.id === 'string' ? raw.id.trim().toLowerCase() : '';
+  const id = rawId || (fallbackIndex === 0 ? '1f' : `${fallbackIndex + 1}f`);
+  const name =
+    typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : id.toUpperCase();
+  const sortOrder = asOptionalNumber(raw.sort_order) ?? fallbackIndex + 1;
+  const imageUrl =
+    typeof raw.image_url === 'string' && raw.image_url.trim() ? raw.image_url.trim() : null;
+  const hasPreset = Boolean(raw.has_preset);
+  const bgCleared = typeof raw.bg_cleared === 'boolean' ? raw.bg_cleared : undefined;
+  const rawBgMode = raw.bg_mode;
+  const bgMode: MapBgMode =
+    rawBgMode === 'preset' || rawBgMode === 'custom' || rawBgMode === 'svg'
+      ? rawBgMode
+      : bgCleared
+        ? 'svg'
+        : imageUrl
+          ? hasPreset && !imageUrl.includes('?v=')
+            ? 'preset'
+            : 'custom'
+          : 'svg';
+  return {
+    id,
+    name,
+    sort_order: sortOrder,
+    image_url: imageUrl,
+    has_preset: hasPreset,
+    bg_mode: bgMode,
+    bg_cleared: bgCleared,
+  };
+}
+
+function normalizePlaceFloors(raw: unknown): PlaceFloor[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const staged: Array<{ floor: PlaceFloor; idx: number }> = [];
+  raw.forEach((item, idx) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+    const floor = normalizePlaceFloor(item as Record<string, unknown>, idx);
+    if (seen.has(floor.id)) return;
+    seen.add(floor.id);
+    staged.push({ floor, idx });
+  });
+  staged.sort((a, b) => a.floor.sort_order - b.floor.sort_order || a.idx - b.idx);
+  return staged.map((entry) => entry.floor);
+}
+
+function normalizeRoom(raw: Record<string, unknown>, fallbackPlaceId = ''): Room {
+  const floorId =
+    typeof raw.floor_id === 'string' && raw.floor_id.trim()
+      ? raw.floor_id.trim().toLowerCase()
+      : '1f';
+  return {
+    id: String(raw.id ?? ''),
+    place_id: String(raw.place_id ?? fallbackPlaceId),
+    floor_id: floorId,
+    name: String(raw.name ?? ''),
+    description: typeof raw.description === 'string' ? raw.description : '',
+    room_x: asOptionalNumber(raw.room_x),
+    room_y: asOptionalNumber(raw.room_y),
+    bg_image_url: typeof raw.bg_image_url === 'string' ? raw.bg_image_url : null,
+    icon: typeof raw.icon === 'string' ? raw.icon : null,
+    sort_order: asOptionalNumber(raw.sort_order) ?? 0,
+    enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+  };
+}
+
+function normalizeTownPlace(raw: Record<string, unknown>): TownPlace {
+  const id = String(raw.id ?? '');
+  const roomsRaw = Array.isArray(raw.rooms) ? raw.rooms : [];
+  const rooms = roomsRaw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => normalizeRoom(item, id));
+  const floors = normalizePlaceFloors(raw.floors);
+  return {
+    id,
+    name: String(raw.name ?? ''),
+    description: typeof raw.description === 'string' ? raw.description : '',
+    category: typeof raw.category === 'string' ? raw.category : 'public',
+    map_x: asOptionalNumber(raw.map_x),
+    map_y: asOptionalNumber(raw.map_y),
+    cover_image_url: typeof raw.cover_image_url === 'string' ? raw.cover_image_url : null,
+    icon: typeof raw.icon === 'string' ? raw.icon : null,
+    sort_order: asOptionalNumber(raw.sort_order) ?? 0,
+    enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+    floors,
+    rooms,
+  };
+}
+
+function normalizeMapCharacter(raw: Record<string, unknown>): MapCharacterBrief {
+  const moodWhisper =
+    typeof raw.mood_whisper === 'string' && raw.mood_whisper.trim()
+      ? raw.mood_whisper.trim()
+      : null;
+  return {
+    id: String(raw.id ?? ''),
+    name: String(raw.name ?? ''),
+    avatar_url: typeof raw.avatar_url === 'string' ? raw.avatar_url : null,
+    room_id: typeof raw.room_id === 'string' ? raw.room_id : null,
+    room_name: typeof raw.room_name === 'string' ? raw.room_name : null,
+    activity_text: typeof raw.activity_text === 'string' ? raw.activity_text : '',
+    activity_basis: typeof raw.activity_basis === 'string' ? raw.activity_basis : undefined,
+    sleep_state: typeof raw.sleep_state === 'string' ? raw.sleep_state : 'awake',
+    mood_whisper: moodWhisper,
+    current_outfit: normalizeCurrentOutfit(raw.current_outfit ?? raw.current_outfit_json),
+    transit: normalizeCharacterTransit(raw.transit),
+  };
+}
+
+function normalizeTownMapPlace(raw: Record<string, unknown>): TownMapPlace {
+  const id = String(raw.id ?? '');
+  const rooms = Array.isArray(raw.rooms)
+    ? raw.rooms
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => normalizeRoom(item, id))
+    : undefined;
+  const floors = normalizePlaceFloors(raw.floors);
+  const charsRaw = Array.isArray(raw.characters) ? raw.characters : [];
+  return {
+    id,
+    name: String(raw.name ?? ''),
+    description: typeof raw.description === 'string' ? raw.description : '',
+    category: typeof raw.category === 'string' ? raw.category : 'public',
+    map_x: typeof raw.map_x === 'number' && Number.isFinite(raw.map_x) ? raw.map_x : 50,
+    map_y: typeof raw.map_y === 'number' && Number.isFinite(raw.map_y) ? raw.map_y : 50,
+    cover_image_url: typeof raw.cover_image_url === 'string' ? raw.cover_image_url : null,
+    icon: typeof raw.icon === 'string' ? raw.icon : null,
+    sort_order: typeof raw.sort_order === 'number' ? raw.sort_order : 0,
+    enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+    room_count:
+      typeof raw.room_count === 'number'
+        ? raw.room_count
+        : Array.isArray(rooms)
+          ? rooms.length
+          : 0,
+    floors,
+    rooms,
+    characters: charsRaw.map((c) => normalizeMapCharacter(c as Record<string, unknown>)),
+  };
+}
+
+function normalizeMapConfig(raw: unknown): MapConfig {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const tod = obj.time_of_day_override;
+  const validTod: TimeOfDay | null =
+    tod === 'morning' || tod === 'afternoon' || tod === 'dusk' || tod === 'night' ? tod : null;
+  const rawBgMode = obj.bg_mode;
+  const bgMode: MapBgMode | undefined =
+    rawBgMode === 'preset' || rawBgMode === 'custom' || rawBgMode === 'svg'
+      ? rawBgMode
+      : undefined;
+  const bgCleared = typeof obj.bg_cleared === 'boolean' ? obj.bg_cleared : undefined;
+  const hasPresetBg = typeof obj.has_preset_bg === 'boolean' ? obj.has_preset_bg : undefined;
+  return {
+    bg_asset_id: typeof obj.bg_asset_id === 'string' && obj.bg_asset_id ? obj.bg_asset_id : null,
+    bg_image_url: typeof obj.bg_image_url === 'string' && obj.bg_image_url ? obj.bg_image_url : null,
+    bg_night_asset_id:
+      typeof obj.bg_night_asset_id === 'string' && obj.bg_night_asset_id
+        ? obj.bg_night_asset_id
+        : null,
+    bg_night_image_url:
+      typeof obj.bg_night_image_url === 'string' && obj.bg_night_image_url
+        ? obj.bg_night_image_url
+        : null,
+    time_of_day_override: validTod,
+    bg_cleared: bgCleared,
+    has_preset_bg: hasPresetBg,
+    bg_mode: bgMode,
+  };
+}
+
+function normalizeScheduleStartMinute(val: unknown): number {
+  const num = asOptionalNumber(val);
+  if (num === undefined) return 0;
+  const clamped = Math.max(0, Math.min(45, Math.floor(num)));
+  return Math.floor(clamped / 15) * 15;
+}
+
+function normalizeScheduleDurationMinutes(val: unknown, startMinute: number): number {
+  const maxRemaining = Math.max(15, 60 - startMinute);
+  const num = asOptionalNumber(val);
+  if (num === undefined) return maxRemaining;
+  const clamped = Math.max(15, Math.min(maxRemaining, Math.round(num / 15) * 15));
+  return clamped;
+}
+
+export function formatScheduleTimeLabel(
+  hour: number,
+  startMinute = 0,
+  durationMinutes = 60,
+): string {
+  const h = Number.isFinite(hour) ? Math.max(0, Math.min(23, Math.floor(hour))) : 0;
+  const sm = normalizeScheduleStartMinute(startMinute);
+  const dm = normalizeScheduleDurationMinutes(durationMinutes, sm);
+  const hh = String(h).padStart(2, '0');
+  if (sm === 0 && dm === 60) {
+    return `${hh}:00`;
+  }
+  const endTotal = sm + dm;
+  const endStr =
+    endTotal >= 60
+      ? `${String(h + 1).padStart(2, '0')}:00`
+      : `${hh}:${String(endTotal).padStart(2, '0')}`;
+  return `${hh}:${String(sm).padStart(2, '0')}–${endStr}`;
+}
+
+function normalizeScheduleSlot(raw: Record<string, unknown>): ScheduleSlot {
+  const companion = safeParseJson<string[]>(
+    raw.companion_with ?? raw.companion_with_json,
+    [],
+  );
+  const hour = Number(raw.hour ?? 0);
+  const startMinute = normalizeScheduleStartMinute(raw.start_minute);
+  const durationMinutes = normalizeScheduleDurationMinutes(raw.duration_minutes, startMinute);
+  const endMinute = Math.min(60, startMinute + durationMinutes);
+  const rawLabel = typeof raw.time_label === 'string' ? raw.time_label.trim() : '';
+  const timeLabel = rawLabel || formatScheduleTimeLabel(hour, startMinute, durationMinutes);
+  return {
+    id: Number(raw.id ?? 0),
+    character_id: String(raw.character_id ?? ''),
+    local_date: String(raw.local_date ?? ''),
+    hour,
+    start_minute: startMinute,
+    duration_minutes: durationMinutes,
+    end_minute: endMinute,
+    time_label: timeLabel,
+    room_id: typeof raw.room_id === 'string' ? raw.room_id : null,
+    room_name: typeof raw.room_name === 'string' ? raw.room_name : null,
+    place_id: typeof raw.place_id === 'string' ? raw.place_id : null,
+    place_name: typeof raw.place_name === 'string' ? raw.place_name : null,
+    activity: typeof raw.activity === 'string' ? raw.activity : '',
+    detail_note: typeof raw.detail_note === 'string' ? raw.detail_note : '',
+    companion_with: Array.isArray(companion) ? companion : [],
+    status: typeof raw.status === 'string' ? raw.status : 'planned',
+    execution_receipt:
+      typeof raw.execution_receipt === 'string' ? raw.execution_receipt : null,
+    source: typeof raw.source === 'string' ? raw.source : 'daily_gen',
+    locked_by_user: Boolean(raw.locked_by_user),
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
+  };
+}
+
+function normalizeScheduleRevision(raw: Record<string, unknown>): ScheduleRevision {
+  const before = safeParseJson<ScheduleRevisionSnapshot>(
+    raw.before ?? raw.before_json,
+    {},
+  );
+  const after = safeParseJson<ScheduleRevisionSnapshot>(
+    raw.after ?? raw.after_json,
+    {},
+  );
+  const startMinute = normalizeScheduleStartMinute(raw.start_minute);
+  const durationMinutes = normalizeScheduleDurationMinutes(raw.duration_minutes, startMinute);
+  return {
+    id: Number(raw.id ?? 0),
+    character_id: String(raw.character_id ?? ''),
+    local_date: String(raw.local_date ?? ''),
+    hour: Number(raw.hour ?? 0),
+    start_minute: startMinute,
+    duration_minutes: durationMinutes,
+    before: before && typeof before === 'object' ? before : {},
+    after: after && typeof after === 'object' ? after : {},
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    trigger_type: typeof raw.trigger_type === 'string' ? raw.trigger_type : 'manual',
+    trigger_message_id:
+      typeof raw.trigger_message_id === 'number' ? raw.trigger_message_id : null,
+    trace_id: typeof raw.trace_id === 'string' ? raw.trace_id : null,
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
+  };
+}
+
+// --- M3 Normalizers ---
+
+function normalizeWorldbookEntry(raw: Record<string, unknown>): WorldbookEntry {
+  const triggerModeRaw = String(raw.trigger_mode ?? 'keyword');
+  const triggerMode: WorldbookTriggerMode =
+    triggerModeRaw === 'constant' || triggerModeRaw === 'regex' ? triggerModeRaw : 'keyword';
+
+  const secLogicRaw = String(raw.secondary_logic ?? 'and_any');
+  const secondaryLogic: WorldbookSecondaryLogic =
+    secLogicRaw === 'and_all' || secLogicRaw === 'not_any' ? secLogicRaw : 'and_any';
+
+  const slotRaw = String(raw.insertion_slot ?? 'dynamic_tail');
+  const insertionSlot: WorldbookInsertionSlot =
+    slotRaw === 'static_prefix' ? 'static_prefix' : 'dynamic_tail';
+
+  return {
+    id: String(raw.id ?? ''),
+    name: String(raw.name ?? ''),
+    // NEVER .trim() worldbook content! Preserve verbatim.
+    content: typeof raw.content === 'string' ? raw.content : '',
+    enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+    trigger_mode: triggerMode,
+    keywords: asStringArray(raw.keywords ?? raw.keywords_json),
+    secondary_keys: asStringArray(raw.secondary_keys ?? raw.secondary_keys_json),
+    secondary_logic: secondaryLogic,
+    scan_depth: asOptionalNumber(raw.scan_depth) ?? 6,
+    insertion_slot: insertionSlot,
+    priority: asOptionalNumber(raw.priority) ?? 100,
+    scope_character_id:
+      typeof raw.scope_character_id === 'string' && raw.scope_character_id
+        ? raw.scope_character_id
+        : null,
+    scope_place_id:
+      typeof raw.scope_place_id === 'string' && raw.scope_place_id ? raw.scope_place_id : null,
+    scope_room_id:
+      typeof raw.scope_room_id === 'string' && raw.scope_room_id ? raw.scope_room_id : null,
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
+  };
+}
+
+function normalizeWorldbookTestResult(raw: Record<string, unknown>): WorldbookTestResult {
+  const matchedRaw = Array.isArray(raw.matched_entries) ? raw.matched_entries : [];
+  const droppedRaw = Array.isArray(raw.dropped_items) ? raw.dropped_items : [];
+
+  const matched_entries: WorldbookMatchedEntry[] = matchedRaw.map((item) => {
+    const m = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    return {
+      id: String(m.id ?? ''),
+      name: String(m.name ?? m.id ?? ''),
+      trigger_mode: String(m.trigger_mode ?? 'keyword'),
+      hit: String(m.hit ?? m.matched_keyword ?? ''),
+      insertion_slot: String(m.insertion_slot ?? 'dynamic_tail'),
+      recursion_depth: asOptionalNumber(m.recursion_depth) ?? 0,
+      chars: asOptionalNumber(m.chars) ?? 0,
+      priority: asOptionalNumber(m.priority),
+    };
+  });
+
+  const dropped_items: WorldbookDroppedItem[] = droppedRaw.map((item) => {
+    const d = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    return {
+      source: String(d.source ?? d.id ?? ''),
+      id: typeof d.id === 'string' ? d.id : undefined,
+      name: typeof d.name === 'string' ? d.name : undefined,
+      reason: String(d.reason ?? 'budget'),
+      chars: asOptionalNumber(d.chars),
+      priority: asOptionalNumber(d.priority),
+      insertion_slot: typeof d.insertion_slot === 'string' ? d.insertion_slot : undefined,
+    };
+  });
+
+  return {
+    static_entries: Array.isArray(raw.static_entries)
+      ? (raw.static_entries as Array<Record<string, unknown>>)
+      : [],
+    dynamic_entries: Array.isArray(raw.dynamic_entries)
+      ? (raw.dynamic_entries as Array<Record<string, unknown>>)
+      : [],
+    static_text: typeof raw.static_text === 'string' ? raw.static_text : '',
+    dynamic_text: typeof raw.dynamic_text === 'string' ? raw.dynamic_text : '',
+    matched_entries,
+    dropped_items,
+    max_chars: asOptionalNumber(raw.max_chars) ?? 2500,
+    used_chars: asOptionalNumber(raw.used_chars) ?? 0,
+  };
+}
+
+function normalizeCoreCard(raw: Record<string, unknown>): CharacterCoreCard {
+  return {
+    id: Number(raw.id ?? 0),
+    character_id: String(raw.character_id ?? ''),
+    label: String(raw.label ?? ''),
+    kind: String(raw.kind ?? 'profile'),
+    content: typeof raw.content === 'string' ? raw.content : '',
+    priority: asOptionalNumber(raw.priority) ?? 50,
+    enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+    updated_by: String(raw.updated_by ?? 'user'),
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
+  };
+}
+
+function normalizeMemoryItem(raw: Record<string, unknown>): MemoryItem {
+  const feedback = safeParseJson<Record<string, unknown>>(
+    raw.mention_feedback ?? raw.mention_feedback_json,
+    {},
+  );
+  return {
+    id: Number(raw.id ?? 0),
+    character_id: String(raw.character_id ?? ''),
+    tier: String(raw.tier ?? 'atom'),
+    atom_type: String(raw.atom_type ?? 'unknown'),
+    durability: String(raw.durability ?? 'normal'),
+    imprint_level: String(raw.imprint_level ?? 'normal'),
+    diary_date: typeof raw.diary_date === 'string' && raw.diary_date ? raw.diary_date : null,
+    subject: typeof raw.subject === 'string' ? raw.subject : '',
+    polarity: String(raw.polarity ?? 'affirm'),
+    content: typeof raw.content === 'string' ? raw.content : '',
+    evidence_excerpt:
+      typeof raw.evidence_excerpt === 'string' && raw.evidence_excerpt
+        ? raw.evidence_excerpt
+        : null,
+    topics: asStringArray(raw.topics ?? raw.topics_json),
+    importance: asOptionalNumber(raw.importance) ?? 0.5,
+    salience: asOptionalNumber(raw.salience) ?? 0.5,
+    reinforcement_count: asOptionalNumber(raw.reinforcement_count) ?? 0,
+    mention_policy: String(raw.mention_policy ?? 'direct'),
+    event_time: typeof raw.event_time === 'string' && raw.event_time ? raw.event_time : null,
+    valid_from: typeof raw.valid_from === 'string' && raw.valid_from ? raw.valid_from : null,
+    valid_to: typeof raw.valid_to === 'string' && raw.valid_to ? raw.valid_to : null,
+    superseded_by: asOptionalNumber(raw.superseded_by) ?? null,
+    mention_feedback: feedback && typeof feedback === 'object' && !Array.isArray(feedback) ? feedback : {},
+    source_msg_ids: asNumberArray(raw.source_msg_ids ?? raw.source_msg_ids_json),
+    status: String(raw.status ?? 'active'),
+    last_accessed_at:
+      typeof raw.last_accessed_at === 'string' && raw.last_accessed_at
+        ? raw.last_accessed_at
+        : null,
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
+  };
+}
+
+function normalizeRecallCandidate(raw: Record<string, unknown>): MemoryRecallCandidate {
+  const nested =
+    raw.memory && typeof raw.memory === 'object' && !Array.isArray(raw.memory)
+      ? (raw.memory as Record<string, unknown>)
+      : null;
+  const scores =
+    raw.scores && typeof raw.scores === 'object' && !Array.isArray(raw.scores)
+      ? (raw.scores as Record<string, unknown>)
+      : null;
+  const merged = { ...(nested ?? {}), ...raw };
+
+  return {
+    ...merged,
+    id: Number(merged.id ?? merged.memory_id ?? 0),
+    character_id: typeof merged.character_id === 'string' ? merged.character_id : undefined,
+    tier: typeof merged.tier === 'string' ? merged.tier : undefined,
+    atom_type: typeof merged.atom_type === 'string' ? merged.atom_type : undefined,
+    imprint_level: typeof merged.imprint_level === 'string' ? merged.imprint_level : undefined,
+    mention_policy: typeof merged.mention_policy === 'string' ? merged.mention_policy : undefined,
+    content: typeof merged.content === 'string' ? merged.content : '',
+    evidence_excerpt:
+      typeof merged.evidence_excerpt === 'string' && merged.evidence_excerpt
+        ? merged.evidence_excerpt
+        : null,
+    score: asOptionalNumber(
+      merged.score ?? merged.final_score ?? merged.total_score ?? scores?.final ?? scores?.total,
+    ),
+    fts_score: asOptionalNumber(
+      merged.fts_score ?? merged.bm25_score ?? merged.sparse_score ?? scores?.fts ?? scores?.bm25,
+    ),
+    vector_score: asOptionalNumber(
+      merged.vector_score ??
+        merged.dense_score ??
+        merged.cosine_score ??
+        scores?.vector ??
+        scores?.dense,
+    ),
+    graph_score: asOptionalNumber(
+      merged.graph_score ?? merged.graph_boost ?? scores?.graph,
+    ),
+    rerank_score: asOptionalNumber(merged.rerank_score ?? scores?.rerank),
+    freshness: asOptionalNumber(
+      merged.freshness ?? merged.freshness_multiplier ?? merged.decay_multiplier ?? scores?.freshness,
+    ),
+    emotion_mod: asOptionalNumber(
+      merged.emotion_mod ?? merged.emotion_modulation ?? scores?.emotion_mod,
+    ),
+    importance: asOptionalNumber(merged.importance),
+    channels: Array.isArray(merged.channels)
+      ? merged.channels.map((c) => String(c))
+      : Array.isArray(merged.sources)
+        ? merged.sources.map((c) => String(c))
+        : undefined,
+  };
+}
+
+function normalizeBlockedCandidate(raw: Record<string, unknown>): MemoryBlockedCandidate {
+  const nested =
+    raw.memory && typeof raw.memory === 'object' && !Array.isArray(raw.memory)
+      ? (raw.memory as Record<string, unknown>)
+      : null;
+  const merged = { ...(nested ?? {}), ...raw };
+  return {
+    ...merged,
+    id: (merged.id ?? merged.memory_id ?? '-') as number | string,
+    reason: String(merged.reason ?? merged.block_reason ?? 'filtered'),
+    content:
+      typeof merged.content === 'string'
+        ? merged.content
+        : typeof merged.snippet === 'string'
+          ? merged.snippet
+          : undefined,
+    tier: typeof merged.tier === 'string' ? merged.tier : undefined,
+    status: typeof merged.status === 'string' ? merged.status : undefined,
+    mention_policy: typeof merged.mention_policy === 'string' ? merged.mention_policy : undefined,
+  };
+}
+
+function normalizeRecallTestResult(raw: Record<string, unknown>): MemoryRecallTestResult {
+  const recalledRaw = Array.isArray(raw.recalled)
+    ? raw.recalled
+    : Array.isArray(raw.memories)
+      ? raw.memories
+      : Array.isArray(raw.items)
+        ? raw.items
+        : [];
+  const blockedRaw = Array.isArray(raw.blocked_candidates)
+    ? raw.blocked_candidates
+    : Array.isArray(raw.blocked)
+      ? raw.blocked
+      : [];
+
+  return {
+    route_layer: String(raw.route_layer ?? 'standard_recall'),
+    route_reason: typeof raw.route_reason === 'string' ? raw.route_reason : undefined,
+    window_label: typeof raw.window_label === 'string' ? raw.window_label : null,
+    degraded_to_fts: Boolean(raw.degraded_to_fts),
+    recalled: recalledRaw.map((item) =>
+      normalizeRecallCandidate((item && typeof item === 'object' ? item : {}) as Record<string, unknown>),
+    ),
+    blocked_candidates: blockedRaw.map((item) =>
+      normalizeBlockedCandidate((item && typeof item === 'object' ? item : {}) as Record<string, unknown>),
+    ),
+    memory_briefing_text:
+      typeof raw.memory_briefing_text === 'string'
+        ? raw.memory_briefing_text
+        : typeof raw.memory_briefing === 'string'
+          ? raw.memory_briefing
+          : '',
+    relevant_memories_text:
+      typeof raw.relevant_memories_text === 'string'
+        ? raw.relevant_memories_text
+        : typeof raw.relevant_memories === 'string'
+          ? raw.relevant_memories
+          : '',
+    core_cards_text: typeof raw.core_cards_text === 'string' ? raw.core_cards_text : undefined,
+  };
+}
+
+// --- Character Reference Image APIs (standalone & attached to `api`) ---
+
+export async function uploadCharacterRefImage(
+  charId: string,
+  file: File,
+  opts?: CharacterRefImageOptions,
+): Promise<Character> {
+  const form = new FormData();
+  form.append('file', file);
+  if (opts?.set_as_avatar !== undefined) {
+    form.append('set_as_avatar', opts.set_as_avatar ? 'true' : 'false');
+  }
+  if (opts?.extract_tags !== undefined) {
+    form.append('extract_tags', opts.extract_tags ? 'true' : 'false');
+  }
+  if (opts?.overwrite_tags !== undefined) {
+    form.append('overwrite_tags', opts.overwrite_tags ? 'true' : 'false');
+  }
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/characters/${encodeURIComponent(charId)}/reference-image`,
+    {
+      method: 'POST',
+      body: form,
+      isFormData: true,
+      timeoutMs: UPLOAD_REQUEST_TIMEOUT_MS,
+    },
+  );
+  return normalizeCharacter((raw.character ?? raw) as Record<string, unknown>);
+}
+
+export async function adoptCharacterRefFromGallery(
+  charId: string,
+  generatedImageId: string,
+  opts?: CharacterRefImageOptions,
+): Promise<Character> {
+  const body: Record<string, unknown> = {
+    generated_image_id: generatedImageId,
+  };
+  if (opts?.set_as_avatar !== undefined) body.set_as_avatar = opts.set_as_avatar;
+  if (opts?.extract_tags !== undefined) body.extract_tags = opts.extract_tags;
+  if (opts?.overwrite_tags !== undefined) body.overwrite_tags = opts.overwrite_tags;
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/characters/${encodeURIComponent(charId)}/reference-image`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      timeoutMs: UPLOAD_REQUEST_TIMEOUT_MS,
+    },
+  );
+  return normalizeCharacter((raw.character ?? raw) as Record<string, unknown>);
+}
+
+export async function generateCharacterRefImage(
+  charId: string,
+  body?: GenerateCharacterRefImagePayload,
+): Promise<GenerateCharacterRefImageResponse> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/characters/${encodeURIComponent(charId)}/reference-image/generate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    },
+  );
+  return {
+    character: normalizeCharacter((raw.character ?? raw) as Record<string, unknown>),
+    generated_image_id: String(raw.generated_image_id ?? ''),
+    backend_used: String(raw.backend_used ?? ''),
+    prompt_used: String(raw.prompt_used ?? ''),
+  };
+}
+
+export async function setCharacterRefAsAvatar(charId: string): Promise<Character> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/characters/${encodeURIComponent(charId)}/reference-image/set-avatar`,
+    {
+      method: 'POST',
+    },
+  );
+  return normalizeCharacter((raw.character ?? raw) as Record<string, unknown>);
+}
+
+export async function deleteCharacterRefImage(charId: string): Promise<Character> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/characters/${encodeURIComponent(charId)}/reference-image`,
+    {
+      method: 'DELETE',
+    },
+  );
+  return normalizeCharacter((raw.character ?? raw) as Record<string, unknown>);
+}
+
+// --- User Persona Reference Image APIs (standalone & attached to `api`) ---
+
+export async function uploadUserReferenceImage(
+  file: File,
+  options?: UserRefImageUploadOptions,
+): Promise<UserRefImageMutationResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  if (options?.extractTags !== undefined) {
+    form.append('extract_tags', options.extractTags ? 'true' : 'false');
+  }
+  if (options?.overwriteTags !== undefined) {
+    form.append('overwrite_tags', options.overwriteTags ? 'true' : 'false');
+  }
+  const raw = await apiRequest<Record<string, unknown>>(
+    '/api/system/user-persona/reference-image',
+    {
+      method: 'POST',
+      body: form,
+      isFormData: true,
+      timeoutMs: UPLOAD_REQUEST_TIMEOUT_MS,
+    },
+  );
+  return {
+    user_persona: normalizeUserPersona(raw.user_persona ?? raw),
+    extracted_tags: asOptionalNullableString(raw.extracted_tags) ?? null,
+    extract_error: asOptionalNullableString(raw.extract_error) ?? null,
+  };
+}
+
+export async function extractUserAppearanceTags(
+  overwriteTags = true,
+): Promise<UserRefImageMutationResponse> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    '/api/system/user-persona/extract-tags',
+    {
+      method: 'POST',
+      body: JSON.stringify({ overwrite_tags: overwriteTags }),
+      timeoutMs: UPLOAD_REQUEST_TIMEOUT_MS,
+    },
+  );
+  return {
+    user_persona: normalizeUserPersona(raw.user_persona ?? raw),
+    extracted_tags: asOptionalNullableString(raw.extracted_tags) ?? null,
+    extract_error: asOptionalNullableString(raw.extract_error) ?? null,
+  };
+}
+
+export async function deleteUserReferenceImage(): Promise<UserRefImageDeleteResponse> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    '/api/system/user-persona/reference-image',
+    {
+      method: 'DELETE',
+    },
+  );
+  return {
+    user_persona: normalizeUserPersona(raw.user_persona ?? raw),
+  };
+}
+
+// --- Wave 1D & Named Standalone API Helpers (also attached to `api`) ---
+
+export interface LoginOptions {
+  device_name?: string;
+  device_type?: 'web' | 'android_apk' | string;
+  issue_token?: boolean;
+}
+
+export async function login(payload: LoginRequest): Promise<LoginResponse>;
+export async function login(password: string, opts?: LoginOptions): Promise<LoginResponse>;
+export async function login(
+  passwordOrPayload: string | LoginRequest,
+  opts?: LoginOptions,
+): Promise<LoginResponse> {
+  const payload: LoginRequest =
+    typeof passwordOrPayload === 'string'
+      ? {
+          password: passwordOrPayload,
+          device_name:
+            opts?.device_name ??
+            (opts?.device_type === 'android_apk' ? 'Android APK' : 'Web Browser'),
+          device_type: opts?.device_type ?? 'web',
+          issue_token: opts?.issue_token ?? opts?.device_type === 'android_apk',
+        }
+      : passwordOrPayload;
+  const res = await apiRequest<LoginResponse>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    skipAuthCallback: true,
+  });
+  if (
+    !res ||
+    typeof res !== 'object' ||
+    Array.isArray(res) ||
+    (res.authenticated !== true && res.ok !== true)
+  ) {
+    throw new ApiError(0, 'INVALID_SERVER_RESPONSE', INVALID_SERVER_RESPONSE_MESSAGE);
+  }
+  if (res.token && typeof res.token === 'string' && res.token.trim()) {
+    setStoredToken(res.token.trim());
+  }
+  return res;
+}
+
+function normalizeMapAssetUploadResponse(
+  raw: Record<string, unknown>,
+  fallbackRole: string,
+): MapAssetUploadResponse {
+  const mapConfig = raw.map_config ? normalizeMapConfig(raw.map_config) : undefined;
+  const floor =
+    raw.floor && typeof raw.floor === 'object' && !Array.isArray(raw.floor)
+      ? normalizePlaceFloor(raw.floor as Record<string, unknown>)
+      : undefined;
+  const floors = normalizePlaceFloors(raw.floors);
+  const rawBgMode = raw.bg_mode ?? floor?.bg_mode ?? mapConfig?.bg_mode;
+  const bgMode: MapBgMode | undefined =
+    rawBgMode === 'preset' || rawBgMode === 'custom' || rawBgMode === 'svg'
+      ? rawBgMode
+      : undefined;
+  const url = typeof raw.url === 'string' ? raw.url : (floor?.image_url ?? '');
+  return {
+    asset_id: String(raw.asset_id ?? raw.id ?? ''),
+    url,
+    image_url:
+      typeof raw.image_url === 'string'
+        ? raw.image_url
+        : raw.image_url === null
+          ? null
+          : floor?.image_url,
+    etag: typeof raw.etag === 'string' ? raw.etag : null,
+    role: typeof raw.role === 'string' ? raw.role : fallbackRole,
+    target_id: typeof raw.target_id === 'string' ? raw.target_id : null,
+    place_id: typeof raw.place_id === 'string' ? raw.place_id : undefined,
+    floor_id: typeof raw.floor_id === 'string' ? raw.floor_id : floor?.id,
+    mime: typeof raw.mime === 'string' ? raw.mime : undefined,
+    bytes: asOptionalNumber(raw.bytes),
+    sha256: typeof raw.sha256 === 'string' ? raw.sha256 : undefined,
+    source_generated_image_id:
+      typeof raw.source_generated_image_id === 'string'
+        ? raw.source_generated_image_id
+        : undefined,
+    bg_mode: bgMode,
+    bg_cleared:
+      typeof raw.bg_cleared === 'boolean'
+        ? raw.bg_cleared
+        : (floor?.bg_cleared ?? mapConfig?.bg_cleared),
+    has_preset_bg:
+      typeof raw.has_preset_bg === 'boolean' ? raw.has_preset_bg : mapConfig?.has_preset_bg,
+    has_preset: typeof raw.has_preset === 'boolean' ? raw.has_preset : floor?.has_preset,
+    map_config: mapConfig,
+    floor,
+    floors,
+  };
+}
+
+function normalizeFloorplanAssetResponse(
+  raw: Record<string, unknown>,
+  fallbackPlaceId: string,
+  fallbackFloorId: string,
+): FloorplanAssetResponse {
+  const floors = normalizePlaceFloors(raw.floors) ?? [];
+  const floorRaw =
+    raw.floor && typeof raw.floor === 'object' && !Array.isArray(raw.floor)
+      ? normalizePlaceFloor(raw.floor as Record<string, unknown>)
+      : (floors.find((f) => f.id === fallbackFloorId) ??
+          normalizePlaceFloor({
+            id: raw.floor_id ?? fallbackFloorId,
+            image_url: raw.image_url,
+            has_preset: raw.has_preset,
+            bg_mode: raw.bg_mode,
+            bg_cleared: raw.bg_cleared,
+          }));
+  const rawBgMode = raw.bg_mode ?? floorRaw.bg_mode;
+  const bgMode: MapBgMode =
+    rawBgMode === 'preset' || rawBgMode === 'custom' || rawBgMode === 'svg'
+      ? rawBgMode
+      : floorRaw.bg_mode;
+  return {
+    cleared: typeof raw.cleared === 'boolean' ? raw.cleared : undefined,
+    restored: typeof raw.restored === 'boolean' ? raw.restored : undefined,
+    place_id: typeof raw.place_id === 'string' && raw.place_id ? raw.place_id : fallbackPlaceId,
+    floor_id: typeof raw.floor_id === 'string' && raw.floor_id ? raw.floor_id : floorRaw.id,
+    bg_mode: bgMode,
+    bg_cleared:
+      typeof raw.bg_cleared === 'boolean' ? raw.bg_cleared : Boolean(floorRaw.bg_cleared),
+    has_preset: typeof raw.has_preset === 'boolean' ? raw.has_preset : floorRaw.has_preset,
+    image_url:
+      typeof raw.image_url === 'string'
+        ? raw.image_url
+        : raw.image_url === null
+          ? null
+          : floorRaw.image_url,
+    floor: floorRaw,
+    floors,
+  };
+}
+
+export async function createPlace(payload: PlaceCreatePayload): Promise<TownMapPlace> {
+  const raw = await apiRequest<Record<string, unknown>>('/api/places', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return normalizeTownMapPlace((raw.place ?? raw) as Record<string, unknown>);
+}
+
+export async function updatePlace(
+  placeId: string,
+  patch: PlaceUpdatePayload,
+): Promise<TownMapPlace> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/places/${encodeURIComponent(placeId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    },
+  );
+  return normalizeTownMapPlace((raw.place ?? raw) as Record<string, unknown>);
+}
+
+export async function deletePlace(placeId: string): Promise<{ deleted: boolean; id: string }> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/places/${encodeURIComponent(placeId)}`,
+    { method: 'DELETE' },
+  );
+  return {
+    deleted: raw?.deleted === undefined ? true : Boolean(raw.deleted),
+    id: typeof raw?.id === 'string' ? raw.id : placeId,
+  };
+}
+
+export async function createRoom(payload: RoomCreatePayload): Promise<Room> {
+  const raw = await apiRequest<Record<string, unknown>>('/api/rooms', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return normalizeRoom((raw.room ?? raw) as Record<string, unknown>, payload.place_id);
+}
+
+export async function updateRoom(roomId: string, patch: RoomUpdatePayload): Promise<Room> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/rooms/${encodeURIComponent(roomId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    },
+  );
+  return normalizeRoom((raw.room ?? raw) as Record<string, unknown>);
+}
+
+export async function deleteRoom(roomId: string): Promise<{ deleted: boolean; id: string }> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/rooms/${encodeURIComponent(roomId)}`,
+    { method: 'DELETE' },
+  );
+  return {
+    deleted: raw?.deleted === undefined ? true : Boolean(raw.deleted),
+    id: typeof raw?.id === 'string' ? raw.id : roomId,
+  };
+}
+
+export async function updatePlaceFloors(
+  placeId: string,
+  floors: FloorItemInput[],
+): Promise<PlaceFloorsUpdateResponse> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/places/${encodeURIComponent(placeId)}/floors`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ floors }),
+    },
+  );
+  return {
+    place_id: typeof raw.place_id === 'string' && raw.place_id ? raw.place_id : placeId,
+    floors: normalizePlaceFloors(raw.floors) ?? [],
+  };
+}
+
+export async function uploadMapAsset(
+  file: File,
+  role: MapAssetRole | string = 'town_bg',
+  targetId?: string,
+  floorId?: string,
+): Promise<MapAssetUploadResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  form.append('role', role);
+  if (targetId && targetId.trim()) {
+    form.append('target_id', targetId.trim());
+  }
+  if (floorId && floorId.trim()) {
+    form.append('floor_id', floorId.trim());
+  }
+  const raw = await apiRequest<Record<string, unknown>>('/api/map/assets', {
+    method: 'POST',
+    body: form,
+    isFormData: true,
+    timeoutMs: UPLOAD_REQUEST_TIMEOUT_MS,
+  });
+  return normalizeMapAssetUploadResponse(raw, role);
+}
+
+export async function adoptMapAssetFromGallery(body: {
+  generated_image_id: string;
+  role: MapAssetRole;
+  target_id?: string;
+  floor_id?: string;
+}): Promise<MapAssetUploadResponse> {
+  const payload: Record<string, unknown> = {
+    generated_image_id: body.generated_image_id,
+    role: body.role,
+  };
+  if (body.target_id !== undefined && body.target_id !== '') {
+    payload.target_id = body.target_id;
+  }
+  if (body.floor_id !== undefined && body.floor_id.trim() !== '') {
+    payload.floor_id = body.floor_id.trim();
+  }
+  const raw = await apiRequest<Record<string, unknown>>('/api/map/assets/from-gallery', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: UPLOAD_REQUEST_TIMEOUT_MS,
+  });
+  return normalizeMapAssetUploadResponse(raw, body.role);
+}
+
+export const adoptGalleryImageAsMapAsset = adoptMapAssetFromGallery;
+
+export async function clearFloorplanAsset(
+  placeId: string,
+  floorId: string,
+): Promise<FloorplanAssetResponse> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/map/assets/floorplan/${encodeURIComponent(placeId)}/${encodeURIComponent(floorId)}`,
+    { method: 'DELETE' },
+  );
+  return normalizeFloorplanAssetResponse(raw, placeId, floorId);
+}
+
+export async function restorePresetFloorplan(
+  placeId: string,
+  floorId: string,
+): Promise<FloorplanAssetResponse> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/map/assets/floorplan/${encodeURIComponent(placeId)}/${encodeURIComponent(floorId)}/restore-preset`,
+    { method: 'POST' },
+  );
+  return normalizeFloorplanAssetResponse(raw, placeId, floorId);
+}
+
+export async function patchScheduleSlot(
+  slotId: number,
+  patch: ScheduleSlotPatchPayload,
+): Promise<ScheduleSlot> {
+  const raw = await apiRequest<Record<string, unknown>>(`/api/schedules/slots/${slotId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+  return normalizeScheduleSlot((raw.slot ?? raw) as Record<string, unknown>);
+}
+
+export const updateScheduleSlot = patchScheduleSlot;
+
+export async function inviteScheduleSlot(
+  body: ScheduleInvitePayload,
+): Promise<ScheduleInviteResponse> {
+  const payload: Record<string, unknown> = {
+    character_id: body.character_id,
+    hour: body.hour,
+  };
+  if (body.date !== undefined) payload.date = body.date;
+  if (body.slot_id !== undefined && body.slot_id !== null) payload.slot_id = body.slot_id;
+  if (body.start_minute !== undefined && body.start_minute !== null) {
+    payload.start_minute = body.start_minute;
+  }
+  if (body.duration_minutes !== undefined && body.duration_minutes !== null) {
+    payload.duration_minutes = body.duration_minutes;
+  }
+  if (body.activity !== undefined) payload.activity = body.activity;
+  if (body.room_id !== undefined) payload.room_id = body.room_id;
+  if (body.detail_note !== undefined) payload.detail_note = body.detail_note;
+
+  const raw = await apiRequest<Record<string, unknown>>('/api/schedule/invite', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  const slot = normalizeScheduleSlot((raw.slot ?? {}) as Record<string, unknown>);
+  const ctxRaw = (raw.invite_context && typeof raw.invite_context === 'object'
+    ? raw.invite_context
+    : {}) as Record<string, unknown>;
+  const suggestedOpener =
+    typeof raw.suggested_opener === 'string'
+      ? raw.suggested_opener
+      : typeof ctxRaw.suggested_opener === 'string'
+        ? ctxRaw.suggested_opener
+        : '';
+  const ctxStartMinute =
+    asOptionalNumber(ctxRaw.start_minute) ?? slot.start_minute ?? body.start_minute ?? 0;
+  const ctxDurationMinutes =
+    asOptionalNumber(ctxRaw.duration_minutes) ?? slot.duration_minutes ?? body.duration_minutes ?? 60;
+  const ctxHour = asOptionalNumber(ctxRaw.hour) ?? slot.hour ?? body.hour;
+  const ctxTimeLabel =
+    typeof ctxRaw.time_label === 'string' && ctxRaw.time_label.trim()
+      ? ctxRaw.time_label.trim()
+      : slot.time_label || formatScheduleTimeLabel(ctxHour, ctxStartMinute, ctxDurationMinutes);
+  return {
+    ok: raw.ok === undefined ? true : Boolean(raw.ok),
+    slot,
+    suggested_opener: suggestedOpener,
+    invite_context: {
+      character_id: String(ctxRaw.character_id ?? slot.character_id ?? body.character_id),
+      character_name: String(ctxRaw.character_name ?? ''),
+      local_date: String(ctxRaw.local_date ?? slot.local_date ?? body.date ?? ''),
+      hour: ctxHour,
+      slot_id: asOptionalNumber(ctxRaw.slot_id) ?? (slot.id || body.slot_id || null),
+      start_minute: ctxStartMinute,
+      duration_minutes: ctxDurationMinutes,
+      time_label: ctxTimeLabel,
+      room_id:
+        typeof ctxRaw.room_id === 'string'
+          ? ctxRaw.room_id
+          : (slot.room_id ?? body.room_id ?? null),
+      room_name: String(ctxRaw.room_name ?? slot.room_name ?? ''),
+      place_name: String(ctxRaw.place_name ?? slot.place_name ?? ''),
+      activity: String(ctxRaw.activity ?? slot.activity ?? ''),
+      suggested_opener: suggestedOpener,
+      recommended_channel: String(ctxRaw.recommended_channel ?? 'phone'),
+      recommended_room_key: String(
+        ctxRaw.recommended_room_key ?? `phone:dm:${body.character_id}`,
+      ),
+    },
+  };
+}
+
+export async function splitScheduleHour(
+  characterId: string,
+  payload: ScheduleSplitHourPayload,
+): Promise<{ slots: ScheduleSlot[] }> {
+  const body: Record<string, unknown> = {
+    date: payload.date,
+    hour: payload.hour,
+  };
+  if (payload.mode !== undefined) body.mode = payload.mode;
+  if (payload.split_at_minute !== undefined) body.split_at_minute = payload.split_at_minute;
+  if (payload.second_room_id !== undefined) body.second_room_id = payload.second_room_id;
+  if (payload.second_activity !== undefined) body.second_activity = payload.second_activity;
+
+  const raw = await apiRequest<unknown>(
+    `/api/schedules/${encodeURIComponent(characterId)}/split-hour`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+  const rawObj = (raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw
+    : {}) as Record<string, unknown>;
+  const slotsRaw = Array.isArray(raw)
+    ? raw
+    : Array.isArray(rawObj.slots)
+      ? rawObj.slots
+      : Array.isArray(rawObj.items)
+        ? rawObj.items
+        : [];
+  const slots = slotsRaw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => normalizeScheduleSlot(item))
+    .toSorted((a, b) => a.hour - b.hour || a.start_minute - b.start_minute);
+  return { slots };
+}
+
+export async function mergeScheduleHour(
+  characterId: string,
+  payload: ScheduleMergeHourPayload,
+): Promise<{ slot: ScheduleSlot }> {
+  const body: Record<string, unknown> = {
+    date: payload.date,
+    hour: payload.hour,
+  };
+  if (payload.keep_slot_id !== undefined) body.keep_slot_id = payload.keep_slot_id;
+
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/schedules/${encodeURIComponent(characterId)}/merge-hour`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+  const slotRaw =
+    raw && typeof raw === 'object' && raw.slot && typeof raw.slot === 'object' && !Array.isArray(raw.slot)
+      ? (raw.slot as Record<string, unknown>)
+      : raw;
+  return { slot: normalizeScheduleSlot(slotRaw) };
+}
+
+export async function getTownDigest(date?: string): Promise<TownDigestResponse> {
+  const qs = new URLSearchParams();
+  if (date && date.trim()) qs.set('date', date.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const raw = await apiRequest<Record<string, unknown>>(`/api/town/digest${suffix}`);
+
+  const upcomingRaw = Array.isArray(raw.upcoming_dates) ? raw.upcoming_dates : [];
+  const upcomingDates: UpcomingDateItem[] = upcomingRaw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      id: String(item.id ?? ''),
+      title: String(item.title ?? item.name ?? ''),
+      name: String(item.title ?? item.name ?? ''),
+      month: asOptionalNumber(item.month) ?? 1,
+      day: asOptionalNumber(item.day) ?? 1,
+      is_lunar: Boolean(item.is_lunar),
+      calendar: Boolean(item.is_lunar) ? 'lunar' : 'solar',
+      note: typeof item.note === 'string' ? item.note : '',
+      target_date: String(item.target_date ?? ''),
+      days_until: asOptionalNumber(item.days_until) ?? 0,
+      is_today: Boolean(item.is_today),
+    }));
+
+  const charsRaw = Array.isArray(raw.characters) ? raw.characters : [];
+  const characters: TownDigestCharacter[] = charsRaw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((c) => ({
+      id: String(c.id ?? ''),
+      name: String(c.name ?? ''),
+      avatar_url: typeof c.avatar_url === 'string' ? c.avatar_url : null,
+      room_id: typeof c.room_id === 'string' ? c.room_id : null,
+      room_name: typeof c.room_name === 'string' ? c.room_name : null,
+      place_id: typeof c.place_id === 'string' ? c.place_id : null,
+      place_name: typeof c.place_name === 'string' ? c.place_name : null,
+      activity_text: typeof c.activity_text === 'string' ? c.activity_text : '',
+      sleep_state: typeof c.sleep_state === 'string' ? c.sleep_state : 'awake',
+      current_outfit: normalizeCurrentOutfit(c.current_outfit ?? c.current_outfit_json),
+      outfit_summary: typeof c.outfit_summary === 'string' ? c.outfit_summary : '',
+      mood_whisper:
+        typeof c.mood_whisper === 'string' && c.mood_whisper.trim()
+          ? c.mood_whisper.trim()
+          : null,
+      transit: normalizeCharacterTransit(c.transit),
+    }));
+
+  return {
+    local_date: String(raw.local_date ?? ''),
+    weekday_cn: String(raw.weekday_cn ?? ''),
+    day_type: String(raw.day_type ?? 'workday'),
+    lunar_text: String(raw.lunar_text ?? ''),
+    solar_term: typeof raw.solar_term === 'string' && raw.solar_term ? raw.solar_term : null,
+    festival: typeof raw.festival === 'string' && raw.festival ? raw.festival : null,
+    season: String(raw.season ?? ''),
+    brief_tag: String(raw.brief_tag ?? ''),
+    important_events: asStringArray(raw.important_events),
+    upcoming_dates: upcomingDates,
+    weather: typeof raw.weather === 'string' ? raw.weather : '',
+    diary_count_today: asOptionalNumber(raw.diary_count_today) ?? 0,
+    latest_diary_at:
+      typeof raw.latest_diary_at === 'string' && raw.latest_diary_at ? raw.latest_diary_at : null,
+    backstage_count_today: asOptionalNumber(raw.backstage_count_today) ?? 0,
+    backstage_message_count_today: asOptionalNumber(raw.backstage_message_count_today) ?? 0,
+    latest_backstage_at:
+      typeof raw.latest_backstage_at === 'string' && raw.latest_backstage_at
+        ? raw.latest_backstage_at
+        : null,
+    characters,
+  };
+}
+
+function normalizeChatSearchResultItem(raw: Record<string, unknown>): ChatSearchResultItem {
+  return {
+    id: asOptionalNumber(raw.id) ?? 0,
+    seq: asOptionalNumber(raw.seq) ?? 0,
+    room_key: String(raw.room_key ?? ''),
+    room_id: typeof raw.room_id === 'string' ? raw.room_id : null,
+    room_name: typeof raw.room_name === 'string' ? raw.room_name : null,
+    place_name: typeof raw.place_name === 'string' ? raw.place_name : null,
+    channel: String(raw.channel ?? 'in_person'),
+    sender_type: String(raw.sender_type ?? 'user'),
+    sender_id: String(raw.sender_id ?? ''),
+    sender_name: String(raw.sender_name ?? ''),
+    content: typeof raw.content === 'string' ? raw.content : '',
+    created_at: String(raw.created_at ?? ''),
+    bookmarked: Boolean(raw.bookmarked),
+  };
+}
+
+export async function searchChatMessages(params: {
+  q: string;
+  room_key?: string;
+  character_id?: string;
+  limit?: number;
+}): Promise<{ items: ChatSearchResultItem[]; total: number; query?: string }> {
+  const qs = new URLSearchParams();
+  qs.set('q', params.q);
+  if (params.room_key) qs.set('room_key', params.room_key);
+  if (params.character_id) qs.set('character_id', params.character_id);
+  if (params.limit !== undefined) qs.set('limit', String(params.limit));
+  const raw = await apiRequest<Record<string, unknown>>(`/api/chat/search?${qs.toString()}`);
+  const listRaw = Array.isArray(raw.messages)
+    ? raw.messages
+    : Array.isArray(raw.items)
+      ? raw.items
+      : [];
+  const items = listRaw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => normalizeChatSearchResultItem(item));
+  return {
+    items,
+    total: asOptionalNumber(raw.total) ?? items.length,
+    query: typeof raw.query === 'string' ? raw.query : params.q,
+  };
+}
+
+function normalizePhoneChannelSummary(raw: Record<string, unknown>): PhoneChannelSummary {
+  const seq = asOptionalNumber(raw.seq ?? raw.last_seq) ?? 0;
+  const unreadCount = Math.max(0, Math.floor(asOptionalNumber(raw.unread_count) ?? 0));
+  const lastReadSeq = Math.max(0, Math.floor(asOptionalNumber(raw.last_read_seq) ?? 0));
+  return {
+    room_key: String(raw.room_key ?? ''),
+    kind: String(raw.kind ?? (String(raw.room_key ?? '') === 'phone:group' ? 'group' : 'dm')),
+    character_id: typeof raw.character_id === 'string' ? raw.character_id : null,
+    title: String(raw.title ?? ''),
+    avatar_url: typeof raw.avatar_url === 'string' ? raw.avatar_url : null,
+    last_message_id: asOptionalNumber(raw.last_message_id) ?? null,
+    seq,
+    last_seq: asOptionalNumber(raw.last_seq) ?? seq,
+    sender_type: typeof raw.sender_type === 'string' ? raw.sender_type : null,
+    sender_id: typeof raw.sender_id === 'string' ? raw.sender_id : null,
+    sender_name: typeof raw.sender_name === 'string' ? raw.sender_name : '',
+    excerpt: typeof raw.excerpt === 'string' ? raw.excerpt : '',
+    content: typeof raw.content === 'string' ? raw.content : '',
+    created_at: typeof raw.created_at === 'string' && raw.created_at ? raw.created_at : null,
+    has_message: Boolean(raw.has_message),
+    unread_count: unreadCount,
+    last_read_seq: lastReadSeq,
+  };
+}
+
+export async function getPhoneSummaries(): Promise<PhoneSummariesResponse> {
+  const raw = await apiRequest<Record<string, unknown>>('/api/chat/phone-summaries');
+  const listRaw = Array.isArray(raw.summaries) ? raw.summaries : [];
+  const summaries = listRaw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => normalizePhoneChannelSummary(item));
+  const by_room_key: Record<string, PhoneChannelSummary> = {};
+  let computedTotal = 0;
+  for (const item of summaries) {
+    if (item.room_key) by_room_key[item.room_key] = item;
+    computedTotal += item.unread_count;
+  }
+  const rawTotal = asOptionalNumber(raw.total_unread);
+  const total_unread =
+    rawTotal !== undefined ? Math.max(0, Math.floor(rawTotal)) : computedTotal;
+  return { summaries, by_room_key, total_unread };
+}
+
+export async function markPhoneRead(
+  roomKey: string,
+  upToSeq?: number,
+): Promise<PhoneReadResponse> {
+  const body: { room_key: string; up_to_seq?: number } = { room_key: roomKey };
+  if (typeof upToSeq === 'number' && Number.isFinite(upToSeq) && upToSeq >= 0) {
+    body.up_to_seq = Math.floor(upToSeq);
+  }
+  const raw = await apiRequest<Record<string, unknown>>('/api/chat/phone-read', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  return {
+    ok: Boolean(raw?.ok ?? true),
+    room_key: typeof raw?.room_key === 'string' && raw.room_key ? raw.room_key : roomKey,
+    last_read_seq: Math.max(0, Math.floor(asOptionalNumber(raw?.last_read_seq) ?? 0)),
+    unread_count: Math.max(0, Math.floor(asOptionalNumber(raw?.unread_count) ?? 0)),
+    total_unread: Math.max(0, Math.floor(asOptionalNumber(raw?.total_unread) ?? 0)),
+  };
+}
+
+function normalizeMessageBookmarkItem(raw: Record<string, unknown>): MessageBookmarkItem {
+  return {
+    id: asOptionalNumber(raw.id) ?? 0,
+    message_id: asOptionalNumber(raw.message_id) ?? 0,
+    seq: asOptionalNumber(raw.seq) ?? 0,
+    room_key: String(raw.room_key ?? ''),
+    room_name: typeof raw.room_name === 'string' ? raw.room_name : null,
+    place_name: typeof raw.place_name === 'string' ? raw.place_name : null,
+    channel: String(raw.channel ?? 'in_person'),
+    sender_type: String(raw.sender_type ?? 'character'),
+    sender_id: String(raw.sender_id ?? ''),
+    sender_name: String(raw.sender_name ?? ''),
+    character_name: typeof raw.character_name === 'string' ? raw.character_name : null,
+    content: typeof raw.content === 'string' ? raw.content : '',
+    // Preserve raw note text verbatim.
+    note: typeof raw.note === 'string' ? raw.note : '',
+    message_created_at: String(raw.message_created_at ?? ''),
+    created_at: String(raw.created_at ?? ''),
+    bookmarked: raw.bookmarked === undefined ? true : Boolean(raw.bookmarked),
+  };
+}
+
+export async function bookmarkMessage(
+  messageId: number,
+  note?: string,
+): Promise<MessageBookmarkItem> {
+  const body = note !== undefined ? { note } : {};
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/chat/messages/${messageId}/bookmark`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+  return normalizeMessageBookmarkItem(raw);
+}
+
+export async function unbookmarkMessage(
+  messageId: number,
+): Promise<{ ok: boolean; deleted?: boolean; message_id?: number; bookmarked?: boolean }> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/chat/messages/${messageId}/bookmark`,
+    { method: 'DELETE' },
+  );
+  return {
+    ok: raw?.ok === undefined ? true : Boolean(raw.ok),
+    deleted: raw?.deleted === undefined ? undefined : Boolean(raw.deleted),
+    message_id: asOptionalNumber(raw?.message_id) ?? messageId,
+    bookmarked: false,
+  };
+}
+
+export async function getBookmarks(params?: {
+  character_id?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ items: MessageBookmarkItem[]; total: number; has_more?: boolean }> {
+  const qs = new URLSearchParams();
+  if (params?.character_id) qs.set('character_id', params.character_id);
+  if (params?.q) qs.set('q', params.q);
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const raw = await apiRequest<Record<string, unknown>>(`/api/chat/bookmarks${suffix}`);
+  const listRaw = Array.isArray(raw.bookmarks)
+    ? raw.bookmarks
+    : Array.isArray(raw.items)
+      ? raw.items
+      : [];
+  const items = listRaw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => normalizeMessageBookmarkItem(item));
+  return {
+    items,
+    total: asOptionalNumber(raw.total) ?? items.length,
+    has_more: raw.has_more === undefined ? undefined : Boolean(raw.has_more),
+  };
+}
+
+export async function getMemoir(params?: {
+  month?: string;
+  limit_days?: number;
+}): Promise<MemoirResponse> {
+  const qs = new URLSearchParams();
+  if (params?.month) qs.set('month', params.month);
+  if (params?.limit_days !== undefined) qs.set('limit_days', String(params.limit_days));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const raw = await apiRequest<Record<string, unknown>>(`/api/chat/memoir${suffix}`);
+  const summaryRaw = (raw.summary && typeof raw.summary === 'object'
+    ? raw.summary
+    : {}) as Record<string, unknown>;
+  const daysRaw = Array.isArray(raw.days) ? raw.days : [];
+
+  const days: MemoirDayGroup[] = daysRaw
+    .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
+    .map((d) => ({
+      local_date: String(d.local_date ?? ''),
+      weekday_cn: String(d.weekday_cn ?? ''),
+      lunar_text: String(d.lunar_text ?? ''),
+      solar_term: typeof d.solar_term === 'string' && d.solar_term ? d.solar_term : null,
+      festival: typeof d.festival === 'string' && d.festival ? d.festival : null,
+      weather: typeof d.weather === 'string' ? d.weather : '',
+      diaries: (Array.isArray(d.diaries) ? d.diaries : []) as MemoirDiaryItem[],
+      bookmarks: (Array.isArray(d.bookmarks) ? d.bookmarks : []) as MemoirBookmarkItem[],
+      outfits: (Array.isArray(d.outfits) ? d.outfits : []) as MemoirOutfitItem[],
+      images: (Array.isArray(d.images) ? d.images : []).map((img) => {
+        if (img && typeof img === 'object' && !Array.isArray(img)) {
+          const rec = img as Record<string, unknown>;
+          return {
+            ...(img as MemoirImageItem),
+            ...extractCharReferenceFields(rec),
+          };
+        }
+        return img as MemoirImageItem;
+      }),
+      backstage: (Array.isArray(d.backstage) ? d.backstage : []) as MemoirBackstageItem[],
+    }));
+
+  return {
+    month: String(raw.month ?? params?.month ?? ''),
+    timezone: String(raw.timezone ?? 'Asia/Shanghai'),
+    total_days: asOptionalNumber(raw.total_days) ?? days.length,
+    summary: {
+      diaries: asOptionalNumber(summaryRaw.diaries) ?? 0,
+      bookmarks: asOptionalNumber(summaryRaw.bookmarks) ?? 0,
+      outfits: asOptionalNumber(summaryRaw.outfits) ?? 0,
+      images: asOptionalNumber(summaryRaw.images) ?? 0,
+      backstage: asOptionalNumber(summaryRaw.backstage) ?? 0,
+    },
+    days,
+  };
+}
+
+export function buildMemoirExportUrl(month: string, format: 'md' | 'html' = 'md'): string {
+  const qs = new URLSearchParams();
+  if (month && month.trim()) {
+    qs.set('month', month.trim());
+  }
+  qs.set('format', format);
+  return buildApiUrl(`/api/chat/memoir/export?${qs.toString()}`);
+}
+
+export async function exportCharacterBundle(charId: string): Promise<CharacterExportBundle> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/characters/${encodeURIComponent(charId)}/export`,
+  );
+  const charRaw = (raw.character && typeof raw.character === 'object'
+    ? raw.character
+    : {}) as Record<string, unknown>;
+  const wardrobeRaw = Array.isArray(raw.wardrobe) ? raw.wardrobe : [];
+  return {
+    format: typeof raw.format === 'string' ? raw.format : 'tide-town-character-card',
+    schema_version: asOptionalNumber(raw.schema_version) ?? 1,
+    exported_at: typeof raw.exported_at === 'string' ? raw.exported_at : undefined,
+    character: {
+      name: String(charRaw.name ?? ''),
+      aliases: asStringArray(charRaw.aliases),
+      short_bio: typeof charRaw.short_bio === 'string' ? charRaw.short_bio : '',
+      appearance_tags:
+        typeof charRaw.appearance_tags === 'string' ? charRaw.appearance_tags : '',
+      // Preserve persona_text verbatim!
+      persona_text: typeof charRaw.persona_text === 'string' ? charRaw.persona_text : '',
+      default_routine: normalizeCharacterDefaultRoutine(charRaw.default_routine),
+      tts_provider:
+        typeof charRaw.tts_provider === 'string' ? charRaw.tts_provider : 'fish_audio',
+      tts_voice_id: typeof charRaw.tts_voice_id === 'string' ? charRaw.tts_voice_id : null,
+      tts_config: normalizeCharacterTtsConfig(charRaw.tts_config) ?? {},
+    },
+    wardrobe: wardrobeRaw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => ({
+        name: String(item.name ?? ''),
+        category: String(item.category ?? 'outdoor'),
+        description: typeof item.description === 'string' ? item.description : '',
+        visual_tags: typeof item.visual_tags === 'string' ? item.visual_tags : '',
+        seasons: asStringArray(item.seasons),
+        weather_tags: asStringArray(item.weather_tags),
+        is_favorite: Boolean(item.is_favorite),
+      })),
+  };
+}
+
+export async function importCharacterBundle(
+  bundle: CharacterExportBundle,
+): Promise<{ character: Character; wardrobe_count: number; wardrobe_items?: WardrobeItem[] }> {
+  const raw = await apiRequest<Record<string, unknown>>('/api/characters/import', {
+    method: 'POST',
+    body: JSON.stringify(bundle),
+  });
+  const wardrobeItems = Array.isArray(raw.wardrobe_items)
+    ? (raw.wardrobe_items as WardrobeItem[])
+    : undefined;
+  return {
+    character: normalizeCharacter((raw.character ?? raw) as Record<string, unknown>),
+    wardrobe_count:
+      asOptionalNumber(raw.wardrobe_count ?? raw.imported_wardrobe_count) ??
+      wardrobeItems?.length ??
+      0,
+    wardrobe_items: wardrobeItems,
+  };
+}
+
+export async function createCharacter(payload: CharacterUpsertPayload): Promise<Character> {
+  const raw = await apiRequest<Record<string, unknown>>('/api/characters', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return normalizeCharacter((raw.character ?? raw) as Record<string, unknown>);
+}
+
+export async function updateCharacter(
+  id: string,
+  payload: Partial<CharacterUpsertPayload>,
+): Promise<Character> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/characters/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  );
+  return normalizeCharacter((raw.character ?? raw) as Record<string, unknown>);
+}
+
+// --- API Functions ---
+
+export const api = {
+  // Auth & System
+  health: () => apiRequest<Record<string, unknown>>('/api/health', { skipAuthCallback: true }),
+
+  authMe: async (): Promise<AuthMeResponse> => {
+    const res = await apiRequest<AuthMeResponse>('/api/auth/me', {
+      skipAuthCallback: true,
+    });
+    if (!res || typeof res !== 'object' || Array.isArray(res) || res.authenticated !== true) {
+      throw new ApiError(0, 'INVALID_SERVER_RESPONSE', INVALID_SERVER_RESPONSE_MESSAGE);
+    }
+    return res;
+  },
+
+  login,
+
+  logout: async (): Promise<void> => {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST', skipAuthCallback: true });
+    } finally {
+      setStoredToken(null);
+    }
+  },
+
+  getSystemConfig: async (): Promise<SystemConfig> => {
+    const raw = await apiRequest<Record<string, unknown>>('/api/system/config');
+    return normalizeSystemConfig(raw);
+  },
+
+  updateSystemConfig: async (patch: Partial<SystemConfig>): Promise<SystemConfig> => {
+    const body: Record<string, unknown> = { ...patch };
+    if (patch.user_persona && typeof patch.user_persona === 'object') {
+      // Only send editable fields; never send ref_image_* (preserved by backend).
+      const sanitizedPersona: Record<string, unknown> = {
+        name: patch.user_persona.name,
+        description: patch.user_persona.description,
+      };
+      if (patch.user_persona.appearance_tags !== undefined) {
+        sanitizedPersona.appearance_tags = patch.user_persona.appearance_tags;
+      }
+      body.user_persona = sanitizedPersona;
+    }
+    const raw = await apiRequest<Record<string, unknown>>('/api/system/config', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+    const cfg = (raw?.config ?? raw) as Record<string, unknown>;
+    if (cfg && typeof cfg === 'object' && ('system_timezone' in cfg || 'user_persona' in cfg)) {
+      return normalizeSystemConfig(cfg);
+    }
+    return api.getSystemConfig();
+  },
+
+  uploadUserReferenceImage,
+  extractUserAppearanceTags,
+  deleteUserReferenceImage,
+
+  getTownDigest,
+
+  getPlaces: async (): Promise<PlacesResponse> => {
+    const raw = await apiRequest<unknown>('/api/places');
+    if (Array.isArray(raw)) {
+      return {
+        user_room_id: null,
+        places: raw
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => normalizeTownPlace(item)),
+      };
+    }
+    const obj = raw as Record<string, unknown>;
+    const listRaw = Array.isArray(obj.places)
+      ? obj.places
+      : Array.isArray(obj.items)
+        ? obj.items
+        : [];
+    return {
+      user_room_id: typeof obj.user_room_id === 'string' ? obj.user_room_id : null,
+      places: listRaw
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => normalizeTownPlace(item)),
+    };
+  },
+
+  createPlace,
+  updatePlaceFloors,
+  deletePlace,
+  createRoom,
+  updateRoom,
+  deleteRoom,
+
+  moveUser: (roomId: string) =>
+    apiRequest<{ user_room_id: string }>('/api/map/move-user', {
+      method: 'POST',
+      body: JSON.stringify({ room_id: roomId }),
+    }),
+
+  // Providers & Model Routes
+  getProviders: async (): Promise<Provider[]> => {
+    const raw = await apiRequest<unknown>('/api/providers');
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as Record<string, unknown>)?.providers)
+        ? ((raw as Record<string, unknown>).providers as unknown[])
+        : Array.isArray((raw as Record<string, unknown>)?.items)
+          ? ((raw as Record<string, unknown>).items as unknown[])
+          : [];
+    return list.map((item) => normalizeProvider(item as Record<string, unknown>));
+  },
+
+  createProvider: async (payload: ProviderUpsertPayload): Promise<Provider> => {
+    const raw = await apiRequest<Record<string, unknown>>('/api/providers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return normalizeProvider((raw.provider ?? raw) as Record<string, unknown>);
+  },
+
+  updateProvider: async (id: string, payload: Partial<ProviderUpsertPayload>): Promise<Provider> => {
+    const raw = await apiRequest<Record<string, unknown>>(`/api/providers/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    return normalizeProvider((raw.provider ?? raw) as Record<string, unknown>);
+  },
+
+  deleteProvider: (id: string) =>
+    apiRequest<void>(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  probeProvider: (id: string) =>
+    apiRequest<ProviderProbeResponse>(`/api/providers/${encodeURIComponent(id)}/probe`, {
+      method: 'POST',
+      timeoutMs: 45_000,
+    }),
+
+  createProviderKey: async (
+    providerId: string,
+    payload: ProviderKeyGroupCreatePayload,
+  ): Promise<ProviderKeyGroupMutationResponse> => {
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/providers/${encodeURIComponent(providerId)}/keys`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+    const keyGroup = normalizeProviderKeyGroup(
+      ((raw.key_group ?? raw) as Record<string, unknown>) || {},
+      providerId,
+    );
+    const provider =
+      raw.provider && typeof raw.provider === 'object'
+        ? normalizeProvider(raw.provider as Record<string, unknown>)
+        : await api.getProviders().then((list) => {
+            const found = list.find((p) => p.id === providerId);
+            if (!found) {
+              throw new ApiError(404, 'ERR_PROVIDER_NOT_FOUND', '未找到对应供应商');
+            }
+            return found;
+          });
+    return { key_group: keyGroup, provider };
+  },
+
+  updateProviderKey: async (
+    providerId: string,
+    keyId: string,
+    payload: ProviderKeyGroupUpdatePayload,
+  ): Promise<ProviderKeyGroupMutationResponse> => {
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    );
+    const keyGroup = normalizeProviderKeyGroup(
+      ((raw.key_group ?? raw) as Record<string, unknown>) || {},
+      providerId,
+    );
+    const provider =
+      raw.provider && typeof raw.provider === 'object'
+        ? normalizeProvider(raw.provider as Record<string, unknown>)
+        : await api.getProviders().then((list) => {
+            const found = list.find((p) => p.id === providerId);
+            if (!found) {
+              throw new ApiError(404, 'ERR_PROVIDER_NOT_FOUND', '未找到对应供应商');
+            }
+            return found;
+          });
+    return { key_group: keyGroup, provider };
+  },
+
+  deleteProviderKey: async (
+    providerId: string,
+    keyId: string,
+  ): Promise<ProviderKeyGroupDeleteResponse> => {
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
+    const provider =
+      raw.provider && typeof raw.provider === 'object'
+        ? normalizeProvider(raw.provider as Record<string, unknown>)
+        : await api.getProviders().then((list) => {
+            const found = list.find((p) => p.id === providerId);
+            if (!found) {
+              throw new ApiError(404, 'ERR_PROVIDER_NOT_FOUND', '未找到对应供应商');
+            }
+            return found;
+          });
+    return {
+      ok: raw.ok === undefined ? true : Boolean(raw.ok),
+      deleted_id: typeof raw.deleted_id === 'string' ? raw.deleted_id : keyId,
+      provider_id: typeof raw.provider_id === 'string' ? raw.provider_id : providerId,
+      provider,
+    };
+  },
+
+  probeProviderKey: (providerId: string, keyId: string) =>
+    apiRequest<ProviderProbeResponse>(
+      `/api/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}/probe`,
+      {
+        method: 'POST',
+        timeoutMs: 45_000,
+      },
+    ),
+
+  getModelRoutes: async (): Promise<ModelRoute[]> => {
+    const raw = await apiRequest<unknown>('/api/model-routes');
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as Record<string, unknown>)?.routes)
+        ? ((raw as Record<string, unknown>).routes as unknown[])
+        : Array.isArray((raw as Record<string, unknown>)?.items)
+          ? ((raw as Record<string, unknown>).items as unknown[])
+          : [];
+    return list
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => normalizeModelRoute(item));
+  },
+
+  updateModelRoutes: async (routes: ModelRoute[]): Promise<ModelRoute[]> => {
+    const sanitized = routes.map((r) => ({
+      purpose: r.purpose,
+      provider_id: r.provider_id ?? null,
+      provider_key_id: r.provider_id ? (r.provider_key_id ?? null) : null,
+      model_id: r.model_id ?? null,
+      params: r.params ?? {},
+    }));
+    const raw = await apiRequest<unknown>('/api/model-routes', {
+      method: 'PUT',
+      body: JSON.stringify({ routes: sanitized }),
+    });
+    if (Array.isArray(raw)) {
+      return raw
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => normalizeModelRoute(item));
+    }
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj?.routes)) {
+      return (obj.routes as unknown[])
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => normalizeModelRoute(item));
+    }
+    return api.getModelRoutes();
+  },
+
+  applyUtilityDefault: async (): Promise<ModelRoute[]> => {
+    const raw = await apiRequest<unknown>('/api/model-routes/apply-utility-default', {
+      method: 'POST',
+    });
+    if (Array.isArray(raw)) {
+      return raw
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => normalizeModelRoute(item));
+    }
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj?.routes)) {
+      return (obj.routes as unknown[])
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => normalizeModelRoute(item));
+    }
+    return api.getModelRoutes();
+  },
+
+  // Characters
+  getCharacters: async (): Promise<Character[]> => {
+    const raw = await apiRequest<unknown>('/api/characters');
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as Record<string, unknown>)?.characters)
+        ? ((raw as Record<string, unknown>).characters as unknown[])
+        : Array.isArray((raw as Record<string, unknown>)?.items)
+          ? ((raw as Record<string, unknown>).items as unknown[])
+          : [];
+    return list.map((item) => normalizeCharacter(item as Record<string, unknown>));
+  },
+
+  createCharacter,
+  updateCharacter,
+
+  deleteCharacter: (id: string) =>
+    apiRequest<void>(`/api/characters/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  exportCharacterBundle,
+  importCharacterBundle,
+  uploadCharacterRefImage,
+  adoptCharacterRefFromGallery,
+  generateCharacterRefImage,
+  setCharacterRefAsAvatar,
+  deleteCharacterRefImage,
+
+  // Prompt & Traces
+  getLatestChatTrace: async (): Promise<LlmCallTrace | null> => {
+    const raw = await apiRequest<unknown>('/api/traces/latest-chat');
+    if (!raw) return null;
+    if (typeof raw === 'object' && 'trace' in (raw as Record<string, unknown>)) {
+      const inner = (raw as Record<string, unknown>).trace;
+      return inner ? normalizeTrace(inner as Record<string, unknown>) : null;
+    }
+    const obj = raw as Record<string, unknown>;
+    if (!obj.id) return null;
+    return normalizeTrace(obj);
+  },
+
+  getTraces: async (params?: {
+    purpose?: string;
+    character_id?: string;
+    limit?: number;
+  }): Promise<LlmCallTrace[]> => {
+    const qs = new URLSearchParams();
+    if (params?.purpose) qs.set('purpose', params.purpose);
+    if (params?.character_id) qs.set('character_id', params.character_id);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const raw = await apiRequest<unknown>(`/api/traces${suffix}`);
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as Record<string, unknown>)?.traces)
+        ? ((raw as Record<string, unknown>).traces as unknown[])
+        : Array.isArray((raw as Record<string, unknown>)?.items)
+          ? ((raw as Record<string, unknown>).items as unknown[])
+          : [];
+    return list.map((item) => normalizeTrace(item as Record<string, unknown>));
+  },
+
+  getTraceById: async (traceId: string): Promise<LlmCallTrace> => {
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/traces/${encodeURIComponent(traceId)}`,
+    );
+    return normalizeTrace((raw.trace ?? raw) as Record<string, unknown>);
+  },
+
+  getPromptSlots: async (): Promise<PromptSlot[]> => {
+    const raw = await apiRequest<unknown>('/api/prompt-slots');
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as Record<string, unknown>)?.slots)
+        ? ((raw as Record<string, unknown>).slots as unknown[])
+        : [];
+    return (list as PromptSlot[]).toSorted((a, b) => a.sort_order - b.sort_order);
+  },
+
+  updatePromptSlots: async (
+    slots: Array<{
+      id: string;
+      slot_key: string;
+      sort_order: number;
+      enabled: boolean;
+      template_text?: string | null;
+      max_chars?: number | null;
+    }>,
+  ): Promise<PromptSlot[]> => {
+    const raw = await apiRequest<unknown>('/api/prompt-slots', {
+      method: 'PUT',
+      body: JSON.stringify({ slots }),
+    });
+    if (Array.isArray(raw)) return raw as PromptSlot[];
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj?.slots)) return obj.slots as PromptSlot[];
+    return api.getPromptSlots();
+  },
+
+  previewPrompt: (payload: {
+    character_id: string;
+    channel?: 'in_person' | 'phone';
+    room_key?: string;
+    room_id?: string | null;
+    user_input?: string;
+  }) =>
+    apiRequest<{ manifest: PromptManifest; wire_request?: Record<string, unknown> }>(
+      '/api/prompt/preview',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  // Chat & Uploads
+  getTimeline: async (params: {
+    room_key?: string;
+    channel?: string;
+    character_id?: string;
+    before_seq?: number;
+    limit?: number;
+  }): Promise<TimelineMessage[]> => {
+    const qs = new URLSearchParams();
+    if (params.room_key) qs.set('room_key', params.room_key);
+    if (params.channel) qs.set('channel', params.channel);
+    if (params.character_id) qs.set('character_id', params.character_id);
+    if (params.before_seq !== undefined) qs.set('before_seq', String(params.before_seq));
+    if (params.limit) qs.set('limit', String(params.limit));
+    const raw = await apiRequest<unknown>(`/api/chat/timeline?${qs.toString()}`);
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as Record<string, unknown>)?.messages)
+        ? ((raw as Record<string, unknown>).messages as unknown[])
+        : Array.isArray((raw as Record<string, unknown>)?.items)
+          ? ((raw as Record<string, unknown>).items as unknown[])
+          : [];
+    return list.map((item) => normalizeMessage(item as Record<string, unknown>));
+  },
+
+  uploadImage: async (file: File): Promise<ChatAttachment> => {
+    const form = new FormData();
+    form.append('file', file);
+    const raw = await apiRequest<Record<string, unknown>>('/api/chat/uploads', {
+      method: 'POST',
+      body: form,
+      isFormData: true,
+      timeoutMs: UPLOAD_REQUEST_TIMEOUT_MS,
+    });
+    const id = String(raw.id ?? '');
+    return {
+      id,
+      path: typeof raw.path === 'string' ? raw.path : undefined,
+      mime: String(raw.mime ?? file.type ?? 'image/png'),
+      bytes: Number(raw.bytes ?? file.size),
+      sha256: typeof raw.sha256 === 'string' ? raw.sha256 : undefined,
+      filename: typeof raw.filename === 'string' ? raw.filename : file.name,
+      url: typeof raw.url === 'string' && raw.url ? raw.url : `/api/chat/uploads/${id}`,
+    };
+  },
+
+  sendChatStream: (
+    payload: {
+      channel: 'in_person' | 'phone';
+      room_key: string;
+      room_id?: string | null;
+      content: string;
+      attachment_ids: string[];
+      visible_char_ids: string[];
+      reply_to_message_id?: number | null;
+    },
+    onEvent: (evt: SseEvent) => void,
+    signal?: AbortSignal,
+  ) => apiStreamSSE('/api/chat/send', payload, onEvent, signal),
+
+  recallMessage: (messageId: number, recallPair = true) =>
+    apiRequest<{ ok?: boolean; recalled_ids?: number[] }>(
+      `/api/chat/messages/${messageId}/recall`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ recall_pair: recallPair }),
+      },
+    ),
+
+  regenerateMessageStream: (
+    messageId: number,
+    onEvent: (evt: SseEvent) => void,
+    signal?: AbortSignal,
+  ) => apiStreamSSE(`/api/chat/messages/${messageId}/regenerate`, {}, onEvent, signal),
+
+  generateMessageImage: async (
+    messageId: number,
+    mode: 'auto' | 'scene' | 'selfie' = 'auto',
+  ): Promise<GenerateMessageImageResponse> => {
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/chat/messages/${messageId}/generate-image`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ mode }),
+        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      },
+    );
+    const normalizedAttachment = normalizeChatAttachment(raw?.attachment);
+    if (!normalizedAttachment) {
+      throw new ApiError(500, 'INVALID_IMAGE_RESPONSE', '服务端未返回有效的图片附件');
+    }
+    const resolvedMode =
+      typeof raw.mode === 'string' && raw.mode.trim()
+        ? raw.mode.trim()
+        : normalizedAttachment.mode || mode;
+    const finalPrompt =
+      typeof raw.final_prompt === 'string' && raw.final_prompt.trim()
+        ? raw.final_prompt.trim()
+        : normalizedAttachment.image_prompt;
+    const topCharRef = extractCharReferenceFields(raw);
+    const mergedCharRef = mergeCharReferenceFields(normalizedAttachment, topCharRef);
+    const attachment: ChatAttachment = {
+      ...normalizedAttachment,
+      ...mergedCharRef,
+      source: normalizedAttachment.source ?? 'generated',
+      mode: normalizedAttachment.mode ?? resolvedMode,
+      image_prompt: normalizedAttachment.image_prompt ?? finalPrompt,
+    };
+    return {
+      ok: raw.ok === undefined ? true : Boolean(raw.ok),
+      message_id: asOptionalNumber(raw.message_id) ?? messageId,
+      mode: resolvedMode,
+      attachment,
+      final_prompt: finalPrompt,
+      elapsed_ms: asOptionalNumber(raw.elapsed_ms),
+      ...mergedCharRef,
+    };
+  },
+
+  stopChatGeneration: async (roomKey: string): Promise<StopChatGenerationResponse> => {
+    const raw = await apiRequest<Record<string, unknown>>('/api/chat/stop', {
+      method: 'POST',
+      body: JSON.stringify({ room_key: roomKey }),
+    });
+    const obj = raw && typeof raw === 'object' ? raw : {};
+    return {
+      ...obj,
+      ok: obj.ok === undefined ? true : Boolean(obj.ok),
+      stopped: obj.stopped === undefined ? undefined : Boolean(obj.stopped),
+      room_key: typeof obj.room_key === 'string' ? obj.room_key : roomKey,
+      stopped_count: asOptionalNumber(obj.stopped_count),
+    };
+  },
+
+  getActiveChatGenerations: async (
+    roomKey: string,
+  ): Promise<ActiveChatGenerationsResponse> => {
+    const qs = new URLSearchParams({ room_key: roomKey });
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/chat/active?${qs.toString()}`,
+    );
+    const obj = raw && typeof raw === 'object' ? raw : {};
+    const draftsRaw = Array.isArray(obj.drafts) ? obj.drafts : [];
+    const drafts: ActiveChatDraft[] = draftsRaw
+      .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
+      .map((d) => ({
+        character_id: String(d.character_id ?? ''),
+        character_name: typeof d.character_name === 'string' ? d.character_name : undefined,
+        content: typeof d.content === 'string' ? d.content : '',
+        thought_content: typeof d.thought_content === 'string' ? d.thought_content : '',
+        started_at: typeof d.started_at === 'string' ? d.started_at : null,
+        status: typeof d.status === 'string' ? d.status : undefined,
+        delta_seq: asOptionalNumber(d.delta_seq),
+        is_followup: d.is_followup === undefined ? undefined : Boolean(d.is_followup),
+      }))
+      .filter((d) => d.character_id !== '');
+    const active = obj.active === undefined ? drafts.length > 0 : Boolean(obj.active);
+    return {
+      active,
+      room_key: typeof obj.room_key === 'string' ? obj.room_key : roomKey,
+      run_id: typeof obj.run_id === 'string' ? obj.run_id : null,
+      drafts,
+    };
+  },
+
+  searchChatMessages,
+  getPhoneSummaries,
+  markPhoneRead,
+  bookmarkMessage,
+  unbookmarkMessage,
+  getBookmarks,
+  getMemoir,
+  buildMemoirExportUrl,
+
+  // M2 Map & Assets
+  getTownMap: async (): Promise<TownMapResponse> => {
+    const raw = await apiRequest<Record<string, unknown>>('/api/map/town');
+    const placesRaw = Array.isArray(raw.places) ? raw.places : [];
+    return {
+      user_room_id: typeof raw.user_room_id === 'string' ? raw.user_room_id : null,
+      map_config: normalizeMapConfig(raw.map_config),
+      places: placesRaw.map((p) => normalizeTownMapPlace(p as Record<string, unknown>)),
+    };
+  },
+
+  getPlaceDetail: async (placeId: string): Promise<PlaceDetailResponse> => {
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/map/places/${encodeURIComponent(placeId)}`,
+    );
+    const roomsRaw = Array.isArray(raw.rooms) ? raw.rooms : [];
+    const rooms: PlaceRoomDetail[] = roomsRaw.map((item) => {
+      const r = item as Record<string, unknown>;
+      const chars = Array.isArray(r.characters)
+        ? r.characters.map((c) => normalizeMapCharacter(c as Record<string, unknown>))
+        : [];
+      return {
+        ...normalizeRoom(r, placeId),
+        characters: chars,
+      };
+    });
+    const place = normalizeTownMapPlace((raw.place ?? {}) as Record<string, unknown>);
+    return {
+      place,
+      user_room_id: typeof raw.user_room_id === 'string' ? raw.user_room_id : null,
+      rooms,
+    };
+  },
+
+  updatePlace,
+  uploadMapAsset,
+  adoptMapAssetFromGallery,
+  adoptGalleryImageAsMapAsset,
+  clearFloorplanAsset,
+  restorePresetFloorplan,
+
+  clearTownBg: async (): Promise<{
+    ok?: boolean;
+    cleared: boolean;
+    bg_mode?: MapBgMode;
+    bg_cleared?: boolean;
+    has_preset_bg?: boolean;
+    map_config: MapConfig;
+  }> => {
+    const raw = await apiRequest<Record<string, unknown>>('/api/map/assets/town-bg', {
+      method: 'DELETE',
+    });
+    const mapConfig = normalizeMapConfig(
+      raw.map_config ?? {
+        bg_cleared: raw.bg_cleared ?? true,
+        has_preset_bg: raw.has_preset_bg,
+        bg_mode: raw.bg_mode ?? 'svg',
+      },
+    );
+    return {
+      ok: raw.ok === undefined ? true : Boolean(raw.ok),
+      cleared: raw.cleared === undefined ? true : Boolean(raw.cleared),
+      bg_mode: mapConfig.bg_mode,
+      bg_cleared: mapConfig.bg_cleared,
+      has_preset_bg: mapConfig.has_preset_bg,
+      map_config: mapConfig,
+    };
+  },
+
+  restorePresetTownBg: async (): Promise<{
+    restored: boolean;
+    bg_mode?: MapBgMode;
+    bg_cleared?: boolean;
+    has_preset_bg?: boolean;
+    map_config: MapConfig;
+  }> => {
+    const raw = await apiRequest<Record<string, unknown>>(
+      '/api/map/assets/town-bg/restore-preset',
+      { method: 'POST' },
+    );
+    const mapConfig = normalizeMapConfig(raw.map_config);
+    return {
+      restored: raw.restored === undefined ? true : Boolean(raw.restored),
+      bg_mode: mapConfig.bg_mode,
+      bg_cleared: mapConfig.bg_cleared,
+      has_preset_bg: mapConfig.has_preset_bg,
+      map_config: mapConfig,
+    };
+  },
+
+  // M2 Schedules & Revisions
+  getSchedule: async (params: {
+    character_id: string;
+    date?: string;
+  }): Promise<ScheduleResponse> => {
+    const qs = new URLSearchParams();
+    qs.set('character_id', params.character_id);
+    if (params.date) qs.set('date', params.date);
+    const raw = await apiRequest<Record<string, unknown>>(`/api/schedules?${qs.toString()}`);
+    const slotsRaw = Array.isArray(raw.slots) ? raw.slots : [];
+    const rawCurrentMinute = asOptionalNumber(raw.current_minute);
+    const currentMinute =
+      rawCurrentMinute !== undefined && rawCurrentMinute >= 0 && rawCurrentMinute <= 59
+        ? Math.floor(rawCurrentMinute)
+        : null;
+    return {
+      character_id: String(raw.character_id ?? params.character_id),
+      local_date: String(raw.local_date ?? params.date ?? ''),
+      town_weather: typeof raw.town_weather === 'string' ? raw.town_weather : null,
+      daily_outfit: typeof raw.daily_outfit === 'string' ? raw.daily_outfit : null,
+      current_hour: typeof raw.current_hour === 'number' ? raw.current_hour : null,
+      current_minute: currentMinute,
+      slots: slotsRaw
+        .map((s) => normalizeScheduleSlot(s as Record<string, unknown>))
+        .toSorted((a, b) => a.hour - b.hour || a.start_minute - b.start_minute),
+    };
+  },
+
+  generateSchedule: (payload?: {
+    character_id?: string;
+    date?: string;
+    force_unlocked?: boolean;
+  }) =>
+    apiRequest<Record<string, unknown>>('/api/schedules/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
+
+  patchScheduleSlot,
+  updateScheduleSlot,
+  inviteScheduleSlot,
+  splitScheduleHour,
+  mergeScheduleHour,
+
+  getScheduleRevisions: async (params: {
+    character_id: string;
+    date?: string;
+  }): Promise<ScheduleRevision[]> => {
+    const qs = new URLSearchParams();
+    qs.set('character_id', params.character_id);
+    if (params.date) qs.set('date', params.date);
+    const raw = await apiRequest<unknown>(`/api/schedules/revisions?${qs.toString()}`);
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as Record<string, unknown>)?.revisions)
+        ? ((raw as Record<string, unknown>).revisions as unknown[])
+        : Array.isArray((raw as Record<string, unknown>)?.items)
+          ? ((raw as Record<string, unknown>).items as unknown[])
+          : [];
+    return list.map((item) => normalizeScheduleRevision(item as Record<string, unknown>));
+  },
+
+  triggerBackgroundTick: () =>
+    apiRequest<BackgroundTickResult>('/api/schedules/tick', {
+      method: 'POST',
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
+
+  // --- M3 Worldbook (Lorebook) ---
+  getWorldbookEntries: async (params?: {
+    scope_character_id?: string;
+    scope_place_id?: string;
+    scope_room_id?: string;
+    enabled_only?: boolean;
+    include_global?: boolean;
+  }): Promise<WorldbookEntry[]> => {
+    const qs = new URLSearchParams();
+    if (params?.scope_character_id) qs.set('scope_character_id', params.scope_character_id);
+    if (params?.scope_place_id) qs.set('scope_place_id', params.scope_place_id);
+    if (params?.scope_room_id) qs.set('scope_room_id', params.scope_room_id);
+    if (params?.enabled_only) qs.set('enabled_only', 'true');
+    if (params?.include_global) qs.set('include_global', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const raw = await apiRequest<unknown>(`/api/worldbook${suffix}`);
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as Record<string, unknown>)?.entries)
+        ? ((raw as Record<string, unknown>).entries as unknown[])
+        : Array.isArray((raw as Record<string, unknown>)?.items)
+          ? ((raw as Record<string, unknown>).items as unknown[])
+          : [];
+    return list.map((item) => normalizeWorldbookEntry(item as Record<string, unknown>));
+  },
+
+  createWorldbookEntry: async (
+    payload: WorldbookEntryUpsertPayload,
+  ): Promise<WorldbookEntry> => {
+    // Strictly send only schema-approved fields (backend uses extra='forbid') and NEVER trim content
+    const body: Record<string, unknown> = {
+      name: payload.name,
+      content: payload.content,
+      enabled: payload.enabled,
+      trigger_mode: payload.trigger_mode,
+      keywords: payload.keywords,
+      secondary_keys: payload.secondary_keys,
+      secondary_logic: payload.secondary_logic,
+      scan_depth: payload.scan_depth,
+      insertion_slot: payload.insertion_slot,
+      priority: payload.priority,
+      scope_character_id: payload.scope_character_id,
+      scope_place_id: payload.scope_place_id,
+      scope_room_id: payload.scope_room_id,
+    };
+    if (payload.id) body.id = payload.id;
+    const raw = await apiRequest<Record<string, unknown>>('/api/worldbook', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    return normalizeWorldbookEntry((raw.entry ?? raw) as Record<string, unknown>);
+  },
+
+  updateWorldbookEntry: async (
+    entryId: string,
+    payload: Partial<WorldbookEntryUpsertPayload>,
+  ): Promise<WorldbookEntry> => {
+    const body: Record<string, unknown> = {};
+    if (payload.name !== undefined) body.name = payload.name;
+    if (payload.content !== undefined) body.content = payload.content; // NEVER .trim()
+    if (payload.enabled !== undefined) body.enabled = payload.enabled;
+    if (payload.trigger_mode !== undefined) body.trigger_mode = payload.trigger_mode;
+    if (payload.keywords !== undefined) body.keywords = payload.keywords;
+    if (payload.secondary_keys !== undefined) body.secondary_keys = payload.secondary_keys;
+    if (payload.secondary_logic !== undefined) body.secondary_logic = payload.secondary_logic;
+    if (payload.scan_depth !== undefined) body.scan_depth = payload.scan_depth;
+    if (payload.insertion_slot !== undefined) body.insertion_slot = payload.insertion_slot;
+    if (payload.priority !== undefined) body.priority = payload.priority;
+    if (payload.scope_character_id !== undefined)
+      body.scope_character_id = payload.scope_character_id;
+    if (payload.scope_place_id !== undefined) body.scope_place_id = payload.scope_place_id;
+    if (payload.scope_room_id !== undefined) body.scope_room_id = payload.scope_room_id;
+
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/worldbook/${encodeURIComponent(entryId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      },
+    );
+    return normalizeWorldbookEntry((raw.entry ?? raw) as Record<string, unknown>);
+  },
+
+  deleteWorldbookEntry: (entryId: string) =>
+    apiRequest<{ deleted?: boolean; id?: string }>(
+      `/api/worldbook/${encodeURIComponent(entryId)}`,
+      { method: 'DELETE' },
+    ),
+
+  testWorldbook: async (payload: WorldbookTestRequest): Promise<WorldbookTestResult> => {
+    const body: Record<string, unknown> = {
+      messages: payload.messages,
+    };
+    if (payload.character_id) body.character_id = payload.character_id;
+    if (payload.place_id) body.place_id = payload.place_id;
+    if (payload.room_id) body.room_id = payload.room_id;
+    if (typeof payload.max_chars === 'number' && Number.isFinite(payload.max_chars)) {
+      body.max_chars = payload.max_chars;
+    }
+    if (typeof payload.recursion_enabled === 'boolean') {
+      body.recursion_enabled = payload.recursion_enabled;
+    }
+    if (typeof payload.recursion_depth === 'number' && Number.isFinite(payload.recursion_depth)) {
+      body.recursion_depth = payload.recursion_depth;
+    }
+
+    const raw = await apiRequest<Record<string, unknown>>('/api/worldbook/test', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    return normalizeWorldbookTestResult(raw);
+  },
+
+  exportWorldbook: async (): Promise<WorldbookExportPayload> => {
+    const raw = await apiRequest<Record<string, unknown>>('/api/worldbook/export');
+    const entriesRaw = Array.isArray(raw.entries) ? raw.entries : [];
+    return {
+      format: String(raw.format ?? 'private_rp_town_worldbook'),
+      version: asOptionalNumber(raw.version) ?? 1,
+      exported_at: typeof raw.exported_at === 'string' ? raw.exported_at : undefined,
+      entries: entriesRaw.map((e) => normalizeWorldbookEntry(e as Record<string, unknown>)),
+    };
+  },
+
+  importWorldbook: async (data: unknown, replace = false): Promise<WorldbookImportResult> => {
+    const body: Record<string, unknown> = Array.isArray(data)
+      ? { entries: data, replace }
+      : { data, replace };
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/worldbook/import?replace=${replace ? 'true' : 'false'}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    );
+    const entriesRaw = Array.isArray(raw.entries) ? raw.entries : [];
+    return {
+      imported: asOptionalNumber(raw.imported) ?? entriesRaw.length,
+      created: asOptionalNumber(raw.created) ?? 0,
+      updated: asOptionalNumber(raw.updated) ?? 0,
+      replaced: Boolean(raw.replaced ?? replace),
+      source_format: typeof raw.source_format === 'string' ? raw.source_format : undefined,
+      warnings: Array.isArray(raw.warnings) ? raw.warnings.map((w) => String(w)) : [],
+      entries: entriesRaw.map((e) => normalizeWorldbookEntry(e as Record<string, unknown>)),
+    };
+  },
+
+  // --- M3 Character-Isolated Core Cards & Long-Term Memory ---
+  getCoreCards: async (characterId: string): Promise<CharacterCoreCard[]> => {
+    const qs = new URLSearchParams({ character_id: characterId });
+    const raw = await apiRequest<unknown>(`/api/memories/core-cards?${qs.toString()}`);
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as Record<string, unknown>)?.cards)
+        ? ((raw as Record<string, unknown>).cards as unknown[])
+        : Array.isArray((raw as Record<string, unknown>)?.core_cards)
+          ? ((raw as Record<string, unknown>).core_cards as unknown[])
+          : Array.isArray((raw as Record<string, unknown>)?.items)
+            ? ((raw as Record<string, unknown>).items as unknown[])
+            : [];
+    return list.map((item) => normalizeCoreCard(item as Record<string, unknown>));
+  },
+
+  createCoreCard: async (payload: CoreCardUpsertPayload): Promise<CharacterCoreCard> => {
+    const raw = await apiRequest<Record<string, unknown>>('/api/memories/core-cards', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return normalizeCoreCard((raw.card ?? raw.core_card ?? raw) as Record<string, unknown>);
+  },
+
+  updateCoreCard: async (
+    cardId: number,
+    payload: Partial<CoreCardUpsertPayload> & { character_id: string },
+  ): Promise<CharacterCoreCard> => {
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/memories/core-cards/${cardId}?${new URLSearchParams({ character_id: payload.character_id }).toString()}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    );
+    return normalizeCoreCard((raw.card ?? raw.core_card ?? raw) as Record<string, unknown>);
+  },
+
+  deleteCoreCard: (cardId: number, characterId: string) => {
+    const qs = new URLSearchParams({ character_id: characterId });
+    return apiRequest<void>(`/api/memories/core-cards/${cardId}?${qs.toString()}`, {
+      method: 'DELETE',
+    });
+  },
+
+  getMemories: async (params: {
+    character_id: string;
+    tier?: string;
+    status?: string;
+    imprint_level?: string;
+    limit?: number;
+  }): Promise<MemoryItem[]> => {
+    const qs = new URLSearchParams({ character_id: params.character_id });
+    if (params.tier) qs.set('tier', params.tier);
+    if (params.status) qs.set('status', params.status);
+    if (params.imprint_level) qs.set('imprint_level', params.imprint_level);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const raw = await apiRequest<unknown>(`/api/memories?${qs.toString()}`);
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray((raw as Record<string, unknown>)?.memories)
+        ? ((raw as Record<string, unknown>).memories as unknown[])
+        : Array.isArray((raw as Record<string, unknown>)?.items)
+          ? ((raw as Record<string, unknown>).items as unknown[])
+          : [];
+    return list.map((item) => normalizeMemoryItem(item as Record<string, unknown>));
+  },
+
+  createMemory: async (payload: MemoryUpsertPayload): Promise<MemoryItem> => {
+    const raw = await apiRequest<Record<string, unknown>>('/api/memories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return normalizeMemoryItem((raw.memory ?? raw) as Record<string, unknown>);
+  },
+
+  updateMemory: async (
+    memoryId: number,
+    payload: Partial<MemoryUpsertPayload> & { character_id: string },
+  ): Promise<MemoryItem> => {
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/memories/${memoryId}?${new URLSearchParams({ character_id: payload.character_id }).toString()}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    );
+    return normalizeMemoryItem((raw.memory ?? raw) as Record<string, unknown>);
+  },
+
+  deleteMemory: (memoryId: number, characterId: string) => {
+    const qs = new URLSearchParams({ character_id: characterId });
+    return apiRequest<void>(`/api/memories/${memoryId}?${qs.toString()}`, {
+      method: 'DELETE',
+    });
+  },
+
+  recallTestMemory: async (payload: {
+    character_id: string;
+    query: string;
+    max_chars?: number;
+  }): Promise<MemoryRecallTestResult> => {
+    const raw = await apiRequest<Record<string, unknown>>('/api/memories/recall-test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return normalizeRecallTestResult(raw);
+  },
+
+  undoMemoryCuration: async (mutationId: string): Promise<MemoryUndoResult> => {
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/memories/curate-undo/${encodeURIComponent(mutationId)}`,
+      {
+        method: 'POST',
+      },
+    );
+    return {
+      ...raw,
+      ok: raw.ok === undefined ? true : Boolean(raw.ok),
+      undone: raw.undone === undefined ? true : Boolean(raw.undone),
+      mutation_id: String(raw.mutation_id ?? mutationId),
+      summary: typeof raw.summary === 'string' ? raw.summary : undefined,
+    };
+  },
+
+  summarizeMemoriesNow: (payload: { character_id: string; force?: boolean }) =>
+    apiRequest<MemorySummarizeResult>('/api/memories/summarize-now', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
+
+  reindexMemoryEmbeddings: (payload?: { character_id?: string }) =>
+    apiRequest<MemoryReindexResult>('/api/memories/reindex-embeddings', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
+};

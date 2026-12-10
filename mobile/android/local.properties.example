@@ -1,0 +1,11 @@
+# Local Android SDK & build-time configuration.
+# Copy this file to `local.properties` (gitignored; never commit local.properties).
+
+# Path to your local Android SDK directory:
+sdk.dir=/path/to/Android/Sdk
+
+# Optional: comma- or whitespace-separated bare hostnames or IPv4 addresses allowed to use
+# cleartext HTTP in Android 16 (API 36) without enabling global usesCleartextTraffic.
+# Precedence: -PrpCleartextHosts > RP_TOWN_CLEARTEXT_HOSTS > rp.cleartextHosts (this file).
+# Leave commented out for strict HTTPS-only (+ loopback) builds.
+# rp.cleartextHosts=198.51.100.20,203.0.113.10

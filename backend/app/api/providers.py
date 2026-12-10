@@ -1,0 +1,1108 @@
+from __future__ import annotations
+
+import json
+import logging
+import secrets as py_secrets
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field, field_validator
+
+from app.auth.deps import get_container, require_auth
+from app.config import AppError
+from app.db.crypto import SecretManager, mask_secret_tail
+from app.db.database import utc_now_iso
+from app.runtime import AppContainer
+
+logger = logging.getLogger(__name__)
+
+VALID_PROTOCOLS = frozenset({"openai_chat", "openai_responses", "gemini_native"})
+
+MODEL_ROUTE_PURPOSES: tuple[str, ...] = (
+    "chat_main",
+    "utility_default",
+    "air_judge_a",
+    "air_judge_b",
+    "schedule_planner",
+    "schedule_revisor",
+    "memory_summarizer",
+    "embedding",
+    "rerank",
+    "persona_judge",
+    "backstage",
+    "chat_image_prompt",
+)
+
+UTILITY_TEXT_PURPOSES: tuple[str, ...] = (
+    "air_judge_a",
+    "air_judge_b",
+    "schedule_planner",
+    "schedule_revisor",
+    "memory_summarizer",
+    "persona_judge",
+    "backstage",
+    "chat_image_prompt",
+)
+
+MODEL_ROUTE_PURPOSE_META: dict[str, dict[str, str]] = {
+    "chat_main": {
+        "label": "主对话模型",
+        "description": "全部角色日常对话共享的主力模型（不会自动回落小模型）",
+    },
+    "utility_default": {
+        "label": "默认便宜小模型",
+        "description": "未单独配置的辅助文本用途默认回落至此模型",
+    },
+    "air_judge_a": {
+        "label": "多角色群聊判读 A",
+        "description": "评估多角色场景发言意愿与先后顺序（A 路）",
+    },
+    "air_judge_b": {
+        "label": "多角色群聊判读 B",
+        "description": "评估多角色场景发言意愿与先后顺序（B 路）",
+    },
+    "schedule_planner": {
+        "label": "每日日程规划",
+        "description": "生成角色 24 小时行程与今日穿搭安排",
+    },
+    "schedule_revisor": {
+        "label": "日程与穿搭动态修订",
+        "description": "根据对话临时调整后续日程或即时换装状态",
+    },
+    "memory_summarizer": {
+        "label": "长期记忆提炼与日记",
+        "description": "压缩对话片段为长期记忆条目与睡前日记",
+    },
+    "embedding": {
+        "label": "向量嵌入模型",
+        "description": "为长期记忆生成向量用于语义检索",
+    },
+    "rerank": {
+        "label": "记忆重排模型",
+        "description": "对召回候选记忆做相关性精排",
+    },
+    "persona_judge": {
+        "label": "主动消息人设质检",
+        "description": "审核主动消息草稿是否自然贴合角色口吻",
+    },
+    "backstage": {
+        "label": "幕后小剧场",
+        "description": "生成角色离线共处时的轻量幕后互动片段",
+    },
+    "chat_image_prompt": {
+        "label": "生图提示词编写",
+        "description": "未单独配置时自动回落 utility_default 或 chat_main",
+    },
+}
+
+router = APIRouter(
+    prefix="/api",
+    dependencies=[Depends(require_auth)],
+    tags=["providers"],
+)
+
+
+def _parse_json_or(raw: str | None, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except Exception:
+        return fallback
+
+
+def _normalize_optional_str(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
+def _normalize_models_list(models: list[str] | None) -> list[str]:
+    if not models:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in models:
+        s = str(item).strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _parse_models_list(raw: str | None) -> list[str]:
+    parsed = _parse_json_or(raw, [])
+    if not isinstance(parsed, list):
+        return []
+    return _normalize_models_list([str(x) for x in parsed])
+
+
+def _mask_encrypted_key(
+    api_key_enc: str | None,
+    secret_mgr: SecretManager,
+    label: str,
+) -> tuple[bool, str | None]:
+    if not api_key_enc:
+        return False, None
+    try:
+        plaintext = secret_mgr.decrypt(api_key_enc)
+        return True, mask_secret_tail(plaintext)
+    except Exception:
+        logger.warning("Failed to decrypt api_key_enc for %s", label)
+        return True, "****"
+
+
+def _serialize_key_group(krow: Any, secret_mgr: SecretManager) -> dict[str, Any]:
+    has_key, key_hint = _mask_encrypted_key(
+        krow["api_key_enc"],
+        secret_mgr,
+        f"provider_key {krow['id']} (provider={krow['provider_id']})",
+    )
+    return {
+        "id": krow["id"],
+        "provider_id": krow["provider_id"],
+        "name": krow["name"],
+        "has_api_key": has_key,
+        "api_key_masked": key_hint,
+        "has_key": has_key,
+        "key_hint": key_hint,
+        "models": _parse_models_list(krow["models_json"]),
+        "enabled": bool(krow["enabled"]),
+        "sort_order": int(krow["sort_order"] or 0),
+        "created_at": krow["created_at"],
+        "updated_at": krow["updated_at"],
+    }
+
+
+def _serialize_provider(
+    row: Any,
+    secret_mgr: SecretManager,
+    key_rows: list[Any] | None = None,
+) -> dict[str, Any]:
+    serialized_groups = [_serialize_key_group(kr, secret_mgr) for kr in (key_rows or [])]
+
+    if key_rows:
+        aggregated_models: list[str] = []
+        seen_models: set[str] = set()
+        primary_group: dict[str, Any] | None = None
+        for grp in serialized_groups:
+            if not grp["enabled"]:
+                continue
+            if primary_group is None and grp["has_api_key"]:
+                primary_group = grp
+            for m in grp["models"]:
+                if m not in seen_models:
+                    seen_models.add(m)
+                    aggregated_models.append(m)
+        if primary_group is not None:
+            has_key = True
+            key_hint = primary_group["api_key_masked"]
+        else:
+            has_key = False
+            key_hint = None
+    else:
+        has_key, key_hint = _mask_encrypted_key(
+            row["api_key_enc"],
+            secret_mgr,
+            f"provider {row['id']}",
+        )
+        aggregated_models = _parse_models_list(row["models_json"])
+
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "protocol": row["protocol"],
+        "base_url": row["base_url"],
+        "has_key": has_key,
+        "key_hint": key_hint,
+        "has_api_key": has_key,
+        "api_key_masked": key_hint,
+        "is_aether_tunnel": bool(row["is_aether_tunnel"]),
+        "extra_headers": _parse_json_or(row["extra_headers_json"], {}),
+        "models": aggregated_models,
+        "key_groups": serialized_groups,
+        "enabled": bool(row["enabled"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+async def _fetch_provider_key_rows(container: AppContainer, provider_id: str) -> list[Any]:
+    return await container.db.fetchall(
+        """
+        SELECT * FROM provider_keys
+        WHERE provider_id = ?
+        ORDER BY sort_order ASC, created_at ASC, id ASC
+        """,
+        (provider_id,),
+    )
+
+
+async def _fetch_serialized_provider(container: AppContainer, provider_id: str) -> dict[str, Any]:
+    row = await container.db.fetchone("SELECT * FROM providers WHERE id = ?", (provider_id,))
+    if row is None:
+        raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
+    key_rows = await _fetch_provider_key_rows(container, provider_id)
+    return _serialize_provider(row, container.secrets, key_rows)
+
+
+async def _sync_provider_summary_conn(conn: Any, provider_id: str, now: str) -> None:
+    """Synchronize legacy providers.api_key_enc & models_json from enabled provider_keys."""
+    async with conn.execute(
+        """
+        SELECT api_key_enc, models_json, enabled
+        FROM provider_keys
+        WHERE provider_id = ?
+        ORDER BY sort_order ASC, created_at ASC, id ASC
+        """,
+        (provider_id,),
+    ) as cur:
+        key_rows = await cur.fetchall()
+
+    primary_api_key_enc: str | None = None
+    aggregated_models: list[str] = []
+    seen_models: set[str] = set()
+
+    for krow in key_rows:
+        if not krow["enabled"]:
+            continue
+        if primary_api_key_enc is None and krow["api_key_enc"]:
+            primary_api_key_enc = krow["api_key_enc"]
+        for m in _parse_models_list(krow["models_json"]):
+            if m not in seen_models:
+                seen_models.add(m)
+                aggregated_models.append(m)
+
+    await conn.execute(
+        """
+        UPDATE providers
+        SET api_key_enc = ?, models_json = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            primary_api_key_enc,
+            json.dumps(aggregated_models, ensure_ascii=False),
+            now,
+            provider_id,
+        ),
+    )
+
+
+async def _allocate_default_key_id(conn: Any, provider_id: str) -> str:
+    candidate = f"pkey_{provider_id}"
+    async with conn.execute("SELECT 1 FROM provider_keys WHERE id = ? LIMIT 1", (candidate,)) as cur:
+        if await cur.fetchone() is None:
+            return candidate
+    return f"pkey_{py_secrets.token_urlsafe(8)}"
+
+
+class ProviderKeyGroupCreate(BaseModel):
+    id: str | None = None
+    name: str = Field(..., min_length=1, max_length=120)
+    api_key: str | None = None
+    models: list[str] = Field(default_factory=list)
+    sort_order: int | None = None
+    enabled: bool = True
+
+
+class ProviderKeyGroupUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    api_key: str | None = None
+    clear_api_key: bool = False
+    models: list[str] | None = None
+    sort_order: int | None = None
+    enabled: bool | None = None
+
+
+class ProviderCreate(BaseModel):
+    id: str | None = None
+    name: str = Field(..., min_length=1, max_length=120)
+    protocol: Literal["openai_chat", "openai_responses", "gemini_native"]
+    base_url: str = Field(..., min_length=1, max_length=1000)
+    api_key: str | None = None
+    is_aether_tunnel: bool = False
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+    models: list[str] = Field(default_factory=list)
+    key_groups: list[ProviderKeyGroupCreate] | None = None
+    enabled: bool = True
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, v: str) -> str:
+        s = v.strip()
+        if not (s.startswith("http://") or s.startswith("https://")):
+            raise ValueError("base_url must start with http:// or https://")
+        return s.rstrip("/")
+
+
+class ProviderUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    protocol: Literal["openai_chat", "openai_responses", "gemini_native"] | None = None
+    base_url: str | None = Field(default=None, min_length=1, max_length=1000)
+    api_key: str | None = None
+    clear_api_key: bool = False
+    is_aether_tunnel: bool | None = None
+    extra_headers: dict[str, str] | None = None
+    models: list[str] | None = None
+    enabled: bool | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        if not (s.startswith("http://") or s.startswith("https://")):
+            raise ValueError("base_url must start with http:// or https://")
+        return s.rstrip("/")
+
+
+class ModelRouteItemUpdate(BaseModel):
+    purpose: str
+    provider_id: str | None = None
+    provider_key_id: str | None = None
+    model_id: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModelRoutesBatchUpdate(BaseModel):
+    routes: list[ModelRouteItemUpdate] = Field(..., min_length=1)
+
+
+async def _fetch_ordered_routes(container: AppContainer) -> list[dict[str, Any]]:
+    rows = await container.db.fetchall(
+        """
+        SELECT mr.purpose, mr.provider_id, mr.provider_key_id,
+               pk.name AS provider_key_name,
+               mr.model_id, mr.params_json, mr.updated_at
+        FROM model_routes mr
+        LEFT JOIN provider_keys pk
+          ON pk.id = mr.provider_key_id AND pk.provider_id = mr.provider_id
+        """
+    )
+    by_purpose = {r["purpose"]: r for r in rows}
+    ordered: list[dict[str, Any]] = []
+    for purpose in MODEL_ROUTE_PURPOSES:
+        meta = MODEL_ROUTE_PURPOSE_META.get(purpose, {})
+        row = by_purpose.get(purpose)
+        if row is not None:
+            ordered.append(
+                {
+                    "purpose": row["purpose"],
+                    "label": meta.get("label", purpose),
+                    "description": meta.get("description", ""),
+                    "provider_id": row["provider_id"],
+                    "provider_key_id": row["provider_key_id"],
+                    "provider_key_name": row["provider_key_name"],
+                    "model_id": row["model_id"],
+                    "params": _parse_json_or(row["params_json"], {}),
+                    "updated_at": row["updated_at"],
+                }
+            )
+        else:
+            ordered.append(
+                {
+                    "purpose": purpose,
+                    "label": meta.get("label", purpose),
+                    "description": meta.get("description", ""),
+                    "provider_id": None,
+                    "provider_key_id": None,
+                    "provider_key_name": None,
+                    "model_id": None,
+                    "params": {},
+                    "updated_at": None,
+                }
+            )
+    return ordered
+
+
+@router.get("/providers")
+async def list_providers(container: AppContainer = Depends(get_container)) -> dict[str, Any]:
+    rows = await container.db.fetchall("SELECT * FROM providers ORDER BY created_at ASC, id ASC")
+    key_rows = await container.db.fetchall(
+        "SELECT * FROM provider_keys ORDER BY sort_order ASC, created_at ASC, id ASC"
+    )
+    keys_by_provider: dict[str, list[Any]] = {}
+    for kr in key_rows:
+        keys_by_provider.setdefault(str(kr["provider_id"]), []).append(kr)
+
+    return {
+        "providers": [
+            _serialize_provider(r, container.secrets, keys_by_provider.get(str(r["id"]), []))
+            for r in rows
+        ],
+    }
+
+
+@router.get("/providers/{provider_id}")
+async def get_provider(
+    provider_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    return await _fetch_serialized_provider(container, provider_id)
+
+
+@router.post("/providers", status_code=201)
+async def create_provider(
+    payload: ProviderCreate,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    if payload.protocol not in VALID_PROTOCOLS:
+        raise AppError("ERR_INVALID_PROTOCOL", f"不支持的协议: {payload.protocol}", status_code=400)
+
+    clean_name = payload.name.strip()
+    if not clean_name:
+        raise AppError("ERR_INVALID_PAYLOAD", "供应商名称不能为空", status_code=400)
+
+    provider_id = _normalize_optional_str(payload.id) or f"prov_{py_secrets.token_urlsafe(8)}"
+    existing = await container.db.fetchone("SELECT id FROM providers WHERE id = ?", (provider_id,))
+    if existing is not None:
+        raise AppError("ERR_PROVIDER_EXISTS", f"供应商 ID '{provider_id}' 已存在", status_code=409)
+
+    prepared_groups: list[tuple[str | None, str, str | None, list[str], int, int]] = []
+    if payload.key_groups:
+        seen_explicit_ids: set[str] = set()
+        for idx, grp in enumerate(payload.key_groups):
+            grp_name = grp.name.strip()
+            if not grp_name:
+                raise AppError("ERR_INVALID_PAYLOAD", "Key 分组名称不能为空", status_code=400)
+            explicit_id = _normalize_optional_str(grp.id)
+            if explicit_id is not None:
+                if explicit_id in seen_explicit_ids:
+                    raise AppError(
+                        "ERR_INVALID_PAYLOAD",
+                        f"请求中包含重复的 Key 分组 ID '{explicit_id}'",
+                        status_code=400,
+                    )
+                seen_explicit_ids.add(explicit_id)
+            grp_key_raw = _normalize_optional_str(grp.api_key)
+            grp_key_enc = container.secrets.encrypt(grp_key_raw) if grp_key_raw else None
+            grp_models = _normalize_models_list(grp.models)
+            grp_order = grp.sort_order if grp.sort_order is not None else idx
+            grp_enabled = 1 if grp.enabled else 0
+            prepared_groups.append((explicit_id, grp_name, grp_key_enc, grp_models, grp_order, grp_enabled))
+
+        if seen_explicit_ids:
+            placeholders = ",".join("?" for _ in seen_explicit_ids)
+            dup_rows = await container.db.fetchall(
+                f"SELECT id FROM provider_keys WHERE id IN ({placeholders})",
+                tuple(seen_explicit_ids),
+            )
+            if dup_rows:
+                dup_id = str(dup_rows[0]["id"])
+                raise AppError(
+                    "ERR_PROVIDER_KEY_EXISTS",
+                    f"Key 分组 ID '{dup_id}' 已存在",
+                    status_code=409,
+                )
+
+    raw_top_key = _normalize_optional_str(payload.api_key)
+    api_key_enc = container.secrets.encrypt(raw_top_key) if raw_top_key else None
+    normalized_models = _normalize_models_list(payload.models)
+
+    now = utc_now_iso()
+    async with container.db.write_transaction() as conn:
+        await conn.execute(
+            """
+            INSERT INTO providers
+              (id, name, protocol, base_url, api_key_enc, is_aether_tunnel,
+               extra_headers_json, models_json, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                provider_id,
+                clean_name,
+                payload.protocol,
+                payload.base_url,
+                api_key_enc,
+                1 if payload.is_aether_tunnel else 0,
+                json.dumps(payload.extra_headers, ensure_ascii=False),
+                json.dumps(normalized_models, ensure_ascii=False),
+                1 if payload.enabled else 0,
+                now,
+                now,
+            ),
+        )
+
+        if prepared_groups:
+            for explicit_id, grp_name, grp_key_enc, grp_models, grp_order, grp_enabled in prepared_groups:
+                key_id = explicit_id or f"pkey_{py_secrets.token_urlsafe(8)}"
+                await conn.execute(
+                    """
+                    INSERT INTO provider_keys
+                      (id, provider_id, name, api_key_enc, models_json, sort_order, enabled, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        key_id,
+                        provider_id,
+                        grp_name,
+                        grp_key_enc,
+                        json.dumps(grp_models, ensure_ascii=False),
+                        grp_order,
+                        grp_enabled,
+                        now,
+                        now,
+                    ),
+                )
+        else:
+            default_key_id = await _allocate_default_key_id(conn, provider_id)
+            await conn.execute(
+                """
+                INSERT INTO provider_keys
+                  (id, provider_id, name, api_key_enc, models_json, sort_order, enabled, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?)
+                """,
+                (
+                    default_key_id,
+                    provider_id,
+                    "默认分组",
+                    api_key_enc,
+                    json.dumps(normalized_models, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+
+        await _sync_provider_summary_conn(conn, provider_id, now)
+
+    return await _fetch_serialized_provider(container, provider_id)
+
+
+@router.put("/providers/{provider_id}")
+async def update_provider(
+    provider_id: str,
+    payload: ProviderUpdate,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    existing = await container.db.fetchone("SELECT * FROM providers WHERE id = ?", (provider_id,))
+    if existing is None:
+        raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
+
+    raw_api_key = _normalize_optional_str(payload.api_key)
+    if payload.clear_api_key and raw_api_key:
+        raise AppError(
+            "ERR_INVALID_PAYLOAD",
+            "不能同时传入 api_key 与 clear_api_key=true",
+            status_code=400,
+        )
+
+    if payload.name is not None:
+        new_name = payload.name.strip()
+        if not new_name:
+            raise AppError("ERR_INVALID_PAYLOAD", "供应商名称不能为空", status_code=400)
+    else:
+        new_name = existing["name"]
+
+    new_protocol = payload.protocol if payload.protocol is not None else existing["protocol"]
+    if new_protocol not in VALID_PROTOCOLS:
+        raise AppError("ERR_INVALID_PROTOCOL", f"不支持的协议: {new_protocol}", status_code=400)
+
+    new_base_url = payload.base_url if payload.base_url is not None else existing["base_url"]
+    new_is_aether = (
+        (1 if payload.is_aether_tunnel else 0)
+        if payload.is_aether_tunnel is not None
+        else existing["is_aether_tunnel"]
+    )
+    new_headers_json = (
+        json.dumps(payload.extra_headers, ensure_ascii=False)
+        if payload.extra_headers is not None
+        else existing["extra_headers_json"]
+    )
+    normalized_models = _normalize_models_list(payload.models) if payload.models is not None else None
+    new_models_json = (
+        json.dumps(normalized_models, ensure_ascii=False)
+        if normalized_models is not None
+        else existing["models_json"]
+    )
+    new_enabled = (1 if payload.enabled else 0) if payload.enabled is not None else existing["enabled"]
+
+    new_api_key_enc = existing["api_key_enc"]
+    key_changed = False
+    if payload.clear_api_key:
+        new_api_key_enc = None
+        key_changed = True
+    elif raw_api_key:
+        new_api_key_enc = container.secrets.encrypt(raw_api_key)
+        key_changed = True
+
+    models_changed = normalized_models is not None
+    now = utc_now_iso()
+
+    async with container.db.write_transaction() as conn:
+        await conn.execute(
+            """
+            UPDATE providers
+            SET name = ?, protocol = ?, base_url = ?, api_key_enc = ?,
+                is_aether_tunnel = ?, extra_headers_json = ?, models_json = ?,
+                enabled = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                new_name,
+                new_protocol,
+                new_base_url,
+                new_api_key_enc,
+                new_is_aether,
+                new_headers_json,
+                new_models_json,
+                new_enabled,
+                now,
+                provider_id,
+            ),
+        )
+
+        async with conn.execute(
+            """
+            SELECT * FROM provider_keys
+            WHERE provider_id = ?
+            ORDER BY sort_order ASC, created_at ASC, id ASC
+            """,
+            (provider_id,),
+        ) as cur:
+            existing_keys = await cur.fetchall()
+
+        if key_changed or models_changed:
+            if existing_keys:
+                default_key = next((k for k in existing_keys if k["enabled"]), existing_keys[0])
+                updated_key_enc = new_api_key_enc if key_changed else default_key["api_key_enc"]
+                updated_models_json = new_models_json if models_changed else default_key["models_json"]
+                await conn.execute(
+                    """
+                    UPDATE provider_keys
+                    SET api_key_enc = ?, models_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (updated_key_enc, updated_models_json, now, default_key["id"]),
+                )
+            elif raw_api_key or (normalized_models is not None and len(normalized_models) > 0):
+                default_key_id = await _allocate_default_key_id(conn, provider_id)
+                await conn.execute(
+                    """
+                    INSERT INTO provider_keys
+                      (id, provider_id, name, api_key_enc, models_json, sort_order, enabled, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?)
+                    """,
+                    (
+                        default_key_id,
+                        provider_id,
+                        "默认分组",
+                        new_api_key_enc,
+                        new_models_json,
+                        now,
+                        now,
+                    ),
+                )
+                existing_keys = [default_key_id]
+
+        if existing_keys:
+            await _sync_provider_summary_conn(conn, provider_id, now)
+
+    return await _fetch_serialized_provider(container, provider_id)
+
+
+@router.delete("/providers/{provider_id}")
+async def delete_provider(
+    provider_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    existing = await container.db.fetchone("SELECT id FROM providers WHERE id = ?", (provider_id,))
+    if existing is None:
+        raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
+
+    await container.db.execute_write("DELETE FROM providers WHERE id = ?", (provider_id,))
+    return {"ok": True, "deleted_id": provider_id}
+
+
+@router.post("/providers/{provider_id}/probe")
+async def probe_provider(
+    provider_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    if container.llm_client is None:
+        raise AppError("ERR_LLM_CLIENT_UNAVAILABLE", "LLMClient 未初始化", status_code=503)
+    return await container.llm_client.probe_provider(provider_id)
+
+
+# ---------------------------------------------------------------------------
+# Provider Key Groups CRUD & Probe
+# ---------------------------------------------------------------------------
+
+
+@router.get("/providers/{provider_id}/keys")
+async def list_provider_keys(
+    provider_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    existing = await container.db.fetchone("SELECT id FROM providers WHERE id = ?", (provider_id,))
+    if existing is None:
+        raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
+    key_rows = await _fetch_provider_key_rows(container, provider_id)
+    return {
+        "provider_id": provider_id,
+        "key_groups": [_serialize_key_group(kr, container.secrets) for kr in key_rows],
+    }
+
+
+@router.post("/providers/{provider_id}/keys", status_code=201)
+async def create_provider_key(
+    provider_id: str,
+    payload: ProviderKeyGroupCreate,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    prov = await container.db.fetchone("SELECT id FROM providers WHERE id = ?", (provider_id,))
+    if prov is None:
+        raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
+
+    clean_name = payload.name.strip()
+    if not clean_name:
+        raise AppError("ERR_INVALID_PAYLOAD", "Key 分组名称不能为空", status_code=400)
+
+    key_id = _normalize_optional_str(payload.id) or f"pkey_{py_secrets.token_urlsafe(8)}"
+    dup = await container.db.fetchone("SELECT id FROM provider_keys WHERE id = ?", (key_id,))
+    if dup is not None:
+        raise AppError("ERR_PROVIDER_KEY_EXISTS", f"Key 分组 ID '{key_id}' 已存在", status_code=409)
+
+    raw_api_key = _normalize_optional_str(payload.api_key)
+    api_key_enc = container.secrets.encrypt(raw_api_key) if raw_api_key else None
+    models_json = json.dumps(_normalize_models_list(payload.models), ensure_ascii=False)
+    now = utc_now_iso()
+
+    async with container.db.write_transaction() as conn:
+        if payload.sort_order is not None:
+            sort_order = int(payload.sort_order)
+        else:
+            async with conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM provider_keys WHERE provider_id = ?",
+                (provider_id,),
+            ) as cur:
+                order_row = await cur.fetchone()
+                sort_order = int(order_row["next_order"] if order_row is not None else 0)
+
+        await conn.execute(
+            """
+            INSERT INTO provider_keys
+              (id, provider_id, name, api_key_enc, models_json, sort_order, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                key_id,
+                provider_id,
+                clean_name,
+                api_key_enc,
+                models_json,
+                sort_order,
+                1 if payload.enabled else 0,
+                now,
+                now,
+            ),
+        )
+        await _sync_provider_summary_conn(conn, provider_id, now)
+
+    krow = await container.db.fetchone("SELECT * FROM provider_keys WHERE id = ?", (key_id,))
+    provider_data = await _fetch_serialized_provider(container, provider_id)
+    return {
+        "key_group": _serialize_key_group(krow, container.secrets),
+        "provider": provider_data,
+    }
+
+
+@router.put("/providers/{provider_id}/keys/{key_id}")
+async def update_provider_key(
+    provider_id: str,
+    key_id: str,
+    payload: ProviderKeyGroupUpdate,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    prov = await container.db.fetchone("SELECT id FROM providers WHERE id = ?", (provider_id,))
+    if prov is None:
+        raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
+
+    existing = await container.db.fetchone(
+        "SELECT * FROM provider_keys WHERE id = ? AND provider_id = ?",
+        (key_id, provider_id),
+    )
+    if existing is None:
+        raise AppError(
+            "ERR_PROVIDER_KEY_NOT_FOUND",
+            f"供应商 '{provider_id}' 下不存在 Key 分组 '{key_id}'",
+            status_code=404,
+        )
+
+    raw_api_key = _normalize_optional_str(payload.api_key)
+    if payload.clear_api_key and raw_api_key:
+        raise AppError(
+            "ERR_INVALID_PAYLOAD",
+            "不能同时传入 api_key 与 clear_api_key=true",
+            status_code=400,
+        )
+
+    if payload.name is not None:
+        new_name = payload.name.strip()
+        if not new_name:
+            raise AppError("ERR_INVALID_PAYLOAD", "Key 分组名称不能为空", status_code=400)
+    else:
+        new_name = existing["name"]
+
+    new_api_key_enc = existing["api_key_enc"]
+    if payload.clear_api_key:
+        new_api_key_enc = None
+    elif raw_api_key:
+        new_api_key_enc = container.secrets.encrypt(raw_api_key)
+
+    new_models_json = (
+        json.dumps(_normalize_models_list(payload.models), ensure_ascii=False)
+        if payload.models is not None
+        else existing["models_json"]
+    )
+    new_sort_order = int(payload.sort_order) if payload.sort_order is not None else int(existing["sort_order"] or 0)
+    new_enabled = (1 if payload.enabled else 0) if payload.enabled is not None else int(existing["enabled"])
+    now = utc_now_iso()
+
+    async with container.db.write_transaction() as conn:
+        await conn.execute(
+            """
+            UPDATE provider_keys
+            SET name = ?, api_key_enc = ?, models_json = ?, sort_order = ?, enabled = ?, updated_at = ?
+            WHERE id = ? AND provider_id = ?
+            """,
+            (
+                new_name,
+                new_api_key_enc,
+                new_models_json,
+                new_sort_order,
+                new_enabled,
+                now,
+                key_id,
+                provider_id,
+            ),
+        )
+        await _sync_provider_summary_conn(conn, provider_id, now)
+
+    krow = await container.db.fetchone("SELECT * FROM provider_keys WHERE id = ?", (key_id,))
+    provider_data = await _fetch_serialized_provider(container, provider_id)
+    return {
+        "key_group": _serialize_key_group(krow, container.secrets),
+        "provider": provider_data,
+    }
+
+
+@router.delete("/providers/{provider_id}/keys/{key_id}")
+async def delete_provider_key(
+    provider_id: str,
+    key_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    prov = await container.db.fetchone("SELECT id FROM providers WHERE id = ?", (provider_id,))
+    if prov is None:
+        raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
+
+    existing = await container.db.fetchone(
+        "SELECT id FROM provider_keys WHERE id = ? AND provider_id = ?",
+        (key_id, provider_id),
+    )
+    if existing is None:
+        raise AppError(
+            "ERR_PROVIDER_KEY_NOT_FOUND",
+            f"供应商 '{provider_id}' 下不存在 Key 分组 '{key_id}'",
+            status_code=404,
+        )
+
+    now = utc_now_iso()
+    async with container.db.write_transaction() as conn:
+        await conn.execute(
+            "UPDATE model_routes SET provider_key_id = NULL, updated_at = ? WHERE provider_key_id = ?",
+            (now, key_id),
+        )
+        await conn.execute(
+            "DELETE FROM provider_keys WHERE id = ? AND provider_id = ?",
+            (key_id, provider_id),
+        )
+        await _sync_provider_summary_conn(conn, provider_id, now)
+
+    provider_data = await _fetch_serialized_provider(container, provider_id)
+    return {
+        "ok": True,
+        "deleted_id": key_id,
+        "provider_id": provider_id,
+        "provider": provider_data,
+    }
+
+
+@router.post("/providers/{provider_id}/keys/{key_id}/probe")
+async def probe_provider_key(
+    provider_id: str,
+    key_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    if container.llm_client is None:
+        raise AppError("ERR_LLM_CLIENT_UNAVAILABLE", "LLMClient 未初始化", status_code=503)
+    return await container.llm_client.probe_provider(provider_id, key_id=key_id)
+
+
+# ---------------------------------------------------------------------------
+# Model Routes
+# ---------------------------------------------------------------------------
+
+
+@router.get("/model-routes")
+async def list_model_routes(
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    return {"routes": await _fetch_ordered_routes(container)}
+
+
+@router.put("/model-routes")
+async def update_model_routes(
+    payload: ModelRoutesBatchUpdate | ModelRouteItemUpdate,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    items = payload.routes if isinstance(payload, ModelRoutesBatchUpdate) else [payload]
+
+    valid_purpose_set = set(MODEL_ROUTE_PURPOSES)
+    for item in items:
+        if item.purpose not in valid_purpose_set:
+            raise AppError(
+                "ERR_INVALID_ROUTE_PURPOSE",
+                f"非法的模型路由用途: '{item.purpose}'",
+                status_code=400,
+                detail={"purpose": item.purpose, "allowed": list(MODEL_ROUTE_PURPOSES)},
+            )
+
+    # Validate referenced providers exist before writing
+    referenced_pids = {
+        _normalize_optional_str(item.provider_id)
+        for item in items
+        if _normalize_optional_str(item.provider_id) is not None
+    }
+    if referenced_pids:
+        placeholders = ",".join("?" for _ in referenced_pids)
+        rows = await container.db.fetchall(
+            f"SELECT id FROM providers WHERE id IN ({placeholders})",
+            tuple(referenced_pids),
+        )
+        found_pids = {r["id"] for r in rows}
+        missing = sorted(referenced_pids - found_pids)
+        if missing:
+            raise AppError(
+                "ERR_PROVIDER_NOT_FOUND",
+                f"模型路由引用的供应商不存在: {', '.join(missing)}",
+                status_code=400,
+                detail={"missing_provider_ids": missing},
+            )
+
+    # Validate referenced provider_key_ids exist and strictly belong to each item's provider_id
+    referenced_kids: set[str] = set()
+    for item in items:
+        pid = _normalize_optional_str(item.provider_id)
+        pkid = _normalize_optional_str(item.provider_key_id)
+        if pkid is not None:
+            if pid is None:
+                raise AppError(
+                    "ERR_INVALID_PROVIDER_KEY",
+                    f"模型路由 '{item.purpose}' 指定了 provider_key_id，但未指定对应的 provider_id",
+                    status_code=400,
+                    detail={"purpose": item.purpose, "provider_key_id": pkid},
+                )
+            referenced_kids.add(pkid)
+
+    if referenced_kids:
+        placeholders = ",".join("?" for _ in referenced_kids)
+        krows = await container.db.fetchall(
+            f"SELECT id, provider_id FROM provider_keys WHERE id IN ({placeholders})",
+            tuple(referenced_kids),
+        )
+        key_owner_map = {str(r["id"]): str(r["provider_id"]) for r in krows}
+        for item in items:
+            pid = _normalize_optional_str(item.provider_id)
+            pkid = _normalize_optional_str(item.provider_key_id)
+            if pkid is None:
+                continue
+            owner_pid = key_owner_map.get(pkid)
+            if owner_pid is None:
+                raise AppError(
+                    "ERR_PROVIDER_KEY_NOT_FOUND",
+                    f"模型路由 '{item.purpose}' 引用的 Key 分组不存在: '{pkid}'",
+                    status_code=400,
+                    detail={"purpose": item.purpose, "provider_id": pid, "provider_key_id": pkid},
+                )
+            if owner_pid != pid:
+                raise AppError(
+                    "ERR_PROVIDER_KEY_MISMATCH",
+                    f"Key 分组 '{pkid}' 不属于供应商 '{pid}'",
+                    status_code=400,
+                    detail={
+                        "purpose": item.purpose,
+                        "provider_id": pid,
+                        "provider_key_id": pkid,
+                        "actual_provider_id": owner_pid,
+                    },
+                )
+
+    now = utc_now_iso()
+    async with container.db.write_transaction() as conn:
+        for item in items:
+            pid = _normalize_optional_str(item.provider_id)
+            pkid = _normalize_optional_str(item.provider_key_id)
+            mid = _normalize_optional_str(item.model_id)
+            params_json = json.dumps(item.params or {}, ensure_ascii=False)
+            await conn.execute(
+                """
+                INSERT INTO model_routes (purpose, provider_id, provider_key_id, model_id, params_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(purpose) DO UPDATE SET
+                  provider_id = excluded.provider_id,
+                  provider_key_id = excluded.provider_key_id,
+                  model_id = excluded.model_id,
+                  params_json = excluded.params_json,
+                  updated_at = excluded.updated_at
+                """,
+                (item.purpose, pid, pkid, mid, params_json, now),
+            )
+
+    return {"routes": await _fetch_ordered_routes(container)}
+
+
+@router.post("/model-routes/apply-utility-default")
+async def apply_utility_default(
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    default_row = await container.db.fetchone(
+        "SELECT provider_id, provider_key_id, model_id, params_json FROM model_routes WHERE purpose = 'utility_default'"
+    )
+    if default_row is None or not default_row["provider_id"] or not default_row["model_id"]:
+        raise AppError(
+            "ERR_UTILITY_DEFAULT_UNCONFIGURED",
+            "请先配置默认便宜小模型 (utility_default) 再执行一键套用",
+            status_code=400,
+        )
+
+    now = utc_now_iso()
+    async with container.db.write_transaction() as conn:
+        for target_purpose in UTILITY_TEXT_PURPOSES:
+            await conn.execute(
+                """
+                INSERT INTO model_routes (purpose, provider_id, provider_key_id, model_id, params_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(purpose) DO UPDATE SET
+                  provider_id = excluded.provider_id,
+                  provider_key_id = excluded.provider_key_id,
+                  model_id = excluded.model_id,
+                  params_json = excluded.params_json,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    target_purpose,
+                    default_row["provider_id"],
+                    default_row["provider_key_id"],
+                    default_row["model_id"],
+                    default_row["params_json"],
+                    now,
+                ),
+            )
+
+    return {
+        "applied_purposes": list(UTILITY_TEXT_PURPOSES),
+        "routes": await _fetch_ordered_routes(container),
+    }

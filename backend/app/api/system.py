@@ -1,0 +1,1269 @@
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import re
+import secrets
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
+from pydantic import BaseModel, ConfigDict
+
+from app.auth.deps import get_container, require_auth
+from app.auth.service import AuthSessionInfo
+from app.config import AppError, Settings
+from app.db.database import Database, utc_now_iso
+from app.db.migrations import DEFAULT_SYSTEM_CONFIG
+from app.world.calendar_context import get_calendar_context, get_local_now, solar_to_lunar
+from app.world.map_service import resolve_room_bg_url
+from app.world.state_service import format_mood_whisper
+from app.world.user_assets import (
+    USER_APPEARANCE_TAGS_MAX_CHARS,
+    USER_ASSET_MAX_BYTES,
+    build_user_asset_url,
+    etag_matches,
+    extract_user_appearance_tags,
+    format_http_etag,
+    gc_unreferenced_user_assets_async,
+    load_user_asset,
+    normalize_etag,
+    save_user_asset,
+)
+from app.world.wardrobe_assets import format_outfit_one_line
+from app.world.wardrobe_store import parse_current_outfit_json
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api", tags=["system"])
+
+PUBLIC_CONFIG_KEYS: tuple[str, ...] = (
+    "system_timezone",
+    "user_persona",
+    "town_world_prompt",
+    "user_room_id",
+    "history_max_turns",
+    "history_max_chars",
+    "vision_recent_turns",
+    "phone_debounce_enabled",
+    "phone_debounce_ms",
+    "aether_filter_english_cot",
+    "trace_max_rows",
+    "trace_max_bytes",
+    "sleep_gate_enabled",
+    "multi_char_reply_mode",
+    "important_dates",
+    "holiday_overrides",
+)
+_PUBLIC_CONFIG_KEY_SET = frozenset(PUBLIC_CONFIG_KEYS)
+
+_CONFIG_DEFAULTS: dict[str, Any] = {
+    **DEFAULT_SYSTEM_CONFIG,
+    "important_dates": [],
+    "holiday_overrides": {},
+}
+
+_DATE_STR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_VALID_HOLIDAY_DAY_TYPES = frozenset({"workday", "weekend", "holiday"})
+_MAX_IMPORTANT_DATES = 100
+_MAX_HOLIDAY_OVERRIDES = 200
+_SOLAR_MONTH_MAX_DAY: dict[int, int] = {
+    1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30,
+    7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31,
+}
+
+_INT_LIMITS: dict[str, tuple[int, int]] = {
+    "history_max_turns": (1, 200),
+    "history_max_chars": (500, 200_000),
+    "vision_recent_turns": (0, 20),
+    "phone_debounce_ms": (200, 10_000),
+    "trace_max_rows": (10, 5_000),
+    "trace_max_bytes": (1 * 1024 * 1024, 500 * 1024 * 1024),
+}
+
+_BOOL_KEYS = frozenset(
+    {
+        "phone_debounce_enabled",
+        "aether_filter_english_cot",
+        "sleep_gate_enabled",
+    }
+)
+_USER_PERSONA_ALLOWED_UPDATE_KEYS = frozenset({"name", "description", "appearance_tags"})
+_SAFE_GEN_ASSET_ID_RE = re.compile(r"^gen_[A-Za-z0-9_-]{8,48}\Z")
+_GEN_EXT_TO_MIME: dict[str, str] = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+}
+
+
+class RoomUpdateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+
+
+class MoveUserRequest(BaseModel):
+    room_id: str
+
+
+class UserExtractTagsRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    overwrite_tags: bool = True
+
+
+def _row_to_room(row: Any, settings: Settings | None = None) -> dict[str, Any]:
+    room_id = str(row["id"])
+    raw_bg = row["bg_image_url"]
+    bg_url = resolve_room_bg_url(settings, room_id, raw_bg) if settings is not None else raw_bg
+    return {
+        "id": room_id,
+        "place_id": str(row["place_id"]),
+        "name": str(row["name"]),
+        "description": str(row["description"]),
+        "room_x": float(row["room_x"]),
+        "room_y": float(row["room_y"]),
+        "bg_image_url": bg_url,
+        "icon": row["icon"],
+        "sort_order": int(row["sort_order"]),
+        "enabled": bool(row["enabled"]),
+    }
+
+
+def _row_to_place(row: Any) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "name": str(row["name"]),
+        "description": str(row["description"]),
+        "category": str(row["category"]),
+        "map_x": float(row["map_x"]),
+        "map_y": float(row["map_y"]),
+        "cover_image_url": row["cover_image_url"],
+        "icon": row["icon"],
+        "sort_order": int(row["sort_order"]),
+        "enabled": bool(row["enabled"]),
+    }
+
+
+def _serialize_user_persona(raw: Any) -> dict[str, Any]:
+    """Serialize stored ``user_persona`` for public responses without breaking legacy exact-dict contracts.
+
+    Preserves ``name`` and ``description`` verbatim (never strips whitespace). Omits optional
+    ``appearance_tags`` and ``ref_image_*`` fields when absent/empty.
+    """
+    default_persona = _CONFIG_DEFAULTS["user_persona"]
+    if not isinstance(raw, dict):
+        return {
+            "name": str(default_persona.get("name", "你")),
+            "description": str(default_persona.get("description", "")),
+        }
+
+    name = raw.get("name")
+    description = raw.get("description")
+    result: dict[str, Any] = {
+        "name": name if isinstance(name, str) else str(default_persona.get("name", "你")),
+        "description": description if isinstance(description, str) else str(default_persona.get("description", "")),
+    }
+
+    raw_tags = raw.get("appearance_tags")
+    if isinstance(raw_tags, str) and raw_tags.strip():
+        result["appearance_tags"] = raw_tags.strip()
+
+    raw_asset_id = raw.get("ref_image_asset_id")
+    asset_id = raw_asset_id.strip() if isinstance(raw_asset_id, str) and raw_asset_id.strip() else ""
+    if asset_id:
+        raw_etag = raw.get("ref_image_etag")
+        clean_etag = normalize_etag(raw_etag) if isinstance(raw_etag, str) else ""
+        result["ref_image_asset_id"] = asset_id
+        result["ref_image_etag"] = clean_etag or None
+        result["ref_image_url"] = build_user_asset_url(asset_id, clean_etag or None)
+    return result
+
+
+def _normalize_stored_user_persona(raw: Any) -> dict[str, Any]:
+    """Normalize stored ``user_persona`` dict for persistence while preserving verbatim text."""
+    default_persona = _CONFIG_DEFAULTS["user_persona"]
+    if not isinstance(raw, dict):
+        return {
+            "name": str(default_persona.get("name", "你")),
+            "description": str(default_persona.get("description", "")),
+        }
+
+    name = raw.get("name")
+    description = raw.get("description")
+    stored: dict[str, Any] = {
+        "name": name if isinstance(name, str) else str(default_persona.get("name", "你")),
+        "description": description if isinstance(description, str) else str(default_persona.get("description", "")),
+    }
+
+    raw_tags = raw.get("appearance_tags")
+    if isinstance(raw_tags, str) and raw_tags.strip():
+        stored["appearance_tags"] = raw_tags.strip()
+
+    raw_asset_id = raw.get("ref_image_asset_id")
+    if isinstance(raw_asset_id, str) and raw_asset_id.strip():
+        stored["ref_image_asset_id"] = raw_asset_id.strip()
+        raw_etag = raw.get("ref_image_etag")
+        clean_etag = normalize_etag(raw_etag) if isinstance(raw_etag, str) else ""
+        if clean_etag:
+            stored["ref_image_etag"] = clean_etag
+    return stored
+
+
+def _preserve_user_persona_ref_fields(target: dict[str, Any], source: dict[str, Any]) -> None:
+    """Carry forward server-managed ``ref_image_asset_id`` / ``ref_image_etag`` from ``source``."""
+    target.pop("ref_image_asset_id", None)
+    target.pop("ref_image_etag", None)
+    target.pop("ref_image_url", None)
+    raw_asset_id = source.get("ref_image_asset_id")
+    if isinstance(raw_asset_id, str) and raw_asset_id.strip():
+        target["ref_image_asset_id"] = raw_asset_id.strip()
+        raw_etag = source.get("ref_image_etag")
+        clean_etag = normalize_etag(raw_etag) if isinstance(raw_etag, str) else ""
+        if clean_etag:
+            target["ref_image_etag"] = clean_etag
+
+
+async def _read_user_persona_tx(conn: Any) -> dict[str, Any]:
+    async with conn.execute("SELECT value_json FROM system_config WHERE key = 'user_persona'") as cur:
+        row = await cur.fetchone()
+    if row is None or not row[0]:
+        return _normalize_stored_user_persona(DEFAULT_SYSTEM_CONFIG["user_persona"])
+    try:
+        parsed = json.loads(row[0])
+    except (TypeError, ValueError):
+        logger.warning("Malformed user_persona JSON in system_config; resetting to default shape")
+        parsed = DEFAULT_SYSTEM_CONFIG["user_persona"]
+    return _normalize_stored_user_persona(parsed)
+
+
+async def _write_user_persona_tx(conn: Any, persona: dict[str, Any], now: str | None = None) -> dict[str, Any]:
+    normalized = _normalize_stored_user_persona(persona)
+    ts = now or utc_now_iso()
+    await conn.execute(
+        """
+        INSERT INTO system_config (key, value_json, updated_at)
+        VALUES ('user_persona', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+        """,
+        (json.dumps(normalized, ensure_ascii=False), ts),
+    )
+    return normalized
+
+
+def _parse_bool_flag(value: Any, *, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if not low:
+            return default
+        if low in ("true", "1", "yes", "y", "on", "是"):
+            return True
+        if low in ("false", "0", "no", "n", "off", "否"):
+            return False
+    return default
+
+
+async def _read_generated_image_bytes(request: Request, container: Any, asset_id: str) -> tuple[bytes, str]:
+    """Validate a ``generated_images`` asset ID and read its bytes safely."""
+    clean_id = asset_id.strip() if isinstance(asset_id, str) else ""
+    if not clean_id or not _SAFE_GEN_ASSET_ID_RE.fullmatch(clean_id):
+        logger.warning("Rejected invalid generated_image_id for user reference image: %r", asset_id)
+        raise AppError(
+            "ERR_INVALID_IMAGE_ASSET_ID",
+            "无效的生图资产 ID",
+            status_code=400,
+            detail={"generated_image_id": clean_id},
+        )
+
+    img_svc = getattr(request.app.state, "image_gen_service", None) or getattr(container, "image_gen_service", None)
+    if img_svc is not None:
+        read_fn = getattr(img_svc, "read_asset_bytes", None)
+        if callable(read_fn):
+            res = read_fn(clean_id)
+            resolved = await res if inspect.isawaitable(res) else res
+            if isinstance(resolved, tuple) and len(resolved) >= 2 and resolved[0]:
+                return bytes(resolved[0]), str(resolved[1] or "image/png")
+        else:
+            load_fn = getattr(img_svc, "load_asset", None)
+            if callable(load_fn):
+                try:
+                    loaded = load_fn(clean_id)
+                    loaded = await loaded if inspect.isawaitable(loaded) else loaded
+                    if isinstance(loaded, tuple) and len(loaded) >= 2 and loaded[0]:
+                        return bytes(loaded[0]), str(loaded[1] or "image/png")
+                except AppError as exc:
+                    if exc.status_code != 404:
+                        raise
+
+    # Direct DB-verified read from generated_images when no stub/service returned bytes.
+    row = await container.db.fetchone(
+        "SELECT id, file_ext, mime FROM generated_images WHERE id = ?",
+        (clean_id,),
+    )
+    if row is not None:
+        ext = str(row["file_ext"] or "png").strip().lower().lstrip(".")
+        if ext == "jpeg":
+            ext = "jpg"
+        if ext in _GEN_EXT_TO_MIME:
+            gen_dir = Path(container.settings.generated_images_dir)
+            if gen_dir.exists() and not gen_dir.is_symlink() and gen_dir.is_dir():
+                resolved_root = gen_dir.resolve()
+                raw_cand = gen_dir / f"{clean_id}.{ext}"
+                if not raw_cand.is_symlink() and raw_cand.exists():
+                    try:
+                        resolved_cand = raw_cand.resolve()
+                        resolved_cand.relative_to(resolved_root)
+                    except (OSError, ValueError):
+                        logger.warning("Rejected out-of-root generated image path for %s", clean_id)
+                    else:
+                        if resolved_cand.parent == resolved_root and resolved_cand.is_file():
+                            raw = resolved_cand.read_bytes()
+                            if raw:
+                                mime = str(row["mime"] or _GEN_EXT_TO_MIME.get(ext, "image/png"))
+                                return raw, mime
+
+    raise AppError(
+        "ERR_IMAGE_ASSET_NOT_FOUND",
+        f"生图记录不存在或图片文件已被清理：{clean_id}",
+        status_code=404,
+        detail={"generated_image_id": clean_id},
+    )
+
+
+async def _extract_and_persist_user_tags(
+    *,
+    container: Any,
+    asset_id: str,
+    image_bytes: bytes,
+    mime_type: str,
+    persona_snapshot: dict[str, Any],
+) -> tuple[dict[str, Any], str | None, str | None]:
+    """Run vision extraction for the protagonist and persist ``appearance_tags`` on success.
+
+    Never raises to fail caller upload/extract requests; returns ``(persona, extracted_tags, extract_error)``.
+    """
+    if container.llm_client is None:
+        logger.info("Skipped user appearance_tags extraction for asset=%s: llm_client is None", asset_id)
+        return (
+            persona_snapshot,
+            None,
+            "尚未配置可用于识图的视觉模型，已保留当前资料，可手动填写英文外貌特征词。",
+        )
+
+    try:
+        tags = await extract_user_appearance_tags(
+            image_bytes,
+            mime_type=mime_type,
+            llm_client=container.llm_client,
+            user_name=str(persona_snapshot.get("name") or ""),
+            user_description=str(persona_snapshot.get("description") or ""),
+            raise_on_error=True,
+        )
+    except AppError as exc:
+        logger.warning(
+            "User appearance_tags extraction failed for asset=%s (code=%s): %s",
+            asset_id,
+            exc.code,
+            exc.message,
+        )
+        return persona_snapshot, None, exc.message or "自动提取外貌特征词失败，可手动填写英文外貌标签。"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Unexpected error extracting user appearance_tags for asset=%s: %s", asset_id, exc)
+        return persona_snapshot, None, "自动提取外貌特征词失败，可手动填写英文外貌标签。"
+
+    if not tags:
+        logger.warning("User appearance_tags extraction returned empty tags for asset=%s", asset_id)
+        return persona_snapshot, None, "未能从参考图中识别出有效英文外貌特征词，可手动填写。"
+
+    async with container.db.write_transaction() as conn:
+        latest = await _read_user_persona_tx(conn)
+        if latest.get("ref_image_asset_id") != asset_id:
+            logger.info(
+                "Skipped persisting extracted user appearance_tags for superseded asset=%s (current=%r)",
+                asset_id,
+                latest.get("ref_image_asset_id"),
+            )
+            return latest, None, None
+        latest["appearance_tags"] = tags
+        persisted = await _write_user_persona_tx(conn, latest)
+    return persisted, tags, None
+
+
+async def _load_public_config(db: Database) -> dict[str, Any]:
+    placeholders = ",".join("?" for _ in PUBLIC_CONFIG_KEYS)
+    rows = await db.fetchall(
+        f"SELECT key, value_json FROM system_config WHERE key IN ({placeholders})",
+        PUBLIC_CONFIG_KEYS,
+    )
+    stored = {str(r["key"]): json.loads(r["value_json"]) for r in rows}
+    config = {
+        key: stored.get(key, _CONFIG_DEFAULTS.get(key))
+        for key in PUBLIC_CONFIG_KEYS
+    }
+    config["user_persona"] = _serialize_user_persona(config.get("user_persona"))
+    return config
+
+
+def _validate_iso_date(raw: Any, field_label: str) -> str:
+    if not isinstance(raw, str) or not _DATE_STR_RE.fullmatch(raw.strip()):
+        raise AppError("ERR_INVALID_CONFIG", f"{field_label} 必须为 YYYY-MM-DD 日期格式", status_code=400)
+    cleaned = raw.strip()
+    try:
+        date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise AppError("ERR_INVALID_CONFIG", f"{field_label} 不是有效日期: {cleaned}", status_code=400) from exc
+    return cleaned
+
+
+def _validate_important_dates(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise AppError("ERR_INVALID_CONFIG", "important_dates 必须为纪念日列表", status_code=400)
+    if len(value) > _MAX_IMPORTANT_DATES:
+        raise AppError(
+            "ERR_INVALID_CONFIG",
+            f"important_dates 最多支持 {_MAX_IMPORTANT_DATES} 条纪念日",
+            status_code=400,
+        )
+
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise AppError("ERR_INVALID_CONFIG", f"important_dates[{idx}] 必须为对象", status_code=400)
+
+        raw_title = item.get("title") if item.get("title") is not None else item.get("name")
+        if not isinstance(raw_title, str) or not raw_title.strip() or len(raw_title.strip()) > 64:
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                f"important_dates[{idx}].title 必须为 1~64 字的非空字符串",
+                status_code=400,
+            )
+        title = raw_title.strip()
+
+        if "is_lunar" in item and item["is_lunar"] is not None:
+            if not isinstance(item["is_lunar"], bool):
+                raise AppError("ERR_INVALID_CONFIG", f"important_dates[{idx}].is_lunar 必须为布尔值", status_code=400)
+            is_lunar = item["is_lunar"]
+        else:
+            cal_raw = str(item.get("calendar") or "solar").strip().lower()
+            if cal_raw not in ("solar", "lunar"):
+                raise AppError("ERR_INVALID_CONFIG", f"important_dates[{idx}].calendar 仅支持 solar 或 lunar", status_code=400)
+            is_lunar = cal_raw == "lunar"
+
+        month = item.get("month")
+        day = item.get("day")
+        if (month is None or day is None) and isinstance(item.get("date"), str):
+            parts = item["date"].strip().split("-")
+            try:
+                if len(parts) == 3:
+                    month, day = int(parts[1]), int(parts[2])
+                elif len(parts) == 2:
+                    month, day = int(parts[0]), int(parts[1])
+            except ValueError:
+                pass
+
+        if isinstance(month, bool) or not isinstance(month, int) or not (1 <= month <= 12):
+            raise AppError("ERR_INVALID_CONFIG", f"important_dates[{idx}].month 必须为 1~12 的整数", status_code=400)
+        max_day = 30 if is_lunar else _SOLAR_MONTH_MAX_DAY[month]
+        if isinstance(day, bool) or not isinstance(day, int) or not (1 <= day <= max_day):
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                f"important_dates[{idx}].day 必须为 1~{max_day} 的整数",
+                status_code=400,
+            )
+
+        raw_id = item.get("id")
+        if raw_id is not None and str(raw_id).strip():
+            if not isinstance(raw_id, str) or len(raw_id.strip()) > 64:
+                raise AppError("ERR_INVALID_CONFIG", f"important_dates[{idx}].id 长度不能超过 64 字符", status_code=400)
+            entry_id = raw_id.strip()
+        else:
+            entry_id = f"date_{secrets.token_hex(6)}"
+        if entry_id in seen_ids:
+            entry_id = f"{entry_id[:52]}_{idx}"
+        seen_ids.add(entry_id)
+
+        raw_note = item.get("note", "")
+        if raw_note is None:
+            note = ""
+        elif not isinstance(raw_note, str) or len(raw_note) > 200:
+            raise AppError("ERR_INVALID_CONFIG", f"important_dates[{idx}].note 不能超过 200 字符", status_code=400)
+        else:
+            note = raw_note
+
+        # Store both {title, is_lunar} and legacy {name, calendar} so CalendarContextService matches automatically.
+        normalized.append(
+            {
+                "id": entry_id,
+                "title": title,
+                "name": title,
+                "month": month,
+                "day": day,
+                "is_lunar": is_lunar,
+                "calendar": "lunar" if is_lunar else "solar",
+                "note": note,
+            }
+        )
+    return normalized
+
+
+def _validate_holiday_overrides(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise AppError("ERR_INVALID_CONFIG", "holiday_overrides 必须为 JSON 对象", status_code=400)
+    if len(value) > _MAX_HOLIDAY_OVERRIDES:
+        raise AppError(
+            "ERR_INVALID_CONFIG",
+            f"holiday_overrides 最多支持 {_MAX_HOLIDAY_OVERRIDES} 条覆盖项",
+            status_code=400,
+        )
+
+    cleaned: dict[str, Any] = {}
+    for k, v in value.items():
+        if not isinstance(k, str):
+            raise AppError("ERR_INVALID_CONFIG", "holiday_overrides 键必须为字符串", status_code=400)
+        key = k.strip()
+        if key in ("holidays", "workdays"):
+            if not isinstance(v, list) or len(v) > _MAX_HOLIDAY_OVERRIDES:
+                raise AppError("ERR_INVALID_CONFIG", f"holiday_overrides.{key} 必须为日期字符串数组", status_code=400)
+            cleaned[key] = [_validate_iso_date(d, f"holiday_overrides.{key}") for d in v]
+            continue
+
+        date_key = _validate_iso_date(key, "holiday_overrides 日期键")
+        if isinstance(v, str):
+            if v not in _VALID_HOLIDAY_DAY_TYPES:
+                raise AppError(
+                    "ERR_INVALID_CONFIG",
+                    f"holiday_overrides[{date_key}] 仅支持 workday / weekend / holiday",
+                    status_code=400,
+                )
+            cleaned[date_key] = v
+        elif isinstance(v, dict):
+            dt_val = v.get("day_type")
+            if not isinstance(dt_val, str) or dt_val not in _VALID_HOLIDAY_DAY_TYPES:
+                raise AppError(
+                    "ERR_INVALID_CONFIG",
+                    f"holiday_overrides[{date_key}].day_type 仅支持 workday / weekend / holiday",
+                    status_code=400,
+                )
+            entry: dict[str, Any] = {"day_type": dt_val}
+            if v.get("name") is not None:
+                if not isinstance(v["name"], str) or len(v["name"].strip()) > 64:
+                    raise AppError("ERR_INVALID_CONFIG", f"holiday_overrides[{date_key}].name 须为 <=64 字字符串", status_code=400)
+                if v["name"].strip():
+                    entry["name"] = v["name"].strip()
+            cleaned[date_key] = entry
+        else:
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                f"holiday_overrides[{date_key}] 必须为日期类型字符串或包含 day_type 的对象",
+                status_code=400,
+            )
+    return cleaned
+
+
+async def _validate_config_entry(db: Database, key: str, value: Any) -> Any:
+    if key == "system_timezone":
+        if not isinstance(value, str) or not value.strip():
+            raise AppError("ERR_INVALID_CONFIG", "system_timezone 必须为非空时区字符串", status_code=400)
+        tz_name = value.strip()
+        try:
+            ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+            raise AppError("ERR_INVALID_CONFIG", f"无效的时区: {tz_name}", status_code=400) from exc
+        return tz_name
+
+    if key == "user_persona":
+        if not isinstance(value, dict):
+            raise AppError("ERR_INVALID_CONFIG", "user_persona 必须为包含 name 与 description 的对象", status_code=400)
+        unknown_fields = set(value.keys()) - _USER_PERSONA_ALLOWED_UPDATE_KEYS
+        if unknown_fields:
+            logger.warning("Rejected unsupported/read-only user_persona fields: %s", sorted(unknown_fields))
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                f"user_persona 包含不支持或只读的字段: {sorted(unknown_fields)}",
+                status_code=422,
+                detail={"unsupported_fields": sorted(unknown_fields)},
+            )
+        current_raw = await db.get_config("user_persona", DEFAULT_SYSTEM_CONFIG["user_persona"])
+        current = _normalize_stored_user_persona(current_raw)
+        name = value.get("name", current.get("name", "你"))
+        description = value.get("description", current.get("description", ""))
+        if not isinstance(name, str) or not name.strip() or len(name) > 64:
+            raise AppError("ERR_INVALID_CONFIG", "user_persona.name 必须为 1~64 字的非空字符串", status_code=400)
+        if not isinstance(description, str) or len(description) > 10_000:
+            raise AppError("ERR_INVALID_CONFIG", "user_persona.description 必须为不超过 10000 字的字符串", status_code=400)
+
+        if "appearance_tags" in value:
+            raw_tags = value["appearance_tags"]
+            if not isinstance(raw_tags, str):
+                raise AppError("ERR_INVALID_CONFIG", "user_persona.appearance_tags 必须为字符串", status_code=422)
+            next_tags = raw_tags.strip()
+            if len(next_tags) > USER_APPEARANCE_TAGS_MAX_CHARS:
+                raise AppError(
+                    "ERR_INVALID_CONFIG",
+                    f"user_persona.appearance_tags 长度不能超过 {USER_APPEARANCE_TAGS_MAX_CHARS} 字符",
+                    status_code=422,
+                    detail={"max_length": USER_APPEARANCE_TAGS_MAX_CHARS, "actual_length": len(next_tags)},
+                )
+        else:
+            existing_tags = current.get("appearance_tags")
+            next_tags = existing_tags.strip() if isinstance(existing_tags, str) else ""
+
+        # Preserve raw user text without stripping whitespace, and carry forward server-managed ref_image_* fields.
+        updated_persona: dict[str, Any] = {"name": name, "description": description}
+        if next_tags:
+            updated_persona["appearance_tags"] = next_tags
+        _preserve_user_persona_ref_fields(updated_persona, current)
+        return updated_persona
+
+    if key == "town_world_prompt":
+        if not isinstance(value, str) or len(value) > 20_000:
+            raise AppError("ERR_INVALID_CONFIG", "town_world_prompt 必须为不超过 20000 字的字符串", status_code=400)
+        # Preserve raw user prompt text without stripping whitespace.
+        return value
+
+    if key == "user_room_id":
+        if not isinstance(value, str) or not value.strip():
+            raise AppError("ERR_INVALID_CONFIG", "user_room_id 必须为非空字符串", status_code=400)
+        room = await db.fetchone("SELECT id FROM rooms WHERE id = ? AND enabled = 1", (value,))
+        if room is None:
+            raise AppError("ERR_ROOM_NOT_FOUND", f"房间不存在或未启用: {value}", status_code=404)
+        return value
+
+    if key in _BOOL_KEYS:
+        if not isinstance(value, bool):
+            raise AppError("ERR_INVALID_CONFIG", f"{key} 必须为布尔值", status_code=400)
+        return value
+
+    if key == "multi_char_reply_mode":
+        if not isinstance(value, str) or value not in ("parallel", "serial"):
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                "multi_char_reply_mode 必须为 'parallel' 或 'serial'",
+                status_code=400,
+                detail={"key": key, "allowed": ["parallel", "serial"]},
+            )
+        return value
+
+    if key == "important_dates":
+        return _validate_important_dates(value)
+
+    if key == "holiday_overrides":
+        return _validate_holiday_overrides(value)
+
+    if key in _INT_LIMITS:
+        low, high = _INT_LIMITS[key]
+        if isinstance(value, bool) or not isinstance(value, int) or not (low <= value <= high):
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                f"{key} 必须为 {low}..{high} 范围内的整数",
+                status_code=400,
+                detail={"key": key, "min": low, "max": high},
+            )
+        return value
+
+    raise AppError("ERR_INVALID_CONFIG", f"不支持的配置项: {key}", status_code=400)
+
+
+@router.get("/system/config")
+async def get_system_config(
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Return whitelisted non-sensitive system configuration (never exposes secrets/hashes)."""
+    container = get_container(request)
+    return await _load_public_config(container.db)
+
+
+@router.put("/system/config")
+async def update_system_config(
+    payload: dict[str, Any],
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Validate and atomically persist updates to whitelisted system configuration keys."""
+    if not isinstance(payload, dict) or not payload:
+        raise AppError("ERR_INVALID_CONFIG", "请求体必须为非空 JSON 对象", status_code=400)
+
+    disallowed = sorted(set(payload.keys()) - _PUBLIC_CONFIG_KEY_SET)
+    if disallowed:
+        logger.warning("Rejected system config update for non-whitelisted keys: %s", disallowed)
+        raise AppError(
+            "ERR_INVALID_CONFIG",
+            f"包含不允许修改的配置项: {', '.join(disallowed)}",
+            status_code=400,
+            detail={"disallowed_keys": disallowed},
+        )
+
+    container = get_container(request)
+    validated: dict[str, Any] = {}
+    for key, value in payload.items():
+        validated[key] = await _validate_config_entry(container.db, key, value)
+
+    now = utc_now_iso()
+    async with container.db.write_transaction() as conn:
+        if "user_persona" in validated and isinstance(validated["user_persona"], dict):
+            latest_persona = await _read_user_persona_tx(conn)
+            _preserve_user_persona_ref_fields(validated["user_persona"], latest_persona)
+            raw_persona_patch = payload.get("user_persona")
+            if isinstance(raw_persona_patch, dict):
+                if "name" not in raw_persona_patch and isinstance(latest_persona.get("name"), str):
+                    validated["user_persona"]["name"] = latest_persona["name"]
+                if "description" not in raw_persona_patch and isinstance(latest_persona.get("description"), str):
+                    validated["user_persona"]["description"] = latest_persona["description"]
+                if "appearance_tags" not in raw_persona_patch:
+                    latest_tags = latest_persona.get("appearance_tags")
+                    if isinstance(latest_tags, str) and latest_tags.strip():
+                        validated["user_persona"]["appearance_tags"] = latest_tags.strip()
+                    else:
+                        validated["user_persona"].pop("appearance_tags", None)
+        for key, value in validated.items():
+            await conn.execute(
+                """
+                INSERT INTO system_config (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False), now),
+            )
+
+    return await _load_public_config(container.db)
+
+
+@router.get("/system/user-persona/assets/{asset_id}")
+@router.head("/system/user-persona/assets/{asset_id}", include_in_schema=False)
+async def get_user_persona_asset(
+    asset_id: str,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> Response:
+    """Serve protagonist reference image with strict ID/path validation, ETag/304, and nosniff."""
+    container = get_container(request)
+    raw, media_type, bare_etag = load_user_asset(container.settings.user_assets_dir, asset_id)
+    http_etag = format_http_etag(bare_etag)
+    headers = {
+        "Cache-Control": "private, no-cache",
+        "ETag": http_etag,
+        "X-Content-Type-Options": "nosniff",
+    }
+    if_none_match = request.headers.get("if-none-match")
+    if if_none_match and etag_matches(if_none_match, http_etag):
+        return Response(status_code=304, headers=headers)
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            media_type=media_type,
+            headers={**headers, "Content-Length": str(len(raw))},
+        )
+    return Response(content=raw, media_type=media_type, headers=headers)
+
+
+@router.post("/system/user-persona/reference-image")
+async def upload_or_select_user_reference_image(
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Bind protagonist reference image via multipart upload or generated_image_id JSON, then optionally extract tags."""
+    container = get_container(request)
+    content_type = (request.headers.get("content-type") or "").lower()
+    raw_bytes: bytes | None = None
+    filename = "reference.png"
+    generated_image_id: str | None = None
+    extract_tags = True
+    overwrite_tags = False
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        upload = form.get("file")
+        if upload is not None and hasattr(upload, "read"):
+            raw_bytes = await upload.read(USER_ASSET_MAX_BYTES + 1)
+            filename = getattr(upload, "filename", None) or "reference.png"
+        raw_gid = form.get("generated_image_id")
+        if isinstance(raw_gid, str) and raw_gid.strip():
+            generated_image_id = raw_gid.strip()
+        extract_tags = _parse_bool_flag(form.get("extract_tags"), default=True)
+        overwrite_tags = _parse_bool_flag(form.get("overwrite_tags"), default=False)
+    else:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise AppError(
+                "ERR_INVALID_JSON",
+                "主角参考图请求必须为 multipart/form-data 上传或合法 JSON 对象",
+                status_code=400,
+            ) from exc
+        if not isinstance(body, dict):
+            raise AppError("ERR_INVALID_JSON", "主角参考图请求体必须为 JSON 对象", status_code=400)
+        raw_gid = body.get("generated_image_id")
+        generated_image_id = raw_gid.strip() if isinstance(raw_gid, str) and raw_gid.strip() else None
+        extract_tags = _parse_bool_flag(body.get("extract_tags"), default=True)
+        overwrite_tags = _parse_bool_flag(body.get("overwrite_tags"), default=False)
+
+    if raw_bytes is None:
+        if not generated_image_id:
+            raise AppError("ERR_INVALID_INPUT", "请上传参考图文件或提供 generated_image_id", status_code=400)
+        raw_bytes, resolved_mime = await _read_generated_image_bytes(request, container, generated_image_id)
+        ext = "jpg" if "jpeg" in resolved_mime else ("webp" if "webp" in resolved_mime else "png")
+        filename = f"{generated_image_id}.{ext}"
+
+    saved = save_user_asset(container.settings.user_assets_dir, raw_bytes, filename=filename)
+
+    try:
+        async with container.db.write_transaction() as conn:
+            persona = await _read_user_persona_tx(conn)
+            persona["ref_image_asset_id"] = saved.asset_id
+            persona["ref_image_etag"] = saved.etag
+            persisted = await _write_user_persona_tx(conn, persona)
+    except Exception:
+        await gc_unreferenced_user_assets_async(container.db, container.settings.user_assets_dir)
+        raise
+
+    existing_tags = str(persisted.get("appearance_tags") or "").strip()
+    extracted_tags: str | None = None
+    extract_error: str | None = None
+    if extract_tags and (overwrite_tags or not existing_tags):
+        persisted, extracted_tags, extract_error = await _extract_and_persist_user_tags(
+            container=container,
+            asset_id=saved.asset_id,
+            image_bytes=raw_bytes,
+            mime_type=saved.mime_type,
+            persona_snapshot=persisted,
+        )
+    else:
+        logger.info(
+            "Skipped auto extraction of user appearance_tags on upload (extract_tags=%s, overwrite_tags=%s, has_existing_tags=%s)",
+            extract_tags,
+            overwrite_tags,
+            bool(existing_tags),
+        )
+
+    await gc_unreferenced_user_assets_async(container.db, container.settings.user_assets_dir)
+    return {
+        "user_persona": _serialize_user_persona(persisted),
+        "extracted_tags": extracted_tags,
+        "extract_error": extract_error,
+    }
+
+
+@router.post("/system/user-persona/extract-tags")
+async def extract_user_persona_appearance_tags_endpoint(
+    request: Request,
+    body: UserExtractTagsRequest | None = Body(default=None),
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Re-extract protagonist ``appearance_tags`` from the currently bound user reference image."""
+    container = get_container(request)
+    req_body = body or UserExtractTagsRequest()
+    current_raw = await container.db.get_config("user_persona", DEFAULT_SYSTEM_CONFIG["user_persona"])
+    current = _normalize_stored_user_persona(current_raw)
+
+    asset_id = str(current.get("ref_image_asset_id") or "").strip()
+    if not asset_id:
+        raise AppError(
+            "ERR_NO_REFERENCE_IMAGE",
+            "尚未设置主角参考图，请先上传参考图后再提取外貌特征词",
+            status_code=400,
+        )
+
+    try:
+        raw_bytes, mime_type, _bare_etag = load_user_asset(container.settings.user_assets_dir, asset_id)
+    except AppError as exc:
+        if exc.status_code == 404:
+            raise AppError(
+                "ERR_NO_REFERENCE_IMAGE",
+                "主角参考图文件不存在或已被清理，请重新上传参考图",
+                status_code=400,
+            ) from exc
+        raise
+
+    existing_tags = str(current.get("appearance_tags") or "").strip()
+    if not req_body.overwrite_tags and existing_tags:
+        logger.info("Skipped re-extracting user appearance_tags: overwrite_tags=False and existing tags present")
+        return {
+            "user_persona": _serialize_user_persona(current),
+            "extracted_tags": None,
+            "extract_error": None,
+        }
+
+    persisted, extracted_tags, extract_error = await _extract_and_persist_user_tags(
+        container=container,
+        asset_id=asset_id,
+        image_bytes=raw_bytes,
+        mime_type=mime_type,
+        persona_snapshot=current,
+    )
+    return {
+        "user_persona": _serialize_user_persona(persisted),
+        "extracted_tags": extracted_tags,
+        "extract_error": extract_error,
+    }
+
+
+@router.delete("/system/user-persona/reference-image")
+async def delete_user_reference_image(
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Clear protagonist reference image metadata while preserving name/description/appearance_tags, then GC."""
+    container = get_container(request)
+    async with container.db.write_transaction() as conn:
+        persona = await _read_user_persona_tx(conn)
+        persona.pop("ref_image_asset_id", None)
+        persona.pop("ref_image_etag", None)
+        persona.pop("ref_image_url", None)
+        persisted = await _write_user_persona_tx(conn, persona)
+
+    await gc_unreferenced_user_assets_async(container.db, container.settings.user_assets_dir)
+    return {
+        "user_persona": _serialize_user_persona(persisted),
+    }
+
+
+@router.get("/places")
+async def list_places(
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Return all enabled town places with their nested enabled rooms and current user_room_id."""
+    container = get_container(request)
+    place_rows = await container.db.fetchall(
+        """
+        SELECT id, name, description, category, map_x, map_y, cover_image_url, icon, sort_order, enabled
+        FROM town_places
+        WHERE enabled = 1
+        ORDER BY sort_order ASC, id ASC
+        """
+    )
+    room_rows = await container.db.fetchall(
+        """
+        SELECT id, place_id, name, description, room_x, room_y, bg_image_url, icon, sort_order, enabled
+        FROM rooms
+        WHERE enabled = 1
+        ORDER BY sort_order ASC, id ASC
+        """
+    )
+
+    rooms_by_place: dict[str, list[dict[str, Any]]] = {}
+    for r in room_rows:
+        room_dict = _row_to_room(r, container.settings)
+        rooms_by_place.setdefault(room_dict["place_id"], []).append(room_dict)
+
+    places = []
+    for p in place_rows:
+        place_dict = _row_to_place(p)
+        place_dict["rooms"] = rooms_by_place.get(place_dict["id"], [])
+        places.append(place_dict)
+
+    user_room_id = await container.db.get_config("user_room_id", DEFAULT_SYSTEM_CONFIG["user_room_id"])
+    return {
+        "user_room_id": user_room_id,
+        "places": places,
+    }
+
+
+@router.put("/rooms/{room_id}")
+async def update_room(
+    room_id: str,
+    body: RoomUpdateRequest,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Update room name and/or description for three-layer scene configuration."""
+    if body.name is None and body.description is None:
+        raise AppError("ERR_INVALID_ROOM", "至少需要提供 name 或 description 之一", status_code=400)
+
+    container = get_container(request)
+    existing = await container.db.fetchone(
+        """
+        SELECT id, place_id, name, description, room_x, room_y, bg_image_url, icon, sort_order, enabled
+        FROM rooms
+        WHERE id = ?
+        """,
+        (room_id,),
+    )
+    if existing is None:
+        raise AppError("ERR_ROOM_NOT_FOUND", f"房间不存在: {room_id}", status_code=404)
+
+    new_name = str(existing["name"])
+    if body.name is not None:
+        if not body.name.strip() or len(body.name.strip()) > 64:
+            raise AppError("ERR_INVALID_ROOM", "房间名称必须为 1~64 字的非空字符串", status_code=400)
+        new_name = body.name.strip()
+
+    new_description = str(existing["description"])
+    if body.description is not None:
+        if len(body.description) > 4_000:
+            raise AppError("ERR_INVALID_ROOM", "房间环境描述不能超过 4000 字", status_code=400)
+        # Preserve original scene description without stripping whitespace.
+        new_description = body.description
+
+    await container.db.execute_write(
+        "UPDATE rooms SET name = ?, description = ? WHERE id = ?",
+        (new_name, new_description, room_id),
+    )
+
+    updated = await container.db.fetchone(
+        """
+        SELECT id, place_id, name, description, room_x, room_y, bg_image_url, icon, sort_order, enabled
+        FROM rooms
+        WHERE id = ?
+        """,
+        (room_id,),
+    )
+    assert updated is not None
+    return _row_to_room(updated, container.settings)
+
+
+@router.post("/map/move-user")
+async def move_user(
+    body: MoveUserRequest,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Move the user instantaneously to a valid enabled room and persist ``user_room_id``."""
+    container = get_container(request)
+    room_row = await container.db.fetchone(
+        """
+        SELECT id, place_id, name, description, room_x, room_y, bg_image_url, icon, sort_order, enabled
+        FROM rooms
+        WHERE id = ? AND enabled = 1
+        """,
+        (body.room_id,),
+    )
+    if room_row is None:
+        raise AppError("ERR_ROOM_NOT_FOUND", f"目标房间不存在或未启用: {body.room_id}", status_code=404)
+
+    place_row = await container.db.fetchone(
+        """
+        SELECT id, name, description, category, map_x, map_y, cover_image_url, icon, sort_order, enabled
+        FROM town_places
+        WHERE id = ? AND enabled = 1
+        """,
+        (room_row["place_id"],),
+    )
+    if place_row is None:
+        raise AppError("ERR_PLACE_NOT_FOUND", "目标房间所属地点不存在或未启用", status_code=404)
+
+    await container.db.set_config("user_room_id", body.room_id)
+    return {
+        "user_room_id": body.room_id,
+        "room": _row_to_room(room_row, container.settings),
+        "place": _row_to_place(place_row),
+    }
+
+
+def _compute_upcoming_dates(
+    today: date,
+    important_dates: list[dict[str, Any]],
+    window_days: int = 30,
+) -> list[dict[str, Any]]:
+    """Compute countdowns for solar & lunar anniversaries occurring within [0, window_days]."""
+    if not important_dates:
+        return []
+
+    day_table: list[tuple[int, date, Any]] = [
+        (offset, today + timedelta(days=offset), solar_to_lunar(today + timedelta(days=offset)))
+        for offset in range(0, window_days + 1)
+    ]
+    upcoming: list[dict[str, Any]] = []
+    for item in important_dates:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("name") or "").strip()
+        month, day = item.get("month"), item.get("day")
+        if (month is None or day is None) and isinstance(item.get("date"), str):
+            parts = item["date"].strip().split("-")
+            try:
+                if len(parts) == 3:
+                    month, day = int(parts[1]), int(parts[2])
+                elif len(parts) == 2:
+                    month, day = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+        if not title or isinstance(month, bool) or isinstance(day, bool) or not isinstance(month, int) or not isinstance(day, int):
+            continue
+        is_lunar = bool(item["is_lunar"]) if "is_lunar" in item else (str(item.get("calendar") or "").lower() == "lunar")
+
+        for offset, cand_date, cand_lunar in day_table:
+            matched = (
+                cand_lunar is not None and not cand_lunar.is_leap and cand_lunar.month == month and cand_lunar.day == day
+                if is_lunar
+                else (cand_date.month == month and cand_date.day == day)
+            )
+            if matched:
+                upcoming.append(
+                    {
+                        "id": str(item.get("id") or ""),
+                        "title": title,
+                        "month": month,
+                        "day": day,
+                        "is_lunar": is_lunar,
+                        "note": str(item.get("note") or ""),
+                        "target_date": cand_date.isoformat(),
+                        "days_until": offset,
+                        "is_today": offset == 0,
+                    }
+                )
+                break
+
+    upcoming.sort(key=lambda x: (int(x["days_until"]), str(x["title"])))
+    return upcoming
+
+
+def _count_backstage_episodes(rows: list[Any]) -> tuple[int, str | None]:
+    trace_ids: set[str] = set()
+    null_sessions = 0
+    prev_room: str | None = None
+    prev_dt: datetime | None = None
+    latest_at: str | None = None
+    for row in rows:
+        ts = str(row["created_at"] or "")
+        if ts and (latest_at is None or ts > latest_at):
+            latest_at = ts
+        tid = str(row["trace_id"] or "").strip()
+        if tid:
+            trace_ids.add(tid)
+            continue
+        room_key = str(row["room_key"] or "")
+        try:
+            cur_dt = datetime.fromisoformat(ts.replace("Z", "+00:00")) if ts else None
+        except ValueError:
+            cur_dt = None
+        if prev_room is None or room_key != prev_room or cur_dt is None or prev_dt is None or abs((cur_dt - prev_dt).total_seconds()) > 300:
+            null_sessions += 1
+        prev_room, prev_dt = room_key, cur_dt
+    return len(trace_ids) + null_sessions, latest_at
+
+
+def _extract_weather_text(val: Any) -> str:
+    if isinstance(val, dict):
+        return str(val.get("weather") or val.get("text") or "").strip()
+    return str(val or "").strip()
+
+
+async def _resolve_digest_weather(db: Database, target_iso: str, *, is_today: bool) -> str:
+    weather_by_date = await db.get_config("town_weather_by_date", {})
+    if isinstance(weather_by_date, dict):
+        text = _extract_weather_text(weather_by_date.get(target_iso))
+        if text:
+            return text
+    if is_today:
+        return _extract_weather_text(await db.get_config("town_weather", ""))
+    return ""
+
+
+@router.get("/town/digest")
+async def get_town_digest(
+    request: Request,
+    date_str: str | None = Query(default=None, alias="date"),
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Read-only daily morning digest: calendar/lunar/upcoming dates, weather, diary/backstage badges, character cards."""
+    container = get_container(request)
+    db = container.db
+
+    tz_name = str(await db.get_config("system_timezone", container.settings.system_timezone) or "Asia/Shanghai")
+    local_now = get_local_now(tz_name)
+    tz = local_now.tzinfo or timezone(timedelta(hours=8))
+    if date_str is not None and date_str.strip():
+        target_iso = _validate_iso_date(date_str, "date")
+        target_d = date.fromisoformat(target_iso)
+        local_dt = datetime(target_d.year, target_d.month, target_d.day, 12, 0, tzinfo=tz)
+    else:
+        local_dt = local_now
+        target_d = local_now.date()
+        target_iso = target_d.isoformat()
+
+    important_raw = await db.get_config("important_dates", [])
+    important_dates = important_raw if isinstance(important_raw, list) else []
+    holiday_raw = await db.get_config("holiday_overrides", {})
+    holiday_overrides = holiday_raw if isinstance(holiday_raw, dict) else {}
+
+    cal_ctx = get_calendar_context(local_dt, important_dates=important_dates, holiday_overrides=holiday_overrides)
+    upcoming_dates = _compute_upcoming_dates(target_d, important_dates, window_days=30)
+    weather = await _resolve_digest_weather(db, target_iso, is_today=(target_iso == local_now.date().isoformat()))
+
+    day_start = datetime(target_d.year, target_d.month, target_d.day, tzinfo=tz)
+    day_start_utc = day_start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    day_end_utc = (day_start + timedelta(days=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    diary_row = await db.fetchone(
+        """
+        SELECT COUNT(*) AS cnt, MAX(created_at) AS latest_at FROM memories
+        WHERE tier = 'diary' AND status = 'active'
+          AND (diary_date = ? OR (diary_date IS NULL AND created_at >= ? AND created_at < ?))
+        """,
+        (target_iso, day_start_utc, day_end_utc),
+    )
+    diary_count = int(diary_row["cnt"]) if diary_row is not None else 0
+    latest_diary_at = str(diary_row["latest_at"]) if (diary_row is not None and diary_row["latest_at"]) else None
+
+    backstage_rows = await db.fetchall(
+        """
+        SELECT trace_id, room_key, created_at FROM timeline_messages
+        WHERE channel = 'backstage' AND recalled_at IS NULL AND created_at >= ? AND created_at < ?
+        ORDER BY seq ASC
+        """,
+        (day_start_utc, day_end_utc),
+    )
+    backstage_count, latest_backstage_at = _count_backstage_episodes(backstage_rows)
+
+    char_rows = await db.fetchall(
+        """
+        SELECT c.id, c.name, c.avatar_url,
+               cs.room_id, cs.activity_text, cs.sleep_state, cs.current_outfit_json,
+               cs.mood_joy, cs.mood_anger, cs.mood_sorrow, cs.mood_fear, cs.conditions_json,
+               r.name AS room_name, r.place_id AS place_id, tp.name AS place_name
+        FROM characters c
+        LEFT JOIN character_states cs ON cs.character_id = c.id
+        LEFT JOIN rooms r ON r.id = cs.room_id
+        LEFT JOIN town_places tp ON tp.id = r.place_id
+        WHERE c.enabled = 1
+        ORDER BY c.sort_order ASC, c.id ASC
+        """
+    )
+    raw_outfit_map = await db.get_config("daily_outfit_by_char_date", {})
+    outfit_fallback_map = raw_outfit_map if isinstance(raw_outfit_map, dict) else {}
+
+    transit_service = getattr(container, "transit_service", None)
+    characters: list[dict[str, Any]] = []
+    for row in char_rows:
+        cid = str(row["id"])
+        outfit = parse_current_outfit_json(row["current_outfit_json"])
+        outfit_summary = format_outfit_one_line(outfit, max_chars=80) if outfit else ""
+        if not outfit_summary:
+            raw_fb = outfit_fallback_map.get(f"{cid}:{target_iso}")
+            outfit_summary = str(raw_fb).strip() if isinstance(raw_fb, str) else ""
+        characters.append(
+            {
+                "id": cid, "name": str(row["name"]), "avatar_url": row["avatar_url"],
+                "room_id": row["room_id"], "room_name": row["room_name"],
+                "place_id": row["place_id"], "place_name": row["place_name"],
+                "activity_text": str(row["activity_text"] or ""),
+                "sleep_state": str(row["sleep_state"] or "awake"),
+                "current_outfit": outfit, "outfit_summary": outfit_summary,
+                "mood_whisper": format_mood_whisper(row),
+                "transit": transit_service.get_transit(cid) if transit_service is not None else None,
+            }
+        )
+
+    return {
+        "local_date": cal_ctx["local_date"], "weekday_cn": cal_ctx["weekday_cn"],
+        "day_type": cal_ctx["day_type"], "lunar_text": cal_ctx["lunar_text"],
+        "solar_term": cal_ctx["solar_term"], "festival": cal_ctx["festival"],
+        "season": cal_ctx["season"], "brief_tag": cal_ctx["brief_tag"],
+        "important_events": cal_ctx["important_events"], "upcoming_dates": upcoming_dates,
+        "weather": weather, "diary_count_today": diary_count, "latest_diary_at": latest_diary_at,
+        "backstage_count_today": backstage_count, "backstage_message_count_today": len(backstage_rows),
+        "latest_backstage_at": latest_backstage_at, "characters": characters,
+    }

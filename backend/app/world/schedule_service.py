@@ -1,0 +1,6261 @@
+"""Hourly dynamic 24h schedule engine, interactive diff-patch revisor, and prompt context builder.
+
+Design guarantees:
+- Strict three-part principle ("planned / subjective / confirmed execution"): newly generated slots
+  always start with status='planned' and execution_receipt=NULL; never fabricate completion.
+- Strictly routes LLM calls through cheap utility routes ('schedule_planner', 'schedule_revisor'),
+  never touching 'chat_main'.
+- 0ms fast local pre-filter for non-schedule chitchat (0 LLM calls).
+- Triple safety fences on interactive revisions: input_epoch staleness check, past-hour guard,
+  user lock guard, plus valid room check — every skip/drop is logged structurally.
+- Zero hard coupling to sibling M2 modules (calendar_context, state_service, ws_hub): all optional
+  dependencies are injected with clean lightweight fallbacks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import hashlib
+import inspect
+import json
+import logging
+import os
+import random
+import re
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Iterable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import httpx
+
+from app.config import AppError, Settings
+from app.db.database import Database, utc_now_iso
+from app.world import wardrobe_store
+
+try:
+    import jieba
+
+    jieba.setLogLevel(logging.WARNING)
+    _HAS_JIEBA = True
+except Exception:  # pragma: no cover - jieba is declared in pyproject.toml
+    _HAS_JIEBA = False
+
+logger = logging.getLogger(__name__)
+
+_WEEKDAY_CN: tuple[str, ...] = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+_VALID_SLOT_STATUSES = frozenset({"planned", "in_progress", "completed", "modified", "skipped"})
+_VALID_ACTIVITY_BASIS = frozenset({"planned", "observed", "confirmed"})
+VALID_START_MINUTES: tuple[int, ...] = (0, 15, 30, 45)
+VALID_DURATION_MINUTES: tuple[int, ...] = (15, 30, 45, 60)
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_ROLE_PROFILE_RE = re.compile(r"<Role_Profile\b[^>]*>([\s\S]*?)</Role_Profile>", re.IGNORECASE)
+_OUTPUT_CONTRACT_RE = re.compile(r"<output_contract\b[^>]*>[\s\S]*?</output_contract>", re.IGNORECASE)
+_OUTPUT_CONSTRAINTS_RE = re.compile(
+    r"<Output_Constraints\b[^>]*>[\s\S]*?(?:</Output_Constraints>|$)", re.IGNORECASE
+)
+
+# ---------------------------------------------------------------------------
+# 0ms Intent Pre-filter & On-Demand Self-Timeline Detection
+# ---------------------------------------------------------------------------
+
+_SCHEDULE_TIME_KEYWORDS: tuple[str, ...] = (
+    "待会",
+    "待会儿",
+    "等会",
+    "等会儿",
+    "一会儿",
+    "等一下",
+    "等下",
+    "下午",
+    "上午",
+    "中午",
+    "傍晚",
+    "晚上",
+    "今晚",
+    "明天",
+    "稍后",
+    "几点",
+    "点钟",
+    "现在去",
+    "现在就去",
+    "马上",
+    "立刻",
+    "这就",
+    "此刻",
+    "半小时后",
+    "半个小时",
+    "一刻钟",
+    "十五分钟",
+    "15分钟",
+    "30分钟",
+    "45分钟",
+    "分钟后",
+    "周末",
+    "改天",
+)
+
+_SCHEDULE_ACTION_KEYWORDS: tuple[str, ...] = (
+    "别去",
+    "不去",
+    "改去",
+    "改在",
+    "改到",
+    "一起去",
+    "一起",
+    "陪我",
+    "陪你",
+    "等我",
+    "等你",
+    "约好",
+    "换件衣服",
+    "换衣服",
+    "换身衣服",
+    "出发吧",
+    "去吧",
+    "留在",
+    "回客厅",
+    "回家",
+    "回来",
+    "回去",
+    "回房",
+    "回房间",
+    "回屋",
+    "回卧室",
+    "飞奔",
+    "奔回家",
+    "赶回来",
+    "赶过去",
+    "过来找",
+    "去找你",
+    "来找你",
+    "出去陪",
+    "出门",
+    "这就去",
+    "这就来",
+    "马上去",
+    "马上来",
+    "马上到",
+    "立刻去",
+    "立刻来",
+    "先去",
+    "见个面",
+    "碰面",
+    "汇合",
+    "会合",
+    "推迟",
+    "提前",
+    "我房间",
+    "我卧室",
+    "来我屋",
+    "睡我屋",
+    "过夜",
+    "留宿",
+    "一起睡",
+    "回房睡",
+    "去我房",
+)
+
+_SCHEDULE_MOVEMENT_RE = re.compile(
+    r"(?:我去|我就去|我这就去|我马上去|我现在去|我现在就去|我过来|我过去|"
+    r"这就过去|这就过来|过去找你|过来找你|去.{0,4}找你|来.{0,4}找你|"
+    r"出去.{0,4}陪你|来陪你|去陪你|"
+    r"(?<!望过)(?<!看过)(?<![望看])(?:去厨房|去客厅|去公园|去书店|去咖啡馆|去浴室|去卧室|去地下室|下地下室|去密室))"
+)
+
+_EXPLICIT_CLOCK_RE = re.compile(
+    r"(?:(?<!有)(?<!这)(?<!那)(?<!差)(?<!早)(?<!晚)(?:\d{1,2}|[两三四五六七八九十]{1,3})\s*点(?:钟|半|整|\d{1,2})?)"
+    r"|(?:\b(?:[01]?\d|2[0-3]):[0-5]\d\b)"
+)
+
+_SELF_TIMELINE_DIRECT_PHRASES: tuple[str, ...] = (
+    "你今天干嘛",
+    "今天干嘛",
+    "今天干了什么",
+    "今天做了什么",
+    "今天都干了",
+    "今天都做了",
+    "今天去哪",
+    "今天去了哪",
+    "今天忙什么",
+    "今天忙啥",
+    "上午去哪",
+    "上午去了哪",
+    "上午干嘛",
+    "上午干了什么",
+    "上午做了什么",
+    "早上去哪",
+    "早上干嘛",
+    "早上做了什么",
+    "中午去哪",
+    "中午干嘛",
+    "刚才在做什么",
+    "刚才干嘛",
+    "刚才去哪",
+    "刚才干什么",
+    "刚刚去哪",
+    "刚刚在做什么",
+    "刚刚在干嘛",
+    "你刚去哪",
+    "今天的行踪",
+    "今日行踪",
+)
+
+_SELF_TIMELINE_COMBO_RE = re.compile(
+    r"(?:今天|今日|上午|早上|清晨|中午|刚才|刚刚|这一天|前半天).{0,6}"
+    r"(?:干嘛|干了什么|做了什么|做啥|干啥|去哪|去了哪|在哪|在干嘛|在做什么|忙什么|忙啥)"
+)
+
+_MOTIF_CN_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,6}")
+_MOTIF_VERB_PHRASE_RE = re.compile(
+    r"(?:喝|吃|点|做|煮|烤|买|泡|品尝|享用|来|配)"
+    r"(?:一杯|一份|一碗|一块|一盘|一壶|些|点)?"
+    r"([\u4e00-\u9fff]{2,5}?)(?=[配和与跟的了，。、；！\s]|$)"
+)
+
+_MOTIF_LEXICON: tuple[str, ...] = (
+    "抹茶拿铁", "抹茶", "拿铁", "美式", "冰美式", "热美式", "卡布奇诺", "手冲", "手冲咖啡",
+    "生椰拿铁", "摩卡", "焦糖玛奇朵", "热可可", "奶茶", "柠檬茶", "乌龙茶", "花茶", "果茶",
+    "草莓蛋糕", "提拉米苏", "舒芙蕾", "马卡龙", "可颂", "牛角包", "吐司", "三明治", "华夫饼",
+    "松饼", "布丁", "曲奇", "芝士蛋糕", "蛋挞", "司康", "泡芙", "意面", "拉面", "乌冬面",
+    "咖喱饭", "咖喱", "蛋包饭", "红烧肉", "火锅", "烤肉", "寿喜烧", "关东煮", "牛排", "沙拉",
+    "披萨", "寿司", "炸鸡", "汉堡", "饺子", "馄饨", "包子", "煎蛋", "炒饭", "煲仔饭",
+    "打游戏", "桌游", "拼图", "写生", "水彩", "素描", "烘焙", "插花", "瑜伽", "慢跑", "骑行",
+    "看电影", "追剧", "听黑胶", "弹吉他", "弹钢琴", "园艺", "逛街",
+)
+if _HAS_JIEBA:
+    for _lex_word in _MOTIF_LEXICON:
+        jieba.add_word(_lex_word, freq=10000)
+
+_MOTIF_STOPWORDS = frozenset(
+    {
+        "休息",
+        "睡觉",
+        "睡眠",
+        "入睡",
+        "熟睡",
+        "起床",
+        "醒来",
+        "洗漱",
+        "整理",
+        "收拾",
+        "发呆",
+        "放松",
+        "准备",
+        "继续",
+        "慢慢",
+        "一下",
+        "一会",
+        "一会儿",
+        "一杯",
+        "一份",
+        "一碗",
+        "一块",
+        "一盘",
+        "一壶",
+        "一个",
+        "一点",
+        "品尝",
+        "享用",
+        "靠窗",
+        "窗边",
+        "出门",
+        "回家",
+        "小时",
+        "今天",
+        "上午",
+        "下午",
+        "晚上",
+        "中午",
+        "早上",
+        "清晨",
+        "深夜",
+        "房间",
+        "客厅",
+        "厨房",
+        "卧室",
+        "浴室",
+        "咖啡馆",
+        "公园",
+        "书店",
+        "主角的家",
+        "自己",
+        "计划",
+        "活动",
+        "日常",
+        "时间",
+        "安静",
+        "简单",
+        "轻松",
+        "稍微",
+        "顺便",
+        "以及",
+        "或者",
+        "然后",
+        "开始",
+        "结束",
+        "早餐",
+        "午餐",
+        "晚餐",
+        "早饭",
+        "午饭",
+        "晚饭",
+        "吃饭",
+        "用餐",
+        "喝水",
+        "小憩",
+        "散步",
+        "聊天",
+        "待着",
+        "坐着",
+        "看看",
+        "听听",
+    }
+)
+
+_VALID_SLEEP_STATES = frozenset({"asleep", "drowsy", "awake"})
+
+# Non-sleep compounds containing '睡'/'眠'/'休'/'困' that must never trigger sleep/drowsy.
+_SLEEP_FALSE_POSITIVE_RE = re.compile(
+    r"(?:换下|脱下|脱掉|脱|换上|穿上|换|穿|洗|叠|晒|整理|买|挑|选)?(?:睡衣|睡裙|睡袍|睡裤|睡帽|睡袋|睡毯|睡垫|睡床)"
+    r"|睡眠面膜|睡眠眼罩|睡眠喷雾|睡眠仪|睡眠监测|睡眠记录|睡眠质量|睡眠报告|睡眠不足|睡眠习惯|睡眠时间|睡眠曲|睡眠音乐"
+    r"|助眠香薰|助眠茶|助眠音乐|安眠药|睡莲|睡姿|电脑休眠|手机休眠|设备休眠"
+    r"|午休室|午休区|休息室|休息区|休闲|休假|休整|双休|公休|调休|退休|装修|维修"
+    r"|困扰|困难|困境|困局|困住|围困|贫困|脱困|被.{0,3}困"
+    r"|刚睡醒|半睡醒|没睡醒|睡醒|难以入睡|无法入睡|难入睡|入睡困难|难以入眠|无法入眠"
+    r"|睡不着|睡不踏实|睡不沉|失眠|熬夜不睡|熬夜"
+    r"|不想睡觉|不想睡|还没睡|没睡觉|没睡着|没睡好|不睡觉|不用睡|别睡|不午睡|没午睡|不补觉|不补眠"
+    r"|晚点再睡|待会儿再睡|待会再睡|等会儿再睡|等会再睡|一会儿再睡|一会再睡"
+    r"|睡过头|睡完|睡饱|睡足|睡够|午睡后|午休后|午睡醒来|午休醒来|补觉醒来|补眠醒来"
+    r"|昨晚睡|昨夜睡|昨天睡"
+)
+
+# Explicit insomnia / anti-sleep expressions that block late-night soft-rest fallback.
+_EXPLICIT_NOT_ASLEEP_RE = re.compile(
+    r"睡不着|失眠|熬夜不睡|不想睡觉|不想睡|还没睡|没睡觉|没睡着|不睡觉|不用睡|别睡|不午睡|没午睡|不补觉|不补眠"
+    r"|难以入睡|无法入睡|难入睡|入睡困难|难以入眠|无法入眠"
+)
+
+# Negated wake-up expressions that must not falsely trigger wake-up/awake classification.
+_NEGATED_WAKEUP_RE = re.compile(r"不想起床|不起床|没起床|赖床不起|起不来|没睡醒")
+
+# Pre-sleep / about-to-sleep cues: signal 'drowsy' and mask inner sleep verbs so
+# phrases like "准备睡觉" or "睡觉前护肤" are never misclassified as already 'asleep'.
+_PRE_SLEEP_RE = re.compile(
+    r"(?:睡觉前|入睡前|入眠前|睡眠前|就寝前|安睡前|午睡前|午休前|临睡前|临睡|睡前)"
+    r"|(?:睡觉准备|入睡准备|就寝准备)"
+    r"|(?:(?:正准备|正打算|准备|打算|快要|即将|正要|快)(?:睡个好觉|睡个懒觉|睡个午觉|睡个回笼觉|睡个觉"
+    r"|深度睡眠|睡觉|入睡|入眠|就寝|午睡|午休|补觉|补眠|小憩|小睡|休息|歇息|睡着|睡了|睡))"
+    r"|酝酿睡意|哄睡"
+)
+
+# Explicit wake-up / getting-up indicators -> always 'awake'.
+_WAKEUP_KEYWORDS: tuple[str, ...] = (
+    "起床", "起身", "起早", "醒来", "刚醒", "睡醒", "清醒", "下床",
+    "睁眼", "伸懒腰", "伸个懒腰", "自然醒", "叫醒", "吵醒",
+)
+
+# Explicit awake activities -> 'awake' (takes priority over ambiguous rest/drowsy/nap cues).
+_AWAKE_ACTIVITY_KEYWORDS: tuple[str, ...] = (
+    # Hygiene, dressing, bedding chores
+    "洗漱", "刷牙", "洗脸", "漱口", "梳头", "梳妆", "化妆", "卸妆",
+    "换下睡衣", "脱下睡衣", "脱睡衣", "穿睡衣", "换上睡衣", "换睡衣",
+    "换衣服", "换衣", "更衣", "穿衣", "整理仪容",
+    "整理床铺", "铺床", "叠被子", "叠被", "收拾床铺", "晒被子", "换床单",
+    "泡澡", "洗澡", "淋浴", "冲澡", "热水澡", "吹头发", "洗头",
+    # Screen, reading, study, work, hobbies
+    "玩手机", "刷手机", "看手机", "回消息", "发消息",
+    "看书", "看一会儿书", "看会书", "翻书", "阅读", "读书", "看小说", "看杂志", "看绘本", "看漫画",
+    "看电影", "看片", "看剧", "追剧", "看视频", "刷视频", "看电视",
+    "打游戏", "玩游戏", "桌游", "拼图", "听歌", "唱歌",
+    "画画", "画草图", "写生", "素描", "水彩", "弹吉他", "弹钢琴",
+    "写日记", "写随笔", "写作业", "学习", "工作", "办公", "开会",
+    # Dining & drinks
+    "吃饭", "吃早饭", "吃早餐", "吃午饭", "吃午餐", "吃晚饭", "吃晚餐",
+    "吃早午餐", "吃夜宵", "吃宵夜", "用餐", "享用早", "享用午", "享用晚",
+    "做饭", "做早饭", "做早餐", "做午饭", "做晚饭", "煮饭", "煮茶", "煮面", "烘焙",
+    "喝茶", "喝咖啡", "喝热饮", "喝奶茶", "喝可可", "下午茶",
+    # Exercise, outings, socializing, chores
+    "散步", "慢跑", "跑步", "晨跑", "夜跑", "运动", "健身", "瑜伽", "骑行",
+    "出门", "逛街", "购物", "买菜", "采风", "聊天", "闲聊",
+    "打扫", "大扫除", "做家务", "洗衣服", "晾衣服", "做手工", "插花", "园艺",
+    "整理房间", "整理桌面", "收拾房间", "收拾东西", "整理小物", "整理随身", "规划今日",
+)
+
+# All-day (0..23) unambiguous active-sleep keywords -> 'asleep'.
+_ASLEEP_STRONG_KEYWORDS: tuple[str, ...] = (
+    "深度睡眠", "深层睡眠", "睡眠", "睡觉", "入睡", "入眠", "熟睡",
+    "补眠", "补觉", "补个觉", "补个眠", "回笼觉", "睡懒觉", "睡大觉",
+    "睡午觉", "睡回笼觉", "睡个好觉", "睡个懒觉", "睡个午觉", "睡个回笼觉", "睡个觉",
+    "酣睡", "沉睡", "深眠", "安眠", "安睡", "休眠", "浅眠", "浅睡",
+    "接着睡", "继续睡", "再睡一会儿", "再睡一会", "再睡会", "赖床睡",
+    "睡着", "睡熟", "睡一会儿", "睡一会", "睡了一会儿", "睡了一会",
+    "午睡", "打盹", "打个盹", "打瞌睡", "眯一会", "眯一会儿", "眯了一会", "眯了一会儿", "眯一下", "小睡",
+    "就寝", "入梦", "梦乡", "好眠",
+)
+
+# All-day nap/rest-sleep keywords -> 'asleep' unless contradicted by explicit awake activity.
+_ASLEEP_NAP_KEYWORDS: tuple[str, ...] = (
+    "午休", "小憩", "歇午觉", "午间小歇",
+)
+
+# Drowsy / winding-down / lingering-in-bed cues -> 'drowsy' (unless awake or already asleep).
+_DROWSY_KEYWORDS: tuple[str, ...] = (
+    "犯困", "困倦", "发困", "好困", "很困", "有点困", "略困", "困了", "困得",
+    "倦意", "睡意", "打哈欠", "哈欠", "眼皮打架", "昏昏欲睡", "睡眼惺忪",
+    "迷迷糊糊", "半梦半醒", "赖床", "赖在床上", "赖在被窝",
+    "熄灯准备", "关灯准备",
+)
+
+# Late-night (hour <= 7 or hour >= 22) soft rest fallback -> 'asleep' only when
+# no awake, drowsy, or explicit insomnia/anti-sleep signal is present.
+_ASLEEP_NIGHT_FALLBACK_KEYWORDS: tuple[str, ...] = (
+    "休息", "歇息", "安歇", "歇下", "熄灯", "关灯躺下", "卧床",
+    "钻进被窝", "窝在被窝", "盖好被子", "好梦", "睡",
+)
+
+
+_REPLY_PLACE_MOVE_PREFIX = (
+    r"(?:出门去|前往|赶往|溜去|跑去|走进|(?<![望看])过去(?!的)|(?<![望看传])过来(?!的)|"
+    r"(?<![望看过])去(?!的)|"
+    r"(?<![看听闻提聊想梦感拿买吃收遇找])到(?!的)|"
+    r"回(?![忆想复答头顾眸的])|"
+    r"(?<![起下本原后从向醒传过])来(?!的))"
+    r"[^，。！？；：、（）()【】「」在着\n]{0,6}"
+)
+
+
+def _match_place_movement_trigger(text: str, place_room_names: Iterable[str]) -> str | None:
+    """Match movement-verb + room/place combinations without triggering on bare static mentions."""
+    present_names: list[str] = []
+    seen: set[str] = set()
+    for name in place_room_names:
+        cleaned = (name or "").strip()
+        if len(cleaned) >= 2 and cleaned not in seen and cleaned in text:
+            seen.add(cleaned)
+            present_names.append(cleaned)
+    if not present_names:
+        return None
+    present_names.sort(key=len, reverse=True)
+    names_alt = "|".join(re.escape(n) for n in present_names)
+    move_place_match = re.search(f"{_REPLY_PLACE_MOVE_PREFIX}(?:{names_alt})", text)
+    if move_place_match:
+        return f"place_move:{move_place_match.group(0)}"
+    return None
+
+
+def _match_schedule_revision_trigger(
+    text: str,
+    place_room_names: Iterable[str] = (),
+    *,
+    allow_bare_place_names: bool = True,
+) -> str | None:
+    """Return the first matched 0ms intent trigger tag, or None for pure chitchat.
+
+    When ``allow_bare_place_names`` is False (used for character replies), bare static room/place
+    mentions (e.g. '正在客厅看画册') are ignored unless paired with an explicit movement verb.
+    """
+    if not text or not text.strip():
+        return None
+
+    for kw in _SCHEDULE_TIME_KEYWORDS:
+        if kw in text:
+            return f"time:{kw}"
+    for kw in _SCHEDULE_ACTION_KEYWORDS:
+        if kw in text:
+            return f"action:{kw}"
+    move_match = _SCHEDULE_MOVEMENT_RE.search(text)
+    if move_match:
+        return f"movement:{move_match.group(0)}"
+    clock_match = _EXPLICIT_CLOCK_RE.search(text)
+    if clock_match:
+        return f"clock:{clock_match.group(0)}"
+
+    if allow_bare_place_names:
+        for name in place_room_names:
+            cleaned = (name or "").strip()
+            if len(cleaned) >= 2 and cleaned in text:
+                return f"place_room:{cleaned}"
+        return None
+
+    return _match_place_movement_trigger(text, place_room_names)
+
+
+def _match_reply_schedule_revision_trigger(
+    reply_content: str,
+    place_room_names: Iterable[str] = (),
+) -> str | None:
+    """0ms trigger detector for character replies (requires explicit intent or movement+place)."""
+    return _match_schedule_revision_trigger(
+        reply_content,
+        place_room_names,
+        allow_bare_place_names=False,
+    )
+
+
+def needs_schedule_revision(
+    text: str,
+    place_room_names: Iterable[str] = (),
+    *,
+    reply_content: str = "",
+) -> bool:
+    """0ms local rule pre-filter detecting whether user_text or reply_content may alter schedule/outfit.
+
+    Returns False for pure chitchat and static RP room descriptions (0 LLM calls).
+    """
+    if _match_schedule_revision_trigger(text, place_room_names) is not None:
+        return True
+    if reply_content and _match_reply_schedule_revision_trigger(reply_content, place_room_names) is not None:
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 15-Minute Sub-Slot Formatting, Lookup & Live State Sync Primitives
+# ---------------------------------------------------------------------------
+
+
+def floor_quarter_minute(minute: int) -> int:
+    """Snap a minute value (clamped to 0..59) down to its 15-minute quarter boundary (0/15/30/45)."""
+    return (max(0, min(59, int(minute))) // 15) * 15
+
+
+def format_slot_time_label(hour: int, start_minute: int = 0, duration_minutes: int = 60) -> str:
+    """Render 'HH:00' for full-hour slots, or 'HH:MM–HH:MM' for sub-hour segments."""
+    h = int(hour)
+    sm = int(start_minute)
+    dm = int(duration_minutes)
+    if sm == 0 and dm == 60:
+        return f"{h:02d}:00"
+    end_total = sm + dm
+    if end_total >= 60:
+        end_str = f"{h + 1:02d}:00"
+    else:
+        end_str = f"{h:02d}:{end_total:02d}"
+    return f"{h:02d}:{sm:02d}–{end_str}"
+
+
+def _row_get(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        val = row[key]
+        return default if val is None and key in ("start_minute", "duration_minutes") else val
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+async def _conn_fetchone(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any:
+    if hasattr(conn, "fetchone"):
+        return await conn.fetchone(sql, params)
+    async with conn.execute(sql, params) as cur:
+        return await cur.fetchone()
+
+
+async def _conn_fetchall(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
+    if hasattr(conn, "fetchall"):
+        return list(await conn.fetchall(sql, params))
+    async with conn.execute(sql, params) as cur:
+        return list(await cur.fetchall())
+
+
+def serialize_slot_row(
+    row: Any,
+    *,
+    has_interaction_revision: bool | None = None,
+    last_revision_reason: str | None = None,
+) -> dict[str, Any]:
+    """Serialize a schedule_slots row/dict with full 15-minute sub-slot metadata."""
+    h = int(_row_get(row, "hour", 0))
+    raw_sm = _row_get(row, "start_minute", 0)
+    raw_dm = _row_get(row, "duration_minutes", 60)
+    sm = int(raw_sm) if raw_sm is not None else 0
+    dm = int(raw_dm) if raw_dm is not None else 60
+
+    raw_comp = _row_get(row, "companion_with_json", None)
+    if raw_comp is None:
+        raw_comp = _row_get(row, "companion_with", [])
+    companions = [str(x) for x in _parse_json_list(raw_comp)]
+
+    data: dict[str, Any] = {
+        "id": int(_row_get(row, "id", 0)),
+        "character_id": str(_row_get(row, "character_id", "")),
+        "local_date": str(_row_get(row, "local_date", "")),
+        "hour": h,
+        "start_minute": sm,
+        "duration_minutes": dm,
+        "end_minute": sm + dm,
+        "time_label": format_slot_time_label(h, sm, dm),
+        "room_id": _row_get(row, "room_id", None),
+        "room_name": str(_row_get(row, "room_name", "") or ""),
+        "place_id": str(_row_get(row, "place_id", "") or ""),
+        "place_name": str(_row_get(row, "place_name", "") or ""),
+        "activity": str(_row_get(row, "activity", "")),
+        "detail_note": str(_row_get(row, "detail_note", "") or ""),
+        "companion_with": companions,
+        "status": str(_row_get(row, "status", "planned")),
+        "execution_receipt": _row_get(row, "execution_receipt", None),
+        "source": str(_row_get(row, "source", "daily_gen")),
+        "locked_by_user": bool(_row_get(row, "locked_by_user", False)),
+        "updated_at": str(_row_get(row, "updated_at", "")),
+    }
+    if has_interaction_revision is not None:
+        data["has_interaction_revision"] = bool(has_interaction_revision)
+        data["last_revision_reason"] = last_revision_reason
+    elif last_revision_reason is not None:
+        data["last_revision_reason"] = last_revision_reason
+    return data
+
+
+async def get_active_slot_for_time(
+    conn: Any,
+    character_id: str,
+    local_date: str,
+    hour: int,
+    minute: int,
+) -> Any:
+    """Return the active schedule_slots row covering (hour, minute), falling back to latest in that hour."""
+    clamped_min = max(0, min(59, int(minute)))
+    h = int(hour)
+    row = await _conn_fetchone(
+        conn,
+        """
+        SELECT * FROM schedule_slots
+        WHERE character_id = ? AND local_date = ? AND hour = ?
+          AND start_minute <= ? AND ? < (start_minute + duration_minutes)
+        ORDER BY start_minute DESC
+        LIMIT 1
+        """,
+        (character_id, local_date, h, clamped_min, clamped_min),
+    )
+    if row is not None:
+        return row
+    return await _conn_fetchone(
+        conn,
+        """
+        SELECT * FROM schedule_slots
+        WHERE character_id = ? AND local_date = ? AND hour = ?
+        ORDER BY start_minute DESC
+        LIMIT 1
+        """,
+        (character_id, local_date, h),
+    )
+
+
+async def sync_character_state_from_slot(
+    conn: Any,
+    character_id: str,
+    slot: Any,
+    *,
+    now_iso: str | None = None,
+    activity_basis: str | None = None,
+    defer_room_move: bool = False,
+) -> dict[str, Any]:
+    """Atomically sync character_states (room_id, activity_text, sleep_state, activity_basis, updated_at) from a slot.
+
+    Uses the schema-enforced sleep_state values ('asleep' / 'drowsy' / 'awake') via
+    infer_sleep_state(hour, activity, detail_note), ensuring daytime deep sleep / catch-up naps
+    never drain energy as awake, and returns a structured diff so callers can accurately broadcast
+    character.moved / character.woke_up.
+
+    When ``defer_room_move=True`` and an existing ``old_room_id`` differs from a non-empty ``new_room_id``,
+    keeps ``character_states.room_id`` at ``old_room_id`` (avoiding premature teleportation) while
+    immediately syncing ``sleep_state`` and ``updated_at``, and marks ``deferred_walk=True`` so callers
+    can launch a smooth walking transit via ``CharacterTransitService.start_walk``.
+    """
+    hour = int(_row_get(slot, "hour", 0))
+    raw_room_id = _row_get(slot, "room_id", None)
+    new_room_id = str(raw_room_id).strip() if raw_room_id else None
+    new_activity = str(_row_get(slot, "activity", "") or "")
+    new_detail_note = str(_row_get(slot, "detail_note", "") or "")
+    receipt = str(_row_get(slot, "execution_receipt", "") or "").strip()
+    new_sleep_state = infer_sleep_state(hour, new_activity, new_detail_note)
+
+    if activity_basis in _VALID_ACTIVITY_BASIS:
+        resolved_basis = str(activity_basis)
+    else:
+        resolved_basis = "confirmed" if receipt else "planned"
+
+    ts = now_iso or utc_now_iso()
+
+    state_row = await _conn_fetchone(
+        conn,
+        "SELECT room_id, activity_text, sleep_state, activity_basis FROM character_states WHERE character_id = ?",
+        (character_id,),
+    )
+    old_room_id = str(state_row["room_id"]) if (state_row is not None and state_row["room_id"]) else None
+    old_activity = str(state_row["activity_text"] or "") if state_row is not None else ""
+    old_sleep_state = str(state_row["sleep_state"] or "awake") if state_row is not None else "awake"
+    old_basis = str(state_row["activity_basis"] or "planned") if state_row is not None else "planned"
+
+    room_changed = old_room_id != new_room_id
+    sleep_changed = old_sleep_state != new_sleep_state
+    activity_changed = old_activity != new_activity
+    basis_changed = old_basis != resolved_basis
+    changed = (state_row is None) or room_changed or sleep_changed or activity_changed or basis_changed
+    deferred_walk = bool(
+        defer_room_move
+        and state_row is not None
+        and old_room_id is not None
+        and new_room_id is not None
+        and old_room_id != new_room_id
+    )
+
+    if state_row is None:
+        await conn.execute(
+            """
+            INSERT INTO character_states (
+              character_id, room_id, activity_text, activity_basis,
+              sleep_state, mood_updated_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (character_id, new_room_id, new_activity, resolved_basis, new_sleep_state, ts, ts),
+        )
+    elif deferred_walk:
+        await conn.execute(
+            """
+            UPDATE character_states
+            SET sleep_state = ?, updated_at = ?
+            WHERE character_id = ?
+            """,
+            (new_sleep_state, ts, character_id),
+        )
+    elif changed:
+        await conn.execute(
+            """
+            UPDATE character_states
+            SET room_id = ?, activity_text = ?, activity_basis = ?,
+                sleep_state = ?, updated_at = ?
+            WHERE character_id = ?
+            """,
+            (new_room_id, new_activity, resolved_basis, new_sleep_state, ts, character_id),
+        )
+
+    return {
+        "character_id": character_id,
+        "changed": changed,
+        "room_changed": room_changed,
+        "deferred_walk": deferred_walk,
+        "old_room_id": old_room_id,
+        "new_room_id": new_room_id,
+        "sleep_changed": sleep_changed,
+        "old_sleep_state": old_sleep_state,
+        "new_sleep_state": new_sleep_state,
+        "woke_up": old_sleep_state == "asleep" and new_sleep_state in ("drowsy", "awake"),
+        "activity_changed": activity_changed,
+        "old_activity_text": old_activity,
+        "new_activity_text": new_activity,
+        "activity_basis": resolved_basis,
+    }
+
+
+def _assert_valid_hour_partition(segments: list[dict[str, Any]]) -> None:
+    """Enforce the strict [0, 60) seamless non-overlapping 15-minute partition invariant."""
+    if not segments:
+        raise ValueError("Hour segment partition cannot be empty")
+    cursor = 0
+    for seg in segments:
+        sm = int(seg["start_minute"])
+        dm = int(seg["duration_minutes"])
+        if sm not in VALID_START_MINUTES or dm not in VALID_DURATION_MINUTES:
+            raise ValueError(f"Invalid segment grid: start_minute={sm}, duration_minutes={dm}")
+        if sm != cursor:
+            raise ValueError(f"Non-contiguous hour partition: expected start_minute={cursor}, got {sm}")
+        if sm + dm > 60:
+            raise ValueError(f"Segment exceeds hour boundary: start_minute={sm}, duration_minutes={dm}")
+        cursor = sm + dm
+    if cursor != 60:
+        raise ValueError(f"Incomplete hour partition: ended at {cursor}, expected 60")
+
+
+def _build_schedule_update_summary(
+    changed_slots: list[dict[str, Any]],
+    *,
+    daily_outfit: str | None = None,
+) -> str:
+    """Build a concise human-readable summary string for schedule.updated WS payloads."""
+    if changed_slots:
+        first = changed_slots[0]
+        label = str(first.get("time_label") or format_slot_time_label(
+            int(first.get("hour", 0)),
+            int(first.get("start_minute", 0)),
+            int(first.get("duration_minutes", 60)),
+        ))
+        place_name = str(first.get("place_name") or "").strip()
+        room_name = str(first.get("room_name") or "").strip()
+        if place_name and room_name and place_name != "主角的家":
+            loc = f"{place_name}·{room_name}"
+        else:
+            loc = room_name or place_name or str(first.get("room_id") or "")
+        act = _truncate_clean(str(first.get("activity") or ""), 20)
+        head = f"{label} · {loc}" if loc else label
+        if len(changed_slots) == 1:
+            return f"{head}（{act}）" if act else head
+        return f"{head} 等 {len(changed_slots)} 个时段"
+    if daily_outfit:
+        return f"今日穿搭：{_truncate_clean(daily_outfit, 24)}"
+    return ""
+
+
+def should_include_self_timeline(text: str) -> bool:
+    """0ms detector for whether the user is asking about the character's earlier-today timeline."""
+    if not text or not text.strip():
+        return False
+    if any(phrase in text for phrase in _SELF_TIMELINE_DIRECT_PHRASES):
+        return True
+    return bool(_SELF_TIMELINE_COMBO_RE.search(text))
+
+
+def _classify_sleep_text(raw_text: str, *, is_night_hour: bool) -> tuple[str | None, str]:
+    """Classify a single schedule text field into ``(sleep_state | None, strength)``."""
+    text = (raw_text or "").strip()
+    if not text:
+        return None, "neutral"
+
+    awake_scan = _NEGATED_WAKEUP_RE.sub(" ", text)
+    if any(kw in awake_scan for kw in _WAKEUP_KEYWORDS):
+        return "awake", "wakeup"
+    if any(kw in awake_scan for kw in _AWAKE_ACTIVITY_KEYWORDS):
+        return "awake", "activity"
+
+    has_groggy_unwoken = "没睡醒" in text
+    has_explicit_not_asleep = bool(_EXPLICIT_NOT_ASLEEP_RE.search(text))
+    sleep_scan = _SLEEP_FALSE_POSITIVE_RE.sub(" ", text)
+    has_pre_sleep = bool(_PRE_SLEEP_RE.search(sleep_scan))
+    asleep_scan = _PRE_SLEEP_RE.sub(" ", sleep_scan) if has_pre_sleep else sleep_scan
+
+    if any(kw in asleep_scan for kw in _ASLEEP_STRONG_KEYWORDS):
+        return "asleep", "strong"
+    if any(kw in asleep_scan for kw in _ASLEEP_NAP_KEYWORDS):
+        return "asleep", "nap"
+
+    if has_groggy_unwoken or has_pre_sleep or any(kw in sleep_scan for kw in _DROWSY_KEYWORDS):
+        return "drowsy", "drowsy"
+
+    if (
+        is_night_hour
+        and not has_explicit_not_asleep
+        and any(kw in asleep_scan for kw in _ASLEEP_NIGHT_FALLBACK_KEYWORDS)
+    ):
+        return "asleep", "night_fallback"
+
+    return None, "neutral"
+
+
+def infer_sleep_state(hour: int, activity: str, detail_note: str = "") -> str:
+    """Infer normalized sleep_state ('asleep' | 'drowsy' | 'awake') across all 0..23 hours.
+
+    - Recognizes explicit sleep/nap/catch-up terms at any hour (0..23) so daytime deep sleep,
+      naps, and night-owl morning sleep are never misclassified as 'awake'.
+    - Excludes non-sleep compounds (睡衣/睡醒/睡眠面膜/失眠/休息区) and explicit awake activities
+      (起床/洗漱/换衣服/刷手机/看书/吃饭/洗澡) before evaluating sleep/drowsy cues.
+    - Recognizes pre-sleep/drowsy states (睡前/准备睡/犯困/困倦/打哈欠/赖床) as 'drowsy'.
+    - Preserves late-night (hour <= 7 or hour >= 22) soft rest fallback without misclassifying
+      explicit night-owl awake slots.
+    """
+    try:
+        h = int(hour) % 24
+    except (TypeError, ValueError):
+        h = 12
+    is_night_hour = h <= 7 or h >= 22
+
+    act_state, act_strength = _classify_sleep_text(activity, is_night_hour=is_night_hour)
+    note_state, note_strength = _classify_sleep_text(detail_note, is_night_hour=is_night_hour)
+
+    if act_state == "awake":
+        return "awake"
+
+    if act_state == "asleep":
+        if act_strength == "nap" and note_state == "awake":
+            return "awake"
+        if act_strength == "night_fallback" and note_state in ("awake", "drowsy"):
+            return note_state
+        return "asleep"
+
+    if act_state == "drowsy":
+        if note_state == "awake":
+            return "awake"
+        if note_state == "asleep" and note_strength in ("strong", "nap"):
+            return "asleep"
+        return "drowsy"
+
+    if note_state in _VALID_SLEEP_STATES:
+        return note_state
+    return "awake"
+
+
+def is_sleep_slot(hour: int, activity: str, detail_note: str = "") -> bool:
+    """Determine whether a schedule slot represents an actively asleep state."""
+    return infer_sleep_state(hour, activity, detail_note) == "asleep"
+
+
+async def extract_recent_repeat_motifs(
+    db: Database,
+    character_id: str,
+    local_date: str,
+    days: int = 3,
+) -> list[str]:
+    """Scan recent N days of schedule_slots for repeated food/activity motifs (count >= 2)."""
+    if days <= 0:
+        return []
+    try:
+        anchor = date.fromisoformat(local_date)
+    except ValueError:
+        return []
+
+    start_date = (anchor - timedelta(days=days)).isoformat()
+    rows = await db.fetchall(
+        """
+        SELECT local_date, hour, start_minute, activity, detail_note
+        FROM schedule_slots
+        WHERE character_id = ? AND local_date >= ? AND local_date < ?
+        ORDER BY local_date DESC, hour ASC, start_minute ASC
+        """,
+        (character_id, start_date, local_date),
+    )
+    if not rows:
+        return []
+
+    # Deduplicate tokens per (local_date, hour) so split 15-min sub-slots don't inflate repeat counts
+    tokens_by_day_hour: dict[tuple[str, int], set[str]] = {}
+    for row in rows:
+        combined = f"{row['activity'] or ''} {row['detail_note'] or ''}".strip()
+        if not combined:
+            continue
+        day_hour_key = (str(row["local_date"]), int(row["hour"]))
+        slot_tokens = tokens_by_day_hour.setdefault(day_hour_key, set())
+        for m in _MOTIF_VERB_PHRASE_RE.finditer(combined):
+            phrase = m.group(1).strip()
+            if len(phrase) >= 2 and phrase not in _MOTIF_STOPWORDS:
+                slot_tokens.add(phrase)
+        if _HAS_JIEBA:
+            for tok in jieba.lcut(combined):
+                cleaned = tok.strip()
+                if len(cleaned) >= 2 and _MOTIF_CN_TOKEN_RE.fullmatch(cleaned) and cleaned not in _MOTIF_STOPWORDS:
+                    slot_tokens.add(cleaned)
+        else:
+            for tok in _MOTIF_CN_TOKEN_RE.findall(combined):
+                if tok not in _MOTIF_STOPWORDS:
+                    slot_tokens.add(tok)
+
+    counts: Counter[str] = Counter()
+    for slot_tokens in tokens_by_day_hour.values():
+        for tok in slot_tokens:
+            counts[tok] += 1
+
+    # Deduplicate substrings covered by a longer motif with the same or higher count
+    candidates = [(tok, cnt) for tok, cnt in counts.most_common() if cnt >= 2]
+    repeated: list[str] = []
+    for tok, cnt in candidates:
+        if any(tok != other and tok in other and other_cnt >= cnt for other, other_cnt in candidates):
+            continue
+        repeated.append(tok)
+    return repeated[:15]
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers
+# ---------------------------------------------------------------------------
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_json_list(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, list) else []
+    except Exception:
+        return []
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Tolerantly extract a JSON object from LLM text (strips markdown fences/prose)."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("Empty LLM response")
+
+    # Strip ```json ... ``` or ``` ... ``` fences
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    # Fallback: scan for outermost balanced {...}
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("No JSON object found in LLM response")
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = text[start : idx + 1]
+                    parsed = json.loads(candidate)
+                    if isinstance(parsed, dict):
+                        return parsed
+                    break
+
+    raise ValueError("Failed to parse valid JSON object from LLM response")
+
+
+def _truncate_clean(text: str, max_len: int) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[:max_len].rstrip()
+
+
+_CREDENTIAL_PREVIEW_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-+/=]{8,}|sk-[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{12,})",
+    re.IGNORECASE,
+)
+
+_MODERATION_REFUSAL_RE = re.compile(
+    r"(?:"
+    r"敏感内容|无法响应|"
+    r"无法(?:满足|处理|回答|生成|提供|协助)[^。！？\n]{0,16}(?:请求|内容|需求)|"
+    r"(?:违反|不符合|触及|涉及)(?:安全|内容|使用|社区|合规)(?:政策|规范|准则|规定|策略)|"
+    r"内容(?:审核|风控|安全)(?:未通过|拦截|限制|拒绝)|"
+    r"输入(?:的)?信息存在(?:敏感|违规|不当)|"
+    r"包含(?:敏感|违规|色情|低俗|不当)内容|"
+    r"请(?:检查|修改)后重新输入|"
+    r"content\s+policy|content_filter|prohibited_content|moderation_blocked|safety_block|"
+    r"safety\s+(?:policy|guidelines|filter)|"
+    r"i\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:assist|comply|fulfill|respond|generate)"
+    r")",
+    re.IGNORECASE,
+)
+
+DEFAULT_TRANSIENT_RETRY_BACKOFF_SECONDS: float = 2.0
+
+_TRANSIENT_ERROR_CODES = frozenset(
+    {
+        "ERR_UPSTREAM_TIMEOUT",
+        "ERR_UPSTREAM_NETWORK",
+        "ERR_PSEUDO_SUCCESS_ERROR",
+        "ERR_UPSTREAM_STREAM_ERROR",
+        "ERR_LLM_STREAM_ERROR",
+    }
+)
+_NON_RETRYABLE_ERROR_CODES = frozenset(
+    {
+        "ERR_UPSTREAM_RATE_LIMITED",
+        "ERR_MODEL_ROUTE_UNCONFIGURED",
+        "ERR_PROVIDER_SECRET_CORRUPTED",
+    }
+)
+_TRANSIENT_ERROR_MSG_RE = re.compile(
+    r"(?:readtimeout|connecttimeout|timeout|timed\s*out|response\.failed|"
+    r"\b(?:500|502|503|504|520|521|522|524|408)\b|"
+    r"bad\s+gateway|service\s+unavailable|gateway\s+timeout|internal\s+server\s+error|"
+    r"connection\s+reset|remoteprotocolerror|overloaded|high\s+load|高负载|上游错误事件)",
+    re.IGNORECASE,
+)
+_RATE_LIMIT_MSG_RE = re.compile(r"(?:\b429\b|rate\s*limit|too\s+many\s+requests)", re.IGNORECASE)
+
+
+def _is_transient_planner_error(exc: Exception) -> bool:
+    """Detect retryable transient timeout / upstream 5xx / response.failed errors (strictly 0-retry on 429)."""
+    if isinstance(exc, AppError):
+        if exc.code in _NON_RETRYABLE_ERROR_CODES or exc.status_code == 429:
+            return False
+        if exc.code in _TRANSIENT_ERROR_CODES:
+            return True
+        if exc.code == "ERR_UPSTREAM_HTTP":
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            raw_status = detail.get("upstream_status")
+            try:
+                up_status = int(raw_status) if raw_status is not None else 0
+            except (TypeError, ValueError):
+                up_status = 0
+            return up_status == 408 or up_status >= 500
+        return False
+
+    if isinstance(
+        exc,
+        (
+            asyncio.TimeoutError,
+            TimeoutError,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ),
+    ):
+        return True
+
+    msg = str(exc or "")
+    if not msg or _RATE_LIMIT_MSG_RE.search(msg) or _is_moderation_refusal(msg):
+        return False
+    return bool(_TRANSIENT_ERROR_MSG_RE.search(msg))
+
+_SFW_EXTRA_KEYWORDS_ENV = "RP_TOWN_EXTRA_SFW_KEYWORDS"
+_SFW_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s+.+|【[^】]{1,40}】\s*)$")
+_SFW_UNSAFE_HEADING_RE = re.compile(
+    r"(?:r-?18g?|18\+|nsfw|成人(?!礼|教育|高考|大学|票|之美|版)|限级|限制级|情色|色情|露骨|擦边|"
+    r"不可描述|私密亲密|亲密互动|亲密偏好|越界调教|挑逗诱惑|敏感偏好|隐私偏好)",
+    re.IGNORECASE,
+)
+_SFW_INLINE_CREATOR_PREFIX_RE = re.compile(
+    r"(?>(?:(?:r-?18g?|18\+|nsfw|成人向?|限级|限制级|情色|色情)\s{0,4}){1,4})(?=(?:画师|插画师|漫画家|画手|创作者|作者|作家|插画|漫画|作品|内容))",
+    re.IGNORECASE,
+)
+_SFW_UNSAFE_SEGMENT_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9])r-?18g?(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9])18\+(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z])nsfw(?![A-Za-z])|"
+    r"(?<![A-Za-z])(?:explicit|erotic|adult[- ]only|mature[- ]only)(?![A-Za-z])|"
+    r"成人(?!礼|教育|高考|大学|票|之美|版)|情色|色情|露骨|擦边|限级|限制级|"
+    r"不可描述|私密亲密|亲密互动|亲密接触|私密描写|亲密描写|越界调教|挑逗诱惑|香艳|大尺度"
+    r")",
+    re.IGNORECASE,
+)
+_SFW_PAREN_RE = re.compile(r"（[^（）]{1,120}）|\([^()]{1,120}\)")
+_SFW_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])")
+_SFW_CLAUSE_SPLIT_RE = re.compile(r"[，,；;、]+")
+_SFW_LABEL_PREFIX_RE = re.compile(r"^(\s*(?:[-*•]\s*)?[^：:\n]{1,18}[：:]\s*)(.*)$")
+
+
+@functools.lru_cache(maxsize=16)
+def _compile_extra_sfw_regex(raw_keywords: str) -> re.Pattern[str] | None:
+    parts = [item.strip() for item in re.split(r"[,，;；]+", raw_keywords) if item.strip()]
+    if not parts:
+        return None
+    deduped = sorted(set(parts), key=len, reverse=True)
+    return re.compile("(?:" + "|".join(re.escape(kw) for kw in deduped) + ")", re.IGNORECASE)
+
+
+def _get_extra_sfw_regex() -> re.Pattern[str] | None:
+    raw = (os.environ.get(_SFW_EXTRA_KEYWORDS_ENV) or "").strip()
+    if not raw:
+        return None
+    return _compile_extra_sfw_regex(raw)
+
+
+def _matches_sfw_unsafe(
+    text: str,
+    *,
+    extra_re: re.Pattern[str] | None = None,
+    include_heading: bool = False,
+) -> bool:
+    if include_heading and _SFW_UNSAFE_HEADING_RE.search(text):
+        return True
+    if _SFW_UNSAFE_SEGMENT_RE.search(text):
+        return True
+    if extra_re is not None and extra_re.search(text):
+        return True
+    return False
+
+
+def _preview_llm_text(text: str, limit: int = 160) -> str:
+    """Flatten whitespace and truncate LLM output for safe diagnostic logs (redacting credentials)."""
+    if not text or not isinstance(text, str):
+        return ""
+    cap = max(0, int(limit))
+    if cap == 0:
+        return ""
+    cleaned = re.sub(r"\s+", " ", text.strip())
+    cleaned = _CREDENTIAL_PREVIEW_RE.sub("[REDACTED]", cleaned)
+    if len(cleaned) <= cap:
+        return cleaned
+    if cap == 1:
+        return cleaned[:1]
+    return cleaned[: cap - 1].rstrip() + "…"
+
+
+def _is_moderation_refusal(text: str) -> bool:
+    """Detect common Chinese/English content-moderation or safety-gateway refusal messages."""
+    if not text or not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if "{" in stripped and "}" in stripped and '"slots"' in stripped:
+        return False
+    return bool(_MODERATION_REFUSAL_RE.search(stripped))
+
+
+def _sanitize_sfw_text_segment(text: str, *, extra_re: re.Pattern[str] | None = None) -> str:
+    """Clean one non-heading line body by stripping only mature/moderation-triggering clauses."""
+    resolved_extra = extra_re if extra_re is not None else _get_extra_sfw_regex()
+    working = _SFW_INLINE_CREATOR_PREFIX_RE.sub("", text)
+
+    def _strip_unsafe_paren(match: re.Match[str]) -> str:
+        seg = match.group(0)
+        return "" if _matches_sfw_unsafe(seg, extra_re=resolved_extra) else seg
+
+    working = _SFW_PAREN_RE.sub(_strip_unsafe_paren, working)
+
+    kept_sentences: list[str] = []
+    for raw_sentence in _SFW_SENTENCE_SPLIT_RE.split(working):
+        sent = raw_sentence.strip()
+        if not sent:
+            continue
+        if not _matches_sfw_unsafe(sent, extra_re=resolved_extra):
+            kept_sentences.append(sent)
+            continue
+
+        trailing_punct = sent[-1] if sent[-1] in "。！？!?" else ""
+        body_no_punct = sent[:-1] if trailing_punct else sent
+        clauses = [c.strip() for c in _SFW_CLAUSE_SPLIT_RE.split(body_no_punct) if c.strip()]
+        safe_clauses = [c for c in clauses if not _matches_sfw_unsafe(c, extra_re=resolved_extra)]
+        if safe_clauses:
+            kept_sentences.append("，".join(safe_clauses) + trailing_punct)
+
+    result = "".join(kept_sentences).strip(" ，,；;、")
+    result = re.sub(r"[，,]{2,}", "，", result)
+    return result
+
+
+def _sanitize_persona_for_sfw_retry(persona_profile: str, max_chars: int = 1600) -> str:
+    """Produce a minimally-redacted SFW daily-life profile for moderation-refusal retry.
+
+    Preserves race, profession, hair/outfit style, sleep cycle, indoor/outdoor habits, food,
+    and personality cues while dropping mature/NSFW/moderation-triggering segments (plus any
+    custom keywords configured via ``RP_TOWN_EXTRA_SFW_KEYWORDS``).
+    Returns '' if too little meaningful text (< 40 chars) survives.
+    """
+    if not persona_profile or not isinstance(persona_profile, str):
+        return ""
+    limit = max(0, int(max_chars))
+    if limit == 0:
+        return ""
+
+    extra_re = _get_extra_sfw_regex()
+    kept_lines: list[tuple[bool, str]] = []  # (is_heading, text)
+    skip_unsafe_section = False
+
+    for raw_line in persona_profile.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        if _SFW_HEADING_RE.match(line):
+            if _matches_sfw_unsafe(line, extra_re=extra_re, include_heading=True):
+                skip_unsafe_section = True
+            else:
+                skip_unsafe_section = False
+                kept_lines.append((True, line))
+            continue
+
+        if skip_unsafe_section:
+            continue
+
+        label_match = _SFW_LABEL_PREFIX_RE.match(line)
+        if label_match:
+            prefix, body = label_match.group(1), label_match.group(2)
+            if _matches_sfw_unsafe(prefix, extra_re=extra_re, include_heading=True):
+                continue
+            safe_body = _sanitize_sfw_text_segment(body, extra_re=extra_re)
+            if safe_body:
+                kept_lines.append((False, f"{prefix}{safe_body}"))
+            continue
+
+        safe_line = _sanitize_sfw_text_segment(line, extra_re=extra_re)
+        if safe_line:
+            kept_lines.append((False, safe_line))
+
+    # Prune orphan headings that no longer have any body lines beneath them
+    pruned: list[str] = []
+    for idx, (is_heading, content) in enumerate(kept_lines):
+        if is_heading:
+            has_body = idx + 1 < len(kept_lines) and not kept_lines[idx + 1][0]
+            if not has_body:
+                continue
+        pruned.append(content)
+
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(pruned)).strip()
+    if len(cleaned) < 40:
+        return ""
+    if len(cleaned) > limit:
+        return cleaned[:limit].rstrip()
+    return cleaned
+
+
+def _extract_persona_profile(persona_text: str, max_chars: int = 3600) -> str:
+    """Extract core persona profile for schedule planning without chat output-constraint noise.
+
+    Priority:
+    1. Extract <Role_Profile>...</Role_Profile> body (passes 100% core persona while filtering trailing constraints).
+    2. Fallback: strip <output_contract>...</output_contract> and <Output_Constraints>...(</Output_Constraints>|$),
+       trim whitespace, and truncate to max_chars.
+    """
+    if not persona_text or not isinstance(persona_text, str):
+        return ""
+    limit = max(0, int(max_chars))
+    if limit == 0:
+        return ""
+
+    role_match = _ROLE_PROFILE_RE.search(persona_text)
+    if role_match:
+        extracted = role_match.group(1).strip()
+        if extracted:
+            return extracted[:limit].rstrip() if len(extracted) > limit else extracted
+
+    cleaned = _OUTPUT_CONTRACT_RE.sub("", persona_text)
+    cleaned = _OUTPUT_CONSTRAINTS_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if len(cleaned) > limit:
+        return cleaned[:limit].rstrip()
+    return cleaned
+
+
+def _season_for_month(month: int) -> str:
+    if month in (3, 4, 5):
+        return "春季"
+    if month in (6, 7, 8):
+        return "夏季"
+    if month in (9, 10, 11):
+        return "秋季"
+    return "冬季"
+
+
+def _default_seasonal_weather(dt: datetime) -> str:
+    season = _season_for_month(dt.month)
+    return {
+        "春季": "暖阳微风",
+        "夏季": "晴朗微热",
+        "秋季": "秋高气爽",
+        "冬季": "晴冷微风",
+    }[season]
+
+
+_SEASONAL_FALLBACK_OUTFITS: dict[str, tuple[str, ...]] = {
+    "春季": (
+        "浅米色针织开衫配棉质长裙与帆布鞋",
+        "灰蓝薄卫衣配直筒牛仔裤与轻便运动鞋",
+        "淡杏色衬衫叠穿针织背心配休闲长裤",
+    ),
+    "夏季": (
+        "清爽浅色棉麻短袖配百褶裙",
+        "雾霾蓝宽松T恤配浅卡其短裤与凉鞋",
+        "素白亚麻无袖上衣配阔腿长裤",
+    ),
+    "秋季": (
+        "杏色薄毛衣配格纹半身裙",
+        "炭灰连帽卫衣配灯芯绒长裤与乐福鞋",
+        "燕麦色针织衫配深棕直筒裤",
+    ),
+    "冬季": (
+        "米白厚针织毛衣配暖色长裤与毛绒袜",
+        "深海蓝羊绒衫配黑色百褶裙与短靴",
+        "暖灰高领打底叠穿羊毛开衫配长裤",
+    ),
+}
+
+
+_OUTFIT_MAX_CHARS = 80
+
+
+def _default_outfit(default_routine: dict[str, Any], dt: datetime, char_idx: int = 0) -> str:
+    custom = default_routine.get("default_outfit")
+    if isinstance(custom, str) and custom.strip():
+        return _truncate_clean(custom, _OUTFIT_MAX_CHARS)
+    season = _season_for_month(dt.month)
+    variants = _SEASONAL_FALLBACK_OUTFITS[season]
+    return variants[max(0, int(char_idx)) % len(variants)]
+
+
+def _resolve_local_dt(tz: ZoneInfo, now: datetime | None = None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc).astimezone(tz)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=tz)
+    return now.astimezone(tz)
+
+
+def _format_slot_status_tag(status: str, execution_receipt: str | None) -> str:
+    receipt = (execution_receipt or "").strip()
+    if receipt:
+        return f"[已确认: {receipt}]"
+    if status == "completed":
+        return "[已确认完成]"
+    return "[计划中/未确认执行]"
+
+
+_BASEMENT_FLOOR_ID_RE = re.compile(r"^b\d+")
+_AUTO_SCHEDULE_EXCLUDED_ROOM_ID_TOKENS: tuple[str, ...] = ("secret_basement", "basement")
+_AUTO_SCHEDULE_EXCLUDED_ROOM_NAME_TOKENS: tuple[str, ...] = ("地下室", "密室")
+
+
+def is_auto_schedule_excluded_room(
+    room: Any = None,
+    floor_id: str | None = None,
+    room_name: str | None = None,
+    *,
+    room_id: str | None = None,
+) -> bool:
+    """Single-source predicate for private/basement rooms excluded from daily auto-scheduling.
+
+    Returns True if ANY condition matches:
+    - room_id equals 'home_secret_basement' or contains 'secret_basement' / 'basement';
+    - normalized floor_id equals 'b1' or starts with 'b' + digits (e.g. 'b1', 'b2', 'b1f');
+    - room_name contains '地下室' or '密室'.
+
+    Accepts either a room metadata mapping/row or explicit room_id / floor_id / room_name args.
+    """
+    rid = room_id
+    fid = floor_id
+    rname = room_name
+    if room is not None:
+        if isinstance(room, str):
+            if rid is None:
+                rid = room
+        else:
+            if rid is None:
+                rid = _row_get(room, "id", None) or _row_get(room, "room_id", None)
+            if fid is None:
+                fid = _row_get(room, "floor_id", None)
+            if rname is None:
+                rname = _row_get(room, "room_name", None) or _row_get(room, "name", None)
+
+    norm_rid = str(rid or "").strip().lower()
+    if norm_rid == "home_secret_basement" or any(
+        tok in norm_rid for tok in _AUTO_SCHEDULE_EXCLUDED_ROOM_ID_TOKENS
+    ):
+        return True
+
+    norm_fid = str(fid or "").strip().lower()
+    if norm_fid == "b1" or (bool(norm_fid) and _BASEMENT_FLOOR_ID_RE.match(norm_fid) is not None):
+        return True
+
+    norm_name = str(rname or "").strip()
+    if norm_name and any(tok in norm_name for tok in _AUTO_SCHEDULE_EXCLUDED_ROOM_NAME_TOKENS):
+        return True
+
+    return False
+
+
+def _resolve_safe_auto_fallback_room(
+    valid_rooms: dict[str, dict[str, Any]],
+    default_room_id: str | None = None,
+) -> str:
+    """Return 'home_living' (if available & non-excluded), else the first non-excluded room."""
+    if "home_living" in valid_rooms and not is_auto_schedule_excluded_room(valid_rooms["home_living"]):
+        return "home_living"
+    if (
+        default_room_id
+        and default_room_id in valid_rooms
+        and not is_auto_schedule_excluded_room(valid_rooms[default_room_id])
+    ):
+        return default_room_id
+    for rid, info in valid_rooms.items():
+        if not is_auto_schedule_excluded_room(info):
+            return rid
+    if default_room_id and default_room_id in valid_rooms:
+        return default_room_id
+    return next(iter(valid_rooms.keys()), "home_living")
+
+
+def _is_private_bedroom(room: dict[str, Any]) -> bool:
+    rid = str(room.get("id") or "")
+    rname = str(room.get("room_name") or "")
+    return "bedroom" in rid or "卧室" in rname
+
+
+def _parse_optional_hour(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        hour = int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0, min(23, hour))
+
+
+def _is_hour_in_sleep_window(hour: int, wake_hour: int, sleep_hour: int) -> bool:
+    """Return True if hour is inside the [sleep_hour, wake_hour) sleep window modulo 24.
+
+    Handles both daytime schedules (sleep_hour > wake_hour, e.g. 23..7) and cross-midnight
+    night-owl schedules (sleep_hour < wake_hour, e.g. 2..11).
+    """
+    if sleep_hour == wake_hour:
+        sleep_hour = (wake_hour + 16) % 24
+    if sleep_hour > wake_hour:
+        return hour < wake_hour or hour >= sleep_hour
+    return sleep_hour <= hour < wake_hour
+
+
+async def _fetch_ordered_character_ids(conn: Any) -> list[str]:
+    sql = "SELECT id FROM characters ORDER BY sort_order ASC, created_at ASC, id ASC"
+    if hasattr(conn, "fetchall"):
+        rows = await conn.fetchall(sql)
+    else:
+        async with conn.execute(sql) as cur:
+            rows = await cur.fetchall()
+    return [str(r["id"]) for r in rows]
+
+
+async def _get_character_stable_index(conn: Any, char_id: str) -> int:
+    """Return stable 0-based roster index of char_id across all characters."""
+    try:
+        ordered_ids = await _fetch_ordered_character_ids(conn)
+        return ordered_ids.index(str(char_id))
+    except (ValueError, Exception):
+        return 0
+
+
+async def _resolve_character_bedroom(
+    conn: Any,
+    char_id: str,
+    routine: dict[str, Any],
+    valid_rooms: dict[str, dict[str, Any]],
+) -> str:
+    """Resolve a character's stable dedicated bedroom strictly within valid_rooms.
+
+    1. Prefer explicit routine['bedroom_room_id'] when it exists in valid_rooms.
+    2. Otherwise assign deterministically from non-user bedrooms using stable roster index.
+    """
+    if not valid_rooms:
+        return ""
+    if isinstance(routine, dict):
+        preferred = routine.get("bedroom_room_id")
+        if isinstance(preferred, str) and preferred.strip() in valid_rooms:
+            pref_id = preferred.strip()
+            if not is_auto_schedule_excluded_room(valid_rooms[pref_id]):
+                return pref_id
+            logger.info(
+                "Ignored excluded private/basement bedroom_room_id=%r for char=%s in auto-schedule bedroom resolution",
+                pref_id,
+                char_id,
+            )
+
+    idx = await _get_character_stable_index(conn, char_id)
+    bedrooms = [
+        rid
+        for rid, info in valid_rooms.items()
+        if rid != "home_my_bedroom"
+        and _is_private_bedroom(info)
+        and not is_auto_schedule_excluded_room(info)
+    ]
+    if bedrooms:
+        return bedrooms[idx % len(bedrooms)]
+
+    if "home_living" in valid_rooms and not is_auto_schedule_excluded_room(valid_rooms["home_living"]):
+        return "home_living"
+    for rid, info in valid_rooms.items():
+        if rid != "home_my_bedroom" and not is_auto_schedule_excluded_room(info):
+            return rid
+    return next(iter(valid_rooms.keys()))
+
+
+def _sample_peer_public_anchors(
+    peer_public_refs: list[dict[str, Any]],
+    target_date: str,
+    character_id: str,
+    max_anchors: int = 3,
+) -> list[dict[str, Any]]:
+    """Deterministically sample 2~3 spread-out public peer anchors for (target_date, character_id)."""
+    if not peer_public_refs or max_anchors <= 0:
+        return []
+    if len(peer_public_refs) <= min(2, max_anchors):
+        return sorted(peer_public_refs, key=lambda p: (int(p["hour"]), str(p.get("character_name") or "")))
+
+    seed_bytes = hashlib.sha256(f"{target_date}:{character_id}".encode("utf-8")).digest()
+    rng = random.Random(int.from_bytes(seed_bytes[:8], "big"))
+
+    upper = min(len(peer_public_refs), max_anchors)
+    target_count = 3 if (upper >= 3 and rng.random() < 0.6) else min(2, upper)
+
+    buckets: list[list[dict[str, Any]]] = [
+        [p for p in peer_public_refs if 12 <= int(p["hour"]) <= 17],  # afternoon
+        [p for p in peer_public_refs if 18 <= int(p["hour"]) <= 23],  # evening
+        [p for p in peer_public_refs if 6 <= int(p["hour"]) <= 11],   # morning
+        [p for p in peer_public_refs if 0 <= int(p["hour"]) <= 5],    # late night
+    ]
+
+    picked: list[dict[str, Any]] = []
+    picked_keys: set[tuple[str, int, str]] = set()
+    for bucket in buckets:
+        if len(picked) >= target_count:
+            break
+        if bucket:
+            choice = rng.choice(bucket)
+            key = (str(choice.get("character_name") or ""), int(choice["hour"]), str(choice["room_id"]))
+            if key not in picked_keys:
+                picked.append(choice)
+                picked_keys.add(key)
+
+    if len(picked) < target_count:
+        remaining = [
+            p
+            for p in peer_public_refs
+            if (str(p.get("character_name") or ""), int(p["hour"]), str(p["room_id"])) not in picked_keys
+        ]
+        if remaining:
+            need = min(target_count - len(picked), len(remaining))
+            picked.extend(rng.sample(remaining, need))
+
+    picked.sort(key=lambda p: (int(p["hour"]), str(p.get("character_name") or "")))
+    return picked[:max_anchors]
+
+
+def _evaluate_schedule_guard(
+    slots_by_hour: dict[int, dict[str, Any]],
+    peer_rooms_by_hour: dict[int, set[str]],
+    own_bedroom: str,
+    locked_hours: set[int],
+) -> tuple[list[int], list[int]]:
+    """Return (same_room_hours, wrong_my_bedroom_hours) for unlocked slots."""
+    same_room_hours: list[int] = []
+    wrong_my_bedroom_hours: list[int] = []
+    for h in range(24):
+        if h in locked_hours or h not in slots_by_hour:
+            continue
+        rid = str(slots_by_hour[h].get("room_id") or "")
+        if rid and rid in peer_rooms_by_hour.get(h, set()):
+            same_room_hours.append(h)
+        if own_bedroom != "home_my_bedroom" and rid == "home_my_bedroom":
+            wrong_my_bedroom_hours.append(h)
+    return same_room_hours, wrong_my_bedroom_hours
+
+
+def _guard_violation_rank(same_room_hours: list[int], wrong_my_bedroom_hours: list[int]) -> tuple[int, int, int]:
+    """Lower tuple means fewer guard violations (prefers drafts passing both thresholds)."""
+    breaches = int(len(same_room_hours) > 8) + int(len(wrong_my_bedroom_hours) >= 4)
+    return (breaches, len(same_room_hours) + len(wrong_my_bedroom_hours), len(wrong_my_bedroom_hours))
+
+
+_DEFAULT_OUTING_POOL: tuple[str, ...] = (
+    "cafe_window",
+    "bookstore_reading",
+    "park_lake",
+    "cafe_bar",
+    "bookstore_terrace",
+    "park_path",
+)
+
+_DEFAULT_WAKE_SLEEP_BY_IDX: tuple[tuple[int, int], ...] = (
+    (7, 23),
+    (9, 0),
+    (8, 22),
+    (10, 1),
+)
+
+
+def _choose_character_rooms(
+    char_row: dict[str, Any],
+    valid_rooms: dict[str, dict[str, Any]],
+    default_routine: dict[str, Any],
+    *,
+    char_idx: int = 0,
+    bedroom_id_override: str | None = None,
+) -> tuple[str, str, str, list[str]]:
+    """Return (bedroom_id, living_id, kitchen_id, outing_room_ids) strictly inside valid_rooms."""
+    fallback_first = _resolve_safe_auto_fallback_room(valid_rooms)
+    safe_idx = max(0, int(char_idx))
+
+    # 1. Bedroom preference
+    bedroom_id = ""
+    if (
+        isinstance(bedroom_id_override, str)
+        and bedroom_id_override in valid_rooms
+        and not is_auto_schedule_excluded_room(valid_rooms[bedroom_id_override])
+    ):
+        bedroom_id = bedroom_id_override
+    else:
+        preferred_bed = default_routine.get("bedroom_room_id")
+        if isinstance(preferred_bed, str) and preferred_bed.strip() in valid_rooms:
+            pref_id = preferred_bed.strip()
+            if not is_auto_schedule_excluded_room(valid_rooms[pref_id]):
+                bedroom_id = pref_id
+
+    if not bedroom_id:
+        char_id = str(char_row.get("id") or "")
+        char_name = str(char_row.get("name") or "")
+        sort_order = int(char_row.get("sort_order") or 0)
+        for rid, info in valid_rooms.items():
+            if (
+                rid != "home_my_bedroom"
+                and not is_auto_schedule_excluded_room(info)
+                and char_name
+                and char_name in info["room_name"]
+                and "卧室" in info["room_name"]
+            ):
+                bedroom_id = rid
+                break
+        if not bedroom_id:
+            bedrooms = [
+                rid
+                for rid, info in valid_rooms.items()
+                if rid != "home_my_bedroom"
+                and _is_private_bedroom(info)
+                and not is_auto_schedule_excluded_room(info)
+            ]
+            if bedrooms:
+                if safe_idx > 0:
+                    bedroom_id = bedrooms[safe_idx % len(bedrooms)]
+                elif "char_b" in char_id and "home_char_b_bedroom" in valid_rooms:
+                    bedroom_id = "home_char_b_bedroom"
+                elif "char_a" in char_id and "home_char_a_bedroom" in valid_rooms:
+                    bedroom_id = "home_char_a_bedroom"
+                else:
+                    bedroom_id = bedrooms[max(0, sort_order) % len(bedrooms)]
+        if not bedroom_id:
+            bedroom_id = _resolve_safe_auto_fallback_room(valid_rooms, fallback_first)
+
+    living_id = _resolve_safe_auto_fallback_room(valid_rooms, fallback_first)
+    kitchen_id = (
+        "home_kitchen"
+        if ("home_kitchen" in valid_rooms and not is_auto_schedule_excluded_room(valid_rooms["home_kitchen"]))
+        else living_id
+    )
+
+    outing_ids: list[str] = []
+    favs = default_routine.get("favorite_rooms")
+    if isinstance(favs, list):
+        for rid in favs:
+            if not isinstance(rid, str) or rid not in valid_rooms:
+                continue
+            info = valid_rooms[rid]
+            if is_auto_schedule_excluded_room(info):
+                logger.info(
+                    "Excluded private/basement room from favorite_rooms auto-schedule pool: char=%s room_id=%s",
+                    char_row.get("id") or "",
+                    rid,
+                )
+                continue
+            if not _is_private_bedroom(info) and rid not in outing_ids:
+                outing_ids.append(rid)
+
+    available_pool = [
+        rid
+        for rid in _DEFAULT_OUTING_POOL
+        if rid in valid_rooms
+        and rid not in outing_ids
+        and not is_auto_schedule_excluded_room(valid_rooms[rid])
+    ]
+    # Also include any custom public rooms outside home (strictly excluding private/basement rooms)
+    for rid, info in valid_rooms.items():
+        if (
+            rid not in outing_ids
+            and rid not in available_pool
+            and not _is_private_bedroom(info)
+            and not is_auto_schedule_excluded_room(info)
+            and rid not in (living_id, kitchen_id, "home_bath")
+        ):
+            available_pool.append(rid)
+
+    if available_pool:
+        shift = (safe_idx * 3) % len(available_pool) if len(available_pool) >= 4 else (safe_idx % len(available_pool))
+        outing_ids.extend(available_pool[shift:] + available_pool[:shift])
+
+    if not outing_ids:
+        outing_ids = [living_id]
+
+    return bedroom_id, living_id, kitchen_id, outing_ids
+
+
+def _build_default_24h_slots(
+    char_row: dict[str, Any],
+    valid_rooms: dict[str, dict[str, Any]],
+    default_routine: dict[str, Any],
+    *,
+    char_idx: int = 0,
+    bedroom_id_override: str | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Build a complete, valid 0..23 default schedule supporting 0..23 night-owl hours & multi-char diversity."""
+    safe_idx = max(0, int(char_idx))
+    bedroom_id, living_id, kitchen_id, outing_ids = _choose_character_rooms(
+        char_row,
+        valid_rooms,
+        default_routine,
+        char_idx=safe_idx,
+        bedroom_id_override=bedroom_id_override,
+    )
+    bath_id = "home_bath" if "home_bath" in valid_rooms else bedroom_id
+    out_0 = outing_ids[0]
+    out_1 = outing_ids[1 % len(outing_ids)]
+    out_2 = outing_ids[2 % len(outing_ids)]
+
+    parsed_wake = _parse_optional_hour(default_routine.get("wake_hour"))
+    parsed_sleep = _parse_optional_hour(default_routine.get("sleep_hour"))
+    default_wake, default_sleep = _DEFAULT_WAKE_SLEEP_BY_IDX[safe_idx % len(_DEFAULT_WAKE_SLEEP_BY_IDX)]
+
+    if parsed_wake is not None and parsed_sleep is not None:
+        wake_hour, sleep_hour = parsed_wake, parsed_sleep
+    elif parsed_wake is not None:
+        wake_hour = parsed_wake
+        sleep_hour = (wake_hour + 15) % 24
+    elif parsed_sleep is not None:
+        sleep_hour = parsed_sleep
+        wake_hour = (sleep_hour + 9) % 24
+    else:
+        wake_hour, sleep_hour = default_wake, default_sleep
+
+    if wake_hour == sleep_hour:
+        sleep_hour = (wake_hour + 16) % 24
+
+    awake_hours = [
+        (wake_hour + offset) % 24
+        for offset in range(24)
+        if not _is_hour_in_sleep_window((wake_hour + offset) % 24, wake_hour, sleep_hour)
+    ]
+    awake_pos = {h: idx for idx, h in enumerate(awake_hours)}
+    n_awake = len(awake_hours)
+    stagger = safe_idx % 2
+
+    middle_0: list[tuple[str, str]] = [
+        (living_id, "在客厅整理桌面与规划今日安排"),
+        (out_0, "出门在常去的小角落喝点热饮发会儿呆"),
+        (out_0, "继续在窗边翻书或记录灵感"),
+        (kitchen_id, "回到厨房做顿简单合口的餐食"),
+        (bedroom_id, "回自己房间听轻音乐小坐片刻"),
+        (out_1, "去安静的地方逛逛挑本喜欢的书"),
+        (out_1, "慢慢翻阅手边的读物消磨午后"),
+        (out_2, "到户外散步吹吹风透气放松"),
+        (living_id, "回到客厅整理随身物品歇歇脚"),
+        (kitchen_id, "在厨房准备晚饭与热汤"),
+        (living_id, "在客厅看片、闲聊或做点小手工"),
+        (bedroom_id, "回自己房间整理小物与写点随笔"),
+    ]
+    middle_1: list[tuple[str, str]] = [
+        (out_0, "出门到喜欢的角落点杯饮品看街景"),
+        (out_0, "在轻松氛围里画草图或刷刷资讯"),
+        (out_1, "换个地方逛逛感受小镇的慢节奏"),
+        (kitchen_id, "在厨房慢悠悠做顿合胃口的饭"),
+        (living_id, "在客厅窝着听歌放松一会儿"),
+        (out_1, "出门采风散心寻找新鲜灵感"),
+        (out_2, "在林荫或露台慢步吹风放空"),
+        (out_2, "顺路多走一会儿欣赏沿途风景"),
+        (living_id, "回到客厅喝水歇脚翻翻杂志"),
+        (kitchen_id, "在厨房煮点热食或温饮"),
+        (living_id, "在客厅追剧或玩会儿轻松小游戏"),
+    ]
+
+    base: dict[int, dict[str, Any]] = {}
+    for h in range(24):
+        if _is_hour_in_sleep_window(h, wake_hour, sleep_hour):
+            room_id, activity = bedroom_id, "在卧室安静睡觉"
+        else:
+            pos = awake_pos[h]
+            if pos == n_awake - 1:
+                room_id, activity = bedroom_id, "在卧室看一会儿书听轻音乐放松"
+            elif stagger == 0:
+                if pos == 0:
+                    room_id, activity = bath_id, "起床洗漱整理仪容"
+                elif pos == 1:
+                    meal_label = "准备并享用早午餐" if wake_hour >= 10 else "准备并享用简单早餐"
+                    room_id, activity = kitchen_id, meal_label
+                elif n_awake >= 4 and pos == n_awake - 2:
+                    room_id, activity = bath_id, "洗个热水澡舒缓身心"
+                else:
+                    room_id, activity = middle_0[(pos - 2) % len(middle_0)]
+            else:
+                if pos == 0:
+                    room_id, activity = bedroom_id, "醒来伸个懒腰整理床铺与房间"
+                elif pos == 1:
+                    room_id, activity = bath_id, "洗漱换衣整理仪容"
+                elif pos == 2:
+                    meal_label = "煮茶准备一顿舒服的早午餐" if wake_hour >= 10 else "煮茶准备一顿舒服的早餐"
+                    room_id, activity = kitchen_id, meal_label
+                elif n_awake >= 5 and pos == n_awake - 3:
+                    room_id, activity = bedroom_id, "回自己房间听音乐整理随身小物"
+                elif n_awake >= 4 and pos == n_awake - 2:
+                    room_id, activity = bath_id, "洗个热水澡卸下疲惫"
+                else:
+                    room_id, activity = middle_1[(pos - 3) % len(middle_1)]
+
+            # Keep awake late-night hours (00:00..05:00) indoors instead of closed outdoor/commercial venues
+            if 0 <= h <= 5 and valid_rooms.get(room_id, {}).get("place_id") != "home":
+                if stagger == 0:
+                    room_id, activity = bedroom_id, "深夜在自己房间听歌看剧或画草图"
+                else:
+                    room_id, activity = living_id, "深夜在客厅安静看片刷手机放空"
+
+        base[h] = {
+            "hour": h,
+            "room_id": room_id,
+            "activity": activity,
+            "detail_note": "",
+            "companion_with": [],
+        }
+
+    # Merge explicit slot definitions from default_routine_json if provided (strictly blocking private/basement rooms)
+    def _resolve_custom_slot_room(raw_rid: str, hour_val: int) -> str:
+        if raw_rid in valid_rooms:
+            if is_auto_schedule_excluded_room(valid_rooms[raw_rid]):
+                logger.info(
+                    "default_routine_json auto-schedule blocked private/basement room_id=%r "
+                    "for char=%s hour=%d; normalizing to %s",
+                    raw_rid,
+                    char_row.get("id") or "",
+                    hour_val,
+                    living_id,
+                )
+                return living_id
+            return raw_rid
+        if raw_rid and is_auto_schedule_excluded_room(raw_rid):
+            logger.info(
+                "default_routine_json auto-schedule blocked private/basement room_id=%r "
+                "for char=%s hour=%d; normalizing to %s",
+                raw_rid,
+                char_row.get("id") or "",
+                hour_val,
+                living_id,
+            )
+            return living_id
+        return base[hour_val]["room_id"]
+
+    custom_slots = default_routine.get("slots") or default_routine.get("hours")
+    if isinstance(custom_slots, dict):
+        for k, val in custom_slots.items():
+            try:
+                h = int(k)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= h <= 23 and isinstance(val, dict):
+                rid = str(val.get("room_id") or "").strip()
+                act = str(val.get("activity") or "").strip()
+                base[h] = {
+                    "hour": h,
+                    "room_id": _resolve_custom_slot_room(rid, h),
+                    "activity": act or base[h]["activity"],
+                    "detail_note": str(val.get("detail_note") or ""),
+                    "companion_with": [str(x) for x in _parse_json_list(val.get("companion_with"))],
+                }
+    elif isinstance(custom_slots, list):
+        for val in custom_slots:
+            if not isinstance(val, dict) or "hour" not in val:
+                continue
+            try:
+                h = int(val["hour"])
+            except (TypeError, ValueError):
+                continue
+            if 0 <= h <= 23:
+                rid = str(val.get("room_id") or "").strip()
+                act = str(val.get("activity") or "").strip()
+                base[h] = {
+                    "hour": h,
+                    "room_id": _resolve_custom_slot_room(rid, h),
+                    "activity": act or base[h]["activity"],
+                    "detail_note": str(val.get("detail_note") or ""),
+                    "companion_with": [str(x) for x in _parse_json_list(val.get("companion_with"))],
+                }
+
+    return base
+
+
+# ---------------------------------------------------------------------------
+# ScheduleService
+# ---------------------------------------------------------------------------
+
+
+class ScheduleService:
+    """24-hour + on-demand 15-minute dynamic schedule planner, interactive revisor, and prompt context builder."""
+
+    get_active_slot_for_time = staticmethod(get_active_slot_for_time)
+    sync_character_state_from_slot = staticmethod(sync_character_state_from_slot)
+    infer_sleep_state = staticmethod(infer_sleep_state)
+    is_sleep_slot = staticmethod(is_sleep_slot)
+    is_auto_schedule_excluded_room = staticmethod(is_auto_schedule_excluded_room)
+    serialize_slot_row = staticmethod(serialize_slot_row)
+
+    def __init__(
+        self,
+        db: Database,
+        settings: Settings,
+        llm_client: Any,
+        ws_hub: Any = None,
+        calendar_fn: Any = None,
+        state_service: Any = None,
+        wardrobe_service: Any = None,
+        transient_retry_backoff_seconds: float = DEFAULT_TRANSIENT_RETRY_BACKOFF_SECONDS,
+        transit_service: Any = None,
+        rest_gate: Any = None,
+        on_character_woke_up: Any = None,
+    ) -> None:
+        self.db = db
+        self.settings = settings
+        self.llm_client = llm_client
+        self.ws_hub = ws_hub
+        self.calendar_fn = calendar_fn
+        self.state_service = state_service
+        self.wardrobe_service = wardrobe_service
+        self.transient_retry_backoff_seconds = max(0.0, float(transient_retry_backoff_seconds))
+        self.transit_service = transit_service
+        self.rest_gate = rest_gate
+        self.on_character_woke_up = on_character_woke_up
+
+    def set_wakeup_callback(self, callback: Any) -> None:
+        """Register an async/sync wakeup handler (typically BackgroundLifeScheduler.handle_external_wakeup)."""
+        self.on_character_woke_up = callback
+
+    async def _collect_real_wakeup_payload(
+        self,
+        *,
+        character_id: str,
+        character_name: str,
+        sleep_state: str,
+    ) -> dict[str, Any]:
+        """Build a real character.woke_up WS payload from rest_gate (without hardcoding unread_count=0)."""
+        unread_items: list[dict[str, Any]] = []
+        unread_rooms: list[str] = []
+        unread_count = 0
+
+        if self.rest_gate is not None:
+            collect_by_room = getattr(self.rest_gate, "collect_wakeup_unread_by_room", None)
+            collect_legacy = getattr(self.rest_gate, "collect_wakeup_unread", None)
+            if callable(collect_by_room):
+                try:
+                    by_room = collect_by_room(character_id)
+                    if inspect.isawaitable(by_room):
+                        by_room = await by_room
+                    if isinstance(by_room, dict):
+                        unread_rooms = [rk for rk, msgs in by_room.items() if msgs]
+                        unread_items = [
+                            m
+                            for rk in unread_rooms
+                            for m in (by_room.get(rk) or [])
+                        ]
+                        unread_items.sort(key=lambda m: int(m.get("seq", 0)) if isinstance(m, dict) else 0)
+                        unread_count = len(unread_items)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "schedule_service rest_gate.collect_wakeup_unread_by_room(%s) failed: %s",
+                        character_id,
+                        exc,
+                    )
+            elif callable(collect_legacy):
+                try:
+                    unread = collect_legacy(character_id)
+                    if inspect.isawaitable(unread):
+                        unread = await unread
+                    if isinstance(unread, list):
+                        unread_items = unread
+                        unread_count = len(unread)
+                    elif isinstance(unread, dict):
+                        unread_items = list(unread.get("messages") or [])
+                        unread_count = int(unread.get("unread_count", len(unread_items)))
+                    seen_rooms: list[str] = []
+                    for item in unread_items:
+                        if isinstance(item, dict):
+                            rk = str(item.get("room_key") or "")
+                            if rk.startswith("phone:") and rk not in seen_rooms:
+                                seen_rooms.append(rk)
+                    unread_rooms = seen_rooms
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "schedule_service rest_gate.collect_wakeup_unread(%s) failed: %s",
+                        character_id,
+                        exc,
+                    )
+
+        return {
+            "character_id": character_id,
+            "character_name": character_name,
+            "sleep_state": sleep_state,
+            "unread_count": unread_count,
+            "unread_rooms": unread_rooms,
+            "unread_messages": unread_items,
+            "catching_up": False,
+        }
+
+    async def _emit_character_woke_up(
+        self,
+        *,
+        character_id: str,
+        character_name: str,
+        sync_diff: dict[str, Any] | None = None,
+        source: str = "schedule",
+    ) -> dict[str, Any]:
+        """Delegate wakeup broadcast & catchup to BackgroundLifeScheduler when wired, else broadcast with real unread."""
+        sleep_state = str((sync_diff or {}).get("new_sleep_state") or "awake")
+        if callable(self.on_character_woke_up):
+            try:
+                res = self.on_character_woke_up(
+                    character_id=character_id,
+                    character_name=character_name,
+                    sleep_state=sleep_state,
+                    source=source,
+                )
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, dict):
+                    return res
+                return {
+                    "character_id": character_id,
+                    "character_name": character_name,
+                    "sleep_state": sleep_state,
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "schedule_service on_character_woke_up(%s, source=%s) failed; falling back to direct WS broadcast: %s",
+                    character_id,
+                    source,
+                    exc,
+                )
+
+        payload = await self._collect_real_wakeup_payload(
+            character_id=character_id,
+            character_name=character_name,
+            sleep_state=sleep_state,
+        )
+        await self._broadcast("character.woke_up", payload)
+        return payload
+
+    def _is_walk_enabled(self) -> bool:
+        return bool(self.transit_service is not None and self.transit_service.is_enabled())
+
+    async def _dispatch_sync_move_or_walk(
+        self,
+        character_id: str,
+        sync_diff: dict[str, Any] | None,
+        *,
+        source: str,
+        on_arrived: Any = None,
+        moved_event: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Start a smooth walking transit for deferred room moves, or broadcast immediate character.moved."""
+        if not sync_diff:
+            return None
+
+        old_room_id = sync_diff.get("old_room_id")
+        new_room_id = sync_diff.get("new_room_id")
+        target_activity = str(sync_diff.get("new_activity_text") or "")
+        target_sleep_state = str(sync_diff.get("new_sleep_state") or "awake")
+        target_activity_basis = str(sync_diff.get("activity_basis") or "planned")
+        walk_enabled = self._is_walk_enabled()
+
+        if sync_diff.get("deferred_walk") and walk_enabled and old_room_id and new_room_id:
+            active_transit = self.transit_service.get_transit(character_id)
+            if active_transit is not None and active_transit.get("to_room_id") == new_room_id:
+                logger.info(
+                    "schedule_service reusing active walk (anti-reentry): char=%s to=%s walk_id=%s source=%s",
+                    character_id,
+                    new_room_id,
+                    active_transit.get("walk_id"),
+                    source,
+                )
+            transit_payload = await self.transit_service.start_walk(
+                character_id,
+                str(old_room_id),
+                str(new_room_id),
+                target_activity=target_activity,
+                target_sleep_state=target_sleep_state,
+                target_activity_basis=target_activity_basis,
+                source=source,
+                on_arrived=on_arrived,
+            )
+            if transit_payload is not None:
+                return transit_payload
+
+            # Safety fallback: if start_walk declined (e.g. invalid room geo or disabled mid-flight),
+            # commit the deferred room update synchronously so character_states is never left stale.
+            logger.warning(
+                "schedule_service start_walk returned None for deferred walk; falling back to immediate move: "
+                "char=%s %s->%s source=%s",
+                character_id,
+                old_room_id,
+                new_room_id,
+                source,
+            )
+            fallback_ts = utc_now_iso()
+            async with self.db.write_transaction() as conn:
+                await conn.execute(
+                    """
+                    UPDATE character_states
+                    SET room_id = ?, activity_text = ?, activity_basis = ?, sleep_state = ?, updated_at = ?
+                    WHERE character_id = ?
+                    """,
+                    (new_room_id, target_activity, target_activity_basis, target_sleep_state, fallback_ts, character_id),
+                )
+        elif self.transit_service is not None:
+            active_transit = self.transit_service.get_transit(character_id)
+            if active_transit is not None:
+                if (
+                    source != "daily_regen"
+                    and walk_enabled
+                    and not sync_diff.get("room_changed")
+                    and new_room_id
+                    and active_transit.get("to_room_id") != new_room_id
+                ):
+                    logger.info(
+                        "schedule_service rerouting active walk back to origin room: char=%s prev_to=%s new_to=%s source=%s",
+                        character_id,
+                        active_transit.get("to_room_id"),
+                        new_room_id,
+                        source,
+                    )
+                    rerouted = await self.transit_service.start_walk(
+                        character_id,
+                        str(active_transit.get("to_room_id") or ""),
+                        str(new_room_id),
+                        target_activity=target_activity,
+                        target_sleep_state=target_sleep_state,
+                        target_activity_basis=target_activity_basis,
+                        source=source,
+                        on_arrived=on_arrived,
+                    )
+                    if rerouted is not None:
+                        return rerouted
+                logger.info(
+                    "schedule_service cancelling stale active walk before immediate state placement: "
+                    "char=%s prev_to=%s new_to=%s source=%s",
+                    character_id,
+                    active_transit.get("to_room_id"),
+                    new_room_id,
+                    source,
+                )
+                await self.transit_service.cancel_walk(character_id)
+
+        if sync_diff.get("room_changed") and new_room_id:
+            evt = moved_event
+            if evt is None:
+                valid_rooms = await self._load_valid_rooms()
+                char_row = await self.db.fetchone("SELECT name FROM characters WHERE id = ?", (character_id,))
+                char_name = str(char_row["name"]) if char_row is not None else character_id
+                evt = self._build_moved_event(
+                    character_id=character_id,
+                    character_name=char_name,
+                    diff=sync_diff,
+                    valid_rooms=valid_rooms,
+                    activity_text=target_activity,
+                    reason=source,
+                )
+            if evt is not None:
+                await self._broadcast("character.moved", evt)
+                if on_arrived is not None:
+                    res = on_arrived(evt)
+                    if inspect.isawaitable(res):
+                        await res
+        return None
+
+    # ---- Shared helpers ----
+
+    async def _get_timezone(self) -> ZoneInfo:
+        tz_name = await self.db.get_config("system_timezone", self.settings.system_timezone)
+        if not isinstance(tz_name, str) or not tz_name.strip():
+            tz_name = self.settings.system_timezone or "Asia/Shanghai"
+        try:
+            return ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            logger.warning("Invalid system_timezone %r, falling back to Asia/Shanghai", tz_name)
+            return ZoneInfo("Asia/Shanghai")
+
+    async def _load_valid_rooms(self) -> dict[str, dict[str, Any]]:
+        rows = await self.db.fetchall(
+            """
+            SELECT r.id, r.place_id, r.floor_id, r.name AS room_name, r.description AS room_desc,
+                   p.name AS place_name, p.category
+            FROM rooms r
+            JOIN town_places p ON p.id = r.place_id
+            WHERE r.enabled = 1 AND p.enabled = 1
+            ORDER BY p.sort_order ASC, r.sort_order ASC, r.id ASC
+            """
+        )
+        return {
+            str(r["id"]): {
+                "id": str(r["id"]),
+                "place_id": str(r["place_id"]),
+                "floor_id": str(r["floor_id"] or "1f").strip().lower(),
+                "room_name": str(r["room_name"]),
+                "room_desc": str(r["room_desc"] or ""),
+                "place_name": str(r["place_name"]),
+                "category": str(r["category"] or ""),
+            }
+            for r in rows
+        }
+
+    async def _get_character(self, character_id: str) -> dict[str, Any]:
+        row = await self.db.fetchone("SELECT * FROM characters WHERE id = ?", (character_id,))
+        if row is None:
+            raise AppError(
+                "ERR_CHARACTER_NOT_FOUND",
+                f"角色 '{character_id}' 不存在",
+                status_code=404,
+                detail={"character_id": character_id},
+            )
+        return dict(row)
+
+    async def _broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self.ws_hub is None:
+            return
+        broadcast_fn = getattr(self.ws_hub, "broadcast", None)
+        if not callable(broadcast_fn):
+            return
+        try:
+            res = broadcast_fn(event_type, payload)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.warning("ws_hub.broadcast(%s) failed: %s", event_type, exc)
+
+    async def _resolve_calendar_context(self, target_dt: datetime) -> dict[str, Any]:
+        """Use injected calendar_fn if available, otherwise fall back to lightweight local calendar."""
+        fallback = {
+            "date": target_dt.strftime("%Y-%m-%d"),
+            "weekday": _WEEKDAY_CN[target_dt.weekday()],
+            "is_weekend": target_dt.weekday() >= 5,
+            "day_type": "周末" if target_dt.weekday() >= 5 else "工作日",
+            "season": _season_for_month(target_dt.month),
+            "summary": f"{target_dt.strftime('%Y-%m-%d')} {_WEEKDAY_CN[target_dt.weekday()]} "
+            f"{'周末' if target_dt.weekday() >= 5 else '工作日'} · {_season_for_month(target_dt.month)}",
+        }
+        if self.calendar_fn is None:
+            return fallback
+
+        try:
+            fn = self.calendar_fn
+            if not callable(fn):
+                for attr in ("get_context", "build_context", "get_calendar_context", "build_calendar_context"):
+                    cand = getattr(fn, attr, None)
+                    if callable(cand):
+                        fn = cand
+                        break
+            if not callable(fn):
+                return fallback
+
+            try:
+                res = fn(target_dt)
+            except TypeError:
+                res = fn(target_dt.date())
+            if inspect.isawaitable(res):
+                res = await res
+            if isinstance(res, dict):
+                merged = dict(fallback)
+                merged.update(res)
+                if not merged.get("summary"):
+                    merged["summary"] = fallback["summary"]
+                return merged
+            if isinstance(res, str) and res.strip():
+                fallback["summary"] = res.strip()
+                return fallback
+        except Exception as exc:
+            logger.warning("calendar_fn failed, using local fallback: %s", exc)
+        return fallback
+
+    async def _read_config_dict_in_conn(self, conn: Any, key: str) -> dict[str, Any]:
+        async with conn.execute("SELECT value_json FROM system_config WHERE key = ?", (key,)) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return {}
+        return _parse_json_dict(row["value_json"])
+
+    async def _write_config_dict_in_conn(
+        self, conn: Any, key: str, value: dict[str, Any], now_iso: str, max_entries: int = 60
+    ) -> None:
+        trimmed = dict(list(value.items())[-max_entries:]) if len(value) > max_entries else value
+        await conn.execute(
+            """
+            INSERT INTO system_config (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            """,
+            (key, json.dumps(trimmed, ensure_ascii=False), now_iso),
+        )
+
+    @staticmethod
+    def _build_moved_event(
+        *,
+        character_id: str,
+        character_name: str,
+        diff: dict[str, Any],
+        valid_rooms: dict[str, dict[str, Any]],
+        activity_text: str,
+        reason: str,
+    ) -> dict[str, Any] | None:
+        new_room_id = diff.get("new_room_id")
+        if not diff.get("room_changed") or not new_room_id or new_room_id not in valid_rooms:
+            return None
+        room_info = valid_rooms[new_room_id]
+        return {
+            "character_id": character_id,
+            "character_name": character_name,
+            "from_room_id": diff.get("old_room_id"),
+            "to_room_id": new_room_id,
+            "to_place_id": room_info["place_id"],
+            "to_place_name": room_info["place_name"],
+            "to_room_name": room_info["room_name"],
+            "activity_text": activity_text,
+            "reason": reason,
+        }
+
+    @staticmethod
+    def _build_changed_slot_item(
+        slot: dict[str, Any],
+        valid_rooms: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        h = int(slot["hour"])
+        sm = int(slot.get("start_minute") or 0)
+        dm = int(slot.get("duration_minutes") or 60)
+        rid = slot.get("room_id")
+        room_meta = (valid_rooms or {}).get(str(rid or "")) or {}
+        room_name = str(slot.get("room_name") or room_meta.get("room_name") or "")
+        place_name = str(slot.get("place_name") or room_meta.get("place_name") or "")
+        return {
+            "slot_id": int(slot["id"]) if slot.get("id") is not None else None,
+            "hour": h,
+            "start_minute": sm,
+            "duration_minutes": dm,
+            "time_label": str(slot.get("time_label") or format_slot_time_label(h, sm, dm)),
+            "room_id": rid,
+            "room_name": room_name,
+            "place_name": place_name,
+            "activity": str(slot.get("activity") or ""),
+        }
+
+    @staticmethod
+    def _segment_snapshot(seg: dict[str, Any]) -> dict[str, Any]:
+        sm = int(seg.get("start_minute") or 0)
+        dm = int(seg.get("duration_minutes") or 60)
+        raw_comp = seg.get("companion_with_json")
+        if raw_comp is None:
+            raw_comp = seg.get("companion_with", [])
+        return {
+            "start_minute": sm,
+            "duration_minutes": dm,
+            "room_id": seg.get("room_id"),
+            "activity": str(seg.get("activity") or ""),
+            "detail_note": str(seg.get("detail_note") or ""),
+            "companion_with": [str(x) for x in _parse_json_list(raw_comp)],
+            "status": str(seg.get("status") or "planned"),
+            "execution_receipt": seg.get("execution_receipt"),
+            "source": str(seg.get("source") or "daily_gen"),
+            "locked_by_user": bool(seg.get("locked_by_user", False)),
+        }
+
+    async def _persist_hour_segments(
+        self,
+        conn: Any,
+        character_id: str,
+        local_date: str,
+        hour: int,
+        segments: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Validate [0, 60) partition invariant and atomically persist an hour's segments inside conn."""
+        _assert_valid_hour_partition(segments)
+        kept_ids = [int(seg["id"]) for seg in segments if seg.get("id") is not None]
+        if kept_ids:
+            placeholders = ",".join("?" for _ in kept_ids)
+            await conn.execute(
+                f"""
+                DELETE FROM schedule_slots
+                WHERE character_id = ? AND local_date = ? AND hour = ?
+                  AND id NOT IN ({placeholders})
+                """,
+                (character_id, local_date, int(hour), *kept_ids),
+            )
+        else:
+            await conn.execute(
+                "DELETE FROM schedule_slots WHERE character_id = ? AND local_date = ? AND hour = ?",
+                (character_id, local_date, int(hour)),
+            )
+
+        # Update kept rows first (each stays within its original disjoint interval so start_minute cannot collide)
+        for seg in segments:
+            if seg.get("id") is not None:
+                await conn.execute(
+                    """
+                    UPDATE schedule_slots
+                    SET start_minute = ?, duration_minutes = ?, room_id = ?, activity = ?,
+                        detail_note = ?, companion_with_json = ?, status = ?, execution_receipt = ?,
+                        source = ?, locked_by_user = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        int(seg["start_minute"]),
+                        int(seg["duration_minutes"]),
+                        seg["room_id"],
+                        seg["activity"],
+                        seg["detail_note"],
+                        seg["companion_with_json"],
+                        seg["status"],
+                        seg["execution_receipt"],
+                        seg["source"],
+                        int(seg["locked_by_user"]),
+                        seg["updated_at"],
+                        int(seg["id"]),
+                    ),
+                )
+
+        # Insert newly created segments
+        for seg in segments:
+            if seg.get("id") is None:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO schedule_slots (
+                      character_id, local_date, hour, start_minute, duration_minutes,
+                      room_id, activity, detail_note, companion_with_json,
+                      status, execution_receipt, source, locked_by_user, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        character_id,
+                        local_date,
+                        int(hour),
+                        int(seg["start_minute"]),
+                        int(seg["duration_minutes"]),
+                        seg["room_id"],
+                        seg["activity"],
+                        seg["detail_note"],
+                        seg["companion_with_json"],
+                        seg["status"],
+                        seg["execution_receipt"],
+                        seg["source"],
+                        int(seg["locked_by_user"]),
+                        seg["updated_at"],
+                    ),
+                )
+                seg["id"] = int(cur.lastrowid or 0)
+
+        return segments
+
+    async def upsert_hour_segment(
+        self,
+        conn: Any,
+        character_id: str,
+        local_date: str,
+        hour: int,
+        start_minute: int,
+        duration_minutes: int,
+        fields: dict[str, Any],
+        *,
+        respect_locked: bool = True,
+        now_iso: str | None = None,
+        fallback_fields: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically write [start_minute, start_minute + duration_minutes) inside an hour while
+        strictly maintaining the [0, 60) seamless non-overlapping partition invariant and user lock guards.
+        """
+        h = int(hour)
+        if not (0 <= h <= 23):
+            raise AppError("ERR_INVALID_HOUR", f"非法小时: {h}（需 0..23）", status_code=400)
+        sm = int(start_minute)
+        dm = int(duration_minutes)
+        if sm not in VALID_START_MINUTES:
+            raise AppError("ERR_INVALID_SLOT_MINUTE", f"非法起始分钟: {sm}（仅允许 0/15/30/45）", status_code=400)
+        if dm not in VALID_DURATION_MINUTES or (sm + dm) > 60:
+            raise AppError(
+                "ERR_INVALID_SLOT_DURATION",
+                f"非法时段长度: start_minute={sm}, duration_minutes={dm}（总和不可超过 60）",
+                status_code=400,
+            )
+
+        ts = now_iso or utc_now_iso()
+        target_q_start = sm // 15
+        target_q_end = (sm + dm) // 15
+        target_quarters = list(range(target_q_start, target_q_end))
+
+        def _normalize_fields(src: dict[str, Any], default_status: str = "planned", default_source: str = "daily_gen") -> dict[str, Any]:
+            if "companion_with_json" in src and src["companion_with_json"] is not None:
+                comp_json = (
+                    src["companion_with_json"]
+                    if isinstance(src["companion_with_json"], str)
+                    else json.dumps([str(x) for x in _parse_json_list(src["companion_with_json"])], ensure_ascii=False)
+                )
+            elif "companion_with" in src and src["companion_with"] is not None:
+                comp_json = json.dumps([str(x) for x in _parse_json_list(src["companion_with"])], ensure_ascii=False)
+            else:
+                comp_json = "[]"
+            return {
+                "room_id": src.get("room_id"),
+                "activity": str(src.get("activity") or ""),
+                "detail_note": str(src.get("detail_note") or ""),
+                "companion_with_json": comp_json,
+                "status": str(src.get("status") or default_status),
+                "execution_receipt": src.get("execution_receipt"),
+                "source": str(src.get("source") or default_source),
+                "locked_by_user": 1 if bool(src.get("locked_by_user", False)) else 0,
+                "updated_at": str(src.get("updated_at") or ts),
+            }
+
+        new_payload = _normalize_fields(fields)
+
+        existing_rows = await _conn_fetchall(
+            conn,
+            """
+            SELECT * FROM schedule_slots
+            WHERE character_id = ? AND local_date = ? AND hour = ?
+            ORDER BY start_minute ASC, id ASC
+            """,
+            (character_id, local_date, h),
+        )
+        existing_segs: list[dict[str, Any]] = []
+        for r in existing_rows:
+            existing_segs.append(
+                {
+                    "id": int(r["id"]),
+                    "character_id": str(r["character_id"]),
+                    "local_date": str(r["local_date"]),
+                    "hour": int(r["hour"]),
+                    "start_minute": int(r["start_minute"] or 0),
+                    "duration_minutes": int(r["duration_minutes"] or 60),
+                    "room_id": r["room_id"],
+                    "activity": str(r["activity"]),
+                    "detail_note": str(r["detail_note"] or ""),
+                    "companion_with_json": str(r["companion_with_json"] or "[]"),
+                    "status": str(r["status"] or "planned"),
+                    "execution_receipt": r["execution_receipt"],
+                    "source": str(r["source"] or "daily_gen"),
+                    "locked_by_user": int(r["locked_by_user"] or 0),
+                    "updated_at": str(r["updated_at"] or ts),
+                }
+            )
+
+        # Map the 4 quarter-hour slots [0,15), [15,30), [30,45), [45,60)
+        quarter_tags: list[tuple[str, int]] = []
+        locked_quarters: list[int] = []
+        writable_quarters: list[int] = []
+        before_indices: set[int] = set()
+        filler_payload: dict[str, Any] | None = None
+
+        if not existing_segs:
+            if fallback_fields is not None:
+                filler_payload = _normalize_fields(fallback_fields, default_status="planned", default_source="daily_gen")
+            else:
+                filler_payload = {
+                    **new_payload,
+                    "status": "planned",
+                    "execution_receipt": None,
+                    "locked_by_user": 0,
+                }
+            if sm > 0 or (sm + dm) < 60:
+                logger.info(
+                    "upsert_hour_segment filling empty hour around partial sub-slot: char=%s date=%s hour=%d target=%02d..%02d",
+                    character_id,
+                    local_date,
+                    h,
+                    sm,
+                    sm + dm,
+                )
+            for q in range(4):
+                if q in target_quarters:
+                    quarter_tags.append(("NEW", 0))
+                    writable_quarters.append(q)
+                else:
+                    quarter_tags.append(("FILL", 0))
+        else:
+            existing_owner: list[int | None] = [None, None, None, None]
+            for idx, seg in enumerate(existing_segs):
+                qs = max(0, min(3, int(seg["start_minute"]) // 15))
+                qe = max(qs + 1, min(4, (int(seg["start_minute"]) + int(seg["duration_minutes"])) // 15))
+                for q in range(qs, qe):
+                    existing_owner[q] = idx
+
+            if any(o is None for o in existing_owner):
+                logger.warning(
+                    "upsert_hour_segment repairing incomplete hour partition: char=%s date=%s hour=%d owners=%s",
+                    character_id,
+                    local_date,
+                    h,
+                    existing_owner,
+                )
+                for q in range(4):
+                    if existing_owner[q] is None:
+                        existing_owner[q] = 0
+
+            for q in range(4):
+                owner_idx = int(existing_owner[q])  # type: ignore[arg-type]
+                if q in target_quarters:
+                    if respect_locked and int(existing_segs[owner_idx]["locked_by_user"]) == 1:
+                        quarter_tags.append(("OLD", owner_idx))
+                        locked_quarters.append(q)
+                    else:
+                        quarter_tags.append(("NEW", 0))
+                        writable_quarters.append(q)
+                        before_indices.add(owner_idx)
+                else:
+                    quarter_tags.append(("OLD", owner_idx))
+
+            if not writable_quarters:
+                logger.info(
+                    "upsert_hour_segment skipped (fully locked): char=%s date=%s hour=%d target=%02d..%02d",
+                    character_id,
+                    local_date,
+                    h,
+                    sm,
+                    sm + dm,
+                )
+                return {
+                    "written": False,
+                    "skipped_reason": "locked_by_user",
+                    "clipped_by_lock": False,
+                    "written_segments": [],
+                    "segments": existing_segs,
+                    "before_segments": [existing_segs[i] for i in sorted(before_indices)],
+                }
+
+            if locked_quarters:
+                logger.info(
+                    "upsert_hour_segment clipped around locked quarters: char=%s date=%s hour=%d target=%02d..%02d locked=%s writable=%s",
+                    character_id,
+                    local_date,
+                    h,
+                    sm,
+                    sm + dm,
+                    [q * 15 for q in locked_quarters],
+                    [q * 15 for q in writable_quarters],
+                )
+
+        # Coalesce consecutive quarters with identical owner tag into contiguous segments
+        runs: list[tuple[str, int, int, int]] = []  # (kind, idx, start_min, dur_min)
+        q = 0
+        while q < 4:
+            kind, idx = quarter_tags[q]
+            end_q = q + 1
+            while end_q < 4 and quarter_tags[end_q] == (kind, idx):
+                end_q += 1
+            runs.append((kind, idx, q * 15, (end_q - q) * 15))
+            q = end_q
+
+        # Assign preserved IDs cleanly:
+        # 1) Each surviving OLD segment claims its original id once (on its first surviving run).
+        # 2) Any NEW run starting at an unclaimed existing row's original start_minute reuses that id.
+        claimed_ids: set[int] = set()
+        old_id_by_start: dict[int, int] = {
+            int(seg["start_minute"]): int(seg["id"]) for seg in existing_segs
+        }
+        result_segments: list[dict[str, Any]] = []
+        written_flags: list[bool] = []
+
+        # First pass: determine which OLD ids are claimed by surviving OLD runs
+        for kind, idx, _rsm, _rdm in runs:
+            if kind == "OLD":
+                claimed_ids.add(int(existing_segs[idx]["id"]))
+
+        used_ids: set[int] = set()
+        for kind, idx, rsm, rdm in runs:
+            if kind == "OLD":
+                orig = existing_segs[idx]
+                orig_id = int(orig["id"])
+                seg_id: int | None = orig_id if orig_id not in used_ids else None
+                if seg_id is not None:
+                    used_ids.add(seg_id)
+                result_segments.append(
+                    {
+                        "id": seg_id,
+                        "character_id": character_id,
+                        "local_date": local_date,
+                        "hour": h,
+                        "start_minute": rsm,
+                        "duration_minutes": rdm,
+                        "room_id": orig["room_id"],
+                        "activity": orig["activity"],
+                        "detail_note": orig["detail_note"],
+                        "companion_with_json": orig["companion_with_json"],
+                        "status": orig["status"],
+                        "execution_receipt": orig["execution_receipt"],
+                        "source": orig["source"],
+                        "locked_by_user": orig["locked_by_user"],
+                        "updated_at": ts if (rsm != orig["start_minute"] or rdm != orig["duration_minutes"]) else orig["updated_at"],
+                    }
+                )
+                written_flags.append(False)
+            elif kind == "NEW":
+                reuse_id = old_id_by_start.get(rsm)
+                if reuse_id is not None and reuse_id not in claimed_ids and reuse_id not in used_ids:
+                    seg_id = reuse_id
+                    used_ids.add(reuse_id)
+                else:
+                    seg_id = None
+                result_segments.append(
+                    {
+                        "id": seg_id,
+                        "character_id": character_id,
+                        "local_date": local_date,
+                        "hour": h,
+                        "start_minute": rsm,
+                        "duration_minutes": rdm,
+                        **new_payload,
+                        "updated_at": ts,
+                    }
+                )
+                written_flags.append(True)
+            else:  # FILL
+                assert filler_payload is not None
+                result_segments.append(
+                    {
+                        "id": None,
+                        "character_id": character_id,
+                        "local_date": local_date,
+                        "hour": h,
+                        "start_minute": rsm,
+                        "duration_minutes": rdm,
+                        **filler_payload,
+                        "updated_at": ts,
+                    }
+                )
+                written_flags.append(False)
+
+        await self._persist_hour_segments(conn, character_id, local_date, h, result_segments)
+
+        written_segments = [seg for seg, is_w in zip(result_segments, written_flags) if is_w]
+        before_segments = [existing_segs[i] for i in sorted(before_indices)]
+        return {
+            "written": True,
+            "skipped_reason": None,
+            "clipped_by_lock": bool(locked_quarters),
+            "written_segments": written_segments,
+            "segments": result_segments,
+            "before_segments": before_segments,
+        }
+
+    # ---- 1. Daily 24h Schedule Generation ----
+
+    def _parse_planner_payload(
+        self,
+        raw_content: str,
+        *,
+        valid_rooms: dict[str, dict[str, Any]],
+        default_slots: dict[int, dict[str, Any]],
+        character_id: str,
+        target_date: str,
+        existing_weather: str,
+    ) -> tuple[dict[int, dict[str, Any]], list[int], str, str, str | None]:
+        """Parse and validate schedule_planner JSON response into complete 0..23 slots."""
+        payload = _extract_json_object(raw_content)
+
+        town_weather = existing_weather
+        raw_weather = payload.get("town_weather")
+        if isinstance(raw_weather, str) and raw_weather.strip():
+            town_weather = _truncate_clean(raw_weather, 10)
+
+        daily_outfit = ""
+        raw_outfit = payload.get("daily_outfit")
+        if isinstance(raw_outfit, str) and raw_outfit.strip():
+            daily_outfit = _truncate_clean(raw_outfit, _OUTFIT_MAX_CHARS)
+
+        raw_item_id = payload.get("outfit_item_id")
+        if raw_item_id is None:
+            raw_item_id = payload.get("wardrobe_item_id")
+        outfit_item_id: str | None = None
+        if isinstance(raw_item_id, str):
+            cand_id = raw_item_id.strip()
+            if cand_id and cand_id.lower() not in ("null", "none", "n/a"):
+                outfit_item_id = cand_id
+
+        raw_slots = payload.get("slots")
+        if not isinstance(raw_slots, list):
+            raise ValueError("LLM schedule_planner JSON missing 'slots' list")
+
+        parsed_by_hour: dict[int, dict[str, Any]] = {}
+        for item in raw_slots:
+            if not isinstance(item, dict) or "hour" not in item:
+                continue
+            try:
+                h = int(item["hour"])
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= h <= 23):
+                continue
+
+            rid = str(item.get("room_id") or "").strip()
+            room_info = valid_rooms.get(rid)
+            if room_info is not None and is_auto_schedule_excluded_room(room_info):
+                corrected_rid = _resolve_safe_auto_fallback_room(valid_rooms, default_slots[h]["room_id"])
+                logger.info(
+                    "schedule_planner intercepted excluded private/basement room_id=%r (floor=%s, name=%s) "
+                    "for char=%s date=%s hour=%d; normalizing to %s",
+                    rid,
+                    room_info.get("floor_id"),
+                    room_info.get("room_name"),
+                    character_id,
+                    target_date,
+                    h,
+                    corrected_rid,
+                )
+                rid = corrected_rid
+            elif room_info is None:
+                if rid and is_auto_schedule_excluded_room(rid):
+                    corrected_rid = _resolve_safe_auto_fallback_room(valid_rooms, default_slots[h]["room_id"])
+                    logger.info(
+                        "schedule_planner intercepted excluded private/basement room_id=%r "
+                        "for char=%s date=%s hour=%d; normalizing to %s",
+                        rid,
+                        character_id,
+                        target_date,
+                        h,
+                        corrected_rid,
+                    )
+                    rid = corrected_rid
+                else:
+                    fallback_rid = default_slots[h]["room_id"]
+                    logger.warning(
+                        "schedule_planner invalid room_id=%r for char=%s date=%s hour=%d; falling back to %s",
+                        rid,
+                        character_id,
+                        target_date,
+                        h,
+                        fallback_rid,
+                    )
+                    rid = fallback_rid
+
+            activity = str(item.get("activity") or "").strip() or default_slots[h]["activity"]
+            detail_note = str(item.get("detail_note") or "").strip()
+            comp_raw = item.get("companion_with")
+            companions = [str(x) for x in comp_raw] if isinstance(comp_raw, list) else []
+
+            parsed_by_hour[h] = {
+                "hour": h,
+                "room_id": rid,
+                "activity": activity,
+                "detail_note": detail_note,
+                "companion_with": companions,
+            }
+
+        completed_slots: dict[int, dict[str, Any]] = {}
+        missing_hours: list[int] = []
+        for h in range(24):
+            if h in parsed_by_hour:
+                completed_slots[h] = parsed_by_hour[h]
+            else:
+                completed_slots[h] = dict(default_slots[h])
+                missing_hours.append(h)
+
+        return completed_slots, missing_hours, town_weather, daily_outfit, outfit_item_id
+
+    async def generate_daily_schedule(
+        self,
+        character_id: str,
+        local_date: str | None = None,
+        force_unlocked: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Generate or fill a complete 0..23 daily schedule for one character via schedule_planner."""
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        current_hour = local_dt.hour
+        target_date = local_date or today_str
+        if not _DATE_RE.match(target_date):
+            raise AppError("ERR_INVALID_DATE", f"非法日期格式: {target_date}（需 YYYY-MM-DD）", status_code=400)
+        is_today = target_date == today_str
+
+        target_dt = datetime.combine(date.fromisoformat(target_date), local_dt.timetz())
+        char_row = await self._get_character(character_id)
+        valid_rooms = await self._load_valid_rooms()
+        if not valid_rooms:
+            raise AppError("ERR_NO_ROOMS", "小镇暂无可用启用房间", status_code=400)
+
+        existing_rows = await self.db.fetchall(
+            """
+            SELECT * FROM schedule_slots
+            WHERE character_id = ? AND local_date = ?
+            ORDER BY hour ASC, start_minute ASC
+            """,
+            (character_id, target_date),
+        )
+        existing_by_hour: dict[int, list[dict[str, Any]]] = {}
+        for r in existing_rows:
+            existing_by_hour.setdefault(int(r["hour"]), []).append(dict(r))
+        locked_hours: set[int] = {
+            h
+            for h, segs in existing_by_hour.items()
+            if any(int(seg["locked_by_user"]) == 1 for seg in segs)
+        }
+
+        # Idempotent fast path: already complete 24 hours and not forcing regeneration
+        if not force_unlocked and len(existing_by_hour) == 24:
+            schedule = await self.get_schedule(character_id, local_date=target_date, now=local_dt)
+            schedule["generated"] = False
+            schedule["fallback_used"] = False
+            schedule["guard_rewritten"] = False
+            schedule["sfw_retry_used"] = False
+            schedule["minimal_safe_retry_used"] = False
+            schedule["transient_retry_used"] = False
+            schedule["utility_fallback_used"] = False
+            schedule["trace_id"] = None
+            schedule["repeat_motifs"] = []
+            schedule["skipped_locked_hours"] = sorted(locked_hours)
+            schedule["skipped_past_hours"] = []
+            return schedule
+
+        default_routine = _parse_json_dict(char_row.get("default_routine_json"))
+        char_idx = await _get_character_stable_index(self.db, character_id)
+        own_bedroom = await _resolve_character_bedroom(self.db, character_id, default_routine, valid_rooms)
+        default_slots = _build_default_24h_slots(
+            char_row,
+            valid_rooms,
+            default_routine,
+            char_idx=char_idx,
+            bedroom_id_override=own_bedroom,
+        )
+
+        calendar_ctx = await self._resolve_calendar_context(target_dt)
+        repeat_motifs = await extract_recent_repeat_motifs(self.db, character_id, target_date, days=3)
+        persona_profile = _extract_persona_profile(str(char_row.get("persona_text") or ""))
+
+        # Peer slots: collect full room map for A-4 overlap guard, and deterministically sample 2~3 public anchors
+        peer_rows = await self.db.fetchall(
+            """
+            SELECT s.character_id, c.name AS char_name, s.hour, s.start_minute, s.room_id, s.activity
+            FROM schedule_slots s
+            JOIN characters c ON c.id = s.character_id
+            WHERE s.character_id != ? AND s.local_date = ? AND c.enabled = 1
+            ORDER BY s.hour ASC, s.start_minute ASC
+            """,
+            (character_id, target_date),
+        )
+        peer_rooms_by_hour: dict[int, set[str]] = {}
+        peer_public_refs: list[dict[str, Any]] = []
+        seen_peer_ref_keys: set[tuple[str, int, str]] = set()
+        for pr in peer_rows:
+            rid = str(pr["room_id"] or "")
+            hr = int(pr["hour"])
+            if rid:
+                peer_rooms_by_hour.setdefault(hr, set()).add(rid)
+            if (
+                rid in valid_rooms
+                and not _is_private_bedroom(valid_rooms[rid])
+                and not is_auto_schedule_excluded_room(valid_rooms[rid])
+            ):
+                ref_key = (str(pr["char_name"]), hr, rid)
+                if ref_key not in seen_peer_ref_keys:
+                    seen_peer_ref_keys.add(ref_key)
+                    peer_public_refs.append(
+                        {
+                            "character_name": pr["char_name"],
+                            "hour": hr,
+                            "room_id": rid,
+                            "room_label": f"{valid_rooms[rid]['place_name']}·{valid_rooms[rid]['room_name']}",
+                            "activity": pr["activity"],
+                        }
+                    )
+
+        sampled_peer_refs = _sample_peer_public_anchors(peer_public_refs, target_date, character_id, max_anchors=3)
+
+        # Optional existing town_weather for target_date (shared across characters)
+        weather_map = await self.db.get_config("town_weather_by_date", {})
+        existing_weather = weather_map.get(target_date, "") if isinstance(weather_map, dict) else ""
+
+        # Check whether target_date outfit is already locked by user, and load planner wardrobe brief
+        existing_outfit = await wardrobe_store.get_current_outfit(
+            self.db,
+            character_id,
+            local_date=target_date,
+        )
+        outfit_locked = bool(
+            isinstance(existing_outfit, dict)
+            and existing_outfit.get("locked_by_user")
+            and str(existing_outfit.get("local_date") or target_date) == target_date
+        )
+        locked_outfit_line = (
+            wardrobe_store.format_outfit_one_line(existing_outfit, max_chars=_OUTFIT_MAX_CHARS)
+            if outfit_locked
+            else ""
+        )
+        today_outfit_existing = (
+            existing_outfit
+            if is_today
+            else await wardrobe_store.get_current_outfit(self.db, character_id, local_date=today_str)
+        )
+        has_today_current_outfit = bool(
+            isinstance(today_outfit_existing, dict)
+            and str(today_outfit_existing.get("local_date") or "") == today_str
+            and wardrobe_store.format_outfit_one_line(today_outfit_existing, max_chars=_OUTFIT_MAX_CHARS)
+        )
+
+        wardrobe_brief_text = ""
+        wardrobe_brief_items: list[dict[str, Any]] = []
+        try:
+            brief_res = await wardrobe_store.build_planner_wardrobe_brief(
+                self.db,
+                character_id,
+                target_date,
+            )
+            if isinstance(brief_res, tuple) and len(brief_res) == 2:
+                wardrobe_brief_text = str(brief_res[0] or "")
+                wardrobe_brief_items = [it for it in (brief_res[1] or []) if isinstance(it, dict)]
+            elif isinstance(brief_res, str):
+                wardrobe_brief_text = brief_res
+        except Exception as exc:
+            logger.warning("build_planner_wardrobe_brief failed for char=%s: %s", character_id, exc)
+        wardrobe_items_by_id: dict[str, dict[str, Any]] = {
+            str(it["id"]): it for it in wardrobe_brief_items if it.get("id")
+        }
+
+        # Build planner room catalog excluding private/basement rooms, with bedroom boundary annotations
+        excluded_auto_room_ids: list[str] = [
+            rid for rid, info in valid_rooms.items() if is_auto_schedule_excluded_room(info)
+        ]
+        planner_rooms: dict[str, dict[str, Any]] = {
+            rid: info for rid, info in valid_rooms.items() if not is_auto_schedule_excluded_room(info)
+        }
+        if not planner_rooms:
+            logger.warning(
+                "schedule_planner found no non-excluded rooms for char=%s date=%s; falling back to full valid_rooms",
+                character_id,
+                target_date,
+            )
+            planner_rooms = valid_rooms
+        elif excluded_auto_room_ids:
+            logger.info(
+                "schedule_planner excluded private/basement rooms from daily auto-schedule catalog: "
+                "char=%s date=%s excluded_rooms=%s",
+                character_id,
+                target_date,
+                excluded_auto_room_ids,
+            )
+
+        planner_routine = dict(default_routine)
+        raw_favs = planner_routine.get("favorite_rooms")
+        if isinstance(raw_favs, list):
+            safe_favs: list[Any] = []
+            dropped_favs: list[str] = []
+            for fav_rid in raw_favs:
+                if isinstance(fav_rid, str):
+                    fav_info = valid_rooms.get(fav_rid)
+                    if (
+                        is_auto_schedule_excluded_room(fav_info)
+                        if fav_info is not None
+                        else is_auto_schedule_excluded_room(fav_rid)
+                    ):
+                        dropped_favs.append(fav_rid)
+                        continue
+                safe_favs.append(fav_rid)
+            if dropped_favs:
+                planner_routine["favorite_rooms"] = safe_favs
+                logger.info(
+                    "schedule_planner stripped excluded private/basement rooms from favorite_rooms prompt hint: "
+                    "char=%s date=%s dropped=%s",
+                    character_id,
+                    target_date,
+                    dropped_favs,
+                )
+
+        room_lines: list[str] = []
+        for rid, info in planner_rooms.items():
+            tags: list[str] = [info["category"]] if info["category"] else []
+            if rid == own_bedroom:
+                tags.append("你的专属卧室")
+            elif rid == "home_my_bedroom":
+                tags.append("用户的卧室，非约定勿默认占用")
+            elif _is_private_bedroom(info):
+                tags.append("其他角色的私人卧室，非邀请勿随意进入")
+            tag_text = f"（{'；'.join(tags)}）" if tags else ""
+            room_lines.append(f"- {rid}: {info['place_name']} · {info['room_name']}{tag_text}")
+        rooms_text = "\n".join(room_lines)
+
+        own_bedroom_info = valid_rooms.get(own_bedroom)
+        own_bedroom_label = (
+            f"{own_bedroom}（{own_bedroom_info['place_name']}·{own_bedroom_info['room_name']}）"
+            if own_bedroom_info
+            else own_bedroom
+        )
+        repeat_text = "、".join(repeat_motifs) if repeat_motifs else "无"
+        peer_text = (
+            "\n".join(
+                f"- {p['hour']:02d}:00 {p['character_name']} 预计在 {p['room_label']}({p['room_id']}): {p['activity']}"
+                for p in sampled_peer_refs
+            )
+            if sampled_peer_refs
+            else "暂无其他角色当日公共区域安排"
+        )
+
+        system_prompt = (
+            "你是潮汐小镇的每日日程规划器。请严格只输出一个合法 JSON 对象，不要附加任何解释或多余文字。\n"
+            "输出格式要求：\n"
+            "1. 输出字段：town_weather（<=10字今日小镇虚拟天气）、daily_outfit（<=80字该角色今日穿搭）、"
+            "outfit_item_id（可选字符串或null；若角色衣橱清单中有适合今日天气与季节的服饰，按近3天不重样优先从中挑选并填写其精确id；无合适条目或衣橱为空时填null）、"
+            "slots（数组，必须精确包含 hour 0 到 23 共 24 条）。\n"
+            "2. 每条 slot 必须包含：hour（整数0-23）、room_id（必须严格取自下方合法房间列表）、"
+            "activity（简洁自然的中文活动描述）、detail_note（可选细节）、companion_with（字符串数组，通常为[]）。\n"
+            "内容与边界硬约束：\n"
+            "3. 严格依据「角色核心人设」与「作息偏好」安排生物钟（完整支持 0~23 点及夜猫子/昼伏夜出跨午夜作息）、"
+            "宅/外出倾向、具体活动细节与当日穿搭，体现鲜明个性，避免千篇一律的早起晒太阳、喝咖啡与雷同风衣穿搭。\n"
+            "4. 睡眠、补觉与私密独处默认回标注为「你的专属卧室」的房间；不要默认占用「用户的卧室」（home_my_bedroom），"
+            "也不要随意占用其他角色的私人卧室（仅在后续聊天明确约定过夜时由动态改写调整）。\n"
+            "5. 保持独立生活轨迹，严禁逐小时跟随或照抄同伴行程；全天与同伴同处一室的偶遇时长控制在 2~4 小时左右，其余时间各自安排。\n"
+            "6. 所有日程仅为当日计划，请勿虚构已完成结果；请避开近3天高频复读饮食或活动意象。\n"
+            "7. 常驻外貌特征与可换衣物分离：daily_outfit 只写衣物、鞋袜与可拆卸配饰，不要把发色、发型、猫耳发箍、创可贴或床头/房间物品混进穿搭里。\n"
+            "8. 睡眠与清醒表述清晰无歧义：真正睡着、补眠或午睡的时段，请在 activity 中使用明确的睡眠词（如「睡觉/熟睡/深度睡眠/补眠/补觉/午睡/小憩」）；"
+            "睡前准备、犯困或赖床未起请明确写出「睡前/准备睡/犯困/赖床」；起床洗漱、换睡衣或刷手机等清醒活动切勿写成睡眠。"
+        )
+
+        if outfit_locked and locked_outfit_line:
+            wardrobe_block = f"今日穿搭（用户已锁定，请保持一致勿改动）：{locked_outfit_line}\n"
+        elif wardrobe_brief_text.strip():
+            wardrobe_block = (
+                "角色衣橱清单（按今日天气/季节与近3天不重样优先挑选，选中请把精确 id 填入 outfit_item_id）：\n"
+                f"{wardrobe_brief_text}\n"
+            )
+        else:
+            wardrobe_block = "角色衣橱清单：（当前衣橱为空，请结合人设、天气与季节自由搭配，outfit_item_id 填 null）\n"
+
+        def _build_planner_user_prompt(
+            persona_label: str | None,
+            persona_body: str | None,
+            *,
+            bio_override: str | None = None,
+        ) -> str:
+            bio_text = bio_override if bio_override is not None else (char_row.get("short_bio") or "无")
+            persona_block = f"{persona_label}：\n{persona_body}\n" if (persona_label and persona_body) else ""
+            return (
+                f"角色：{char_row['name']}（id={character_id}）\n"
+                f"专属卧室：{own_bedroom_label}\n"
+                f"角色简介：{bio_text}\n"
+                f"{persona_block}"
+                f"作息偏好：{json.dumps(planner_routine, ensure_ascii=False)}\n"
+                f"日期与历法：{calendar_ctx.get('summary') or target_date}\n"
+                f"已有今日小镇天气（如非空可沿用或保持一致）：{existing_weather or '未定'}\n"
+                f"{wardrobe_block}"
+                f"近3天高频复读意象（今日请勿连续复刻）：{repeat_text}\n"
+                f"同伴当日零星动向参考（仅作偶遇灵感，严禁逐小时跟随或照抄）：\n{peer_text}\n"
+                f"合法房间列表（room_id 必须严格匹配）：\n{rooms_text}\n"
+                "请输出严格 JSON。"
+            )
+
+        user_prompt = _build_planner_user_prompt(
+            "角色核心人设",
+            persona_profile or "（未提供详细人设）",
+        )
+        active_user_prompt = user_prompt
+
+        manifest = {
+            "purpose": "schedule_planner",
+            "character_id": character_id,
+            "local_date": target_date,
+            "own_bedroom": own_bedroom,
+            "calendar_context": calendar_ctx,
+            "repeat_motifs": repeat_motifs,
+            "valid_room_ids": list(planner_rooms.keys()),
+            "excluded_auto_room_ids": excluded_auto_room_ids,
+            "peer_reference_count": len(sampled_peer_refs),
+            "peer_total_public_count": len(peer_public_refs),
+            "persona_profile_chars": len(persona_profile),
+            "wardrobe_item_count": len(wardrobe_brief_items),
+            "outfit_locked": outfit_locked,
+            "slots": [
+                {"slot_key": "planner_system", "rendered_text": system_prompt},
+                {"slot_key": "planner_input", "rendered_text": user_prompt},
+            ],
+        }
+
+        final_slots: dict[int, dict[str, Any]] = {}
+        missing_hours: list[int] = []
+        town_weather = existing_weather
+        daily_outfit = ""
+        outfit_item_id: str | None = None
+        fallback_used = False
+        guard_rewritten = False
+        sfw_retry_used = False
+        minimal_safe_retry_used = False
+        transient_retry_used = False
+        utility_fallback_used = False
+        trace_id: str | None = None
+
+        initial_raw_content = ""
+        initial_got_response = False
+        initial_error: Exception | None = None
+        initial_is_refusal = False
+
+        try:
+            if self.llm_client is None:
+                raise RuntimeError("llm_client is not configured")
+            llm_res = await self.llm_client.complete(
+                purpose="schedule_planner",
+                system_prompt=system_prompt,
+                messages=[{"role": "user", "content": user_prompt}],
+                manifest=manifest,
+                character_id=character_id,
+            )
+            trace_id = getattr(llm_res, "trace_id", None)
+            initial_raw_content = str(getattr(llm_res, "content", "") or "")
+            initial_got_response = True
+            if _is_moderation_refusal(initial_raw_content):
+                initial_is_refusal = True
+                raise ValueError("LLM moderation refusal detected in schedule_planner response")
+            final_slots, missing_hours, town_weather, daily_outfit, outfit_item_id = self._parse_planner_payload(
+                initial_raw_content,
+                valid_rooms=valid_rooms,
+                default_slots=default_slots,
+                character_id=character_id,
+                target_date=target_date,
+                existing_weather=existing_weather,
+            )
+        except Exception as exc:
+            initial_error = exc
+            if not initial_is_refusal and _is_moderation_refusal(str(exc)):
+                initial_is_refusal = True
+
+        # Stage 1b: Transient timeout / upstream 5xx / response.failed self-healing
+        # (1 short-backoff retry on schedule_planner -> 1 fallback attempt on utility_default fast model)
+        transient_failure_notes: list[str] = []
+        if (
+            initial_error is not None
+            and self.llm_client is not None
+            and not initial_is_refusal
+            and not initial_got_response
+            and _is_transient_planner_error(initial_error)
+        ):
+            transient_failure_notes.append(f"primary={type(initial_error).__name__}: {initial_error}")
+            backoff_s = self.transient_retry_backoff_seconds
+            logger.warning(
+                "schedule_planner hit transient error for char=%s date=%s trace_id=%s err=%s; "
+                "retrying once after %.1fs backoff",
+                character_id,
+                target_date,
+                trace_id,
+                initial_error,
+                backoff_s,
+            )
+            if backoff_s > 0:
+                await asyncio.sleep(backoff_s)
+
+            retry_manifest = {
+                **manifest,
+                "transient_retry": 1,
+            }
+            transient_retry_err: Exception | None = None
+            try:
+                tr_res = await self.llm_client.complete(
+                    purpose="schedule_planner",
+                    system_prompt=system_prompt,
+                    messages=[{"role": "user", "content": user_prompt}],
+                    manifest=retry_manifest,
+                    character_id=character_id,
+                )
+                trace_id = getattr(tr_res, "trace_id", None) or trace_id
+                tr_raw_content = str(getattr(tr_res, "content", "") or "")
+                initial_raw_content = tr_raw_content
+                initial_got_response = True
+                if _is_moderation_refusal(tr_raw_content):
+                    initial_is_refusal = True
+                    raise ValueError("LLM moderation refusal detected in transient retry response")
+                final_slots, missing_hours, town_weather, daily_outfit, outfit_item_id = self._parse_planner_payload(
+                    tr_raw_content,
+                    valid_rooms=valid_rooms,
+                    default_slots=default_slots,
+                    character_id=character_id,
+                    target_date=target_date,
+                    existing_weather=existing_weather,
+                )
+                transient_retry_used = True
+                initial_error = None
+                logger.info(
+                    "schedule_planner transient retry succeeded for char=%s date=%s trace_id=%s",
+                    character_id,
+                    target_date,
+                    trace_id,
+                )
+            except Exception as tr_exc:
+                transient_retry_err = tr_exc
+                initial_error = tr_exc
+                if not initial_is_refusal and _is_moderation_refusal(str(tr_exc)):
+                    initial_is_refusal = True
+                transient_failure_notes.append(f"retry1={type(tr_exc).__name__}: {tr_exc}")
+
+            # If transient retry still failed (and was not a moderation refusal), fall back once to utility_default
+            if transient_retry_err is not None and not initial_is_refusal:
+                logger.warning(
+                    "schedule_planner transient retry failed for char=%s date=%s trace_id=%s err=%s; "
+                    "falling back once to utility_default fast model",
+                    character_id,
+                    target_date,
+                    trace_id,
+                    transient_retry_err,
+                )
+                utility_manifest = {
+                    **manifest,
+                    "purpose": "utility_default",
+                    "fallback_from": "schedule_planner",
+                    "utility_fallback": True,
+                }
+                initial_got_response = False
+                try:
+                    util_res = await self.llm_client.complete(
+                        purpose="utility_default",
+                        system_prompt=system_prompt,
+                        messages=[{"role": "user", "content": user_prompt}],
+                        manifest=utility_manifest,
+                        character_id=character_id,
+                    )
+                    trace_id = getattr(util_res, "trace_id", None) or trace_id
+                    util_raw_content = str(getattr(util_res, "content", "") or "")
+                    initial_raw_content = util_raw_content
+                    initial_got_response = True
+                    if _is_moderation_refusal(util_raw_content):
+                        initial_is_refusal = True
+                        raise ValueError("LLM moderation refusal detected in utility_default fallback response")
+                    final_slots, missing_hours, town_weather, daily_outfit, outfit_item_id = (
+                        self._parse_planner_payload(
+                            util_raw_content,
+                            valid_rooms=valid_rooms,
+                            default_slots=default_slots,
+                            character_id=character_id,
+                            target_date=target_date,
+                            existing_weather=existing_weather,
+                        )
+                    )
+                    utility_fallback_used = True
+                    initial_error = None
+                    logger.info(
+                        "schedule_planner utility_default fast-model fallback succeeded for char=%s date=%s trace_id=%s",
+                        character_id,
+                        target_date,
+                        trace_id,
+                    )
+                except Exception as util_exc:
+                    initial_error = util_exc
+                    if not initial_is_refusal and _is_moderation_refusal(str(util_exc)):
+                        initial_is_refusal = True
+                    transient_failure_notes.append(f"utility_default={type(util_exc).__name__}: {util_exc}")
+
+        if initial_error is not None:
+            initial_preview = _preview_llm_text(initial_raw_content)
+            can_sfw_retry = (
+                self.llm_client is not None
+                and bool(persona_profile)
+                and (initial_is_refusal or initial_got_response)
+            )
+            if can_sfw_retry:
+                sfw_persona = _sanitize_persona_for_sfw_retry(persona_profile)
+                sfw_body = (
+                    sfw_persona
+                    if sfw_persona
+                    else "（已省略敏感设定，请严格依据上方角色简介与作息偏好规划日常行程）"
+                )
+                sfw_user_prompt = _build_planner_user_prompt("角色日常画像（安全摘要）", sfw_body)
+                sfw_manifest = {
+                    **manifest,
+                    "sfw_retry": True,
+                    "sfw_persona_chars": len(sfw_persona),
+                    "initial_refusal": initial_is_refusal,
+                    "slots": [
+                        {"slot_key": "planner_system", "rendered_text": system_prompt},
+                        {"slot_key": "planner_sfw_retry_input", "rendered_text": sfw_user_prompt},
+                    ],
+                }
+                logger.warning(
+                    "schedule_planner initial attempt failed (refusal=%s) for char=%s date=%s trace_id=%s "
+                    "err=%s raw_preview=%r; retrying once with SFW persona summary (sfw_chars=%d)",
+                    initial_is_refusal,
+                    character_id,
+                    target_date,
+                    trace_id,
+                    initial_error,
+                    initial_preview,
+                    len(sfw_persona),
+                )
+                retry_raw_content = ""
+                retry_is_refusal = False
+                retry_error: Exception | None = None
+                try:
+                    retry_res = await self.llm_client.complete(
+                        purpose="schedule_planner",
+                        system_prompt=system_prompt,
+                        messages=[{"role": "user", "content": sfw_user_prompt}],
+                        manifest=sfw_manifest,
+                        character_id=character_id,
+                    )
+                    trace_id = getattr(retry_res, "trace_id", None) or trace_id
+                    retry_raw_content = str(getattr(retry_res, "content", "") or "")
+                    if _is_moderation_refusal(retry_raw_content):
+                        retry_is_refusal = True
+                        raise ValueError("LLM moderation refusal detected in SFW retry response")
+                    final_slots, missing_hours, town_weather, daily_outfit, outfit_item_id = self._parse_planner_payload(
+                        retry_raw_content,
+                        valid_rooms=valid_rooms,
+                        default_slots=default_slots,
+                        character_id=character_id,
+                        target_date=target_date,
+                        existing_weather=existing_weather,
+                    )
+                    sfw_retry_used = True
+                    active_user_prompt = sfw_user_prompt
+                    logger.info(
+                        "schedule_planner SFW retry succeeded for char=%s date=%s trace_id=%s",
+                        character_id,
+                        target_date,
+                        trace_id,
+                    )
+                except Exception as retry_exc:
+                    retry_error = retry_exc
+                    if not retry_is_refusal and _is_moderation_refusal(str(retry_exc)):
+                        retry_is_refusal = True
+
+                if retry_error is not None:
+                    retry_preview = _preview_llm_text(retry_raw_content)
+                    # Stage 3: If SFW retry with persona summary STILL hit moderation refusal,
+                    # run 1 final minimal_safe_retry omitting persona_text completely.
+                    if retry_is_refusal and bool(sfw_persona):
+                        raw_bio = str(char_row.get("short_bio") or "").strip()
+                        extra_sfw_re = _get_extra_sfw_regex()
+                        safe_bio = (
+                            _sanitize_sfw_text_segment(raw_bio, extra_re=extra_sfw_re)
+                            if (raw_bio and _matches_sfw_unsafe(raw_bio, extra_re=extra_sfw_re))
+                            else (raw_bio or "无")
+                        ) or "无"
+                        minimal_user_prompt = _build_planner_user_prompt(
+                            None,
+                            None,
+                            bio_override=safe_bio,
+                        )
+                        minimal_manifest = {
+                            **manifest,
+                            "sfw_retry": True,
+                            "minimal_safe_retry": True,
+                            "sfw_persona_chars": 0,
+                            "slots": [
+                                {"slot_key": "planner_system", "rendered_text": system_prompt},
+                                {"slot_key": "planner_minimal_safe_retry_input", "rendered_text": minimal_user_prompt},
+                            ],
+                        }
+                        logger.warning(
+                            "schedule_planner SFW retry still hit moderation refusal for char=%s date=%s trace_id=%s "
+                            "raw_preview=%r; running minimal_safe_retry without persona_text",
+                            character_id,
+                            target_date,
+                            trace_id,
+                            retry_preview,
+                        )
+                        min_raw_content = ""
+                        try:
+                            min_res = await self.llm_client.complete(
+                                purpose="schedule_planner",
+                                system_prompt=system_prompt,
+                                messages=[{"role": "user", "content": minimal_user_prompt}],
+                                manifest=minimal_manifest,
+                                character_id=character_id,
+                            )
+                            trace_id = getattr(min_res, "trace_id", None) or trace_id
+                            min_raw_content = str(getattr(min_res, "content", "") or "")
+                            if _is_moderation_refusal(min_raw_content):
+                                raise ValueError("LLM moderation refusal detected in minimal_safe_retry response")
+                            final_slots, missing_hours, town_weather, daily_outfit, outfit_item_id = self._parse_planner_payload(
+                                min_raw_content,
+                                valid_rooms=valid_rooms,
+                                default_slots=default_slots,
+                                character_id=character_id,
+                                target_date=target_date,
+                                existing_weather=existing_weather,
+                            )
+                            sfw_retry_used = True
+                            minimal_safe_retry_used = True
+                            active_user_prompt = minimal_user_prompt
+                            logger.info(
+                                "schedule_planner minimal_safe_retry succeeded for char=%s date=%s trace_id=%s",
+                                character_id,
+                                target_date,
+                                trace_id,
+                            )
+                        except Exception as min_exc:
+                            fallback_used = True
+                            logger.warning(
+                                "schedule_planner minimal_safe_retry failed for char=%s date=%s trace_id=%s "
+                                "err=%s raw_preview=%r; degrading to default_routine_json",
+                                character_id,
+                                target_date,
+                                trace_id,
+                                min_exc,
+                                _preview_llm_text(min_raw_content),
+                            )
+                            final_slots = {h: dict(default_slots[h]) for h in range(24)}
+                    else:
+                        fallback_used = True
+                        logger.warning(
+                            "schedule_planner SFW retry failed for char=%s date=%s trace_id=%s err=%s "
+                            "raw_preview=%r; degrading to default_routine_json",
+                            character_id,
+                            target_date,
+                            trace_id,
+                            retry_error,
+                            retry_preview,
+                        )
+                        final_slots = {h: dict(default_slots[h]) for h in range(24)}
+            else:
+                fallback_used = True
+                logger.warning(
+                    "schedule_planner failed for char=%s date=%s trace_id=%s err=%s attempts=[%s] raw_preview=%r; "
+                    "degrading to default_routine_json with source='fallback'",
+                    character_id,
+                    target_date,
+                    trace_id,
+                    initial_error,
+                    "; ".join(transient_failure_notes) if transient_failure_notes else "single_attempt",
+                    initial_preview,
+                )
+                final_slots = {h: dict(default_slots[h]) for h in range(24)}
+
+        # A-4: Post-generation overlap & wrong-my-bedroom self-check guard (at most 1 automatic rewrite)
+        if not fallback_used:
+            same_hours, wrong_bed_hours = _evaluate_schedule_guard(
+                final_slots, peer_rooms_by_hour, own_bedroom, locked_hours
+            )
+            if len(same_hours) > 8 or len(wrong_bed_hours) >= 4:
+                logger.info(
+                    "schedule_planner guard triggered rewrite: char=%s date=%s same_room_hours=%s (count=%d) "
+                    "wrong_my_bedroom_hours=%s (count=%d) own_bedroom=%s",
+                    character_id,
+                    target_date,
+                    same_hours,
+                    len(same_hours),
+                    wrong_bed_hours,
+                    len(wrong_bed_hours),
+                    own_bedroom,
+                )
+                conflict_notes: list[str] = []
+                if len(same_hours) > 8:
+                    hrs_str = "、".join(f"{h:02d}:00" for h in same_hours)
+                    conflict_notes.append(
+                        f"- 上一版草稿在以下 {len(same_hours)} 个时段与同伴处在同一房间（{hrs_str}），重合过高！"
+                        "请严格保持独立生活轨迹，把大部分时段分散到不同房间与独立活动，全天同室偶遇控制在 2~4 小时左右。"
+                    )
+                if len(wrong_bed_hours) >= 4:
+                    hrs_str = "、".join(f"{h:02d}:00" for h in wrong_bed_hours)
+                    conflict_notes.append(
+                        f"- 上一版草稿在以下 {len(wrong_bed_hours)} 个时段错误占用了用户卧室 home_my_bedroom（{hrs_str}）！"
+                        f"睡眠、补觉与私密独处必须回到你的专属卧室 {own_bedroom_label}，不要默认占用 home_my_bedroom。"
+                    )
+
+                rewrite_user_prompt = (
+                    active_user_prompt
+                    + "\n\n【自检冲突修正要求（必须据此重新规划并输出完整 24 小时严格 JSON）】\n"
+                    + "\n".join(conflict_notes)
+                )
+                rewrite_manifest = {
+                    **manifest,
+                    "guard_rewrite": True,
+                    "sfw_retry": sfw_retry_used,
+                    "initial_same_room_hours": same_hours,
+                    "initial_wrong_my_bedroom_hours": wrong_bed_hours,
+                    "slots": [
+                        {"slot_key": "planner_system", "rendered_text": system_prompt},
+                        {"slot_key": "planner_rewrite_input", "rendered_text": rewrite_user_prompt},
+                    ],
+                }
+                rw_raw_content = ""
+                rewrite_purpose = "utility_default" if utility_fallback_used else "schedule_planner"
+                try:
+                    rewrite_res = await self.llm_client.complete(
+                        purpose=rewrite_purpose,
+                        system_prompt=system_prompt,
+                        messages=[{"role": "user", "content": rewrite_user_prompt}],
+                        manifest=rewrite_manifest,
+                        character_id=character_id,
+                    )
+                    rw_trace_id = getattr(rewrite_res, "trace_id", None)
+                    rw_raw_content = str(getattr(rewrite_res, "content", "") or "")
+                    if _is_moderation_refusal(rw_raw_content):
+                        raise ValueError("LLM moderation refusal detected in guard rewrite response")
+                    rw_slots, rw_missing, rw_weather, rw_outfit, rw_item_id = self._parse_planner_payload(
+                        rw_raw_content,
+                        valid_rooms=valid_rooms,
+                        default_slots=default_slots,
+                        character_id=character_id,
+                        target_date=target_date,
+                        existing_weather=existing_weather,
+                    )
+                    rw_same, rw_wrong_bed = _evaluate_schedule_guard(
+                        rw_slots, peer_rooms_by_hour, own_bedroom, locked_hours
+                    )
+                    init_rank = _guard_violation_rank(same_hours, wrong_bed_hours)
+                    rw_rank = _guard_violation_rank(rw_same, rw_wrong_bed)
+                    if rw_rank < init_rank:
+                        final_slots = rw_slots
+                        missing_hours = rw_missing
+                        town_weather = rw_weather or town_weather
+                        if rw_outfit or rw_item_id:
+                            daily_outfit = rw_outfit or daily_outfit
+                            outfit_item_id = rw_item_id
+                        trace_id = rw_trace_id or trace_id
+                        guard_rewritten = True
+                        logger.info(
+                            "schedule_planner guard adopted rewrite: char=%s date=%s "
+                            "same_room=%d->%d wrong_my_bedroom=%d->%d",
+                            character_id,
+                            target_date,
+                            len(same_hours),
+                            len(rw_same),
+                            len(wrong_bed_hours),
+                            len(rw_wrong_bed),
+                        )
+                    else:
+                        logger.info(
+                            "schedule_planner guard kept initial draft: char=%s date=%s "
+                            "initial=(same:%d,wrong_bed:%d) rewrite=(same:%d,wrong_bed:%d)",
+                            character_id,
+                            target_date,
+                            len(same_hours),
+                            len(wrong_bed_hours),
+                            len(rw_same),
+                            len(rw_wrong_bed),
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "schedule_planner guard rewrite failed for char=%s date=%s err=%s raw_preview=%r; keeping initial draft",
+                        character_id,
+                        target_date,
+                        exc,
+                        _preview_llm_text(rw_raw_content),
+                    )
+
+        if missing_hours:
+            logger.warning(
+                "schedule_planner missed hours=%s for char=%s date=%s; filled from default_routine",
+                missing_hours,
+                character_id,
+                target_date,
+            )
+
+        if fallback_used:
+            outfit_item_id = None
+
+        matched_item: dict[str, Any] | None = None
+        matched_item_id: str | None = None
+        if not outfit_locked and outfit_item_id:
+            cand_item = wardrobe_items_by_id.get(outfit_item_id)
+            if cand_item is None:
+                cand_item = await wardrobe_store.get_wardrobe_item(self.db, outfit_item_id)
+            if (
+                isinstance(cand_item, dict)
+                and str(cand_item.get("character_id") or "") == character_id
+                and not cand_item.get("archived")
+            ):
+                matched_item = cand_item
+                matched_item_id = str(cand_item["id"])
+            else:
+                logger.warning(
+                    "schedule_planner returned invalid/foreign outfit_item_id=%r for char=%s date=%s; ignoring item link",
+                    outfit_item_id,
+                    character_id,
+                    target_date,
+                )
+
+        if not town_weather:
+            town_weather = _truncate_clean(_default_seasonal_weather(target_dt), 10)
+        if not daily_outfit:
+            if matched_item is not None:
+                daily_outfit = _truncate_clean(
+                    str(matched_item.get("description") or matched_item.get("name") or ""),
+                    _OUTFIT_MAX_CHARS,
+                )
+            if not daily_outfit:
+                daily_outfit = _truncate_clean(
+                    _default_outfit(default_routine, target_dt, char_idx=char_idx),
+                    _OUTFIT_MAX_CHARS,
+                )
+
+        should_apply_wear = (not outfit_locked) and (is_today or not has_today_current_outfit)
+
+        now_iso = utc_now_iso()
+        missing_hours_set = set(missing_hours)
+        skipped_locked_hours: list[int] = []
+        skipped_past_hours: list[int] = []
+        current_hour_updated_slot: dict[str, Any] | None = None
+        sync_diff: dict[str, Any] | None = None
+        moved_event: dict[str, Any] | None = None
+        woke_up_triggered = False
+
+        async with self.db.write_transaction() as conn:
+            for h in range(24):
+                existing_segs = existing_by_hour.get(h)
+                if h in locked_hours:
+                    skipped_locked_hours.append(h)
+                    logger.info(
+                        "schedule_planner skipped locked hour: char=%s date=%s hour=%d",
+                        character_id,
+                        target_date,
+                        h,
+                    )
+                    continue
+
+                if existing_segs and force_unlocked and is_today and h < current_hour:
+                    skipped_past_hours.append(h)
+                    logger.info(
+                        "schedule_planner preserved past slot on regen: char=%s date=%s hour=%d current_hour=%d",
+                        character_id,
+                        target_date,
+                        h,
+                        current_hour,
+                    )
+                    continue
+
+                if existing_segs and not force_unlocked:
+                    continue
+
+                slot = dict(final_slots[h])
+                slot_rid = str(slot.get("room_id") or "").strip()
+                slot_room_info = valid_rooms.get(slot_rid)
+                if slot_rid and (
+                    is_auto_schedule_excluded_room(slot_room_info)
+                    if slot_room_info is not None
+                    else is_auto_schedule_excluded_room(slot_rid)
+                ):
+                    corrected_rid = _resolve_safe_auto_fallback_room(valid_rooms, default_slots[h]["room_id"])
+                    logger.info(
+                        "schedule_planner pre-persist guard intercepted excluded private/basement room_id=%r "
+                        "for char=%s date=%s hour=%d; normalizing to %s",
+                        slot_rid,
+                        character_id,
+                        target_date,
+                        h,
+                        corrected_rid,
+                    )
+                    slot["room_id"] = corrected_rid
+                slot_source = "fallback" if (fallback_used or h in missing_hours_set) else "daily_gen"
+                comp_json = json.dumps(slot["companion_with"], ensure_ascii=False)
+
+                # Clear any existing unlocked sub-slots in this hour and insert one clean full-hour [0, 60) slot
+                await conn.execute(
+                    "DELETE FROM schedule_slots WHERE character_id = ? AND local_date = ? AND hour = ?",
+                    (character_id, target_date, h),
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO schedule_slots (
+                      character_id, local_date, hour, start_minute, duration_minutes,
+                      room_id, activity, detail_note, companion_with_json,
+                      status, execution_receipt, source, locked_by_user, updated_at
+                    )
+                    VALUES (?, ?, ?, 0, 60, ?, ?, ?, ?, 'planned', NULL, ?, 0, ?)
+                    """,
+                    (
+                        character_id,
+                        target_date,
+                        h,
+                        slot["room_id"],
+                        slot["activity"],
+                        slot["detail_note"],
+                        comp_json,
+                        slot_source,
+                        now_iso,
+                    ),
+                )
+
+                if existing_segs and force_unlocked:
+                    primary_before = existing_segs[0]
+                    before_obj: dict[str, Any] = {
+                        "room_id": primary_before["room_id"],
+                        "activity": primary_before["activity"],
+                        "detail_note": primary_before["detail_note"],
+                        "status": primary_before["status"],
+                        "start_minute": int(primary_before.get("start_minute") or 0),
+                        "duration_minutes": int(primary_before.get("duration_minutes") or 60),
+                    }
+                    if len(existing_segs) > 1:
+                        before_obj["segments"] = [self._segment_snapshot(s) for s in existing_segs]
+                    after_obj = {
+                        "room_id": slot["room_id"],
+                        "activity": slot["activity"],
+                        "detail_note": slot["detail_note"],
+                        "status": "planned",
+                        "start_minute": 0,
+                        "duration_minutes": 60,
+                    }
+                    await conn.execute(
+                        """
+                        INSERT INTO schedule_revisions (
+                          character_id, local_date, hour, start_minute, duration_minutes,
+                          before_json, after_json, reason, trigger_type, trigger_message_id, trace_id, created_at
+                        )
+                        VALUES (?, ?, ?, 0, 60, ?, ?, ?, 'daily_regen', NULL, ?, ?)
+                        """,
+                        (
+                            character_id,
+                            target_date,
+                            h,
+                            json.dumps(before_obj, ensure_ascii=False),
+                            json.dumps(after_obj, ensure_ascii=False),
+                            "重新生成当日日程",
+                            trace_id,
+                            now_iso,
+                        ),
+                    )
+
+                if force_unlocked and is_today and h == current_hour:
+                    current_hour_updated_slot = slot
+
+            # A-6: Immediately sync character_states when today's current_hour slot is regenerated
+            if current_hour_updated_slot is not None:
+                sync_diff = await sync_character_state_from_slot(
+                    conn,
+                    character_id,
+                    current_hour_updated_slot,
+                    now_iso=now_iso,
+                    activity_basis="planned",
+                )
+                logger.info(
+                    "schedule_planner synced current-hour character_states: char=%s date=%s hour=%d room=%s->%s sleep=%s",
+                    character_id,
+                    target_date,
+                    current_hour,
+                    sync_diff["old_room_id"],
+                    sync_diff["new_room_id"],
+                    sync_diff["new_sleep_state"],
+                )
+                moved_event = self._build_moved_event(
+                    character_id=character_id,
+                    character_name=str(char_row["name"]),
+                    diff=sync_diff,
+                    valid_rooms=valid_rooms,
+                    activity_text=str(current_hour_updated_slot.get("activity") or ""),
+                    reason="daily_regen",
+                )
+                if sync_diff["woke_up"]:
+                    woke_up_triggered = True
+
+            # Persist town_weather_by_date (and daily_outfit_by_char_date when unlocked & not delegated to wear_outfit)
+            weather_cfg = await self._read_config_dict_in_conn(conn, "town_weather_by_date")
+            weather_cfg[target_date] = town_weather
+            await self._write_config_dict_in_conn(conn, "town_weather_by_date", weather_cfg, now_iso, max_entries=30)
+
+            if outfit_locked:
+                logger.info(
+                    "schedule_planner preserved user-locked outfit: char=%s date=%s outfit=%r",
+                    character_id,
+                    target_date,
+                    locked_outfit_line,
+                )
+            elif not should_apply_wear:
+                outfit_cfg = await self._read_config_dict_in_conn(conn, "daily_outfit_by_char_date")
+                outfit_cfg[f"{character_id}:{target_date}"] = daily_outfit
+                await self._write_config_dict_in_conn(
+                    conn, "daily_outfit_by_char_date", outfit_cfg, now_iso, max_entries=60
+                )
+
+        effective_daily_outfit = locked_outfit_line if outfit_locked else daily_outfit
+        worn_outfit_obj: dict[str, Any] | None = None
+        if should_apply_wear:
+            wear_name = str(matched_item.get("name") or "") if matched_item is not None else ""
+            wear_desc = (
+                str(matched_item.get("description") or daily_outfit)
+                if matched_item is not None
+                else daily_outfit
+            )
+            wear_category = (
+                str(matched_item.get("category") or "outdoor")
+                if matched_item is not None
+                else "outdoor"
+            )
+            wear_source = "fallback" if fallback_used else "daily_gen"
+            wear_res = await wardrobe_store.wear_outfit(
+                self.db,
+                character_id,
+                wardrobe_item_id=matched_item_id,
+                name=wear_name,
+                description=wear_desc,
+                category=wear_category,
+                source=wear_source,
+                local_date=target_date,
+                hour=current_hour if is_today else None,
+            )
+            if isinstance(wear_res, dict) and "current_outfit" in wear_res:
+                raw_cur = wear_res.get("current_outfit")
+                worn_outfit_obj = raw_cur if isinstance(raw_cur, dict) else None
+            elif isinstance(wear_res, dict):
+                worn_outfit_obj = wear_res
+            if worn_outfit_obj is not None:
+                formatted = wardrobe_store.format_outfit_one_line(
+                    worn_outfit_obj,
+                    max_chars=_OUTFIT_MAX_CHARS,
+                )
+                if formatted:
+                    effective_daily_outfit = formatted
+
+        await self._broadcast(
+            "schedule.updated",
+            {
+                "character_id": character_id,
+                "character_name": str(char_row["name"]),
+                "date": target_date,
+                "local_date": target_date,
+                "source": "daily_regen" if force_unlocked else "daily_gen",
+                "reason": "daily_regen" if force_unlocked else "daily_gen",
+                "fallback_used": fallback_used,
+                "town_weather": town_weather,
+                "daily_outfit": effective_daily_outfit,
+            },
+        )
+        if worn_outfit_obj is not None:
+            outfit_evt = {
+                "action": "daily_regen" if force_unlocked else "daily_gen",
+                "character_id": character_id,
+                "local_date": target_date,
+                "source": "fallback" if fallback_used else "daily_gen",
+                "current_outfit": worn_outfit_obj,
+            }
+            await self._broadcast("outfit.updated", {**outfit_evt, "data": dict(outfit_evt)})
+        if sync_diff is not None:
+            await self._dispatch_sync_move_or_walk(
+                character_id,
+                sync_diff,
+                source="daily_regen",
+                moved_event=moved_event,
+            )
+        if woke_up_triggered:
+            await self._emit_character_woke_up(
+                character_id=character_id,
+                character_name=str(char_row["name"]),
+                sync_diff=sync_diff,
+                source="daily_regen",
+            )
+
+        schedule = await self.get_schedule(character_id, local_date=target_date, now=local_dt)
+        schedule["generated"] = True
+        schedule["fallback_used"] = fallback_used
+        schedule["guard_rewritten"] = guard_rewritten
+        schedule["sfw_retry_used"] = sfw_retry_used
+        schedule["minimal_safe_retry_used"] = minimal_safe_retry_used
+        schedule["transient_retry_used"] = transient_retry_used
+        schedule["utility_fallback_used"] = utility_fallback_used
+        schedule["trace_id"] = trace_id
+        schedule["repeat_motifs"] = repeat_motifs
+        schedule["skipped_locked_hours"] = skipped_locked_hours
+        schedule["skipped_past_hours"] = skipped_past_hours
+        return schedule
+
+    # ---- 2. Interactive Real-Time Schedule Revision (4-Gate Pipeline) ----
+
+    @staticmethod
+    def _parse_optional_quarter_minute(raw_val: Any) -> tuple[int | None, bool]:
+        """Parse an optional start_minute and snap to 0/15/30/45. Returns (minute_or_none, was_snapped)."""
+        if raw_val is None or isinstance(raw_val, bool):
+            return None, False
+        try:
+            val = int(raw_val)
+        except (TypeError, ValueError):
+            return None, False
+        if not (0 <= val <= 59):
+            return None, False
+        snapped = floor_quarter_minute(val)
+        return snapped, snapped != val
+
+    @staticmethod
+    def _parse_optional_quarter_duration(raw_val: Any) -> tuple[int | None, bool]:
+        """Parse an optional duration_minutes and snap to 15/30/45/60. Returns (duration_or_none, was_snapped)."""
+        if raw_val is None or isinstance(raw_val, bool):
+            return None, False
+        try:
+            val = int(raw_val)
+        except (TypeError, ValueError):
+            return None, False
+        if val <= 0:
+            return None, False
+        snapped = max(15, min(60, ((val + 7) // 15) * 15))
+        return snapped, snapped != val
+
+    async def revise_from_interaction(
+        self,
+        character_id: str,
+        user_text: str,
+        *,
+        reply_content: str = "",
+        trigger_message_id: int | None = None,
+        reply_message_id: int | None = None,
+        expected_epoch: int | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Run the 4-gate interactive schedule revision pipeline with minute-level sub-slots and safety fences."""
+        valid_rooms = await self._load_valid_rooms()
+        place_room_names: list[str] = []
+        for info in valid_rooms.values():
+            place_room_names.append(info["room_name"])
+            place_room_names.append(info["place_name"])
+
+        # Gate 1: 0ms fast intent pre-filter scanning BOTH user_text and reply_content (0 LLM calls on chitchat)
+        effective_reply = (reply_content or "").strip()
+        gate1_trigger = _match_schedule_revision_trigger(user_text, place_room_names)
+        gate1_source = "user" if gate1_trigger is not None else ""
+
+        if gate1_trigger is None:
+            # If caller didn't pass reply_content explicitly, check the saved reply in DB
+            if not effective_reply and reply_message_id is not None:
+                reply_row = await self.db.fetchone(
+                    """
+                    SELECT content FROM timeline_messages
+                    WHERE id = ?
+                      AND sender_type = 'character'
+                      AND sender_id = ?
+                      AND recalled_at IS NULL
+                    LIMIT 1
+                    """,
+                    (int(reply_message_id), character_id),
+                )
+                if reply_row is not None and reply_row["content"]:
+                    effective_reply = str(reply_row["content"]).strip()
+            elif not effective_reply and trigger_message_id is not None:
+                reply_row = await self.db.fetchone(
+                    """
+                    SELECT content FROM timeline_messages
+                    WHERE sender_type = 'character'
+                      AND sender_id = ?
+                      AND id > ?
+                      AND recalled_at IS NULL
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (character_id, int(trigger_message_id)),
+                )
+                if reply_row is not None and reply_row["content"]:
+                    effective_reply = str(reply_row["content"]).strip()
+
+            if effective_reply:
+                reply_trigger = _match_reply_schedule_revision_trigger(effective_reply, place_room_names)
+                if reply_trigger is not None:
+                    gate1_trigger = reply_trigger
+                    gate1_source = "reply"
+
+        if gate1_trigger is None:
+            logger.info(
+                "schedule_revisor skipped at gate1: reason=no_schedule_intent character_id=%s user_len=%d reply_len=%d",
+                character_id,
+                len(user_text or ""),
+                len(effective_reply),
+            )
+            return {
+                "revised": False,
+                "skipped_reason": "no_schedule_intent",
+                "applied": [],
+                "skipped": [],
+                "moved": None,
+                "daily_outfit": None,
+                "trace_id": None,
+            }
+        logger.info(
+            "schedule_revisor passed gate1: character_id=%s source=%s trigger=%s",
+            character_id,
+            gate1_source,
+            gate1_trigger,
+        )
+
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        tomorrow_str = (local_dt.date() + timedelta(days=1)).isoformat()
+        current_hour = local_dt.hour
+        current_minute = local_dt.minute
+        current_bucket_start = floor_quarter_minute(current_minute)
+        char_row = await self._get_character(character_id)
+        char_name = str(char_row["name"])
+
+        # Pre-LLM snapshots for Fence 1 when trigger_message_id / reply_message_id is supplied
+        trigger_existed_before_llm = False
+        baseline_revision_id = 0
+        if trigger_message_id is not None:
+            trig_row = await self.db.fetchone(
+                "SELECT id, recalled_at FROM timeline_messages WHERE id = ?",
+                (int(trigger_message_id),),
+            )
+            if trig_row is not None:
+                trigger_existed_before_llm = True
+                if trig_row["recalled_at"] is not None:
+                    logger.info(
+                        "schedule_revisor skipped before LLM (trigger_message_recalled): "
+                        "character_id=%s trigger_message_id=%s",
+                        character_id,
+                        trigger_message_id,
+                    )
+                    return {
+                        "revised": False,
+                        "skipped_reason": "trigger_message_recalled",
+                        "applied": [],
+                        "skipped": [],
+                        "moved": None,
+                        "daily_outfit": None,
+                        "trace_id": None,
+                    }
+
+        if reply_message_id is not None:
+            reply_msg_row = await self.db.fetchone(
+                "SELECT id, recalled_at FROM timeline_messages WHERE id = ?",
+                (int(reply_message_id),),
+            )
+            if reply_msg_row is None or reply_msg_row["recalled_at"] is not None:
+                reason = "reply_message_deleted" if reply_msg_row is None else "reply_message_recalled"
+                logger.info(
+                    "schedule_revisor skipped before LLM (%s): "
+                    "character_id=%s trigger_message_id=%s reply_message_id=%s",
+                    reason,
+                    character_id,
+                    trigger_message_id,
+                    reply_message_id,
+                )
+                return {
+                    "revised": False,
+                    "skipped_reason": reason,
+                    "applied": [],
+                    "skipped": [],
+                    "moved": None,
+                    "daily_outfit": None,
+                    "trace_id": None,
+                }
+
+        if trigger_message_id is not None:
+            rev_base_row = await self.db.fetchone(
+                """
+                SELECT COALESCE(MAX(id), 0) AS max_id
+                FROM schedule_revisions
+                WHERE character_id = ? AND trigger_type IN ('user_interaction', 'manual')
+                """,
+                (character_id,),
+            )
+            baseline_revision_id = int(rev_base_row["max_id"]) if rev_base_row is not None else 0
+
+        # Gate 2: Gather recent turns visible to this character + unlocked upcoming slots/sub-slots
+        recent_rows = await self.db.fetchall(
+            """
+            SELECT id, sender_type, sender_id, content, visible_char_ids_json, created_at
+            FROM timeline_messages
+            WHERE recalled_at IS NULL
+            ORDER BY seq DESC
+            LIMIT 40
+            """
+        )
+        visible_recent: list[dict[str, Any]] = []
+        for r in recent_rows:
+            vis = _parse_json_list(r["visible_char_ids_json"])
+            if character_id in vis:
+                visible_recent.append(dict(r))
+                if len(visible_recent) >= 8:
+                    break
+        visible_recent.reverse()
+
+        upcoming_rows = await self.db.fetchall(
+            """
+            SELECT local_date, hour, start_minute, duration_minutes, room_id, activity, detail_note,
+                   companion_with_json, status
+            FROM schedule_slots
+            WHERE character_id = ?
+              AND locked_by_user = 0
+              AND (
+                (local_date = ? AND (hour > ? OR (hour = ? AND (start_minute + duration_minutes) > ?)))
+                OR local_date = ?
+              )
+            ORDER BY local_date ASC, hour ASC, start_minute ASC
+            """,
+            (character_id, today_str, current_hour, current_hour, current_bucket_start, tomorrow_str),
+        )
+
+        # A-5: Resolve true speaker labels (user / real character name / system event) to prevent misattribution
+        char_name_rows = await self.db.fetchall("SELECT id, name FROM characters")
+        char_name_map: dict[str, str] = {str(r["id"]): str(r["name"]) for r in char_name_rows}
+        char_name_map.setdefault(character_id, char_name)
+
+        dialogue_lines: list[str] = []
+        for m in visible_recent:
+            stype = str(m.get("sender_type") or "")
+            sid = str(m.get("sender_id") or "")
+            if stype == "user":
+                speaker = "用户"
+            elif stype == "system_event":
+                speaker = "系统事件"
+            elif stype == "character":
+                speaker = char_name_map.get(sid) or sid or "同伴角色"
+            else:
+                speaker = sid or "未知"
+            dialogue_lines.append(f"{speaker}: {m['content']}")
+
+        has_recent_user_text = any(
+            str(m.get("sender_type") or "") == "user" and user_text in str(m.get("content") or "")
+            for m in visible_recent[-3:]
+        )
+        if not dialogue_lines or not has_recent_user_text:
+            dialogue_lines.append(f"用户: {user_text}")
+
+        if effective_reply:
+            has_recent_reply = any(
+                str(m.get("sender_type") or "") == "character"
+                and str(m.get("sender_id") or "") == character_id
+                and effective_reply[:40] in str(m.get("content") or "")
+                for m in visible_recent[-3:]
+            )
+            if not has_recent_reply:
+                dialogue_lines.append(f"{char_name}: {effective_reply}")
+
+        slot_lines = [
+            f"- {r['local_date']} {format_slot_time_label(int(r['hour']), int(r['start_minute'] or 0), int(r['duration_minutes'] or 60))} "
+            f"| room_id={r['room_id']} | {r['activity']} ({r['status']})"
+            for r in upcoming_rows
+        ]
+        room_lines = [
+            f"- {rid}: {info['place_name']} · {info['room_name']}"
+            + ("（私密空间，仅当对话明确约定前往时选用）" if is_auto_schedule_excluded_room(info) else "")
+            for rid, info in valid_rooms.items()
+        ]
+
+        remaining_in_hour = 60 - current_bucket_start
+        system_prompt = (
+            "你是潮汐小镇的互动日程实时改写器。请根据最近对话判断是否需要改写当前目标角色的当前或后续日程（或今日穿搭）。\n"
+            "严格只输出一个 JSON 对象，格式如下：\n"
+            '{"should_revise": true/false, "daily_outfit": "可选，仅当换衣服时填写<=80字", '
+            '"revisions": [{"local_date": "YYYY-MM-DD", "hour": 14, "timing": "now或scheduled", '
+            '"start_minute": 0, "duration_minutes": 60, "room_id": "合法room_id", '
+            '"activity": "改写后的活动", "companion_with": ["user"], "reason": "改写原因"}]}\n'
+            "规则：\n"
+            "1. 【立即生效规则】若双方约定「现在/立刻/马上/这就去/飞奔回来/过来找你/去某地」等当下立刻发生的行动："
+            "必须修改当前小时（hour 等于当前小时），输出 \"timing\": \"now\"（以及 start_minute 等于当前15分钟刻度起点、"
+            "duration_minutes 为剩余时长或具体分钟数），立即生效，绝不要拖延到下一整点！\n"
+            "2. 【精确子时段规则】若约定稍后具体时刻（如 14:30 / 半小时后 / 下午3点），输出 \"timing\": \"scheduled\"，"
+            "并指定对应 hour、start_minute（仅允许 0/15/30/45）与 duration_minutes（仅允许 15/30/45/60，且 start_minute + duration_minutes <= 60）。"
+            "若活动跨整点，拆为多个小时条目；整点常规安排可设 start_minute=0, duration_minutes=60。\n"
+            "3. 禁止修改已经过去的小时或当前小时内已结束的子时段（仅允许修改当前15分钟刻度及之后）。\n"
+            "4. room_id 必须严格来自合法房间列表。\n"
+            f"5. 多角色同场对话时，请严格核对每条发言的真实说话人；仅当约定明确涉及当前目标角色「{char_name}」"
+            f"（或明确包含所有在场角色）时才输出改写，切勿把仅针对其他同伴的约定套用到「{char_name}」身上。\n"
+            f"6. 虽然角色平时默认回各自专属卧室休息，但若对话中用户与「{char_name}」（或双角色一起）明确约定去用户卧室"
+            "（home_my_bedroom）一起睡、留宿或过夜，应将对应今日晚间/入睡的未锁定槽位（如晚间睡前至 23:00，或凌晨当前小时起的睡眠时段）"
+            '的 room_id 改写为 "home_my_bedroom"，并在 companion_with 中包含 "user"。\n'
+            "7. 若对话并未改变任何行程或穿搭，返回 {\"should_revise\": false, \"revisions\": []}。"
+        )
+        user_prompt = (
+            f"当前目标角色：{char_name}（id={character_id}）\n"
+            f"当前本地时间：{today_str} {current_hour:02d}:{current_minute:02d}"
+            f"（当前15分钟刻度：{current_hour:02d}:{current_bucket_start:02d}，本小时剩余 {remaining_in_hour} 分钟）\n"
+            f"最近对话：\n" + "\n".join(dialogue_lines) + "\n\n"
+            f"当前及后续未锁定日程：\n" + ("\n".join(slot_lines) if slot_lines else "（暂无已排槽位）") + "\n\n"
+            f"合法房间列表：\n" + "\n".join(room_lines)
+        )
+
+        manifest = {
+            "purpose": "schedule_revisor",
+            "character_id": character_id,
+            "local_date": today_str,
+            "current_hour": current_hour,
+            "current_minute": current_minute,
+            "current_bucket_start": current_bucket_start,
+            "expected_epoch": expected_epoch,
+            "trigger_message_id": trigger_message_id,
+            "reply_message_id": reply_message_id,
+            "gate1_source": gate1_source,
+            "gate1_trigger": gate1_trigger,
+            "slots": [
+                {"slot_key": "revisor_system", "rendered_text": system_prompt},
+                {"slot_key": "revisor_input", "rendered_text": user_prompt},
+            ],
+        }
+
+        trace_id: str | None = None
+        raw_revisor_content = ""
+        try:
+            if self.llm_client is None:
+                raise RuntimeError("llm_client is not configured")
+            llm_res = await self.llm_client.complete(
+                purpose="schedule_revisor",
+                system_prompt=system_prompt,
+                messages=[{"role": "user", "content": user_prompt}],
+                manifest=manifest,
+                character_id=character_id,
+            )
+            trace_id = getattr(llm_res, "trace_id", None)
+            raw_revisor_content = str(getattr(llm_res, "content", "") or "")
+            if _is_moderation_refusal(raw_revisor_content):
+                raise ValueError("LLM moderation refusal detected in schedule_revisor response")
+            patch = _extract_json_object(raw_revisor_content)
+        except Exception as exc:
+            logger.warning(
+                "schedule_revisor LLM call/parse failed: character_id=%s trace_id=%s refusal=%s err=%s raw_preview=%r",
+                character_id,
+                trace_id,
+                _is_moderation_refusal(raw_revisor_content),
+                exc,
+                _preview_llm_text(raw_revisor_content),
+            )
+            return {
+                "revised": False,
+                "skipped_reason": "llm_error",
+                "error": str(exc),
+                "applied": [],
+                "skipped": [],
+                "moved": None,
+                "daily_outfit": None,
+                "trace_id": trace_id,
+            }
+
+        should_revise = bool(patch.get("should_revise"))
+        raw_revisions = patch.get("revisions") if isinstance(patch.get("revisions"), list) else []
+        raw_outfit = patch.get("daily_outfit")
+        new_outfit = (
+            _truncate_clean(raw_outfit, _OUTFIT_MAX_CHARS)
+            if isinstance(raw_outfit, str) and raw_outfit.strip()
+            else None
+        )
+
+        if not should_revise and not raw_revisions and not new_outfit:
+            logger.info(
+                "schedule_revisor decided no revision needed: character_id=%s trace_id=%s",
+                character_id,
+                trace_id,
+            )
+            return {
+                "revised": False,
+                "skipped_reason": "no_revision_needed",
+                "applied": [],
+                "skipped": [],
+                "moved": None,
+                "daily_outfit": None,
+                "trace_id": trace_id,
+            }
+
+        # Gate 3: Safety fences + transactional sub-segment commit + 0s immediate live state sync
+        applied: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        sync_diff: dict[str, Any] | None = None
+        moved_event: dict[str, Any] | None = None
+        woke_up_triggered = False
+        outfit_updated: str | None = None
+        walk_enabled = self._is_walk_enabled()
+        now_iso = utc_now_iso()
+
+        async with self.db.write_transaction() as conn:
+            # Fence 1: Trigger-message recall / newer-revision guard (or legacy epoch check when trigger_message_id omitted)
+            state_row = await _conn_fetchone(
+                conn,
+                "SELECT room_id, activity_text, sleep_state, input_epoch FROM character_states WHERE character_id = ?",
+                (character_id,),
+            )
+            current_epoch = int(state_row["input_epoch"]) if state_row is not None else 0
+
+            if trigger_message_id is not None:
+                trig_now = await _conn_fetchone(
+                    conn,
+                    "SELECT id, recalled_at FROM timeline_messages WHERE id = ?",
+                    (int(trigger_message_id),),
+                )
+                if trig_now is not None and trig_now["recalled_at"] is not None:
+                    logger.info(
+                        "schedule_revisor dropped patch (trigger_message_recalled): "
+                        "character_id=%s trigger_message_id=%s trace_id=%s",
+                        character_id,
+                        trigger_message_id,
+                        trace_id,
+                    )
+                    return {
+                        "revised": False,
+                        "skipped_reason": "trigger_message_recalled",
+                        "applied": [],
+                        "skipped": [],
+                        "moved": None,
+                        "daily_outfit": None,
+                        "trace_id": trace_id,
+                    }
+                if trig_now is None and trigger_existed_before_llm:
+                    logger.info(
+                        "schedule_revisor dropped patch (trigger_message_deleted): "
+                        "character_id=%s trigger_message_id=%s trace_id=%s",
+                        character_id,
+                        trigger_message_id,
+                        trace_id,
+                    )
+                    return {
+                        "revised": False,
+                        "skipped_reason": "trigger_message_deleted",
+                        "applied": [],
+                        "skipped": [],
+                        "moved": None,
+                        "daily_outfit": None,
+                        "trace_id": trace_id,
+                    }
+
+            if reply_message_id is not None:
+                reply_now = await _conn_fetchone(
+                    conn,
+                    "SELECT id, recalled_at FROM timeline_messages WHERE id = ?",
+                    (int(reply_message_id),),
+                )
+                if reply_now is None or reply_now["recalled_at"] is not None:
+                    reason = "reply_message_deleted" if reply_now is None else "reply_message_recalled"
+                    logger.info(
+                        "schedule_revisor dropped patch (%s): "
+                        "character_id=%s trigger_message_id=%s reply_message_id=%s trace_id=%s",
+                        reason,
+                        character_id,
+                        trigger_message_id,
+                        reply_message_id,
+                        trace_id,
+                    )
+                    return {
+                        "revised": False,
+                        "skipped_reason": reason,
+                        "applied": [],
+                        "skipped": [],
+                        "moved": None,
+                        "daily_outfit": None,
+                        "trace_id": trace_id,
+                    }
+
+            if trigger_message_id is not None:
+                newer_rev = await _conn_fetchone(
+                    conn,
+                    """
+                    SELECT id, trigger_type, trigger_message_id
+                    FROM schedule_revisions
+                    WHERE character_id = ?
+                      AND id > ?
+                      AND (
+                        trigger_type = 'manual'
+                        OR (
+                          trigger_type = 'user_interaction'
+                          AND (trigger_message_id IS NULL OR trigger_message_id >= ?)
+                        )
+                      )
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (character_id, baseline_revision_id, int(trigger_message_id)),
+                )
+                if newer_rev is not None:
+                    logger.info(
+                        "schedule_revisor dropped superseded patch: character_id=%s trigger_message_id=%s "
+                        "baseline_rev_id=%d newer_rev_id=%d newer_trigger=%s trace_id=%s",
+                        character_id,
+                        trigger_message_id,
+                        baseline_revision_id,
+                        int(newer_rev["id"]),
+                        str(newer_rev["trigger_type"]),
+                        trace_id,
+                    )
+                    return {
+                        "revised": False,
+                        "skipped_reason": "superseded_by_newer_revision",
+                        "newer_revision_id": int(newer_rev["id"]),
+                        "applied": [],
+                        "skipped": [],
+                        "moved": None,
+                        "daily_outfit": None,
+                        "trace_id": trace_id,
+                    }
+
+                if expected_epoch is not None and current_epoch != expected_epoch:
+                    logger.info(
+                        "schedule_revisor proceeding despite input_epoch advance (normal consecutive turn): "
+                        "character_id=%s trigger_message_id=%s expected_epoch=%d current_epoch=%d trace_id=%s",
+                        character_id,
+                        trigger_message_id,
+                        expected_epoch,
+                        current_epoch,
+                        trace_id,
+                    )
+            elif expected_epoch is not None and current_epoch != expected_epoch:
+                logger.info(
+                    "schedule_revisor dropped stale patch (legacy epoch fence): "
+                    "character_id=%s expected_epoch=%d current_epoch=%d trace_id=%s",
+                    character_id,
+                    expected_epoch,
+                    current_epoch,
+                    trace_id,
+                )
+                return {
+                    "revised": False,
+                    "skipped_reason": "stale_epoch",
+                    "expected_epoch": expected_epoch,
+                    "current_epoch": current_epoch,
+                    "applied": [],
+                    "skipped": [],
+                    "moved": None,
+                    "daily_outfit": None,
+                    "trace_id": trace_id,
+                }
+
+            written_slot_reasons: dict[int, str] = {}
+            written_date_hours: set[tuple[str, int]] = set()
+
+            for rev in raw_revisions:
+                if not isinstance(rev, dict) or "hour" not in rev:
+                    logger.info("schedule_revisor skipped malformed revision entry: %r", rev)
+                    skipped.append({"reason": "malformed_entry", "entry": rev})
+                    continue
+
+                slot_date = str(rev.get("local_date") or today_str).strip()
+                if not _DATE_RE.match(slot_date):
+                    logger.info("schedule_revisor skipped invalid date: %r", slot_date)
+                    skipped.append({"local_date": slot_date, "reason": "invalid_date"})
+                    continue
+
+                try:
+                    hour = int(rev["hour"])
+                except (TypeError, ValueError):
+                    logger.info("schedule_revisor skipped non-integer hour: %r", rev.get("hour"))
+                    skipped.append({"local_date": slot_date, "reason": "invalid_hour"})
+                    continue
+
+                if not (0 <= hour <= 23):
+                    logger.info("schedule_revisor skipped out-of-range hour=%d", hour)
+                    skipped.append({"local_date": slot_date, "hour": hour, "reason": "invalid_hour"})
+                    continue
+
+                # Fence 2a: Past-day / past-hour guard
+                if slot_date < today_str or (slot_date == today_str and hour < current_hour):
+                    logger.info(
+                        "schedule_revisor blocked past slot: character_id=%s date=%s hour=%d current_hour=%d",
+                        character_id,
+                        slot_date,
+                        hour,
+                        current_hour,
+                    )
+                    skipped.append({"local_date": slot_date, "hour": hour, "reason": "past_slot"})
+                    continue
+
+                # Parse & normalize sub-hour timing / start_minute / duration_minutes
+                timing = str(rev.get("timing") or "").strip().lower()
+                parsed_sm, sm_snapped = self._parse_optional_quarter_minute(rev.get("start_minute"))
+                parsed_dm, dm_snapped = self._parse_optional_quarter_duration(rev.get("duration_minutes"))
+                if sm_snapped:
+                    logger.info(
+                        "schedule_revisor snapped start_minute %r -> %d: char=%s date=%s hour=%d",
+                        rev.get("start_minute"),
+                        parsed_sm,
+                        character_id,
+                        slot_date,
+                        hour,
+                    )
+                if dm_snapped:
+                    logger.info(
+                        "schedule_revisor snapped duration_minutes %r -> %d: char=%s date=%s hour=%d",
+                        rev.get("duration_minutes"),
+                        parsed_dm,
+                        character_id,
+                        slot_date,
+                        hour,
+                    )
+
+                is_current_hour = (slot_date == today_str and hour == current_hour)
+                if is_current_hour:
+                    if timing == "now" or parsed_sm is None:
+                        if parsed_sm is not None and parsed_sm != current_bucket_start:
+                            logger.info(
+                                "schedule_revisor aligned timing='now' start_minute %d -> %d: char=%s date=%s hour=%d",
+                                parsed_sm,
+                                current_bucket_start,
+                                character_id,
+                                slot_date,
+                                hour,
+                            )
+                        start_minute = current_bucket_start
+                        max_dur = 60 - start_minute
+                        if parsed_dm is not None and parsed_dm > max_dur:
+                            logger.info(
+                                "schedule_revisor capped duration_minutes %d -> %d for current hour: char=%s date=%s hour=%d start=%d",
+                                parsed_dm,
+                                max_dur,
+                                character_id,
+                                slot_date,
+                                hour,
+                                start_minute,
+                            )
+                        duration_minutes = min(parsed_dm, max_dur) if parsed_dm is not None else max_dur
+                        if duration_minutes < 15:
+                            duration_minutes = 15
+                    else:
+                        start_minute = parsed_sm
+                        max_dur = 60 - start_minute
+                        if parsed_dm is not None and parsed_dm > max_dur:
+                            logger.info(
+                                "schedule_revisor capped duration_minutes %d -> %d to fit hour boundary: char=%s date=%s hour=%d start=%d",
+                                parsed_dm,
+                                max_dur,
+                                character_id,
+                                slot_date,
+                                hour,
+                                start_minute,
+                            )
+                        duration_minutes = min(parsed_dm if parsed_dm is not None else max_dur, max_dur)
+                        if duration_minutes < 15:
+                            duration_minutes = 15
+
+                        # Fence 2b: Minute-level past sub-slot guard & forward clipping
+                        end_minute = start_minute + duration_minutes
+                        if end_minute <= current_bucket_start:
+                            logger.info(
+                                "schedule_revisor blocked past sub-slot: character_id=%s date=%s hour=%d "
+                                "start_minute=%d duration_minutes=%d current_bucket=%d",
+                                character_id,
+                                slot_date,
+                                hour,
+                                start_minute,
+                                duration_minutes,
+                                current_bucket_start,
+                            )
+                            skipped.append(
+                                {
+                                    "local_date": slot_date,
+                                    "hour": hour,
+                                    "start_minute": start_minute,
+                                    "duration_minutes": duration_minutes,
+                                    "reason": "past_slot",
+                                }
+                            )
+                            continue
+                        if start_minute < current_bucket_start:
+                            logger.info(
+                                "schedule_revisor clipped revision crossing current bucket: character_id=%s "
+                                "date=%s hour=%d %02d..%02d -> %02d..%02d (current_bucket=%d)",
+                                character_id,
+                                slot_date,
+                                hour,
+                                start_minute,
+                                end_minute,
+                                current_bucket_start,
+                                end_minute,
+                                current_bucket_start,
+                            )
+                            start_minute = current_bucket_start
+                            duration_minutes = end_minute - current_bucket_start
+                else:
+                    start_minute = parsed_sm if parsed_sm is not None else 0
+                    max_dur = 60 - start_minute
+                    if parsed_dm is not None and parsed_dm > max_dur:
+                        logger.info(
+                            "schedule_revisor capped future duration_minutes %d -> %d to fit hour boundary: char=%s date=%s hour=%d start=%d",
+                            parsed_dm,
+                            max_dur,
+                            character_id,
+                            slot_date,
+                            hour,
+                            start_minute,
+                        )
+                    duration_minutes = min(parsed_dm if parsed_dm is not None else max_dur, max_dur)
+                    if duration_minutes < 15:
+                        duration_minutes = 15
+
+                target_end_min = start_minute + duration_minutes
+
+                # Fence 3: Manual user lock guard (check existing segments overlapping target interval)
+                existing_hour_rows = await _conn_fetchall(
+                    conn,
+                    """
+                    SELECT * FROM schedule_slots
+                    WHERE character_id = ? AND local_date = ? AND hour = ?
+                    ORDER BY start_minute ASC, id ASC
+                    """,
+                    (character_id, slot_date, hour),
+                )
+                overlapping_existing = [
+                    r
+                    for r in existing_hour_rows
+                    if int(r["start_minute"] or 0) < target_end_min
+                    and start_minute < (int(r["start_minute"] or 0) + int(r["duration_minutes"] or 60))
+                ]
+                if overlapping_existing and all(int(r["locked_by_user"] or 0) == 1 for r in overlapping_existing):
+                    logger.info(
+                        "schedule_revisor blocked locked slot: character_id=%s date=%s hour=%d range=%02d..%02d",
+                        character_id,
+                        slot_date,
+                        hour,
+                        start_minute,
+                        target_end_min,
+                    )
+                    skipped.append(
+                        {
+                            "local_date": slot_date,
+                            "hour": hour,
+                            "start_minute": start_minute,
+                            "duration_minutes": duration_minutes,
+                            "reason": "locked_by_user",
+                        }
+                    )
+                    continue
+
+                # Fence 4: Valid room guard
+                new_room_id = str(rev.get("room_id") or "").strip()
+                if new_room_id not in valid_rooms:
+                    logger.info(
+                        "schedule_revisor blocked invalid room: character_id=%s date=%s hour=%d room_id=%r",
+                        character_id,
+                        slot_date,
+                        hour,
+                        new_room_id,
+                    )
+                    skipped.append(
+                        {
+                            "local_date": slot_date,
+                            "hour": hour,
+                            "start_minute": start_minute,
+                            "duration_minutes": duration_minutes,
+                            "room_id": new_room_id,
+                            "reason": "invalid_room",
+                        }
+                    )
+                    continue
+
+                primary_existing = overlapping_existing[0] if overlapping_existing else (
+                    existing_hour_rows[0] if existing_hour_rows else None
+                )
+                new_activity = str(rev.get("activity") or "").strip()
+                if not new_activity:
+                    new_activity = (
+                        str(primary_existing["activity"])
+                        if primary_existing is not None
+                        else f"在{valid_rooms[new_room_id]['room_name']}活动"
+                    )
+                new_detail = str(
+                    rev.get("detail_note")
+                    if rev.get("detail_note") is not None
+                    else (primary_existing["detail_note"] if primary_existing is not None else "")
+                ).strip()
+                comp_raw = rev.get("companion_with")
+                companions = [str(x) for x in comp_raw] if isinstance(comp_raw, list) else []
+                reason_text = str(rev.get("reason") or "聊天互动实时调整").strip()
+
+                upsert_res = await self.upsert_hour_segment(
+                    conn,
+                    character_id,
+                    slot_date,
+                    hour,
+                    start_minute,
+                    duration_minutes,
+                    {
+                        "room_id": new_room_id,
+                        "activity": new_activity,
+                        "detail_note": new_detail,
+                        "companion_with": companions,
+                        "status": "modified",
+                        "execution_receipt": None,
+                        "source": "user_interaction",
+                        "locked_by_user": 0,
+                    },
+                    respect_locked=True,
+                    now_iso=now_iso,
+                )
+                if not upsert_res["written"]:
+                    skipped.append(
+                        {
+                            "local_date": slot_date,
+                            "hour": hour,
+                            "start_minute": start_minute,
+                            "duration_minutes": duration_minutes,
+                            "reason": upsert_res["skipped_reason"] or "locked_by_user",
+                        }
+                    )
+                    continue
+
+                before_segs = upsert_res["before_segments"]
+                if before_segs:
+                    primary_before = before_segs[0]
+                    before_obj: dict[str, Any] = {
+                        "start_minute": int(primary_before.get("start_minute") or 0),
+                        "duration_minutes": int(primary_before.get("duration_minutes") or 60),
+                        "room_id": primary_before["room_id"],
+                        "activity": primary_before["activity"],
+                        "detail_note": primary_before["detail_note"],
+                        "companion_with": _parse_json_list(primary_before["companion_with_json"]),
+                        "status": primary_before["status"],
+                        "source": primary_before["source"],
+                    }
+                    if len(before_segs) > 1:
+                        before_obj["segments"] = [self._segment_snapshot(s) for s in before_segs]
+                else:
+                    before_obj = {}
+
+                for wseg in upsert_res["written_segments"]:
+                    w_sm = int(wseg["start_minute"])
+                    w_dm = int(wseg["duration_minutes"])
+                    after_obj = {
+                        "start_minute": w_sm,
+                        "duration_minutes": w_dm,
+                        "room_id": new_room_id,
+                        "activity": new_activity,
+                        "detail_note": new_detail,
+                        "companion_with": companions,
+                        "status": "modified",
+                        "source": "user_interaction",
+                    }
+                    await conn.execute(
+                        """
+                        INSERT INTO schedule_revisions (
+                          character_id, local_date, hour, start_minute, duration_minutes,
+                          before_json, after_json, reason, trigger_type, trigger_message_id, trace_id, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'user_interaction', ?, ?, ?)
+                        """,
+                        (
+                            character_id,
+                            slot_date,
+                            hour,
+                            w_sm,
+                            w_dm,
+                            json.dumps(before_obj, ensure_ascii=False),
+                            json.dumps(after_obj, ensure_ascii=False),
+                            reason_text,
+                            trigger_message_id,
+                            trace_id,
+                            now_iso,
+                        ),
+                    )
+
+                    applied.append(
+                        {
+                            "slot_id": int(wseg["id"]),
+                            "local_date": slot_date,
+                            "hour": hour,
+                            "start_minute": w_sm,
+                            "duration_minutes": w_dm,
+                            "end_minute": w_sm + w_dm,
+                            "time_label": format_slot_time_label(hour, w_sm, w_dm),
+                            "room_id": new_room_id,
+                            "room_name": valid_rooms[new_room_id]["room_name"],
+                            "place_name": valid_rooms[new_room_id]["place_name"],
+                            "activity": new_activity,
+                            "companion_with": companions,
+                            "reason": reason_text,
+                        }
+                    )
+
+                    written_slot_reasons[int(wseg["id"])] = reason_text
+                    written_date_hours.add((slot_date, hour))
+
+            # Immediately sync character_states if any written sub-segment covers the commit-time active (date, hour, minute).
+            # When now is None (live runtime), re-sample current local clock so an LLM call spanning a
+            # 15-minute/hour boundary (e.g. 14:14:56 -> 14:15:02) never writes back an already-ended sub-slot.
+            if written_slot_reasons:
+                commit_dt = _resolve_local_dt(tz, None) if now is None else local_dt
+                commit_date = commit_dt.strftime("%Y-%m-%d")
+                commit_hour = commit_dt.hour
+                commit_minute = commit_dt.minute
+                if (commit_date, commit_hour) in written_date_hours:
+                    active_slot = await get_active_slot_for_time(
+                        conn, character_id, commit_date, commit_hour, commit_minute
+                    )
+                    active_slot_id = int(active_slot["id"]) if active_slot is not None else None
+                    if active_slot is not None and active_slot_id in written_slot_reasons:
+                        sync_diff = await sync_character_state_from_slot(
+                            conn,
+                            character_id,
+                            active_slot,
+                            now_iso=now_iso,
+                            defer_room_move=walk_enabled,
+                        )
+                        logger.info(
+                            "schedule_revisor synced active sub-slot immediately: char=%s date=%s time=%02d:%02d "
+                            "slot_id=%d room=%s->%s sleep=%s->%s deferred_walk=%s",
+                            character_id,
+                            commit_date,
+                            commit_hour,
+                            commit_minute,
+                            active_slot_id,
+                            sync_diff["old_room_id"],
+                            sync_diff["new_room_id"],
+                            sync_diff["old_sleep_state"],
+                            sync_diff["new_sleep_state"],
+                            sync_diff["deferred_walk"],
+                        )
+                        moved_event = self._build_moved_event(
+                            character_id=character_id,
+                            character_name=char_name,
+                            diff=sync_diff,
+                            valid_rooms=valid_rooms,
+                            activity_text=str(active_slot["activity"] or ""),
+                            reason=written_slot_reasons[active_slot_id],
+                        )
+                        if sync_diff["woke_up"]:
+                            woke_up_triggered = True
+                    elif (today_str, current_hour) in written_date_hours:
+                        logger.info(
+                            "schedule_revisor deferred immediate state sync (written sub-slot does not cover commit time): "
+                            "char=%s pre_llm=%s %02d:%02d commit=%s %02d:%02d active_slot_id=%s",
+                            character_id,
+                            today_str,
+                            current_hour,
+                            current_minute,
+                            commit_date,
+                            commit_hour,
+                            commit_minute,
+                            active_slot_id,
+                        )
+                elif (today_str, current_hour) in written_date_hours:
+                    logger.info(
+                        "schedule_revisor skipped immediate state sync (crossed hour/day boundary during LLM): "
+                        "char=%s pre_llm=%s %02d:%02d commit=%s %02d:%02d",
+                        character_id,
+                        today_str,
+                        current_hour,
+                        current_minute,
+                        commit_date,
+                        commit_hour,
+                        commit_minute,
+                    )
+
+            if new_outfit:
+                outfit_cfg = await self._read_config_dict_in_conn(conn, "daily_outfit_by_char_date")
+                outfit_cfg[f"{character_id}:{today_str}"] = new_outfit
+                await self._write_config_dict_in_conn(
+                    conn, "daily_outfit_by_char_date", outfit_cfg, now_iso, max_entries=60
+                )
+                outfit_updated = new_outfit
+
+        # Gate 4: Sync outfit to wardrobe_store + real-time WebSocket push (outside DB transaction)
+        revised_outfit_obj: dict[str, Any] | None = None
+        if outfit_updated:
+            try:
+                wear_res = await wardrobe_store.wear_outfit(
+                    self.db,
+                    character_id,
+                    name="",
+                    description=outfit_updated,
+                    source="chat_change",
+                    trigger_message_id=trigger_message_id,
+                    local_date=today_str,
+                    hour=current_hour,
+                )
+                if isinstance(wear_res, dict) and "current_outfit" in wear_res:
+                    raw_cur = wear_res.get("current_outfit")
+                    revised_outfit_obj = raw_cur if isinstance(raw_cur, dict) else None
+                elif isinstance(wear_res, dict):
+                    revised_outfit_obj = wear_res
+            except Exception as exc:
+                logger.warning(
+                    "schedule_revisor failed syncing revised outfit to wardrobe_store for char=%s: %s",
+                    character_id,
+                    exc,
+                )
+
+        revised = bool(applied or outfit_updated)
+        if revised:
+            changed_slots = [
+                {
+                    "slot_id": item.get("slot_id"),
+                    "hour": item["hour"],
+                    "start_minute": item["start_minute"],
+                    "duration_minutes": item["duration_minutes"],
+                    "time_label": item["time_label"],
+                    "room_id": item["room_id"],
+                    "room_name": item["room_name"],
+                    "place_name": item["place_name"],
+                    "activity": item["activity"],
+                }
+                for item in applied
+            ]
+            summary = _build_schedule_update_summary(changed_slots, daily_outfit=outfit_updated)
+            broadcast_date = str(applied[0]["local_date"]) if applied else today_str
+            await self._broadcast(
+                "schedule.updated",
+                {
+                    "character_id": character_id,
+                    "character_name": char_name,
+                    "date": broadcast_date,
+                    "local_date": broadcast_date,
+                    "source": "user_interaction",
+                    "trigger_type": "user_interaction",
+                    "summary": summary,
+                    "changed_slots": changed_slots,
+                    "applied": applied,
+                    "daily_outfit": outfit_updated,
+                    "trace_id": trace_id,
+                },
+            )
+        if revised_outfit_obj is not None:
+            outfit_evt = {
+                "action": "schedule_revisor",
+                "character_id": character_id,
+                "local_date": today_str,
+                "source": "chat_change",
+                "current_outfit": revised_outfit_obj,
+            }
+            await self._broadcast("outfit.updated", {**outfit_evt, "data": dict(outfit_evt)})
+        transit_payload: dict[str, Any] | None = None
+        if sync_diff is not None:
+            transit_payload = await self._dispatch_sync_move_or_walk(
+                character_id,
+                sync_diff,
+                source="user_interaction",
+                moved_event=moved_event,
+            )
+        if woke_up_triggered:
+            await self._emit_character_woke_up(
+                character_id=character_id,
+                character_name=char_name,
+                sync_diff=sync_diff,
+                source="user_interaction",
+            )
+
+        return {
+            "revised": revised,
+            "skipped_reason": None if revised else ("all_revisions_blocked" if skipped else "no_changes"),
+            "applied": applied,
+            "skipped": skipped,
+            "moved": None if transit_payload is not None else moved_event,
+            "transit": transit_payload,
+            "daily_outfit": outfit_updated,
+            "trace_id": trace_id,
+        }
+
+    # ---- 3. Query, Manual Split/Merge, Slot Patch & Revision Audit ----
+
+    async def _fetch_enriched_hour_slots(
+        self,
+        character_id: str,
+        local_date: str,
+        hour: int,
+    ) -> list[dict[str, Any]]:
+        rows = await self.db.fetchall(
+            """
+            SELECT s.*, r.name AS room_name, r.place_id AS place_id, p.name AS place_name
+            FROM schedule_slots s
+            LEFT JOIN rooms r ON r.id = s.room_id
+            LEFT JOIN town_places p ON p.id = r.place_id
+            WHERE s.character_id = ? AND s.local_date = ? AND s.hour = ?
+            ORDER BY s.start_minute ASC, s.id ASC
+            """,
+            (character_id, local_date, int(hour)),
+        )
+        return [serialize_slot_row(r) for r in rows]
+
+    async def split_hour(
+        self,
+        character_id: str,
+        local_date: str,
+        hour: int,
+        mode: str = "split_at",
+        split_at_minute: int | None = None,
+        second_room_id: str | None = None,
+        second_activity: str | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Manually split an hour into 15-minute sub-segments ('split_at' or 'quarters'), sync state, and broadcast."""
+        if not _DATE_RE.match(local_date):
+            raise AppError("ERR_INVALID_DATE", f"非法日期格式: {local_date}（需 YYYY-MM-DD）", status_code=400)
+        try:
+            date.fromisoformat(local_date)
+        except ValueError as exc:
+            raise AppError("ERR_INVALID_DATE", f"无效日期: {local_date}", status_code=400) from exc
+
+        h = int(hour)
+        if not (0 <= h <= 23):
+            raise AppError("ERR_INVALID_HOUR", f"非法小时: {h}（需 0..23）", status_code=400)
+
+        norm_mode = (mode or "split_at").strip().lower()
+        if norm_mode not in ("split_at", "quarters"):
+            raise AppError(
+                "ERR_INVALID_SPLIT_MODE",
+                f"非法拆分模式: {mode}（仅支持 split_at 或 quarters）",
+                status_code=400,
+            )
+
+        target_split_min: int | None = None
+        if norm_mode == "split_at":
+            if split_at_minute is None or isinstance(split_at_minute, bool):
+                raise AppError("ERR_INVALID_SPLIT_MINUTE", "split_at 模式必须提供 split_at_minute（15/30/45）", status_code=400)
+            try:
+                target_split_min = int(split_at_minute)
+            except (TypeError, ValueError) as exc:
+                raise AppError("ERR_INVALID_SPLIT_MINUTE", "split_at_minute 必须为 15、30 或 45", status_code=400) from exc
+            if target_split_min not in (15, 30, 45):
+                raise AppError("ERR_INVALID_SPLIT_MINUTE", "split_at_minute 必须为 15、30 或 45", status_code=400)
+
+        char_row = await self._get_character(character_id)
+        char_name = str(char_row["name"])
+        valid_rooms = await self._load_valid_rooms()
+
+        cleaned_second_room: str | None = None
+        if second_room_id is not None and str(second_room_id).strip():
+            cand_room = str(second_room_id).strip()
+            if cand_room not in valid_rooms:
+                raise AppError(
+                    "ERR_INVALID_ROOM",
+                    f"房间 '{cand_room}' 不存在或未启用",
+                    status_code=400,
+                    detail={"room_id": cand_room},
+                )
+            cleaned_second_room = cand_room
+
+        cleaned_second_activity: str | None = None
+        if second_activity is not None and str(second_activity).strip():
+            cleaned_second_activity = str(second_activity).strip()
+
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        now_iso = utc_now_iso()
+
+        sync_diff: dict[str, Any] | None = None
+        moved_event: dict[str, Any] | None = None
+        woke_up_triggered = False
+        walk_enabled = self._is_walk_enabled()
+        mutated = False
+
+        async with self.db.write_transaction() as conn:
+            existing_rows = await _conn_fetchall(
+                conn,
+                """
+                SELECT * FROM schedule_slots
+                WHERE character_id = ? AND local_date = ? AND hour = ?
+                ORDER BY start_minute ASC, id ASC
+                """,
+                (character_id, local_date, h),
+            )
+            if not existing_rows:
+                raise AppError(
+                    "ERR_SLOT_NOT_FOUND",
+                    f"{local_date} {h:02d}:00 暂无日程槽位可拆分",
+                    status_code=404,
+                )
+
+            existing_segs = [
+                {
+                    "id": int(r["id"]),
+                    "character_id": str(r["character_id"]),
+                    "local_date": str(r["local_date"]),
+                    "hour": int(r["hour"]),
+                    "start_minute": int(r["start_minute"] or 0),
+                    "duration_minutes": int(r["duration_minutes"] or 60),
+                    "room_id": r["room_id"],
+                    "activity": str(r["activity"]),
+                    "detail_note": str(r["detail_note"] or ""),
+                    "companion_with_json": str(r["companion_with_json"] or "[]"),
+                    "status": str(r["status"] or "planned"),
+                    "execution_receipt": r["execution_receipt"],
+                    "source": str(r["source"] or "daily_gen"),
+                    "locked_by_user": int(r["locked_by_user"] or 0),
+                    "updated_at": str(r["updated_at"] or now_iso),
+                }
+                for r in existing_rows
+            ]
+
+            before_snaps = [self._segment_snapshot(s) for s in existing_segs]
+            new_segments: list[dict[str, Any]] = []
+            rev_start = 0
+            rev_dur = 60
+            rev_reason = "手动细化时段"
+
+            if norm_mode == "quarters":
+                rev_start = 0
+                rev_dur = 60
+                rev_reason = "手动将整点细分为 4×15 分钟时段"
+                used_old_ids: set[int] = set()
+                for q_start in VALID_START_MINUTES:
+                    owner = next(
+                        (
+                            s
+                            for s in existing_segs
+                            if s["start_minute"] <= q_start < (s["start_minute"] + s["duration_minutes"])
+                        ),
+                        existing_segs[-1],
+                    )
+                    seg_id = (
+                        int(owner["id"])
+                        if (int(owner["start_minute"]) == q_start and int(owner["id"]) not in used_old_ids)
+                        else None
+                    )
+                    if seg_id is not None:
+                        used_old_ids.add(seg_id)
+                    new_segments.append(
+                        {
+                            **owner,
+                            "id": seg_id,
+                            "start_minute": q_start,
+                            "duration_minutes": 15,
+                            "updated_at": now_iso,
+                        }
+                    )
+                mutated = len(existing_segs) != 4
+            else:
+                assert target_split_min is not None
+                rev_reason = f"手动在 {h:02d}:{target_split_min:02d} 拆分子时段"
+                split_done = False
+                for seg in existing_segs:
+                    s_start = int(seg["start_minute"])
+                    s_end = s_start + int(seg["duration_minutes"])
+                    if s_start < target_split_min < s_end:
+                        # Split this segment into [s_start, target_split_min) and [target_split_min, s_end)
+                        first_seg = {
+                            **seg,
+                            "start_minute": s_start,
+                            "duration_minutes": target_split_min - s_start,
+                            "updated_at": now_iso,
+                        }
+                        has_override = cleaned_second_room is not None or cleaned_second_activity is not None
+                        second_seg = {
+                            **seg,
+                            "id": None,
+                            "start_minute": target_split_min,
+                            "duration_minutes": s_end - target_split_min,
+                            "room_id": cleaned_second_room if cleaned_second_room is not None else seg["room_id"],
+                            "activity": cleaned_second_activity if cleaned_second_activity is not None else seg["activity"],
+                            "source": "manual" if has_override else seg["source"],
+                            "status": "modified" if has_override else seg["status"],
+                            "execution_receipt": None if has_override else seg["execution_receipt"],
+                            "updated_at": now_iso,
+                        }
+                        new_segments.append(first_seg)
+                        new_segments.append(second_seg)
+                        rev_start = target_split_min
+                        rev_dur = s_end - target_split_min
+                        split_done = True
+                        mutated = True
+                    elif s_start == target_split_min and (
+                        cleaned_second_room is not None or cleaned_second_activity is not None
+                    ):
+                        # Already split at target_split_min, apply second_* overrides to the segment starting there
+                        new_segments.append(
+                            {
+                                **seg,
+                                "room_id": cleaned_second_room if cleaned_second_room is not None else seg["room_id"],
+                                "activity": cleaned_second_activity if cleaned_second_activity is not None else seg["activity"],
+                                "source": "manual",
+                                "status": "modified",
+                                "execution_receipt": None,
+                                "updated_at": now_iso,
+                            }
+                        )
+                        rev_start = target_split_min
+                        rev_dur = int(seg["duration_minutes"])
+                        split_done = True
+                        mutated = True
+                    else:
+                        new_segments.append(seg)
+
+                if not split_done:
+                    logger.info(
+                        "split_hour no-op (already split at %02d:%02d): char=%s date=%s",
+                        h,
+                        target_split_min,
+                        character_id,
+                        local_date,
+                    )
+
+            if mutated:
+                await self._persist_hour_segments(conn, character_id, local_date, h, new_segments)
+                after_snaps = [self._segment_snapshot(s) for s in new_segments]
+                primary_before = before_snaps[0] if before_snaps else {}
+                primary_after = next(
+                    (s for s in after_snaps if int(s["start_minute"]) == rev_start),
+                    after_snaps[0] if after_snaps else {},
+                )
+                before_obj = {**primary_before, "segments": before_snaps}
+                after_obj = {**primary_after, "segments": after_snaps}
+                await conn.execute(
+                    """
+                    INSERT INTO schedule_revisions (
+                      character_id, local_date, hour, start_minute, duration_minutes,
+                      before_json, after_json, reason, trigger_type, trigger_message_id, trace_id, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', NULL, NULL, ?)
+                    """,
+                    (
+                        character_id,
+                        local_date,
+                        h,
+                        rev_start,
+                        rev_dur,
+                        json.dumps(before_obj, ensure_ascii=False),
+                        json.dumps(after_obj, ensure_ascii=False),
+                        rev_reason,
+                        now_iso,
+                    ),
+                )
+
+                if local_date == today_str and h == local_dt.hour:
+                    active_slot = await get_active_slot_for_time(
+                        conn, character_id, local_date, local_dt.hour, local_dt.minute
+                    )
+                    if active_slot is not None:
+                        sync_diff = await sync_character_state_from_slot(
+                            conn,
+                            character_id,
+                            active_slot,
+                            now_iso=now_iso,
+                            defer_room_move=walk_enabled,
+                        )
+                        moved_event = self._build_moved_event(
+                            character_id=character_id,
+                            character_name=char_name,
+                            diff=sync_diff,
+                            valid_rooms=valid_rooms,
+                            activity_text=str(active_slot["activity"] or ""),
+                            reason=rev_reason,
+                        )
+                        if sync_diff["woke_up"]:
+                            woke_up_triggered = True
+
+        result_slots = await self._fetch_enriched_hour_slots(character_id, local_date, h)
+        if mutated:
+            changed_slots = [self._build_changed_slot_item(s, valid_rooms) for s in result_slots]
+            summary = _build_schedule_update_summary(changed_slots)
+            await self._broadcast(
+                "schedule.updated",
+                {
+                    "character_id": character_id,
+                    "character_name": char_name,
+                    "date": local_date,
+                    "local_date": local_date,
+                    "hour": h,
+                    "source": "manual",
+                    "trigger_type": "manual",
+                    "action": "split_hour",
+                    "summary": summary,
+                    "changed_slots": changed_slots,
+                },
+            )
+            if sync_diff is not None:
+                await self._dispatch_sync_move_or_walk(
+                    character_id,
+                    sync_diff,
+                    source="manual",
+                    moved_event=moved_event,
+                )
+            if woke_up_triggered:
+                await self._emit_character_woke_up(
+                    character_id=character_id,
+                    character_name=char_name,
+                    sync_diff=sync_diff,
+                    source="split_hour",
+                )
+
+        return result_slots
+
+    async def merge_hour(
+        self,
+        character_id: str,
+        local_date: str,
+        hour: int,
+        keep_slot_id: int | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Merge all sub-segments of an hour back into one full-hour [0, 60) slot, sync state, and broadcast."""
+        if not _DATE_RE.match(local_date):
+            raise AppError("ERR_INVALID_DATE", f"非法日期格式: {local_date}（需 YYYY-MM-DD）", status_code=400)
+        try:
+            date.fromisoformat(local_date)
+        except ValueError as exc:
+            raise AppError("ERR_INVALID_DATE", f"无效日期: {local_date}", status_code=400) from exc
+
+        h = int(hour)
+        if not (0 <= h <= 23):
+            raise AppError("ERR_INVALID_HOUR", f"非法小时: {h}（需 0..23）", status_code=400)
+
+        char_row = await self._get_character(character_id)
+        char_name = str(char_row["name"])
+        valid_rooms = await self._load_valid_rooms()
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        now_iso = utc_now_iso()
+
+        sync_diff: dict[str, Any] | None = None
+        moved_event: dict[str, Any] | None = None
+        woke_up_triggered = False
+        walk_enabled = self._is_walk_enabled()
+        chosen_id = 0
+        mutated = False
+
+        async with self.db.write_transaction() as conn:
+            existing_rows = await _conn_fetchall(
+                conn,
+                """
+                SELECT * FROM schedule_slots
+                WHERE character_id = ? AND local_date = ? AND hour = ?
+                ORDER BY start_minute ASC, id ASC
+                """,
+                (character_id, local_date, h),
+            )
+            if not existing_rows:
+                raise AppError(
+                    "ERR_SLOT_NOT_FOUND",
+                    f"{local_date} {h:02d}:00 暂无日程槽位可合并",
+                    status_code=404,
+                )
+
+            existing_segs = [dict(r) for r in existing_rows]
+            chosen: dict[str, Any] | None = None
+            if keep_slot_id is not None:
+                chosen = next((s for s in existing_segs if int(s["id"]) == int(keep_slot_id)), None)
+                if chosen is None:
+                    raise AppError(
+                        "ERR_SLOT_NOT_FOUND",
+                        f"槽位 {keep_slot_id} 不属于 {local_date} {h:02d}:00",
+                        status_code=400,
+                        detail={"keep_slot_id": keep_slot_id, "local_date": local_date, "hour": h},
+                    )
+            elif local_date == today_str and h == local_dt.hour:
+                chosen = next(
+                    (
+                        s
+                        for s in existing_segs
+                        if int(s["start_minute"] or 0)
+                        <= local_dt.minute
+                        < (int(s["start_minute"] or 0) + int(s["duration_minutes"] or 60))
+                    ),
+                    existing_segs[0],
+                )
+            else:
+                chosen = existing_segs[0]
+
+            chosen_id = int(chosen["id"])
+            already_full = (
+                len(existing_segs) == 1
+                and int(chosen["start_minute"] or 0) == 0
+                and int(chosen["duration_minutes"] or 60) == 60
+            )
+            if not already_full:
+                mutated = True
+                before_snaps = [self._segment_snapshot(s) for s in existing_segs]
+                merged_seg = {
+                    "id": chosen_id,
+                    "character_id": character_id,
+                    "local_date": local_date,
+                    "hour": h,
+                    "start_minute": 0,
+                    "duration_minutes": 60,
+                    "room_id": chosen["room_id"],
+                    "activity": str(chosen["activity"]),
+                    "detail_note": str(chosen["detail_note"] or ""),
+                    "companion_with_json": str(chosen["companion_with_json"] or "[]"),
+                    "status": str(chosen["status"] or "planned"),
+                    "execution_receipt": chosen["execution_receipt"],
+                    "source": str(chosen["source"] or "manual"),
+                    "locked_by_user": int(chosen["locked_by_user"] or 0),
+                    "updated_at": now_iso,
+                }
+                await self._persist_hour_segments(conn, character_id, local_date, h, [merged_seg])
+
+                before_obj = {**before_snaps[0], "segments": before_snaps}
+                after_obj = self._segment_snapshot(merged_seg)
+                await conn.execute(
+                    """
+                    INSERT INTO schedule_revisions (
+                      character_id, local_date, hour, start_minute, duration_minutes,
+                      before_json, after_json, reason, trigger_type, trigger_message_id, trace_id, created_at
+                    )
+                    VALUES (?, ?, ?, 0, 60, ?, ?, ?, 'manual', NULL, NULL, ?)
+                    """,
+                    (
+                        character_id,
+                        local_date,
+                        h,
+                        json.dumps(before_obj, ensure_ascii=False),
+                        json.dumps(after_obj, ensure_ascii=False),
+                        "手动合并为整点时段",
+                        now_iso,
+                    ),
+                )
+
+                if local_date == today_str and h == local_dt.hour:
+                    sync_diff = await sync_character_state_from_slot(
+                        conn,
+                        character_id,
+                        merged_seg,
+                        now_iso=now_iso,
+                        defer_room_move=walk_enabled,
+                    )
+                    moved_event = self._build_moved_event(
+                        character_id=character_id,
+                        character_name=char_name,
+                        diff=sync_diff,
+                        valid_rooms=valid_rooms,
+                        activity_text=str(merged_seg["activity"] or ""),
+                        reason="手动合并为整点时段",
+                    )
+                    if sync_diff["woke_up"]:
+                        woke_up_triggered = True
+            else:
+                logger.info(
+                    "merge_hour no-op (already full hour): char=%s date=%s hour=%d",
+                    character_id,
+                    local_date,
+                    h,
+                )
+
+        merged_row = await self.db.fetchone(
+            """
+            SELECT s.*, r.name AS room_name, r.place_id AS place_id, p.name AS place_name
+            FROM schedule_slots s
+            LEFT JOIN rooms r ON r.id = s.room_id
+            LEFT JOIN town_places p ON p.id = r.place_id
+            WHERE s.id = ?
+            """,
+            (chosen_id,),
+        )
+        assert merged_row is not None
+        merged_dict = serialize_slot_row(merged_row)
+
+        if mutated:
+            changed_slots = [self._build_changed_slot_item(merged_dict, valid_rooms)]
+            summary = _build_schedule_update_summary(changed_slots)
+            await self._broadcast(
+                "schedule.updated",
+                {
+                    "character_id": character_id,
+                    "character_name": char_name,
+                    "date": local_date,
+                    "local_date": local_date,
+                    "hour": h,
+                    "slot_id": chosen_id,
+                    "source": "manual",
+                    "trigger_type": "manual",
+                    "action": "merge_hour",
+                    "summary": summary,
+                    "changed_slots": changed_slots,
+                },
+            )
+            if sync_diff is not None:
+                await self._dispatch_sync_move_or_walk(
+                    character_id,
+                    sync_diff,
+                    source="manual",
+                    moved_event=moved_event,
+                )
+            if woke_up_triggered:
+                await self._emit_character_woke_up(
+                    character_id=character_id,
+                    character_name=char_name,
+                    sync_diff=sync_diff,
+                    source="merge_hour",
+                )
+
+        return merged_dict
+
+    async def get_schedule(
+        self,
+        character_id: str,
+        local_date: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Return a character's 24h schedule (with 15-min sub-slots) enriched with room/place/weather/outfit/revisions."""
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        target_date = local_date or local_dt.strftime("%Y-%m-%d")
+        if not _DATE_RE.match(target_date):
+            raise AppError("ERR_INVALID_DATE", f"非法日期格式: {target_date}（需 YYYY-MM-DD）", status_code=400)
+
+        char_row = await self._get_character(character_id)
+
+        rows = await self.db.fetchall(
+            """
+            SELECT s.*, r.name AS room_name, r.place_id AS place_id, p.name AS place_name
+            FROM schedule_slots s
+            LEFT JOIN rooms r ON r.id = s.room_id
+            LEFT JOIN town_places p ON p.id = r.place_id
+            WHERE s.character_id = ? AND s.local_date = ?
+            ORDER BY s.hour ASC, s.start_minute ASC, s.id ASC
+            """,
+            (character_id, target_date),
+        )
+
+        rev_rows = await self.db.fetchall(
+            """
+            SELECT hour, start_minute, duration_minutes, trigger_type, reason, created_at
+            FROM schedule_revisions
+            WHERE character_id = ? AND local_date = ?
+            ORDER BY created_at ASC, id ASC
+            """,
+            (character_id, target_date),
+        )
+        revs_by_hour: dict[int, list[dict[str, Any]]] = {}
+        for rv in rev_rows:
+            h = int(rv["hour"])
+            revs_by_hour.setdefault(h, []).append(
+                {
+                    "start_minute": int(rv["start_minute"] or 0),
+                    "duration_minutes": int(rv["duration_minutes"] or 60),
+                    "trigger_type": str(rv["trigger_type"]),
+                    "reason": str(rv["reason"]),
+                    "created_at": str(rv["created_at"]),
+                }
+            )
+
+        weather_map = await self.db.get_config("town_weather_by_date", {})
+        town_weather = weather_map.get(target_date, "") if isinstance(weather_map, dict) else ""
+
+        current_outfit = await wardrobe_store.get_current_outfit(
+            self.db,
+            character_id,
+            local_date=target_date,
+        )
+        outfit_map = await self.db.get_config("daily_outfit_by_char_date", {})
+        fallback_outfit = (
+            str(outfit_map.get(f"{character_id}:{target_date}", "") or "")
+            if isinstance(outfit_map, dict)
+            else ""
+        )
+        outfit_matches_date = bool(
+            isinstance(current_outfit, dict)
+            and str(current_outfit.get("local_date") or target_date) == target_date
+        )
+        effective_current_outfit = current_outfit if outfit_matches_date else None
+        daily_outfit = (
+            wardrobe_store.format_outfit_one_line(effective_current_outfit, max_chars=_OUTFIT_MAX_CHARS)
+            if effective_current_outfit is not None
+            else ""
+        ) or fallback_outfit
+
+        slots: list[dict[str, Any]] = []
+        for row in rows:
+            h = int(row["hour"])
+            sm = int(row["start_minute"] or 0)
+            dm = int(row["duration_minutes"] or 60)
+            end_min = sm + dm
+            overlapping_revs = [
+                rv
+                for rv in revs_by_hour.get(h, [])
+                if rv["start_minute"] < end_min and sm < (rv["start_minute"] + rv["duration_minutes"])
+            ]
+            last_rev = overlapping_revs[-1] if overlapping_revs else None
+            has_interaction = (
+                any(rv["trigger_type"] in ("user_interaction", "peer_interaction") for rv in overlapping_revs)
+                or row["source"] in ("user_interaction", "peer_interaction")
+            )
+            slots.append(
+                serialize_slot_row(
+                    row,
+                    has_interaction_revision=has_interaction,
+                    last_revision_reason=last_rev["reason"] if last_rev else None,
+                )
+            )
+
+        return {
+            "character_id": character_id,
+            "character_name": str(char_row["name"]),
+            "local_date": target_date,
+            "current_hour": local_dt.hour,
+            "current_minute": local_dt.minute,
+            "town_weather": town_weather,
+            "daily_outfit": daily_outfit,
+            "current_outfit": effective_current_outfit,
+            "slots": slots,
+        }
+
+    async def patch_slot(
+        self,
+        slot_id: int,
+        patch_data: dict[str, Any],
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Manually update a schedule slot (or sub-slot), record audit, sync state if currently active, and broadcast."""
+        existing = await self.db.fetchone("SELECT * FROM schedule_slots WHERE id = ?", (slot_id,))
+        if existing is None:
+            raise AppError(
+                "ERR_SLOT_NOT_FOUND",
+                f"日程槽位 {slot_id} 不存在",
+                status_code=404,
+                detail={"slot_id": slot_id},
+            )
+
+        valid_rooms = await self._load_valid_rooms()
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        current_hour = local_dt.hour
+        current_minute = local_dt.minute
+
+        character_id = str(existing["character_id"])
+        char_row = await self._get_character(character_id)
+        char_name = str(char_row["name"])
+        slot_hour = int(existing["hour"])
+        slot_sm = int(existing["start_minute"] or 0)
+        slot_dm = int(existing["duration_minutes"] or 60)
+
+        new_room_id = existing["room_id"]
+        if "room_id" in patch_data and patch_data["room_id"] is not None:
+            cand_room = str(patch_data["room_id"]).strip()
+            if cand_room not in valid_rooms:
+                raise AppError(
+                    "ERR_INVALID_ROOM",
+                    f"房间 '{cand_room}' 不存在或未启用",
+                    status_code=400,
+                    detail={"room_id": cand_room},
+                )
+            new_room_id = cand_room
+
+        new_activity = str(existing["activity"])
+        if "activity" in patch_data and patch_data["activity"] is not None:
+            cand_act = str(patch_data["activity"]).strip()
+            if not cand_act:
+                raise AppError("ERR_INVALID_ACTIVITY", "日程活动描述不能为空", status_code=400)
+            new_activity = cand_act
+
+        new_detail = str(existing["detail_note"] or "")
+        if "detail_note" in patch_data and patch_data["detail_note"] is not None:
+            new_detail = str(patch_data["detail_note"])
+
+        new_companions = _parse_json_list(existing["companion_with_json"])
+        if "companion_with" in patch_data and patch_data["companion_with"] is not None:
+            if not isinstance(patch_data["companion_with"], list):
+                raise AppError("ERR_INVALID_COMPANION", "companion_with 必须为数组", status_code=400)
+            new_companions = [str(x) for x in patch_data["companion_with"]]
+
+        new_locked = int(existing["locked_by_user"])
+        if "locked_by_user" in patch_data and patch_data["locked_by_user"] is not None:
+            new_locked = 1 if bool(patch_data["locked_by_user"]) else 0
+
+        new_status = str(existing["status"])
+        if "status" in patch_data and patch_data["status"] is not None:
+            cand_status = str(patch_data["status"]).strip()
+            if cand_status not in _VALID_SLOT_STATUSES:
+                raise AppError("ERR_INVALID_STATUS", f"非法槽位状态: {cand_status}", status_code=400)
+            new_status = cand_status
+
+        new_receipt = existing["execution_receipt"]
+        if "execution_receipt" in patch_data:
+            raw_rcpt = patch_data["execution_receipt"]
+            new_receipt = str(raw_rcpt).strip() if isinstance(raw_rcpt, str) and raw_rcpt.strip() else None
+
+        content_changed = (
+            new_room_id != existing["room_id"]
+            or new_activity != existing["activity"]
+            or new_detail != (existing["detail_note"] or "")
+            or new_companions != _parse_json_list(existing["companion_with_json"])
+        )
+        new_source = "manual" if content_changed else str(existing["source"])
+        reason = str(patch_data.get("reason") or "用户手动调整日程").strip()
+
+        before_obj = {
+            "start_minute": slot_sm,
+            "duration_minutes": slot_dm,
+            "room_id": existing["room_id"],
+            "activity": existing["activity"],
+            "detail_note": existing["detail_note"],
+            "companion_with": _parse_json_list(existing["companion_with_json"]),
+            "status": existing["status"],
+            "execution_receipt": existing["execution_receipt"],
+            "locked_by_user": bool(existing["locked_by_user"]),
+            "source": existing["source"],
+        }
+        after_obj = {
+            "start_minute": slot_sm,
+            "duration_minutes": slot_dm,
+            "room_id": new_room_id,
+            "activity": new_activity,
+            "detail_note": new_detail,
+            "companion_with": new_companions,
+            "status": new_status,
+            "execution_receipt": new_receipt,
+            "locked_by_user": bool(new_locked),
+            "source": new_source,
+        }
+
+        now_iso = utc_now_iso()
+        sync_diff: dict[str, Any] | None = None
+        moved_event: dict[str, Any] | None = None
+        woke_up_triggered = False
+        walk_enabled = self._is_walk_enabled()
+
+        async with self.db.write_transaction() as conn:
+            await conn.execute(
+                """
+                UPDATE schedule_slots
+                SET room_id = ?, activity = ?, detail_note = ?, companion_with_json = ?,
+                    status = ?, execution_receipt = ?, source = ?, locked_by_user = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_room_id,
+                    new_activity,
+                    new_detail,
+                    json.dumps(new_companions, ensure_ascii=False),
+                    new_status,
+                    new_receipt,
+                    new_source,
+                    new_locked,
+                    now_iso,
+                    slot_id,
+                ),
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO schedule_revisions (
+                  character_id, local_date, hour, start_minute, duration_minutes,
+                  before_json, after_json, reason, trigger_type, trigger_message_id, trace_id, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', NULL, NULL, ?)
+                """,
+                (
+                    character_id,
+                    existing["local_date"],
+                    slot_hour,
+                    slot_sm,
+                    slot_dm,
+                    json.dumps(before_obj, ensure_ascii=False),
+                    json.dumps(after_obj, ensure_ascii=False),
+                    reason,
+                    now_iso,
+                ),
+            )
+
+            # Sync character_states if editing today's currently active (hour, minute) segment
+            if (
+                str(existing["local_date"]) == today_str
+                and slot_hour == current_hour
+                and slot_sm <= current_minute < (slot_sm + slot_dm)
+            ):
+                sync_diff = await sync_character_state_from_slot(
+                    conn,
+                    character_id,
+                    {
+                        "hour": slot_hour,
+                        "room_id": new_room_id,
+                        "activity": new_activity,
+                        "detail_note": new_detail,
+                        "status": new_status,
+                        "execution_receipt": new_receipt,
+                    },
+                    now_iso=now_iso,
+                    defer_room_move=walk_enabled,
+                )
+                moved_event = self._build_moved_event(
+                    character_id=character_id,
+                    character_name=char_name,
+                    diff=sync_diff,
+                    valid_rooms=valid_rooms,
+                    activity_text=new_activity,
+                    reason=reason,
+                )
+                if sync_diff["woke_up"]:
+                    woke_up_triggered = True
+
+        updated_row = await self.db.fetchone(
+            """
+            SELECT s.*, r.name AS room_name, r.place_id AS place_id, p.name AS place_name
+            FROM schedule_slots s
+            LEFT JOIN rooms r ON r.id = s.room_id
+            LEFT JOIN town_places p ON p.id = r.place_id
+            WHERE s.id = ?
+            """,
+            (slot_id,),
+        )
+        assert updated_row is not None
+        updated_slot = serialize_slot_row(updated_row)
+
+        changed_slots = [self._build_changed_slot_item(updated_slot, valid_rooms)]
+        summary = _build_schedule_update_summary(changed_slots)
+        await self._broadcast(
+            "schedule.updated",
+            {
+                "character_id": character_id,
+                "character_name": char_name,
+                "date": str(existing["local_date"]),
+                "local_date": str(existing["local_date"]),
+                "hour": slot_hour,
+                "slot_id": slot_id,
+                "source": "manual",
+                "trigger_type": "manual",
+                "summary": summary,
+                "changed_slots": changed_slots,
+            },
+        )
+        if sync_diff is not None:
+            await self._dispatch_sync_move_or_walk(
+                character_id,
+                sync_diff,
+                source="manual",
+                moved_event=moved_event,
+            )
+        if woke_up_triggered:
+            await self._emit_character_woke_up(
+                character_id=character_id,
+                character_name=char_name,
+                sync_diff=sync_diff,
+                source="patch_slot",
+            )
+
+        return updated_slot
+
+    async def list_revisions(
+        self,
+        character_id: str | None = None,
+        local_date: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List schedule revision audit history with optional character and date filters."""
+        capped = max(1, min(int(limit), 200))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if character_id:
+            clauses.append("character_id = ?")
+            params.append(character_id)
+        if local_date:
+            if not _DATE_RE.match(local_date):
+                raise AppError("ERR_INVALID_DATE", f"非法日期格式: {local_date}（需 YYYY-MM-DD）", status_code=400)
+            clauses.append("local_date = ?")
+            params.append(local_date)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(capped)
+        rows = await self.db.fetchall(
+            f"""
+            SELECT * FROM schedule_revisions
+            {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            params,
+        )
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            h = int(r["hour"])
+            sm = int(r["start_minute"] or 0)
+            dm = int(r["duration_minutes"] or 60)
+            items.append(
+                {
+                    "id": int(r["id"]),
+                    "character_id": str(r["character_id"]),
+                    "local_date": str(r["local_date"]),
+                    "hour": h,
+                    "start_minute": sm,
+                    "duration_minutes": dm,
+                    "end_minute": sm + dm,
+                    "time_label": format_slot_time_label(h, sm, dm),
+                    "before": _parse_json_dict(r["before_json"]),
+                    "after": _parse_json_dict(r["after_json"]),
+                    "reason": str(r["reason"]),
+                    "trigger_type": str(r["trigger_type"]),
+                    "trigger_message_id": r["trigger_message_id"],
+                    "trace_id": r["trace_id"],
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        return items
+
+    # ---- 4. Prompt Schedule Context: Continuous Folding & On-Demand Self-Timeline ----
+
+    async def build_prompt_schedule_context(
+        self,
+        character_id: str,
+        user_text: str,
+        *,
+        prev_fingerprint: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Build single-newline dynamic-block-safe schedule context for <live_state> & <current_state>.
+
+        - Preserves all 15-minute sub-slots without hour-key collision.
+        - Continuous same-state chat folds next-3-hour table into a 1-line anchor when fingerprint
+          is unchanged and user is neither asking to revise schedule nor asking for past timeline.
+        - On-demand self-timeline is strictly '' (0 tokens) unless user asks about earlier today.
+        """
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        current_hour = local_dt.hour
+        current_minute = local_dt.minute
+
+        valid_rooms = await self._load_valid_rooms()
+        place_room_names: list[str] = []
+        for info in valid_rooms.values():
+            place_room_names.append(info["room_name"])
+            place_room_names.append(info["place_name"])
+
+        rows = await self.db.fetchall(
+            """
+            SELECT s.*, r.name AS room_name, p.name AS place_name
+            FROM schedule_slots s
+            LEFT JOIN rooms r ON r.id = s.room_id
+            LEFT JOIN town_places p ON p.id = r.place_id
+            WHERE s.character_id = ? AND s.local_date = ?
+            ORDER BY s.hour ASC, s.start_minute ASC, s.id ASC
+            """,
+            (character_id, today_str),
+        )
+        all_slots: list[dict[str, Any]] = [dict(r) for r in rows]
+
+        def _slot_timing(slot: dict[str, Any]) -> tuple[int, int, int]:
+            return (
+                int(slot["hour"]),
+                int(slot.get("start_minute") or 0),
+                int(slot.get("duration_minutes") or 60),
+            )
+
+        state_row = await self.db.fetchone(
+            "SELECT room_id, activity_text, activity_basis FROM character_states WHERE character_id = ?",
+            (character_id,),
+        )
+
+        # Resolve exact active sub-slot covering (current_hour, current_minute)
+        same_hour_slots = [s for s in all_slots if int(s["hour"]) == current_hour]
+        cur_slot: dict[str, Any] | None = None
+        for s in same_hour_slots:
+            _h, sm, dm = _slot_timing(s)
+            if sm <= current_minute < (sm + dm):
+                cur_slot = s
+                break
+        if cur_slot is None and same_hour_slots:
+            cur_slot = same_hour_slots[-1]
+
+        cur_room_id = ""
+        if state_row is not None and state_row["room_id"]:
+            cur_room_id = str(state_row["room_id"])
+        elif cur_slot is not None and cur_slot.get("room_id"):
+            cur_room_id = str(cur_slot["room_id"])
+
+        # Upcoming sub-slots: remaining sub-slots in current hour + all slots in next 3 hours
+        cur_end_min = (
+            int(cur_slot.get("start_minute") or 0) + int(cur_slot.get("duration_minutes") or 60)
+            if cur_slot is not None
+            else current_minute
+        )
+        max_future_hour = min(23, current_hour + 3)
+        next3_slots: list[dict[str, Any]] = []
+        for s in all_slots:
+            h, sm, _dm = _slot_timing(s)
+            if h == current_hour:
+                if cur_slot is not None and s is not cur_slot and sm >= cur_end_min:
+                    next3_slots.append(s)
+                elif cur_slot is None and sm > current_minute:
+                    next3_slots.append(s)
+            elif current_hour < h <= max_future_hour:
+                next3_slots.append(s)
+
+        fp_payload = [
+            (
+                int(s["hour"]),
+                int(s.get("start_minute") or 0),
+                int(s.get("duration_minutes") or 60),
+                str(s["room_id"] or ""),
+                str(s["activity"] or ""),
+                str(s["status"] or ""),
+                str(s["execution_receipt"] or ""),
+            )
+            for s in ([cur_slot] if cur_slot is not None else []) + next3_slots
+        ]
+        next3_hash = hashlib.sha256(
+            json.dumps(fp_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:12]
+        cur_sm = int(cur_slot.get("start_minute") or 0) if cur_slot is not None else 0
+        cur_dm = int(cur_slot.get("duration_minutes") or 60) if cur_slot is not None else 60
+        fingerprint = f"{today_str}:{current_hour}:{cur_sm}:{cur_dm}:{cur_room_id}:{next3_hash}"
+
+        wants_revision = needs_schedule_revision(user_text, place_room_names)
+        wants_timeline = should_include_self_timeline(user_text)
+        folded = bool(
+            prev_fingerprint is not None
+            and prev_fingerprint == fingerprint
+            and not wants_revision
+            and not wants_timeline
+        )
+
+        # Render live_schedule_text (strictly single-newline, zero blank lines for dynamic-block safety)
+        def _loc_label(slot: dict[str, Any]) -> str:
+            pname = str(slot.get("place_name") or "").strip()
+            rname = str(slot.get("room_name") or "").strip()
+            if pname and rname:
+                return f"{pname}·{rname}"
+            return rname or pname or str(slot.get("room_id") or "小镇")
+
+        def _time_label(slot: dict[str, Any]) -> str:
+            h, sm, dm = _slot_timing(slot)
+            return format_slot_time_label(h, sm, dm)
+
+        if cur_slot is not None:
+            cur_tag = _format_slot_status_tag(str(cur_slot["status"]), cur_slot.get("execution_receipt"))
+            cur_anchor = f"当前安排({_time_label(cur_slot)})：{_loc_label(cur_slot)} · {cur_slot['activity']} {cur_tag}"
+        elif state_row is not None and state_row["activity_text"]:
+            basis_tag = "[已确认]" if state_row["activity_basis"] == "confirmed" else "[计划中/未确认执行]"
+            cur_anchor = f"当前安排({current_hour:02d}:00)：{state_row['activity_text']} {basis_tag}"
+        else:
+            cur_anchor = f"当前安排({current_hour:02d}:00)：暂无明确日程安排"
+
+        if folded:
+            live_schedule_text = cur_anchor
+        else:
+            lines = [cur_anchor]
+            if next3_slots:
+                lines.append("未来3小时日程：")
+                for s in next3_slots:
+                    tag = _format_slot_status_tag(str(s["status"]), s.get("execution_receipt"))
+                    lines.append(f"- {_time_label(s)} {_loc_label(s)} · {s['activity']} {tag}")
+            live_schedule_text = "\n".join(lines)
+
+        # Render on_demand_timeline_text (0 tokens when not asked!)
+        on_demand_timeline_text = ""
+        if wants_timeline:
+            past_slots = [
+                s
+                for s in all_slots
+                if int(s["hour"]) < current_hour
+                or (
+                    int(s["hour"]) == current_hour
+                    and (int(s.get("start_minute") or 0) + int(s.get("duration_minutes") or 60)) <= current_minute
+                )
+            ]
+            # Also gather today's backstage records visible to this character
+            day_start_utc = datetime(local_dt.year, local_dt.month, local_dt.day, tzinfo=tz).astimezone(timezone.utc)
+            day_start_iso = day_start_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            backstage_rows = await self.db.fetchall(
+                """
+                SELECT content, visible_char_ids_json, created_at
+                FROM timeline_messages
+                WHERE channel = 'backstage' AND recalled_at IS NULL AND created_at >= ?
+                ORDER BY seq ASC
+                LIMIT 20
+                """,
+                (day_start_iso,),
+            )
+            backstage_notes: list[str] = []
+            for br in backstage_rows:
+                if character_id in _parse_json_list(br["visible_char_ids_json"]):
+                    snippet = _truncate_clean(str(br["content"] or ""), 80)
+                    if snippet:
+                        backstage_notes.append(f"- [幕后发生] {snippet}")
+
+            if not past_slots and not backstage_notes:
+                on_demand_timeline_text = (
+                    "当日已过时段暂无明确记录（若用户追问请诚实说记不太清了，切勿编造）。"
+                )
+            else:
+                tl_lines = [
+                    "当日已过时段真实时间线（仅 completed 有回执项表示已确认执行，planned 仅是原计划、不可说成已完成）："
+                ]
+                for s in past_slots:
+                    st = str(s["status"])
+                    rcpt = (s.get("execution_receipt") or "").strip()
+                    if st == "completed" and rcpt:
+                        mark = f"[completed/已确认: {rcpt}]"
+                    elif st == "completed":
+                        mark = "[completed/已确认]"
+                    else:
+                        mark = f"[{st}/仅计划未确认执行]"
+                    tl_lines.append(f"- {_time_label(s)} {_loc_label(s)} · {s['activity']} {mark}")
+                tl_lines.extend(backstage_notes)
+                on_demand_timeline_text = "\n".join(tl_lines)
+
+        weather_map = await self.db.get_config("town_weather_by_date", {})
+        town_weather = weather_map.get(today_str, "") if isinstance(weather_map, dict) else ""
+
+        current_outfit = await wardrobe_store.get_current_outfit(
+            self.db,
+            character_id,
+            local_date=today_str,
+        )
+        outfit_map = await self.db.get_config("daily_outfit_by_char_date", {})
+        fallback_outfit = (
+            str(outfit_map.get(f"{character_id}:{today_str}", "") or "")
+            if isinstance(outfit_map, dict)
+            else ""
+        )
+        daily_outfit = (
+            wardrobe_store.format_outfit_one_line(current_outfit, max_chars=_OUTFIT_MAX_CHARS)
+            if isinstance(current_outfit, dict)
+            else ""
+        ) or fallback_outfit
+
+        return {
+            "live_schedule_text": live_schedule_text,
+            "fingerprint": fingerprint,
+            "folded": folded,
+            "on_demand_timeline_text": on_demand_timeline_text,
+            "daily_outfit": daily_outfit,
+            "current_outfit": current_outfit,
+            "town_weather": town_weather,
+        }

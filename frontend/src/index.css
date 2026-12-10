@@ -1,0 +1,451 @@
+@import "tailwindcss";
+
+:root {
+  --sat: env(safe-area-inset-top, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+  --app-mobile-nav-pad: calc(4.5rem + var(--sab));
+}
+
+html, body, #root {
+  min-height: 100%;
+  overflow-x: clip;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Visually hidden utility that stays accessible to screen readers;
+   :focus-within / :active reveal focusable elements like skip links. */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Accessible thin scrollbar with >= 3:1 contrast, high-contrast override, and WebKit fallback */
+.tide-thin-scrollbar {
+  --scrollbar-thumb: #85776B;
+  --scrollbar-track: #F2ECE3;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@media (prefers-contrast: more) {
+  .tide-thin-scrollbar {
+    --scrollbar-thumb: #000000;
+    --scrollbar-track: #ffffff;
+  }
+}
+
+@supports not (scrollbar-color: auto) {
+  .tide-thin-scrollbar {
+    scrollbar-width: auto;
+  }
+
+  .tide-thin-scrollbar::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .tide-thin-scrollbar::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  .tide-thin-scrollbar::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* Native modal <dialog> scroll containment & warm Tide Town styling
+   (never sets unconditional display on dialog, never locks html/body overflow) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.tide-confirm-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid #E8E0D5;
+  border-radius: 1.5rem;
+  background: #FFFDFA;
+  color: #2C2520;
+  width: min(calc(100dvw - 2rem), 26rem);
+  max-width: calc(100dvw - 2rem);
+  box-shadow: 0 20px 50px rgb(44 37 32 / 0.18);
+}
+
+.tide-confirm-dialog::backdrop {
+  background-color: rgb(44 37 32 / 0.42);
+  backdrop-filter: blur(2px);
+}
+
+/* Native modal <dialog> lightbox & detail sheet (never sets unconditional display) */
+.tide-lightbox-dialog {
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #FAF7F2;
+  max-width: calc(100dvw - 1.5rem - var(--sal) - var(--sar));
+  max-height: calc(100dvh - 1.5rem - var(--sat) - var(--sab));
+  overflow: auto;
+}
+
+.tide-lightbox-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.tide-lightbox-dialog::backdrop {
+  background-color: rgb(27 22 18 / 0.82);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.tide-sheet-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid #E8E0D5;
+  border-radius: 1.5rem;
+  background: #FFFFFF;
+  color: #2C2520;
+  width: min(calc(100dvw - 1.5rem - var(--sal) - var(--sar)), 42rem);
+  max-width: calc(100dvw - 1.5rem - var(--sal) - var(--sar));
+  max-height: calc(85dvh - var(--sat) - var(--sab));
+  overflow: hidden;
+  box-shadow: 0 24px 60px rgb(44 37 32 / 0.24);
+}
+
+.tide-sheet-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.tide-sheet-dialog::backdrop {
+  background-color: rgb(27 22 18 / 0.45);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Sleeping avatar zZ badge animation (migrated from ChatRoomPage inline <style>) */
+@keyframes chatZzzFloat {
+  0%, 100% {
+    transform: translateY(0);
+    opacity: 0.85;
+  }
+  50% {
+    transform: translateY(-2.5px);
+    opacity: 1;
+  }
+}
+
+.town-zzz,
+.chat-room-root .town-zzz,
+.chat-avatar-zzz {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  background: #233348;
+  color: #ffd982;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.15;
+  padding: 1px 4px;
+  border-radius: 999px;
+  pointer-events: none;
+  animation: chatZzzFloat 2.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .town-zzz,
+  .chat-room-root .town-zzz,
+  .chat-avatar-zzz {
+    animation: none;
+  }
+}
+
+/* Single-row horizontal tab scroll & WCAG 1.4.1 non-color active indicator */
+.tide-tab-scroll {
+  scroll-snap-type: inline proximity;
+  scroll-padding-inline: 1rem;
+}
+
+.tide-tab {
+  position: relative;
+  scroll-snap-align: start;
+}
+
+.tide-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0.75rem;
+  inset-block-end: 0;
+  border-block-end: 2.5px solid #C86D4E;
+  border-radius: 9999px;
+  pointer-events: none;
+}
+
+/* Active navigation non-color indicators (WCAG 1.4.1 + Forced Colors safe) */
+.tide-nav-link,
+.tide-mobile-nav-link {
+  position: relative;
+}
+
+.tide-nav-link[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  inset-block: 0.45rem;
+  inset-inline-start: 0.125rem;
+  border-inline-start: 3px solid #C86D4E;
+  border-radius: 9999px;
+  pointer-events: none;
+}
+
+.tide-mobile-nav-link[aria-current="page"]::before,
+.tide-mobile-nav-link[data-active="true"]::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 22%;
+  border-block-start: 2.5px solid #C86D4E;
+  border-radius: 0 0 9999px 9999px;
+  pointer-events: none;
+}
+
+@media (forced-colors: active) {
+  .tide-tab[aria-selected="true"]::after,
+  .tide-nav-link[aria-current="page"]::before,
+  .tide-mobile-nav-link[aria-current="page"]::before,
+  .tide-mobile-nav-link[data-active="true"]::before {
+    border-color: Highlight;
+  }
+}
+
+/* Post-interaction form field error styling (:user-invalid + ARIA fallback via :is()) */
+.tide-validated-field:is(:user-invalid, [aria-invalid="true"]) {
+  border-color: #C2413B;
+  background-color: #FDF5F4;
+}
+
+/* Off-screen list item rendering deferral (content-visibility: auto) */
+.tide-cv-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+  contain-intrinsic-inline-size: none;
+}
+
+/* Progressive auto-growing textarea (field-sizing: content with graceful fallback) */
+.tide-autogrow-textarea {
+  max-height: 8.5rem;
+  max-block-size: 8.5rem;
+}
+
+@supports (field-sizing: content) {
+  .tide-autogrow-textarea {
+    field-sizing: content;
+    height: auto;
+    min-block-size: 2.5rem;
+    max-block-size: 8.5rem;
+  }
+}
+
+/* Native <dialog> mobile bottom drawer (never sets unconditional display) */
+.tide-more-drawer {
+  margin: auto 0 0 0;
+  padding: 0;
+  border: 0;
+  border-top: 1px solid #E8E0D5;
+  border-radius: 1.5rem 1.5rem 0 0;
+  background: #FFFDFA;
+  color: #2C2520;
+  width: 100%;
+  max-width: 100dvw;
+  max-height: min(78dvh, 34rem);
+  overflow: hidden;
+  box-shadow: 0 -14px 40px rgb(44 37 32 / 0.18);
+}
+
+.tide-more-drawer[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.tide-more-drawer::backdrop {
+  background-color: rgb(44 37 32 / 0.42);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tide-more-drawer {
+    opacity: 0;
+    translate: 0 1.25rem;
+    transition:
+      opacity 0.2s ease-out,
+      translate 0.22s ease-out,
+      display 0.22s,
+      overlay 0.22s;
+    transition-behavior: allow-discrete;
+  }
+
+  .tide-more-drawer[open] {
+    opacity: 1;
+    translate: 0 0;
+  }
+
+  @starting-style {
+    .tide-more-drawer[open] {
+      opacity: 0;
+      translate: 0 1.25rem;
+    }
+  }
+
+  .tide-more-drawer::backdrop {
+    opacity: 0;
+    transition:
+      opacity 0.2s ease-out,
+      display 0.22s,
+      overlay 0.22s;
+    transition-behavior: allow-discrete;
+  }
+
+  .tide-more-drawer[open]::backdrop {
+    opacity: 1;
+  }
+
+  @starting-style {
+    .tide-more-drawer[open]::backdrop {
+      opacity: 0;
+    }
+  }
+}
+
+/* Mobile-first narrow / portrait shell defaults */
+.app-shell {
+  display: flex;
+  flex-direction: column;
+}
+
+.app-shell-chat {
+  height: 100vh;
+  height: 100dvh;
+}
+
+.app-desktop-sidebar {
+  display: none;
+}
+
+.app-mobile-header {
+  display: flex;
+}
+
+.app-mobile-bottom-nav {
+  display: block;
+}
+
+.app-main-pad {
+  padding-bottom: var(--app-mobile-nav-pad);
+}
+
+.app-page-bleed {
+  margin-bottom: calc(-1 * var(--app-mobile-nav-pad));
+  padding-bottom: var(--app-mobile-nav-pad);
+}
+
+.app-desktop-only-inline-flex {
+  display: none;
+}
+
+/* Desktop landscape (>= 1024px AND landscape orientation) */
+@media (min-width: 1024px) and (orientation: landscape) {
+  .app-shell {
+    flex-direction: row;
+  }
+
+  .app-desktop-sidebar {
+    display: flex;
+    flex-direction: column;
+    width: 15rem;
+  }
+
+  .app-mobile-header,
+  .app-mobile-bottom-nav {
+    display: none;
+  }
+
+  .app-main-pad {
+    padding-bottom: 0;
+  }
+
+  .app-page-bleed {
+    margin-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  .app-desktop-only-inline-flex {
+    display: inline-flex;
+  }
+}
+
+@media (min-width: 1280px) and (orientation: landscape) {
+  .app-desktop-sidebar {
+    width: 16rem;
+  }
+}
+
+/* Explicit narrow / portrait guard (390x844, 768x900, 980x2100 desktop-site portrait phones, foldables) */
+@media (max-width: 1023px), (orientation: portrait) {
+  .app-shell {
+    flex-direction: column;
+  }
+
+  .app-desktop-sidebar {
+    display: none;
+  }
+
+  .app-mobile-header {
+    display: flex;
+  }
+
+  .app-mobile-bottom-nav {
+    display: block;
+  }
+
+  .app-main-pad {
+    padding-bottom: var(--app-mobile-nav-pad);
+  }
+
+  .app-page-bleed {
+    margin-bottom: calc(-1 * var(--app-mobile-nav-pad));
+    padding-bottom: var(--app-mobile-nav-pad);
+  }
+
+  .app-desktop-only-inline-flex {
+    display: none;
+  }
+}

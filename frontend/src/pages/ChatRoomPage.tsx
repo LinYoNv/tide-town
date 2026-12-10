@@ -1,0 +1,6431 @@
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUpRight,
+  X,
+  Eye,
+  Undo2,
+  ChevronDown,
+  ChevronUp,
+  Sparkles,
+  AlertCircle,
+  MapPin,
+  Smartphone,
+  ArrowRight,
+  Loader2,
+  Moon,
+  Sun,
+  Sunset,
+  CloudSun,
+  Clock,
+  CalendarClock,
+  Shirt,
+  Lock,
+  Gift,
+  Brain,
+  Check,
+  Footprints,
+  Search,
+  Volume2,
+  ImagePlus,
+} from 'lucide-react';
+import {
+  ChatMessageBubble,
+  type AudioAssetReadyMeta,
+  type GenerateImageRequestMode,
+} from '../components/chat/ChatMessageBubble';
+import {
+  ChatComposer,
+  compressImageFilesForUpload,
+  type ChatComposerHandle,
+} from '../components/chat/ChatComposer';
+import { ImageLightbox } from '../components/ImageLightbox';
+import { OutfitQuickPopover } from '../components/OutfitQuickPopover';
+import { StorybookAvatar } from '../components/StorybookAvatar';
+import {
+  ApiError,
+  api,
+  buildApiUrl,
+  isCharacterTransitExpired,
+  normalizeChatAttachment,
+  normalizeCurrentOutfit,
+  normalizeMessageReplyTo,
+  type SseEvent,
+} from '../lib/api';
+import {
+  extractProactivePushPayload,
+  isTestOnlyProactivePush,
+  registerActivePhoneRoom,
+} from '../lib/proactiveBridge';
+import type {
+  Character,
+  CharacterTransit,
+  ChatAttachment,
+  ChatImageMode,
+  ChatSearchResultItem,
+  CurrentOutfit,
+  MemoryCuratedBadge,
+  MessageReplyTo,
+  TimeOfDay,
+  TimelineMessage,
+  TimelineMessageMetadata,
+  TownPlace,
+  WardrobeItem,
+  WardrobePendingGift,
+} from '../lib/types';
+import {
+  getWardrobeCategoryMeta,
+  resolveWardrobeImageUrl,
+  wardrobeApi,
+} from '../lib/wardrobeApi';
+import { townWs, type WsMessage } from '../lib/ws';
+import {
+  findRoomMeta,
+  isSameRoomAsUser,
+  normalizePhoneRoomKey,
+  useAppStore,
+} from '../stores/appStore';
+
+const TIMELINE_PAGE_SIZE = 50;
+const MAX_JUMP_FETCH_PAGES = 4;
+const NEAR_BOTTOM_THRESHOLD_PX = 96;
+const AUTOPLAY_VOICE_STORAGE_KEY = 'rp_town_chat_autoplay_voice';
+const FOCUS_RING =
+  'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D4E]';
+const EMPTY_TRANSITS: CharacterTransit[] = [];
+const EMPTY_CHARS: Character[] = [];
+const EMPTY_IDS: string[] = [];
+
+function readStoredAutoPlayVoice(): boolean {
+  try {
+    return localStorage.getItem(AUTOPLAY_VOICE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+interface ChatRoomPageProps {
+  mode: 'in_person' | 'phone';
+}
+
+interface CuratedBadgeItem extends MemoryCuratedBadge {
+  anchor_msg_id: number | null;
+}
+
+const DEFAULT_PHONE_ASLEEP_NOTICES = new Set([
+  '她现在睡着了，醒来后会看到你的消息',
+  '她现在睡着了，醒来后会看到群消息',
+]);
+
+interface AsleepNoticeItem {
+  key: string;
+  characterId?: string;
+  charName: string;
+  customText: string | null;
+}
+
+function normalizeAsleepNoticeItem(
+  data: Record<string, unknown>,
+  charMap: Map<string, Character>,
+): AsleepNoticeItem {
+  const cid = readTrimmedString(data.character_id);
+  const charName =
+    readTrimmedString(data.character_name) ||
+    (cid ? charMap.get(cid)?.name : undefined) ||
+    '她';
+  const rawText = readTrimmedString(data.message) ?? readTrimmedString(data.notice) ?? null;
+  let customText: string | null = null;
+  if (
+    rawText &&
+    !DEFAULT_PHONE_ASLEEP_NOTICES.has(rawText) &&
+    rawText !== `${charName}现在睡着了，醒来后会看到你的消息` &&
+    rawText !== `${charName}现在睡着了，醒来后会看到群消息`
+  ) {
+    customText =
+      charName !== '她' && rawText.startsWith('她') && !rawText.includes(charName)
+        ? `${charName}${rawText.slice(1)}`
+        : rawText;
+  }
+  return {
+    key: cid || charName || rawText || 'asleep',
+    characterId: cid,
+    charName,
+    customText,
+  };
+}
+
+function formatAsleepNoticeLines(items: AsleepNoticeItem[], isGroup: boolean): string[] {
+  if (items.length === 0) return [];
+  const defaultNames: string[] = [];
+  const customLines: string[] = [];
+
+  for (const item of items) {
+    if (item.customText) {
+      if (!customLines.includes(item.customText)) {
+        customLines.push(item.customText);
+      }
+    } else if (!defaultNames.includes(item.charName)) {
+      defaultNames.push(item.charName);
+    }
+  }
+
+  const lines: string[] = [];
+  if (defaultNames.length > 0) {
+    const subject = defaultNames.join('、');
+    lines.push(
+      isGroup
+        ? `${subject}现在睡着了，醒来后会看到群消息`
+        : `${subject}现在睡着了，醒来后会看到你的消息`,
+    );
+  }
+  lines.push(...customLines);
+  return lines;
+}
+
+function parsePositiveInt(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isInteger(val) && val > 0) return val;
+  if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+    const n = Number.parseInt(val.trim(), 10);
+    return n > 0 ? n : null;
+  }
+  return null;
+}
+
+function computeTransitRemainingSec(
+  arriveAt: string | null | undefined,
+  nowMs: number,
+  fallbackDurationMs?: number | null,
+): number {
+  if (typeof arriveAt === 'string' && arriveAt.trim()) {
+    const arriveMs = Date.parse(arriveAt);
+    if (Number.isFinite(arriveMs)) {
+      return Math.max(1, Math.ceil((arriveMs - nowMs) / 1000));
+    }
+  }
+  if (typeof fallbackDurationMs === 'number' && Number.isFinite(fallbackDurationMs) && fallbackDurationMs > 0) {
+    return Math.max(1, Math.ceil(fallbackDurationMs / 1000));
+  }
+  return 1;
+}
+
+function getMaxTimelineSeq(list: TimelineMessage[]): {
+  maxSeq: number;
+  maxCharSeq: number;
+} {
+  let maxSeq = 0;
+  let maxCharSeq = 0;
+  for (const m of list) {
+    if (m.id <= 0 || m.recalled_at) continue;
+    const seq = typeof m.seq === 'number' && Number.isFinite(m.seq) ? Math.floor(m.seq) : 0;
+    if (seq > maxSeq) maxSeq = seq;
+    if (m.sender_type === 'character' && seq > maxCharSeq) {
+      maxCharSeq = seq;
+    }
+  }
+  return { maxSeq, maxCharSeq };
+}
+
+function extractMemoryCuratedPayload(raw: Record<string, unknown>): {
+  mutation_id: string;
+  summary: string;
+  character_id?: string;
+  message_id: number | null;
+  room_key?: string;
+  action?: string;
+} | null {
+  const inner =
+    raw.payload && typeof raw.payload === 'object' && !Array.isArray(raw.payload)
+      ? (raw.payload as Record<string, unknown>)
+      : raw;
+  const mutationId = String(raw.mutation_id ?? inner.mutation_id ?? '').trim();
+  if (!mutationId) return null;
+
+  const rawSummary = raw.summary ?? inner.summary;
+  const summary =
+    typeof rawSummary === 'string' && rawSummary.trim()
+      ? rawSummary.trim()
+      : '已更新相关记忆';
+  const characterId =
+    typeof raw.character_id === 'string' && raw.character_id
+      ? raw.character_id
+      : typeof inner.character_id === 'string' && inner.character_id
+        ? inner.character_id
+        : undefined;
+  const roomKeyVal =
+    typeof raw.room_key === 'string' && raw.room_key
+      ? raw.room_key
+      : typeof inner.room_key === 'string' && inner.room_key
+        ? inner.room_key
+        : undefined;
+  const messageId = parsePositiveInt(raw.message_id ?? inner.message_id);
+  const action =
+    typeof raw.action === 'string' && raw.action
+      ? raw.action
+      : typeof inner.action === 'string' && inner.action
+        ? inner.action
+        : undefined;
+
+  return {
+    mutation_id: mutationId,
+    summary,
+    character_id: characterId,
+    message_id: messageId,
+    room_key: roomKeyVal,
+    action,
+  };
+}
+
+
+interface ActiveSseSession {
+  roomKey: string;
+  controller: AbortController;
+  detached: boolean;
+  serverAccepted: boolean;
+  userStopped: boolean;
+  userSaved: boolean;
+  regenerateOriginalMsg?: TimelineMessage;
+  replacementSaved?: boolean;
+}
+
+interface PendingAudioPatch {
+  audio_asset_id?: string | null;
+  audio_duration_ms?: number | null;
+  audio_used_default_voice?: boolean;
+  audio_generating?: boolean;
+  audio_target_sec?: number | null;
+  audio_error?: string | null;
+}
+
+function parseOptionalMetadata(raw: unknown): TimelineMessageMetadata | null {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as TimelineMessageMetadata;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as TimelineMessageMetadata;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function applyPendingAudioPatch(
+  msg: TimelineMessage,
+  patch: PendingAudioPatch,
+): TimelineMessage {
+  if (patch.audio_asset_id) {
+    return {
+      ...msg,
+      audio_asset_id: patch.audio_asset_id,
+      audio_duration_ms:
+        patch.audio_duration_ms !== undefined
+          ? patch.audio_duration_ms
+          : (msg.audio_duration_ms ?? null),
+      audio_used_default_voice:
+        patch.audio_used_default_voice !== undefined
+          ? patch.audio_used_default_voice
+          : msg.audio_used_default_voice,
+      audio_generating: false,
+      audio_error: null,
+    };
+  }
+  if (msg.audio_asset_id) {
+    return msg;
+  }
+  if (patch.audio_generating) {
+    return {
+      ...msg,
+      audio_generating: true,
+      audio_target_sec: patch.audio_target_sec ?? msg.audio_target_sec ?? null,
+      audio_error: null,
+    };
+  }
+  if (patch.audio_error) {
+    return {
+      ...msg,
+      audio_generating: false,
+      audio_error: patch.audio_error,
+    };
+  }
+  return msg;
+}
+
+/**
+ * Merge incoming persisted timeline messages by ID without wiping previously
+ * paginated older history or in-flight optimistic/streaming bubbles.
+ */
+function mergeTimelineById(
+  prev: TimelineMessage[],
+  incomingRaw: TimelineMessage[],
+  opts?: {
+    preserveLocalAudio?: boolean;
+    bookmarkedIds?: Set<number>;
+  },
+): TimelineMessage[] {
+  const preserveAudio = opts?.preserveLocalAudio !== false;
+  const bookmarkedIds = opts?.bookmarkedIds;
+  const incoming = incomingRaw.filter((m) => !m.recalled_at && m.id > 0);
+  const inflight = prev.filter((m) => (m._streaming || m._pending) && m.id < 0);
+
+  const byId = new Map<number, TimelineMessage>();
+  for (const m of prev) {
+    if (m.id > 0 && !m.recalled_at) {
+      byId.set(m.id, m);
+    }
+  }
+  for (const inc of incoming) {
+    const existing = byId.get(inc.id);
+    const mergedBookmarked =
+      inc.bookmarked !== undefined
+        ? inc.bookmarked
+        : existing?.bookmarked !== undefined
+          ? existing.bookmarked
+          : bookmarkedIds?.has(inc.id) ?? false;
+    const resolvedAudioAssetId =
+      inc.audio_asset_id ?? (preserveAudio ? existing?.audio_asset_id ?? null : null);
+    const resolvedDurationMs =
+      inc.audio_duration_ms !== undefined && inc.audio_duration_ms !== null
+        ? inc.audio_duration_ms
+        : preserveAudio
+          ? existing?.audio_duration_ms ?? null
+          : null;
+    const resolvedUsedDefaultVoice =
+      inc.audio_used_default_voice !== undefined
+        ? inc.audio_used_default_voice
+        : preserveAudio
+          ? existing?.audio_used_default_voice
+          : undefined;
+    byId.set(inc.id, {
+      ...(existing ?? {}),
+      ...inc,
+      audio_asset_id: resolvedAudioAssetId,
+      audio_duration_ms: resolvedDurationMs,
+      audio_used_default_voice: resolvedUsedDefaultVoice,
+      audio_generating: resolvedAudioAssetId
+        ? false
+        : (inc.audio_generating ?? existing?.audio_generating ?? false),
+      audio_target_sec: inc.audio_target_sec ?? existing?.audio_target_sec ?? null,
+      audio_error: resolvedAudioAssetId
+        ? null
+        : (inc.audio_error ?? existing?.audio_error ?? null),
+      metadata: inc.metadata ?? existing?.metadata ?? null,
+      bookmarked: mergedBookmarked,
+      _streaming: false,
+      _pending: false,
+    });
+  }
+
+  const sorted = Array.from(byId.values()).toSorted((a, b) => {
+    const seqDiff = (a.seq || 0) - (b.seq || 0);
+    return seqDiff !== 0 ? seqDiff : a.id - b.id;
+  });
+  return inflight.length > 0 ? [...sorted, ...inflight] : sorted;
+}
+
+function restoreMessageInTimeline(
+  prev: TimelineMessage[],
+  target: TimelineMessage,
+): TimelineMessage[] {
+  if (prev.some((m) => m.id === target.id)) return prev;
+  const persisted = [...prev.filter((m) => m.id > 0), { ...target, _streaming: false, _pending: false }]
+    .toSorted((a, b) => {
+      const seqDiff = (a.seq || 0) - (b.seq || 0);
+      return seqDiff !== 0 ? seqDiff : a.id - b.id;
+    });
+  const inflight = prev.filter((m) => m.id < 0);
+  return inflight.length > 0 ? [...persisted, ...inflight] : persisted;
+}
+
+interface ParsedPersistedMessage {
+  message: TimelineMessage;
+  hasExplicitContent: boolean;
+  hasExplicitThought: boolean;
+}
+
+function unwrapWsPayload(raw: Record<string, unknown>): Record<string, unknown> {
+  return raw.payload && typeof raw.payload === 'object' && !Array.isArray(raw.payload)
+    ? (raw.payload as Record<string, unknown>)
+    : raw;
+}
+
+function readOptionalFiniteNumber(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const n = Number(val);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function readTrimmedString(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function parseTimestampMs(iso?: string | null): number | null {
+  if (!iso || typeof iso !== 'string') return null;
+  const raw = iso.trim();
+  if (!raw) return null;
+  // Normalize SQLite "YYYY-MM-DD HH:MM:SS" to UTC ISO string before Date.parse
+  const normalized =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(raw) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)
+      ? `${raw.replace(' ', 'T')}Z`
+      : raw;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+const HISTORY_GAP_THRESHOLD_MS = 3600 * 1000;
+
+function formatHistoryGapLabel(deltaMs: number): string | null {
+  if (!Number.isFinite(deltaMs) || deltaMs < HISTORY_GAP_THRESHOLD_MS) {
+    return null;
+  }
+  const totalHours = Math.floor(deltaMs / HISTORY_GAP_THRESHOLD_MS);
+  if (totalHours < 24) {
+    return `${totalHours} 小时`;
+  }
+  const days = Math.floor(totalHours / 24);
+  return `${days} 天`;
+}
+
+function computeHistoryGapBetween(
+  prevIso?: string | null,
+  currIso?: string | null,
+): string | null {
+  const prevMs = parseTimestampMs(prevIso);
+  const currMs = parseTimestampMs(currIso);
+  if (prevMs === null || currMs === null) return null;
+  return formatHistoryGapLabel(currMs - prevMs);
+}
+
+function extractEventRoomKey(raw: Record<string, unknown>): string | undefined {
+  const inner = unwrapWsPayload(raw);
+  const nestedMsg =
+    raw.message && typeof raw.message === 'object' && !Array.isArray(raw.message)
+      ? (raw.message as Record<string, unknown>)
+      : inner.message && typeof inner.message === 'object' && !Array.isArray(inner.message)
+        ? (inner.message as Record<string, unknown>)
+        : null;
+  return readTrimmedString(raw.room_key ?? inner.room_key ?? nestedMsg?.room_key);
+}
+
+function extractEventRunId(raw: Record<string, unknown>): string | undefined {
+  const inner = unwrapWsPayload(raw);
+  return readTrimmedString(raw.run_id ?? inner.run_id);
+}
+
+function normalizeAttachmentsFromRaw(raw: unknown): ChatAttachment[] {
+  let list: unknown = raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const out: ChatAttachment[] = [];
+  for (const item of list) {
+    const normalized = normalizeChatAttachment(item);
+    if (normalized) {
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function normalizeChatImageMode(val: unknown): ChatImageMode {
+  return val === 'selfie' ? 'selfie' : 'scene';
+}
+
+function makeReplyExcerpt(content: string, maxChars = 120): string {
+  const compact = content.replace(/\s+/g, ' ').trim();
+  if (!compact) return '';
+  if (compact.length > maxChars) {
+    return `${compact.slice(0, maxChars - 1).trimEnd()}…`;
+  }
+  return compact;
+}
+
+function applyRecalledMessageIds(
+  prev: TimelineMessage[],
+  recalledIds: Set<number>,
+): TimelineMessage[] {
+  if (recalledIds.size === 0) return prev;
+  let changed = false;
+  const next: TimelineMessage[] = [];
+  for (const m of prev) {
+    if (recalledIds.has(m.id)) {
+      changed = true;
+      continue;
+    }
+    const targetId = m.reply_to_message_id ?? m.reply_to?.id ?? null;
+    if (targetId !== null && recalledIds.has(targetId)) {
+      const alreadyDegraded =
+        Boolean(m.reply_to?.recalled) &&
+        m.reply_to?.excerpt === '' &&
+        !m.reply_to?.has_attachments &&
+        (m.reply_to?.attachment_count ?? 0) === 0;
+      if (alreadyDegraded) {
+        next.push(m);
+      } else {
+        changed = true;
+        next.push({
+          ...m,
+          reply_to: m.reply_to
+            ? {
+                ...m.reply_to,
+                recalled: true,
+                excerpt: '',
+                has_attachments: false,
+                attachment_count: 0,
+              }
+            : {
+                id: targetId,
+                sender_type: '',
+                sender_id: '',
+                sender_name: '',
+                excerpt: '',
+                has_attachments: false,
+                attachment_count: 0,
+                recalled: true,
+              },
+        });
+      }
+    } else {
+      next.push(m);
+    }
+  }
+  return changed ? next : prev;
+}
+
+function extractAudioFailedMessage(raw: Record<string, unknown>): string {
+  const inner = unwrapWsPayload(raw);
+  const rawErr = raw.error ?? inner.error;
+  if (typeof rawErr === 'string' && rawErr.trim()) {
+    return rawErr.trim();
+  }
+  if (rawErr && typeof rawErr === 'object' && !Array.isArray(rawErr)) {
+    const errObj = rawErr as Record<string, unknown>;
+    const msg = readTrimmedString(errObj.message ?? raw.message ?? inner.message);
+    if (msg) return msg;
+  }
+  return readTrimmedString(raw.message ?? inner.message) ?? '语音合成失败';
+}
+
+function extractImageFailedError(raw: Record<string, unknown>): {
+  code?: string;
+  message: string;
+} {
+  const inner = unwrapWsPayload(raw);
+  const rawErr = raw.error ?? inner.error;
+  if (typeof rawErr === 'string' && rawErr.trim()) {
+    return {
+      code: readTrimmedString(raw.code ?? inner.code),
+      message: rawErr.trim(),
+    };
+  }
+  if (rawErr && typeof rawErr === 'object' && !Array.isArray(rawErr)) {
+    const errObj = rawErr as Record<string, unknown>;
+    const code = readTrimmedString(errObj.code ?? raw.code ?? inner.code);
+    const message =
+      readTrimmedString(errObj.message ?? raw.message ?? inner.message) ??
+      '图片生成失败，请稍后重试';
+    return { code, message };
+  }
+  const fallbackMsg = readTrimmedString(raw.message ?? inner.message);
+  return {
+    code: readTrimmedString(raw.code ?? inner.code),
+    message: fallbackMsg ?? '图片生成失败，请稍后重试',
+  };
+}
+
+function parsePersistedMessageFromEvent(
+  raw: Record<string, unknown>,
+  defaults: {
+    channel: 'in_person' | 'phone';
+    roomKey: string;
+    roomId: string | null;
+    visibleCharIds: string[];
+    fallbackSenderId?: string;
+  },
+): ParsedPersistedMessage | null {
+  const inner = unwrapWsPayload(raw);
+  const rawNestedMsg = raw.message ?? inner.message;
+  const msgObj =
+    rawNestedMsg && typeof rawNestedMsg === 'object' && !Array.isArray(rawNestedMsg)
+      ? (rawNestedMsg as Record<string, unknown>)
+      : null;
+
+  const id =
+    parsePositiveInt(
+      msgObj?.id ?? raw.message_id ?? inner.message_id ?? raw.id ?? inner.id,
+    ) ?? 0;
+
+  const senderTypeRaw = msgObj?.sender_type ?? raw.sender_type ?? inner.sender_type;
+  const senderType: TimelineMessage['sender_type'] =
+    senderTypeRaw === 'user' ||
+    senderTypeRaw === 'character' ||
+    senderTypeRaw === 'system_event'
+      ? senderTypeRaw
+      : 'character';
+
+  const senderId = String(
+    msgObj?.sender_id ??
+      raw.character_id ??
+      inner.character_id ??
+      defaults.fallbackSenderId ??
+      '',
+  ).trim();
+
+  if (!senderId && id <= 0) return null;
+
+  const explicitContent =
+    typeof msgObj?.content === 'string'
+      ? msgObj.content
+      : typeof raw.content === 'string'
+        ? raw.content
+        : typeof inner.content === 'string'
+          ? inner.content
+          : undefined;
+
+  const explicitThought =
+    typeof msgObj?.thought_content === 'string'
+      ? msgObj.thought_content
+      : typeof raw.thought_content === 'string'
+        ? raw.thought_content
+        : typeof inner.thought_content === 'string'
+          ? inner.thought_content
+          : undefined;
+
+  const seq = readOptionalFiniteNumber(msgObj?.seq ?? raw.seq ?? inner.seq) ?? 0;
+  const traceId = readTrimmedString(msgObj?.trace_id ?? raw.trace_id ?? inner.trace_id) ?? null;
+  const audioAssetId =
+    readTrimmedString(msgObj?.audio_asset_id ?? raw.audio_asset_id ?? inner.audio_asset_id) ??
+    null;
+  const audioDurationMs = readOptionalFiniteNumber(
+    msgObj?.audio_duration_ms ?? raw.audio_duration_ms ?? inner.audio_duration_ms,
+  );
+  const rawUsedDefaultVoice =
+    msgObj?.audio_used_default_voice ??
+    raw.audio_used_default_voice ??
+    inner.audio_used_default_voice;
+  const audioUsedDefaultVoice =
+    rawUsedDefaultVoice === undefined || rawUsedDefaultVoice === null
+      ? undefined
+      : Boolean(rawUsedDefaultVoice);
+  const metadata = parseOptionalMetadata(
+    msgObj?.metadata ??
+      msgObj?.metadata_json ??
+      raw.metadata ??
+      raw.metadata_json ??
+      inner.metadata ??
+      inner.metadata_json,
+  );
+  const rawAudioGenerating =
+    msgObj?.audio_generating ?? raw.audio_generating ?? inner.audio_generating;
+  const audioGenerating = audioAssetId
+    ? false
+    : rawAudioGenerating === undefined || rawAudioGenerating === null
+      ? undefined
+      : Boolean(rawAudioGenerating);
+  const rawAudioTargetSec = readOptionalFiniteNumber(
+    msgObj?.audio_target_sec ?? raw.audio_target_sec ?? inner.audio_target_sec,
+  );
+  const audioTargetSec =
+    rawAudioTargetSec !== null && rawAudioTargetSec > 0
+      ? rawAudioTargetSec
+      : typeof metadata?.voice_target_sec === 'number' &&
+          Number.isFinite(metadata.voice_target_sec) &&
+          metadata.voice_target_sec > 0
+        ? metadata.voice_target_sec
+        : null;
+  const createdAt =
+    readTrimmedString(msgObj?.created_at ?? raw.created_at ?? inner.created_at) ??
+    new Date().toISOString();
+
+  const visibleRaw = msgObj?.visible_char_ids;
+  const visibleCharIds = Array.isArray(visibleRaw)
+    ? visibleRaw.map((x) => String(x)).filter(Boolean)
+    : defaults.visibleCharIds;
+
+  const channelRaw = msgObj?.channel ?? raw.channel ?? inner.channel;
+  const channel: TimelineMessage['channel'] =
+    channelRaw === 'in_person' || channelRaw === 'phone' || channelRaw === 'backstage'
+      ? channelRaw
+      : defaults.channel;
+
+  const roomKeyVal =
+    readTrimmedString(msgObj?.room_key ?? raw.room_key ?? inner.room_key) ?? defaults.roomKey;
+  const roomIdVal =
+    typeof msgObj?.room_id === 'string'
+      ? msgObj.room_id
+      : msgObj?.room_id === null
+        ? null
+        : defaults.roomId;
+
+  const recalledAt = typeof msgObj?.recalled_at === 'string' ? msgObj.recalled_at : null;
+  const replyTo = normalizeMessageReplyTo(msgObj?.reply_to ?? raw.reply_to ?? inner.reply_to);
+  const replyToMessageId =
+    parsePositiveInt(
+      msgObj?.reply_to_message_id ?? raw.reply_to_message_id ?? inner.reply_to_message_id,
+    ) ??
+    replyTo?.id ??
+    null;
+
+  return {
+    message: {
+      id,
+      seq,
+      channel,
+      room_key: roomKeyVal,
+      room_id: roomIdVal,
+      sender_type: senderType,
+      sender_id: senderId || 'assistant',
+      visible_char_ids: visibleCharIds,
+      content: explicitContent ?? '',
+      attachments: normalizeAttachmentsFromRaw(msgObj?.attachments ?? msgObj?.attachments_json),
+      thought_content: explicitThought ?? null,
+      audio_asset_id: audioAssetId,
+      audio_duration_ms: audioDurationMs,
+      audio_used_default_voice: audioUsedDefaultVoice,
+      audio_generating: audioGenerating,
+      audio_target_sec: audioTargetSec,
+      metadata,
+      is_proactive: Boolean(msgObj?.is_proactive ?? raw.is_proactive ?? inner.is_proactive),
+      recalled_at: recalledAt,
+      trace_id: traceId,
+      reply_to_message_id: replyToMessageId,
+      reply_to: replyTo,
+      created_at: createdAt,
+      _streaming: false,
+      _pending: false,
+    },
+    hasExplicitContent: explicitContent !== undefined,
+    hasExplicitThought: explicitThought !== undefined,
+  };
+}
+
+function mergePersistedFields(
+  base: TimelineMessage,
+  parsed: ParsedPersistedMessage,
+): TimelineMessage {
+  const inc = parsed.message;
+  const resolvedAudioAssetId = inc.audio_asset_id ?? base.audio_asset_id ?? null;
+  const hasExistingAudioError = Boolean(!resolvedAudioAssetId && base.audio_error && !inc.audio_error);
+  return {
+    ...base,
+    ...inc,
+    id: inc.id > 0 ? inc.id : base.id,
+    seq: inc.seq || base.seq,
+    content: parsed.hasExplicitContent ? inc.content : base.content,
+    thought_content: parsed.hasExplicitThought
+      ? inc.thought_content
+      : (base.thought_content ?? null),
+    attachments: inc.attachments.length > 0 ? inc.attachments : base.attachments,
+    audio_asset_id: resolvedAudioAssetId,
+    audio_duration_ms: inc.audio_duration_ms ?? base.audio_duration_ms ?? null,
+    audio_used_default_voice:
+      inc.audio_used_default_voice ?? base.audio_used_default_voice,
+    audio_generating:
+      resolvedAudioAssetId || hasExistingAudioError
+        ? false
+        : (inc.audio_generating ?? base.audio_generating),
+    audio_target_sec: inc.audio_target_sec ?? base.audio_target_sec ?? null,
+    audio_error: resolvedAudioAssetId ? null : (inc.audio_error ?? base.audio_error ?? null),
+    metadata: inc.metadata ?? base.metadata ?? null,
+    trace_id: inc.trace_id ?? base.trace_id ?? null,
+    reply_to_message_id: inc.reply_to_message_id ?? base.reply_to_message_id ?? null,
+    reply_to: inc.reply_to ?? base.reply_to ?? null,
+    is_proactive: inc.is_proactive || base.is_proactive,
+    created_at: inc.created_at || base.created_at,
+    _streaming: false,
+    _pending: false,
+  };
+}
+
+function upsertPersistedMessage(
+  prev: TimelineMessage[],
+  parsed: ParsedPersistedMessage,
+  replaceTempId?: number | null,
+): TimelineMessage[] {
+  const inc = parsed.message;
+  if (inc.recalled_at) return prev;
+
+  const existingRealIdx = inc.id > 0 ? prev.findIndex((m) => m.id === inc.id) : -1;
+
+  let tempIdx =
+    replaceTempId !== undefined && replaceTempId !== null && replaceTempId < 0
+      ? prev.findIndex((m) => m.id === replaceTempId)
+      : -1;
+
+  if (tempIdx < 0 && inc.sender_type === 'character' && inc.sender_id) {
+    tempIdx = prev.findIndex(
+      (m) =>
+        m.id < 0 &&
+        m._streaming &&
+        m.sender_type === 'character' &&
+        m.sender_id === inc.sender_id,
+    );
+  } else if (tempIdx < 0 && inc.sender_type === 'user') {
+    tempIdx = prev.findIndex(
+      (m) =>
+        m.id < 0 &&
+        m._pending &&
+        m.sender_type === 'user' &&
+        m.content === inc.content,
+    );
+  }
+
+  if (existingRealIdx >= 0 && tempIdx >= 0 && tempIdx !== existingRealIdx) {
+    const merged = mergePersistedFields(prev[existingRealIdx], parsed);
+    return prev
+      .map((m, idx) => (idx === existingRealIdx ? merged : m))
+      .filter((_, idx) => idx !== tempIdx);
+  }
+
+  if (existingRealIdx >= 0) {
+    const merged = mergePersistedFields(prev[existingRealIdx], parsed);
+    const next = prev.slice();
+    next[existingRealIdx] = merged;
+    return next;
+  }
+
+  if (tempIdx >= 0) {
+    const merged = mergePersistedFields(prev[tempIdx], parsed);
+    const next = prev.slice();
+    next[tempIdx] = merged;
+    return next;
+  }
+
+  if (inc.id <= 0 && !inc.content && !inc.thought_content) {
+    return prev;
+  }
+
+  return [
+    ...prev,
+    {
+      ...inc,
+      _streaming: false,
+      _pending: false,
+    },
+  ];
+}
+
+function formatTypingStatus(
+  charIds: Iterable<string>,
+  charMap: Map<string, Character>,
+): string | null {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const cid of charIds) {
+    if (!cid || seen.has(cid)) continue;
+    seen.add(cid);
+    names.push(charMap.get(cid)?.name ?? cid);
+  }
+  if (names.length === 0) return null;
+  return `${names.join('、')} 正在输入…`;
+}
+
+// --- Room Scene, Outfit Bar & Wardrobe Gift Helpers ---
+
+interface LightboxState {
+  src: string;
+  alt?: string;
+  caption?: string;
+}
+
+interface GiftUndoBannerItem {
+  id: string;
+  character_id: string;
+  character_name: string;
+  item_name: string;
+  worn_now: boolean;
+  room_key?: string;
+  undoing?: boolean;
+}
+
+interface ScheduleUpdatedChangedSlot {
+  slot_id?: number;
+  hour?: number;
+  start_minute?: number;
+  duration_minutes?: number;
+  time_label?: string;
+  room_id?: string;
+  room_name?: string;
+  activity?: string;
+}
+
+interface ScheduleUpdatedBannerState {
+  id: number;
+  character_id: string;
+  character_name: string;
+  date?: string;
+  summary: string;
+}
+
+const SCHEDULE_BANNER_AUTO_DISMISS_MS = 15_000;
+const SCHEDULE_BANNER_FADE_MS = 280;
+const SCHEDULE_WORLD_REFRESH_THROTTLE_MS = 1_200;
+const SCHEDULE_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidScheduleDate(val: string | null | undefined): val is string {
+  if (!val || !SCHEDULE_ISO_DATE_RE.test(val)) return false;
+  const [y, m, d] = val.split('-').map((n) => Number.parseInt(n, 10));
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+const SILENT_SCHEDULE_SOURCES = new Set([
+  'daily_gen',
+  'daily_regen',
+  'background_tick',
+  'background_sync',
+  'minute_sync',
+  'schedule_tick',
+  'tick',
+  'batch',
+  'batch_refresh',
+  'fallback',
+  'auto_sync',
+  'silent',
+]);
+
+const IGNORED_SCHEDULE_ACTIONS = new Set([
+  'outfit_updated',
+  'outfit_restored',
+  'weather_updated',
+]);
+
+const NOTIFIABLE_SCHEDULE_SOURCES = new Set([
+  'user_interaction',
+  'manual_override',
+  'manual',
+  'schedule_invite',
+  'split_hour',
+  'merge_hour',
+  'chat_revision',
+  'peer_interaction',
+]);
+
+function formatScheduleSlotTimeLabel(slot: ScheduleUpdatedChangedSlot): string | undefined {
+  const explicitLabel = readTrimmedString(slot.time_label);
+  if (explicitLabel) return explicitLabel;
+
+  const hourNum = readOptionalFiniteNumber(slot.hour);
+  if (hourNum === null || !Number.isInteger(hourNum) || hourNum < 0 || hourNum > 23) {
+    return undefined;
+  }
+  const hh = String(hourNum).padStart(2, '0');
+  const rawStart = readOptionalFiniteNumber(slot.start_minute);
+  const startMin =
+    rawStart !== null && Number.isInteger(rawStart) && rawStart >= 0 && rawStart <= 59
+      ? rawStart
+      : 0;
+  const maxRemaining = 60 - startMin;
+  const rawDur = readOptionalFiniteNumber(slot.duration_minutes);
+  const durMin =
+    rawDur !== null && Number.isInteger(rawDur) && rawDur > 0 && rawDur <= maxRemaining
+      ? rawDur
+      : maxRemaining;
+
+  if (startMin === 0 && durMin === 60) {
+    return `${hh}:00`;
+  }
+  const endTotal = startMin + durMin;
+  const endHour = hourNum + Math.floor(endTotal / 60);
+  const endMin = endTotal % 60;
+  return `${hh}:${String(startMin).padStart(2, '0')}–${String(endHour).padStart(2, '0')}:${String(endMin).padStart(2, '0')}`;
+}
+
+function parseScheduleChangedSlots(rawList: unknown): ScheduleUpdatedChangedSlot[] {
+  if (!Array.isArray(rawList)) return [];
+  const slots: ScheduleUpdatedChangedSlot[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const hourNum = readOptionalFiniteNumber(rec.hour);
+    const startMin = readOptionalFiniteNumber(rec.start_minute);
+    const durMin = readOptionalFiniteNumber(rec.duration_minutes);
+    const slotId = parsePositiveInt(rec.slot_id ?? rec.id) ?? undefined;
+    slots.push({
+      slot_id: slotId,
+      hour: hourNum !== null && Number.isInteger(hourNum) ? hourNum : undefined,
+      start_minute: startMin !== null && Number.isInteger(startMin) ? startMin : undefined,
+      duration_minutes: durMin !== null && Number.isInteger(durMin) ? durMin : undefined,
+      time_label: readTrimmedString(rec.time_label),
+      room_id: readTrimmedString(rec.room_id),
+      room_name: readTrimmedString(rec.room_name),
+      activity: readTrimmedString(rec.activity),
+    });
+  }
+  return slots;
+}
+
+function extractScheduleUpdatedBannerPayload(
+  raw: Record<string, unknown>,
+  charMap: Map<string, Character>,
+  places: TownPlace[],
+): Omit<ScheduleUpdatedBannerState, 'id'> | null {
+  const inner = unwrapWsPayload(raw);
+
+  const characterId = readTrimmedString(raw.character_id ?? inner.character_id);
+  if (!characterId) return null;
+
+  const action = readTrimmedString(raw.action ?? inner.action)?.toLowerCase();
+  if (action && IGNORED_SCHEDULE_ACTIONS.has(action)) {
+    return null;
+  }
+
+  const source = readTrimmedString(raw.source ?? inner.source)?.toLowerCase();
+  const triggerType = readTrimmedString(raw.trigger_type ?? inner.trigger_type)?.toLowerCase();
+  const reason = readTrimmedString(raw.reason ?? inner.reason)?.toLowerCase();
+  const effectiveSource = source ?? triggerType ?? reason;
+
+  if (effectiveSource && SILENT_SCHEDULE_SOURCES.has(effectiveSource)) {
+    return null;
+  }
+
+  const explicitSummary = readTrimmedString(raw.summary ?? inner.summary);
+  const rawSlots = raw.changed_slots ?? inner.changed_slots ?? raw.applied ?? inner.applied;
+  const changedSlots = parseScheduleChangedSlots(rawSlots);
+
+  const topHour = readOptionalFiniteNumber(raw.hour ?? inner.hour);
+  const validTopHour =
+    topHour !== null && Number.isInteger(topHour) && topHour >= 0 && topHour <= 23
+      ? topHour
+      : null;
+
+  const hasExplicitDetails = Boolean(explicitSummary) || changedSlots.length > 0;
+  const isNotifiableAction =
+    action === 'schedule_invite' ||
+    action === 'split_hour' ||
+    action === 'merge_hour';
+  const isNotifiableSource =
+    (effectiveSource !== undefined && NOTIFIABLE_SCHEDULE_SOURCES.has(effectiveSource)) ||
+    isNotifiableAction;
+
+  if (effectiveSource !== undefined) {
+    // Fail-closed for any known source/trigger_type/reason outside the explicit allowlist
+    // so periodic sync frames carrying summary/changed_slots never spam chat banners.
+    if (!isNotifiableSource) {
+      return null;
+    }
+  } else if (!hasExplicitDetails && !isNotifiableAction) {
+    return null;
+  }
+
+  // Outfit-only update emitted on schedule.updated without any slot changes is handled by outfit.updated
+  const hasDailyOutfitOnly =
+    !hasExplicitDetails &&
+    validTopHour === null &&
+    Boolean(readTrimmedString(raw.daily_outfit ?? inner.daily_outfit));
+  if (hasDailyOutfitOnly) {
+    return null;
+  }
+
+  const characterName =
+    readTrimmedString(raw.character_name ?? inner.character_name) ??
+    charMap.get(characterId)?.name ??
+    '她';
+
+  let summary = explicitSummary;
+  if (!summary && changedSlots.length > 0) {
+    const first = changedSlots[0];
+    const timeLabel = formatScheduleSlotTimeLabel(first);
+    const roomLabel =
+      first.room_name ??
+      (first.room_id ? findRoomMeta(places, first.room_id)?.room.name : undefined);
+    const activityLabel = first.activity;
+
+    const parts: string[] = [];
+    if (timeLabel) parts.push(timeLabel);
+    if (roomLabel) parts.push(roomLabel);
+    if (activityLabel && activityLabel !== roomLabel) parts.push(activityLabel);
+
+    if (parts.length > 0) {
+      summary =
+        changedSlots.length > 1
+          ? `${parts.join(' · ')} 等 ${changedSlots.length} 项`
+          : parts.join(' · ');
+    }
+  }
+  if (!summary && validTopHour !== null) {
+    summary = `${String(validTopHour).padStart(2, '0')}:00 时段已调整`;
+  }
+  if (!summary) {
+    summary = '今日安排已调整';
+  }
+
+  const rawDateStr = readTrimmedString(raw.date ?? inner.date ?? raw.local_date ?? inner.local_date);
+  const dateStr = isValidScheduleDate(rawDateStr) ? rawDateStr : undefined;
+
+  return {
+    character_id: characterId,
+    character_name: characterName,
+    date: dateStr,
+    summary,
+  };
+}
+
+const TOD_STORAGE_KEY = 'rp_town_tod_choice';
+
+const TOD_LABELS: Record<TimeOfDay, string> = {
+  morning: '清晨',
+  afternoon: '午后',
+  dusk: '黄昏',
+  night: '深夜',
+};
+
+function readEffectiveTodChoice(): TimeOfDay | null {
+  try {
+    const v = localStorage.getItem(TOD_STORAGE_KEY);
+    if (v === 'morning' || v === 'afternoon' || v === 'dusk' || v === 'night') {
+      return v;
+    }
+  } catch {
+    // ignore storage access errors
+  }
+  return null;
+}
+
+function getLocalRoomClockInfo(tz: string): { timeText: string; autoTod: TimeOfDay } {
+  const now = new Date();
+  let hour = now.getHours();
+  let timeText = '';
+  try {
+    const parts = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: tz,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+    const hStr = parts.find((p) => p.type === 'hour')?.value ?? '12';
+    const mStr = parts.find((p) => p.type === 'minute')?.value ?? '00';
+    hour = Number.parseInt(hStr, 10) % 24;
+    timeText = `${String(hour).padStart(2, '0')}:${mStr}`;
+  } catch {
+    timeText = now.toLocaleTimeString('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  }
+
+  let autoTod: TimeOfDay = 'afternoon';
+  if (hour >= 5 && hour < 11) autoTod = 'morning';
+  else if (hour >= 11 && hour < 17) autoTod = 'afternoon';
+  else if (hour >= 17 && hour < 20) autoTod = 'dusk';
+  else autoTod = 'night';
+
+  return { timeText, autoTod };
+}
+
+function getSleepBadgeMeta(sleepState?: string): {
+  label: string;
+  dotCls: string;
+  badgeCls: string;
+  isAsleep: boolean;
+} {
+  if (sleepState === 'asleep') {
+    return {
+      label: '休息中',
+      dotCls: 'bg-[#3F5872]',
+      badgeCls: 'bg-[#EEF2F7] text-[#3F5872] border-[#D3DFEC]',
+      isAsleep: true,
+    };
+  }
+  if (sleepState === 'drowsy') {
+    return {
+      label: '微困',
+      dotCls: 'bg-[#C78D30]',
+      badgeCls: 'bg-[#FDF4E2] text-[#9A6520] border-[#EFE0B9]',
+      isAsleep: false,
+    };
+  }
+  return {
+    label: '清醒',
+    dotCls: 'bg-[#5E836D]',
+    badgeCls: 'bg-[#EEF4F0] text-[#3F6B51] border-[#CFE3D6]',
+    isAsleep: false,
+  };
+}
+
+function formatOutfitShortLabel(
+  outfit: CurrentOutfit | null | undefined,
+  fallbackText?: string | null,
+): string {
+  const name = outfit?.name?.trim();
+  if (name) return name;
+  const desc = outfit?.description?.trim();
+  if (desc) return desc.length > 18 ? `${desc.slice(0, 18)}…` : desc;
+  const fb = fallbackText?.trim();
+  if (fb) return fb.length > 18 ? `${fb.slice(0, 18)}…` : fb;
+  return '今日穿搭';
+}
+
+function unwrapWsDataRecord(raw: Record<string, unknown>): Record<string, unknown> {
+  const inner = unwrapWsPayload(raw);
+  if (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) {
+    return raw.data as Record<string, unknown>;
+  }
+  if (inner.data && typeof inner.data === 'object' && !Array.isArray(inner.data)) {
+    return inner.data as Record<string, unknown>;
+  }
+  return inner;
+}
+
+function extractWardrobeEventMeta(raw: Record<string, unknown>): {
+  action?: string;
+  characterId?: string;
+  roomKey?: string;
+  pendingId?: string;
+  itemId?: string;
+  weather?: string;
+  currentOutfit: CurrentOutfit | null;
+} {
+  const inner = unwrapWsPayload(raw);
+  const data = unwrapWsDataRecord(raw);
+  const rawOutfit =
+    raw.current_outfit ??
+    inner.current_outfit ??
+    data.current_outfit ??
+    raw.outfit ??
+    inner.outfit ??
+    data.outfit;
+  const normalized = normalizeCurrentOutfit(rawOutfit);
+  const hydrated = normalized
+    ? { ...normalized, image_url: resolveWardrobeImageUrl(normalized) }
+    : null;
+
+  return {
+    action: readTrimmedString(raw.action ?? inner.action ?? data.action),
+    characterId: readTrimmedString(raw.character_id ?? inner.character_id ?? data.character_id),
+    roomKey: readTrimmedString(raw.room_key ?? inner.room_key ?? data.room_key),
+    pendingId: readTrimmedString(
+      raw.pending_id ?? inner.pending_id ?? data.pending_id ?? data.pending_gift_id,
+    ),
+    itemId: readTrimmedString(
+      raw.deleted_item_id ??
+        inner.deleted_item_id ??
+        data.deleted_item_id ??
+        raw.undo_item_id ??
+        inner.undo_item_id ??
+        data.undo_item_id ??
+        raw.item_id ??
+        inner.item_id ??
+        data.item_id,
+    ),
+    weather: readTrimmedString(raw.weather ?? inner.weather ?? data.weather),
+    currentOutfit: hydrated,
+  };
+}
+
+function extractWardrobeGiftAddedPayload(
+  raw: Record<string, unknown>,
+  charMap: Map<string, Character>,
+): GiftUndoBannerItem | null {
+  const inner = unwrapWsPayload(raw);
+  const data = unwrapWsDataRecord(raw);
+  const action = readTrimmedString(raw.action ?? inner.action ?? data.action);
+  if (action !== 'gift_added') return null;
+
+  const itemObj =
+    data.item && typeof data.item === 'object' && !Array.isArray(data.item)
+      ? (data.item as Record<string, unknown>)
+      : inner.item && typeof inner.item === 'object' && !Array.isArray(inner.item)
+        ? (inner.item as Record<string, unknown>)
+        : null;
+
+  const undoItemId = readTrimmedString(
+    raw.undo_item_id ??
+      inner.undo_item_id ??
+      data.undo_item_id ??
+      raw.item_id ??
+      inner.item_id ??
+      data.item_id ??
+      itemObj?.id,
+  );
+  if (!undoItemId) return null;
+
+  const characterId =
+    readTrimmedString(
+      raw.character_id ?? inner.character_id ?? data.character_id ?? itemObj?.character_id,
+    ) ?? '';
+  const characterName =
+    readTrimmedString(raw.character_name ?? inner.character_name ?? data.character_name) ??
+    (characterId ? charMap.get(characterId)?.name : undefined) ??
+    '她';
+  const itemName =
+    readTrimmedString(
+      raw.item_name ??
+        inner.item_name ??
+        data.item_name ??
+        itemObj?.name ??
+        raw.name ??
+        data.name,
+    ) ?? '新服饰';
+  const wornNow = Boolean(
+    raw.worn_now ??
+      inner.worn_now ??
+      data.worn_now ??
+      raw.wear_immediately ??
+      inner.wear_immediately ??
+      data.wear_immediately,
+  );
+  const evtRoomKey = readTrimmedString(raw.room_key ?? inner.room_key ?? data.room_key);
+
+  return {
+    id: undoItemId,
+    character_id: characterId,
+    character_name: characterName,
+    item_name: itemName,
+    worn_now: wornNow,
+    room_key: evtRoomKey,
+    undoing: false,
+  };
+}
+
+function extractPendingGiftFromWs(raw: Record<string, unknown>): WardrobePendingGift | null {
+  const inner = unwrapWsPayload(raw);
+  const data = unwrapWsDataRecord(raw);
+  const candidateObj =
+    raw.pending_gift && typeof raw.pending_gift === 'object' && !Array.isArray(raw.pending_gift)
+      ? (raw.pending_gift as Record<string, unknown>)
+      : inner.pending_gift &&
+          typeof inner.pending_gift === 'object' &&
+          !Array.isArray(inner.pending_gift)
+        ? (inner.pending_gift as Record<string, unknown>)
+        : data.pending_gift &&
+            typeof data.pending_gift === 'object' &&
+            !Array.isArray(data.pending_gift)
+          ? (data.pending_gift as Record<string, unknown>)
+          : data;
+
+  const id = readTrimmedString(candidateObj.id ?? candidateObj.pending_id ?? raw.pending_id);
+  if (!id) return null;
+
+  let itemObj: Record<string, unknown> = {};
+  if (
+    candidateObj.item &&
+    typeof candidateObj.item === 'object' &&
+    !Array.isArray(candidateObj.item)
+  ) {
+    itemObj = candidateObj.item as Record<string, unknown>;
+  } else if (typeof candidateObj.item_json === 'string' && candidateObj.item_json.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(candidateObj.item_json);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        itemObj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore malformed item_json fallback
+    }
+  }
+
+  const candidatesRaw = Array.isArray(candidateObj.candidate_characters)
+    ? candidateObj.candidate_characters
+    : [];
+  const candidateCharacters = candidatesRaw
+    .map((entry) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const rec = entry as Record<string, unknown>;
+      const cid = readTrimmedString(rec.id);
+      if (!cid) return null;
+      return { id: cid, name: readTrimmedString(rec.name) ?? cid };
+    })
+    .filter((c): c is { id: string; name: string } => c !== null);
+
+  const imageAssetId = readTrimmedString(candidateObj.image_asset_id) ?? null;
+  const imageEtag = readTrimmedString(candidateObj.image_etag ?? candidateObj.etag) ?? null;
+  const rawImageUrl = readTrimmedString(candidateObj.image_url ?? candidateObj.url) ?? null;
+  const resolvedImageUrl = resolveWardrobeImageUrl({
+    image_url: rawImageUrl,
+    image_asset_id: imageAssetId,
+    image_etag: imageEtag,
+  });
+
+  const roomKeyVal =
+    readTrimmedString(candidateObj.room_key ?? raw.room_key ?? inner.room_key) ?? '';
+  const status = readTrimmedString(candidateObj.status) ?? 'pending';
+
+  return {
+    id,
+    room_key: roomKeyVal,
+    trigger_message_id: Number(candidateObj.trigger_message_id ?? 0) || 0,
+    image_asset_id: imageAssetId,
+    image_etag: imageEtag,
+    image_url: resolvedImageUrl,
+    item: {
+      ...itemObj,
+      name: readTrimmedString(itemObj.name) ?? '新服饰',
+      category: readTrimmedString(itemObj.category) ?? 'outdoor',
+      description: typeof itemObj.description === 'string' ? itemObj.description : '',
+      visual_tags: typeof itemObj.visual_tags === 'string' ? itemObj.visual_tags : '',
+      seasons: Array.isArray(itemObj.seasons)
+        ? itemObj.seasons.filter((s): s is string => typeof s === 'string')
+        : [],
+      weather_tags: Array.isArray(itemObj.weather_tags)
+        ? itemObj.weather_tags.filter((s): s is string => typeof s === 'string')
+        : [],
+    },
+    candidate_characters: candidateCharacters,
+    wear_immediately: Boolean(candidateObj.wear_immediately),
+    status,
+    created_at: readTrimmedString(candidateObj.created_at) ?? new Date().toISOString(),
+    updated_at: readTrimmedString(candidateObj.updated_at),
+  };
+}
+
+export function ChatRoomPage({ mode }: ChatRoomPageProps) {
+  const { roomId, target } = useParams<{ roomId?: string; target?: string }>();
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+
+  const places = useAppStore((s) => s.places);
+  const characters = useAppStore((s) => s.characters);
+  const userRoomId = useAppStore((s) => s.userRoomId);
+  const systemConfig = useAppStore((s) => s.systemConfig);
+  const movedNotice = useAppStore((s) => s.movedNotice);
+  const transitsByChar = useAppStore((s) => s.transitsByChar);
+  const moveUserToRoom = useAppStore((s) => s.moveUserToRoom);
+  const refreshWorld = useAppStore((s) => s.refreshWorld);
+  const setMovedNotice = useAppStore((s) => s.setMovedNotice);
+  const clearCharacterTransit = useAppStore((s) => s.clearCharacterTransit);
+  const markPhoneChannelRead = useAppStore((s) => s.markPhoneChannelRead);
+  const pushToast = useAppStore((s) => s.pushToast);
+  const pushApiError = useAppStore((s) => s.pushApiError);
+
+  const [walkClockTick, setWalkClockTick] = useState(0);
+
+  const enabledChars = useMemo(() => characters.filter((c) => c.enabled), [characters]);
+  const charMap = useMemo(
+    () => new Map(characters.map((c) => [c.id, c])),
+    [characters],
+  );
+
+  const isGroup = mode === 'phone' && target === 'group';
+  const dmChar = mode === 'phone' && !isGroup && target ? charMap.get(target) : undefined;
+  const roomMeta = mode === 'in_person' ? findRoomMeta(places, roomId) : null;
+
+  const roomKey =
+    mode === 'in_person'
+      ? `room:${roomId ?? ''}`
+      : isGroup
+        ? 'phone:group'
+        : `phone:dm:${target ?? ''}`;
+
+  const mergedTransits = useMemo(() => {
+    const map = new Map<string, CharacterTransit>();
+    for (const ch of enabledChars) {
+      if (ch.transit) map.set(ch.id, ch.transit);
+    }
+    for (const [charId, transit] of Object.entries(transitsByChar)) {
+      if (transit) map.set(charId, transit);
+    }
+    return map;
+  }, [enabledChars, transitsByChar]);
+
+  const rawIncomingTransits = useMemo(() => {
+    if (mode !== 'in_person' || !roomId || mergedTransits.size === 0) return EMPTY_TRANSITS;
+    const list: CharacterTransit[] = [];
+    for (const transit of mergedTransits.values()) {
+      if (transit.to_room_id !== roomId) continue;
+      const known = charMap.get(transit.character_id);
+      if (known && !known.enabled) continue;
+      list.push(transit);
+    }
+    return list.length > 0 ? list : EMPTY_TRANSITS;
+  }, [mode, roomId, mergedTransits, charMap]);
+
+  const followBannerActive = Boolean(
+    mode === 'in_person' &&
+      movedNotice &&
+      movedNotice.to_room_id !== roomId &&
+      (!movedNotice.from_room_id || movedNotice.from_room_id === roomId),
+  );
+  const followNoticeTransit =
+    followBannerActive && movedNotice
+      ? transitsByChar[movedNotice.character_id] ??
+        charMap.get(movedNotice.character_id)?.transit ??
+        null
+      : null;
+  const followNoticeArriveAt = followNoticeTransit?.arrive_at ?? movedNotice?.arrive_at;
+
+  const hasCandidateWalk =
+    rawIncomingTransits.length > 0 || Boolean(followBannerActive && movedNotice?.is_walking);
+  const walkNowMs = useMemo(() => {
+    void walkClockTick;
+    void rawIncomingTransits;
+    void followNoticeArriveAt;
+    return hasCandidateWalk ? Date.now() : 0;
+  }, [hasCandidateWalk, walkClockTick, rawIncomingTransits, followNoticeArriveAt]);
+
+  const incomingTransits = useMemo(() => {
+    if (rawIncomingTransits.length === 0) return EMPTY_TRANSITS;
+    const active = rawIncomingTransits.filter(
+      (transit) => !isCharacterTransitExpired(transit, undefined, walkNowMs),
+    );
+    return active.length > 0 ? active : EMPTY_TRANSITS;
+  }, [rawIncomingTransits, walkNowMs]);
+
+  const incomingTransitByCharId = useMemo(
+    () => new Map(incomingTransits.map((t) => [t.character_id, t])),
+    [incomingTransits],
+  );
+
+  const followNoticeIsWalking = Boolean(
+    followBannerActive &&
+      movedNotice?.is_walking &&
+      (!followNoticeArriveAt ||
+        !isCharacterTransitExpired({ arrive_at: followNoticeArriveAt }, undefined, walkNowMs)),
+  );
+
+  const needsWalkClock = incomingTransits.length > 0 || followNoticeIsWalking;
+
+  useEffect(() => {
+    if (!needsWalkClock || typeof window === 'undefined') return;
+    const id = window.setInterval(() => setWalkClockTick((n) => (n + 1) & 0x3fffffff), 500);
+    return () => window.clearInterval(id);
+  }, [needsWalkClock]);
+
+  const expiredChatTransitIds = useMemo(() => {
+    if (walkNowMs === 0) return EMPTY_IDS;
+    const expired: string[] = [];
+    for (const [charId, transit] of Object.entries(transitsByChar)) {
+      const relevant =
+        (roomId && transit.to_room_id === roomId) ||
+        movedNotice?.character_id === charId;
+      if (relevant && isCharacterTransitExpired(transit, undefined, walkNowMs)) {
+        expired.push(charId);
+      }
+    }
+    return expired.length > 0 ? expired : EMPTY_IDS;
+  }, [transitsByChar, roomId, movedNotice, walkNowMs]);
+
+  useEffect(() => {
+    if (expiredChatTransitIds.length === 0) return;
+    for (const charId of expiredChatTransitIds) {
+      clearCharacterTransit(charId);
+    }
+  }, [expiredChatTransitIds, clearCharacterTransit]);
+
+  const stationaryPresentChars = useMemo(() => {
+    if (mode === 'in_person') {
+      return enabledChars.filter((c) => c.room_id === roomId);
+    }
+    if (isGroup) return enabledChars;
+    return dmChar ? [dmChar] : [];
+  }, [mode, enabledChars, roomId, isGroup, dmChar]);
+
+  const incomingChars = useMemo(() => {
+    if (mode !== 'in_person' || incomingTransitByCharId.size === 0) return EMPTY_CHARS;
+    const stationaryIds = new Set(stationaryPresentChars.map((c) => c.id));
+    const list = enabledChars.filter(
+      (c) => incomingTransitByCharId.has(c.id) && !stationaryIds.has(c.id),
+    );
+    return list.length > 0 ? list : EMPTY_CHARS;
+  }, [mode, incomingTransitByCharId, stationaryPresentChars, enabledChars]);
+
+  const presentChars = useMemo(() => {
+    if (mode === 'in_person' && incomingChars.length > 0) {
+      return [...stationaryPresentChars, ...incomingChars];
+    }
+    return stationaryPresentChars;
+  }, [mode, stationaryPresentChars, incomingChars]);
+
+  const visibleCharIds = useMemo(() => {
+    if (mode === 'in_person') {
+      if (incomingTransits.length === 0) {
+        return presentChars.map((c) => c.id);
+      }
+      const ids = new Set(presentChars.map((c) => c.id));
+      for (const t of incomingTransits) {
+        ids.add(t.character_id);
+      }
+      return Array.from(ids);
+    }
+    if (isGroup) return enabledChars.map((c) => c.id);
+    return target ? [target] : [];
+  }, [mode, presentChars, incomingTransits, isGroup, enabledChars, target]);
+
+  // Same-room phone guard (M1-10c)
+  const blockedSameRoom = useMemo(() => {
+    if (mode !== 'phone') return false;
+    if (isGroup) {
+      return enabledChars.length > 0 && enabledChars.every((c) => isSameRoomAsUser(c, userRoomId));
+    }
+    return Boolean(dmChar && isSameRoomAsUser(dmChar, userRoomId));
+  }, [mode, isGroup, enabledChars, dmChar, userRoomId]);
+
+  const guardTargetRoomId = isGroup ? userRoomId : dmChar?.room_id ?? userRoomId;
+
+  const searchInputId = useId();
+
+  const [messages, setMessages] = useState<TimelineMessage[]>([]);
+  const [loadingTimeline, setLoadingTimeline] = useState(true);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+  const [autoPlayVoice, setAutoPlayVoice] = useState<boolean>(readStoredAutoPlayVoice);
+  const [audioPlaySignalByMsgId, setAudioPlaySignalByMsgId] = useState<Record<number, number>>({});
+  const [bookmarkedIds, setBookmarkedIds] = useState<Record<number, boolean>>({});
+  const [bookmarkBusyByMsgId, setBookmarkBusyByMsgId] = useState<Record<number, boolean>>({});
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchingRoom, setSearchingRoom] = useState(false);
+  const [searchResults, setSearchResults] = useState<ChatSearchResultItem[]>([]);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchSubmitted, setSearchSubmitted] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [uploadError, setUploadError] = useState<{ code: string; message: string } | null>(null);
+  const [streamError, setStreamError] = useState<{ code: string; message: string } | null>(null);
+  const [sending, setSending] = useState(false);
+  const [airStatus, setAirStatus] = useState<string | null>(null);
+  const [asleepNotices, setAsleepNotices] = useState<AsleepNoticeItem[]>([]);
+  const asleepNoticeLines = useMemo(
+    () => formatAsleepNoticeLines(asleepNotices, isGroup),
+    [asleepNotices, isGroup],
+  );
+  const [isDragging, setIsDragging] = useState(false);
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
+  const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
+  const [defaultExpandThought, setDefaultExpandThought] = useState(false);
+  const [busyMsgId, setBusyMsgId] = useState<number | null>(null);
+  const [generatingImageByMsgId, setGeneratingImageByMsgId] = useState<
+    Record<number, GenerateImageRequestMode>
+  >({});
+  const [replyTarget, setReplyTarget] = useState<MessageReplyTo | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<number | null>(null);
+  const [curatedBadges, setCuratedBadges] = useState<CuratedBadgeItem[]>([]);
+
+  // Room scene, 5A outfit bar (default collapsed on <1024px mobile to maximize chat viewport),
+  // 3A gift undo banner, & Scheme B pending gift states
+  const [clockTick, setClockTick] = useState(0);
+  const [failedBannerUrls, setFailedBannerUrls] = useState<Record<string, boolean>>({});
+  const [movingToCharId, setMovingToCharId] = useState<string | null>(null);
+  const [outfitBarExpanded, setOutfitBarExpanded] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
+  const [activePopoverCharId, setActivePopoverCharId] = useState<string | null>(null);
+  const [outfitOverrides, setOutfitOverrides] = useState<Record<string, CurrentOutfit | null>>({});
+  const [townWeather, setTownWeather] = useState<string>('');
+  const [weatherLoaded, setWeatherLoaded] = useState<boolean>(false);
+  const [wardrobeItemsByChar, setWardrobeItemsByChar] = useState<Record<string, WardrobeItem[]>>(
+    {},
+  );
+  const [loadingWardrobeCharId, setLoadingWardrobeCharId] = useState<string | null>(null);
+  const [wardrobeLoadError, setWardrobeLoadError] = useState<string | null>(null);
+  const [lockingCharId, setLockingCharId] = useState<string | null>(null);
+  const [wearingItemId, setWearingItemId] = useState<string | null>(null);
+  const [giftUndoBanners, setGiftUndoBanners] = useState<GiftUndoBannerItem[]>([]);
+  const [scheduleBanner, setScheduleBanner] = useState<ScheduleUpdatedBannerState | null>(null);
+  const [scheduleBannerFading, setScheduleBannerFading] = useState(false);
+  const [scheduleBannerPaused, setScheduleBannerPaused] = useState(false);
+  const [pendingGifts, setPendingGifts] = useState<WardrobePendingGift[]>([]);
+  const [pendingWearNowMap, setPendingWearNowMap] = useState<Record<string, boolean>>({});
+  const [busyPendingGiftId, setBusyPendingGiftId] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerHandleRef = useRef<ChatComposerHandle | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const messageListRef = useRef<HTMLDivElement | null>(null);
+  const msgRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const highlightTimerRef = useRef<number | null>(null);
+  const activePopoverCharIdRef = useRef<string | null>(null);
+  activePopoverCharIdRef.current = activePopoverCharId;
+  const outfitFetchSeqRef = useRef(0);
+  const wardrobeFetchSeqByCharRef = useRef<Map<string, number>>(new Map());
+  const tempIdCounter = useRef(-1);
+  const messagesRef = useRef<TimelineMessage[]>([]);
+  messagesRef.current = messages;
+  const charMapRef = useRef(charMap);
+  charMapRef.current = charMap;
+  const placesRef = useRef(places);
+  placesRef.current = places;
+  const movedNoticeRef = useRef(movedNotice);
+  movedNoticeRef.current = movedNotice;
+  const scheduleBannerElRef = useRef<HTMLDivElement | null>(null);
+  const scheduleBannerTimerRef = useRef<number | null>(null);
+  const scheduleBannerFadeTimerRef = useRef<number | null>(null);
+  const scheduleBannerSeqRef = useRef(0);
+  const scheduleBannerHoverRef = useRef(false);
+  const scheduleBannerFocusRef = useRef(false);
+  const lastScheduleWorldRefreshAtRef = useRef(0);
+  const visibleCharIdsRef = useRef(visibleCharIds);
+  visibleCharIdsRef.current = visibleCharIds;
+  const roomIdRef = useRef(roomId);
+  roomIdRef.current = roomId;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const activeRoomKeyRef = useRef(roomKey);
+  activeRoomKeyRef.current = roomKey;
+  const proactiveRefreshSeqRef = useRef(0);
+  const phoneReadAckSeqByRoomRef = useRef<Map<string, number>>(new Map());
+  const pendingUnseqPhoneCharReplyRef = useRef(false);
+  const generatingImageIdsRef = useRef<Set<number>>(new Set());
+  const lastImageFailToastByMsgRef = useRef<Map<number, number>>(new Map());
+
+  // Scroll stickiness, pagination, drag counter, bookmark set, and silent catch-up refs
+  const isNearBottomRef = useRef(true);
+  const pendingInitialScrollRef = useRef(true);
+  const hasMoreHistoryRef = useRef(false);
+  hasMoreHistoryRef.current = hasMoreHistory;
+  const loadingOlderRef = useRef(false);
+  loadingOlderRef.current = loadingOlder;
+  const dragDepthRef = useRef(0);
+  const lastSilentSyncAtRef = useRef(0);
+  const bookmarkedIdsSetRef = useRef<Set<number>>(new Set());
+  const handledHighlightKeyRef = useRef<string | null>(null);
+  const appliedPrefillKeyRef = useRef<string | null>(null);
+  const searchLastCompEndRef = useRef<number | null>(null);
+
+  // Voice auto-play sequential queue refs
+  const autoPlayVoiceRef = useRef(autoPlayVoice);
+  autoPlayVoiceRef.current = autoPlayVoice;
+  const autoPlayQueueRef = useRef<number[]>([]);
+  const activeAutoPlayMsgIdRef = useRef<number | null>(null);
+  const pendingAudioByMsgIdRef = useRef<Map<number, PendingAudioPatch>>(new Map());
+
+  // Per-room streaming state registries + rAF delta batching buffer
+  const streamingTempIdByCharRef = useRef<Map<string, number>>(new Map());
+  const finalizedMsgIdByCharRef = useRef<Map<string, number>>(new Map());
+  const activeStreamingCharsRef = useRef<Set<string>>(new Set());
+  const deltaSeqByCharRef = useRef<Map<string, number>>(new Map());
+  const pendingDeltasRef = useRef<Map<string, { thought: string; content: string }>>(new Map());
+  const deltaRafIdRef = useRef<number | null>(null);
+  const activeWsRunIdRef = useRef<string | null>(null);
+  const hasActiveSseRef = useRef<boolean>(false);
+  const activeSseSessionRef = useRef<ActiveSseSession | null>(null);
+  const stoppingRef = useRef<boolean>(false);
+
+  const clearScheduleBannerTimers = useCallback(() => {
+    if (scheduleBannerTimerRef.current !== null) {
+      window.clearTimeout(scheduleBannerTimerRef.current);
+      scheduleBannerTimerRef.current = null;
+    }
+    if (scheduleBannerFadeTimerRef.current !== null) {
+      window.clearTimeout(scheduleBannerFadeTimerRef.current);
+      scheduleBannerFadeTimerRef.current = null;
+    }
+  }, []);
+
+  const handleDismissScheduleBanner = useCallback(() => {
+    const bannerEl = scheduleBannerElRef.current;
+    let shouldRestoreKeyboardFocus = false;
+    if (
+      bannerEl &&
+      typeof document !== 'undefined' &&
+      document.activeElement &&
+      bannerEl.contains(document.activeElement)
+    ) {
+      try {
+        shouldRestoreKeyboardFocus = bannerEl.querySelector(':focus-visible') !== null;
+      } catch {
+        shouldRestoreKeyboardFocus = false;
+      }
+    }
+    clearScheduleBannerTimers();
+    scheduleBannerHoverRef.current = false;
+    scheduleBannerFocusRef.current = false;
+    setScheduleBannerPaused(false);
+    setScheduleBannerFading(false);
+    setScheduleBanner(null);
+    if (shouldRestoreKeyboardFocus && typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        const composer = composerInputRef.current;
+        if (composer && !composer.disabled) {
+          composer.focus();
+        }
+      });
+    }
+  }, [clearScheduleBannerTimers]);
+
+  const scrollMessageListToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    const el = messageListRef.current;
+    if (!el) return;
+    if (typeof el.scrollTo === 'function') {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleMessageListScroll = useCallback(() => {
+    const el = messageListRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
+    isNearBottomRef.current = near;
+    setShowScrollBottomBtn((prev) => (prev === !near ? prev : !near));
+  }, []);
+
+  const clearPendingDeltas = useCallback(() => {
+    if (deltaRafIdRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(deltaRafIdRef.current);
+      deltaRafIdRef.current = null;
+    }
+    pendingDeltasRef.current.clear();
+  }, []);
+
+  const flushPendingDeltas = useCallback(() => {
+    if (deltaRafIdRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(deltaRafIdRef.current);
+      deltaRafIdRef.current = null;
+    }
+    if (pendingDeltasRef.current.size === 0) return;
+    const batch = new Map(pendingDeltasRef.current);
+    pendingDeltasRef.current.clear();
+
+    const updatesByTempId = new Map<number, { thought: string; content: string }>();
+    for (const [cid, chunk] of batch.entries()) {
+      const tempId = streamingTempIdByCharRef.current.get(cid);
+      if (tempId !== undefined && (chunk.thought || chunk.content)) {
+        updatesByTempId.set(tempId, chunk);
+      }
+    }
+    if (updatesByTempId.size === 0) return;
+
+    setMessages((prev) => {
+      let changed = false;
+      const next = prev.map((m) => {
+        const patch = updatesByTempId.get(m.id);
+        if (!patch) return m;
+        changed = true;
+        return {
+          ...m,
+          thought_content: patch.thought
+            ? (m.thought_content ?? '') + patch.thought
+            : m.thought_content,
+          content: patch.content ? m.content + patch.content : m.content,
+        };
+      });
+      return changed ? next : prev;
+    });
+
+    if (isNearBottomRef.current && typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        if (isNearBottomRef.current) {
+          scrollMessageListToBottom('auto');
+        }
+      });
+    }
+  }, [scrollMessageListToBottom]);
+
+  const clearRoomStreamTracking = useCallback(() => {
+    clearPendingDeltas();
+    streamingTempIdByCharRef.current.clear();
+    finalizedMsgIdByCharRef.current.clear();
+    activeStreamingCharsRef.current.clear();
+    deltaSeqByCharRef.current.clear();
+    activeWsRunIdRef.current = null;
+  }, [clearPendingDeltas]);
+
+  const syncTypingAirStatus = useCallback(() => {
+    setAirStatus(formatTypingStatus(activeStreamingCharsRef.current, charMapRef.current));
+  }, []);
+
+  const enqueueAutoPlayMessage = useCallback((msgId: number) => {
+    if (!autoPlayVoiceRef.current || msgId <= 0) return;
+    if (activeAutoPlayMsgIdRef.current === msgId || autoPlayQueueRef.current.includes(msgId)) {
+      return;
+    }
+    if (activeAutoPlayMsgIdRef.current === null) {
+      activeAutoPlayMsgIdRef.current = msgId;
+      setAudioPlaySignalByMsgId((prev) => ({ ...prev, [msgId]: (prev[msgId] ?? 0) + 1 }));
+    } else {
+      autoPlayQueueRef.current.push(msgId);
+    }
+  }, []);
+
+  const handleAudioEnded = useCallback((msgId: number) => {
+    if (activeAutoPlayMsgIdRef.current === msgId) {
+      activeAutoPlayMsgIdRef.current = null;
+    }
+    if (!autoPlayVoiceRef.current) {
+      autoPlayQueueRef.current = [];
+      return;
+    }
+    while (autoPlayQueueRef.current.length > 0) {
+      const nextId = autoPlayQueueRef.current.shift()!;
+      if (messagesRef.current.some((m) => m.id === nextId)) {
+        activeAutoPlayMsgIdRef.current = nextId;
+        setAudioPlaySignalByMsgId((prev) => ({ ...prev, [nextId]: (prev[nextId] ?? 0) + 1 }));
+        return;
+      }
+    }
+  }, []);
+
+  // Persist auto-play voice preference & clear queue when turned off
+  useEffect(() => {
+    try {
+      localStorage.setItem(AUTOPLAY_VOICE_STORAGE_KEY, autoPlayVoice ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    if (!autoPlayVoice) {
+      autoPlayQueueRef.current = [];
+      activeAutoPlayMsgIdRef.current = null;
+    }
+  }, [autoPlayVoice]);
+
+  const ensureStreamingBubble = useCallback(
+    (
+      cid: string,
+      opts?: { content?: string; thought_content?: string; created_at?: string | null },
+    ): { tempId: number; created: boolean } => {
+      const existingTempId = streamingTempIdByCharRef.current.get(cid);
+      if (existingTempId !== undefined) {
+        activeStreamingCharsRef.current.add(cid);
+        return { tempId: existingTempId, created: false };
+      }
+
+      const tempId = tempIdCounter.current--;
+      streamingTempIdByCharRef.current.set(cid, tempId);
+      activeStreamingCharsRef.current.add(cid);
+
+      const curMode = modeRef.current;
+      const curRoomKey = activeRoomKeyRef.current;
+      const stub: TimelineMessage = {
+        id: tempId,
+        seq: 0,
+        channel: curMode,
+        room_key: curRoomKey,
+        room_id: curMode === 'in_person' ? roomIdRef.current ?? null : null,
+        sender_type: 'character',
+        sender_id: cid,
+        visible_char_ids: visibleCharIdsRef.current,
+        content: opts?.content ?? '',
+        attachments: [],
+        thought_content: opts?.thought_content ?? '',
+        created_at: opts?.created_at || new Date().toISOString(),
+        _streaming: true,
+      };
+      setMessages((prev) => (prev.some((m) => m.id === tempId) ? prev : [...prev, stub]));
+      return { tempId, created: true };
+    },
+    [],
+  );
+
+  const resolveStreamCharId = useCallback((rawCid?: string): string | null => {
+    const cid = rawCid?.trim();
+    if (cid) return cid;
+    // Fallback ONLY when event omits character_id completely (legacy single-stream safety)
+    if (streamingTempIdByCharRef.current.size === 1) {
+      return streamingTempIdByCharRef.current.keys().next().value ?? null;
+    }
+    return visibleCharIdsRef.current[0] ?? 'assistant';
+  }, []);
+
+  const applyStreamDelta = useCallback(
+    (
+      rawCid: string | undefined,
+      kind: 'thought' | 'content',
+      delta: string,
+      deltaSeq?: number | null,
+    ) => {
+      if (!delta) return;
+      const cid = resolveStreamCharId(rawCid);
+      if (!cid) return;
+
+      if (deltaSeq !== undefined && deltaSeq !== null) {
+        const prevSeq = deltaSeqByCharRef.current.get(cid) ?? 0;
+        if (deltaSeq <= prevSeq) return;
+        deltaSeqByCharRef.current.set(cid, deltaSeq);
+      }
+
+      const { created } = ensureStreamingBubble(cid);
+      if (created) {
+        syncTypingAirStatus();
+      }
+
+      const entry = pendingDeltasRef.current.get(cid) ?? { thought: '', content: '' };
+      if (kind === 'thought') {
+        entry.thought += delta;
+      } else {
+        entry.content += delta;
+      }
+      pendingDeltasRef.current.set(cid, entry);
+
+      if (deltaRafIdRef.current === null && typeof window !== 'undefined') {
+        deltaRafIdRef.current = window.requestAnimationFrame(() => {
+          flushPendingDeltas();
+        });
+      }
+    },
+    [ensureStreamingBubble, flushPendingDeltas, resolveStreamCharId, syncTypingAirStatus],
+  );
+
+  const syncPhoneReadReceipt = useCallback(
+    (
+      targetRoomKey: string,
+      opts?: {
+        seq?: number | null;
+        maxCharSeq?: number;
+        newCharacterActivity?: boolean;
+        forceWithoutSeq?: boolean;
+      },
+    ) => {
+      if (modeRef.current !== 'phone') return;
+      if (activeRoomKeyRef.current !== targetRoomKey) return;
+      const canonicalKey = normalizePhoneRoomKey(targetRoomKey);
+      if (!canonicalKey) return;
+
+      const appState = useAppStore.getState();
+      if (appState.authStatus !== 'authenticated') return;
+
+      const storeUnread = appState.unreadPhoneByRoom[canonicalKey] ?? 0;
+      const prevAcked = phoneReadAckSeqByRoomRef.current.get(canonicalKey);
+      const seqNum =
+        typeof opts?.seq === 'number' && Number.isFinite(opts.seq) && opts.seq > 0
+          ? Math.floor(opts.seq)
+          : undefined;
+      const charSeqNum =
+        typeof opts?.maxCharSeq === 'number' &&
+        Number.isFinite(opts.maxCharSeq) &&
+        opts.maxCharSeq > 0
+          ? Math.floor(opts.maxCharSeq)
+          : opts?.newCharacterActivity && seqNum !== undefined
+            ? seqNum
+            : 0;
+
+      const hasNewerCharActivity = Boolean(
+        opts?.newCharacterActivity &&
+          (seqNum !== undefined
+            ? prevAcked === undefined || seqNum > prevAcked
+            : opts?.forceWithoutSeq),
+      );
+      const hasNewerTimelineChar = prevAcked !== undefined && charSeqNum > prevAcked;
+      const coldLoadHasCharMessages = !appState.phoneUnreadLoaded && charSeqNum > 0;
+
+      const shouldPost =
+        storeUnread > 0 ||
+        hasNewerCharActivity ||
+        hasNewerTimelineChar ||
+        coldLoadHasCharMessages;
+
+      if (!shouldPost) {
+        if (seqNum !== undefined && (prevAcked === undefined || seqNum > prevAcked)) {
+          phoneReadAckSeqByRoomRef.current.set(canonicalKey, seqNum);
+        }
+        return;
+      }
+
+      if (seqNum !== undefined) {
+        phoneReadAckSeqByRoomRef.current.set(
+          canonicalKey,
+          prevAcked !== undefined ? Math.max(prevAcked, seqNum) : seqNum,
+        );
+      }
+      pendingUnseqPhoneCharReplyRef.current = false;
+      void markPhoneChannelRead(canonicalKey, seqNum);
+    },
+    [markPhoneChannelRead],
+  );
+
+  const applyCharacterDone = useCallback(
+    (raw: Record<string, unknown>, rawCid?: string, silent = false): number | null => {
+      flushPendingDeltas();
+      const cid = rawCid?.trim() || (streamingTempIdByCharRef.current.size === 1
+        ? streamingTempIdByCharRef.current.keys().next().value
+        : undefined);
+      const tempId = cid ? streamingTempIdByCharRef.current.get(cid) : undefined;
+
+      if (cid) {
+        pendingDeltasRef.current.delete(cid);
+        streamingTempIdByCharRef.current.delete(cid);
+        activeStreamingCharsRef.current.delete(cid);
+        deltaSeqByCharRef.current.delete(cid);
+      }
+      syncTypingAirStatus();
+
+      if (silent) {
+        if (tempId !== undefined) {
+          setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        }
+        return null;
+      }
+
+      const curMode = modeRef.current;
+      const parsed = parsePersistedMessageFromEvent(raw, {
+        channel: curMode,
+        roomKey: activeRoomKeyRef.current,
+        roomId: curMode === 'in_person' ? roomIdRef.current ?? null : null,
+        visibleCharIds: visibleCharIdsRef.current,
+        fallbackSenderId: cid,
+      });
+      if (!parsed) {
+        if (tempId !== undefined) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === tempId ? { ...m, _streaming: false } : m)),
+          );
+        }
+        return null;
+      }
+
+      const realId = parsed.message.id;
+      const bufferedAudio = realId > 0 ? pendingAudioByMsgIdRef.current.get(realId) : undefined;
+      if (bufferedAudio) {
+        parsed.message = applyPendingAudioPatch(parsed.message, bufferedAudio);
+        pendingAudioByMsgIdRef.current.delete(realId);
+      }
+
+      const resolvedCharId = cid || parsed.message.sender_id;
+      if (resolvedCharId && realId > 0) {
+        finalizedMsgIdByCharRef.current.set(resolvedCharId, realId);
+      }
+
+      setMessages((prev) => upsertPersistedMessage(prev, parsed, tempId));
+
+      if (tempId !== undefined && realId > 0 && realId !== tempId) {
+        setCuratedBadges((prev) =>
+          prev.map((b) => (b.anchor_msg_id === tempId ? { ...b, anchor_msg_id: realId } : b)),
+        );
+      }
+      if (realId > 0 && parsed.message.audio_asset_id) {
+        enqueueAutoPlayMessage(realId);
+      }
+      if (
+        curMode === 'phone' &&
+        parsed.message.sender_type === 'character' &&
+        !parsed.message.recalled_at
+      ) {
+        if (parsed.message.seq > 0) {
+          syncPhoneReadReceipt(activeRoomKeyRef.current, {
+            seq: parsed.message.seq,
+            newCharacterActivity: true,
+          });
+        } else {
+          pendingUnseqPhoneCharReplyRef.current = true;
+        }
+      }
+      return realId > 0 ? realId : null;
+    },
+    [enqueueAutoPlayMessage, flushPendingDeltas, syncPhoneReadReceipt, syncTypingAirStatus],
+  );
+
+  const applyPersistedMessageNew = useCallback(
+    (raw: Record<string, unknown>) => {
+      flushPendingDeltas();
+      const curMode = modeRef.current;
+      const parsed = parsePersistedMessageFromEvent(raw, {
+        channel: curMode,
+        roomKey: activeRoomKeyRef.current,
+        roomId: curMode === 'in_person' ? roomIdRef.current ?? null : null,
+        visibleCharIds: visibleCharIdsRef.current,
+      });
+      if (!parsed || parsed.message.id <= 0 || parsed.message.recalled_at) return;
+
+      let msg = parsed.message;
+      const bufferedAudio = pendingAudioByMsgIdRef.current.get(msg.id);
+      if (bufferedAudio) {
+        msg = applyPendingAudioPatch(msg, bufferedAudio);
+        parsed.message = msg;
+        pendingAudioByMsgIdRef.current.delete(msg.id);
+      }
+
+      let tempId: number | undefined;
+      if (msg.sender_type === 'character' && msg.sender_id) {
+        tempId = streamingTempIdByCharRef.current.get(msg.sender_id);
+        pendingDeltasRef.current.delete(msg.sender_id);
+        streamingTempIdByCharRef.current.delete(msg.sender_id);
+        activeStreamingCharsRef.current.delete(msg.sender_id);
+        deltaSeqByCharRef.current.delete(msg.sender_id);
+        finalizedMsgIdByCharRef.current.set(msg.sender_id, msg.id);
+        syncTypingAirStatus();
+        setAsleepNotices((prev) =>
+          prev.some((item) => item.characterId === msg.sender_id)
+            ? prev.filter((item) => item.characterId !== msg.sender_id)
+            : prev,
+        );
+      }
+
+      setMessages((prev) => upsertPersistedMessage(prev, parsed, tempId));
+
+      if (tempId !== undefined && msg.id > 0 && msg.id !== tempId) {
+        setCuratedBadges((prev) =>
+          prev.map((b) => (b.anchor_msg_id === tempId ? { ...b, anchor_msg_id: msg.id } : b)),
+        );
+      }
+      if (msg.sender_type === 'character' && msg.audio_asset_id) {
+        enqueueAutoPlayMessage(msg.id);
+      }
+      if (curMode === 'phone' && msg.sender_type === 'character' && !msg.recalled_at) {
+        if (msg.seq > 0) {
+          syncPhoneReadReceipt(activeRoomKeyRef.current, {
+            seq: msg.seq,
+            newCharacterActivity: true,
+          });
+        } else {
+          pendingUnseqPhoneCharReplyRef.current = true;
+        }
+      }
+    },
+    [enqueueAutoPlayMessage, flushPendingDeltas, syncPhoneReadReceipt, syncTypingAirStatus],
+  );
+
+  const applyStreamError = useCallback(
+    (params: { cid?: string; code: string; message: string }) => {
+      const cid = params.cid?.trim();
+      if (cid) {
+        pendingDeltasRef.current.delete(cid);
+        // Surgical cleanup: remove ONLY the failed character's unpersisted temp bubble;
+        // never delete persisted messages or other concurrent characters' bubbles.
+        const failedTempId = streamingTempIdByCharRef.current.get(cid);
+        streamingTempIdByCharRef.current.delete(cid);
+        activeStreamingCharsRef.current.delete(cid);
+        deltaSeqByCharRef.current.delete(cid);
+        if (failedTempId !== undefined && failedTempId < 0) {
+          setMessages((prev) => prev.filter((m) => m.id !== failedTempId));
+        }
+        syncTypingAirStatus();
+      } else {
+        clearPendingDeltas();
+        const tempIdsToDrop = new Set(
+          Array.from(streamingTempIdByCharRef.current.values()).filter((id) => id < 0),
+        );
+        streamingTempIdByCharRef.current.clear();
+        activeStreamingCharsRef.current.clear();
+        deltaSeqByCharRef.current.clear();
+        if (tempIdsToDrop.size > 0) {
+          setMessages((prev) => prev.filter((m) => !tempIdsToDrop.has(m.id)));
+        }
+        setAirStatus(null);
+      }
+
+      setStreamError({ code: params.code, message: params.message });
+      pushToast({ type: 'error', code: params.code, message: params.message });
+    },
+    [clearPendingDeltas, pushToast, syncTypingAirStatus],
+  );
+
+  const applyStreamDone = useCallback(
+    (opts?: {
+      stopped?: boolean;
+      superseded?: boolean;
+      clearSending?: boolean;
+      keepStopping?: boolean;
+    }) => {
+      if (opts?.stopped || opts?.superseded) {
+        clearPendingDeltas();
+      } else {
+        flushPendingDeltas();
+      }
+      const tempIdsToDrop = new Set(
+        Array.from(streamingTempIdByCharRef.current.values()).filter((id) => id < 0),
+      );
+      streamingTempIdByCharRef.current.clear();
+      activeStreamingCharsRef.current.clear();
+      deltaSeqByCharRef.current.clear();
+      activeWsRunIdRef.current = null;
+      if (!opts?.keepStopping) {
+        stoppingRef.current = false;
+      }
+      setAirStatus(null);
+      if (opts?.clearSending) {
+        setSending(false);
+      }
+
+      const dropAllTemp = Boolean(opts?.stopped || opts?.superseded);
+      setMessages((prev) => {
+        if (dropAllTemp) {
+          return prev.filter((m) => !(m.id < 0 && (m._streaming || tempIdsToDrop.has(m.id))));
+        }
+        return prev
+          .filter(
+            (m) =>
+              !(
+                m.id < 0 &&
+                m._streaming &&
+                !m.content &&
+                !(m.thought_content && m.thought_content.trim())
+              ),
+          )
+          .map((m) => (m._streaming ? { ...m, _streaming: false } : m));
+      });
+    },
+    [clearPendingDeltas, flushPendingDeltas],
+  );
+
+  const applyWsChatEvent = useCallback(
+    (evt: WsMessage) => {
+      const inner = unwrapWsPayload(evt);
+      const evtRunId = extractEventRunId(evt);
+
+      switch (evt.type) {
+        case 'chat.character_start': {
+          if (stoppingRef.current) return;
+          const cid = readTrimmedString(evt.character_id ?? inner.character_id);
+          if (!cid) return;
+          const isNewRun = Boolean(
+            evtRunId && activeWsRunIdRef.current && evtRunId !== activeWsRunIdRef.current,
+          );
+          if (evtRunId) {
+            activeWsRunIdRef.current = evtRunId;
+          }
+          const startedAt = readTrimmedString(evt.started_at ?? inner.started_at) ?? null;
+          const { created } = ensureStreamingBubble(cid, { created_at: startedAt });
+          if (created || isNewRun) {
+            deltaSeqByCharRef.current.set(cid, 0);
+          }
+          setSending(true);
+          syncTypingAirStatus();
+          break;
+        }
+        case 'chat.delta': {
+          if (stoppingRef.current) return;
+          if (evtRunId && activeWsRunIdRef.current && evtRunId !== activeWsRunIdRef.current) {
+            return;
+          }
+          if (evtRunId && !activeWsRunIdRef.current) {
+            activeWsRunIdRef.current = evtRunId;
+          }
+          const cid = readTrimmedString(evt.character_id ?? inner.character_id);
+          const rawDelta = evt.delta ?? inner.delta ?? evt.text ?? inner.text;
+          const delta = typeof rawDelta === 'string' ? rawDelta : '';
+          if (!cid || !delta) return;
+          const kindRaw = readTrimmedString(evt.kind ?? inner.kind);
+          const kind: 'thought' | 'content' = kindRaw === 'thought' ? 'thought' : 'content';
+          const deltaSeq = readOptionalFiniteNumber(evt.delta_seq ?? inner.delta_seq);
+          setSending(true);
+          applyStreamDelta(cid, kind, delta, deltaSeq);
+          break;
+        }
+        case 'chat.character_done': {
+          const cid = readTrimmedString(evt.character_id ?? inner.character_id);
+          const silent = Boolean(evt.silent ?? inner.silent);
+          applyCharacterDone(evt, cid, silent);
+          break;
+        }
+        case 'message.new': {
+          applyPersistedMessageNew(evt);
+          break;
+        }
+        case 'chat.error': {
+          if (evtRunId && activeWsRunIdRef.current && evtRunId !== activeWsRunIdRef.current) {
+            return;
+          }
+          const cid = readTrimmedString(evt.character_id ?? inner.character_id);
+          const code = readTrimmedString(evt.code ?? inner.code) ?? 'CHAT_STREAM_ERROR';
+          const message = readTrimmedString(evt.message ?? inner.message) ?? '模型回复失败';
+          applyStreamError({ cid, code, message });
+          break;
+        }
+        case 'chat.done': {
+          if (evtRunId && activeWsRunIdRef.current && evtRunId !== activeWsRunIdRef.current) {
+            return;
+          }
+          const stopped = Boolean(evt.stopped ?? inner.stopped);
+          const superseded = Boolean(evt.superseded ?? inner.superseded);
+          applyStreamDone({ stopped, superseded, clearSending: true });
+          if (modeRef.current === 'phone' && !stopped && !superseded) {
+            const { maxSeq, maxCharSeq } = getMaxTimelineSeq(messagesRef.current);
+            const hasUnseqCharReply = pendingUnseqPhoneCharReplyRef.current;
+            syncPhoneReadReceipt(activeRoomKeyRef.current, {
+              seq: hasUnseqCharReply ? undefined : maxSeq > 0 ? maxSeq : undefined,
+              maxCharSeq,
+              newCharacterActivity: hasUnseqCharReply,
+              forceWithoutSeq: hasUnseqCharReply,
+            });
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    },
+    [
+      applyCharacterDone,
+      applyPersistedMessageNew,
+      applyStreamDelta,
+      applyStreamDone,
+      applyStreamError,
+      ensureStreamingBubble,
+      syncPhoneReadReceipt,
+      syncTypingAirStatus,
+    ],
+  );
+
+  const applyWsChatEventRef = useRef(applyWsChatEvent);
+  applyWsChatEventRef.current = applyWsChatEvent;
+
+  // Prefill @mention (2-person room shortcut) or ?draft= (SchedulePage "约她一起" shortcut)
+  const mentionParam = searchParams.get('mention');
+  const draftParam = searchParams.get('draft');
+  const highlightMsgParam = parsePositiveInt(searchParams.get('highlight_msg'));
+
+  useEffect(() => {
+    if (!mentionParam && !draftParam) {
+      appliedPrefillKeyRef.current = null;
+      return;
+    }
+    const prefillKey = `${roomKey}|${mentionParam ?? ''}|${draftParam ?? ''}`;
+    if (appliedPrefillKeyRef.current === prefillKey) return;
+    appliedPrefillKeyRef.current = prefillKey;
+    const textToFill = draftParam?.trim()
+      ? draftParam
+      : mentionParam
+        ? `@${mentionParam} `
+        : '';
+    if (!textToFill) return;
+    composerHandleRef.current?.setText((prev) => (prev ? prev : textToFill));
+  }, [roomKey, mentionParam, draftParam]);
+
+  // Silently merge latest timeline & active background drafts (used by WS onReconnect & visibilitychange)
+  const syncLatestRoomStateSilent = useCallback(
+    async (targetRoomKey: string) => {
+      if (hasActiveSseRef.current || activeRoomKeyRef.current !== targetRoomKey) return;
+      if (useAppStore.getState().authStatus !== 'authenticated') return;
+      const now = Date.now();
+      if (now - lastSilentSyncAtRef.current < 1500) return;
+      lastSilentSyncAtRef.current = now;
+
+      try {
+        const [latestList, activeRes] = await Promise.all([
+          api.getTimeline({
+            room_key: targetRoomKey,
+            channel: modeRef.current,
+            character_id: modeRef.current === 'phone' && !isGroup ? target : undefined,
+            limit: TIMELINE_PAGE_SIZE,
+          }),
+          api.getActiveChatGenerations(targetRoomKey).catch(() => null),
+        ]);
+        if (activeRoomKeyRef.current !== targetRoomKey || hasActiveSseRef.current) return;
+
+        setMessages((prev) =>
+          mergeTimelineById(prev, latestList, {
+            preserveLocalAudio: true,
+            bookmarkedIds: bookmarkedIdsSetRef.current,
+          }),
+        );
+        if (modeRef.current === 'phone') {
+          const { maxSeq, maxCharSeq } = getMaxTimelineSeq(latestList);
+          syncPhoneReadReceipt(targetRoomKey, {
+            seq: maxSeq > 0 ? maxSeq : undefined,
+            maxCharSeq,
+          });
+        }
+
+        if (activeRes?.active) {
+          activeWsRunIdRef.current = activeRes.run_id ?? activeWsRunIdRef.current;
+          const persistedNow = latestList.filter((m) => !m.recalled_at);
+          let restoredAny = false;
+          for (const draft of activeRes.drafts) {
+            const cid = draft.character_id.trim();
+            if (!cid || streamingTempIdByCharRef.current.has(cid)) continue;
+            const draftStartedMs = parseTimestampMs(draft.started_at);
+            if (
+              draftStartedMs !== null &&
+              persistedNow.some((m) => {
+                if (m.id <= 0 || m.sender_type !== 'character' || m.sender_id !== cid) return false;
+                const msgMs = parseTimestampMs(m.created_at);
+                return msgMs !== null && msgMs >= draftStartedMs;
+              })
+            ) {
+              continue;
+            }
+            ensureStreamingBubble(cid, {
+              content: draft.content ?? '',
+              thought_content: draft.thought_content ?? '',
+              created_at: draft.started_at ?? null,
+            });
+            if (typeof draft.delta_seq === 'number' && Number.isFinite(draft.delta_seq)) {
+              deltaSeqByCharRef.current.set(cid, draft.delta_seq);
+            }
+            restoredAny = true;
+          }
+          if (restoredAny || activeRes.drafts.length === 0) {
+            setSending(true);
+            syncTypingAirStatus();
+          }
+        }
+      } catch (err) {
+        console.warn('[ChatRoomPage] silent room sync failed:', err);
+      }
+    },
+    [ensureStreamingBubble, isGroup, syncPhoneReadReceipt, syncTypingAirStatus, target],
+  );
+
+  // Load timeline + active background generation snapshot + bookmarks concurrently, subscribe to WS chat.* resume,
+  // and safely detach (NEVER stop backend generation) on unmount or roomKey switch.
+  useEffect(() => {
+    let cancelled = false;
+    let hydrated = false;
+    const bufferedWsEvents: WsMessage[] = [];
+
+    clearRoomStreamTracking();
+    stoppingRef.current = false;
+    pendingUnseqPhoneCharReplyRef.current = false;
+    pendingInitialScrollRef.current = true;
+    isNearBottomRef.current = true;
+    dragDepthRef.current = 0;
+    autoPlayQueueRef.current = [];
+    activeAutoPlayMsgIdRef.current = null;
+    pendingAudioByMsgIdRef.current.clear();
+    setShowScrollBottomBtn(false);
+    setHasMoreHistory(false);
+    setLoadingOlder(false);
+    setSearchOpen(false);
+    setSearchQuery('');
+    setSearchResults([]);
+    setSearchError(null);
+    setSearchSubmitted(false);
+    setAudioPlaySignalByMsgId({});
+    setLoadingTimeline(true);
+    setSending(false);
+    setAirStatus(null);
+    setStreamError(null);
+    setUploadError(null);
+    setAsleepNotices([]);
+    setCuratedBadges([]);
+    clearScheduleBannerTimers();
+    scheduleBannerHoverRef.current = false;
+    scheduleBannerFocusRef.current = false;
+    setScheduleBannerPaused(false);
+    setScheduleBannerFading(false);
+    setScheduleBanner(null);
+    setReplyTarget(null);
+    setHighlightedMessageId(null);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    msgRowRefs.current.clear();
+    generatingImageIdsRef.current.clear();
+    lastImageFailToastByMsgRef.current.clear();
+    setGeneratingImageByMsgId({});
+
+    const unsubscribeChatWs = townWs.subscribeTypes(
+      [
+        'chat.character_start',
+        'chat.delta',
+        'chat.character_done',
+        'message.new',
+        'chat.error',
+        'chat.done',
+      ],
+      (evt) => {
+        if (cancelled) return;
+        const evtRoomKey = extractEventRoomKey(evt);
+        if (evtRoomKey !== roomKey) return;
+        // When this page owns an active foreground SSE reader, SSE drives streaming updates
+        // directly so WS never double-appends deltas.
+        if (hasActiveSseRef.current) return;
+
+        if (!hydrated) {
+          bufferedWsEvents.push(evt);
+          return;
+        }
+        applyWsChatEventRef.current(evt);
+      },
+    );
+
+    const hydrateRoom = async () => {
+      try {
+        const [list, activeRes, bookmarksRes] = await Promise.all([
+          api.getTimeline({
+            room_key: roomKey,
+            channel: mode,
+            character_id: mode === 'phone' && !isGroup ? target : undefined,
+            limit: TIMELINE_PAGE_SIZE,
+          }),
+          api.getActiveChatGenerations(roomKey).catch((err) => {
+            console.warn('[ChatRoomPage] getActiveChatGenerations failed:', err);
+            return null;
+          }),
+          api.getBookmarks({ limit: 100 }).catch(() => null),
+        ]);
+        if (cancelled) return;
+
+        const nextBookmarkSet = new Set<number>();
+        const nextBookmarkMap: Record<number, boolean> = {};
+        if (bookmarksRes?.items) {
+          for (const bm of bookmarksRes.items) {
+            if (bm.message_id > 0) {
+              nextBookmarkSet.add(bm.message_id);
+              nextBookmarkMap[bm.message_id] = true;
+            }
+          }
+        }
+        for (const m of list) {
+          if (m.bookmarked && m.id > 0) {
+            nextBookmarkSet.add(m.id);
+            nextBookmarkMap[m.id] = true;
+          }
+        }
+        bookmarkedIdsSetRef.current = nextBookmarkSet;
+        setBookmarkedIds(nextBookmarkMap);
+
+        setHasMoreHistory(list.length >= TIMELINE_PAGE_SIZE);
+
+        const persisted = list
+          .filter((m) => !m.recalled_at)
+          .map((m) =>
+            nextBookmarkSet.has(m.id) && !m.bookmarked ? { ...m, bookmarked: true } : m,
+          );
+        const restoredDrafts: TimelineMessage[] = [];
+
+        if (!hasActiveSseRef.current && activeRes?.active) {
+          activeWsRunIdRef.current = activeRes.run_id ?? null;
+          for (const draft of activeRes.drafts) {
+            const cid = draft.character_id.trim();
+            if (!cid) continue;
+            // Guard against 1ms race where getActive saw a draft right before getTimeline saw the persisted row
+            const draftStartedMs = parseTimestampMs(draft.started_at);
+            if (
+              draftStartedMs !== null &&
+              persisted.some((m) => {
+                if (m.id <= 0 || m.sender_type !== 'character' || m.sender_id !== cid) {
+                  return false;
+                }
+                const msgMs = parseTimestampMs(m.created_at);
+                return msgMs !== null && msgMs >= draftStartedMs;
+              })
+            ) {
+              continue;
+            }
+            const tempId = tempIdCounter.current--;
+            streamingTempIdByCharRef.current.set(cid, tempId);
+            activeStreamingCharsRef.current.add(cid);
+            if (typeof draft.delta_seq === 'number' && Number.isFinite(draft.delta_seq)) {
+              deltaSeqByCharRef.current.set(cid, draft.delta_seq);
+            }
+            restoredDrafts.push({
+              id: tempId,
+              seq: 0,
+              channel: mode,
+              room_key: roomKey,
+              room_id: mode === 'in_person' ? roomIdRef.current ?? null : null,
+              sender_type: 'character',
+              sender_id: cid,
+              visible_char_ids: visibleCharIdsRef.current,
+              content: draft.content ?? '',
+              attachments: [],
+              thought_content: draft.thought_content ?? '',
+              created_at: draft.started_at || new Date().toISOString(),
+              _streaming: true,
+            });
+          }
+          const shouldRestoreSending =
+            activeRes.drafts.length === 0 || restoredDrafts.length > 0;
+          if (shouldRestoreSending) {
+            setSending(true);
+            setAirStatus(
+              formatTypingStatus(activeStreamingCharsRef.current, charMapRef.current) ??
+                '正在思考…',
+            );
+          } else {
+            activeWsRunIdRef.current = null;
+          }
+        }
+
+        const initialMessages =
+          restoredDrafts.length > 0 ? [...persisted, ...restoredDrafts] : persisted;
+
+        setMessages((prev) => {
+          if (!hasActiveSseRef.current) {
+            return initialMessages;
+          }
+          // Preserve in-flight optimistic/streaming bubbles if user sent a message before hydration settled
+          const inflight = prev.filter((m) => (m._streaming || m._pending) && m.id < 0);
+          return inflight.length > 0 ? [...persisted, ...inflight] : persisted;
+        });
+
+        hydrated = true;
+        if (!hasActiveSseRef.current && bufferedWsEvents.length > 0) {
+          const toReplay = bufferedWsEvents.splice(0, bufferedWsEvents.length);
+          for (const evt of toReplay) {
+            applyWsChatEventRef.current(evt);
+          }
+        } else {
+          bufferedWsEvents.length = 0;
+        }
+
+        if (mode === 'phone') {
+          const { maxSeq, maxCharSeq } = getMaxTimelineSeq(persisted);
+          syncPhoneReadReceipt(roomKey, {
+            seq: maxSeq > 0 ? maxSeq : undefined,
+            maxCharSeq,
+          });
+        }
+      } catch (err) {
+        if (!cancelled) {
+          hydrated = true;
+          bufferedWsEvents.length = 0;
+          pushApiError(err, '加载聊天记录失败');
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingTimeline(false);
+        }
+      }
+    };
+
+    void hydrateRoom();
+
+    return () => {
+      cancelled = true;
+      unsubscribeChatWs();
+      // Detach foreground SSE reader cleanly WITHOUT calling api.stopChatGeneration:
+      // backend generation is decoupled and keeps running to DB persistence!
+      const session = activeSseSessionRef.current;
+      if (session) {
+        session.detached = true;
+        activeSseSessionRef.current = null;
+        hasActiveSseRef.current = false;
+        if (session.serverAccepted) {
+          session.controller.abort();
+        }
+      }
+      clearRoomStreamTracking();
+    };
+  }, [
+    roomKey,
+    mode,
+    isGroup,
+    target,
+    pushApiError,
+    clearRoomStreamTracking,
+    clearScheduleBannerTimers,
+    syncPhoneReadReceipt,
+  ]);
+
+  // Silent catch-up on WS reconnect, returning to foreground, & same-path native deep-link tap
+  useEffect(() => {
+    const unsubReconnect = townWs.onReconnect(() => {
+      void syncLatestRoomStateSilent(roomKey);
+    });
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void syncLatestRoomStateSilent(roomKey);
+      }
+    };
+    const handleDeepLinkRefresh = () => {
+      void syncLatestRoomStateSilent(roomKey);
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('rptown:deeplink-refresh', handleDeepLinkRefresh);
+    }
+    return () => {
+      unsubReconnect();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('rptown:deeplink-refresh', handleDeepLinkRefresh);
+      }
+    };
+  }, [roomKey, syncLatestRoomStateSilent]);
+
+  const recordMemoryCurated = useCallback(
+    (raw: Record<string, unknown>, fallbackAnchorId?: number | null) => {
+      const parsed = extractMemoryCuratedPayload(raw);
+      if (!parsed) return;
+
+      const currentMsgs = messagesRef.current;
+      const matchesMessageId =
+        parsed.message_id !== null && currentMsgs.some((m) => m.id === parsed.message_id);
+
+      if (parsed.room_key && parsed.room_key !== roomKey) {
+        return;
+      }
+      if (parsed.character_id && !matchesMessageId && visibleCharIds.length > 0) {
+        const isRelevantChar =
+          visibleCharIds.includes(parsed.character_id) ||
+          currentMsgs.some(
+            (m) => m.sender_type === 'character' && m.sender_id === parsed.character_id,
+          );
+        if (!isRelevantChar) return;
+      }
+
+      let anchorId: number | null = parsed.message_id;
+      if (anchorId === null && fallbackAnchorId !== undefined && fallbackAnchorId !== null) {
+        anchorId = fallbackAnchorId;
+      }
+      if (anchorId === null && currentMsgs.length > 0) {
+        const charMatch = parsed.character_id
+          ? currentMsgs.findLast(
+              (m) => m.sender_type === 'character' && m.sender_id === parsed.character_id,
+            )
+          : undefined;
+        anchorId = charMatch?.id ?? currentMsgs[currentMsgs.length - 1].id;
+      }
+
+      setCuratedBadges((prev) => {
+        const idx = prev.findIndex((b) => b.mutation_id === parsed.mutation_id);
+        if (idx >= 0) {
+          const existing = prev[idx];
+          const updated: CuratedBadgeItem = {
+            ...existing,
+            summary: parsed.summary || existing.summary,
+            character_id: parsed.character_id ?? existing.character_id,
+            message_id: parsed.message_id ?? existing.message_id,
+            action: parsed.action ?? existing.action,
+            anchor_msg_id: parsed.message_id ?? existing.anchor_msg_id ?? anchorId,
+          };
+          const next = prev.slice();
+          next[idx] = updated;
+          return next;
+        }
+        return [
+          ...prev,
+          {
+            mutation_id: parsed.mutation_id,
+            summary: parsed.summary,
+            character_id: parsed.character_id,
+            message_id: parsed.message_id,
+            action: parsed.action,
+            undone: false,
+            undoing: false,
+            anchor_msg_id: anchorId,
+          },
+        ];
+      });
+    },
+    [roomKey, visibleCharIds],
+  );
+
+  // Listen for real-time memory.curated events over WebSocket
+  useEffect(() => {
+    return townWs.subscribeTypes(['memory.curated'], (msg) => {
+      recordMemoryCurated(msg);
+    });
+  }, [recordMemoryCurated]);
+
+  // Listen for real-time schedule.updated events over WebSocket:
+  // Display a gentle non-blocking status banner for current room/phone participants
+  // and lightly refresh character presence state (throttled to avoid refresh storms).
+  useEffect(() => {
+    return townWs.subscribeTypes(['schedule.updated'], (msg) => {
+      const parsed = extractScheduleUpdatedBannerPayload(
+        msg,
+        charMapRef.current,
+        placesRef.current,
+      );
+      if (!parsed) return;
+
+      const isCurrentParticipant =
+        visibleCharIdsRef.current.includes(parsed.character_id) ||
+        (modeRef.current === 'in_person' &&
+          Boolean(roomIdRef.current) &&
+          movedNoticeRef.current?.character_id === parsed.character_id &&
+          movedNoticeRef.current?.from_room_id === roomIdRef.current);
+
+      if (!isCurrentParticipant) return;
+
+      clearScheduleBannerTimers();
+      const bannerEl = scheduleBannerElRef.current;
+      const stillFocused = Boolean(
+        bannerEl &&
+          typeof document !== 'undefined' &&
+          document.activeElement &&
+          bannerEl.contains(document.activeElement),
+      );
+      const stillHovered = Boolean(bannerEl && scheduleBannerHoverRef.current);
+      scheduleBannerFocusRef.current = stillFocused;
+      scheduleBannerHoverRef.current = stillHovered;
+      setScheduleBannerPaused(stillFocused || stillHovered);
+      setScheduleBannerFading(false);
+      setScheduleBanner({
+        id: ++scheduleBannerSeqRef.current,
+        ...parsed,
+      });
+
+      const now = Date.now();
+      if (now - lastScheduleWorldRefreshAtRef.current >= SCHEDULE_WORLD_REFRESH_THROTTLE_MS) {
+        lastScheduleWorldRefreshAtRef.current = now;
+        void refreshWorld();
+      }
+    });
+  }, [clearScheduleBannerTimers, refreshWorld]);
+
+  // Auto-dismiss schedule update banner after 15s (paused while hovered/focused, cleaned up on unmount)
+  useEffect(() => {
+    clearScheduleBannerTimers();
+    if (!scheduleBanner || scheduleBannerPaused) {
+      return clearScheduleBannerTimers;
+    }
+
+    scheduleBannerTimerRef.current = window.setTimeout(() => {
+      scheduleBannerTimerRef.current = null;
+      const bannerEl = scheduleBannerElRef.current;
+      if (
+        bannerEl &&
+        typeof document !== 'undefined' &&
+        document.activeElement &&
+        bannerEl.contains(document.activeElement)
+      ) {
+        scheduleBannerFocusRef.current = true;
+        setScheduleBannerPaused(true);
+        return;
+      }
+
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      if (prefersReducedMotion) {
+        setScheduleBanner(null);
+        setScheduleBannerFading(false);
+        return;
+      }
+
+      setScheduleBannerFading(true);
+      scheduleBannerFadeTimerRef.current = window.setTimeout(() => {
+        scheduleBannerFadeTimerRef.current = null;
+        setScheduleBanner(null);
+        setScheduleBannerFading(false);
+      }, SCHEDULE_BANNER_FADE_MS);
+    }, SCHEDULE_BANNER_AUTO_DISMISS_MS);
+
+    return clearScheduleBannerTimers;
+  }, [scheduleBanner, scheduleBannerPaused, clearScheduleBannerTimers]);
+
+  // Persist synthesized audio metadata on local message state so subsequent clicks hit cache directly
+  const handleAudioAssetReady = useCallback(
+    (messageId: number, assetId: string, meta?: AudioAssetReadyMeta) => {
+      if (!assetId) return;
+      setMessages((prev) => {
+        let changed = false;
+        const next = prev.map((m) => {
+          if (m.id !== messageId) return m;
+          const nextDurationMs =
+            meta?.durationMs !== undefined ? meta.durationMs : (m.audio_duration_ms ?? null);
+          const nextUsedDefault =
+            meta?.usedDefaultVoice !== undefined
+              ? Boolean(meta.usedDefaultVoice)
+              : m.audio_used_default_voice;
+          if (
+            m.audio_asset_id === assetId &&
+            m.audio_duration_ms === nextDurationMs &&
+            m.audio_used_default_voice === nextUsedDefault &&
+            !m.audio_generating &&
+            !m.audio_error
+          ) {
+            return m;
+          }
+          changed = true;
+          return {
+            ...m,
+            audio_asset_id: assetId,
+            audio_duration_ms: nextDurationMs,
+            audio_used_default_voice: nextUsedDefault,
+            audio_generating: false,
+            audio_error: null,
+          };
+        });
+        return changed ? next : prev;
+      });
+    },
+    [],
+  );
+
+  // Real-time WebSocket sync for TTS lifecycle (`message.audio_generating` / `message.audio_ready` / `message.audio_failed`) + sequential autoplay queue
+  useEffect(() => {
+    return townWs.subscribeTypes(
+      ['message.audio_generating', 'message.audio_ready', 'message.audio_failed'],
+      (evt) => {
+        const inner = unwrapWsPayload(evt);
+        const msgId = parsePositiveInt(evt.message_id ?? inner.message_id);
+        if (!msgId) return;
+
+        const evtRoomKey = extractEventRoomKey(evt);
+        if (evtRoomKey) {
+          if (evtRoomKey !== activeRoomKeyRef.current) return;
+        } else if (!messagesRef.current.some((m) => m.id === msgId)) {
+          return;
+        }
+
+        const scrollIfTail = () => {
+          const cur = messagesRef.current;
+          if (isNearBottomRef.current && cur.length > 0 && cur[cur.length - 1].id === msgId) {
+            window.requestAnimationFrame(() => {
+              if (isNearBottomRef.current) {
+                scrollMessageListToBottom('smooth');
+              }
+            });
+          }
+        };
+
+        const existsNow = messagesRef.current.some((m) => m.id === msgId);
+
+        if (evt.type === 'message.audio_generating') {
+          const targetSec = readOptionalFiniteNumber(evt.target_sec ?? inner.target_sec);
+          if (existsNow) {
+            setMessages((prev) => {
+              let changed = false;
+              const next = prev.map((m) => {
+                if (m.id !== msgId || m.audio_asset_id) return m;
+                const nextTargetSec = targetSec ?? m.audio_target_sec ?? null;
+                if (m.audio_generating && m.audio_target_sec === nextTargetSec && !m.audio_error) {
+                  return m;
+                }
+                changed = true;
+                return {
+                  ...m,
+                  audio_generating: true,
+                  audio_target_sec: nextTargetSec,
+                  audio_error: null,
+                };
+              });
+              return changed ? next : prev;
+            });
+            scrollIfTail();
+          } else {
+            const existingPatch = pendingAudioByMsgIdRef.current.get(msgId);
+            if (!existingPatch?.audio_asset_id) {
+              pendingAudioByMsgIdRef.current.set(msgId, {
+                audio_generating: true,
+                audio_target_sec: targetSec ?? null,
+                audio_error: null,
+              });
+            }
+          }
+          return;
+        }
+
+        if (evt.type === 'message.audio_ready') {
+          const assetId = readTrimmedString(
+            evt.audio_asset_id ?? inner.audio_asset_id ?? evt.asset_id ?? inner.asset_id,
+          );
+          if (!assetId) return;
+          const durationMs = readOptionalFiniteNumber(evt.duration_ms ?? inner.duration_ms);
+          const usedDefaultVoice = Boolean(evt.used_default_voice ?? inner.used_default_voice);
+
+          if (existsNow) {
+            handleAudioAssetReady(msgId, assetId, {
+              durationMs: durationMs ?? null,
+              usedDefaultVoice,
+            });
+            enqueueAutoPlayMessage(msgId);
+            scrollIfTail();
+          } else {
+            pendingAudioByMsgIdRef.current.set(msgId, {
+              audio_asset_id: assetId,
+              audio_duration_ms: durationMs ?? null,
+              audio_used_default_voice: usedDefaultVoice,
+              audio_generating: false,
+              audio_error: null,
+            });
+          }
+          return;
+        }
+
+        if (evt.type === 'message.audio_failed') {
+          const errorMsg = extractAudioFailedMessage(evt);
+          if (existsNow) {
+            setMessages((prev) => {
+              let changed = false;
+              const next = prev.map((m) => {
+                if (m.id !== msgId || m.audio_asset_id) return m;
+                if (!m.audio_generating && m.audio_error === errorMsg) return m;
+                changed = true;
+                return {
+                  ...m,
+                  audio_generating: false,
+                  audio_error: errorMsg,
+                };
+              });
+              return changed ? next : prev;
+            });
+          } else {
+            const existingPatch = pendingAudioByMsgIdRef.current.get(msgId);
+            if (!existingPatch?.audio_asset_id) {
+              pendingAudioByMsgIdRef.current.set(msgId, {
+                audio_generating: false,
+                audio_error: errorMsg,
+              });
+            }
+          }
+        }
+      },
+    );
+  }, [enqueueAutoPlayMessage, handleAudioAssetReady, scrollMessageListToBottom]);
+
+  const clearGeneratingImage = useCallback((messageId: number) => {
+    generatingImageIdsRef.current.delete(messageId);
+    setGeneratingImageByMsgId((prev) => {
+      if (!(messageId in prev)) return prev;
+      const next = { ...prev };
+      delete next[messageId];
+      return next;
+    });
+  }, []);
+
+  const appendAttachmentToMessage = useCallback(
+    (messageId: number, attachment: ChatAttachment) => {
+      if (!attachment.id) return;
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== messageId) return m;
+          const existingIdx = m.attachments.findIndex((a) => a.id === attachment.id);
+          if (existingIdx >= 0) {
+            const existing = m.attachments[existingIdx];
+            const merged: ChatAttachment = { ...existing, ...attachment };
+            if (
+              existing.url === merged.url &&
+              existing.mode === merged.mode &&
+              existing.source === merged.source &&
+              existing.image_prompt === merged.image_prompt
+            ) {
+              return m;
+            }
+            const nextAttachments = m.attachments.slice();
+            nextAttachments[existingIdx] = merged;
+            return { ...m, attachments: nextAttachments };
+          }
+          return {
+            ...m,
+            attachments: [...m.attachments, attachment],
+          };
+        }),
+      );
+    },
+    [],
+  );
+
+  const pushImageGenErrorOnce = useCallback(
+    (messageId: number, opts: { code?: string; message: string }) => {
+      const now = Date.now();
+      const prevAt = lastImageFailToastByMsgRef.current.get(messageId) ?? 0;
+      if (now - prevAt < 2500) {
+        return;
+      }
+      lastImageFailToastByMsgRef.current.set(messageId, now);
+      pushToast({
+        type: 'error',
+        code: opts.code,
+        message: opts.message,
+      });
+    },
+    [pushToast],
+  );
+
+  // Clean up any pending quote-jump highlight timer on unmount
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const applyRecalledIdsToRoomState = useCallback((recalledIds: Set<number>) => {
+    if (recalledIds.size === 0) return;
+    for (const id of recalledIds) {
+      generatingImageIdsRef.current.delete(id);
+      msgRowRefs.current.delete(id);
+    }
+    setGeneratingImageByMsgId((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of recalledIds) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setMessages((prev) => applyRecalledMessageIds(prev, recalledIds));
+    setCuratedBadges((prev) =>
+      prev.filter(
+        (b) =>
+          !(b.message_id && recalledIds.has(b.message_id)) &&
+          !(b.anchor_msg_id !== null && recalledIds.has(b.anchor_msg_id)),
+      ),
+    );
+    setReplyTarget((prev) => (prev && recalledIds.has(prev.id) ? null : prev));
+    setHighlightedMessageId((prev) => (prev !== null && recalledIds.has(prev) ? null : prev));
+  }, []);
+
+  // Real-time WebSocket sync for message recalls (removes recalled rows & degrades quote blocks in-place)
+  useEffect(() => {
+    return townWs.subscribeTypes(['message.recalled'], (evt) => {
+      const inner = unwrapWsPayload(evt);
+      const evtRoomKey = extractEventRoomKey(evt);
+      if (evtRoomKey && evtRoomKey !== activeRoomKeyRef.current) return;
+      const rawIds = evt.recalled_ids ?? inner.recalled_ids;
+      if (!Array.isArray(rawIds) || rawIds.length === 0) return;
+      const recalledSet = new Set<number>();
+      for (const rawId of rawIds) {
+        const parsedId = parsePositiveInt(rawId);
+        if (parsedId) recalledSet.add(parsedId);
+      }
+      if (recalledSet.size > 0) {
+        applyRecalledIdsToRoomState(recalledSet);
+      }
+    });
+  }, [applyRecalledIdsToRoomState]);
+
+  // Real-time WebSocket sync for per-message scene/selfie image generation
+  useEffect(() => {
+    return townWs.subscribeTypes(
+      ['message.image_generating', 'message.image_ready', 'message.image_failed'],
+      (evt) => {
+        const inner = unwrapWsPayload(evt);
+        const msgId = parsePositiveInt(evt.message_id ?? inner.message_id);
+        if (!msgId) return;
+
+        const evtRoomKey = extractEventRoomKey(evt);
+        if (evtRoomKey) {
+          if (evtRoomKey !== activeRoomKeyRef.current) return;
+        } else if (!messagesRef.current.some((m) => m.id === msgId)) {
+          return;
+        }
+
+        const scrollIfTail = () => {
+          const cur = messagesRef.current;
+          if (isNearBottomRef.current && cur.length > 0 && cur[cur.length - 1].id === msgId) {
+            window.requestAnimationFrame(() => {
+              if (isNearBottomRef.current) {
+                scrollMessageListToBottom('smooth');
+              }
+            });
+          }
+        };
+
+        if (evt.type === 'message.image_generating') {
+          const imgMode = normalizeChatImageMode(evt.mode ?? inner.mode);
+          lastImageFailToastByMsgRef.current.delete(msgId);
+          generatingImageIdsRef.current.add(msgId);
+          setGeneratingImageByMsgId((prev) =>
+            prev[msgId] === imgMode ? prev : { ...prev, [msgId]: imgMode },
+          );
+          scrollIfTail();
+          return;
+        }
+
+        if (evt.type === 'message.image_ready') {
+          clearGeneratingImage(msgId);
+          const rawAtt = evt.attachment ?? inner.attachment;
+          const normalized = normalizeChatAttachment(rawAtt);
+          if (normalized) {
+            const resolvedMode =
+              readTrimmedString(evt.mode ?? inner.mode) ?? normalized.mode;
+            const finalPrompt =
+              readTrimmedString(evt.final_prompt ?? inner.final_prompt) ??
+              normalized.image_prompt;
+            appendAttachmentToMessage(msgId, {
+              ...normalized,
+              source: normalized.source ?? 'generated',
+              mode: normalized.mode ?? resolvedMode,
+              image_prompt: normalized.image_prompt ?? finalPrompt,
+            });
+            scrollIfTail();
+          }
+          return;
+        }
+
+        if (evt.type === 'message.image_failed') {
+          clearGeneratingImage(msgId);
+          const errInfo = extractImageFailedError(evt);
+          pushImageGenErrorOnce(msgId, errInfo);
+        }
+      },
+    );
+  }, [
+    appendAttachmentToMessage,
+    clearGeneratingImage,
+    pushImageGenErrorOnce,
+    scrollMessageListToBottom,
+  ]);
+
+  // Register active phone room (`phone:dm:<charId>` and `phone:group`) with proactiveBridge so
+  // incoming messages on the currently open channel suppress toasts/unread increments, and sync
+  // live proactive.push timeline updates + persisted read receipts to backend.
+  useEffect(() => {
+    const isValidPhoneRoom = mode === 'phone' && (isGroup || Boolean(target));
+    const canonicalKey = isValidPhoneRoom ? normalizePhoneRoomKey(roomKey) : '';
+    const unregisterPhoneRoom = canonicalKey ? registerActivePhoneRoom(canonicalKey) : null;
+
+    let cancelled = false;
+    const unsubscribe = townWs.subscribeTypes(['proactive.push'], (msg) => {
+      if (!isValidPhoneRoom || !canonicalKey) return;
+      const parsed = extractProactivePushPayload(msg);
+      if (!parsed || isTestOnlyProactivePush(parsed)) return;
+      if (normalizePhoneRoomKey(parsed.room_key) !== canonicalKey) return;
+
+      const reqSeq = ++proactiveRefreshSeqRef.current;
+      void (async () => {
+        try {
+          const refreshed = await api.getTimeline({
+            room_key: roomKey,
+            channel: 'phone',
+            character_id: !isGroup ? target : undefined,
+            limit: TIMELINE_PAGE_SIZE,
+          });
+          if (cancelled || reqSeq !== proactiveRefreshSeqRef.current) return;
+          setMessages((prev) =>
+            mergeTimelineById(prev, refreshed, {
+              preserveLocalAudio: true,
+              bookmarkedIds: bookmarkedIdsSetRef.current,
+            }),
+          );
+          const { maxSeq, maxCharSeq } = getMaxTimelineSeq(refreshed);
+          syncPhoneReadReceipt(roomKey, {
+            seq: maxSeq > 0 ? maxSeq : undefined,
+            maxCharSeq,
+            newCharacterActivity: true,
+            forceWithoutSeq: maxSeq <= 0,
+          });
+        } catch (err) {
+          if (!cancelled) {
+            pushApiError(err, '刷新新到的主动消息失败');
+          }
+        }
+      })();
+    });
+
+    return () => {
+      cancelled = true;
+      unregisterPhoneRoom?.();
+      unsubscribe();
+    };
+  }, [mode, isGroup, target, roomKey, syncPhoneReadReceipt, pushApiError]);
+
+  const handleUndoMemoryCuration = async (mutationId: string) => {
+    const existing = curatedBadges.find((b) => b.mutation_id === mutationId);
+    if (!existing || existing.undoing || existing.undone) return;
+
+    setCuratedBadges((prev) =>
+      prev.map((b) => (b.mutation_id === mutationId ? { ...b, undoing: true } : b)),
+    );
+
+    try {
+      await api.undoMemoryCuration(mutationId);
+      setCuratedBadges((prev) =>
+        prev.map((b) =>
+          b.mutation_id === mutationId ? { ...b, undoing: false, undone: true } : b,
+        ),
+      );
+      pushToast({ type: 'success', message: '已撤销本次记忆更正' });
+    } catch (err) {
+      setCuratedBadges((prev) =>
+        prev.map((b) => (b.mutation_id === mutationId ? { ...b, undoing: false } : b)),
+      );
+      pushApiError(err, '撤销记忆更正失败');
+    }
+  };
+
+  const { badgesByMsgId, orphanBadges } = useMemo(() => {
+    const byId = new Map<number, CuratedBadgeItem[]>();
+    const orphans: CuratedBadgeItem[] = [];
+    const msgIds = new Set(messages.map((m) => m.id));
+
+    for (const badge of curatedBadges) {
+      let targetId: number | null = null;
+      if (badge.message_id && msgIds.has(badge.message_id)) {
+        targetId = badge.message_id;
+      } else if (badge.anchor_msg_id !== null && msgIds.has(badge.anchor_msg_id)) {
+        targetId = badge.anchor_msg_id;
+      } else if (messages.length > 0) {
+        const charMatch = badge.character_id
+          ? messages.findLast(
+              (m) => m.sender_type === 'character' && m.sender_id === badge.character_id,
+            )
+          : undefined;
+        targetId = charMatch?.id ?? messages[messages.length - 1].id;
+      }
+
+      if (targetId !== null) {
+        const list = byId.get(targetId) ?? [];
+        list.push(badge);
+        byId.set(targetId, list);
+      } else {
+        orphans.push(badge);
+      }
+    }
+
+    return { badgesByMsgId: byId, orphanBadges: orphans };
+  }, [curatedBadges, messages]);
+
+  // Keep local clock fresh for room scene time-of-day badge
+  useEffect(() => {
+    const id = window.setInterval(() => setClockTick((t) => t + 1), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const tz = systemConfig?.system_timezone || 'Asia/Shanghai';
+  const clockInfo = useMemo(() => {
+    void clockTick;
+    return getLocalRoomClockInfo(tz);
+  }, [tz, clockTick]);
+
+  const tailHistoryGapLabel = useMemo(() => {
+    void clockTick;
+    if (loadingTimeline || messages.length === 0) return null;
+    const lastMsg = messages[messages.length - 1];
+    if (!lastMsg || lastMsg._streaming || lastMsg._pending) return null;
+    const lastMs = parseTimestampMs(lastMsg.created_at);
+    if (lastMs === null) return null;
+    return formatHistoryGapLabel(Date.now() - lastMs);
+  }, [loadingTimeline, messages, clockTick]);
+
+  const effectiveTod: TimeOfDay = readEffectiveTodChoice() ?? clockInfo.autoTod;
+
+  // Resolve watercolor room banner using the same /api/map/assets/room_{roomId} convention as PlaceRoomsView
+  const roomBannerRawUrl =
+    mode === 'in_person'
+      ? roomMeta
+        ? 'bg_image_url' in roomMeta.room
+          ? roomMeta.room.bg_image_url || null
+          : roomId
+            ? `/api/map/assets/room_${encodeURIComponent(roomId)}`
+            : null
+        : null
+      : null;
+  const roomBannerUrl = roomBannerRawUrl ? buildApiUrl(roomBannerRawUrl) : null;
+  const showRoomBannerArt = Boolean(roomBannerUrl && !failedBannerUrls[roomBannerUrl]);
+
+  const getEffectiveOutfit = useCallback(
+    (char: Character | undefined): CurrentOutfit | null => {
+      if (!char) return null;
+      if (Object.prototype.hasOwnProperty.call(outfitOverrides, char.id)) {
+        return outfitOverrides[char.id] ?? null;
+      }
+      if (!char.current_outfit) return null;
+      return {
+        ...char.current_outfit,
+        image_url: resolveWardrobeImageUrl(char.current_outfit),
+      };
+    },
+    [outfitOverrides],
+  );
+
+  const fetchCharacterOutfit = useCallback(async (charId: string): Promise<void> => {
+    if (!charId) return;
+    try {
+      const res = await wardrobeApi.getCurrentOutfit(charId);
+      setOutfitOverrides((prev) => ({ ...prev, [charId]: res.current_outfit }));
+      if (res.weather) {
+        setTownWeather(res.weather);
+      }
+      setWeatherLoaded(true);
+    } catch (err) {
+      console.warn('[ChatRoomPage] getCurrentOutfit failed:', charId, err);
+    }
+  }, []);
+
+  const loadWardrobeForChar = useCallback(async (charId: string, silent = false): Promise<void> => {
+    if (!charId) return;
+    const reqSeq = (wardrobeFetchSeqByCharRef.current.get(charId) ?? 0) + 1;
+    wardrobeFetchSeqByCharRef.current.set(charId, reqSeq);
+    if (!silent) {
+      setLoadingWardrobeCharId(charId);
+      setWardrobeLoadError(null);
+    }
+    try {
+      const [outfitRes, itemsRes] = await Promise.all([
+        wardrobeApi.getCurrentOutfit(charId),
+        wardrobeApi.listWardrobeItems(charId),
+      ]);
+      if (wardrobeFetchSeqByCharRef.current.get(charId) !== reqSeq) return;
+      setOutfitOverrides((prev) => ({ ...prev, [charId]: outfitRes.current_outfit }));
+      if (outfitRes.weather) {
+        setTownWeather(outfitRes.weather);
+      }
+      setWeatherLoaded(true);
+      setWardrobeItemsByChar((prev) => ({ ...prev, [charId]: itemsRes }));
+      setWardrobeLoadError(null);
+    } catch (err) {
+      if (wardrobeFetchSeqByCharRef.current.get(charId) !== reqSeq) return;
+      console.warn('[ChatRoomPage] loadWardrobeForChar failed:', charId, err);
+      if (!silent) {
+        setWardrobeLoadError('衣橱列表加载失败，请重试');
+      }
+    } finally {
+      if (wardrobeFetchSeqByCharRef.current.get(charId) === reqSeq && !silent) {
+        setLoadingWardrobeCharId((cur) => (cur === charId ? null : cur));
+      }
+    }
+  }, []);
+
+  const presentCharIdsKey = useMemo(
+    () => presentChars.map((c) => c.id).join(','),
+    [presentChars],
+  );
+  const firstEnabledCharId = enabledChars[0]?.id ?? '';
+
+  // Hydrate current outfits for present characters (and town weather even when room is empty)
+  useEffect(() => {
+    let cancelled = false;
+    const reqSeq = ++outfitFetchSeqRef.current;
+    const idsToFetch = presentCharIdsKey
+      ? presentCharIdsKey.split(',').filter(Boolean)
+      : firstEnabledCharId
+        ? [firstEnabledCharId]
+        : [];
+    if (idsToFetch.length === 0) {
+      return;
+    }
+
+    void (async () => {
+      const results = await Promise.allSettled(
+        idsToFetch.map(async (cid) => ({
+          cid,
+          res: await wardrobeApi.getCurrentOutfit(cid),
+        })),
+      );
+      if (cancelled || reqSeq !== outfitFetchSeqRef.current) return;
+      const nextOutfits: Record<string, CurrentOutfit | null> = {};
+      let latestWeather = '';
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          nextOutfits[r.value.cid] = r.value.res.current_outfit;
+          if (!latestWeather && r.value.res.weather) {
+            latestWeather = r.value.res.weather;
+          }
+        }
+      }
+      if (Object.keys(nextOutfits).length > 0) {
+        setOutfitOverrides((prev) => ({ ...prev, ...nextOutfits }));
+      }
+      if (latestWeather) {
+        setTownWeather(latestWeather);
+      }
+      setWeatherLoaded(true);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [presentCharIdsKey, firstEnabledCharId, roomKey]);
+
+  // Reset room-scoped wardrobe UI & hydrate unresolved Scheme B pending gifts on room entry
+  useEffect(() => {
+    let cancelled = false;
+    setActivePopoverCharId(null);
+    setGiftUndoBanners([]);
+    setPendingGifts([]);
+    setPendingWearNowMap({});
+    setBusyPendingGiftId(null);
+    setWardrobeLoadError(null);
+
+    void (async () => {
+      try {
+        const list = await wardrobeApi.listPendingGifts(roomKey);
+        if (cancelled) return;
+        const active = list.filter((g) => !g.status || g.status === 'pending');
+        setPendingGifts(active);
+        const wearMap: Record<string, boolean> = {};
+        for (const g of active) {
+          wearMap[g.id] = Boolean(g.wear_immediately);
+        }
+        setPendingWearNowMap(wearMap);
+      } catch (err) {
+        if (!cancelled) {
+          console.warn('[ChatRoomPage] listPendingGifts failed:', roomKey, err);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [roomKey]);
+
+  // Real-time WebSocket sync for outfit changes, 3A gift-added undo banners, and Scheme B pending gifts
+  useEffect(() => {
+    return townWs.subscribeTypes(
+      ['outfit.updated', 'wardrobe.updated', 'wardrobe.gift_pending'],
+      (msg) => {
+        if (msg.type === 'outfit.updated') {
+          const meta = extractWardrobeEventMeta(msg);
+          if (meta.weather) {
+            setTownWeather(meta.weather);
+            setWeatherLoaded(true);
+          }
+          if (meta.characterId) {
+            if (meta.currentOutfit) {
+              setOutfitOverrides((prev) => ({
+                ...prev,
+                [meta.characterId!]: meta.currentOutfit,
+              }));
+            }
+            if (
+              visibleCharIdsRef.current.includes(meta.characterId) ||
+              activePopoverCharIdRef.current === meta.characterId
+            ) {
+              void fetchCharacterOutfit(meta.characterId);
+            }
+          } else {
+            for (const cid of visibleCharIdsRef.current) {
+              void fetchCharacterOutfit(cid);
+            }
+          }
+          return;
+        }
+
+        if (msg.type === 'wardrobe.gift_pending') {
+          const parsed = extractPendingGiftFromWs(msg);
+          if (!parsed) return;
+          if (parsed.room_key && parsed.room_key !== activeRoomKeyRef.current) return;
+          if (parsed.status && parsed.status !== 'pending') {
+            setPendingGifts((prev) => prev.filter((g) => g.id !== parsed.id));
+            return;
+          }
+          setPendingGifts((prev) => {
+            const idx = prev.findIndex((g) => g.id === parsed.id);
+            if (idx >= 0) {
+              const next = prev.slice();
+              next[idx] = parsed;
+              return next;
+            }
+            return [...prev, parsed];
+          });
+          setPendingWearNowMap((prev) =>
+            parsed.id in prev ? prev : { ...prev, [parsed.id]: Boolean(parsed.wear_immediately) },
+          );
+          return;
+        }
+
+        if (msg.type === 'wardrobe.updated') {
+          const giftAdded = extractWardrobeGiftAddedPayload(msg, charMapRef.current);
+          if (giftAdded) {
+            const matchesCurrentRoom = giftAdded.room_key
+              ? giftAdded.room_key === activeRoomKeyRef.current
+              : Boolean(
+                  giftAdded.character_id &&
+                    visibleCharIdsRef.current.includes(giftAdded.character_id),
+                );
+            if (matchesCurrentRoom) {
+              setGiftUndoBanners((prev) => {
+                const idx = prev.findIndex((b) => b.id === giftAdded.id);
+                if (idx >= 0) {
+                  const next = prev.slice();
+                  next[idx] = { ...prev[idx], ...giftAdded, undoing: prev[idx].undoing };
+                  return next;
+                }
+                return [...prev, giftAdded];
+              });
+            }
+          }
+
+          const meta = extractWardrobeEventMeta(msg);
+          if (
+            meta.itemId &&
+            (meta.action === 'gift_undone' ||
+              meta.action === 'item_deleted' ||
+              meta.action === 'deleted')
+          ) {
+            setGiftUndoBanners((prev) => prev.filter((b) => b.id !== meta.itemId));
+          }
+          if (
+            meta.pendingId &&
+            meta.action &&
+            (meta.action.includes('claim') || meta.action.includes('dismiss'))
+          ) {
+            setPendingGifts((prev) => prev.filter((g) => g.id !== meta.pendingId));
+          }
+          if (meta.characterId) {
+            if (visibleCharIdsRef.current.includes(meta.characterId)) {
+              void fetchCharacterOutfit(meta.characterId);
+            }
+            if (activePopoverCharIdRef.current === meta.characterId) {
+              void loadWardrobeForChar(meta.characterId, true);
+            }
+          }
+        }
+      },
+    );
+  }, [fetchCharacterOutfit, loadWardrobeForChar]);
+
+  const handleGoToCharacter = async (char: Character) => {
+    if (!char.room_id || movingToCharId) return;
+    setMovingToCharId(char.id);
+    try {
+      await moveUserToRoom(char.room_id);
+      navigate(`/room/${encodeURIComponent(char.room_id)}`);
+    } catch (err) {
+      pushApiError(err, `前往 ${char.name} 所在房间失败`);
+    } finally {
+      setMovingToCharId(null);
+    }
+  };
+
+  const handleToggleOutfitPopover = (charId: string) => {
+    if (activePopoverCharId === charId) {
+      setActivePopoverCharId(null);
+      return;
+    }
+    setActivePopoverCharId(charId);
+    const hasCached = Object.prototype.hasOwnProperty.call(wardrobeItemsByChar, charId);
+    void loadWardrobeForChar(charId, hasCached);
+  };
+
+  const handleOpenOutfitPopover = (charId: string) => {
+    setActivePopoverCharId(charId);
+    const hasCached = Object.prototype.hasOwnProperty.call(wardrobeItemsByChar, charId);
+    void loadWardrobeForChar(charId, hasCached);
+  };
+
+  const handleToggleOutfitLock = async (char: Character) => {
+    if (lockingCharId) return;
+    const current = getEffectiveOutfit(char);
+    const nextLocked = !Boolean(current?.locked_by_user);
+    setLockingCharId(char.id);
+    try {
+      const updated = await wardrobeApi.setOutfitLock(char.id, nextLocked);
+      if (updated) {
+        setOutfitOverrides((prev) => ({ ...prev, [char.id]: updated }));
+      } else {
+        await fetchCharacterOutfit(char.id);
+      }
+      pushToast({
+        type: 'success',
+        message: nextLocked
+          ? `已锁定${char.name}的今日穿搭，日程重生成不会覆盖`
+          : `已解除${char.name}的今日穿搭锁定`,
+      });
+      void refreshWorld();
+    } catch (err) {
+      pushApiError(err, '更新穿搭锁定状态失败');
+    } finally {
+      setLockingCharId(null);
+    }
+  };
+
+  const handleQuickWearItem = async (char: Character, item: WardrobeItem) => {
+    if (wearingItemId) return;
+    setWearingItemId(item.id);
+    try {
+      const res = await wardrobeApi.wearOutfit({
+        character_id: char.id,
+        wardrobe_item_id: item.id,
+        source: 'manual',
+      });
+      if (res.current_outfit) {
+        setOutfitOverrides((prev) => ({ ...prev, [char.id]: res.current_outfit }));
+      }
+      if (res.weather) {
+        setTownWeather(res.weather);
+      }
+      pushToast({
+        type: 'success',
+        message: `${char.name}已换上「${item.name}」`,
+      });
+      await Promise.all([loadWardrobeForChar(char.id, true), refreshWorld()]);
+    } catch (err) {
+      pushApiError(err, '换装失败');
+    } finally {
+      setWearingItemId(null);
+    }
+  };
+
+  const handleUndoGiftBanner = async (banner: GiftUndoBannerItem) => {
+    if (banner.undoing) return;
+    setGiftUndoBanners((prev) =>
+      prev.map((b) => (b.id === banner.id ? { ...b, undoing: true } : b)),
+    );
+    try {
+      const res = await wardrobeApi.undoGiftItem(banner.id);
+      setGiftUndoBanners((prev) => prev.filter((b) => b.id !== banner.id));
+      if (banner.character_id) {
+        if (res.restored_outfit) {
+          setOutfitOverrides((prev) => ({
+            ...prev,
+            [banner.character_id]: res.restored_outfit,
+          }));
+        } else {
+          void fetchCharacterOutfit(banner.character_id);
+        }
+        if (Object.prototype.hasOwnProperty.call(wardrobeItemsByChar, banner.character_id)) {
+          void loadWardrobeForChar(banner.character_id, true);
+        }
+      }
+      void refreshWorld();
+      pushToast({
+        type: 'success',
+        message: `已撤销为 ${banner.character_name} 收入的「${banner.item_name}」`,
+      });
+    } catch (err) {
+      setGiftUndoBanners((prev) =>
+        prev.map((b) => (b.id === banner.id ? { ...b, undoing: false } : b)),
+      );
+      pushApiError(err, '撤销赠衣入库失败');
+    }
+  };
+
+  const handleClaimPendingGift = async (
+    gift: WardrobePendingGift,
+    targetIds: string[],
+    targetNames: string[],
+  ) => {
+    if (busyPendingGiftId || targetIds.length === 0) return;
+    const wearNow = Boolean(pendingWearNowMap[gift.id] ?? gift.wear_immediately);
+    setBusyPendingGiftId(gift.id);
+    try {
+      await wardrobeApi.claimPendingGift(gift.id, targetIds, wearNow);
+      setPendingGifts((prev) => prev.filter((g) => g.id !== gift.id));
+      setPendingWearNowMap((prev) => {
+        const next = { ...prev };
+        delete next[gift.id];
+        return next;
+      });
+      const namesLabel =
+        targetNames.length <= 2 ? targetNames.join('和') : targetNames.join('、');
+      pushToast({
+        type: 'success',
+        message: `已将「${gift.item.name}」收入${namesLabel}的衣橱${wearNow ? '并立即换上' : ''}`,
+      });
+      await Promise.all([
+        ...targetIds.map((cid) =>
+          activePopoverCharIdRef.current === cid ||
+          Object.prototype.hasOwnProperty.call(wardrobeItemsByChar, cid)
+            ? loadWardrobeForChar(cid, true)
+            : fetchCharacterOutfit(cid),
+        ),
+        refreshWorld(),
+      ]);
+    } catch (err) {
+      pushApiError(err, '收入待确认赠衣失败');
+    } finally {
+      setBusyPendingGiftId(null);
+    }
+  };
+
+  const handleDismissPendingGift = async (gift: WardrobePendingGift) => {
+    if (busyPendingGiftId) return;
+    setBusyPendingGiftId(gift.id);
+    try {
+      await wardrobeApi.dismissPendingGift(gift.id);
+      setPendingGifts((prev) => prev.filter((g) => g.id !== gift.id));
+      setPendingWearNowMap((prev) => {
+        const next = { ...prev };
+        delete next[gift.id];
+        return next;
+      });
+      pushToast({
+        type: 'info',
+        message: `已忽略待确认赠衣「${gift.item.name}」`,
+      });
+    } catch (err) {
+      pushApiError(err, '忽略待确认赠衣失败');
+    } finally {
+      setBusyPendingGiftId(null);
+    }
+  };
+
+  // Instant scroll to bottom on initial room load (no slow dizzy scroll),
+  // and sticky-bottom auto-scroll on subsequent arrivals ONLY while user stays near bottom.
+  useEffect(() => {
+    if (loadingTimeline) return;
+    if (pendingInitialScrollRef.current) {
+      pendingInitialScrollRef.current = false;
+      if (!highlightMsgParam && messages.length > 0) {
+        isNearBottomRef.current = true;
+        setShowScrollBottomBtn(false);
+        window.requestAnimationFrame(() => {
+          scrollMessageListToBottom('auto');
+        });
+      }
+      return;
+    }
+    if (
+      isNearBottomRef.current &&
+      (messages.length > 0 ||
+        sending ||
+        curatedBadges.length > 0 ||
+        pendingGifts.length > 0 ||
+        asleepNoticeLines.length > 0)
+    ) {
+      scrollMessageListToBottom('smooth');
+    }
+  }, [
+    loadingTimeline,
+    highlightMsgParam,
+    messages.length,
+    sending,
+    curatedBadges.length,
+    pendingGifts.length,
+    asleepNoticeLines.length,
+    scrollMessageListToBottom,
+  ]);
+
+  const handleUploadFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const fileList = Array.from(files);
+      if (fileList.length === 0) return;
+
+      setUploadError(null);
+      setUploadingCount((c) => c + fileList.length);
+
+      for (const file of fileList) {
+        try {
+          const uploaded = await api.uploadImage(file);
+          setPendingAttachments((prev) => [...prev, uploaded]);
+        } catch (err) {
+          const code = err instanceof ApiError ? err.code : 'UPLOAD_FAILED';
+          const message =
+            err instanceof ApiError
+              ? err.message
+              : err instanceof Error
+                ? err.message
+                : '图片上传失败';
+          // Strict zero-silent-drop: show both inline red alert and toast-error
+          setUploadError({ code, message: `${file.name}: ${message}` });
+          pushToast({ type: 'error', code, message: `图片上传失败 (${file.name})：${message}` });
+        } finally {
+          setUploadingCount((c) => Math.max(0, c - 1));
+        }
+      }
+    },
+    [pushToast],
+  );
+
+  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (blockedSameRoom) return;
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragging(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (blockedSameRoom) return;
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (dragDepthRef.current === 0) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragging(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    if (blockedSameRoom) return;
+    if (e.dataTransfer?.files?.length) {
+      const dropped = Array.from(e.dataTransfer.files);
+      void compressImageFilesForUpload(dropped).then((compressed) => {
+        if (compressed.length > 0) {
+          void handleUploadFiles(compressed);
+        }
+      });
+    }
+  };
+
+  const handleRegisterRow = useCallback((msgId: number, el: HTMLDivElement | null) => {
+    if (el) {
+      msgRowRefs.current.set(msgId, el);
+    } else {
+      msgRowRefs.current.delete(msgId);
+    }
+  }, []);
+
+  const handleLoadOlderHistory = useCallback(async (): Promise<{
+    loadedCount: number;
+    hasMore: boolean;
+    merged: TimelineMessage[];
+  }> => {
+    const targetRoomKey = activeRoomKeyRef.current;
+    if (loadingOlderRef.current || !hasMoreHistoryRef.current) {
+      return { loadedCount: 0, hasMore: hasMoreHistoryRef.current, merged: messagesRef.current };
+    }
+    const persistedSeqs = messagesRef.current
+      .filter((m) => m.id > 0 && m.seq > 0)
+      .map((m) => m.seq);
+    if (persistedSeqs.length === 0) {
+      setHasMoreHistory(false);
+      hasMoreHistoryRef.current = false;
+      return { loadedCount: 0, hasMore: false, merged: messagesRef.current };
+    }
+    const minSeq = Math.min(...persistedSeqs);
+    const container = messageListRef.current;
+    const prevScrollHeight = container?.scrollHeight ?? 0;
+    const prevScrollTop = container?.scrollTop ?? 0;
+
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    try {
+      const olderList = await api.getTimeline({
+        room_key: targetRoomKey,
+        channel: modeRef.current,
+        character_id: modeRef.current === 'phone' && !isGroup ? target : undefined,
+        before_seq: minSeq,
+        limit: TIMELINE_PAGE_SIZE,
+      });
+      if (activeRoomKeyRef.current !== targetRoomKey) {
+        return { loadedCount: 0, hasMore: false, merged: messagesRef.current };
+      }
+
+      const nextHasMore = olderList.length >= TIMELINE_PAGE_SIZE;
+      hasMoreHistoryRef.current = nextHasMore;
+      setHasMoreHistory(nextHasMore);
+
+      const nextMerged = mergeTimelineById(messagesRef.current, olderList, {
+        preserveLocalAudio: true,
+        bookmarkedIds: bookmarkedIdsSetRef.current,
+      });
+      messagesRef.current = nextMerged;
+      setMessages(nextMerged);
+
+      if (container && olderList.length > 0) {
+        window.requestAnimationFrame(() => {
+          const delta = container.scrollHeight - prevScrollHeight;
+          if (delta > 0) {
+            container.scrollTop = prevScrollTop + delta;
+          }
+        });
+      }
+      return { loadedCount: olderList.length, hasMore: nextHasMore, merged: nextMerged };
+    } catch (err) {
+      pushApiError(err, '加载更早消息失败');
+      return { loadedCount: 0, hasMore: hasMoreHistoryRef.current, merged: messagesRef.current };
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlder(false);
+    }
+  }, [isGroup, pushApiError, target]);
+
+  const scrollAndHighlightRow = useCallback((targetId: number): boolean => {
+    const container = messageListRef.current;
+    const targetEl = msgRowRefs.current.get(targetId);
+    if (!container || !targetEl) return false;
+
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = targetEl.getBoundingClientRect();
+    const targetOffsetInContainer = targetRect.top - containerRect.top + container.scrollTop;
+    const centeredTop =
+      targetRect.height >= container.clientHeight
+        ? Math.max(0, targetOffsetInContainer - 16)
+        : Math.max(0, targetOffsetInContainer - (container.clientHeight - targetRect.height) / 2);
+    const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    const clampedTop = Math.min(centeredTop, maxScrollTop);
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (typeof container.scrollTo === 'function') {
+      container.scrollTo({
+        top: clampedTop,
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+      });
+    } else {
+      container.scrollTop = clampedTop;
+    }
+
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    setHighlightedMessageId(null);
+    window.requestAnimationFrame(() => {
+      setHighlightedMessageId(targetId);
+    });
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMessageId((cur) => (cur === targetId ? null : cur));
+      highlightTimerRef.current = null;
+    }, 1800);
+    return true;
+  }, []);
+
+  const handleJumpToMessage = useCallback(
+    async (targetId: number) => {
+      if (scrollAndHighlightRow(targetId)) return;
+
+      // Auto-paginate backward up to MAX_JUMP_FETCH_PAGES (4 pages) to locate older referenced/search messages
+      const startRoomKey = activeRoomKeyRef.current;
+      let found = messagesRef.current.some((m) => m.id === targetId);
+      let pagesFetched = 0;
+      while (!found && pagesFetched < MAX_JUMP_FETCH_PAGES && hasMoreHistoryRef.current) {
+        if (activeRoomKeyRef.current !== startRoomKey) return;
+        const { loadedCount, hasMore, merged } = await handleLoadOlderHistory();
+        pagesFetched += 1;
+        found = merged.some((m) => m.id === targetId);
+        if (found || loadedCount === 0 || !hasMore) break;
+      }
+
+      if (activeRoomKeyRef.current !== startRoomKey) return;
+      if (found) {
+        await new Promise<void>((resolve) => {
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => resolve());
+          });
+        });
+        if (activeRoomKeyRef.current === startRoomKey && scrollAndHighlightRow(targetId)) {
+          return;
+        }
+      }
+
+      pushToast({
+        type: 'info',
+        message: hasMoreHistoryRef.current
+          ? '目标消息较早（已自动向前查找 4 页），可继续点击顶部「加载更早消息」'
+          : '原消息较早或已被撤回，不在当前历史窗口内',
+      });
+    },
+    [handleLoadOlderHistory, pushToast, scrollAndHighlightRow],
+  );
+
+  // Auto-jump to ?highlight_msg=<id> (from Gallery / Memoir / Phone Global Search)
+  useEffect(() => {
+    if (loadingTimeline || !highlightMsgParam) return;
+    const key = `${roomKey}:${highlightMsgParam}`;
+    if (handledHighlightKeyRef.current === key) return;
+    handledHighlightKeyRef.current = key;
+    const rafId = window.requestAnimationFrame(() => {
+      void handleJumpToMessage(highlightMsgParam);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [loadingTimeline, highlightMsgParam, roomKey, handleJumpToMessage]);
+
+  const handleToggleBookmark = useCallback(
+    async (msg: TimelineMessage) => {
+      if (msg.id <= 0 || msg._streaming) return;
+      const msgId = msg.id;
+      const currentlyBookmarked = Boolean(bookmarkedIdsSetRef.current.has(msgId) || msg.bookmarked);
+      const nextBookmarked = !currentlyBookmarked;
+
+      setBookmarkBusyByMsgId((prev) => ({ ...prev, [msgId]: true }));
+      if (nextBookmarked) {
+        bookmarkedIdsSetRef.current.add(msgId);
+      } else {
+        bookmarkedIdsSetRef.current.delete(msgId);
+      }
+      setBookmarkedIds((prev) => ({ ...prev, [msgId]: nextBookmarked }));
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, bookmarked: nextBookmarked } : m)),
+      );
+
+      try {
+        if (nextBookmarked) {
+          await api.bookmarkMessage(msgId);
+          pushToast({ type: 'success', message: '已收藏为金句（写入回忆录）' });
+        } else {
+          await api.unbookmarkMessage(msgId);
+          pushToast({ type: 'info', message: '已取消金句收藏' });
+        }
+      } catch (err) {
+        // Revert optimistic update on failure
+        if (currentlyBookmarked) {
+          bookmarkedIdsSetRef.current.add(msgId);
+        } else {
+          bookmarkedIdsSetRef.current.delete(msgId);
+        }
+        setBookmarkedIds((prev) => ({ ...prev, [msgId]: currentlyBookmarked }));
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msgId ? { ...m, bookmarked: currentlyBookmarked } : m)),
+        );
+        pushApiError(err, nextBookmarked ? '收藏金句失败' : '取消收藏失败');
+      } finally {
+        setBookmarkBusyByMsgId((prev) => {
+          const next = { ...prev };
+          delete next[msgId];
+          return next;
+        });
+      }
+    },
+    [pushApiError, pushToast],
+  );
+
+  // Focus search input when opening in-room search bar
+  useEffect(() => {
+    if (searchOpen) {
+      window.requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+      });
+    }
+  }, [searchOpen]);
+
+  const executeRoomSearch = useCallback(
+    async (rawQuery: string) => {
+      const q = rawQuery.trim();
+      if (!q) {
+        setSearchResults([]);
+        setSearchError(null);
+        setSearchSubmitted(false);
+        return;
+      }
+      const targetRoomKey = activeRoomKeyRef.current;
+      setSearchingRoom(true);
+      setSearchError(null);
+      setSearchSubmitted(true);
+      try {
+        const res = await api.searchChatMessages({ q, room_key: targetRoomKey, limit: 30 });
+        if (activeRoomKeyRef.current !== targetRoomKey) return;
+        setSearchResults(res.items);
+      } catch (err) {
+        if (activeRoomKeyRef.current !== targetRoomKey) return;
+        const msg = err instanceof Error ? err.message : '搜索失败，请稍后重试';
+        setSearchError(msg);
+      } finally {
+        if (activeRoomKeyRef.current === targetRoomKey) {
+          setSearchingRoom(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const handleRoomSearchSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    void executeRoomSearch(searchQuery);
+  };
+
+  const handleSearchInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setSearchOpen(false);
+      return;
+    }
+    if (e.key === 'Enter') {
+      if (
+        e.nativeEvent.isComposing ||
+        e.keyCode === 229 ||
+        (searchLastCompEndRef.current !== null &&
+          Math.abs(e.timeStamp - searchLastCompEndRef.current) < 50)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      void executeRoomSearch(searchQuery);
+    }
+  };
+
+  const handleStartReply = useCallback(
+    (msg: TimelineMessage) => {
+      if (msg.id <= 0 || msg._streaming || msg.sender_type === 'system_event') return;
+      const isUser = msg.sender_type === 'user';
+      const senderName = isUser
+        ? systemConfig?.user_persona?.name?.trim() || '我'
+        : charMapRef.current.get(msg.sender_id)?.name ?? msg.sender_id;
+      const attCount = Array.isArray(msg.attachments) ? msg.attachments.length : 0;
+      setReplyTarget({
+        id: msg.id,
+        seq: msg.seq > 0 ? msg.seq : undefined,
+        sender_type: msg.sender_type,
+        sender_id: msg.sender_id,
+        sender_name: senderName,
+        excerpt: makeReplyExcerpt(msg.content),
+        has_attachments: attCount > 0,
+        attachment_count: attCount,
+        recalled: false,
+        created_at: msg.created_at || undefined,
+      });
+      window.requestAnimationFrame(() => {
+        composerInputRef.current?.focus();
+      });
+    },
+    [systemConfig?.user_persona?.name],
+  );
+
+  const handleCancelReply = useCallback(() => {
+    setReplyTarget(null);
+  }, []);
+
+  const handleGotoGuardRoom = useCallback(
+    (targetRoomId: string) => {
+      navigate(`/room/${encodeURIComponent(targetRoomId)}`);
+    },
+    [navigate],
+  );
+
+  const handleRemovePendingAttachment = useCallback((attId: string) => {
+    setPendingAttachments((prev) => prev.filter((p) => p.id !== attId));
+  }, []);
+
+  const handleScrollToBottomClick = useCallback(() => {
+    isNearBottomRef.current = true;
+    setShowScrollBottomBtn(false);
+    scrollMessageListToBottom('smooth');
+  }, [scrollMessageListToBottom]);
+
+  const handleToggleThought = useCallback(
+    (msgId: number) => {
+      const thoughtKey = String(msgId);
+      setExpandedThoughts((prev) => {
+        const currentOpen =
+          thoughtKey in prev ? prev[thoughtKey] : defaultExpandThought;
+        return { ...prev, [thoughtKey]: !currentOpen };
+      });
+    },
+    [defaultExpandThought],
+  );
+
+  const handleInspectPrompt = useCallback(
+    (traceId?: string | null) => {
+      navigate(traceId ? `/prompt?traceId=${encodeURIComponent(traceId)}` : '/prompt');
+    },
+    [navigate],
+  );
+
+  const handleSseEventFactory = (
+    optimisticUserId: number | null,
+    session: ActiveSseSession,
+  ) => {
+    let savedUserMsgId: number | null = optimisticUserId;
+
+    return (evt: SseEvent) => {
+      session.serverAccepted = true;
+      if (session.detached || activeRoomKeyRef.current !== session.roomKey) {
+        // Page navigated away before the first SSE frame arrived: now that the server
+        // has accepted the request and started the decoupled background task, safely
+        // close the client SSE reader without mutating UI or cancelling backend!
+        session.controller.abort();
+        return;
+      }
+
+      const d = evt.data;
+      switch (evt.type) {
+        case 'user_saved': {
+          session.userSaved = true;
+          const savedMsg = d.message as Record<string, unknown> | undefined;
+          const savedId = Number(d.message_id ?? d.id ?? savedMsg?.id ?? 0);
+          const savedSeq = Number(d.seq ?? savedMsg?.seq ?? 0);
+          const savedReplyTo = normalizeMessageReplyTo(d.reply_to ?? savedMsg?.reply_to);
+          const savedReplyToId =
+            parsePositiveInt(d.reply_to_message_id ?? savedMsg?.reply_to_message_id) ??
+            savedReplyTo?.id ??
+            null;
+          if (savedId > 0) {
+            savedUserMsgId = savedId;
+          }
+          if (optimisticUserId !== null && savedId > 0) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === optimisticUserId
+                  ? {
+                      ...m,
+                      id: savedId,
+                      seq: savedSeq || m.seq,
+                      reply_to_message_id: savedReplyToId ?? m.reply_to_message_id ?? null,
+                      reply_to: savedReplyTo ?? m.reply_to ?? null,
+                      _pending: false,
+                    }
+                  : m,
+              ),
+            );
+            setCuratedBadges((prev) =>
+              prev.map((b) =>
+                b.anchor_msg_id === optimisticUserId ? { ...b, anchor_msg_id: savedId } : b,
+              ),
+            );
+          }
+          break;
+        }
+        case 'air_decision': {
+          const targets = Array.isArray(d.targets) ? (d.targets as string[]) : [];
+          if (targets.length > 0) {
+            const names = targets
+              .map((id) => charMapRef.current.get(id)?.name ?? id)
+              .join('、');
+            setAirStatus(`${names} 正在回应…`);
+          } else {
+            setAirStatus(null);
+          }
+          break;
+        }
+        case 'character_start': {
+          const cid =
+            readTrimmedString(d.character_id) ?? visibleCharIdsRef.current[0] ?? 'assistant';
+          const startedAt = readTrimmedString(d.started_at) ?? null;
+          ensureStreamingBubble(cid, { created_at: startedAt });
+          syncTypingAirStatus();
+          break;
+        }
+        case 'thought_delta': {
+          const cid = readTrimmedString(d.character_id);
+          const delta = String(d.delta ?? d.text ?? d.content ?? '');
+          applyStreamDelta(cid, 'thought', delta);
+          break;
+        }
+        case 'content_delta': {
+          const cid = readTrimmedString(d.character_id);
+          const delta = String(d.delta ?? d.text ?? d.content ?? '');
+          applyStreamDelta(cid, 'content', delta);
+          break;
+        }
+        case 'character_done': {
+          const cid = readTrimmedString(d.character_id);
+          const silent = Boolean(d.silent);
+          const persistedId = applyCharacterDone(d, cid, silent);
+          if (persistedId && persistedId > 0) {
+            session.replacementSaved = true;
+          }
+          break;
+        }
+        case 'memory.curated': {
+          const cid = readTrimmedString(d.character_id);
+          const fallbackAnchor =
+            (cid ? finalizedMsgIdByCharRef.current.get(cid) : undefined) ??
+            (cid ? streamingTempIdByCharRef.current.get(cid) : undefined) ??
+            savedUserMsgId;
+          recordMemoryCurated(d, fallbackAnchor);
+          break;
+        }
+        case 'stopped': {
+          applyStreamDone({ stopped: true });
+          if (session.regenerateOriginalMsg && !session.replacementSaved) {
+            const orig = session.regenerateOriginalMsg;
+            session.regenerateOriginalMsg = undefined;
+            setMessages((prev) => restoreMessageInTimeline(prev, orig));
+            pushToast({ type: 'info', message: '已停止重新生成，已为你恢复原消息显示' });
+          }
+          break;
+        }
+        case 'superseded': {
+          applyStreamDone({ superseded: true });
+          break;
+        }
+        case 'defer_asleep': {
+          const item = normalizeAsleepNoticeItem(d, charMapRef.current);
+          setAsleepNotices((prev) => {
+            const idx = prev.findIndex((existing) => existing.key === item.key);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = item;
+              return next;
+            }
+            return [...prev, item];
+          });
+          if (item.characterId && activeStreamingCharsRef.current.has(item.characterId)) {
+            activeStreamingCharsRef.current.delete(item.characterId);
+            syncTypingAirStatus();
+          }
+          break;
+        }
+        case 'error': {
+          const errObj = (d.error as Record<string, unknown> | undefined) ?? d;
+          const cid = readTrimmedString(d.character_id ?? errObj.character_id);
+          const code = String(errObj.code ?? 'CHAT_STREAM_ERROR');
+          const msg = String(errObj.message ?? d.message ?? '模型回复失败');
+          applyStreamError({ cid, code, message: msg });
+          break;
+        }
+        case 'done': {
+          const stopped = Boolean(d.stopped);
+          const superseded = Boolean(d.superseded);
+          applyStreamDone({ stopped, superseded });
+          if (modeRef.current === 'phone' && !stopped && !superseded) {
+            const { maxSeq, maxCharSeq } = getMaxTimelineSeq(messagesRef.current);
+            const hasUnseqCharReply = pendingUnseqPhoneCharReplyRef.current;
+            syncPhoneReadReceipt(activeRoomKeyRef.current, {
+              seq: hasUnseqCharReply ? undefined : maxSeq > 0 ? maxSeq : undefined,
+              maxCharSeq,
+              newCharacterActivity: hasUnseqCharReply,
+              forceWithoutSeq: hasUnseqCharReply,
+            });
+          }
+          if (stopped && session.regenerateOriginalMsg && !session.replacementSaved) {
+            const orig = session.regenerateOriginalMsg;
+            session.regenerateOriginalMsg = undefined;
+            setMessages((prev) => restoreMessageInTimeline(prev, orig));
+            pushToast({ type: 'info', message: '已停止重新生成，已为你恢复原消息显示' });
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    };
+  };
+
+  const handleStopGeneration = useCallback(async () => {
+    const targetRoomKey = activeRoomKeyRef.current;
+    stoppingRef.current = true;
+
+    const session = activeSseSessionRef.current;
+    const origToRestore =
+      session?.regenerateOriginalMsg && !session.replacementSaved
+        ? session.regenerateOriginalMsg
+        : null;
+    if (session) {
+      session.regenerateOriginalMsg = undefined;
+      session.userStopped = true;
+      session.detached = true;
+      activeSseSessionRef.current = null;
+      hasActiveSseRef.current = false;
+      session.controller.abort();
+    }
+
+    // Immediately clean up unpersisted streaming bubbles & reset UI controls,
+    // keeping stoppingRef=true until POST /api/chat/stop settles so stale in-flight WS deltas cannot flicker back.
+    applyStreamDone({ stopped: true, clearSending: true, keepStopping: true });
+    setBusyMsgId(null);
+
+    if (origToRestore) {
+      setMessages((prev) => restoreMessageInTimeline(prev, origToRestore));
+      pushToast({ type: 'info', message: '已停止重新生成，已为你恢复原消息显示' });
+    }
+
+    try {
+      await api.stopChatGeneration(targetRoomKey);
+    } catch (err) {
+      pushApiError(err, '停止生成失败');
+    } finally {
+      if (activeRoomKeyRef.current === targetRoomKey) {
+        stoppingRef.current = false;
+      }
+    }
+  }, [applyStreamDone, pushApiError, pushToast]);
+
+  const handleSendText = useCallback(
+    async (rawContent: string) => {
+      if (blockedSameRoom || sending || uploadingCount > 0) return;
+      if (!rawContent.trim() && pendingAttachments.length === 0) return;
+
+      clearRoomStreamTracking();
+      // Reset any stale paused voice queue so the new turn can autoplay cleanly
+      autoPlayQueueRef.current = [];
+      activeAutoPlayMsgIdRef.current = null;
+      stoppingRef.current = false;
+      isNearBottomRef.current = true;
+      setShowScrollBottomBtn(false);
+      setStreamError(null);
+      setUploadError(null);
+      setAsleepNotices([]);
+      setSending(true);
+
+      const attachmentsToSend = [...pendingAttachments];
+      const replyToSend = replyTarget;
+      const optimisticId = tempIdCounter.current--;
+      const optimisticUserMsg: TimelineMessage = {
+        id: optimisticId,
+        seq: 0,
+        channel: mode,
+        room_key: roomKey,
+        room_id: mode === 'in_person' ? roomId ?? null : null,
+        sender_type: 'user',
+        sender_id: 'user',
+        visible_char_ids: visibleCharIds,
+        content: rawContent,
+        attachments: attachmentsToSend,
+        reply_to_message_id: replyToSend?.id ?? null,
+        reply_to: replyToSend ?? null,
+        created_at: new Date().toISOString(),
+        _pending: true,
+      };
+
+      setMessages((prev) => [...prev, optimisticUserMsg]);
+      setPendingAttachments([]);
+      setReplyTarget(null);
+
+      const controller = new AbortController();
+      const session: ActiveSseSession = {
+        roomKey,
+        controller,
+        detached: false,
+        serverAccepted: false,
+        userStopped: false,
+        userSaved: false,
+      };
+      activeSseSessionRef.current = session;
+      hasActiveSseRef.current = true;
+
+      try {
+        await api.sendChatStream(
+          {
+            channel: mode,
+            room_key: roomKey,
+            room_id: mode === 'in_person' ? roomId ?? null : null,
+            content: rawContent,
+            attachment_ids: attachmentsToSend.map((a) => a.id),
+            visible_char_ids: visibleCharIds,
+            reply_to_message_id: replyToSend?.id ?? null,
+          },
+          handleSseEventFactory(optimisticId, session),
+          controller.signal,
+        );
+      } catch (err) {
+        if (session.detached || session.userStopped || activeRoomKeyRef.current !== session.roomKey) {
+          return;
+        }
+        // Remove unsaved optimistic user message if request failed before user_saved
+        setMessages((prev) => prev.filter((m) => !(m.id === optimisticId && m._pending)));
+        if (!session.userSaved) {
+          composerHandleRef.current?.setText((prev) => (prev ? prev : rawContent));
+          setPendingAttachments(attachmentsToSend);
+          setReplyTarget(replyToSend);
+        }
+        const code = err instanceof ApiError ? err.code : 'SEND_FAILED';
+        const message =
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : '发送消息失败';
+        applyStreamError({ code, message });
+      } finally {
+        if (activeSseSessionRef.current === session) {
+          activeSseSessionRef.current = null;
+          hasActiveSseRef.current = false;
+        }
+        if (!session.detached && activeRoomKeyRef.current === session.roomKey) {
+          applyStreamDone({ clearSending: true });
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      blockedSameRoom,
+      sending,
+      uploadingCount,
+      pendingAttachments,
+      replyTarget,
+      mode,
+      roomKey,
+      roomId,
+      visibleCharIds,
+      clearRoomStreamTracking,
+      applyStreamError,
+      applyStreamDone,
+    ],
+  );
+
+  const handleGenerateMessageImage = useCallback(
+    async (msg: TimelineMessage, requestedMode: GenerateImageRequestMode = 'auto') => {
+      if (msg.id <= 0 || msg._streaming || msg.sender_type === 'system_event') return;
+      if (generatingImageIdsRef.current.has(msg.id)) return;
+
+      const targetRoomKey = activeRoomKeyRef.current;
+      const msgId = msg.id;
+      lastImageFailToastByMsgRef.current.delete(msgId);
+      generatingImageIdsRef.current.add(msgId);
+      setGeneratingImageByMsgId((prev) => ({ ...prev, [msgId]: requestedMode }));
+
+      try {
+        const res = await api.generateMessageImage(msgId, requestedMode);
+        if (activeRoomKeyRef.current !== targetRoomKey) return;
+        if (res.attachment) {
+          appendAttachmentToMessage(msgId, res.attachment);
+        }
+        clearGeneratingImage(msgId);
+      } catch (err) {
+        if (activeRoomKeyRef.current !== targetRoomKey) return;
+        clearGeneratingImage(msgId);
+        const code = err instanceof ApiError ? err.code : 'IMAGE_GEN_FAILED';
+        const rawMessage =
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : '生成图片失败';
+        const message =
+          code === 'ERR_IMAGE_GEN_DISABLED'
+            ? rawMessage || '请先在「设置 → 生图引擎」开启生图引擎开关'
+            : rawMessage;
+        pushImageGenErrorOnce(msgId, { code, message });
+      }
+    },
+    [appendAttachmentToMessage, clearGeneratingImage, pushImageGenErrorOnce],
+  );
+
+  const handleRecall = useCallback(
+    async (msg: TimelineMessage) => {
+      if (msg.id <= 0 || busyMsgId !== null) return;
+      setBusyMsgId(msg.id);
+      try {
+        const res = await api.recallMessage(msg.id, true);
+        if (Array.isArray(res?.recalled_ids) && res.recalled_ids.length > 0) {
+          applyRecalledIdsToRoomState(new Set(res.recalled_ids));
+        } else {
+          applyRecalledIdsToRoomState(new Set([msg.id]));
+          const refreshed = await api.getTimeline({
+            room_key: roomKey,
+            channel: mode,
+            character_id: mode === 'phone' && !isGroup ? target : undefined,
+            limit: TIMELINE_PAGE_SIZE,
+          });
+          setMessages((prev) =>
+            mergeTimelineById(
+              prev.filter((m) => m.id !== msg.id),
+              refreshed,
+              { preserveLocalAudio: true, bookmarkedIds: bookmarkedIdsSetRef.current },
+            ),
+          );
+        }
+        pushToast({ type: 'success', message: '已撤回该轮消息' });
+      } catch (err) {
+        pushApiError(err, '撤回消息失败');
+      } finally {
+        setBusyMsgId(null);
+      }
+    },
+    [applyRecalledIdsToRoomState, busyMsgId, isGroup, mode, pushApiError, pushToast, roomKey, target],
+  );
+
+  const handleRegenerate = useCallback(
+    async (msg: TimelineMessage) => {
+      if (msg.id <= 0 || sending || busyMsgId !== null) return;
+      clearRoomStreamTracking();
+      clearGeneratingImage(msg.id);
+      stoppingRef.current = false;
+      setStreamError(null);
+      setBusyMsgId(msg.id);
+      setSending(true);
+      setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+
+      const controller = new AbortController();
+      const session: ActiveSseSession = {
+        roomKey,
+        controller,
+        detached: false,
+        serverAccepted: false,
+        userStopped: false,
+        userSaved: true,
+        regenerateOriginalMsg: msg,
+        replacementSaved: false,
+      };
+      activeSseSessionRef.current = session;
+      hasActiveSseRef.current = true;
+
+      try {
+        await api.regenerateMessageStream(
+          msg.id,
+          handleSseEventFactory(null, session),
+          controller.signal,
+        );
+      } catch (err) {
+        if (session.detached || session.userStopped || activeRoomKeyRef.current !== session.roomKey) {
+          return;
+        }
+        if (session.regenerateOriginalMsg && !session.replacementSaved) {
+          const orig = session.regenerateOriginalMsg;
+          session.regenerateOriginalMsg = undefined;
+          setMessages((prev) => restoreMessageInTimeline(prev, orig));
+        }
+        const code = err instanceof ApiError ? err.code : 'REGEN_FAILED';
+        const message =
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : '重新生成失败';
+        setStreamError({ code, message });
+        pushToast({ type: 'error', code, message });
+      } finally {
+        if (activeSseSessionRef.current === session) {
+          activeSseSessionRef.current = null;
+          hasActiveSseRef.current = false;
+        }
+        if (!session.detached && activeRoomKeyRef.current === session.roomKey) {
+          if (session.regenerateOriginalMsg && !session.replacementSaved) {
+            const orig = session.regenerateOriginalMsg;
+            session.regenerateOriginalMsg = undefined;
+            setMessages((prev) => restoreMessageInTimeline(prev, orig));
+          }
+          applyStreamDone({ clearSending: true });
+          setBusyMsgId(null);
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      sending,
+      busyMsgId,
+      roomKey,
+      clearRoomStreamTracking,
+      clearGeneratingImage,
+      applyStreamDone,
+      pushToast,
+    ],
+  );
+
+  const handleFollowMovedCharacter = async () => {
+    if (!movedNotice) return;
+    try {
+      await moveUserToRoom(movedNotice.to_room_id);
+      navigate(`/room/${encodeURIComponent(movedNotice.to_room_id)}`);
+    } catch (err) {
+      pushApiError(err, '跟随切换房间失败');
+    }
+  };
+
+  const renderCuratedBadge = (badge: CuratedBadgeItem) => (
+    <div
+      key={badge.mutation_id}
+      data-testid="memory-curated-badge"
+      data-mutation-id={badge.mutation_id}
+      className={`mt-1.5 inline-flex flex-wrap items-center gap-1.5 max-w-[88%] sm:max-w-[78%] px-2.5 py-1 rounded-full border text-[11px] leading-snug transition-colors ${
+        badge.undone
+          ? 'bg-[#F5F1EA] border-[#E6DDD0] text-[#8C7F74]'
+          : 'bg-[#F3F8F4] border-[#D5E6DA] text-[#3F6851]'
+      }`}
+    >
+      {badge.undone ? (
+        <>
+          <Check className="w-3 h-3 shrink-0 opacity-75" />
+          <span>已撤销本次记忆更正</span>
+        </>
+      ) : (
+        <>
+          <Brain className="w-3 h-3 shrink-0 text-[#5E836D]" />
+          <span className="break-words">已更正记忆 · {badge.summary}</span>
+          <button
+            type="button"
+            data-testid="memory-curate-undo-btn"
+            disabled={badge.undoing}
+            onClick={() => void handleUndoMemoryCuration(badge.mutation_id)}
+            className="ml-0.5 px-1.5 py-0.5 rounded-full bg-white/85 hover:bg-white border border-[#C6DEC9] text-[#2F5B43] hover:text-[#B35B3D] disabled:opacity-50 font-medium transition-colors cursor-pointer shrink-0"
+          >
+            {badge.undoing ? '撤销中…' : '撤销'}
+          </button>
+        </>
+      )}
+    </div>
+  );
+
+  const titleText =
+    mode === 'in_person'
+      ? roomMeta
+        ? `${roomMeta.place.name} · ${roomMeta.room.name}`
+        : `房间 (${roomId ?? ''})`
+      : isGroup
+        ? '手机 · 小镇群聊'
+        : `手机 · ${dmChar?.name ?? target ?? '私聊'}`;
+
+  const userDisplayName = systemConfig?.user_persona?.name || '我';
+
+  const activePopoverChar = activePopoverCharId ? charMap.get(activePopoverCharId) ?? null : null;
+  const activePopoverOutfit = activePopoverChar ? getEffectiveOutfit(activePopoverChar) : null;
+
+  const TodIcon = effectiveTod === 'night' ? Moon : effectiveTod === 'dusk' ? Sunset : Sun;
+  const bannerWeatherLabel = townWeather
+    ? townWeather
+    : weatherLoaded
+      ? '天气待设定'
+      : '天气同步中…';
+
+  return (
+    <div
+      className={`chat-room-root flex flex-col flex-1 h-full w-full min-w-0 min-h-0 overflow-hidden bg-[#FAF7F2] relative ${
+        isDragging ? 'ring-2 ring-inset ring-[#C86D4E]' : ''
+      }`}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Crisp Drag-and-Drop Overlay (pointer-events-none + drag-counter prevents child flicker) */}
+      {isDragging && !blockedSameRoom && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-2 z-40 rounded-2xl border-2 border-dashed border-[#C86D4E] bg-[#FFFDFA]/90 backdrop-blur-xs flex flex-col items-center justify-center gap-2 text-[#B35B3D] shadow-lg"
+        >
+          <div className="w-12 h-12 rounded-2xl bg-[#FCEEE8] border border-[#F0D5C8] flex items-center justify-center">
+            <ImagePlus className="w-6 h-6" />
+          </div>
+          <p className="text-sm font-semibold">松开即可添加图片</p>
+          <p className="text-xs text-[#8C7F74]">超大图片会自动等比轻量化压缩后上传</p>
+        </div>
+      )}
+
+      {/* Top Chat Header */}
+      <header
+        className="shrink-0 bg-[#FFFDFA]/95 backdrop-blur border-b border-[#E8E0D5] px-3 sm:px-5 pb-2.5 z-20"
+        style={{ paddingTop: 'max(0.65rem, var(--sat))' }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <button
+              type="button"
+              data-testid="chat-back"
+              onClick={() =>
+                navigate(
+                  mode === 'phone' ? '/phone' : roomMeta ? `/town/${roomMeta.place.id}` : '/town',
+                )
+              }
+              aria-label="返回"
+              className={`p-2 rounded-xl text-[#6E6259] hover:bg-[#FAF7F2] hover:text-[#2C2520] shrink-0 cursor-pointer ${FOCUS_RING}`}
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+
+            {mode === 'phone' && !isGroup && dmChar && (
+              <button
+                type="button"
+                data-outfit-popover-trigger="true"
+                onClick={() => handleToggleOutfitPopover(dmChar.id)}
+                title={`点击查看 ${dmChar.name} 今日穿搭`}
+                className={`shrink-0 cursor-pointer rounded-full ${FOCUS_RING}`}
+              >
+                <StorybookAvatar char={dmChar} size={34} moodWhisper={dmChar.mood_whisper} />
+              </button>
+            )}
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {mode === 'in_person' ? (
+                  <MapPin className="w-4 h-4 text-[#5E836D] shrink-0" />
+                ) : (
+                  <Smartphone className="w-4 h-4 text-[#C86D4E] shrink-0" />
+                )}
+                <h1
+                  data-testid="chat-title"
+                  className="text-sm sm:text-base font-semibold text-[#2C2520] truncate"
+                >
+                  {titleText}
+                </h1>
+              </div>
+
+              {mode === 'phone' && !isGroup && dmChar && (() => {
+                const dmSleep = getSleepBadgeMeta(dmChar.sleep_state);
+                const dmLoc = `${dmChar.place_name || '小镇'}${dmChar.room_name ? ` · ${dmChar.room_name}` : ''}`;
+                const dmMood = dmChar.mood_whisper?.trim() || '';
+                return (
+                  <div
+                    data-testid="chat-header-presence"
+                    className="flex items-center gap-1.5 mt-0.5 text-[11px] text-[#6E6259] min-w-0"
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${dmSleep.dotCls}`}
+                      title={dmSleep.label}
+                    />
+                    <span className="truncate">
+                      {dmLoc}
+                      {dmChar.activity_text ? ` · ${dmChar.activity_text}` : ''}
+                    </span>
+                    {dmMood && (
+                      <span
+                        data-testid="chat-header-mood-whisper"
+                        title={dmMood}
+                        className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#FDF3EC] border border-[#F0D9C8] text-[10px] text-[#9E5238] truncate max-w-[120px] sm:max-w-[200px] shrink-0"
+                      >
+                        {dmMood}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="chat-autoplay-voice-toggle"
+              aria-pressed={autoPlayVoice}
+              onClick={() => setAutoPlayVoice((v) => !v)}
+              title={
+                autoPlayVoice
+                  ? '已开启语音连播：角色语音合成就绪后将依次自动播报'
+                  : '点击开启语音连播：角色连续回复时依次自动播报语音'
+              }
+              className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-xl text-[11px] font-medium border transition-colors cursor-pointer ${FOCUS_RING} ${
+                autoPlayVoice
+                  ? 'bg-[#FCEEE8] border-[#F0D5C8] text-[#B35B3D]'
+                  : 'bg-[#FAF7F2] border-[#E8E0D5] text-[#6E6259] hover:text-[#2C2520]'
+              }`}
+            >
+              <Volume2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden xs:inline sm:inline">连播</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="chat-search-toggle"
+              aria-expanded={searchOpen}
+              aria-label="搜索本房间聊天记录"
+              title="搜索本房间聊天记录"
+              onClick={() => setSearchOpen((v) => !v)}
+              className={`p-2 rounded-xl border transition-colors cursor-pointer ${FOCUS_RING} ${
+                searchOpen
+                  ? 'bg-[#FCEEE8] border-[#F0D5C8] text-[#B35B3D]'
+                  : 'bg-[#FAF7F2] hover:bg-[#FCEEE8] border-[#E8E0D5] text-[#6E6259] hover:text-[#B35B3D]'
+              }`}
+            >
+              <Search className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDefaultExpandThought((v) => !v)}
+              className={`px-2 sm:px-2.5 py-1.5 rounded-xl text-[11px] font-medium border transition-colors cursor-pointer ${FOCUS_RING} ${
+                defaultExpandThought
+                  ? 'bg-[#FCEEE8] border-[#F0D5C8] text-[#B35B3D]'
+                  : 'bg-[#FAF7F2] border-[#E8E0D5] text-[#6E6259]'
+              }`}
+            >
+              {defaultExpandThought ? '内心戏：展开' : '内心戏：折叠'}
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/prompt')}
+              title="前往提示词透视栏"
+              aria-label="前往提示词透视栏"
+              className={`p-2 rounded-xl bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#E8E0D5] text-[#6E6259] hover:text-[#B35B3D] transition-colors cursor-pointer ${FOCUS_RING}`}
+            >
+              <Eye className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Prominent Presence Avatar Capsules for In-Person Rooms & Phone Group */}
+        {(mode === 'in_person' || isGroup) && (
+          <div
+            data-testid="chat-header-presence"
+            className="mt-2 flex flex-wrap items-center gap-1.5 sm:pl-10"
+          >
+            {presentChars.length > 0 ? (
+              presentChars.map((ch) => {
+                const sleepMeta = getSleepBadgeMeta(ch.sleep_state);
+                const incomingWalk =
+                  mode === 'in_person' && ch.room_id !== roomId
+                    ? incomingTransitByCharId.get(ch.id)
+                    : undefined;
+                const incomingSec = incomingWalk
+                  ? computeTransitRemainingSec(
+                      incomingWalk.arrive_at,
+                      walkNowMs,
+                      incomingWalk.duration_ms,
+                    )
+                  : null;
+                const activityHint = incomingWalk
+                  ? `正在走来 · ${incomingSec}s`
+                  : ch.activity_text || (sleepMeta.isAsleep ? '正在休息' : '在房间里');
+                const moodText = ch.mood_whisper?.trim() || '';
+                const isSelected = activePopoverCharId === ch.id;
+                return (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    data-testid={`chat-header-char-pill-${ch.id}`}
+                    data-outfit-popover-trigger="true"
+                    onClick={() => handleToggleOutfitPopover(ch.id)}
+                    title={`${ch.name}（${sleepMeta.label}）· ${activityHint}${moodText ? ` · ${moodText}` : ''} — 点击查看今日穿搭`}
+                    className={`inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full border text-xs transition-colors max-w-full cursor-pointer ${FOCUS_RING} ${
+                      isSelected
+                        ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#2C2520]'
+                        : 'bg-[#FAF7F2] hover:bg-[#F5EFE6] border-[#E6DCD0] text-[#2C2520]'
+                    }`}
+                  >
+                    <StorybookAvatar char={ch} size={22} moodWhisper={ch.mood_whisper} />
+                    <span className="font-semibold text-xs shrink-0">{ch.name}</span>
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${sleepMeta.dotCls}`}
+                      aria-label={sleepMeta.label}
+                    />
+                    <span className="text-[11px] text-[#6E6259] truncate max-w-[115px] sm:max-w-[180px] tabular-nums">
+                      {activityHint}
+                    </span>
+                    {moodText && (
+                      <span
+                        data-testid="chat-header-mood-whisper"
+                        className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#FDF3EC] border border-[#F0D9C8] text-[10px] text-[#9E5238] truncate max-w-[96px] sm:max-w-[150px]"
+                      >
+                        {moodText}
+                      </span>
+                    )}
+                  </button>
+                );
+              })
+            ) : incomingTransits.length > 0 ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FDF6EF] border border-[#F1DDD0] text-[11px] text-[#8E4B2E] max-w-full">
+                <Footprints className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  {incomingTransits.map((t) => t.character_name || '她').join('、')} 正在走过来…
+                </span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] text-[#8C7F74]">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#C2B5A7]" />
+                <span>当面聊 · 房间里目前只有你</span>
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Expandable In-Room Quick Search Bar */}
+        {searchOpen && (
+          <search
+            data-testid="chat-search-bar"
+            aria-label="房内聊天搜索"
+            className="mt-2 pt-2 border-t border-[#EFE8DC] space-y-2"
+          >
+            <form
+              onSubmit={handleRoomSearchSubmit}
+              className="flex items-center gap-1.5 max-w-3xl mx-auto"
+            >
+              <label htmlFor={searchInputId} className="sr-only">
+                搜索当前房间消息关键词
+              </label>
+              <div className="relative flex-1 min-w-0">
+                <Search
+                  className="w-3.5 h-3.5 text-[#9C8F84] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  ref={searchInputRef}
+                  id={searchInputId}
+                  type="search"
+                  data-testid="chat-search-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={handleSearchInputKeyDown}
+                  onCompositionEnd={(e) => {
+                    searchLastCompEndRef.current = e.timeStamp;
+                  }}
+                  placeholder="搜索本房间聊天记录…"
+                  className={`w-full pl-8 pr-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E5DACB] text-base sm:text-xs text-[#2C2520] placeholder:text-[#A3978C] ${FOCUS_RING}`}
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={searchingRoom}
+                className={`px-3 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-55 text-white text-xs font-medium shrink-0 transition-colors cursor-pointer ${FOCUS_RING}`}
+              >
+                {searchingRoom ? '搜索中…' : '搜索'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSearchOpen(false)}
+                aria-label="关闭搜索栏"
+                className={`p-1.5 rounded-xl text-[#8C7F74] hover:text-[#2C2520] hover:bg-[#F5EFE6] shrink-0 cursor-pointer ${FOCUS_RING}`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </form>
+
+            {(searchError || searchSubmitted) && (
+              <div
+                data-testid="chat-search-results"
+                className="max-w-3xl mx-auto rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] max-h-48 overflow-y-auto divide-y divide-[#EFE8DC]"
+              >
+                {searchError ? (
+                  <p className="px-3 py-2 text-xs text-[#9E2F2A]">{searchError}</p>
+                ) : searchingRoom ? (
+                  <div className="px-3 py-2.5 flex items-center gap-2 text-xs text-[#8C7F74]">
+                    <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" />
+                    <span>正在检索对话…</span>
+                  </div>
+                ) : searchResults.length === 0 ? (
+                  <p className="px-3 py-2.5 text-xs text-[#8C7F74]">
+                    未找到包含「{searchQuery.trim()}」的消息
+                  </p>
+                ) : (
+                  searchResults.map((item) => {
+                    const hitSenderName =
+                      item.sender_type === 'user'
+                        ? userDisplayName
+                        : item.sender_name ||
+                          charMap.get(item.sender_id)?.name ||
+                          item.sender_id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setSearchOpen(false);
+                          void handleJumpToMessage(item.id);
+                        }}
+                        className={`w-full text-left px-3 py-2 hover:bg-[#FCEEE8]/70 transition-colors cursor-pointer ${FOCUS_RING}`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-semibold text-[#534A43] truncate">
+                            {hitSenderName}
+                          </span>
+                          <span className="text-[10px] text-[#9C8F84] shrink-0">
+                            {item.created_at
+                              ? new Date(item.created_at).toLocaleString('zh-CN', {
+                                  month: 'numeric',
+                                  day: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })
+                              : ''}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#433A33] line-clamp-2 mt-0.5">
+                          {item.content}
+                        </p>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </search>
+        )}
+      </header>
+
+      {/* 5A Lightweight Collapsible Present Characters & Today's Outfit Bar */}
+      {presentChars.length > 0 && (
+        <div className="shrink-0 relative z-20">
+          <div
+            data-testid="chat-outfit-bar"
+            className="bg-[#FFFDFA]/95 border-b border-[#EFE8DC] px-3 sm:px-5 py-1.5"
+          >
+            {outfitBarExpanded ? (
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <div className="flex items-center gap-2 overflow-x-auto min-w-0 flex-1 py-0.5">
+                  {presentChars.map((ch) => {
+                    const outfit = getEffectiveOutfit(ch);
+                    const outfitLabel = formatOutfitShortLabel(
+                      outfit,
+                      ch.default_routine?.default_outfit,
+                    );
+                    const isLocked = Boolean(outfit?.locked_by_user);
+                    const isOpen = activePopoverCharId === ch.id;
+                    const shortAction = ch.activity_text?.trim() || '';
+
+                    return (
+                      <div
+                        key={ch.id}
+                        className="inline-flex items-center gap-1.5 shrink-0 max-w-full"
+                      >
+                        <StorybookAvatar char={ch} size={20} moodWhisper={ch.mood_whisper} />
+                        <span className="text-[11px] font-semibold text-[#433A33] shrink-0">
+                          {ch.name}
+                        </span>
+                        {shortAction && (
+                          <span className="hidden md:inline text-[11px] text-[#9C8F84] truncate max-w-[105px]">
+                            {shortAction}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          data-testid={`chat-outfit-pill-${ch.id}`}
+                          data-outfit-popover-trigger="true"
+                          aria-expanded={isOpen}
+                          aria-haspopup="dialog"
+                          onClick={() => handleToggleOutfitPopover(ch.id)}
+                          title={`${ch.name}今日穿搭：${outfit?.name || outfit?.description || outfitLabel}`}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors cursor-pointer max-w-[180px] sm:max-w-[230px] ${FOCUS_RING} ${
+                            isOpen
+                              ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#A44E32] ring-1 ring-[#C86D4E]/20'
+                              : 'bg-[#FDF5EF] hover:bg-[#FAE9DE] border-[#F0D9CC] text-[#9E4F34]'
+                          }`}
+                        >
+                          <Shirt className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{outfitLabel}</span>
+                          {isLocked && (
+                            <Lock
+                              className="w-3 h-3 shrink-0 text-[#3F5872]"
+                              aria-label="已锁定今日穿搭"
+                            />
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="chat-outfit-bar-toggle"
+                  aria-expanded={true}
+                  onClick={() => {
+                    setOutfitBarExpanded(false);
+                    setActivePopoverCharId(null);
+                  }}
+                  title="收起在场人物与穿搭条"
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[#8C7F74] hover:text-[#2C2520] hover:bg-[#F5EFE6] shrink-0 transition-colors cursor-pointer ${FOCUS_RING}`}
+                >
+                  <span className="hidden sm:inline">收起</span>
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11px] text-[#8C7F74] min-w-0">
+                  <Shirt className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" />
+                  <span className="truncate">
+                    在场人物与今日穿搭（{presentChars.map((c) => c.name).join('、')}）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="chat-outfit-bar-toggle"
+                  aria-expanded={false}
+                  onClick={() => setOutfitBarExpanded(true)}
+                  title="展开在场人物与穿搭条"
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium text-[#6E6259] hover:text-[#B35B3D] hover:bg-[#F5EFE6] shrink-0 transition-colors cursor-pointer ${FOCUS_RING}`}
+                >
+                  <span>展开穿搭</span>
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 3A Auto-Gift Added Undo Micro-Banner */}
+      {giftUndoBanners.length > 0 && (
+        <div className="shrink-0">
+          {giftUndoBanners.map((banner) => (
+            <div
+              key={banner.id}
+              data-testid="chat-gift-undo-banner"
+              data-item-id={banner.id}
+              role="status"
+              className="px-3 sm:px-5 py-2 bg-[#FFF8F2] border-b border-[#F1DFD2] flex flex-wrap items-center justify-between gap-2 text-xs text-[#4A3B32]"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Gift className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" />
+                <span className="break-words">
+                  已为 <strong className="font-semibold text-[#2C2520]">{banner.character_name}</strong>{' '}
+                  收入新衣：<strong className="font-semibold text-[#B35B3D]">{banner.item_name}</strong>
+                  {banner.worn_now ? '（并已换上）' : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid="chat-gift-undo-btn"
+                  disabled={banner.undoing}
+                  onClick={() => void handleUndoGiftBanner(banner)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-[#FCEEE8] border border-[#E6CFC0] text-[#9E4F34] font-semibold disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  {banner.undoing ? (
+                    <Loader2 className="w-3 h-3 motion-safe:animate-spin" />
+                  ) : (
+                    <Undo2 className="w-3 h-3" />
+                  )}
+                  <span>{banner.undoing ? '撤销中…' : '撤销'}</span>
+                </button>
+                <Link
+                  to={
+                    banner.character_id
+                      ? `/characters?character_id=${encodeURIComponent(banner.character_id)}&section=wardrobe`
+                      : '/characters?section=wardrobe'
+                  }
+                  data-testid="chat-gift-wardrobe-link"
+                  className="inline-flex items-center gap-0.5 px-2.5 py-1 rounded-lg bg-[#EEF4F0] hover:bg-[#DFECE3] border border-[#CFE3D6] text-[#3F6B51] font-medium transition-colors"
+                >
+                  <span>去衣橱</span>
+                  <ArrowUpRight className="w-3 h-3" />
+                </Link>
+                <button
+                  type="button"
+                  data-testid="chat-gift-undo-close"
+                  onClick={() =>
+                    setGiftUndoBanners((prev) => prev.filter((b) => b.id !== banner.id))
+                  }
+                  aria-label="关闭赠衣提示"
+                  className="p-1 text-[#8C7F74] hover:text-[#2C2520] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* 2A Non-blocking character moved / walking notice */}
+      {followBannerActive && movedNotice && (() => {
+          const targetMeta = findRoomMeta(places, movedNotice.to_room_id);
+          const toPlaceLabel = movedNotice.to_place_name || targetMeta?.place.name || '小镇';
+          const toRoomLabel = movedNotice.to_room_name || targetMeta?.room.name || movedNotice.to_room_id;
+          const targetLabel = `${toPlaceLabel} · ${toRoomLabel}`;
+          const walkSec = followNoticeIsWalking
+            ? computeTransitRemainingSec(
+                followNoticeArriveAt,
+                walkNowMs,
+                followNoticeTransit?.duration_ms ?? movedNotice.duration_ms,
+              )
+            : null;
+          return (
+            <div
+              data-testid="chat-follow-banner"
+              role="status"
+              aria-live="polite"
+              className="shrink-0 px-3 sm:px-5 py-2 bg-[#FDF6E9] border-b border-[#EFE0BE] flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2.5 gap-y-1.5 text-xs text-[#8A5D1F]"
+            >
+              <div className="flex items-start sm:items-center gap-1.5 min-w-0 flex-1">
+                {followNoticeIsWalking && (
+                  <Footprints
+                    className="w-3.5 h-3.5 text-[#C86D4E] shrink-0 mt-0.5 sm:mt-0"
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="min-w-0 break-words leading-snug tabular-nums">
+                  {followNoticeIsWalking
+                    ? `${movedNotice.character_name} 正走向 ${targetLabel}（约 ${walkSec} 秒）...`
+                    : `${movedNotice.character_name}刚起身去了 ${targetLabel}${movedNotice.reason ? `（${movedNotice.reason}）` : ''}`}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                <button
+                  type="button"
+                  data-testid="chat-follow-btn"
+                  onClick={() => void handleFollowMovedCharacter()}
+                  className={`px-3 py-1 rounded-lg bg-[#C86D4E] hover:bg-[#B35B3D] text-white font-medium whitespace-nowrap transition-colors cursor-pointer ${FOCUS_RING}`}
+                >
+                  {followNoticeIsWalking ? '瞬移过去等她' : '一起走过去'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMovedNotice(null)}
+                  aria-label="忽略"
+                  className={`p-1 rounded-lg opacity-70 hover:opacity-100 cursor-pointer ${FOCUS_RING}`}
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+      {/* Non-blocking incoming character walking toward current room notice */}
+      {mode === 'in_person' && incomingTransits.length > 0 && (() => {
+          const names = incomingTransits
+            .map((t) => charMap.get(t.character_id)?.name || t.character_name || '她')
+            .join('、');
+          const minSec = Math.min(
+            ...incomingTransits.map((t) =>
+              computeTransitRemainingSec(t.arrive_at, walkNowMs, t.duration_ms),
+            ),
+          );
+          return (
+            <div
+              data-testid="chat-incoming-walk-banner"
+              role="status"
+              aria-live="polite"
+              className="shrink-0 px-3 sm:px-5 py-2 bg-[#FDF6EF] border-b border-[#F1DDD0] flex items-start sm:items-center gap-2 text-xs text-[#7D452B]"
+            >
+              <Footprints
+                className="w-3.5 h-3.5 text-[#C86D4E] shrink-0 mt-0.5 sm:mt-0"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1 break-words leading-snug tabular-nums">
+                {names} 正在走过来（还剩 {minSec} 秒），直接发消息她会立刻推门进来～
+              </span>
+            </div>
+          );
+        })()}
+
+      {/* Real-time non-blocking schedule updated notice */}
+      {scheduleBanner && (() => {
+        const headline = scheduleBanner.summary.startsWith(scheduleBanner.character_name)
+          ? scheduleBanner.summary
+          : `${scheduleBanner.character_name} ${scheduleBanner.summary}`;
+        const scheduleQueryParts: string[] = [];
+        if (scheduleBanner.character_id) {
+          scheduleQueryParts.push(`char=${encodeURIComponent(scheduleBanner.character_id)}`);
+        }
+        if (isValidScheduleDate(scheduleBanner.date)) {
+          scheduleQueryParts.push(`date=${encodeURIComponent(scheduleBanner.date)}`);
+        }
+        const scheduleLinkTo =
+          scheduleQueryParts.length > 0 ? `/schedule?${scheduleQueryParts.join('&')}` : '/schedule';
+        return (
+          <div
+            ref={scheduleBannerElRef}
+            data-testid="chat-schedule-updated-banner"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            onMouseEnter={() => {
+              scheduleBannerHoverRef.current = true;
+              clearScheduleBannerTimers();
+              setScheduleBannerFading(false);
+              setScheduleBannerPaused(true);
+            }}
+            onMouseLeave={() => {
+              scheduleBannerHoverRef.current = false;
+              setScheduleBannerPaused(scheduleBannerFocusRef.current);
+            }}
+            onFocus={() => {
+              scheduleBannerFocusRef.current = true;
+              clearScheduleBannerTimers();
+              setScheduleBannerFading(false);
+              setScheduleBannerPaused(true);
+            }}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                scheduleBannerFocusRef.current = false;
+                setScheduleBannerPaused(scheduleBannerHoverRef.current);
+              }
+            }}
+            className={`shrink-0 px-3 sm:px-5 py-2 bg-[#F2F7F4] border-b border-[#D5E6DA] flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 text-xs text-[#2F523E] motion-safe:transition-opacity motion-safe:duration-300 motion-reduce:transition-none ${
+              scheduleBannerFading ? 'opacity-0' : 'opacity-100'
+            }`}
+          >
+            <div className="flex items-start sm:items-center gap-2 min-w-0 flex-1">
+              <CalendarClock
+                className="w-3.5 h-3.5 text-[#4E7A60] shrink-0 mt-0.5 sm:mt-0"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 break-words leading-snug">
+                <strong className="font-semibold text-[#244332]">日程已更新：</strong>
+                <span>{headline}</span>
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+              <Link
+                to={scheduleLinkTo}
+                data-testid="chat-schedule-updated-link"
+                className={`inline-flex items-center gap-0.5 min-h-6 px-2.5 py-1 rounded-lg bg-white hover:bg-[#E7F2EB] border border-[#C6DEC9] text-[#2F5B43] font-semibold transition-colors whitespace-nowrap ${FOCUS_RING}`}
+              >
+                <span>去日程看</span>
+                <ArrowUpRight className="w-3 h-3 shrink-0" aria-hidden="true" />
+              </Link>
+              <button
+                type="button"
+                data-testid="chat-schedule-updated-close"
+                onClick={handleDismissScheduleBanner}
+                aria-label="关闭日程更新提示"
+                className={`min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-lg text-[#456454] hover:text-[#244332] hover:bg-[#E4EFE8] transition-colors cursor-pointer ${FOCUS_RING}`}
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Compact empty-room info when conversation already has messages (when empty, room-scene-empty-card handles this richly) */}
+      {mode === 'in_person' && presentChars.length === 0 && incomingTransits.length === 0 && messages.length > 0 && (
+        <div className="shrink-0 mx-4 mt-3 px-4 py-3 rounded-2xl bg-white border border-[#E8E0D5] flex flex-wrap items-center justify-between gap-2 text-xs text-[#6E6259]">
+          <span>此刻房间里只有你一个人，可以去手机上联系她，或去看看其他房间。</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => navigate('/phone')}
+              className="px-3 py-1.5 rounded-xl bg-[#FCEEE8] text-[#B35B3D] font-medium cursor-pointer"
+            >
+              打开手机
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/town')}
+              className="px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-[#6E6259] cursor-pointer"
+            >
+              回小镇地图
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Message List + Floating Scroll-to-Bottom Button */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={messageListRef}
+          onScroll={handleMessageListScroll}
+          className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-3 sm:px-6 py-4 space-y-4"
+        >
+          <div className="max-w-3xl mx-auto w-full space-y-4">
+            {!loadingTimeline && messages.length > 0 && hasMoreHistory && (
+              <div className="flex justify-center pb-1">
+                <button
+                  type="button"
+                  data-testid="chat-load-older-btn"
+                  disabled={loadingOlder}
+                  onClick={() => void handleLoadOlderHistory()}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#FFFDFA] hover:bg-[#FCEEE8] border border-[#E6DAC9] hover:border-[#EBC5B3] text-xs font-medium text-[#6E6259] hover:text-[#B35B3D] shadow-xs disabled:opacity-55 transition-colors cursor-pointer ${FOCUS_RING}`}
+                >
+                  {loadingOlder ? (
+                    <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" />
+                  ) : (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  )}
+                  <span>{loadingOlder ? '正在加载更早消息…' : '加载更早消息'}</span>
+                </button>
+              </div>
+            )}
+          {loadingTimeline ? (
+            <div className="py-12 flex items-center justify-center gap-2 text-xs text-[#9C8F84]">
+              <Loader2 className="w-4 h-4 motion-safe:animate-spin text-[#C86D4E]" />
+              <span>正在加载对话记录…</span>
+            </div>
+          ) : messages.length === 0 ? (
+            /* Empty state — NO fake AI opening greeting per spec */
+            <div data-testid="chat-empty-state" className="w-full">
+              {mode === 'in_person' ? (
+                /* Scheme A Storybook Empty-Room Scene Card */
+                <section
+                  data-testid="room-scene-empty-card"
+                  className="rounded-3xl overflow-hidden bg-[#FFFDFA] border border-[#E8E0D5] shadow-[0_6px_24px_rgba(44,37,32,0.06)]"
+                >
+                  {/* Watercolor Room Banner with Soft Badges */}
+                  <div className="relative h-44 sm:h-56 w-full overflow-hidden bg-gradient-to-br from-[#F3E6D6] via-[#FAF3E8] to-[#E6EFE9]">
+                    {showRoomBannerArt && roomBannerUrl ? (
+                      <>
+                        <img
+                          data-testid="room-scene-banner-img"
+                          src={roomBannerUrl}
+                          alt={`${roomMeta?.room.name || '房间'}手绘氛围图`}
+                          className="w-full h-full object-cover object-center"
+                          onError={() =>
+                            setFailedBannerUrls((prev) => ({ ...prev, [roomBannerUrl]: true }))
+                          }
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-b from-[#1E1712]/25 via-[#1E1712]/10 to-[#FFFDFA]" />
+                      </>
+                    ) : (
+                      <>
+                        <div className="absolute -top-12 -right-10 w-48 h-48 rounded-full bg-[#F5D7C4]/45 blur-2xl pointer-events-none" />
+                        <div className="absolute -bottom-10 -left-10 w-44 h-44 rounded-full bg-[#D7E6DC]/50 blur-2xl pointer-events-none" />
+                      </>
+                    )}
+
+                    {/* Top Overlaid Soft Badges */}
+                    <div className="absolute top-3 inset-x-3 sm:inset-x-4 flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FFFDFA]/88 backdrop-blur-xs border border-[#E8E0D5]/80 text-[11px] font-semibold text-[#534A43] shadow-xs">
+                        <MapPin className="w-3 h-3 text-[#5E836D] shrink-0" />
+                        <span>{roomMeta?.place.name || '潮汐小镇'}</span>
+                      </span>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          data-testid="room-scene-tod-badge"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FFFDFA]/88 backdrop-blur-xs border border-[#E8E0D5]/80 text-[11px] font-medium text-[#534A43] shadow-xs"
+                        >
+                          <TodIcon className="w-3 h-3 text-[#C86D4E] shrink-0" />
+                          <span>
+                            {TOD_LABELS[effectiveTod]}
+                            {clockInfo.timeText ? ` · ${clockInfo.timeText}` : ''}
+                          </span>
+                        </span>
+                        <span
+                          data-testid="room-scene-weather-badge"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FFFDFA]/88 backdrop-blur-xs border border-[#E8E0D5]/80 text-[11px] font-medium text-[#3F5872] shadow-xs max-w-[165px]"
+                        >
+                          <CloudSun className="w-3 h-3 text-[#5E836D] shrink-0" />
+                          <span className="truncate">{bannerWeatherLabel}</span>
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Bottom Overlaid Room Name & Description */}
+                    <div className="absolute bottom-0 inset-x-0 px-4 sm:px-5 pb-3 pt-10 bg-gradient-to-t from-[#FFFDFA] via-[#FFFDFA]/88 to-transparent">
+                      <h2 className="text-lg sm:text-xl font-bold text-[#2C2520] tracking-tight truncate">
+                        {roomMeta?.room.name || titleText}
+                      </h2>
+                      {roomMeta?.room.description && (
+                        <p className="text-xs text-[#6E6259] line-clamp-2 mt-0.5 leading-relaxed">
+                          {roomMeta.room.description}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Scene Body: Present Characters OR Empty Room Directory */}
+                  <div className="p-4 sm:p-5 space-y-4">
+                    {presentChars.length > 0 ? (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#6E6259]">
+                            {stationaryPresentChars.length === 0
+                              ? `正在走来 · ${presentChars.length} 位角色`
+                              : incomingChars.length > 0
+                                ? `此刻在房间里 · ${stationaryPresentChars.length} 位（另有 ${incomingChars.length} 位正在走来）`
+                                : `此刻在房间里 · ${presentChars.length} 位角色`}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-[11px] text-[#9C8F84]">
+                            <Clock className="w-3 h-3" />
+                            <span>实时状态与今日穿搭</span>
+                          </span>
+                        </div>
+
+                        <div
+                          className={`grid grid-cols-1 ${
+                            presentChars.length > 1 ? 'sm:grid-cols-2' : ''
+                          } gap-3.5`}
+                        >
+                          {presentChars.map((ch) => {
+                            const sleepMeta = getSleepBadgeMeta(ch.sleep_state);
+                            const outfit = getEffectiveOutfit(ch);
+                            const outfitThumb = resolveWardrobeImageUrl(outfit);
+                            const outfitTitle = outfit?.name?.trim() || '今日穿搭';
+                            const outfitSummary =
+                              outfit?.description?.trim() ||
+                              ch.default_routine?.default_outfit?.trim() ||
+                              '点击下方查看完整穿搭或挑选新衣换上';
+                            const incomingWalk =
+                              ch.room_id !== roomId ? incomingTransitByCharId.get(ch.id) : undefined;
+                            const activityText = incomingWalk
+                              ? `正在走过来（还剩 ${computeTransitRemainingSec(
+                                  incomingWalk.arrive_at,
+                                  walkNowMs,
+                                  incomingWalk.duration_ms,
+                                )} 秒）`
+                              : ch.activity_text?.trim() ||
+                                (sleepMeta.isAsleep ? '正在安安静静地休息' : '正在房间里待着');
+
+                            return (
+                              <div
+                                key={ch.id}
+                                data-testid={`room-scene-char-card-${ch.id}`}
+                                className="rounded-2xl bg-[#FAF7F2]/80 border border-[#EAE0D3] p-3.5 sm:p-4 flex flex-col justify-between gap-3"
+                              >
+                                <div className="space-y-2.5">
+                                  <div className="flex items-start gap-3">
+                                    <StorybookAvatar char={ch} size={54} />
+                                    <div className="min-w-0 flex-1 space-y-1">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="text-base font-bold text-[#2C2520] truncate">
+                                          {ch.name}
+                                        </span>
+                                        <span
+                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold ${sleepMeta.badgeCls}`}
+                                        >
+                                          <span
+                                            className={`w-1.5 h-1.5 rounded-full ${sleepMeta.dotCls}`}
+                                          />
+                                          <span>{sleepMeta.label}</span>
+                                        </span>
+                                      </div>
+
+                                      <div className="rounded-xl bg-[#FFFDFA] border border-[#EFE8DC] px-2.5 py-1.5 text-xs text-[#433A33] leading-relaxed break-words">
+                                        <span className="text-[#9C8F84] mr-1">此刻：</span>
+                                        <span>{activityText}</span>
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {/* Outfit Preview Strip */}
+                                  <div className="flex items-start gap-2.5 rounded-xl bg-[#FFFDFA] border border-[#EFE8DC] p-2.5">
+                                    {outfitThumb ? (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setLightbox({
+                                            src: outfitThumb,
+                                            alt: `${ch.name} · ${outfitTitle}`,
+                                            caption: [outfitTitle, outfit?.description]
+                                              .filter(Boolean)
+                                              .join(' — '),
+                                          })
+                                        }
+                                        aria-label={`查看${ch.name}穿搭参考图`}
+                                        className="w-14 h-14 rounded-xl overflow-hidden border border-[#E8E0D5] bg-[#F5EFE6] shrink-0 cursor-zoom-in"
+                                      >
+                                        <img
+                                          src={outfitThumb}
+                                          alt={outfitTitle}
+                                          className="w-full h-full object-cover"
+                                        />
+                                      </button>
+                                    ) : (
+                                      <div className="w-11 h-11 rounded-xl bg-[#FDF5EF] border border-[#F2DDD0] text-[#C86D4E] flex items-center justify-center shrink-0">
+                                        <Shirt className="w-5 h-5" />
+                                      </div>
+                                    )}
+
+                                    <div className="min-w-0 flex-1 space-y-0.5">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="text-xs font-semibold text-[#2C2520] truncate">
+                                          {outfitTitle}
+                                        </span>
+                                        {outfit?.locked_by_user && (
+                                          <Lock
+                                            className="w-3 h-3 text-[#3F5872] shrink-0"
+                                            aria-label="已锁定今日穿搭"
+                                          />
+                                        )}
+                                      </div>
+                                      <p className="text-[11px] text-[#6E6259] line-clamp-2 leading-relaxed">
+                                        {outfitSummary}
+                                      </p>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2 pt-0.5">
+                                  <button
+                                    type="button"
+                                    data-testid={`room-scene-outfit-btn-${ch.id}`}
+                                    data-outfit-popover-trigger="true"
+                                    onClick={() => handleOpenOutfitPopover(ch.id)}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FCEEE8] hover:bg-[#F6DCD0] border border-[#F0CFC0] text-xs font-semibold text-[#B35B3D] transition-colors cursor-pointer"
+                                  >
+                                    <Shirt className="w-3.5 h-3.5" />
+                                    <span>查看 / 换装</span>
+                                  </button>
+
+                                  {presentChars.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => composerHandleRef.current?.appendMention(ch.name)}
+                                      className={`px-2.5 py-1.5 rounded-xl bg-[#FFFDFA] hover:bg-[#F4EFE6] border border-[#E8E0D5] text-[11px] font-medium text-[#6E6259] hover:text-[#2C2520] transition-colors cursor-pointer ${FOCUS_RING}`}
+                                    >
+                                      @{ch.name}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <p className="text-center text-xs text-[#9C8F84] pt-1">
+                          {stationaryPresentChars.length === 0
+                            ? '直接发消息，她会立刻推门进来和你对话～'
+                            : '由你发出第一句话开启今天的对话，也可以直接发送图片或赠送新衣。'}
+                        </p>
+                      </>
+                    ) : incomingTransits.length > 0 ? (
+                      <div className="rounded-2xl bg-[#FDF6EF] border border-[#F1DDD0] px-4 py-3.5 text-center space-y-1">
+                        <p className="text-sm font-semibold text-[#7D452B]">
+                          {incomingTransits.map((t) => t.character_name || '她').join('、')} 正在走过来
+                        </p>
+                        <p className="text-xs text-[#9A654A] leading-relaxed">
+                          直接发消息，她会立刻推门进来和你对话～
+                        </p>
+                      </div>
+                    ) : (
+                      /* Nobody in this room: gentle message + full town character locator */
+                      <div className="space-y-4">
+                        <div className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] px-4 py-3.5 text-center space-y-1">
+                          <p className="text-sm font-semibold text-[#2C2520]">
+                            房间里现在很安静，暂时没人在这儿
+                          </p>
+                          <p className="text-xs text-[#8C7F74] leading-relaxed">
+                            看看小镇里的大家此刻分别在哪个房间，点一下就能直接走过去找她。
+                          </p>
+                        </div>
+
+                        {enabledChars.length > 0 && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {enabledChars.map((ch) => {
+                              const sleepMeta = getSleepBadgeMeta(ch.sleep_state);
+                              const charRoomMeta = findRoomMeta(places, ch.room_id);
+                              const locPlace =
+                                ch.place_name || charRoomMeta?.place.name || '潮汐小镇';
+                              const locRoom =
+                                ch.room_name || charRoomMeta?.room.name || ch.room_id || '未知房间';
+                              const isMoving = movingToCharId === ch.id;
+
+                              return (
+                                <div
+                                  key={ch.id}
+                                  className="flex items-center justify-between gap-3 p-3 rounded-2xl bg-[#FAF7F2]/80 border border-[#EAE0D3]"
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                    <StorybookAvatar char={ch} size={40} />
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="text-sm font-bold text-[#2C2520] truncate">
+                                          {ch.name}
+                                        </span>
+                                        <span
+                                          className={`w-2 h-2 rounded-full shrink-0 ${sleepMeta.dotCls}`}
+                                          title={sleepMeta.label}
+                                        />
+                                      </div>
+                                      <div className="text-[11px] font-medium text-[#5E836D] truncate">
+                                        {locPlace} · {locRoom}
+                                      </div>
+                                      {ch.activity_text && (
+                                        <div className="text-[11px] text-[#8C7F74] truncate mt-0.5">
+                                          {ch.activity_text}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {ch.room_id && (
+                                    <button
+                                      type="button"
+                                      data-testid={`room-empty-goto-${ch.id}`}
+                                      disabled={movingToCharId !== null}
+                                      onClick={() => void handleGoToCharacter(ch)}
+                                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-55 text-white text-xs font-semibold shrink-0 transition-colors cursor-pointer"
+                                    >
+                                      {isMoving ? (
+                                        <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" />
+                                      ) : (
+                                        <ArrowRight className="w-3.5 h-3.5" />
+                                      )}
+                                      <span>去找她</span>
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => navigate('/phone')}
+                            className="px-3.5 py-1.5 rounded-xl bg-[#FCEEE8] hover:bg-[#F6DCD0] text-[#B35B3D] text-xs font-medium transition-colors cursor-pointer"
+                          >
+                            打开手机联系她
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => navigate('/town')}
+                            className="px-3.5 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#F2EBE0] border border-[#E8E0D5] text-[#6E6259] text-xs font-medium transition-colors cursor-pointer"
+                          >
+                            回小镇地图
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </section>
+              ) : (
+                /* Phone Empty State */
+                <div className="py-16 text-center space-y-2 max-w-sm mx-auto">
+                  <div className="w-11 h-11 rounded-2xl bg-white border border-[#E8E0D5] mx-auto flex items-center justify-center text-[#C86D4E]">
+                    <Sparkles className="w-5 h-5" />
+                  </div>
+                  <p className="text-sm font-medium text-[#2C2520]">还没有手机消息</p>
+                  <p className="text-xs text-[#8C7F74] leading-relaxed">
+                    {blockedSameRoom
+                      ? '她就在你身边，点下方按钮直接去房间面对面聊吧。'
+                      : '由你发出第一句话开启今天的对话，也可以直接发送图片。'}
+                  </p>
+                </div>
+              )}
+            </div>
+          ) : (
+            messages.map((msg, idx) => {
+              const isUser = msg.sender_type === 'user';
+              const senderChar = !isUser ? charMap.get(msg.sender_id) : undefined;
+              const senderName = isUser ? userDisplayName : senderChar?.name ?? msg.sender_id;
+              const thoughtKey = String(msg.id);
+              const isThoughtOpen =
+                thoughtKey in expandedThoughts
+                  ? expandedThoughts[thoughtKey]
+                  : defaultExpandThought;
+              const historyGapLabel =
+                idx > 0
+                  ? computeHistoryGapBetween(messages[idx - 1]?.created_at, msg.created_at)
+                  : null;
+              const msgBadges = badgesByMsgId.get(msg.id) ?? [];
+
+              return (
+                <Fragment key={msg.id}>
+                  {historyGapLabel && (
+                    <div
+                      data-testid="chat-history-divider"
+                      role="separator"
+                      aria-label={`以上为历史消息，距上次已过 ${historyGapLabel}`}
+                      className="flex items-center gap-3 py-1.5 select-none"
+                    >
+                      <span
+                        className="h-px flex-1 bg-gradient-to-r from-transparent via-[#E0D4C4] to-[#D9CBB8]"
+                        aria-hidden="true"
+                      />
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FAF5EC] border border-[#E6DAC9] text-[11px] font-medium text-[#8C7A6B] shadow-[0_1px_3px_rgba(44,37,32,0.03)] whitespace-nowrap">
+                        <Clock className="w-3 h-3 text-[#C86D4E]/80 shrink-0" />
+                        <span>以上为历史消息 · 距上次已过 {historyGapLabel}</span>
+                      </span>
+                      <span
+                        className="h-px flex-1 bg-gradient-to-l from-transparent via-[#E0D4C4] to-[#D9CBB8]"
+                        aria-hidden="true"
+                      />
+                    </div>
+                  )}
+
+                  <ChatMessageBubble
+                    msg={msg}
+                    senderName={senderName}
+                    isThoughtOpen={isThoughtOpen}
+                    onToggleThought={handleToggleThought}
+                    generatingMode={generatingImageByMsgId[msg.id]}
+                    isHighlighted={highlightedMessageId === msg.id}
+                    isBookmarked={Boolean(bookmarkedIds[msg.id] || msg.bookmarked)}
+                    bookmarkBusy={Boolean(bookmarkBusyByMsgId[msg.id])}
+                    audioPlaySignal={audioPlaySignalByMsgId[msg.id] ?? 0}
+                    sending={sending}
+                    busyMsgId={busyMsgId}
+                    onRegisterRow={handleRegisterRow}
+                    onOpenLightbox={setLightbox}
+                    onAudioAssetReady={handleAudioAssetReady}
+                    onAudioEnded={handleAudioEnded}
+                    onToggleBookmark={handleToggleBookmark}
+                    onGenerateImage={handleGenerateMessageImage}
+                    onReply={handleStartReply}
+                    onInspectPrompt={handleInspectPrompt}
+                    onRegenerate={handleRegenerate}
+                    onRecall={handleRecall}
+                    onJumpToMessage={handleJumpToMessage}
+                    curatedBadgesNode={
+                      msgBadges.length > 0
+                        ? msgBadges.map((badge) => renderCuratedBadge(badge))
+                        : undefined
+                    }
+                  />
+                </Fragment>
+              );
+            })
+          )}
+
+          {tailHistoryGapLabel && (
+            <div
+              data-testid="chat-history-tail-divider"
+              role="separator"
+              aria-label={`以上为历史消息，距上次对话已过 ${tailHistoryGapLabel}`}
+              className="flex items-center gap-3 pt-2 pb-1 select-none"
+            >
+              <span
+                className="h-px flex-1 bg-gradient-to-r from-transparent via-[#E6DCCF] to-[#DFD3C3]"
+                aria-hidden="true"
+              />
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FAF7F2]/90 border border-[#EAE0D2] text-[11px] text-[#948375] whitespace-nowrap">
+                <Clock className="w-3 h-3 text-[#B89F8B] shrink-0" />
+                <span>以上为历史消息（距上次对话已过 {tailHistoryGapLabel}）</span>
+              </span>
+              <span
+                className="h-px flex-1 bg-gradient-to-l from-transparent via-[#E6DCCF] to-[#DFD3C3]"
+                aria-hidden="true"
+              />
+            </div>
+          )}
+
+          {orphanBadges.length > 0 && (
+            <div className="flex flex-col items-start">
+              {orphanBadges.map((badge) => renderCuratedBadge(badge))}
+            </div>
+          )}
+
+          {airStatus && (
+            <div className="flex items-center gap-2 text-xs text-[#8C7F74] pl-1">
+              <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" />
+              <span>{airStatus}</span>
+            </div>
+          )}
+
+          {asleepNoticeLines.length > 0 && (
+            <div
+              data-testid="chat-asleep-notice"
+              role="status"
+              className="flex items-center justify-between gap-2.5 px-4 py-2.5 rounded-2xl bg-[#EEF2F7] border border-[#D4DFEC] text-xs text-[#3F536B]"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Moon className="w-4 h-4 text-[#6B84A6] shrink-0" aria-hidden="true" />
+                <div className="min-w-0 space-y-0.5 leading-relaxed">
+                  {asleepNoticeLines.map((line) => (
+                    <p key={line}>{line}</p>
+                  ))}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAsleepNotices([])}
+                aria-label="关闭睡眠提示"
+                className={`min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md opacity-60 hover:opacity-100 shrink-0 cursor-pointer ${FOCUS_RING}`}
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          {/* Scheme B Multi-Character Ambiguous Pending Gift Confirmation Cards */}
+          {pendingGifts.length > 0 && (
+            <div className="space-y-3">
+              {pendingGifts.map((gift) => {
+                const catMeta = getWardrobeCategoryMeta(gift.item.category);
+                const thumbUrl = resolveWardrobeImageUrl(gift);
+                const wearNow = Boolean(pendingWearNowMap[gift.id] ?? gift.wear_immediately);
+                const isBusy = busyPendingGiftId === gift.id;
+                const candidates =
+                  gift.candidate_characters.length > 0
+                    ? gift.candidate_characters
+                    : presentChars.map((c) => ({ id: c.id, name: c.name }));
+
+                return (
+                  <div
+                    key={gift.id}
+                    data-testid="chat-pending-gift-card"
+                    data-pending-id={gift.id}
+                    className="rounded-2xl bg-[#FFFDFA] border border-[#E7CBB8] shadow-[0_4px_16px_rgba(200,109,78,0.08)] p-3.5 sm:p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-[#9E4F34]">
+                        <Gift className="w-4 h-4 text-[#C86D4E] shrink-0" />
+                        <span>待确认赠衣 · 请选择收下这件新衣的角色</span>
+                      </div>
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-semibold ${catMeta.badgeCls}`}
+                      >
+                        {catMeta.label}
+                      </span>
+                    </div>
+
+                    <div className="flex items-start gap-3 min-w-0">
+                      {thumbUrl ? (
+                        <button
+                          type="button"
+                          data-testid={`pending-gift-thumb-${gift.id}`}
+                          onClick={() =>
+                            setLightbox({
+                              src: thumbUrl,
+                              alt: gift.item.name,
+                              caption: [gift.item.name, gift.item.description]
+                                .filter(Boolean)
+                                .join(' — '),
+                            })
+                          }
+                          aria-label={`查看 ${gift.item.name} 参考大图`}
+                          className="relative group w-20 h-20 rounded-xl overflow-hidden border border-[#E8E0D5] bg-[#F5EFE6] shrink-0 cursor-zoom-in shadow-xs"
+                        >
+                          <img
+                            src={thumbUrl}
+                            alt={gift.item.name}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                          />
+                          <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded-md bg-black/55 text-white text-[10px] flex items-center gap-0.5">
+                            <Eye className="w-2.5 h-2.5" />
+                            <span>大图</span>
+                          </span>
+                        </button>
+                      ) : (
+                        <div className="w-16 h-16 rounded-xl bg-[#FDF5EF] border border-[#F2DDD0] text-[#C86D4E] flex items-center justify-center shrink-0">
+                          <Shirt className="w-6 h-6" />
+                        </div>
+                      )}
+
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <div className="text-sm font-bold text-[#2C2520] break-words">
+                          {gift.item.name}
+                        </div>
+                        <p className="text-xs text-[#4A4038] leading-relaxed whitespace-pre-wrap break-words">
+                          {gift.item.description || '识别到一套新服饰，确认后将自动收录至对应角色衣橱。'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F2E6DA]">
+                      <label className="inline-flex items-center gap-2 text-xs text-[#433A33] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          data-testid={`pending-gift-wear-now-${gift.id}`}
+                          checked={wearNow}
+                          disabled={isBusy}
+                          onChange={(e) =>
+                            setPendingWearNowMap((prev) => ({
+                              ...prev,
+                              [gift.id]: e.target.checked,
+                            }))
+                          }
+                          className="w-4 h-4 accent-[#C86D4E] rounded cursor-pointer"
+                        />
+                        <span>同时立即换上</span>
+                      </label>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {candidates.map((cand) => (
+                          <button
+                            key={cand.id}
+                            type="button"
+                            data-testid={`pending-gift-claim-${cand.id}`}
+                            disabled={busyPendingGiftId !== null}
+                            onClick={() =>
+                              void handleClaimPendingGift(gift, [cand.id], [cand.name])
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#FCEEE8] hover:bg-[#F5D9CB] border border-[#EBC4B2] text-[#A44D31] text-xs font-semibold disabled:opacity-50 transition-colors cursor-pointer"
+                          >
+                            {isBusy && <Loader2 className="w-3 h-3 motion-safe:animate-spin" />}
+                            <span>收入 {cand.name}</span>
+                          </button>
+                        ))}
+
+                        {candidates.length >= 2 && (
+                          <button
+                            type="button"
+                            data-testid="pending-gift-claim-all"
+                            disabled={busyPendingGiftId !== null}
+                            onClick={() =>
+                              void handleClaimPendingGift(
+                                gift,
+                                candidates.map((c) => c.id),
+                                candidates.map((c) => c.name),
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-semibold disabled:opacity-50 transition-colors cursor-pointer"
+                          >
+                            {isBusy && <Loader2 className="w-3 h-3 motion-safe:animate-spin" />}
+                            <span>{candidates.length === 2 ? '两人都收' : '都收下'}</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          data-testid="pending-gift-dismiss"
+                          disabled={busyPendingGiftId !== null}
+                          onClick={() => void handleDismissPendingGift(gift)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#EFE8DC] border border-[#E2D8CA] text-[#6E6259] text-xs font-medium disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          <span>忽略</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          </div>
+        </div>
+
+        {showScrollBottomBtn && !loadingTimeline && messages.length > 0 && (
+          <button
+            type="button"
+            data-testid="chat-scroll-bottom-btn"
+            onClick={handleScrollToBottomClick}
+            className={`absolute right-4 sm:right-6 bottom-3 z-20 inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#FFFDFA]/95 hover:bg-[#FCEEE8] border border-[#E6D6C7] text-xs font-semibold text-[#B35B3D] shadow-[0_6px_18px_rgba(44,37,32,0.14)] backdrop-blur-xs transition-colors cursor-pointer ${FOCUS_RING}`}
+          >
+            <ArrowDown className="w-3.5 h-3.5" />
+            <span>回到最新</span>
+          </button>
+        )}
+      </div>
+
+      {/* Inline Upload / Stream Error Alert */}
+      {(uploadError || streamError) && (
+        <div className="shrink-0 px-3 sm:px-6 pb-2">
+          <div className="max-w-3xl mx-auto space-y-2">
+            {uploadError && (
+              <div
+                data-testid="chat-upload-error"
+                role="alert"
+                className="flex items-start justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-[#FDF0EF] border border-[#F3C4C1] text-xs text-[#9E2F2A]"
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="break-words">
+                    <strong className="font-mono mr-1">[{uploadError.code}]</strong>
+                    {uploadError.message}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setUploadError(null)}
+                  className="p-0.5 shrink-0 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {streamError && (
+              <div
+                data-testid="chat-stream-error"
+                role="alert"
+                className="flex items-start justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-[#FDF0EF] border border-[#F3C4C1] text-xs text-[#9E2F2A]"
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="break-words">
+                    <strong className="font-mono mr-1">[{streamError.code}]</strong>
+                    {streamError.message}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStreamError(null)}
+                  className="p-0.5 shrink-0 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Composer OR Same-Room Phone Guard */}
+      <footer
+        className="shrink-0 bg-white border-t border-[#E8E0D5] px-3 sm:px-6 pt-3"
+        style={{ paddingBottom: 'max(0.75rem, var(--sab))' }}
+      >
+        <div className="max-w-3xl mx-auto w-full">
+          <ChatComposer
+            key={roomKey}
+            mode={mode}
+            isGroup={isGroup}
+            dmCharName={dmChar?.name}
+            dmCharRoomName={dmChar?.room_name}
+            blockedSameRoom={blockedSameRoom}
+            guardTargetRoomId={guardTargetRoomId}
+            onGotoGuardRoom={handleGotoGuardRoom}
+            replyTarget={replyTarget}
+            onCancelReply={handleCancelReply}
+            pendingAttachments={pendingAttachments}
+            onRemovePendingAttachment={handleRemovePendingAttachment}
+            onPreviewAttachment={setLightbox}
+            uploadingCount={uploadingCount}
+            sending={sending}
+            onUploadFiles={handleUploadFiles}
+            onSendText={handleSendText}
+            onStop={handleStopGeneration}
+            fileInputRef={fileInputRef}
+            textareaRef={composerInputRef}
+            composerHandleRef={composerHandleRef}
+          />
+        </div>
+      </footer>
+
+      {/* Shared Native <dialog> Outfit Quick Popover */}
+      <OutfitQuickPopover
+        open={Boolean(activePopoverChar)}
+        onClose={() => setActivePopoverCharId(null)}
+        character={activePopoverChar}
+        outfit={activePopoverOutfit}
+        items={activePopoverChar ? wardrobeItemsByChar[activePopoverChar.id] ?? [] : []}
+        loadingItems={Boolean(activePopoverChar && loadingWardrobeCharId === activePopoverChar.id)}
+        loadError={wardrobeLoadError}
+        onRetryLoad={
+          activePopoverChar ? () => void loadWardrobeForChar(activePopoverChar.id, false) : undefined
+        }
+        locking={Boolean(activePopoverChar && lockingCharId === activePopoverChar.id)}
+        onToggleLock={() => {
+          if (activePopoverChar) {
+            void handleToggleOutfitLock(activePopoverChar);
+          }
+        }}
+        wearingItemId={wearingItemId}
+        onQuickWear={(item) => {
+          if (activePopoverChar) {
+            void handleQuickWearItem(activePopoverChar, item);
+          }
+        }}
+        onOpenLightbox={setLightbox}
+        testIds={{
+          dialog: 'chat-outfit-popover',
+          thumb: 'chat-outfit-popover-thumb',
+          lockBtn: 'chat-outfit-lock-btn',
+          wearItemPrefix: 'chat-outfit-wear-',
+          openWardrobeLink: 'chat-outfit-open-wardrobe',
+        }}
+      />
+
+      {/* Shared Image Lightbox */}
+      <ImageLightbox
+        src={lightbox?.src ?? null}
+        alt={lightbox?.alt}
+        caption={lightbox?.caption}
+        onClose={() => setLightbox(null)}
+      />
+    </div>
+  );
+}
+

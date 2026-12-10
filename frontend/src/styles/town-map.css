@@ -1,0 +1,1602 @@
+.town-style-a {
+  --t-bg: #edf2ea;
+  --t-paper: #f9faf6;
+  --t-surface: rgba(255, 253, 249, 0.94);
+  --t-surface-solid: #fffdf9;
+  --t-ink: #24302b;
+  --t-ink-soft: #53635c;
+  --t-line: rgba(36, 48, 43, 0.12);
+  --t-accent: #c85a3a;
+  --t-accent-hover: #ad492c;
+  --t-accent-soft: rgba(200, 90, 58, 0.12);
+  --t-me-badge: #2c6e63;
+  --t-me-soft: rgba(44, 110, 99, 0.13);
+  --t-pill-bg: #f4f7f2;
+  --t-pill-ink: #24302b;
+  --t-pill-border: rgba(36, 48, 43, 0.14);
+  --t-shadow-sm: 0 4px 14px rgba(38, 52, 42, 0.08);
+  --t-shadow-md: 0 12px 28px rgba(38, 52, 42, 0.14);
+  --t-shadow-lg: 0 16px 34px rgba(38, 52, 42, 0.2), 0 0 0 3px var(--t-accent-soft);
+
+  /* Afternoon default SVG palette */
+  --map-sky: #dff0ea;
+  --map-meadow: #dcead5;
+  --map-hill: #cde0c5;
+  --map-hill-2: #bfd6b8;
+  --map-road: #f4eee2;
+  --map-road-edge: #dfd4be;
+  --map-river: #a6d5e0;
+  --map-river-shine: #d3eef5;
+  --map-tree-a: #7ea87b;
+  --map-tree-b: #94bc89;
+  --map-roof-home: #c9684b;
+  --map-roof-cafe: #5f8699;
+  --map-roof-book: #8c6d52;
+  --map-wall: #fdf8ef;
+  --map-win: #b8dce4;
+  --map-win-glow: rgba(255, 224, 145, 0);
+  --map-tint: rgba(255, 250, 238, 0.06);
+  --star-opacity: 0;
+  --lamp-opacity: 0;
+  color: var(--t-ink);
+  transition: background-color 0.35s ease, color 0.35s ease;
+}
+
+.town-style-a[data-tod="morning"] {
+  --t-bg: #e7f0f2;
+  --t-paper: #f7fbfc;
+  --t-surface: rgba(252, 254, 255, 0.94);
+  --t-surface-solid: #fcfeff;
+  --t-ink: #1f3038;
+  --t-ink-soft: #4e6670;
+  --t-line: rgba(31, 48, 56, 0.11);
+  --map-sky: #d6ecf5;
+  --map-meadow: #d8eadc;
+  --map-hill: #c4dfcf;
+  --map-hill-2: #b4d4c5;
+  --map-road: #f6f3ea;
+  --map-road-edge: #dce1dc;
+  --map-river: #9ad1e6;
+  --map-river-shine: #e3f6fc;
+  --map-tree-a: #74a487;
+  --map-tree-b: #8ebaa0;
+  --map-win: #c9e6f0;
+  --map-tint: rgba(255, 240, 200, 0.12);
+  --star-opacity: 0;
+  --lamp-opacity: 0;
+}
+
+.town-style-a[data-tod="dusk"] {
+  --t-bg: #f1e3d8;
+  --t-paper: #fcf5ee;
+  --t-surface: rgba(255, 247, 240, 0.94);
+  --t-surface-solid: #fff7f0;
+  --t-ink: #332420;
+  --t-ink-soft: #6e534a;
+  --t-line: rgba(51, 36, 32, 0.12);
+  --t-accent: #bd4f32;
+  --map-sky: #f6c9a8;
+  --map-meadow: #d9c8aa;
+  --map-hill: #c9b093;
+  --map-hill-2: #b8987e;
+  --map-road: #f0dfd0;
+  --map-road-edge: #d8bba4;
+  --map-river: #c79a9c;
+  --map-river-shine: #fad7b6;
+  --map-tree-a: #7f8761;
+  --map-tree-b: #979469;
+  --map-roof-home: #b9523b;
+  --map-roof-cafe: #5b6d85;
+  --map-roof-book: #7d5b49;
+  --map-wall: #fae9d7;
+  --map-win: #ffd78a;
+  --map-win-glow: rgba(255, 205, 112, 0.55);
+  --map-tint: rgba(235, 132, 74, 0.14);
+  --star-opacity: 0.28;
+  --lamp-opacity: 0.65;
+}
+
+.town-style-a[data-tod="night"] {
+  --t-bg: #121a25;
+  --t-paper: #1b2636;
+  --t-surface: rgba(24, 34, 48, 0.94);
+  --t-surface-solid: #1b2738;
+  --t-ink: #f2f6fb;
+  --t-ink-soft: #c5d4e5;
+  --t-line: rgba(226, 238, 250, 0.2);
+  --t-accent: #e8a355;
+  --t-accent-hover: #d49040;
+  --t-accent-soft: rgba(232, 163, 85, 0.22);
+  --t-me-badge: #86ead5;
+  --t-me-soft: rgba(74, 178, 158, 0.25);
+  --t-pill-bg: #243449;
+  --t-pill-ink: #f4f8fc;
+  --t-pill-border: rgba(214, 230, 248, 0.28);
+  --t-shadow-sm: 0 6px 18px rgba(4, 9, 16, 0.38);
+  --t-shadow-md: 0 16px 36px rgba(4, 9, 16, 0.52);
+  --t-shadow-lg: 0 20px 44px rgba(4, 9, 16, 0.62), 0 0 0 3px var(--t-accent-soft);
+  --map-sky: #162235;
+  --map-meadow: #23333d;
+  --map-hill: #1c2a35;
+  --map-hill-2: #17232e;
+  --map-road: #384452;
+  --map-road-edge: #2c3745;
+  --map-river: #1c3952;
+  --map-river-shine: #4c7291;
+  --map-tree-a: #244042;
+  --map-tree-b: #2e4d4f;
+  --map-roof-home: #6d3d3c;
+  --map-roof-cafe: #354c61;
+  --map-roof-book: #52433d;
+  --map-wall: #2e3b4a;
+  --map-win: #ffd982;
+  --map-win-glow: rgba(255, 212, 118, 0.88);
+  --map-tint: rgba(14, 24, 42, 0.24);
+  --star-opacity: 1;
+  --lamp-opacity: 1;
+}
+
+.town-topbar-pill {
+  background: var(--t-pill-bg);
+  border: 1px solid var(--t-pill-border);
+  color: var(--t-pill-ink);
+  transition: background-color 0.25s ease, border-color 0.25s ease, color 0.25s ease;
+}
+
+.town-style-a[data-tod="night"] .town-topbar-pill {
+  background: #243449;
+  border-color: rgba(214, 230, 248, 0.3);
+  color: #f4f8fc;
+}
+
+.town-style-a[data-tod="night"] .town-topbar-pill option {
+  background-color: #1b2738;
+  color: #f4f8fc;
+}
+
+.town-stage-card {
+  background: var(--t-surface);
+  border: 1px solid var(--t-line);
+  border-radius: 20px;
+  box-shadow: var(--t-shadow-sm);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  transition: background-color 0.35s ease, border-color 0.35s ease;
+}
+
+.town-map-canvas {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  min-height: 440px;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid var(--t-line);
+  background: var(--map-meadow);
+}
+
+.town-art-frame {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+.town-map-svg,
+.town-bg-img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+  object-position: center;
+}
+
+.town-bg-layer {
+  position: absolute;
+  inset: 0;
+  transition: opacity 0.45s ease;
+  will-change: opacity;
+}
+
+.town-art-atmosphere {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: background 0.45s ease;
+  background: linear-gradient(180deg, rgba(255, 251, 238, 0.03), rgba(255, 246, 224, 0.04));
+}
+
+.town-style-a[data-tod="morning"] .town-art-atmosphere {
+  background: linear-gradient(180deg, rgba(208, 239, 255, 0.16), rgba(255, 247, 220, 0.06));
+}
+
+.town-style-a[data-tod="dusk"] .town-art-atmosphere {
+  background: linear-gradient(180deg, rgba(242, 144, 82, 0.20), rgba(188, 92, 68, 0.14));
+}
+
+.town-style-a[data-tod="night"] .town-art-atmosphere {
+  background: linear-gradient(180deg, rgba(16, 28, 52, 0.36), rgba(12, 22, 42, 0.46));
+}
+
+.town-style-a[data-tod="night"] .town-art-atmosphere.has-night-art {
+  background: radial-gradient(ellipse at center, transparent 62%, rgba(8, 14, 26, 0.12) 100%);
+}
+
+.town-tint-overlay {
+  position: absolute;
+  inset: 0;
+  background: var(--map-tint);
+  pointer-events: none;
+  transition: background 0.35s ease;
+}
+
+.town-place-pin {
+  position: absolute;
+  /* Separate coordinate centering from interactive transforms so :hover, :active,
+     and prefers-reduced-motion transform resets can never wipe out centering. */
+  translate: -50% -50%;
+  background: var(--t-surface);
+  backdrop-filter: blur(8px);
+  border: 1.5px solid var(--t-line);
+  border-radius: 15px;
+  padding: 9px 11px;
+  min-width: 168px;
+  max-width: 214px;
+  box-shadow: var(--t-shadow-md);
+  cursor: pointer;
+  text-align: left;
+  color: var(--t-ink);
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.35s ease;
+  z-index: 4;
+  user-select: none;
+}
+
+:where(.town-style-a[data-tod="night"]) .town-place-pin {
+  background: rgba(22, 33, 48, 0.9);
+  border-color: rgba(214, 230, 248, 0.24);
+}
+
+.town-place-pin.has-char {
+  border-color: rgba(200, 90, 58, 0.48);
+}
+
+:where(.town-style-a[data-tod="night"]) .town-place-pin.has-char {
+  border-color: rgba(224, 154, 75, 0.58);
+}
+
+.town-place-pin:hover {
+  transform: scale(1.015);
+  border-color: var(--t-accent);
+  box-shadow: var(--t-shadow-lg);
+  z-index: 6;
+}
+
+.town-place-pin:focus-visible {
+  outline: 2px solid var(--t-accent);
+  outline-offset: 2px;
+  z-index: 7;
+}
+
+.town-place-pin.adjusting {
+  cursor: grab;
+  border-style: dashed;
+  border-color: var(--t-accent);
+  touch-action: none;
+}
+
+.town-place-pin.adjusting:hover {
+  transform: none;
+}
+
+.town-place-pin.adjusting:active {
+  cursor: grabbing;
+  transform: scale(1.03);
+  box-shadow: var(--t-shadow-lg);
+  z-index: 10;
+}
+
+.town-me-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--t-me-soft);
+  color: var(--t-me-badge);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.town-char-pill {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px 4px 4px;
+  border-radius: 999px;
+  background: var(--t-paper);
+  border: 1px solid var(--t-line);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.town-zzz {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  background: #233348;
+  color: #ffd982;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.2;
+  padding: 1px 4px;
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .town-zzz {
+    animation: townFloatZ 2.6s ease-in-out infinite;
+  }
+}
+
+@keyframes townFloatZ {
+  0%, 100% { transform: translateY(0); opacity: 0.85; }
+  50% { transform: translateY(-2.5px); opacity: 1; }
+}
+
+/* L2 Floorplan */
+.town-blueprint-frame {
+  background: var(--t-paper);
+  border: 1.5px solid var(--t-line);
+  border-radius: 18px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.town-public-grid {
+  display: grid;
+  grid-template-columns: 1.45fr 1fr 0.95fr;
+  gap: 12px;
+}
+
+.town-hallway-strip {
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--t-line);
+  background: repeating-linear-gradient(
+    90deg,
+    rgba(160, 130, 96, 0.1) 0,
+    rgba(160, 130, 96, 0.1) 24px,
+    transparent 24px,
+    transparent 48px
+  );
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  color: var(--t-ink-soft);
+  letter-spacing: 0.08em;
+  text-align: center;
+}
+
+.town-bedroom-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.town-two-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.town-room-tile {
+  position: relative;
+  background: var(--t-surface-solid);
+  border: 1.5px solid var(--t-line);
+  border-radius: 16px;
+  padding: 14px;
+  min-height: 168px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+  color: var(--t-ink);
+  transition: border-color 0.2s ease, transform 0.16s ease, box-shadow 0.2s ease;
+  overflow: hidden;
+}
+
+.town-room-tile:hover {
+  border-color: var(--t-accent);
+  transform: translateY(-2px);
+  box-shadow: var(--t-shadow-sm);
+}
+
+.town-room-tile.occupied {
+  border-color: rgba(200, 90, 58, 0.55);
+}
+
+.town-style-a[data-tod="night"] .town-room-tile.occupied {
+  border-color: rgba(224, 154, 75, 0.62);
+}
+
+.town-room-tile.has-bg {
+  padding: 0;
+  gap: 0;
+}
+
+.town-room-art-banner {
+  position: relative;
+  width: 100%;
+  height: 116px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--t-paper);
+}
+
+.town-room-art-banner.is-compact {
+  height: 82px;
+}
+
+.town-room-art-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  display: block;
+  transition: transform 0.35s ease, filter 0.35s ease;
+}
+
+.town-room-tile:hover .town-room-art-img {
+  transform: scale(1.035);
+}
+
+.town-style-a[data-tod="night"] .town-room-art-img {
+  filter: brightness(0.76) saturate(0.88) contrast(1.04);
+}
+
+.town-style-a[data-tod="dusk"] .town-room-art-img {
+  filter: sepia(0.1) saturate(1.06);
+}
+
+.town-room-art-fade {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 0) 48%,
+    var(--t-surface-solid) 100%
+  );
+  pointer-events: none;
+}
+
+.town-room-body {
+  position: relative;
+  z-index: 1;
+  padding: 10px 14px 13px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.town-room-tile.is-here::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  background: var(--t-me-badge);
+  z-index: 3;
+}
+
+.town-room-sketch {
+  position: absolute;
+  right: 12px;
+  bottom: 44px;
+  width: 64px;
+  height: 44px;
+  opacity: 0.13;
+  pointer-events: none;
+  color: var(--t-ink);
+}
+
+/* Smooth walking step bobbing (transform-only; never touches independent `translate`) */
+@keyframes tideWalkBob {
+  0%, 100% {
+    transform: translateY(0) scale(1);
+  }
+  25% {
+    transform: translateY(-3px) rotate(-1.5deg) scale(1.02);
+  }
+  50% {
+    transform: translateY(0.5px) scale(0.99);
+  }
+  75% {
+    transform: translateY(-3px) rotate(1.5deg) scale(1.02);
+  }
+}
+
+/* L1 Town Panoramic Walking Actor */
+.town-walking-actor {
+  position: absolute;
+  translate: -50% -50%;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  z-index: 8;
+  pointer-events: none;
+  user-select: none;
+  will-change: left, top;
+}
+
+.town-walking-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(255, 252, 245, 0.98);
+  box-shadow: 0 0 0 3px var(--t-accent-soft), 0 5px 14px rgba(180, 82, 46, 0.34);
+  animation: tideWalkBob 0.72s ease-in-out infinite;
+}
+
+.town-style-a[data-tod="night"] .town-walking-avatar {
+  background: rgba(250, 242, 226, 0.94);
+  box-shadow: 0 0 0 3.5px rgba(232, 163, 85, 0.36), 0 5px 16px rgba(4, 10, 22, 0.62);
+}
+
+/* Shown inside destination place card in mobile portrait list mode */
+.town-place-incoming {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-radius: 10px;
+  background: var(--t-accent-soft);
+  border: 1px solid rgba(200, 90, 58, 0.3);
+  color: var(--t-accent);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.town-style-a[data-tod="night"] .town-place-incoming {
+  border-color: rgba(232, 163, 85, 0.45);
+}
+
+@media (max-width: 1023px), (orientation: portrait) {
+  .town-public-grid,
+  .town-bedroom-grid,
+  .town-two-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .town-map-canvas {
+    aspect-ratio: auto;
+    min-height: 0;
+    overflow: visible;
+    border: none;
+    background: transparent;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .town-art-frame {
+    position: relative;
+    inset: auto;
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    border-radius: 14px;
+    border: 1px solid var(--t-line);
+    background: var(--map-meadow);
+  }
+
+  .town-pins-layer {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .town-place-pin {
+    position: static;
+    left: auto !important;
+    top: auto !important;
+    translate: none;
+    transform: none;
+    min-width: 0;
+    max-width: none;
+    width: 100%;
+    padding: 11px 13px;
+  }
+
+  .town-place-pin:hover,
+  .town-place-pin.adjusting:hover,
+  .town-place-pin.adjusting:active {
+    transform: none;
+  }
+
+  .town-walking-actor {
+    display: none;
+  }
+
+  .town-place-incoming {
+    display: flex;
+  }
+}
+
+/* L2 Top-Down Interactive Floorplan */
+.floorplan-shell {
+  --fp-svg-bg1: #f7f1e4;
+  --fp-svg-bg2: #efe5d2;
+  --fp-svg-grid: rgba(138, 104, 70, 0.11);
+  --fp-svg-wall: #8c6d4e;
+  --fp-svg-bay: rgba(255, 251, 243, 0.78);
+  --fp-svg-stroke: rgba(146, 112, 78, 0.42);
+  --fp-svg-win: #9ec9d6;
+  --fp-svg-stamp: rgba(116, 86, 58, 0.52);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.floorplan-shell[data-tod="dusk"] {
+  --fp-svg-bg1: #f4e6d6;
+  --fp-svg-bg2: #ead5be;
+  --fp-svg-bay: rgba(255, 248, 238, 0.74);
+  --fp-svg-win: #ffd78a;
+}
+
+.floorplan-shell[data-tod="night"] {
+  --fp-svg-bg1: #1b2636;
+  --fp-svg-bg2: #15202e;
+  --fp-svg-grid: rgba(214, 230, 248, 0.08);
+  --fp-svg-wall: #7f97b4;
+  --fp-svg-bay: rgba(38, 54, 74, 0.72);
+  --fp-svg-stroke: rgba(182, 204, 228, 0.34);
+  --fp-svg-win: #ffd982;
+  --fp-svg-stamp: rgba(214, 230, 248, 0.44);
+}
+
+.floorplan-muted {
+  color: var(--t-ink-soft);
+}
+
+.floorplan-floor-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  max-width: 100%;
+  padding: 5px;
+  border-radius: 16px;
+  background: var(--t-paper);
+  border: 1px solid var(--t-line);
+}
+
+.floorplan-floor-tab {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--t-ink-soft);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.floorplan-floor-tab:hover {
+  color: var(--t-ink);
+  background: var(--t-surface);
+}
+
+.floorplan-floor-tab[aria-selected="true"] {
+  background: var(--t-surface-solid);
+  color: var(--t-ink);
+  border-color: var(--t-accent);
+  box-shadow: var(--t-shadow-sm);
+}
+
+.floorplan-floor-tabs .floorplan-floor-tab[aria-selected="true"]::after {
+  border-block-end-color: var(--t-accent);
+}
+
+.floorplan-tab-me {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #b84a2c;
+  color: #fffdf9;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.floorplan-tab-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--t-accent-soft);
+  color: var(--t-accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.floorplan-canvas {
+  --fp-pad-x: 56px;
+  --fp-pad-y: 38px;
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1.5px solid var(--t-line);
+  background: var(--fp-svg-bg1);
+  box-shadow: var(--t-shadow-sm);
+}
+
+.floorplan-bg-img,
+.floorplan-svg-fallback {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+  object-position: center;
+  transition: filter 0.4s ease;
+}
+
+.floorplan-canvas[data-tod="morning"] .floorplan-bg-img {
+  filter: brightness(1.03) saturate(1.03);
+}
+
+.floorplan-canvas[data-tod="dusk"] .floorplan-bg-img {
+  filter: sepia(0.11) saturate(1.08) brightness(0.95);
+}
+
+.floorplan-canvas[data-tod="night"] .floorplan-bg-img {
+  filter: brightness(0.76) saturate(0.92) contrast(1.05);
+}
+
+.floorplan-atmosphere {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: background 0.4s ease;
+  background: linear-gradient(180deg, rgba(255, 252, 242, 0.03), rgba(255, 246, 224, 0.05));
+}
+
+.floorplan-canvas[data-tod="morning"] .floorplan-atmosphere {
+  background: linear-gradient(180deg, rgba(214, 242, 255, 0.12), rgba(255, 246, 214, 0.06));
+}
+
+.floorplan-canvas[data-tod="dusk"] .floorplan-atmosphere {
+  background: linear-gradient(180deg, rgba(244, 152, 86, 0.14), rgba(188, 92, 62, 0.11));
+}
+
+.floorplan-canvas[data-tod="night"] .floorplan-atmosphere {
+  background: radial-gradient(
+    ellipse at 50% 48%,
+    rgba(255, 206, 128, 0.12) 0%,
+    rgba(18, 30, 50, 0.34) 70%,
+    rgba(10, 18, 34, 0.48) 100%
+  );
+}
+
+.floorplan-adjust-banner {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 20px);
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(24, 20, 18, 0.78);
+  color: #fff8ed;
+  font-size: 11px;
+  font-weight: 500;
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+}
+
+.floorplan-room-pin {
+  position: absolute;
+  /* Decouple coordinate centering from interactive transforms so :hover, :active,
+     and prefers-reduced-motion resets never displace the pin. */
+  translate: -50% -50%;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: min(176px, 44%);
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+  z-index: 4;
+  transition: transform 0.18s ease, filter 0.18s ease;
+}
+
+.floorplan-room-pin:hover {
+  transform: scale(1.05);
+  z-index: 7;
+}
+
+.floorplan-room-pin:focus-visible {
+  outline: 2px solid var(--t-accent);
+  outline-offset: 4px;
+  border-radius: 14px;
+  z-index: 8;
+}
+
+.floorplan-room-pin.is-selected {
+  z-index: 6;
+}
+
+.floorplan-room-pin.adjusting {
+  cursor: grab;
+  touch-action: none;
+}
+
+.floorplan-room-pin.adjusting:hover {
+  transform: none;
+}
+
+.floorplan-room-pin.adjusting:active,
+.floorplan-room-pin.is-dragging {
+  cursor: grabbing;
+  transform: scale(1.04);
+  z-index: 10;
+}
+
+.floorplan-pin-label {
+  display: inline-block;
+  max-width: 100%;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(255, 250, 240, 0.92);
+  backdrop-filter: blur(6px);
+  border: 1.5px solid rgba(132, 96, 64, 0.44);
+  color: #36261c;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 3px 10px rgba(45, 30, 18, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.74);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.25s ease;
+}
+
+.floorplan-canvas[data-tod="night"] .floorplan-pin-label {
+  background: rgba(25, 36, 52, 0.9);
+  border-color: rgba(232, 186, 118, 0.48);
+  color: #fdf4e3;
+  box-shadow: 0 4px 12px rgba(4, 10, 20, 0.52);
+}
+
+.floorplan-room-pin.has-char .floorplan-pin-label {
+  border-color: rgba(200, 90, 58, 0.68);
+}
+
+.floorplan-canvas[data-tod="night"] .floorplan-room-pin.has-char .floorplan-pin-label {
+  border-color: rgba(232, 163, 85, 0.75);
+}
+
+.floorplan-room-pin.is-selected .floorplan-pin-label {
+  border-color: var(--t-accent);
+  box-shadow: 0 0 0 3px var(--t-accent-soft), 0 6px 16px rgba(45, 30, 18, 0.28);
+}
+
+.floorplan-room-pin.adjusting .floorplan-pin-label {
+  border-style: dashed;
+  border-color: var(--t-accent);
+}
+
+.floorplan-coord-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(24, 20, 18, 0.8);
+  color: #fff8ed;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.floorplan-pin-avatars {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.floorplan-avatar-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5px;
+  border-radius: 999px;
+  background: rgba(255, 252, 245, 0.96);
+  box-shadow: 0 3px 9px rgba(32, 22, 14, 0.32);
+}
+
+.floorplan-canvas[data-tod="night"] .floorplan-avatar-slot {
+  background: rgba(244, 238, 226, 0.92);
+  box-shadow: 0 3px 10px rgba(4, 10, 20, 0.56);
+}
+
+.floorplan-me-seal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  background: linear-gradient(145deg, #d86746, #b8492c);
+  color: #fffdf9;
+  border: 2px solid #fffaf2;
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1;
+  box-shadow: 0 3px 9px rgba(138, 46, 22, 0.42);
+  flex-shrink: 0;
+}
+
+.floorplan-selected-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--t-surface-solid);
+  border: 1.5px solid var(--t-line);
+  box-shadow: var(--t-shadow-sm);
+  color: var(--t-ink);
+}
+
+.floorplan-mood-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--t-accent-soft);
+  color: var(--t-accent);
+  font-size: 10.5px;
+  line-height: 1.25;
+  max-width: 200px;
+}
+
+.floorplan-enter-btn {
+  flex: 1 1 auto;
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-radius: 12px;
+  border: 0;
+  background: var(--t-accent);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity 0.18s ease, background-color 0.2s ease;
+}
+
+.floorplan-shell[data-tod="night"] .floorplan-enter-btn {
+  color: #161d26;
+}
+
+.floorplan-enter-btn:hover:not(:disabled) {
+  opacity: 0.94;
+}
+
+.floorplan-enter-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.floorplan-move-btn {
+  flex: 1 1 auto;
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--t-line);
+  background: var(--t-paper);
+  color: var(--t-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.18s ease, opacity 0.18s ease;
+}
+
+.floorplan-move-btn:hover:not(:disabled) {
+  border-color: var(--t-accent);
+}
+
+.floorplan-move-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* L2 Floorplan Walking Actor & Incoming Status */
+.floorplan-tab-count.is-walking {
+  gap: 4px;
+}
+
+.floorplan-tab-walk-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--t-accent);
+  flex-shrink: 0;
+}
+
+.floorplan-walking-actor {
+  position: absolute;
+  translate: -50% -50%;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  z-index: 9;
+  pointer-events: none;
+  user-select: none;
+  will-change: left, top;
+}
+
+.floorplan-walking-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(255, 252, 245, 0.98);
+  box-shadow: 0 0 0 3px var(--t-accent-soft), 0 5px 14px rgba(180, 82, 46, 0.34);
+  animation: tideWalkBob 0.72s ease-in-out infinite;
+}
+
+.floorplan-canvas[data-tod="night"] .floorplan-walking-avatar {
+  background: rgba(250, 242, 226, 0.94);
+  box-shadow: 0 0 0 3.5px rgba(232, 163, 85, 0.36), 0 5px 16px rgba(4, 10, 22, 0.62);
+}
+
+/* Storybook Parchment Character Thought Bubbles (L1 + L2) */
+.thought-bubble {
+  --tb-bg: rgba(255, 251, 243, 0.96);
+  --tb-border: rgba(164, 126, 86, 0.5);
+  --tb-ink: #38291f;
+  --tb-shadow: 0 5px 14px rgba(45, 30, 18, 0.18), 0 1px 2px rgba(45, 30, 18, 0.08);
+  --tb-dot: #c85a3a;
+  --tb-gap: 7px;
+  --tb-tail-offset: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 11px;
+  background: var(--tb-bg);
+  border: 1px solid var(--tb-border);
+  color: var(--tb-ink);
+  box-shadow: var(--tb-shadow);
+  backdrop-filter: blur(6px);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.32;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+  user-select: none;
+  min-width: 0;
+  transition: background-color 0.25s ease, border-color 0.25s ease, color 0.25s ease;
+}
+
+/* 4 Times of Day adaptations — (0,1,0) via :where() so (0,2,0) semantic kinds always win */
+:where(.town-style-a[data-tod="morning"], .floorplan-canvas[data-tod="morning"]) .thought-bubble,
+.thought-bubble:where([data-tod="morning"]) {
+  --tb-bg: rgba(250, 253, 255, 0.96);
+  --tb-border: rgba(102, 146, 166, 0.48);
+  --tb-ink: #1e323c;
+  --tb-shadow: 0 5px 14px rgba(24, 48, 62, 0.15), 0 1px 2px rgba(24, 48, 62, 0.08);
+  --tb-dot: #3a7c8c;
+}
+
+:where(.town-style-a[data-tod="dusk"], .floorplan-canvas[data-tod="dusk"]) .thought-bubble,
+.thought-bubble:where([data-tod="dusk"]) {
+  --tb-bg: rgba(255, 245, 234, 0.96);
+  --tb-border: rgba(196, 114, 72, 0.54);
+  --tb-ink: #3d241c;
+  --tb-shadow: 0 5px 15px rgba(72, 34, 20, 0.2), 0 1px 2px rgba(72, 34, 20, 0.09);
+  --tb-dot: #bd4f32;
+}
+
+:where(.town-style-a[data-tod="night"], .floorplan-canvas[data-tod="night"]) .thought-bubble,
+.thought-bubble:where([data-tod="night"]) {
+  --tb-bg: rgba(24, 35, 52, 0.95);
+  --tb-border: rgba(232, 182, 112, 0.54);
+  --tb-ink: #faf1e0;
+  --tb-shadow: 0 6px 18px rgba(4, 10, 22, 0.54), 0 1px 3px rgba(4, 10, 22, 0.32);
+  --tb-dot: #e8a355;
+}
+
+/* Kind-specific semantic palettes — (0,2,0) cleanly overrides base TOD */
+.thought-bubble.thought-bubble--mood {
+  --tb-bg: rgba(255, 248, 234, 0.97);
+  --tb-border: rgba(212, 134, 62, 0.68);
+  --tb-ink: #5a2e16;
+  --tb-dot: #d67438;
+}
+
+:where(.town-style-a[data-tod="night"], .floorplan-canvas[data-tod="night"]) .thought-bubble.thought-bubble--mood,
+.thought-bubble.thought-bubble--mood:where([data-tod="night"]) {
+  --tb-bg: rgba(44, 34, 26, 0.96);
+  --tb-border: rgba(242, 178, 96, 0.72);
+  --tb-ink: #ffe8c2;
+  --tb-dot: #f2b260;
+}
+
+.thought-bubble.thought-bubble--asleep {
+  --tb-bg: rgba(27, 40, 62, 0.95);
+  --tb-border: rgba(154, 184, 224, 0.58);
+  --tb-ink: #f8e5b0;
+  --tb-shadow: 0 5px 15px rgba(10, 18, 34, 0.36);
+  --tb-dot: #ffd982;
+}
+
+:where(.town-style-a[data-tod="night"], .floorplan-canvas[data-tod="night"]) .thought-bubble.thought-bubble--asleep,
+.thought-bubble.thought-bubble--asleep:where([data-tod="night"]) {
+  --tb-bg: rgba(18, 29, 48, 0.96);
+  --tb-border: rgba(255, 217, 130, 0.56);
+  --tb-ink: #fcebc0;
+}
+
+.thought-bubble.thought-bubble--drowsy {
+  --tb-bg: rgba(246, 242, 250, 0.96);
+  --tb-border: rgba(138, 122, 168, 0.54);
+  --tb-ink: #3c3152;
+  --tb-dot: #8670b0;
+}
+
+:where(.town-style-a[data-tod="night"], .floorplan-canvas[data-tod="night"]) .thought-bubble.thought-bubble--drowsy,
+.thought-bubble.thought-bubble--drowsy:where([data-tod="night"]) {
+  --tb-bg: rgba(34, 34, 56, 0.95);
+  --tb-border: rgba(182, 168, 224, 0.56);
+  --tb-ink: #e8e0fa;
+  --tb-dot: #b6a8e0;
+}
+
+.thought-bubble.thought-bubble--walking {
+  --tb-bg: rgba(240, 251, 247, 0.97);
+  --tb-border: rgba(44, 128, 112, 0.6);
+  --tb-ink: #1a4d44;
+  --tb-dot: #2c8070;
+  font-variant-numeric: tabular-nums;
+}
+
+:where(.town-style-a[data-tod="night"], .floorplan-canvas[data-tod="night"]) .thought-bubble.thought-bubble--walking,
+.thought-bubble.thought-bubble--walking:where([data-tod="night"]) {
+  --tb-bg: rgba(18, 44, 46, 0.96);
+  --tb-border: rgba(114, 214, 194, 0.64);
+  --tb-ink: #d4faf1;
+  --tb-dot: #72d6c2;
+}
+
+/* Floating variant: positioned outside host edge using independent `translate` */
+.thought-bubble--floating {
+  position: absolute;
+  width: max-content;
+  max-width: 156px;
+  z-index: 2;
+}
+
+.town-l1-bubble.thought-bubble--floating {
+  --tb-gap: 8px;
+  --tb-tail-offset: 18px;
+  max-width: 184px;
+}
+
+.town-walking-bubble.thought-bubble--floating,
+.floorplan-walking-bubble.thought-bubble--floating {
+  max-width: 172px;
+}
+
+.thought-bubble--floating.thought-bubble--v-top {
+  bottom: calc(100% + var(--tb-gap));
+  top: auto;
+}
+
+.thought-bubble--floating.thought-bubble--v-bottom {
+  top: calc(100% + var(--tb-gap));
+  bottom: auto;
+}
+
+.thought-bubble--floating.thought-bubble--h-center {
+  left: 50%;
+  right: auto;
+  translate: -50% 0;
+}
+
+.thought-bubble--floating.thought-bubble--h-start {
+  left: 0;
+  right: auto;
+  translate: 0 0;
+}
+
+.thought-bubble--floating.thought-bubble--h-end {
+  right: 0;
+  left: auto;
+  translate: 0 0;
+}
+
+/* Directional pointer triangle (outer border ::before + inner fill ::after) */
+.thought-bubble--floating::before,
+.thought-bubble--floating::after {
+  content: "";
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.thought-bubble--floating.thought-bubble--v-top::before {
+  top: 100%;
+  border-left: 5.5px solid transparent;
+  border-right: 5.5px solid transparent;
+  border-top: 6px solid var(--tb-border);
+}
+
+.thought-bubble--floating.thought-bubble--v-top::after {
+  top: calc(100% - 1px);
+  border-left: 4.5px solid transparent;
+  border-right: 4.5px solid transparent;
+  border-top: 5px solid var(--tb-bg);
+}
+
+.thought-bubble--floating.thought-bubble--v-bottom::before {
+  bottom: 100%;
+  border-left: 5.5px solid transparent;
+  border-right: 5.5px solid transparent;
+  border-bottom: 6px solid var(--tb-border);
+}
+
+.thought-bubble--floating.thought-bubble--v-bottom::after {
+  bottom: calc(100% - 1px);
+  border-left: 4.5px solid transparent;
+  border-right: 4.5px solid transparent;
+  border-bottom: 5px solid var(--tb-bg);
+}
+
+.thought-bubble--floating.thought-bubble--h-center::before,
+.thought-bubble--floating.thought-bubble--h-center::after {
+  left: 50%;
+  right: auto;
+  translate: -50% 0;
+}
+
+.thought-bubble--floating.thought-bubble--h-start::before {
+  left: var(--tb-tail-offset);
+  right: auto;
+  translate: 0 0;
+}
+
+.thought-bubble--floating.thought-bubble--h-start::after {
+  left: calc(var(--tb-tail-offset) + 1px);
+  right: auto;
+  translate: 0 0;
+}
+
+.thought-bubble--floating.thought-bubble--h-end::before {
+  right: var(--tb-tail-offset);
+  left: auto;
+  translate: 0 0;
+}
+
+.thought-bubble--floating.thought-bubble--h-end::after {
+  right: calc(var(--tb-tail-offset) + 1px);
+  left: auto;
+  translate: 0 0;
+}
+
+/* Inline variant: compact in-flow strip inside mobile portrait L1 cards */
+.thought-bubble--inline {
+  position: relative;
+  margin-top: 6px;
+  max-width: 100%;
+  width: fit-content;
+  border-radius: 10px;
+  padding: 3.5px 9px;
+  box-shadow: 0 2px 6px rgba(45, 30, 18, 0.08);
+}
+
+.thought-bubble-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--tb-dot);
+  flex-shrink: 0;
+}
+
+.thought-bubble--asleep .thought-bubble-dot {
+  display: none;
+}
+
+.thought-bubble-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thought-bubble-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  flex-shrink: 0;
+  margin-left: 1px;
+}
+
+.thought-bubble-pip {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.28;
+  transition: opacity 0.2s ease, background-color 0.2s ease;
+}
+
+.thought-bubble-pip.is-active {
+  opacity: 0.92;
+  background: var(--tb-dot);
+}
+
+@keyframes thoughtBubbleTextIn {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .thought-bubble-text {
+    animation: thoughtBubbleTextIn 0.22s ease-out both;
+  }
+}
+
+.floorplan-incoming-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: var(--t-accent-soft);
+  border: 1px solid rgba(200, 90, 58, 0.28);
+  color: var(--t-ink);
+  font-size: 11.5px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.floorplan-shell[data-tod="night"] .floorplan-incoming-bar {
+  border-color: rgba(232, 163, 85, 0.42);
+}
+
+@media (max-width: 1023px), (orientation: portrait) {
+  /* Guarantee L1 card bubbles never float outside stacked cards even before JS matchMedia syncs */
+  .town-place-pin .town-l1-bubble.thought-bubble--floating {
+    position: relative;
+    left: auto;
+    right: auto;
+    top: auto;
+    bottom: auto;
+    translate: none;
+    width: fit-content;
+    max-width: 100%;
+    margin-top: 6px;
+    border-radius: 10px;
+    padding: 3.5px 9px;
+    box-shadow: 0 2px 6px rgba(45, 30, 18, 0.08);
+  }
+
+  .town-place-pin .town-l1-bubble.thought-bubble--floating::before,
+  .town-place-pin .town-l1-bubble.thought-bubble--floating::after {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .town-stage-card {
+    padding: 12px;
+  }
+
+  .floorplan-floor-tab {
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  .floorplan-canvas {
+    --fp-pad-x: 40px;
+    --fp-pad-y: 26px;
+    border-radius: 14px;
+  }
+
+  .floorplan-room-pin {
+    gap: 2px;
+    max-width: min(126px, 46%);
+  }
+
+  .floorplan-pin-label {
+    font-size: 11px;
+    padding: 2px 7px;
+  }
+
+  .floorplan-avatar-slot > span,
+  .floorplan-avatar-slot svg {
+    width: 24px !important;
+    height: 24px !important;
+  }
+
+  .floorplan-walking-avatar > span,
+  .floorplan-walking-avatar svg {
+    width: 26px !important;
+    height: 26px !important;
+  }
+
+  /* 390px narrow screen: only show floating bubble on the selected room pin to keep 342x192px canvas uncluttered */
+  .floorplan-room-pin:not(.is-selected) .floorplan-room-bubble {
+    display: none;
+  }
+
+  .floorplan-room-bubble.thought-bubble--floating {
+    --tb-gap: 5px;
+    --tb-tail-offset: 10px;
+    max-width: 108px;
+    padding: 2px 6px;
+    border-radius: 9px;
+    font-size: 10px;
+    line-height: 1.25;
+    gap: 3.5px;
+  }
+
+  .floorplan-room-bubble .thought-bubble-dot,
+  .floorplan-walking-bubble .thought-bubble-dot {
+    width: 4px;
+    height: 4px;
+  }
+
+  .floorplan-room-bubble .thought-bubble-dots {
+    display: none;
+  }
+
+  .floorplan-walking-bubble.thought-bubble--floating {
+    --tb-gap: 5px;
+    --tb-tail-offset: 10px;
+    max-width: 122px;
+    padding: 2px 6.5px;
+    border-radius: 9px;
+    font-size: 9.5px;
+    line-height: 1.25;
+    gap: 3.5px;
+  }
+
+  .floorplan-me-seal {
+    width: 24px;
+    height: 24px;
+    font-size: 11px;
+    border-width: 1.5px;
+  }
+
+  .floorplan-selected-bar {
+    padding: 12px;
+    gap: 10px;
+  }
+}
+
+@media (forced-colors: active) {
+  .floorplan-floor-tabs .floorplan-floor-tab[aria-selected="true"]::after {
+    border-color: Highlight;
+  }
+
+  .thought-bubble {
+    background: Canvas;
+    color: CanvasText;
+    border-color: CanvasText;
+    forced-color-adjust: auto;
+  }
+
+  .thought-bubble--floating.thought-bubble--v-top::before {
+    border-top-color: CanvasText;
+  }
+
+  .thought-bubble--floating.thought-bubble--v-top::after {
+    border-top-color: Canvas;
+  }
+
+  .thought-bubble--floating.thought-bubble--v-bottom::before {
+    border-bottom-color: CanvasText;
+  }
+
+  .thought-bubble--floating.thought-bubble--v-bottom::after {
+    border-bottom-color: Canvas;
+  }
+}
+
+/* Keep user motion preference last so responsive overrides never re-enable transforms */
+@media (prefers-reduced-motion: reduce) {
+  .town-place-pin,
+  .town-room-tile,
+  .town-room-art-img,
+  .floorplan-room-pin,
+  .floorplan-bg-img {
+    transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.25s ease;
+  }
+
+  .town-place-pin:hover,
+  .town-place-pin:active,
+  .town-place-pin.adjusting:active,
+  .town-room-tile:hover,
+  .town-room-tile:hover .town-room-art-img,
+  .floorplan-room-pin:hover,
+  .floorplan-room-pin:active,
+  .floorplan-room-pin.adjusting:active,
+  .floorplan-room-pin.is-dragging {
+    transform: none;
+  }
+
+  .floorplan-walking-avatar,
+  .town-walking-avatar,
+  .floorplan-tab-walk-dot {
+    animation: none;
+    transform: none;
+  }
+}

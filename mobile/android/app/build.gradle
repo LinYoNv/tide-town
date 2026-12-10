@@ -1,0 +1,183 @@
+apply plugin: 'com.android.application'
+apply plugin: 'kotlin-android'
+
+def versionProps = new Properties()
+def versionPropsFile = file('../version.properties')
+if (versionPropsFile.exists()) {
+    versionPropsFile.withInputStream { stream ->
+        versionProps.load(stream)
+    }
+}
+
+def rawVersionCode = [project.findProperty('rpVersionCode'), versionProps.getProperty('VERSION_CODE'), '11']
+    .collect { it?.toString()?.trim() }
+    .find { it }
+def resolvedVersionCode = rawVersionCode.toInteger()
+if (resolvedVersionCode <= 0) {
+    throw new org.gradle.api.GradleException("Invalid versionCode: ${resolvedVersionCode} (must be > 0)")
+}
+
+def resolvedVersionName = [project.findProperty('rpVersionName'), versionProps.getProperty('VERSION_NAME'), '0.6.11']
+    .collect { it?.toString()?.trim() }
+    .find { it }
+
+def localProps = new Properties()
+def localPropsFile = file('../local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { stream ->
+        localProps.load(stream)
+    }
+}
+
+// Optional build-time cleartext HTTP host allowlist (Android 16 Network Security Config).
+// Precedence: -PrpCleartextHosts > RP_TOWN_CLEARTEXT_HOSTS > mobile/android/local.properties (rp.cleartextHosts)
+def rawCleartextHosts = ''
+if (project.hasProperty('rpCleartextHosts')) {
+    rawCleartextHosts = project.property('rpCleartextHosts')?.toString() ?: ''
+} else if (System.getenv('RP_TOWN_CLEARTEXT_HOSTS')?.trim()) {
+    rawCleartextHosts = System.getenv('RP_TOWN_CLEARTEXT_HOSTS')
+} else if (localProps.getProperty('rp.cleartextHosts')?.trim()) {
+    rawCleartextHosts = localProps.getProperty('rp.cleartextHosts')
+}
+
+def cleartextHostPattern = ~/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/
+def extraCleartextHosts = rawCleartextHosts
+    .split(/[\s,]+/)
+    .collect { it.trim() }
+    .findAll { it }
+    .unique()
+
+extraCleartextHosts.each { host ->
+    if (!(host ==~ cleartextHostPattern) || host.contains('..')) {
+        throw new org.gradle.api.GradleException(
+            "Invalid cleartext host '${host}' in rpCleartextHosts / RP_TOWN_CLEARTEXT_HOSTS / rp.cleartextHosts. " +
+            "Expected a bare hostname or IPv4 address matching ^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\$ without scheme or port."
+        )
+    }
+}
+
+def hasCustomCleartextHosts = !extraCleartextHosts.isEmpty()
+def effectiveCleartextHosts = (['127.0.0.1', 'localhost'] + extraCleartextHosts).unique()
+def generatedNetworkSecurityResDir = layout.buildDirectory.dir('generated/res/rpNetworkSecurity')
+
+android {
+    namespace = "com.rptown.app"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "com.rptown.app"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        manifestPlaceholders = [
+            networkSecurityConfigRes: hasCustomCleartextHosts
+                ? 'network_security_config_local'
+                : 'network_security_config'
+        ]
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+    kotlinOptions {
+        jvmTarget = '21'
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+if (hasCustomCleartextHosts) {
+    def generateLocalNetworkSecurityConfig = tasks.register('generateLocalNetworkSecurityConfig') {
+        group = 'build'
+        description = 'Generates local network_security_config_local.xml with build-time cleartext hosts.'
+        inputs.property('cleartextHosts', effectiveCleartextHosts.join(','))
+        outputs.dir(generatedNetworkSecurityResDir)
+        doLast {
+            def resDir = generatedNetworkSecurityResDir.get().asFile
+            def xmlDir = new File(resDir, 'xml')
+            xmlDir.mkdirs()
+            def outFile = new File(xmlDir, 'network_security_config_local.xml')
+            def lines = [
+                '<?xml version="1.0" encoding="utf-8"?>',
+                '<!-- Auto-generated at build time by generateLocalNetworkSecurityConfig. Do not commit. -->',
+                '<network-security-config>',
+                '    <base-config cleartextTrafficPermitted="false">',
+                '        <trust-anchors>',
+                '            <certificates src="system" />',
+                '        </trust-anchors>',
+                '    </base-config>',
+                '',
+                '    <domain-config cleartextTrafficPermitted="true">',
+            ]
+            effectiveCleartextHosts.each { host ->
+                lines.add("        <domain includeSubdomains=\"false\">${host}</domain>")
+            }
+            lines.addAll([
+                '    </domain-config>',
+                '</network-security-config>',
+            ])
+            outFile.setText(lines.join('\n') + '\n', 'UTF-8')
+        }
+    }
+
+    android.sourceSets.main.res.srcDir(generatedNetworkSecurityResDir.get().asFile)
+
+    tasks.configureEach { task ->
+        if (
+            task.name != 'generateLocalNetworkSecurityConfig' && (
+                task.name == 'preBuild' ||
+                task.name.endsWith('Resources') ||
+                task.name.endsWith('SourceSetPaths') ||
+                task.name.endsWith('Manifest') ||
+                task.name.startsWith('extractDeepLinks') ||
+                task.name.endsWith('LintModel') ||
+                task.name.endsWith('LintReportModel') ||
+                task.name.startsWith('lintAnalyze')
+            )
+        ) {
+            task.dependsOn(generateLocalNetworkSecurityConfig)
+        }
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.core:core:$androidxCoreVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    testImplementation 'org.json:json:20240303'
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}

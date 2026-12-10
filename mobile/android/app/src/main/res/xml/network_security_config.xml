@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 16 (API 36) Network Security Configuration for Tide Town.
+  - Default policy (`base-config`): HTTPS-only (`cleartextTrafficPermitted="false"`) with system
+    trust anchors, ensuring full TLS verification for HTTPS domains and external hosts.
+  - Scoped cleartext fallback (`domain-config`): strictly limited to loopback hosts by default
+    without ever enabling global `usesCleartextTraffic`.
+  - To allow additional cleartext HTTP hosts (e.g., LAN / VPN / self-hosted IP) at build time
+    without modifying tracked files, configure `-PrpCleartextHosts`, `RP_TOWN_CLEARTEXT_HOSTS`,
+    or `rp.cleartextHosts` in `mobile/android/local.properties`.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

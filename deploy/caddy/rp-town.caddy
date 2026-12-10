@@ -1,0 +1,70 @@
+# =============================================================================
+# Tide Town (潮汐小镇) — Standalone Caddy Reverse Proxy Snippet
+# =============================================================================
+# Port mapping (loopback backend & push server behind Caddy):
+#   :8411 -> 127.0.0.1:8410  (rp-town FastAPI backend + SPA static frontend)
+#   :8416 -> 127.0.0.1:8415  (ntfy self-hosted private push server)
+#
+# Architectural & security guarantees:
+#   1. NEVER add HTTP Basic Authentication here: mobile Chrome and Android
+#      WebView fail with ERR_HTTP_RESPONSE_CODE_FAILURE on 401 Basic challenges.
+#      Authentication is handled by the Tide Town login page + 30-day HttpOnly
+#      Cookie (and base64url Bearer token for native APK).
+#   2. flush_interval -1 is enabled on both blocks so SSE streaming replies,
+#      WebSocket frames, and ntfy push streams are forwarded immediately without
+#      proxy buffering.
+#   3. SPA History API fallback (/prompt, /town/home, /phone/char_a) is handled
+#      by FastAPI on 127.0.0.1:8410 (non-/api/* falls back to dist/index.html).
+#   4. Existing host Caddy sites and services MUST NOT be modified or interrupted.
+#
+# Safe integration into host /etc/caddy/Caddyfile (preserves all existing sites):
+#   - Option A (automated): run deploy/scripts/deploy.sh, which merges ONLY a
+#     marked RP-TOWN block into a temp copy of /etc/caddy/Caddyfile, verifies
+#     all content outside the managed block is preserved byte-for-byte, runs
+#     `caddy validate`, backs up the original, and reloads.
+#   - Option B (manual): copy this file to /etc/caddy/conf.d/rp-town.caddy and
+#     append `import /etc/caddy/conf.d/rp-town.caddy` to the END of
+#     /etc/caddy/Caddyfile, then run:
+#       caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+#       systemctl reload caddy
+#
+# Optional HTTPS / TLS upgrade:
+#   When exposing via a custom TLS certificate or domain, uncomment the `tls`
+#   directive inside each block (or replace `:8411` with `https://your.domain:8411`)
+#   and set RP_TOWN_COOKIE_SECURE=1 in /etc/rp-town/rp-town.env.
+# =============================================================================
+
+:8411 {
+	# Optional custom TLS certificate (keep commented for plain HTTP / Tailscale):
+	# tls /etc/caddy/certs/rp-town.crt /etc/caddy/certs/rp-town.key
+
+	encode gzip
+
+	request_body {
+		max_size 20MB
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+	}
+
+	reverse_proxy 127.0.0.1:8410 {
+		# Mandatory for SSE streaming chat and WebSocket real-time events
+		flush_interval -1
+	}
+}
+
+:8416 {
+	# Optional custom TLS certificate:
+	# tls /etc/caddy/certs/rp-town.crt /etc/caddy/certs/rp-town.key
+
+	request_body {
+		max_size 10MB
+	}
+
+	reverse_proxy 127.0.0.1:8415 {
+		# Mandatory for ntfy SSE / WebSocket instant delivery streams
+		flush_interval -1
+	}
+}

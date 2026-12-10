@@ -1,0 +1,2008 @@
+"""Database storage layer for character wardrobes, current outfits, outfit logs, weather, and Plan B pending gifts.
+
+Re-exports all constants, asset/ETag utilities, and 0ms gating pure functions from
+``app.world.wardrobe_assets`` so callers importing from ``app.world.wardrobe_store`` stay 100% compatible.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import secrets
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import aiosqlite
+
+from app.config import AppError, Settings
+from app.db.database import Database, utc_now_iso
+from app.world.wardrobe_assets import (
+    OUTFIT_DESC_MAX_CHARS,
+    OUTFIT_LOG_SOURCES,
+    WARDROBE_ASSET_MAX_BYTES,
+    WARDROBE_CATEGORIES,
+    WARDROBE_ITEM_DESC_MAX_CHARS,
+    WARDROBE_ITEM_SOURCES,
+    WARDROBE_SEASONS,
+    WEATHER_MAX_CHARS,
+    build_wardrobe_asset_url,
+    clone_wardrobe_asset,
+    copy_chat_upload_to_wardrobe,
+    etag_matches,
+    format_http_etag,
+    format_outfit_one_line,
+    gc_wardrobe_asset_if_unreferenced,
+    needs_outfit_processing,
+    needs_photo_lookback,
+    needs_wardrobe_prompt_context,
+    normalize_etag,
+    resolve_wardrobe_asset,
+    save_wardrobe_asset,
+)
+
+logger = logging.getLogger(__name__)
+
+WARDROBE_ITEM_NAME_MAX_CHARS = 64
+WARDROBE_VISUAL_TAGS_MAX_CHARS = 300
+OUTFIT_EXTRA_TEXT_MAX_CHARS = 200
+TOWN_WEATHER_RETENTION_DAYS = 30
+DAILY_OUTFIT_CONFIG_MAX_ENTRIES = 60
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WS_RE = re.compile(r"\s+")
+
+_CATEGORY_ZH: dict[str, str] = {
+    "outdoor": "外出",
+    "homewear": "居家",
+    "sleepwear": "睡衣",
+    "formal": "礼服",
+    "special": "特别",
+    "accessory": "配饰",
+}
+_SEASON_ZH: dict[str, str] = {
+    "spring": "春",
+    "summer": "夏",
+    "autumn": "秋",
+    "winter": "冬",
+}
+
+__all__ = [
+    # Re-exported from wardrobe_assets
+    "WARDROBE_CATEGORIES",
+    "WARDROBE_SEASONS",
+    "WARDROBE_ITEM_SOURCES",
+    "OUTFIT_LOG_SOURCES",
+    "WARDROBE_ASSET_MAX_BYTES",
+    "OUTFIT_DESC_MAX_CHARS",
+    "WARDROBE_ITEM_DESC_MAX_CHARS",
+    "WEATHER_MAX_CHARS",
+    "normalize_etag",
+    "format_http_etag",
+    "etag_matches",
+    "build_wardrobe_asset_url",
+    "save_wardrobe_asset",
+    "copy_chat_upload_to_wardrobe",
+    "clone_wardrobe_asset",
+    "resolve_wardrobe_asset",
+    "gc_wardrobe_asset_if_unreferenced",
+    "format_outfit_one_line",
+    "needs_wardrobe_prompt_context",
+    "needs_outfit_processing",
+    "needs_photo_lookback",
+    # Store helpers & DB operations
+    "parse_current_outfit_json",
+    "list_wardrobe_items",
+    "get_wardrobe_item",
+    "create_wardrobe_item",
+    "batch_create_wardrobe_items",
+    "update_wardrobe_item",
+    "delete_wardrobe_item",
+    "get_current_outfit",
+    "wear_outfit",
+    "set_outfit_lock",
+    "list_outfit_logs",
+    "get_town_weather",
+    "update_town_weather",
+    "create_pending_gift",
+    "list_pending_gifts",
+    "claim_pending_gift",
+    "dismiss_pending_gift",
+    "undo_gift_item",
+    "build_compact_wardrobe_catalog",
+    "build_planner_wardrobe_brief",
+]
+
+
+# ---------------------------------------------------------------------------
+# Internal Parsing, Validation & Config Helpers
+# ---------------------------------------------------------------------------
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(8)}"
+
+
+def _parse_json_list(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _collapse_ws(text: str, max_chars: int) -> str:
+    compact = _WS_RE.sub(" ", text).strip()
+    if max_chars > 0 and len(compact) > max_chars:
+        return compact[: max_chars - 1].rstrip("，、；：,. ") + "…"
+    return compact
+
+
+def _validate_date_str(value: str) -> str:
+    cleaned = value.strip()
+    if not _DATE_RE.fullmatch(cleaned):
+        raise AppError(
+            "ERR_INVALID_DATE",
+            f"非法日期格式：{value}（需 YYYY-MM-DD）",
+            status_code=400,
+            detail={"date": value},
+        )
+    try:
+        date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise AppError(
+            "ERR_INVALID_DATE",
+            f"无效日期：{cleaned}",
+            status_code=400,
+            detail={"date": cleaned},
+        ) from exc
+    return cleaned
+
+
+async def _resolve_local_date(db: Database, local_date: str | None = None) -> str:
+    if isinstance(local_date, str) and local_date.strip():
+        return _validate_date_str(local_date)
+    tz_name = str(await db.get_config("system_timezone", "Asia/Shanghai") or "Asia/Shanghai")
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        logger.warning("Invalid system_timezone=%r; falling back to UTC", tz_name)
+        tz = ZoneInfo("UTC")
+    return datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+
+
+def _validate_character_id(character_id: str) -> str:
+    if not isinstance(character_id, str) or not character_id.strip():
+        raise AppError("ERR_INVALID_INPUT", "character_id 不能为空", status_code=400)
+    return character_id.strip()
+
+
+def _validate_category(category: Any) -> str:
+    if not isinstance(category, str) or category not in WARDROBE_CATEGORIES:
+        raise AppError(
+            "ERR_INVALID_CATEGORY",
+            f"非法服饰分类：{category!r}",
+            status_code=400,
+            detail={"category": category, "allowed": list(WARDROBE_CATEGORIES)},
+        )
+    return category
+
+
+def _validate_item_source(source: Any) -> str:
+    if not isinstance(source, str) or source not in WARDROBE_ITEM_SOURCES:
+        raise AppError(
+            "ERR_INVALID_SOURCE",
+            f"非法衣橱来源：{source!r}",
+            status_code=400,
+            detail={"source": source, "allowed": list(WARDROBE_ITEM_SOURCES)},
+        )
+    return source
+
+
+def _validate_outfit_source(source: Any) -> str:
+    if not isinstance(source, str) or source not in OUTFIT_LOG_SOURCES:
+        raise AppError(
+            "ERR_INVALID_SOURCE",
+            f"非法穿搭来源：{source!r}",
+            status_code=400,
+            detail={"source": source, "allowed": list(OUTFIT_LOG_SOURCES)},
+        )
+    return source
+
+
+def _validate_item_name(name: Any) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise AppError("ERR_INVALID_INPUT", "服饰名称不能为空", status_code=400)
+    cleaned = name.strip()
+    if len(cleaned) > WARDROBE_ITEM_NAME_MAX_CHARS:
+        raise AppError(
+            "ERR_INVALID_INPUT",
+            f"服饰名称不能超过 {WARDROBE_ITEM_NAME_MAX_CHARS} 个字符",
+            status_code=400,
+            detail={"max_chars": WARDROBE_ITEM_NAME_MAX_CHARS, "length": len(cleaned)},
+        )
+    return cleaned
+
+
+def _validate_item_description(description: Any) -> str:
+    """Validate wardrobe item description while preserving verbatim original text (no .strip())."""
+    if not isinstance(description, str) or not description.strip():
+        raise AppError("ERR_INVALID_INPUT", "服饰描述不能为空", status_code=400)
+    if len(description) > WARDROBE_ITEM_DESC_MAX_CHARS:
+        raise AppError(
+            "ERR_INVALID_INPUT",
+            f"服饰描述不能超过 {WARDROBE_ITEM_DESC_MAX_CHARS} 个字符",
+            status_code=400,
+            detail={"max_chars": WARDROBE_ITEM_DESC_MAX_CHARS, "length": len(description)},
+        )
+    return description
+
+
+def _validate_visual_tags(visual_tags: Any) -> str:
+    if visual_tags is None:
+        return ""
+    if not isinstance(visual_tags, str):
+        raise AppError("ERR_INVALID_INPUT", "visual_tags 必须为字符串", status_code=400)
+    if len(visual_tags) > WARDROBE_VISUAL_TAGS_MAX_CHARS:
+        raise AppError(
+            "ERR_INVALID_INPUT",
+            f"visual_tags 不能超过 {WARDROBE_VISUAL_TAGS_MAX_CHARS} 个字符",
+            status_code=400,
+            detail={"max_chars": WARDROBE_VISUAL_TAGS_MAX_CHARS, "length": len(visual_tags)},
+        )
+    return visual_tags
+
+
+def _validate_seasons(seasons: Any) -> list[str]:
+    if seasons is None:
+        return []
+    if not isinstance(seasons, (list, tuple)):
+        raise AppError("ERR_INVALID_SEASON", "seasons 必须为数组", status_code=400)
+    seen: set[str] = set()
+    out: list[str] = []
+    for entry in seasons:
+        if not isinstance(entry, str) or entry not in WARDROBE_SEASONS:
+            raise AppError(
+                "ERR_INVALID_SEASON",
+                f"非法季节标签：{entry!r}",
+                status_code=400,
+                detail={"season": entry, "allowed": list(WARDROBE_SEASONS)},
+            )
+        if entry not in seen:
+            seen.add(entry)
+            out.append(entry)
+    return out
+
+
+def _validate_weather_tags(weather_tags: Any) -> list[str]:
+    if weather_tags is None:
+        return []
+    if not isinstance(weather_tags, (list, tuple)):
+        raise AppError("ERR_INVALID_INPUT", "weather_tags 必须为数组", status_code=400)
+    seen: set[str] = set()
+    out: list[str] = []
+    for entry in weather_tags:
+        if not isinstance(entry, str):
+            raise AppError("ERR_INVALID_INPUT", "weather_tags 元素必须为字符串", status_code=400)
+        tok = entry.strip()
+        if not tok:
+            continue
+        if len(tok) > 32:
+            raise AppError("ERR_INVALID_INPUT", "单个天气标签不能超过 32 个字符", status_code=400)
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+        if len(out) >= 16:
+            break
+    return out
+
+
+def _clean_optional_asset(
+    image_asset_id: str | None,
+    image_etag: str | None,
+) -> tuple[str | None, str | None]:
+    aid = image_asset_id.strip() if isinstance(image_asset_id, str) and image_asset_id.strip() else None
+    if not aid:
+        return None, None
+    etag = normalize_etag(image_etag) or None
+    return aid, etag
+
+
+async def _ensure_character_exists(db: Database, character_id: str) -> None:
+    row = await db.fetchone("SELECT id FROM characters WHERE id = ?", (character_id,))
+    if row is None:
+        raise AppError(
+            "ERR_CHARACTER_NOT_FOUND",
+            f"角色 '{character_id}' 不存在",
+            status_code=404,
+            detail={"character_id": character_id},
+        )
+
+
+async def _read_config_dict_in_conn(conn: aiosqlite.Connection, key: str) -> dict[str, Any]:
+    async with conn.execute("SELECT value_json FROM system_config WHERE key = ?", (key,)) as cur:
+        row = await cur.fetchone()
+    if row is None or not row["value_json"]:
+        return {}
+    try:
+        parsed = json.loads(row["value_json"])
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+async def _write_config_dict_in_conn(
+    conn: aiosqlite.Connection,
+    key: str,
+    data: dict[str, Any],
+    now_iso: str,
+    *,
+    max_entries: int | None = None,
+    sort_by_colon_date: bool = False,
+) -> None:
+    trimmed = dict(data)
+    if max_entries is not None and len(trimmed) > max_entries:
+        if sort_by_colon_date:
+            keep_keys = sorted(
+                trimmed.keys(),
+                key=lambda k: (k.rsplit(":", 1)[-1], k),
+                reverse=True,
+            )[:max_entries]
+        else:
+            keep_keys = sorted(trimmed.keys(), reverse=True)[:max_entries]
+        trimmed = {k: trimmed[k] for k in keep_keys}
+
+    payload = json.dumps(trimmed, ensure_ascii=False)
+    await conn.execute(
+        """
+        INSERT INTO system_config (key, value_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+        """,
+        (key, payload, now_iso),
+    )
+
+
+async def _upsert_character_outfit_in_conn(
+    conn: aiosqlite.Connection,
+    character_id: str,
+    outfit: dict[str, Any] | None,
+    now_iso: str,
+) -> None:
+    payload = json.dumps(outfit, ensure_ascii=False) if outfit is not None else "{}"
+    cur = await conn.execute(
+        """
+        UPDATE character_states
+        SET current_outfit_json = ?, updated_at = ?
+        WHERE character_id = ?
+        """,
+        (payload, now_iso, character_id),
+    )
+    if cur.rowcount == 0:
+        await conn.execute(
+            """
+            INSERT INTO character_states (character_id, mood_updated_at, current_outfit_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (character_id, now_iso, payload, now_iso),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Row / JSON Serializers (100% aligned with frontend/src/lib/types.ts)
+# ---------------------------------------------------------------------------
+
+
+def _row_to_wardrobe_item(row: aiosqlite.Row) -> dict[str, Any]:
+    asset_id = row["image_asset_id"] or None
+    etag = normalize_etag(row["image_etag"]) or None if asset_id else None
+    return {
+        "id": str(row["id"]),
+        "character_id": str(row["character_id"]),
+        "name": str(row["name"]),
+        "category": str(row["category"]),
+        "description": str(row["description"]),
+        "visual_tags": str(row["visual_tags"] or ""),
+        "seasons": [str(s) for s in _parse_json_list(row["seasons_json"]) if isinstance(s, str)],
+        "weather_tags": [str(t) for t in _parse_json_list(row["weather_tags_json"]) if isinstance(t, str)],
+        "image_asset_id": asset_id,
+        "image_etag": etag,
+        "image_url": build_wardrobe_asset_url(asset_id, etag),
+        "source": str(row["source"]),
+        "source_message_id": int(row["source_message_id"]) if row["source_message_id"] is not None else None,
+        "is_favorite": bool(row["is_favorite"]),
+        "wear_count": int(row["wear_count"] or 0),
+        "last_worn_date": str(row["last_worn_date"]) if row["last_worn_date"] else None,
+        "archived": bool(row["archived"]),
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def _row_to_outfit_log(row: aiosqlite.Row) -> dict[str, Any]:
+    keys = set(row.keys())
+    asset_id = row["image_asset_id"] or None
+    joined_etag = row["joined_image_etag"] if "joined_image_etag" in keys else None
+    etag = normalize_etag(joined_etag) or None if asset_id else None
+    return {
+        "id": str(row["id"]),
+        "character_id": str(row["character_id"]),
+        "local_date": str(row["local_date"]),
+        "hour": int(row["hour"]) if row["hour"] is not None else None,
+        "wardrobe_item_id": str(row["wardrobe_item_id"]) if row["wardrobe_item_id"] else None,
+        "outfit_name": str(row["outfit_name"] or ""),
+        "outfit_description": str(row["outfit_description"] or ""),
+        "visual_tags": str(row["visual_tags"] or ""),
+        "accessories_text": str(row["accessories_text"] or ""),
+        "state_note": str(row["state_note"] or ""),
+        "image_asset_id": asset_id,
+        "image_etag": etag,
+        "image_url": build_wardrobe_asset_url(asset_id, etag),
+        "source": str(row["source"]),
+        "locked_by_user": bool(row["locked_by_user"]),
+        "trigger_message_id": int(row["trigger_message_id"]) if row["trigger_message_id"] is not None else None,
+        "created_at": str(row["created_at"]),
+    }
+
+
+def _build_current_outfit_dict(
+    *,
+    local_date: str,
+    wardrobe_item_id: str | None,
+    name: str,
+    category: str,
+    description: str,
+    visual_tags: str,
+    accessories_text: str,
+    state_note: str,
+    image_asset_id: str | None,
+    image_etag: str | None,
+    source: str,
+    locked_by_user: bool,
+    updated_at: str,
+) -> dict[str, Any]:
+    clean_aid, clean_etag = _clean_optional_asset(image_asset_id, image_etag)
+    return {
+        "local_date": local_date,
+        "wardrobe_item_id": wardrobe_item_id or None,
+        "name": name,
+        "category": category or "outdoor",
+        "description": description,
+        "visual_tags": visual_tags,
+        "accessories_text": accessories_text,
+        "state_note": state_note,
+        "image_asset_id": clean_aid,
+        "image_etag": clean_etag,
+        "image_url": build_wardrobe_asset_url(clean_aid, clean_etag),
+        "source": source or "fallback",
+        "locked_by_user": bool(locked_by_user),
+        "updated_at": updated_at,
+    }
+
+
+def parse_current_outfit_json(raw: Any) -> dict[str, Any] | None:
+    """O(1) pure parser for ``character_states.current_outfit_json``."""
+    data = _parse_json_dict(raw)
+    if not data:
+        return None
+    name = str(data.get("name") or data.get("outfit_name") or "")
+    description = str(data.get("description") or data.get("outfit_description") or "")
+    if not name.strip() and not description.strip():
+        return None
+    return _build_current_outfit_dict(
+        local_date=str(data.get("local_date") or ""),
+        wardrobe_item_id=str(data["wardrobe_item_id"]) if data.get("wardrobe_item_id") else None,
+        name=name,
+        category=str(data.get("category") or "outdoor"),
+        description=description,
+        visual_tags=str(data.get("visual_tags") or ""),
+        accessories_text=str(data.get("accessories_text") or ""),
+        state_note=str(data.get("state_note") or ""),
+        image_asset_id=str(data["image_asset_id"]) if data.get("image_asset_id") else None,
+        image_etag=str(data["image_etag"]) if data.get("image_etag") else None,
+        source=str(data.get("source") or "fallback"),
+        locked_by_user=bool(data.get("locked_by_user", False)),
+        updated_at=str(data.get("updated_at") or ""),
+    )
+
+
+def _outfit_from_log_row(row: aiosqlite.Row, *, updated_at: str | None = None) -> dict[str, Any]:
+    keys = set(row.keys())
+    asset_id = str(row["image_asset_id"]) if row["image_asset_id"] else None
+    joined_etag = row["joined_image_etag"] if "joined_image_etag" in keys else None
+    joined_cat = row["joined_category"] if "joined_category" in keys else None
+    return _build_current_outfit_dict(
+        local_date=str(row["local_date"]),
+        wardrobe_item_id=str(row["wardrobe_item_id"]) if row["wardrobe_item_id"] else None,
+        name=str(row["outfit_name"] or ""),
+        category=str(joined_cat or "outdoor"),
+        description=str(row["outfit_description"] or ""),
+        visual_tags=str(row["visual_tags"] or ""),
+        accessories_text=str(row["accessories_text"] or ""),
+        state_note=str(row["state_note"] or ""),
+        image_asset_id=asset_id,
+        image_etag=str(joined_etag) if joined_etag else None,
+        source=str(row["source"] or "fallback"),
+        locked_by_user=bool(row["locked_by_user"]),
+        updated_at=updated_at or str(row["created_at"]),
+    )
+
+
+async def _load_char_name_map(db: Database, char_ids: list[str]) -> dict[str, str]:
+    unique = [cid for cid in dict.fromkeys(char_ids) if cid]
+    if not unique:
+        return {}
+    placeholders = ",".join("?" for _ in unique)
+    rows = await db.fetchall(
+        f"SELECT id, name FROM characters WHERE id IN ({placeholders})",
+        tuple(unique),
+    )
+    return {str(r["id"]): str(r["name"] or r["id"]) for r in rows}
+
+
+def _row_to_pending_gift(row: aiosqlite.Row, char_name_map: dict[str, str]) -> dict[str, Any]:
+    asset_id = str(row["image_asset_id"]) if row["image_asset_id"] else None
+    etag = normalize_etag(row["image_etag"]) or None if asset_id else None
+    cand_ids = [str(c).strip() for c in _parse_json_list(row["candidate_char_ids_json"]) if str(c).strip()]
+    return {
+        "id": str(row["id"]),
+        "room_key": str(row["room_key"]),
+        "trigger_message_id": int(row["trigger_message_id"]),
+        "source_upload_id": str(row["source_upload_id"]) if row["source_upload_id"] else None,
+        "image_asset_id": asset_id,
+        "image_etag": etag,
+        "image_url": build_wardrobe_asset_url(asset_id, etag),
+        "item": _parse_json_dict(row["item_json"]),
+        "candidate_char_ids": cand_ids,
+        "candidate_characters": [
+            {"id": cid, "name": char_name_map.get(cid, cid)} for cid in cand_ids
+        ],
+        "wear_immediately": bool(row["wear_immediately"]),
+        "status": str(row["status"]),
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Wardrobe Items CRUD (Strict character_id Isolation)
+# ---------------------------------------------------------------------------
+
+
+async def list_wardrobe_items(
+    db: Database,
+    character_id: str,
+    *,
+    category: str | None = None,
+    search: str | None = None,
+    favorite_only: bool = False,
+    include_archived: bool = False,
+) -> list[dict[str, Any]]:
+    char_id = _validate_character_id(character_id)
+    clauses = ["character_id = ?"]
+    params: list[Any] = [char_id]
+
+    if not include_archived:
+        clauses.append("archived = 0")
+
+    if isinstance(category, str) and category.strip() and category.strip() != "all":
+        clauses.append("category = ?")
+        params.append(_validate_category(category.strip()))
+
+    if favorite_only:
+        clauses.append("is_favorite = 1")
+
+    if isinstance(search, str) and search.strip():
+        escaped = (
+            search.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"%{escaped}%"
+        clauses.append(
+            "(name LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' "
+            "OR visual_tags LIKE ? ESCAPE '\\' OR weather_tags_json LIKE ? ESCAPE '\\')"
+        )
+        params.extend([pattern, pattern, pattern, pattern])
+
+    sql = (
+        f"SELECT * FROM wardrobe_items WHERE {' AND '.join(clauses)} "
+        "ORDER BY is_favorite DESC, updated_at DESC, created_at DESC"
+    )
+    rows = await db.fetchall(sql, tuple(params))
+    return [_row_to_wardrobe_item(r) for r in rows]
+
+
+async def get_wardrobe_item(
+    db: Database,
+    item_id: str,
+    *,
+    character_id: str | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(item_id, str) or not item_id.strip():
+        return None
+    if character_id is not None:
+        row = await db.fetchone(
+            "SELECT * FROM wardrobe_items WHERE id = ? AND character_id = ?",
+            (item_id.strip(), character_id.strip()),
+        )
+    else:
+        row = await db.fetchone("SELECT * FROM wardrobe_items WHERE id = ?", (item_id.strip(),))
+    return _row_to_wardrobe_item(row) if row is not None else None
+
+
+async def create_wardrobe_item(
+    db: Database,
+    character_id: str,
+    *,
+    name: str,
+    description: str,
+    category: str = "outdoor",
+    visual_tags: str = "",
+    seasons: list[str] | None = None,
+    weather_tags: list[str] | None = None,
+    image_asset_id: str | None = None,
+    image_etag: str | None = None,
+    source: str = "user",
+    source_message_id: int | None = None,
+    is_favorite: bool = False,
+) -> dict[str, Any]:
+    char_id = _validate_character_id(character_id)
+    await _ensure_character_exists(db, char_id)
+
+    clean_name = _validate_item_name(name)
+    raw_description = _validate_item_description(description)
+    clean_category = _validate_category(category)
+    clean_source = _validate_item_source(source)
+    raw_visual_tags = _validate_visual_tags(visual_tags)
+    clean_seasons = _validate_seasons(seasons)
+    clean_weather_tags = _validate_weather_tags(weather_tags)
+    clean_aid, clean_etag = _clean_optional_asset(image_asset_id, image_etag)
+
+    item_id = _new_id("wi")
+    now_iso = utc_now_iso()
+    msg_id = int(source_message_id) if source_message_id is not None else None
+
+    async with db.write_transaction() as conn:
+        await conn.execute(
+            """
+            INSERT INTO wardrobe_items (
+                id, character_id, name, category, description, visual_tags,
+                seasons_json, weather_tags_json, image_asset_id, image_etag,
+                source, source_message_id, is_favorite, wear_count,
+                last_worn_date, archived, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?)
+            """,
+            (
+                item_id,
+                char_id,
+                clean_name,
+                clean_category,
+                raw_description,
+                raw_visual_tags,
+                json.dumps(clean_seasons, ensure_ascii=False),
+                json.dumps(clean_weather_tags, ensure_ascii=False),
+                clean_aid,
+                clean_etag,
+                clean_source,
+                msg_id,
+                1 if is_favorite else 0,
+                now_iso,
+                now_iso,
+            ),
+        )
+
+    created = await get_wardrobe_item(db, item_id)
+    assert created is not None
+    return created
+
+
+async def batch_create_wardrobe_items(
+    db: Database,
+    character_id: str,
+    items: list[dict[str, Any]],
+    *,
+    source: str = "ai",
+) -> list[dict[str, Any]]:
+    char_id = _validate_character_id(character_id)
+    await _ensure_character_exists(db, char_id)
+    default_source = _validate_item_source(source)
+
+    if not items:
+        return []
+    if not isinstance(items, list):
+        raise AppError("ERR_INVALID_INPUT", "items 必须为列表", status_code=400)
+
+    prepared: list[tuple[str, dict[str, Any]]] = []
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            raise AppError(
+                "ERR_INVALID_INPUT",
+                f"第 {idx + 1} 条服饰必须为对象",
+                status_code=400,
+            )
+        clean_aid, clean_etag = _clean_optional_asset(
+            entry.get("image_asset_id"),
+            entry.get("image_etag"),
+        )
+        msg_raw = entry.get("source_message_id")
+        prepared.append(
+            (
+                _new_id("wi"),
+                {
+                    "name": _validate_item_name(entry.get("name")),
+                    "description": _validate_item_description(entry.get("description")),
+                    "category": _validate_category(entry.get("category", "outdoor")),
+                    "visual_tags": _validate_visual_tags(entry.get("visual_tags", "")),
+                    "seasons": _validate_seasons(entry.get("seasons")),
+                    "weather_tags": _validate_weather_tags(entry.get("weather_tags")),
+                    "image_asset_id": clean_aid,
+                    "image_etag": clean_etag,
+                    "source": _validate_item_source(entry.get("source") or default_source),
+                    "source_message_id": int(msg_raw) if msg_raw is not None else None,
+                    "is_favorite": bool(entry.get("is_favorite", False)),
+                },
+            )
+        )
+
+    now_iso = utc_now_iso()
+    created_ids: list[str] = []
+    async with db.write_transaction() as conn:
+        for item_id, data in prepared:
+            await conn.execute(
+                """
+                INSERT INTO wardrobe_items (
+                    id, character_id, name, category, description, visual_tags,
+                    seasons_json, weather_tags_json, image_asset_id, image_etag,
+                    source, source_message_id, is_favorite, wear_count,
+                    last_worn_date, archived, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?)
+                """,
+                (
+                    item_id,
+                    char_id,
+                    data["name"],
+                    data["category"],
+                    data["description"],
+                    data["visual_tags"],
+                    json.dumps(data["seasons"], ensure_ascii=False),
+                    json.dumps(data["weather_tags"], ensure_ascii=False),
+                    data["image_asset_id"],
+                    data["image_etag"],
+                    data["source"],
+                    data["source_message_id"],
+                    1 if data["is_favorite"] else 0,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            created_ids.append(item_id)
+
+    placeholders = ",".join("?" for _ in created_ids)
+    rows = await db.fetchall(
+        f"SELECT * FROM wardrobe_items WHERE id IN ({placeholders})",
+        tuple(created_ids),
+    )
+    by_id = {str(r["id"]): _row_to_wardrobe_item(r) for r in rows}
+    return [by_id[iid] for iid in created_ids if iid in by_id]
+
+
+async def update_wardrobe_item(
+    db: Database,
+    settings: Settings,
+    item_id: str,
+    updates: dict[str, Any],
+    *,
+    character_id: str | None = None,
+) -> dict[str, Any]:
+    existing_row = await db.fetchone("SELECT * FROM wardrobe_items WHERE id = ?", (item_id,))
+    if existing_row is None or (character_id is not None and existing_row["character_id"] != character_id):
+        raise AppError(
+            "ERR_WARDROBE_ITEM_NOT_FOUND",
+            f"衣橱服饰不存在：{item_id}",
+            status_code=404,
+            detail={"item_id": item_id},
+        )
+
+    if not isinstance(updates, dict):
+        raise AppError("ERR_INVALID_INPUT", "updates 必须为对象", status_code=400)
+
+    char_id = str(existing_row["character_id"])
+    old_asset_id = str(existing_row["image_asset_id"]) if existing_row["image_asset_id"] else None
+
+    new_name = _validate_item_name(updates["name"]) if "name" in updates else str(existing_row["name"])
+    new_category = (
+        _validate_category(updates["category"]) if "category" in updates else str(existing_row["category"])
+    )
+    new_description = (
+        _validate_item_description(updates["description"])
+        if "description" in updates
+        else str(existing_row["description"])
+    )
+    new_visual_tags = (
+        _validate_visual_tags(updates["visual_tags"])
+        if "visual_tags" in updates
+        else str(existing_row["visual_tags"] or "")
+    )
+    new_seasons_json = (
+        json.dumps(_validate_seasons(updates["seasons"]), ensure_ascii=False)
+        if "seasons" in updates
+        else str(existing_row["seasons_json"] or "[]")
+    )
+    new_weather_tags_json = (
+        json.dumps(_validate_weather_tags(updates["weather_tags"]), ensure_ascii=False)
+        if "weather_tags" in updates
+        else str(existing_row["weather_tags_json"] or "[]")
+    )
+    new_is_favorite = (
+        int(bool(updates["is_favorite"]))
+        if "is_favorite" in updates
+        else int(existing_row["is_favorite"] or 0)
+    )
+    new_archived = (
+        int(bool(updates["archived"]))
+        if "archived" in updates
+        else int(existing_row["archived"] or 0)
+    )
+
+    if "image_asset_id" in updates:
+        raw_aid = updates.get("image_asset_id")
+        raw_etag = updates.get("image_etag") if "image_etag" in updates else None
+        new_asset_id, new_etag = _clean_optional_asset(raw_aid, raw_etag)
+        if new_asset_id and not new_etag:
+            resolved = resolve_wardrobe_asset(settings, new_asset_id)
+            if resolved is not None:
+                new_etag = normalize_etag(resolved[2]) or None
+    else:
+        new_asset_id = old_asset_id
+        if "image_etag" in updates:
+            new_etag = normalize_etag(updates.get("image_etag")) or None if new_asset_id else None
+        else:
+            new_etag = str(existing_row["image_etag"]) if existing_row["image_etag"] else None
+
+    now_iso = utc_now_iso()
+    async with db.write_transaction() as conn:
+        await conn.execute(
+            """
+            UPDATE wardrobe_items
+            SET name = ?, category = ?, description = ?, visual_tags = ?,
+                seasons_json = ?, weather_tags_json = ?, image_asset_id = ?, image_etag = ?,
+                is_favorite = ?, archived = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                new_name,
+                new_category,
+                new_description,
+                new_visual_tags,
+                new_seasons_json,
+                new_weather_tags_json,
+                new_asset_id,
+                new_etag,
+                new_is_favorite,
+                new_archived,
+                now_iso,
+                item_id,
+            ),
+        )
+
+        # Keep character_states.current_outfit_json synchronized when wearing this item
+        async with conn.execute(
+            "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+            (char_id,),
+        ) as cur:
+            state_row = await cur.fetchone()
+        cur_outfit = parse_current_outfit_json(state_row["current_outfit_json"]) if state_row else None
+        if cur_outfit and cur_outfit.get("wardrobe_item_id") == item_id:
+            synced = _build_current_outfit_dict(
+                local_date=cur_outfit["local_date"],
+                wardrobe_item_id=item_id,
+                name=new_name,
+                category=new_category,
+                description=new_description,
+                visual_tags=new_visual_tags,
+                accessories_text=cur_outfit["accessories_text"],
+                state_note=cur_outfit["state_note"],
+                image_asset_id=new_asset_id,
+                image_etag=new_etag,
+                source=cur_outfit["source"],
+                locked_by_user=cur_outfit["locked_by_user"],
+                updated_at=now_iso,
+            )
+            await _upsert_character_outfit_in_conn(conn, char_id, synced, now_iso)
+            if synced["local_date"]:
+                outfit_cfg = await _read_config_dict_in_conn(conn, "daily_outfit_by_char_date")
+                outfit_cfg[f"{char_id}:{synced['local_date']}"] = format_outfit_one_line(
+                    synced, max_chars=OUTFIT_DESC_MAX_CHARS
+                )
+                await _write_config_dict_in_conn(
+                    conn,
+                    "daily_outfit_by_char_date",
+                    outfit_cfg,
+                    now_iso,
+                    max_entries=DAILY_OUTFIT_CONFIG_MAX_ENTRIES,
+                    sort_by_colon_date=True,
+                )
+
+    if old_asset_id and old_asset_id != new_asset_id:
+        await gc_wardrobe_asset_if_unreferenced(db, settings, old_asset_id)
+
+    updated = await get_wardrobe_item(db, item_id)
+    assert updated is not None
+    return updated
+
+
+async def delete_wardrobe_item(
+    db: Database,
+    settings: Settings,
+    item_id: str,
+    *,
+    character_id: str | None = None,
+) -> dict[str, Any]:
+    existing_row = await db.fetchone("SELECT * FROM wardrobe_items WHERE id = ?", (item_id,))
+    if existing_row is None or (character_id is not None and existing_row["character_id"] != character_id):
+        raise AppError(
+            "ERR_WARDROBE_ITEM_NOT_FOUND",
+            f"衣橱服饰不存在：{item_id}",
+            status_code=404,
+            detail={"item_id": item_id},
+        )
+
+    char_id = str(existing_row["character_id"])
+    old_asset_id = str(existing_row["image_asset_id"]) if existing_row["image_asset_id"] else None
+    now_iso = utc_now_iso()
+
+    async with db.write_transaction() as conn:
+        await conn.execute("DELETE FROM wardrobe_items WHERE id = ?", (item_id,))
+
+        # Detach wardrobe_item_id and release deleted image reference if currently worn
+        async with conn.execute(
+            "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+            (char_id,),
+        ) as cur:
+            state_row = await cur.fetchone()
+        cur_outfit = parse_current_outfit_json(state_row["current_outfit_json"]) if state_row else None
+        if cur_outfit and cur_outfit.get("wardrobe_item_id") == item_id:
+            clear_img = bool(old_asset_id and cur_outfit.get("image_asset_id") == old_asset_id)
+            detached = _build_current_outfit_dict(
+                local_date=cur_outfit["local_date"],
+                wardrobe_item_id=None,
+                name=cur_outfit["name"],
+                category=cur_outfit["category"],
+                description=cur_outfit["description"],
+                visual_tags=cur_outfit["visual_tags"],
+                accessories_text=cur_outfit["accessories_text"],
+                state_note=cur_outfit["state_note"],
+                image_asset_id=None if clear_img else cur_outfit["image_asset_id"],
+                image_etag=None if clear_img else cur_outfit["image_etag"],
+                source=cur_outfit["source"],
+                locked_by_user=cur_outfit["locked_by_user"],
+                updated_at=now_iso,
+            )
+            await _upsert_character_outfit_in_conn(conn, char_id, detached, now_iso)
+
+    gc_deleted = False
+    if old_asset_id:
+        gc_deleted = await gc_wardrobe_asset_if_unreferenced(db, settings, old_asset_id)
+
+    return {
+        "ok": True,
+        "deleted": True,
+        "id": item_id,
+        "character_id": char_id,
+        "asset_gc_deleted": gc_deleted,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Current Outfit, Wear, Lock & Outfit Logs
+# ---------------------------------------------------------------------------
+
+
+async def get_current_outfit(
+    db: Database,
+    character_id: str,
+    local_date: str | None = None,
+) -> dict[str, Any] | None:
+    char_id = _validate_character_id(character_id)
+    target_date = _validate_date_str(local_date) if isinstance(local_date, str) and local_date.strip() else None
+
+    state_row = await db.fetchone(
+        "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+        (char_id,),
+    )
+    state_outfit = parse_current_outfit_json(state_row["current_outfit_json"]) if state_row else None
+
+    if target_date is None:
+        if state_outfit is not None:
+            return state_outfit
+        fallback_date = await _resolve_local_date(db)
+        outfit_map = await db.get_config("daily_outfit_by_char_date", {})
+        legacy = outfit_map.get(f"{char_id}:{fallback_date}", "") if isinstance(outfit_map, dict) else ""
+        if isinstance(legacy, str) and legacy.strip():
+            return _build_current_outfit_dict(
+                local_date=fallback_date,
+                wardrobe_item_id=None,
+                name="",
+                category="outdoor",
+                description=legacy,
+                visual_tags="",
+                accessories_text="",
+                state_note="",
+                image_asset_id=None,
+                image_etag=None,
+                source="fallback",
+                locked_by_user=False,
+                updated_at="",
+            )
+        return None
+
+    if state_outfit is not None and state_outfit.get("local_date") == target_date:
+        return state_outfit
+
+    log_row = await db.fetchone(
+        """
+        SELECT l.*, w.image_etag AS joined_image_etag, w.category AS joined_category
+        FROM character_outfit_logs l
+        LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
+        WHERE l.character_id = ? AND l.local_date = ?
+        ORDER BY l.created_at DESC, l.rowid DESC
+        LIMIT 1
+        """,
+        (char_id, target_date),
+    )
+    if log_row is not None:
+        return _outfit_from_log_row(log_row)
+
+    outfit_map = await db.get_config("daily_outfit_by_char_date", {})
+    legacy = outfit_map.get(f"{char_id}:{target_date}", "") if isinstance(outfit_map, dict) else ""
+    if isinstance(legacy, str) and legacy.strip():
+        return _build_current_outfit_dict(
+            local_date=target_date,
+            wardrobe_item_id=None,
+            name="",
+            category="outdoor",
+            description=legacy,
+            visual_tags="",
+            accessories_text="",
+            state_note="",
+            image_asset_id=None,
+            image_etag=None,
+            source="fallback",
+            locked_by_user=False,
+            updated_at="",
+        )
+    return None
+
+
+async def wear_outfit(
+    db: Database,
+    character_id: str,
+    *,
+    wardrobe_item_id: str | None = None,
+    name: str = "",
+    description: str = "",
+    category: str = "outdoor",
+    visual_tags: str = "",
+    accessories_text: str = "",
+    state_note: str = "",
+    image_asset_id: str | None = None,
+    image_etag: str | None = None,
+    source: str = "manual",
+    locked_by_user: bool | None = None,
+    trigger_message_id: int | None = None,
+    local_date: str | None = None,
+    hour: int | None = None,
+) -> dict[str, Any]:
+    char_id = _validate_character_id(character_id)
+    await _ensure_character_exists(db, char_id)
+    clean_source = _validate_outfit_source(source)
+    _validate_category(category)
+
+    if hour is not None:
+        hour_int = int(hour)
+        if not (0 <= hour_int <= 23):
+            raise AppError("ERR_INVALID_INPUT", "hour 必须在 0~23 之间", status_code=400)
+    else:
+        hour_int = None
+
+    if not isinstance(accessories_text, str) or len(accessories_text) > OUTFIT_EXTRA_TEXT_MAX_CHARS:
+        raise AppError(
+            "ERR_INVALID_INPUT",
+            f"配饰备注不能超过 {OUTFIT_EXTRA_TEXT_MAX_CHARS} 个字符",
+            status_code=400,
+        )
+    if not isinstance(state_note, str) or len(state_note) > OUTFIT_EXTRA_TEXT_MAX_CHARS:
+        raise AppError(
+            "ERR_INVALID_INPUT",
+            f"状态备注不能超过 {OUTFIT_EXTRA_TEXT_MAX_CHARS} 个字符",
+            status_code=400,
+        )
+    raw_visual_tags_input = _validate_visual_tags(visual_tags)
+
+    target_date = await _resolve_local_date(db, local_date)
+    clean_item_id = wardrobe_item_id.strip() if isinstance(wardrobe_item_id, str) and wardrobe_item_id.strip() else None
+
+    if clean_item_id:
+        item_row = await db.fetchone("SELECT * FROM wardrobe_items WHERE id = ?", (clean_item_id,))
+        if item_row is None:
+            raise AppError(
+                "ERR_WARDROBE_ITEM_NOT_FOUND",
+                f"衣橱服饰不存在：{clean_item_id}",
+                status_code=404,
+                detail={"wardrobe_item_id": clean_item_id},
+            )
+        if str(item_row["character_id"]) != char_id:
+            raise AppError(
+                "ERR_WARDROBE_ITEM_FORBIDDEN",
+                "禁止跨角色穿戴其他角色的衣橱服饰",
+                status_code=400,
+                detail={"wardrobe_item_id": clean_item_id, "character_id": char_id},
+            )
+        resolved_name = name.strip() if isinstance(name, str) and name.strip() else str(item_row["name"])
+        if len(resolved_name) > WARDROBE_ITEM_NAME_MAX_CHARS:
+            raise AppError(
+                "ERR_INVALID_INPUT",
+                f"服饰名称不能超过 {WARDROBE_ITEM_NAME_MAX_CHARS} 个字符",
+                status_code=400,
+            )
+        if isinstance(description, str) and description.strip():
+            resolved_desc = _validate_item_description(description)
+        else:
+            resolved_desc = str(item_row["description"])
+        resolved_category = str(item_row["category"])
+        resolved_vtags = raw_visual_tags_input if raw_visual_tags_input.strip() else str(item_row["visual_tags"] or "")
+        if image_asset_id and image_asset_id.strip():
+            resolved_aid, resolved_etag = _clean_optional_asset(image_asset_id, image_etag)
+        else:
+            resolved_aid, resolved_etag = _clean_optional_asset(
+                item_row["image_asset_id"],
+                item_row["image_etag"],
+            )
+    else:
+        resolved_name = name.strip() if isinstance(name, str) else ""
+        if len(resolved_name) > WARDROBE_ITEM_NAME_MAX_CHARS:
+            raise AppError(
+                "ERR_INVALID_INPUT",
+                f"服饰名称不能超过 {WARDROBE_ITEM_NAME_MAX_CHARS} 个字符",
+                status_code=400,
+            )
+        if isinstance(description, str) and description.strip():
+            resolved_desc = _validate_item_description(description)
+        elif resolved_name:
+            resolved_desc = resolved_name
+        else:
+            raise AppError("ERR_INVALID_INPUT", "穿搭描述与名称不能同时为空", status_code=400)
+        resolved_category = category
+        resolved_vtags = raw_visual_tags_input
+        resolved_aid, resolved_etag = _clean_optional_asset(image_asset_id, image_etag)
+
+    now_iso = utc_now_iso()
+    log_id = _new_id("ol")
+    msg_id = int(trigger_message_id) if trigger_message_id is not None else None
+
+    async with db.write_transaction() as conn:
+        # Resolve effective lock flag
+        if locked_by_user is not None:
+            effective_locked = bool(locked_by_user)
+        elif clean_source in ("daily_gen", "fallback"):
+            effective_locked = False
+        else:
+            async with conn.execute(
+                "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+                (char_id,),
+            ) as cur:
+                st_row = await cur.fetchone()
+            prev_outfit = parse_current_outfit_json(st_row["current_outfit_json"]) if st_row else None
+            effective_locked = bool(
+                prev_outfit
+                and prev_outfit.get("local_date") == target_date
+                and prev_outfit.get("locked_by_user")
+            )
+
+        await conn.execute(
+            """
+            INSERT INTO character_outfit_logs (
+                id, character_id, local_date, hour, wardrobe_item_id,
+                outfit_name, outfit_description, visual_tags, accessories_text,
+                state_note, image_asset_id, source, locked_by_user,
+                trigger_message_id, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                log_id,
+                char_id,
+                target_date,
+                hour_int,
+                clean_item_id,
+                resolved_name,
+                resolved_desc,
+                resolved_vtags,
+                accessories_text,
+                state_note,
+                resolved_aid,
+                clean_source,
+                1 if effective_locked else 0,
+                msg_id,
+                now_iso,
+            ),
+        )
+
+        if clean_item_id:
+            await conn.execute(
+                """
+                UPDATE wardrobe_items
+                SET wear_count = wear_count + 1,
+                    last_worn_date = CASE
+                        WHEN last_worn_date IS NULL OR last_worn_date < ? THEN ?
+                        ELSE last_worn_date
+                    END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (target_date, target_date, now_iso, clean_item_id),
+            )
+
+        current_outfit = _build_current_outfit_dict(
+            local_date=target_date,
+            wardrobe_item_id=clean_item_id,
+            name=resolved_name,
+            category=resolved_category,
+            description=resolved_desc,
+            visual_tags=resolved_vtags,
+            accessories_text=accessories_text,
+            state_note=state_note,
+            image_asset_id=resolved_aid,
+            image_etag=resolved_etag,
+            source=clean_source,
+            locked_by_user=effective_locked,
+            updated_at=now_iso,
+        )
+        await _upsert_character_outfit_in_conn(conn, char_id, current_outfit, now_iso)
+
+        outfit_cfg = await _read_config_dict_in_conn(conn, "daily_outfit_by_char_date")
+        outfit_cfg[f"{char_id}:{target_date}"] = format_outfit_one_line(
+            current_outfit,
+            max_chars=OUTFIT_DESC_MAX_CHARS,
+        )
+        await _write_config_dict_in_conn(
+            conn,
+            "daily_outfit_by_char_date",
+            outfit_cfg,
+            now_iso,
+            max_entries=DAILY_OUTFIT_CONFIG_MAX_ENTRIES,
+            sort_by_colon_date=True,
+        )
+
+    log_dict = {
+        "id": log_id,
+        "character_id": char_id,
+        "local_date": target_date,
+        "hour": hour_int,
+        "wardrobe_item_id": clean_item_id,
+        "outfit_name": resolved_name,
+        "outfit_description": resolved_desc,
+        "visual_tags": resolved_vtags,
+        "accessories_text": accessories_text,
+        "state_note": state_note,
+        "image_asset_id": resolved_aid,
+        "image_etag": resolved_etag,
+        "image_url": build_wardrobe_asset_url(resolved_aid, resolved_etag),
+        "source": clean_source,
+        "locked_by_user": effective_locked,
+        "trigger_message_id": msg_id,
+        "created_at": now_iso,
+    }
+    return {
+        "current_outfit": current_outfit,
+        "log": log_dict,
+    }
+
+
+async def set_outfit_lock(
+    db: Database,
+    character_id: str,
+    locked: bool,
+    local_date: str | None = None,
+) -> dict[str, Any]:
+    char_id = _validate_character_id(character_id)
+    await _ensure_character_exists(db, char_id)
+    target_date = await _resolve_local_date(db, local_date)
+
+    cur_outfit = await get_current_outfit(db, char_id, local_date=target_date)
+    if cur_outfit is None:
+        state_row = await db.fetchone(
+            "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+            (char_id,),
+        )
+        cur_outfit = parse_current_outfit_json(state_row["current_outfit_json"]) if state_row else None
+
+    if cur_outfit is None:
+        raise AppError(
+            "ERR_OUTFIT_NOT_FOUND",
+            "当前角色暂无穿搭记录，请先换上一套穿搭后再锁定",
+            status_code=404,
+            detail={"character_id": char_id, "local_date": target_date},
+        )
+
+    now_iso = utc_now_iso()
+    updated_outfit = {
+        **cur_outfit,
+        "local_date": target_date,
+        "locked_by_user": bool(locked),
+        "updated_at": now_iso,
+    }
+
+    async with db.write_transaction() as conn:
+        await _upsert_character_outfit_in_conn(conn, char_id, updated_outfit, now_iso)
+        await conn.execute(
+            """
+            UPDATE character_outfit_logs
+            SET locked_by_user = ?
+            WHERE id = (
+                SELECT id FROM character_outfit_logs
+                WHERE character_id = ? AND local_date = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+            )
+            """,
+            (1 if locked else 0, char_id, target_date),
+        )
+
+    return {
+        "current_outfit": updated_outfit,
+        "locked_by_user": bool(locked),
+    }
+
+
+async def list_outfit_logs(
+    db: Database,
+    character_id: str,
+    limit: int = 20,
+    *,
+    local_date: str | None = None,
+) -> list[dict[str, Any]]:
+    char_id = _validate_character_id(character_id)
+    safe_limit = max(1, min(int(limit), 200))
+
+    if isinstance(local_date, str) and local_date.strip():
+        clean_date = _validate_date_str(local_date)
+        rows = await db.fetchall(
+            """
+            SELECT l.*, w.image_etag AS joined_image_etag
+            FROM character_outfit_logs l
+            LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
+            WHERE l.character_id = ? AND l.local_date = ?
+            ORDER BY l.created_at DESC, l.rowid DESC
+            LIMIT ?
+            """,
+            (char_id, clean_date, safe_limit),
+        )
+    else:
+        rows = await db.fetchall(
+            """
+            SELECT l.*, w.image_etag AS joined_image_etag
+            FROM character_outfit_logs l
+            LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
+            WHERE l.character_id = ?
+            ORDER BY l.created_at DESC, l.rowid DESC
+            LIMIT ?
+            """,
+            (char_id, safe_limit),
+        )
+    return [_row_to_outfit_log(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# 3. Town Weather (system_config.town_weather_by_date, <=24 chars, 30-day rolling)
+# ---------------------------------------------------------------------------
+
+
+async def get_town_weather(
+    db: Database,
+    local_date: str | None = None,
+) -> str:
+    target_date = await _resolve_local_date(db, local_date)
+    weather_map = await db.get_config("town_weather_by_date", {})
+    if isinstance(weather_map, dict):
+        val = weather_map.get(target_date)
+        if isinstance(val, str) and val.strip():
+            return val
+
+    today_str = await _resolve_local_date(db)
+    if target_date == today_str:
+        legacy = await db.get_config("town_weather", "")
+        if isinstance(legacy, str) and legacy.strip():
+            return legacy
+    return ""
+
+
+async def update_town_weather(
+    db: Database,
+    weather: str,
+    local_date: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(weather, str) or not weather.strip():
+        raise AppError("ERR_INVALID_WEATHER", "天气描述不能为空", status_code=400)
+    cleaned = weather.strip()
+    if len(cleaned) > WEATHER_MAX_CHARS:
+        raise AppError(
+            "ERR_INVALID_WEATHER",
+            f"天气描述不能超过 {WEATHER_MAX_CHARS} 个字符",
+            status_code=400,
+            detail={"max_chars": WEATHER_MAX_CHARS, "length": len(cleaned)},
+        )
+
+    target_date = await _resolve_local_date(db, local_date)
+    now_iso = utc_now_iso()
+
+    async with db.write_transaction() as conn:
+        weather_cfg = await _read_config_dict_in_conn(conn, "town_weather_by_date")
+        weather_cfg[target_date] = cleaned
+        await _write_config_dict_in_conn(
+            conn,
+            "town_weather_by_date",
+            weather_cfg,
+            now_iso,
+            max_entries=TOWN_WEATHER_RETENTION_DAYS,
+            sort_by_colon_date=False,
+        )
+
+    return {
+        "local_date": target_date,
+        "weather": cleaned,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Plan B Pending Gifts & Gift Undo
+# ---------------------------------------------------------------------------
+
+
+async def create_pending_gift(
+    db: Database,
+    *,
+    room_key: str,
+    trigger_message_id: int,
+    source_upload_id: str | None = None,
+    image_asset_id: str | None = None,
+    image_etag: str | None = None,
+    item: dict[str, Any],
+    candidate_char_ids: list[str],
+    wear_immediately: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(room_key, str) or not room_key.strip():
+        raise AppError("ERR_INVALID_INPUT", "room_key 不能为空", status_code=400)
+    if not isinstance(item, dict):
+        raise AppError("ERR_INVALID_INPUT", "item 必须为对象", status_code=400)
+
+    clean_candidates = [str(c).strip() for c in dict.fromkeys(candidate_char_ids or []) if str(c).strip()]
+    if not clean_candidates:
+        raise AppError("ERR_INVALID_INPUT", "candidate_char_ids 不能为空", status_code=400)
+
+    clean_item = {
+        "name": _validate_item_name(item.get("name")),
+        "category": _validate_category(item.get("category", "outdoor")),
+        "description": _validate_item_description(item.get("description")),
+        "visual_tags": _validate_visual_tags(item.get("visual_tags", "")),
+        "seasons": _validate_seasons(item.get("seasons")),
+        "weather_tags": _validate_weather_tags(item.get("weather_tags")),
+    }
+    clean_aid, clean_etag = _clean_optional_asset(image_asset_id, image_etag)
+    clean_upload = source_upload_id.strip() if isinstance(source_upload_id, str) and source_upload_id.strip() else None
+
+    pending_id = _new_id("pg")
+    now_iso = utc_now_iso()
+
+    async with db.write_transaction() as conn:
+        await conn.execute(
+            """
+            INSERT INTO wardrobe_pending_gifts (
+                id, room_key, trigger_message_id, source_upload_id,
+                image_asset_id, image_etag, item_json, candidate_char_ids_json,
+                wear_immediately, status, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                pending_id,
+                room_key.strip(),
+                int(trigger_message_id),
+                clean_upload,
+                clean_aid,
+                clean_etag,
+                json.dumps(clean_item, ensure_ascii=False),
+                json.dumps(clean_candidates, ensure_ascii=False),
+                1 if wear_immediately else 0,
+                now_iso,
+                now_iso,
+            ),
+        )
+
+    row = await db.fetchone("SELECT * FROM wardrobe_pending_gifts WHERE id = ?", (pending_id,))
+    assert row is not None
+    char_name_map = await _load_char_name_map(db, clean_candidates)
+    return _row_to_pending_gift(row, char_name_map)
+
+
+async def list_pending_gifts(
+    db: Database,
+    *,
+    room_key: str | None = None,
+    status: str = "pending",
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status and status != "all":
+        clauses.append("status = ?")
+        params.append(status)
+    if isinstance(room_key, str) and room_key.strip():
+        clauses.append("room_key = ?")
+        params.append(room_key.strip())
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = await db.fetchall(
+        f"SELECT * FROM wardrobe_pending_gifts {where_sql} ORDER BY created_at DESC, rowid DESC",
+        tuple(params),
+    )
+    if not rows:
+        return []
+
+    all_char_ids: list[str] = []
+    for row in rows:
+        all_char_ids.extend(
+            str(c).strip() for c in _parse_json_list(row["candidate_char_ids_json"]) if str(c).strip()
+        )
+    char_name_map = await _load_char_name_map(db, all_char_ids)
+    return [_row_to_pending_gift(r, char_name_map) for r in rows]
+
+
+async def claim_pending_gift(
+    db: Database,
+    settings: Settings,
+    pending_id: str,
+    character_ids: list[str],
+    *,
+    wear_now: bool = False,
+) -> dict[str, Any]:
+    row = await db.fetchone("SELECT * FROM wardrobe_pending_gifts WHERE id = ?", (pending_id,))
+    if row is None:
+        raise AppError(
+            "ERR_PENDING_GIFT_NOT_FOUND",
+            f"待确认赠衣不存在：{pending_id}",
+            status_code=404,
+            detail={"pending_id": pending_id},
+        )
+    if str(row["status"]) != "pending":
+        raise AppError(
+            "ERR_PENDING_GIFT_ALREADY_HANDLED",
+            f"该待确认赠衣已处理（当前状态：{row['status']}）",
+            status_code=409,
+            detail={"pending_id": pending_id, "status": str(row["status"])},
+        )
+
+    clean_char_ids = [str(c).strip() for c in dict.fromkeys(character_ids or []) if str(c).strip()]
+    if not clean_char_ids:
+        raise AppError("ERR_INVALID_INPUT", "请至少选择一位认领角色", status_code=400)
+
+    for cid in clean_char_ids:
+        await _ensure_character_exists(db, cid)
+
+    item_data = _parse_json_dict(row["item_json"])
+    item_name = _validate_item_name(item_data.get("name"))
+    item_desc = _validate_item_description(item_data.get("description"))
+    raw_cat = item_data.get("category", "outdoor")
+    item_cat = raw_cat if raw_cat in WARDROBE_CATEGORIES else "outdoor"
+    item_vtags = _validate_visual_tags(item_data.get("visual_tags", ""))
+    item_seasons = [s for s in (item_data.get("seasons") or []) if s in WARDROBE_SEASONS]
+    item_weather_tags = _validate_weather_tags(item_data.get("weather_tags"))
+
+    orig_aid, orig_etag = _clean_optional_asset(row["image_asset_id"], row["image_etag"])
+    trigger_msg_id = int(row["trigger_message_id"]) if row["trigger_message_id"] else None
+    room_key = str(row["room_key"])
+
+    # Assign independent asset copy to every additional recipient (multi-char claim clones asset)
+    recipient_assets: list[tuple[str | None, str | None]] = []
+    cloned_asset_ids: list[str] = []
+    for idx in range(len(clean_char_ids)):
+        if not orig_aid:
+            recipient_assets.append((None, None))
+        elif idx == 0:
+            recipient_assets.append((orig_aid, orig_etag))
+        else:
+            cloned = clone_wardrobe_asset(settings, orig_aid)
+            if cloned is not None:
+                cloned_aid = str(cloned["asset_id"])
+                cloned_etag = normalize_etag(cloned.get("etag")) or None
+                recipient_assets.append((cloned_aid, cloned_etag))
+                cloned_asset_ids.append(cloned_aid)
+            else:
+                logger.warning(
+                    "clone_wardrobe_asset returned None for pending_id=%s asset=%s; falling back to shared ref",
+                    pending_id,
+                    orig_aid,
+                )
+                recipient_assets.append((orig_aid, orig_etag))
+
+    now_iso = utc_now_iso()
+    created_ids: list[str] = []
+
+    try:
+        async with db.write_transaction() as conn:
+            upd = await conn.execute(
+                """
+                UPDATE wardrobe_pending_gifts
+                SET status = 'claimed', updated_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (now_iso, pending_id),
+            )
+            if upd.rowcount != 1:
+                raise AppError(
+                    "ERR_PENDING_GIFT_ALREADY_HANDLED",
+                    "该待确认赠衣已被其他操作处理",
+                    status_code=409,
+                    detail={"pending_id": pending_id},
+                )
+
+            for cid, (aid, etag) in zip(clean_char_ids, recipient_assets):
+                new_item_id = _new_id("wi")
+                await conn.execute(
+                    """
+                    INSERT INTO wardrobe_items (
+                        id, character_id, name, category, description, visual_tags,
+                        seasons_json, weather_tags_json, image_asset_id, image_etag,
+                        source, source_message_id, is_favorite, wear_count,
+                        last_worn_date, archived, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'gift', ?, 0, 0, NULL, 0, ?, ?)
+                    """,
+                    (
+                        new_item_id,
+                        cid,
+                        item_name,
+                        item_cat,
+                        item_desc,
+                        item_vtags,
+                        json.dumps(item_seasons, ensure_ascii=False),
+                        json.dumps(item_weather_tags, ensure_ascii=False),
+                        aid,
+                        etag,
+                        trigger_msg_id,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                created_ids.append(new_item_id)
+    except Exception:
+        for cloned_aid in cloned_asset_ids:
+            await gc_wardrobe_asset_if_unreferenced(db, settings, cloned_aid)
+        raise
+
+    placeholders = ",".join("?" for _ in created_ids)
+    item_rows = await db.fetchall(
+        f"SELECT * FROM wardrobe_items WHERE id IN ({placeholders})",
+        tuple(created_ids),
+    )
+    by_id = {str(r["id"]): _row_to_wardrobe_item(r) for r in item_rows}
+    created_items = [by_id[iid] for iid in created_ids if iid in by_id]
+
+    worn_character_ids: list[str] = []
+    if wear_now:
+        for item in created_items:
+            await wear_outfit(
+                db,
+                item["character_id"],
+                wardrobe_item_id=item["id"],
+                source="chat_gift",
+                trigger_message_id=trigger_msg_id,
+            )
+            worn_character_ids.append(item["character_id"])
+        # Refresh created_items so wear_count/last_worn_date reflect immediate wear
+        refreshed = await db.fetchall(
+            f"SELECT * FROM wardrobe_items WHERE id IN ({placeholders})",
+            tuple(created_ids),
+        )
+        by_id = {str(r["id"]): _row_to_wardrobe_item(r) for r in refreshed}
+        created_items = [by_id[iid] for iid in created_ids if iid in by_id]
+
+    return {
+        "ok": True,
+        "pending_id": pending_id,
+        "room_key": room_key,
+        "status": "claimed",
+        "items": created_items,
+        "worn_character_ids": worn_character_ids,
+    }
+
+
+async def dismiss_pending_gift(
+    db: Database,
+    settings: Settings,
+    pending_id: str,
+) -> dict[str, Any]:
+    row = await db.fetchone("SELECT * FROM wardrobe_pending_gifts WHERE id = ?", (pending_id,))
+    if row is None:
+        raise AppError(
+            "ERR_PENDING_GIFT_NOT_FOUND",
+            f"待确认赠衣不存在：{pending_id}",
+            status_code=404,
+            detail={"pending_id": pending_id},
+        )
+    if str(row["status"]) != "pending":
+        raise AppError(
+            "ERR_PENDING_GIFT_ALREADY_HANDLED",
+            f"该待确认赠衣已处理（当前状态：{row['status']}）",
+            status_code=409,
+            detail={"pending_id": pending_id, "status": str(row["status"])},
+        )
+
+    asset_id = str(row["image_asset_id"]) if row["image_asset_id"] else None
+    room_key = str(row["room_key"])
+    now_iso = utc_now_iso()
+
+    async with db.write_transaction() as conn:
+        upd = await conn.execute(
+            """
+            UPDATE wardrobe_pending_gifts
+            SET status = 'dismissed', updated_at = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (now_iso, pending_id),
+        )
+        if upd.rowcount != 1:
+            raise AppError(
+                "ERR_PENDING_GIFT_ALREADY_HANDLED",
+                "该待确认赠衣已被其他操作处理",
+                status_code=409,
+                detail={"pending_id": pending_id},
+            )
+
+    gc_deleted = False
+    if asset_id:
+        gc_deleted = await gc_wardrobe_asset_if_unreferenced(db, settings, asset_id)
+
+    return {
+        "ok": True,
+        "pending_id": pending_id,
+        "room_key": room_key,
+        "status": "dismissed",
+        "asset_gc_deleted": gc_deleted,
+    }
+
+
+async def undo_gift_item(
+    db: Database,
+    settings: Settings,
+    item_id: str,
+) -> dict[str, Any]:
+    existing_row = await db.fetchone("SELECT * FROM wardrobe_items WHERE id = ?", (item_id,))
+    if existing_row is None:
+        raise AppError(
+            "ERR_WARDROBE_ITEM_NOT_FOUND",
+            f"衣橱服饰不存在：{item_id}",
+            status_code=404,
+            detail={"item_id": item_id},
+        )
+    if str(existing_row["source"]) != "gift":
+        raise AppError(
+            "ERR_NOT_A_GIFT_ITEM",
+            "仅支持撤销通过聊天赠衣入库的服饰",
+            status_code=400,
+            detail={"item_id": item_id, "source": str(existing_row["source"])},
+        )
+
+    char_id = str(existing_row["character_id"])
+    old_asset_id = str(existing_row["image_asset_id"]) if existing_row["image_asset_id"] else None
+    today_str = await _resolve_local_date(db)
+    now_iso = utc_now_iso()
+
+    was_wearing = False
+    restored_outfit: dict[str, Any] | None = None
+
+    async with db.write_transaction() as conn:
+        async with conn.execute(
+            "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+            (char_id,),
+        ) as cur:
+            state_row = await cur.fetchone()
+        cur_outfit = parse_current_outfit_json(state_row["current_outfit_json"]) if state_row else None
+        was_wearing = bool(cur_outfit and cur_outfit.get("wardrobe_item_id") == item_id)
+        restored_outfit = cur_outfit
+
+        # Delete the gift's own outfit logs BEFORE deleting wardrobe_items (ON DELETE SET NULL)
+        # so querying the previous log below never resurrects the undone gift itself.
+        await conn.execute(
+            "DELETE FROM character_outfit_logs WHERE character_id = ? AND wardrobe_item_id = ?",
+            (char_id, item_id),
+        )
+        await conn.execute("DELETE FROM wardrobe_items WHERE id = ?", (item_id,))
+
+        if was_wearing:
+            cur_date = (cur_outfit.get("local_date") if cur_outfit else "") or today_str
+            async with conn.execute(
+                """
+                SELECT l.*, w.image_etag AS joined_image_etag, w.category AS joined_category
+                FROM character_outfit_logs l
+                LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
+                WHERE l.character_id = ?
+                ORDER BY l.created_at DESC, l.rowid DESC
+                LIMIT 1
+                """,
+                (char_id,),
+            ) as cur:
+                prev_log = await cur.fetchone()
+
+            outfit_cfg = await _read_config_dict_in_conn(conn, "daily_outfit_by_char_date")
+            if prev_log is not None:
+                restored_outfit = _outfit_from_log_row(prev_log, updated_at=now_iso)
+                await _upsert_character_outfit_in_conn(conn, char_id, restored_outfit, now_iso)
+                restored_line = format_outfit_one_line(
+                    restored_outfit,
+                    max_chars=OUTFIT_DESC_MAX_CHARS,
+                )
+                outfit_cfg[f"{char_id}:{cur_date}"] = restored_line
+                if restored_outfit["local_date"] and restored_outfit["local_date"] != cur_date:
+                    outfit_cfg[f"{char_id}:{restored_outfit['local_date']}"] = restored_line
+            else:
+                restored_outfit = None
+                await _upsert_character_outfit_in_conn(conn, char_id, None, now_iso)
+                outfit_cfg.pop(f"{char_id}:{cur_date}", None)
+
+            await _write_config_dict_in_conn(
+                conn,
+                "daily_outfit_by_char_date",
+                outfit_cfg,
+                now_iso,
+                max_entries=DAILY_OUTFIT_CONFIG_MAX_ENTRIES,
+                sort_by_colon_date=True,
+            )
+
+    gc_deleted = False
+    if old_asset_id:
+        gc_deleted = await gc_wardrobe_asset_if_unreferenced(db, settings, old_asset_id)
+
+    return {
+        "ok": True,
+        "undone": True,
+        "deleted_item_id": item_id,
+        "character_id": char_id,
+        "was_wearing": was_wearing,
+        "restored_outfit": restored_outfit,
+        "asset_gc_deleted": gc_deleted,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Prompt & Schedule Planner Wardrobe Builders
+# ---------------------------------------------------------------------------
+
+
+def _format_seasons_zh(seasons: list[str]) -> str:
+    labels = [_SEASON_ZH[s] for s in WARDROBE_SEASONS if s in seasons]
+    return "".join(labels)
+
+
+async def build_compact_wardrobe_catalog(
+    db: Database,
+    character_id: str,
+    limit: int = 12,
+) -> str:
+    char_id = _validate_character_id(character_id)
+    safe_limit = max(1, min(int(limit), 50))
+    rows = await db.fetchall(
+        """
+        SELECT * FROM wardrobe_items
+        WHERE character_id = ? AND archived = 0
+        ORDER BY is_favorite DESC, wear_count DESC, updated_at DESC, created_at DESC
+        LIMIT ?
+        """,
+        (char_id, safe_limit),
+    )
+    if not rows:
+        return ""
+
+    lines: list[str] = []
+    for row in rows:
+        item = _row_to_wardrobe_item(row)
+        meta_parts = [_CATEGORY_ZH.get(item["category"], item["category"])]
+        season_text = _format_seasons_zh(item["seasons"])
+        if season_text:
+            meta_parts.append(season_text)
+        if item["is_favorite"]:
+            meta_parts.append("常用")
+        short_desc = _collapse_ws(item["description"], 60)
+        lines.append(f"- [{item['id']}] {item['name']}（{'/'.join(meta_parts)}）：{short_desc}")
+    return "\n".join(lines)
+
+
+async def build_planner_wardrobe_brief(
+    db: Database,
+    character_id: str,
+    local_date: str | None = None,
+    limit: int = 16,
+) -> tuple[str, list[dict[str, Any]]]:
+    char_id = _validate_character_id(character_id)
+    resolved_date = await _resolve_local_date(db, local_date)
+    safe_limit = max(1, min(int(limit), 50))
+
+    rows = await db.fetchall(
+        """
+        SELECT * FROM wardrobe_items
+        WHERE character_id = ? AND archived = 0
+        ORDER BY is_favorite DESC, updated_at DESC, created_at DESC
+        LIMIT ?
+        """,
+        (char_id, safe_limit),
+    )
+    if not rows:
+        return "", []
+
+    items = [_row_to_wardrobe_item(r) for r in rows]
+    target_dt = date.fromisoformat(resolved_date)
+    window_start = (target_dt - timedelta(days=3)).isoformat()
+
+    recent_item_ids: set[str] = set()
+    for item in items:
+        lwd = item.get("last_worn_date")
+        if isinstance(lwd, str) and _DATE_RE.fullmatch(lwd):
+            try:
+                delta_days = (target_dt - date.fromisoformat(lwd)).days
+                if 0 <= delta_days <= 3:
+                    recent_item_ids.add(item["id"])
+            except ValueError:
+                pass
+
+    recent_log_rows = await db.fetchall(
+        """
+        SELECT DISTINCT wardrobe_item_id
+        FROM character_outfit_logs
+        WHERE character_id = ?
+          AND wardrobe_item_id IS NOT NULL
+          AND local_date >= ?
+          AND local_date <= ?
+        """,
+        (char_id, window_start, resolved_date),
+    )
+    for r in recent_log_rows:
+        if r["wardrobe_item_id"]:
+            recent_item_ids.add(str(r["wardrobe_item_id"]))
+
+    lines: list[str] = []
+    for item in items:
+        meta_parts = [_CATEGORY_ZH.get(item["category"], item["category"])]
+        season_text = _format_seasons_zh(item["seasons"])
+        if season_text:
+            meta_parts.append(f"季节:{season_text}")
+        if item["weather_tags"]:
+            meta_parts.append(f"天气:{'/'.join(item['weather_tags'][:4])}")
+        if item["is_favorite"]:
+            meta_parts.append("常用")
+        short_desc = _collapse_ws(item["description"], 70)
+        recent_tag = " [近期已穿，优先换别的]" if item["id"] in recent_item_ids else ""
+        lines.append(
+            f"- id={item['id']} | {item['name']}（{'，'.join(meta_parts)}）：{short_desc}{recent_tag}"
+        )
+
+    return "\n".join(lines), items

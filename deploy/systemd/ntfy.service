@@ -1,0 +1,34 @@
+[Unit]
+Description=ntfy Self-Hosted Private Push Server (127.0.0.1:8415)
+Documentation=https://docs.ntfy.sh/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+StateDirectory=ntfy
+StateDirectoryMode=0700
+CacheDirectory=ntfy
+CacheDirectoryMode=0700
+ConfigurationDirectory=ntfy
+ConfigurationDirectoryMode=0750
+
+ExecStart=/usr/local/bin/ntfy serve --config /etc/ntfy/server.yml
+
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=20
+TimeoutStopSec=15
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ntfy
+
+[Install]
+WantedBy=multi-user.target

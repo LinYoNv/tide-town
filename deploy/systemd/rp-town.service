@@ -1,0 +1,44 @@
+[Unit]
+Description=Tide Town Backend & Web Server (127.0.0.1:8410)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/tide-town/backend
+UMask=0077
+
+# Non-secret defaults (rendered by deploy.sh and overridable via /etc/rp-town/rp-town.env)
+Environment=PYTHONUNBUFFERED=1
+Environment=RP_TOWN_HOST=127.0.0.1
+Environment=RP_TOWN_PORT=8410
+Environment=RP_TOWN_DATA_DIR=/var/lib/rp-town
+Environment=RP_TOWN_TIMEZONE=Asia/Shanghai
+Environment=RP_TOWN_FRONTEND_DIST=/opt/tide-town/frontend/dist
+Environment=RP_TOWN_TRACE_MAX_ROWS=300
+Environment=RP_TOWN_TRACE_MAX_BYTES=52428800
+
+# Optional host-local secrets & overrides (chmod 600, NEVER commit to git):
+# RP_TOWN_PASSWORD, RP_TOWN_COOKIE_SECURE, RP_TOWN_CORS_ORIGINS
+EnvironmentFile=-/etc/rp-town/rp-town.env
+
+# Single worker is mandatory to avoid multi-process SQLite WAL & numpy index contention
+ExecStart=/opt/tide-town/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8410 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
+
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30
+TimeoutStopSec=20
+KillSignal=SIGTERM
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rp-town
+
+[Install]
+WantedBy=multi-user.target

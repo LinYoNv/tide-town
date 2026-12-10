@@ -1,0 +1,350 @@
+import { Suspense, lazy, useEffect } from 'react';
+import {
+  BrowserRouter,
+  Navigate,
+  Route,
+  Routes,
+  useNavigate,
+  useSearchParams,
+} from 'react-router-dom';
+import { Layout } from './components/Layout';
+import { LoginGate } from './components/LoginGate';
+import { normalizeCharacterTransit } from './lib/api';
+import { registerDeepLinkListener } from './lib/nativePush';
+import { installGlobalProactivePushBridge } from './lib/proactiveBridge';
+import { townWs } from './lib/ws';
+import { useAppStore } from './stores/appStore';
+
+const TownMapPage = lazy(() =>
+  import('./pages/TownMapPage').then((m) => ({ default: m.TownMapPage })),
+);
+const ChatRoomPage = lazy(() =>
+  import('./pages/ChatRoomPage').then((m) => ({ default: m.ChatRoomPage })),
+);
+const PhoneListPage = lazy(() =>
+  import('./pages/PhoneListPage').then((m) => ({ default: m.PhoneListPage })),
+);
+const SchedulePage = lazy(() =>
+  import('./pages/SchedulePage').then((m) => ({ default: m.SchedulePage })),
+);
+const CharactersPage = lazy(() =>
+  import('./pages/CharactersPage').then((m) => ({ default: m.CharactersPage })),
+);
+const GalleryPage = lazy(() =>
+  import('./pages/GalleryPage').then((m) => ({ default: m.GalleryPage })),
+);
+const MemoirPage = lazy(() => import('./pages/MemoirPage'));
+const KnowledgePage = lazy(() =>
+  import('./pages/KnowledgePage').then((m) => ({ default: m.KnowledgePage })),
+);
+const PromptInspectorPage = lazy(() =>
+  import('./pages/PromptInspectorPage').then((m) => ({ default: m.PromptInspectorPage })),
+);
+const ProvidersSettingsPage = lazy(() =>
+  import('./pages/ProvidersSettingsPage').then((m) => ({ default: m.ProvidersSettingsPage })),
+);
+const KeepAliveHealthPage = lazy(() =>
+  import('./pages/KeepAliveHealthPage').then((m) => ({ default: m.KeepAliveHealthPage })),
+);
+
+function RouteSkeleton() {
+  return (
+    <div
+      data-testid="route-loading-fallback"
+      role="progressbar"
+      aria-label="页面加载中"
+      className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-8 space-y-4"
+    >
+      <div className="h-7 w-40 rounded-xl bg-[#EFE8DC] motion-safe:animate-pulse" />
+      <div className="rounded-3xl bg-white border border-[#E8E0D5] p-6 space-y-3 shadow-[0_2px_14px_rgba(44,37,32,0.03)]">
+        <div className="h-4 w-1/3 rounded-lg bg-[#F2ECE3] motion-safe:animate-pulse" />
+        <div className="h-32 w-full rounded-2xl bg-[#FAF7F2] motion-safe:animate-pulse" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="h-20 rounded-2xl bg-[#FAF7F2] motion-safe:animate-pulse" />
+          <div className="h-20 rounded-2xl bg-[#FAF7F2] motion-safe:animate-pulse" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function WardrobeRedirect() {
+  const [searchParams] = useSearchParams();
+  const charId = searchParams.get('character_id')?.trim();
+  const target = charId
+    ? `/characters?character_id=${encodeURIComponent(charId)}&section=wardrobe`
+    : '/characters?section=wardrobe';
+  return <Navigate to={target} replace />;
+}
+
+function AppShell() {
+  const navigate = useNavigate();
+  const authStatus = useAppStore((s) => s.authStatus);
+  const checkAuth = useAppStore((s) => s.checkAuth);
+  const refreshWorld = useAppStore((s) => s.refreshWorld);
+  const setMovedNotice = useAppStore((s) => s.setMovedNotice);
+  const setCharacterTransit = useAppStore((s) => s.setCharacterTransit);
+  const clearCharacterTransit = useAppStore((s) => s.clearCharacterTransit);
+  const pushToast = useAppStore((s) => s.pushToast);
+  const incrementBackstageUnread = useAppStore((s) => s.incrementBackstageUnread);
+  const incrementDiaryUnread = useAppStore((s) => s.incrementDiaryUnread);
+
+  useEffect(() => {
+    const cleanup = installGlobalProactivePushBridge();
+    return () => {
+      if (typeof cleanup === 'function') {
+        cleanup();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    void checkAuth();
+  }, [checkAuth]);
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated') {
+      townWs.disconnect();
+      return;
+    }
+
+    townWs.connect();
+    const unsubReconnect = townWs.onReconnect(() => {
+      void refreshWorld();
+    });
+    const unsubscribe = townWs.subscribe((msg) => {
+      switch (msg.type) {
+        case 'character.walking': {
+          const transit = normalizeCharacterTransit(msg);
+          if (!transit) break;
+          setCharacterTransit(transit);
+          const charName =
+            transit.character_name ||
+            useAppStore.getState().characters.find((c) => c.id === transit.character_id)?.name ||
+            '她';
+          setMovedNotice({
+            character_id: transit.character_id,
+            character_name: charName,
+            from_room_id: transit.from_room_id,
+            from_room_name: transit.from_room_name || undefined,
+            to_room_id: transit.to_room_id,
+            to_room_name: transit.to_room_name || undefined,
+            to_place_id: transit.to_place_id || undefined,
+            to_place_name: transit.to_place_name || undefined,
+            reason: typeof msg.reason === 'string' && msg.reason ? msg.reason : undefined,
+            is_walking: true,
+            arrive_at: transit.arrive_at,
+            duration_ms: transit.duration_ms,
+            hops: transit.hops,
+            timestamp: Date.now(),
+          });
+          break;
+        }
+        case 'character.moved': {
+          const charId = typeof msg.character_id === 'string' ? msg.character_id.trim() : '';
+          if (charId) {
+            clearCharacterTransit(charId);
+          }
+          const rawName = typeof msg.character_name === 'string' ? msg.character_name.trim() : '';
+          const charName =
+            rawName ||
+            (charId ? useAppStore.getState().characters.find((c) => c.id === charId)?.name : undefined) ||
+            '她';
+          const toRoomId =
+            typeof msg.final_room_id === 'string' && msg.final_room_id.trim()
+              ? msg.final_room_id.trim()
+              : typeof msg.to_room_id === 'string'
+                ? msg.to_room_id.trim()
+                : '';
+          if (charId && toRoomId) {
+            const hopsVal =
+              typeof msg.hops === 'number' && Number.isFinite(msg.hops)
+                ? Math.round(msg.hops)
+                : undefined;
+            setMovedNotice({
+              character_id: charId,
+              character_name: charName,
+              from_room_id: typeof msg.from_room_id === 'string' ? msg.from_room_id : null,
+              from_room_name:
+                typeof msg.from_room_name === 'string' && msg.from_room_name
+                  ? msg.from_room_name
+                  : undefined,
+              to_room_id: toRoomId,
+              to_place_id:
+                typeof msg.to_place_id === 'string' && msg.to_place_id
+                  ? msg.to_place_id
+                  : undefined,
+              to_place_name: typeof msg.to_place_name === 'string' ? msg.to_place_name : undefined,
+              to_room_name: typeof msg.to_room_name === 'string' ? msg.to_room_name : undefined,
+              reason: typeof msg.reason === 'string' ? msg.reason : undefined,
+              is_walking: false,
+              via_walk: typeof msg.via_walk === 'boolean' ? msg.via_walk : undefined,
+              hops: hopsVal,
+              timestamp: Date.now(),
+            });
+          }
+          void refreshWorld();
+          break;
+        }
+        case 'schedule.updated':
+        case 'map.updated':
+        case 'user.moved':
+        case 'outfit.updated':
+        case 'wardrobe.updated': {
+          void refreshWorld();
+          break;
+        }
+        case 'character.woke_up': {
+          const charId = typeof msg.character_id === 'string' ? msg.character_id.trim() : '';
+          const rawName = typeof msg.character_name === 'string' ? msg.character_name.trim() : '';
+          const charName =
+            rawName ||
+            (charId
+              ? useAppStore.getState().characters.find((c) => c.id === charId)?.name
+              : undefined) ||
+            '';
+          if (charName) {
+            const rawUnread =
+              typeof msg.unread_count === 'number'
+                ? msg.unread_count
+                : typeof msg.unread_count === 'string' && msg.unread_count.trim() !== ''
+                  ? Number(msg.unread_count)
+                  : 0;
+            const unreadCount = Number.isFinite(rawUnread)
+              ? Math.max(0, Math.floor(rawUnread))
+              : 0;
+            const catchingUp = msg.catching_up === true;
+            const unreadRooms = Array.isArray(msg.unread_rooms)
+              ? msg.unread_rooms
+                  .map((r) => (typeof r === 'string' ? r.trim() : ''))
+                  .filter(Boolean)
+              : [];
+            const onlyGroupUnread =
+              unreadCount > 0 && unreadRooms.length === 1 && unreadRooms[0] === 'phone:group';
+            const message =
+              unreadCount > 0 && catchingUp
+                ? `${charName} 刚刚醒来，正在查看你留下的 ${unreadCount} 条手机消息…`
+                : unreadCount > 0
+                  ? `${charName} 刚刚醒来，看到了你留下的 ${unreadCount} 条手机消息`
+                  : `${charName}刚刚醒来了`;
+            const actionTo = onlyGroupUnread
+              ? '/phone/group'
+              : charId
+                ? `/phone/${encodeURIComponent(charId)}`
+                : undefined;
+            const actionLabel = actionTo ? (unreadCount > 0 ? '去看看' : '去发消息') : undefined;
+            pushToast({
+              type: 'info',
+              message,
+              actionLabel,
+              actionTo,
+            });
+          }
+          void refreshWorld();
+          break;
+        }
+        case 'backstage.created': {
+          incrementBackstageUnread();
+          const placeName = typeof msg.place_name === 'string' ? msg.place_name.trim() : '';
+          const roomName = typeof msg.room_name === 'string' ? msg.room_name.trim() : '';
+          const where =
+            placeName && roomName ? `${placeName}·${roomName}` : roomName || placeName;
+          pushToast({
+            type: 'info',
+            message: where
+              ? `小镇在「${where}」发生了一场新的幕后小剧场`
+              : '小镇里发生了一场新的幕后小剧场',
+            actionLabel: '去看看',
+            actionTo: '/schedule?tab=backstage',
+          });
+          break;
+        }
+        case 'diary.created': {
+          incrementDiaryUnread();
+          const charId = typeof msg.character_id === 'string' ? msg.character_id.trim() : '';
+          const rawName = typeof msg.character_name === 'string' ? msg.character_name.trim() : '';
+          const charName =
+            rawName ||
+            useAppStore.getState().characters.find((c) => c.id === charId)?.name ||
+            '她';
+          pushToast({
+            type: 'info',
+            message: `${charName}写下了一篇新的今日日记`,
+            actionLabel: '去阅读',
+            actionTo: charId
+              ? `/schedule?tab=diary&char=${encodeURIComponent(charId)}`
+              : '/schedule?tab=diary',
+          });
+          break;
+        }
+        default:
+          break;
+      }
+    });
+
+    return () => {
+      unsubReconnect();
+      unsubscribe();
+      townWs.disconnect();
+    };
+  }, [
+    authStatus,
+    refreshWorld,
+    setMovedNotice,
+    setCharacterTransit,
+    clearCharacterTransit,
+    pushToast,
+    incrementBackstageUnread,
+    incrementDiaryUnread,
+  ]);
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated') {
+      return;
+    }
+    return registerDeepLinkListener(({ path }) => {
+      navigate(path);
+    });
+  }, [authStatus, navigate]);
+
+  // Fail-closed gate: never mount protected routes until authenticated
+  if (authStatus !== 'authenticated') {
+    return <LoginGate />;
+  }
+
+  return (
+    <Layout>
+      <Suspense fallback={<RouteSkeleton />}>
+        <Routes>
+          <Route path="/" element={<TownMapPage />} />
+          <Route path="/town" element={<TownMapPage />} />
+          <Route path="/town/:placeId" element={<TownMapPage />} />
+          <Route path="/room/:roomId" element={<ChatRoomPage mode="in_person" />} />
+          <Route path="/phone" element={<PhoneListPage />} />
+          <Route path="/phone/:target" element={<ChatRoomPage mode="phone" />} />
+          <Route path="/schedule" element={<SchedulePage />} />
+          <Route path="/characters" element={<CharactersPage />} />
+          <Route path="/wardrobe" element={<WardrobeRedirect />} />
+          <Route path="/gallery" element={<GalleryPage />} />
+          <Route path="/memoir" element={<MemoirPage />} />
+          <Route path="/knowledge" element={<KnowledgePage />} />
+          <Route path="/prompt" element={<PromptInspectorPage />} />
+          <Route path="/settings" element={<ProvidersSettingsPage />} />
+          <Route path="/keepalive" element={<KeepAliveHealthPage />} />
+          <Route path="/keep-alive" element={<Navigate to="/keepalive" replace />} />
+          <Route path="*" element={<Navigate to="/town" replace />} />
+        </Routes>
+      </Suspense>
+    </Layout>
+  );
+}
+
+export function App() {
+  return (
+    <BrowserRouter>
+      <AppShell />
+    </BrowserRouter>
+  );
+}
+
+export default App;

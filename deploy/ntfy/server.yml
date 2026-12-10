@@ -1,0 +1,51 @@
+# ntfy Self-Hosted Private Push Server Configuration (Tide Town)
+# Target install path on Ubuntu host: /etc/ntfy/server.yml (chmod 640)
+#
+# Security & disk protection guarantees:
+#   - Loopback only (127.0.0.1:8415); external traffic enters via Caddy :8416.
+#   - auth-default-access: "deny-all" (anonymous HTTP requests receive 401/403).
+#   - Zero plaintext passwords or tokens in this file; manage accounts in user.db.
+#   - Strict cache & attachment quotas protect host root filesystem capacity.
+#
+# First-time operator provisioning (run on Ubuntu after installing ntfy):
+#   ntfy user add --role=admin <admin_user>
+#   ntfy user add <push_user>
+#   ntfy access <push_user> "<private_topic>" rw
+#   ntfy token add <push_user>
+
+# Update to your real public or VPN URL before enabling mobile push,
+# e.g. "https://push.example.com" or "http://198.51.100.20:8416"
+base-url: "http://127.0.0.1:8416"
+
+# Listen strictly on loopback; external clients connect via Caddy (:8416)
+listen-http: "127.0.0.1:8415"
+
+# Running behind local Caddy reverse proxy (:8416 -> 127.0.0.1:8415)
+behind-proxy: true
+
+# Strict authentication: deny all anonymous publish/subscribe access
+auth-file: "/var/lib/ntfy/user.db"
+auth-default-access: "deny-all"
+enable-login: true
+enable-signup: false
+enable-reservations: false
+
+# Message & attachment cache hard limits (protect root filesystem capacity)
+cache-file: "/var/cache/ntfy/cache.db"
+cache-duration: "24h"
+cache-batch-size: 20
+cache-batch-timeout: "500ms"
+
+attachment-cache-dir: "/var/cache/ntfy/attachments"
+attachment-total-size-limit: "50M"
+attachment-file-size-limit: "5M"
+attachment-expiry-duration: "12h"
+
+# Keep mobile F-Droid ntfy long connections alive through NAT
+keepalive-interval: "45s"
+manager-interval: "1m"
+
+# Keep all notifications strictly local; never relay to public ntfy.sh
+upstream-base-url: ""
+
+log-level: "info"

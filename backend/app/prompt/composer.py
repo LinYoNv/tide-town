@@ -1,0 +1,1885 @@
+"""Transparent static/dynamic layered PromptComposer with KV-Cache friendly dynamic blocks."""
+
+from __future__ import annotations
+
+import base64
+import inspect
+import json
+import logging
+import math
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from app.chat.timeline_service import (
+    TimelineService,
+    format_phone_channel_label,
+    get_unread_sleep_group_floor_seq,
+    resolve_upload_file,
+)
+from app.chat.voice_tag import (
+    VOICE_META_CONFIG_KEY,
+    ExplicitVoiceRequest,
+    clean_voice_transcript,
+    strip_voice_tags_for_display,
+)
+from app.config import AppError, Settings
+from app.db.database import Database
+from app.prompt.templates import (
+    DYNAMIC_SLOT_TAGS,
+    escape_angle_brackets,
+    estimate_tokens,
+    flatten_dynamic_block,
+    substitute_template_vars,
+)
+from app.world import wardrobe_store
+
+logger = logging.getLogger(__name__)
+
+_WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+IDLE_GAP_THRESHOLD_SECONDS: float = 3600.0
+_HISTORY_REPLY_EXCERPT_MAX_CHARS: int = 80
+_LEADING_TIME_CHANNEL_PREFIX_RE = re.compile(
+    r"^\s*\[(?:(?:\d{2,4}-)?\d{2}-\d{2}\s+)?\d{1,2}:\d{2}\s*[·•]\s*[^\]]{1,32}\]\s*"
+)
+
+# Pure-static <voice> tool spec placed in static_prefix (never changes across turns -> preserves KV-Cache).
+VOICE_TOOL_STATIC_SPEC: str = (
+    "【语音工具】如需发送语音，可在回复中使用 `<voice sec=\"秒数\">口语台词</voice>`（或省略 sec 属性）：\n"
+    "- 标签内只写要开口朗读的自然口语，不要写括号动作/旁白描写，也不要重复外部文字。\n"
+    "- 可在台词中自然使用英文方括号情绪标签（如 `[whispering]`、`[laughing]`、`[sigh]`）。\n"
+    "- 是否发送语音及目标时长以本轮实时状态中的语音提示为准；未触发时正常纯文字回复即可。"
+)
+
+
+def format_voice_directive(
+    *,
+    explicit_req: ExplicitVoiceRequest | dict[str, Any] | None = None,
+    proactive_allowed: bool = False,
+    in_cooldown: bool = False,
+    enabled: bool = True,
+) -> str:
+    """Format the per-turn dynamic_tail voice directive (strictly outside static_prefix)."""
+    if not enabled:
+        return "语音提示：本轮仅用纯文字回复，不要使用 <voice> 标签。"
+
+    requested = False
+    target_sec: int | None = None
+    min_chars = 20
+    max_chars = 60
+    if isinstance(explicit_req, ExplicitVoiceRequest):
+        requested = explicit_req.requested
+        target_sec = explicit_req.target_seconds
+        min_chars = explicit_req.target_min_chars or 20
+        max_chars = explicit_req.target_max_chars or 60
+    elif isinstance(explicit_req, dict):
+        requested = bool(explicit_req.get("requested", False))
+        raw_sec = explicit_req.get("target_seconds")
+        target_sec = int(raw_sec) if raw_sec is not None else None
+        min_chars = int(explicit_req.get("target_min_chars") or 20)
+        max_chars = int(explicit_req.get("target_max_chars") or 60)
+
+    if requested:
+        if target_sec is not None:
+            return (
+                f"语音指令：用户明确要求约 {target_sec} 秒的语音。本轮必须在回复中使用 "
+                f'<voice sec="{target_sec}">口语台词</voice>，标签内写约 {min_chars}–{max_chars} 字自然口语'
+                "（可用 [whispering] 等情绪标签，不要写括号动作描写）。"
+            )
+        return (
+            "语音指令：用户明确要求发送语音。本轮必须在回复中使用 "
+            f"<voice>口语台词</voice>，标签内写约 {min_chars}–{max_chars} 字自然口语"
+            "（可用 [whispering] 等情绪标签，不要写括号动作描写）。"
+        )
+
+    if proactive_allowed and not in_cooldown:
+        return (
+            "语音提示：若此刻情绪浓烈、撒娇、道晚安、安慰或说悄悄话，可偶尔主动附带一条 5–15 秒的 "
+            '<voice sec="秒数">口语台词</voice>；日常闲聊保持纯文字即可，不要每轮都发。'
+        )
+
+    return "语音提示：本轮仅用纯文字回复，不要使用 <voice> 标签。"
+
+
+def _resolve_voice_directive(voice_directive: str | dict[str, Any] | None) -> str:
+    if voice_directive is None:
+        return ""
+    if isinstance(voice_directive, str):
+        return voice_directive.strip()
+    if isinstance(voice_directive, dict):
+        return format_voice_directive(
+            explicit_req=voice_directive.get("explicit_req"),
+            proactive_allowed=bool(voice_directive.get("proactive_allowed", False)),
+            in_cooldown=bool(voice_directive.get("in_cooldown", False)),
+            enabled=bool(voice_directive.get("enabled", True)),
+        )
+    return ""
+
+
+def _parse_message_metadata(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    return {}
+
+
+def _format_history_voice_content(
+    raw_content: str,
+    msg: dict[str, Any],
+    voice_meta_by_msg_id: dict[str, dict[str, Any]] | None,
+    audio_duration_by_asset_id: dict[str, int] | None,
+) -> str:
+    """Annotate history messages carrying voice metadata or audio_asset_id without leaking <voice> XML."""
+    text = raw_content
+    inline_extracted_sec: float | None = None
+    inline_extracted_text = ""
+    if text and ("<voice" in text.lower() or "</voice" in text.lower()):
+        cleaned_text, extracted = strip_voice_tags_for_display(text)
+        text = cleaned_text
+        if extracted is not None:
+            inline_extracted_text = clean_voice_transcript(extracted.text)
+            inline_extracted_sec = extracted.target_sec
+
+    meta = _parse_message_metadata(msg.get("metadata_json"))
+    if isinstance(msg.get("metadata"), dict):
+        meta.update(msg["metadata"])
+    msg_id = msg.get("id")
+    if voice_meta_by_msg_id and msg_id is not None:
+        persisted = voice_meta_by_msg_id.get(str(msg_id))
+        if isinstance(persisted, dict):
+            meta = {**persisted, **meta}
+
+    audio_asset_id = str(msg.get("audio_asset_id") or "").strip()
+    has_voice_meta = bool(meta.get("voice_text") or meta.get("voice_source") or meta.get("voice_only"))
+    if not audio_asset_id and not has_voice_meta and not inline_extracted_text:
+        return text
+
+    duration_sec: int | None = None
+    raw_dur_ms = msg.get("audio_duration_ms")
+    if raw_dur_ms is None and audio_asset_id and audio_duration_by_asset_id:
+        raw_dur_ms = audio_duration_by_asset_id.get(audio_asset_id)
+    if raw_dur_ms is None:
+        raw_dur_ms = meta.get("duration_ms")
+    if isinstance(raw_dur_ms, (int, float)) and raw_dur_ms > 0:
+        duration_sec = max(1, int(round(float(raw_dur_ms) / 1000.0)))
+    else:
+        raw_target = meta.get("voice_target_sec", meta.get("duration_sec", inline_extracted_sec))
+        if isinstance(raw_target, (int, float)) and raw_target > 0:
+            duration_sec = max(1, int(round(float(raw_target))))
+
+    dur_label = f"{duration_sec}秒" if duration_sec is not None else ""
+    meta_voice_text = clean_voice_transcript(str(meta.get("voice_text") or inline_extracted_text or ""))
+    voice_only = bool(meta.get("voice_only", False))
+
+    if voice_only:
+        if text:
+            return f"{text}（语音{dur_label}）"
+        return f"（语音{dur_label}：{meta_voice_text}）" if meta_voice_text else f"（语音{dur_label}）"
+    if meta_voice_text and meta_voice_text not in text:
+        if text:
+            return f"{text}\n（附带语音{dur_label}：{meta_voice_text}）"
+        return f"（语音{dur_label}：{meta_voice_text}）"
+    if text:
+        return f"{text}（已附语音{dur_label}）"
+    return f"（语音{dur_label}）"
+
+
+def _format_reply_quote_line(
+    reply_to: dict[str, Any] | None,
+    *,
+    max_excerpt_chars: int = _HISTORY_REPLY_EXCERPT_MAX_CHARS,
+) -> str:
+    """Render a deterministic inline quote prefix for history messages (never modifies static_prefix)."""
+    if not isinstance(reply_to, dict) or reply_to.get("recalled"):
+        return ""
+
+    sender_name = " ".join(
+        str(reply_to.get("sender_name") or reply_to.get("sender_id") or "").split()
+    ) or "对方"
+    raw_excerpt = " ".join(str(reply_to.get("excerpt") or "").split())
+    if max_excerpt_chars > 0 and len(raw_excerpt) > max_excerpt_chars:
+        excerpt = raw_excerpt[: max_excerpt_chars - 1].rstrip() + "…"
+    else:
+        excerpt = raw_excerpt
+
+    raw_att_count = reply_to.get("attachment_count")
+    try:
+        att_count = int(raw_att_count) if raw_att_count is not None else 0
+    except (TypeError, ValueError):
+        att_count = 0
+    has_attachments = bool(reply_to.get("has_attachments")) or att_count > 0
+
+    if excerpt:
+        suffix = "[含图片]" if has_attachments else ""
+        return f"[回复 {sender_name}「{excerpt}」]{suffix}"
+    if has_attachments:
+        return f"[回复 {sender_name}「[含图片]」]"
+    return ""
+
+
+def _is_reply_visible_to_character(
+    msg: dict[str, Any],
+    reply_to: Any,
+    character_id: str,
+    blocked_reply_ids: set[int] | None = None,
+) -> bool:
+    """Verify quoted target is non-recalled and strictly within the same character visibility domain."""
+    if not isinstance(reply_to, dict) or reply_to.get("recalled"):
+        return False
+
+    raw_rid = reply_to.get("id")
+    if blocked_reply_ids and raw_rid is not None:
+        try:
+            if int(raw_rid) in blocked_reply_ids:
+                logger.warning(
+                    "Blocked invisible/recalled reply_to id=%s from entering prompt of character_id=%s",
+                    raw_rid,
+                    character_id,
+                )
+                return False
+        except (TypeError, ValueError):
+            pass
+
+    if "visible_char_ids" in reply_to and reply_to["visible_char_ids"] is not None:
+        rt_vis = reply_to["visible_char_ids"]
+        if isinstance(rt_vis, (list, tuple, set)) and character_id not in rt_vis:
+            logger.critical(
+                "Isolation safeguard blocked reply_to id=%s (visible=%r) for character_id=%s",
+                raw_rid,
+                rt_vis,
+                character_id,
+            )
+            return False
+
+    rt_room = reply_to.get("room_key")
+    msg_room = msg.get("room_key")
+    if rt_room and msg_room and str(rt_room) != str(msg_room):
+        logger.critical(
+            "Isolation safeguard blocked cross-room reply_to id=%s (target_room=%s msg_room=%s) for character_id=%s",
+            raw_rid,
+            rt_room,
+            msg_room,
+            character_id,
+        )
+        return False
+
+    return True
+
+
+@dataclass
+class ComposedPrompt:
+    system_prompt: str
+    messages: list[dict[str, Any]]
+    manifest: dict[str, Any]
+
+
+def _parse_iso_utc_optional(value: str | None) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_iso_utc(value: str | None) -> datetime:
+    parsed = _parse_iso_utc_optional(value)
+    return parsed if parsed is not None else datetime.now(timezone.utc)
+
+
+def _format_local_hhmm(
+    iso_utc: str | None,
+    tz: ZoneInfo,
+    *,
+    reference_local_date: date | None = None,
+) -> str:
+    """Format timestamps in midnight-stable `MM-DD HH:MM` to avoid prefix cache invalidation at 00:00."""
+    _ = reference_local_date  # kept for backward-compatible signature
+    local_dt = _parse_iso_utc(iso_utc).astimezone(tz)
+    return local_dt.strftime("%m-%d %H:%M")
+
+
+def format_idle_gap_hint(
+    delta_seconds: float,
+    *,
+    for_live_state: bool = False,
+) -> str:
+    """Format a concise Chinese idle-gap hint when silence is >= 1 hour (3600s).
+
+    Returns ``""`` when ``delta_seconds < 3600`` or not a finite number.
+    - Default (history divider): ``[距上条对话已过 3 小时，以上为历史消息]``
+    - ``for_live_state=True``: ``时间间隔提示：距上次对话已过 3 小时，以上对话均为历史消息。``
+    """
+    try:
+        delta = float(delta_seconds)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(delta) or delta < IDLE_GAP_THRESHOLD_SECONDS:
+        return ""
+
+    if delta >= 86400.0:
+        days = int(delta // 86400.0)
+        duration = f"{days} 天"
+    else:
+        hours = int(delta // 3600.0)
+        duration = f"{hours} 小时"
+
+    if for_live_state:
+        return f"时间间隔提示：距上次对话已过 {duration}，以上对话均为历史消息。"
+    return f"[距上条对话已过 {duration}，以上为历史消息]"
+
+
+def _truncate_text(text: str, max_chars: int | None) -> tuple[str, bool]:
+    if max_chars is None or max_chars <= 0 or len(text) <= max_chars:
+        return text, False
+    return text[:max_chars], True
+
+
+def _dedupe_int_ids(ids: list[int]) -> list[int]:
+    seen: set[int] = set()
+    result: list[int] = []
+    for item in ids:
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 and val not in seen:
+            seen.add(val)
+            result.append(val)
+    return result
+
+
+def _join_non_empty(*parts: str) -> str:
+    cleaned = [p for p in parts if isinstance(p, str) and p.strip() != ""]
+    return "\n".join(cleaned)
+
+
+def _parse_outfit_json(raw_json: Any) -> dict[str, Any] | None:
+    if isinstance(raw_json, dict):
+        return raw_json if raw_json else None
+    if not raw_json or not isinstance(raw_json, str):
+        return None
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) and parsed else None
+
+
+class PromptComposer:
+    """Builds transparent, cache-friendly, layered system prompt + messages + manifest."""
+
+    def __init__(
+        self,
+        db: Database,
+        settings: Settings,
+        timeline_service: TimelineService | None = None,
+        calendar_service: Any = None,
+        state_service: Any = None,
+        schedule_service: Any = None,
+        worldbook_engine: Any = None,
+        memory_retriever: Any = None,
+        wardrobe_service: Any = None,
+    ) -> None:
+        self.db = db
+        self.settings = settings
+        self.timeline_service = timeline_service or TimelineService(db, settings)
+        self.calendar_service = calendar_service
+        self.state_service = state_service
+        self.schedule_service = schedule_service
+        self.worldbook_engine = worldbook_engine
+        self.memory_retriever = memory_retriever
+        self.wardrobe_service = wardrobe_service
+        self._last_schedule_fp_by_char: dict[str, str] = {}
+
+    async def build(
+        self,
+        *,
+        character_id: str,
+        channel: str = "in_person",
+        room_id: str | None = None,
+        room_key: str | None = None,
+        extra_dynamic: dict[str, str] | None = None,
+        extra_manifest_meta: dict[str, dict[str, Any]] | None = None,
+        history_messages: list[dict[str, Any]] | None = None,
+        current_user_message: dict[str, Any] | None = None,
+        now_utc: datetime | None = None,
+        voice_directive: str | dict[str, Any] | None = None,
+    ) -> ComposedPrompt:
+        char_row = await self.db.fetchone(
+            "SELECT * FROM characters WHERE id = ?",
+            (character_id,),
+        )
+        if char_row is None:
+            raise AppError(
+                "ERR_CHARACTER_NOT_FOUND",
+                f"角色不存在：{character_id}",
+                status_code=404,
+                detail={"character_id": character_id},
+            )
+
+        char_name: str = char_row["name"]
+        persona_raw: str = char_row["persona_text"]
+
+        state_row = await self.db.fetchone(
+            "SELECT * FROM character_states WHERE character_id = ?",
+            (character_id,),
+        )
+
+        # Load global configuration
+        tz_name = str(await self.db.get_config("system_timezone", self.settings.system_timezone))
+        try:
+            local_tz = ZoneInfo(tz_name)
+        except Exception:
+            logger.warning("Invalid system_timezone=%r; falling back to UTC", tz_name)
+            local_tz = ZoneInfo("UTC")
+
+        effective_now_utc = now_utc or datetime.now(timezone.utc)
+        today_local_date = effective_now_utc.astimezone(local_tz).date()
+
+        user_persona_cfg = await self.db.get_config("user_persona", {"name": "你", "description": ""})
+        if isinstance(user_persona_cfg, dict):
+            user_name = str(user_persona_cfg.get("name") or "你")
+            user_desc = str(user_persona_cfg.get("description") or "")
+        else:
+            user_name = "你"
+            user_desc = str(user_persona_cfg or "")
+
+        town_world_prompt = str(await self.db.get_config("town_world_prompt", "") or "")
+        user_room_id = await self.db.get_config("user_room_id", None)
+        history_max_turns = int(await self.db.get_config("history_max_turns", 24))
+        history_max_chars = int(await self.db.get_config("history_max_chars", 18000))
+        vision_recent_turns = int(await self.db.get_config("vision_recent_turns", 3))
+
+        # Resolve character room & user room metadata
+        char_room_id = state_row["room_id"] if state_row is not None else None
+        active_room_id = room_id or char_room_id
+
+        char_loc = await self._load_room_context(char_room_id)
+        active_loc = await self._load_room_context(active_room_id)
+        user_loc = await self._load_room_context(user_room_id)
+
+        scope_place_id = active_loc["place_id"] if active_loc else None
+        scope_room_id = active_loc["room_id"] if active_loc else None
+
+        effective_room_key = str(room_key or "").strip()
+        if not effective_room_key and current_user_message is not None:
+            effective_room_key = str(current_user_message.get("room_key") or "").strip()
+        if not effective_room_key and channel == "in_person" and active_room_id:
+            effective_room_key = f"room:{active_room_id}"
+
+        slots = await self.db.fetchall("SELECT * FROM prompt_slots ORDER BY sort_order ASC, id ASC")
+        slot_by_key = {str(s["slot_key"]): s for s in slots}
+
+        # Pre-load visible history once so worldbook & memory recall share exact visibility-scoped inputs
+        history_slot = slot_by_key.get("history")
+        history_slot_max = history_slot["max_chars"] if history_slot is not None else None
+        effective_history_max_chars = (
+            int(history_slot_max)
+            if (history_slot_max is not None and int(history_slot_max) > 0)
+            else history_max_chars
+        )
+        hidden_reply_ids: set[int] = set()
+        if history_messages is None:
+            raw_hist_rows = await self.timeline_service.get_visible_history_for_character(
+                character_id,
+                max_turns=history_max_turns,
+                max_chars=effective_history_max_chars,
+                current_room_key=effective_room_key or None,
+            )
+        else:
+            # Enforce character visibility & unread sleep-group isolation even on caller-supplied history
+            unread_group_floor: int | None = None
+            if effective_room_key != "phone:group":
+                unread_group_floor = await get_unread_sleep_group_floor_seq(self.db, character_id)
+            excluded_sleep_group = 0
+            raw_hist_rows = []
+            for m in history_messages:
+                if character_id not in (m.get("visible_char_ids") or []):
+                    if m.get("id") is not None:
+                        try:
+                            hidden_reply_ids.add(int(m["id"]))
+                        except (TypeError, ValueError):
+                            pass
+                    continue
+                if (
+                    unread_group_floor is not None
+                    and str(m.get("room_key") or "").strip() == "phone:group"
+                    and m.get("seq") is not None
+                    and int(m["seq"]) > unread_group_floor
+                ):
+                    excluded_sleep_group += 1
+                    if m.get("id") is not None:
+                        try:
+                            hidden_reply_ids.add(int(m["id"]))
+                        except (TypeError, ValueError):
+                            pass
+                    continue
+                raw_hist_rows.append(m)
+            if excluded_sleep_group > 0:
+                logger.info(
+                    "Excluded %d unread sleeping phone:group message(s) (seq > %d) from caller-supplied history "
+                    "for character_id=%s (current_room_key=%r)",
+                    excluded_sleep_group,
+                    unread_group_floor,
+                    character_id,
+                    effective_room_key or None,
+                )
+
+        if current_user_message is not None:
+            raw_hist_rows = [*raw_hist_rows, current_user_message]
+
+        # Defense-in-depth: when caller supplies history or current_user_message, verify any DB-backed reply_to visibility.
+        if history_messages is not None or current_user_message is not None:
+            reply_id_to_msg_rooms: dict[int, set[str]] = {}
+            for m in raw_hist_rows:
+                rt = m.get("reply_to")
+                if not isinstance(rt, dict) or rt.get("recalled"):
+                    continue
+                raw_rid = rt.get("id")
+                if raw_rid is None:
+                    continue
+                try:
+                    rid = int(raw_rid)
+                except (TypeError, ValueError):
+                    continue
+                if rid > 0 and rid not in hidden_reply_ids:
+                    rooms_set = reply_id_to_msg_rooms.setdefault(rid, set())
+                    if m.get("room_key"):
+                        rooms_set.add(str(m["room_key"]))
+
+            if reply_id_to_msg_rooms:
+                check_ids = sorted(reply_id_to_msg_rooms.keys())
+                placeholders = ",".join("?" for _ in check_ids)
+                rt_rows = await self.db.fetchall(
+                    f"""
+                    SELECT id, room_key, visible_char_ids_json, recalled_at
+                    FROM timeline_messages
+                    WHERE id IN ({placeholders})
+                    """,
+                    check_ids,
+                )
+                for rrow in rt_rows:
+                    rid = int(rrow["id"])
+                    try:
+                        rt_vis = json.loads(rrow["visible_char_ids_json"] or "[]")
+                    except (TypeError, ValueError):
+                        rt_vis = []
+                    msg_rooms = reply_id_to_msg_rooms.get(rid) or set()
+                    cross_room = bool(msg_rooms) and any(
+                        mr != str(rrow["room_key"]) for mr in msg_rooms
+                    )
+                    if rrow["recalled_at"] is not None or character_id not in rt_vis or cross_room:
+                        hidden_reply_ids.add(rid)
+
+        # Extract the raw latest & previous human utterances (without [MM-DD HH:MM ...] prefixes or peer replies)
+        latest_user_text = ""
+        prev_user_text = ""
+        for msg_row in reversed(raw_hist_rows):
+            if msg_row.get("sender_type") == "user":
+                txt = str(msg_row.get("content") or "")
+                if not latest_user_text:
+                    latest_user_text = txt
+                elif txt.strip() and txt.strip() != latest_user_text.strip():
+                    prev_user_text = txt
+                    break
+
+        # Locate latest valid visible history timestamp for >=1h idle-gap detection in <live_state>
+        last_history_dt: datetime | None = None
+        for msg_row in reversed(raw_hist_rows):
+            parsed_dt = _parse_iso_utc_optional(msg_row.get("created_at"))
+            if parsed_dt is not None:
+                last_history_dt = parsed_dt
+                break
+
+        # Evaluate Worldbook once (strict 3-level scope + recursion + budget attribution)
+        wb_static_slot = slot_by_key.get("wb_static")
+        wb_dynamic_slot = slot_by_key.get("wb_dynamic")
+        wb_static_enabled = bool(wb_static_slot["enabled"]) if wb_static_slot is not None else False
+        wb_dynamic_enabled = bool(wb_dynamic_slot["enabled"]) if wb_dynamic_slot is not None else False
+
+        wb_result: Any = None
+        wb_static_matched: list[dict[str, Any]] = []
+        wb_dynamic_matched: list[dict[str, Any]] = []
+        wb_static_dropped: list[dict[str, Any]] = []
+        wb_dynamic_dropped: list[dict[str, Any]] = []
+        if self.worldbook_engine is not None and (wb_static_enabled or wb_dynamic_enabled):
+            wb_result = await self.worldbook_engine.evaluate(
+                raw_hist_rows,
+                character_id=character_id,
+                place_id=scope_place_id,
+                room_id=scope_room_id,
+            )
+            wb_static_matched = [
+                e for e in (wb_result.matched_entries or []) if e.get("insertion_slot") == "static_prefix"
+            ]
+            wb_dynamic_matched = [
+                e for e in (wb_result.matched_entries or []) if e.get("insertion_slot") != "static_prefix"
+            ]
+            wb_static_dropped = [
+                d for d in (wb_result.dropped_items or []) if d.get("insertion_slot") == "static_prefix"
+            ]
+            wb_dynamic_dropped = [
+                d for d in (wb_result.dropped_items or []) if d.get("insertion_slot") != "static_prefix"
+            ]
+
+        # Evaluate character-isolated Long-Term Memory recall once (strictly read-only!)
+        memory_recall: Any = None
+        if self.memory_retriever is not None:
+            rel_slot = slot_by_key.get("relevant_memories")
+            brief_slot = slot_by_key.get("memory_briefing")
+            rel_slot_max = rel_slot["max_chars"] if rel_slot is not None else None
+            if rel_slot_max is not None and int(rel_slot_max) > 0:
+                mem_max_chars = int(rel_slot_max)
+            else:
+                mem_max_chars = int(await self.db.get_config("memory_max_chars", 1800) or 1800)
+            brief_enabled = bool(brief_slot["enabled"]) if brief_slot is not None else True
+            recall_kwargs: dict[str, Any] = {
+                "now": now_utc,
+                "max_chars": mem_max_chars,
+                "include_briefing": brief_enabled,
+            }
+            try:
+                recall_sig = inspect.signature(self.memory_retriever.recall)
+                if "prev_user_text" in recall_sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in recall_sig.parameters.values()
+                ):
+                    recall_kwargs["prev_user_text"] = prev_user_text or None
+            except (TypeError, ValueError):
+                pass
+            memory_recall = await self.memory_retriever.recall(
+                character_id,
+                latest_user_text,
+                **recall_kwargs,
+            )
+
+        static_blocks: list[str] = []
+        dynamic_blocks: list[str] = []
+        messages: list[dict[str, Any]] = []
+        slot_manifests: list[dict[str, Any]] = []
+        dropped_items: list[dict[str, Any]] = []
+        final_recalled_memory_ids: list[int] = []
+
+        extra_dyn = dict(extra_dynamic or {})
+        extra_meta = extra_manifest_meta or {}
+        formatted_voice_directive = _resolve_voice_directive(voice_directive)
+        voice_directive_injected = False
+
+        # Batch-load voice metadata & audio durations once if history is non-empty (0 extra queries otherwise)
+        voice_meta_by_msg_id: dict[str, dict[str, Any]] = {}
+        audio_duration_by_asset_id: dict[str, int] = {}
+        if raw_hist_rows:
+            raw_voice_meta = await self.db.get_config(VOICE_META_CONFIG_KEY, {})
+            if isinstance(raw_voice_meta, dict):
+                voice_meta_by_msg_id = {
+                    str(k): v for k, v in raw_voice_meta.items() if isinstance(v, dict)
+                }
+            asset_ids = sorted(
+                {
+                    str(m["audio_asset_id"]).strip()
+                    for m in raw_hist_rows
+                    if m.get("audio_asset_id") and m.get("audio_duration_ms") is None
+                }
+            )
+            if asset_ids:
+                ph = ",".join("?" for _ in asset_ids)
+                try:
+                    dur_rows = await self.db.fetchall(
+                        f"SELECT id, duration_ms FROM audio_assets WHERE id IN ({ph})",
+                        asset_ids,
+                    )
+                    for drow in dur_rows:
+                        if drow["duration_ms"] is not None:
+                            audio_duration_by_asset_id[str(drow["id"])] = int(drow["duration_ms"])
+                except Exception as exc:
+                    logger.warning("Failed batch-loading audio_assets durations for prompt history: %s", exc)
+
+        vision_stats: dict[str, Any] = {
+            "recent_turns": vision_recent_turns,
+            "attached_image_count": 0,
+            "degraded_image_count": 0,
+            "degraded_message_ids": [],
+        }
+        history_summary_text = ""
+        on_demand_timeline_text = ""
+
+        for order_idx, slot in enumerate(slots, start=1):
+            slot_key: str = slot["slot_key"]
+            display_name: str = slot["display_name"]
+            section: str = slot["section"]
+            enabled = bool(slot["enabled"])
+            max_chars = slot["max_chars"]
+
+            entry_meta: dict[str, Any] = {
+                "order": order_idx,
+                "sort_order": int(slot["sort_order"]),
+                "slot_key": slot_key,
+                "display_name": display_name,
+                "section": section,
+                "enabled": enabled,
+                "chars": 0,
+                "truncated": False,
+                "rendered_text": "",
+            }
+            if slot_key in extra_meta and isinstance(extra_meta[slot_key], dict):
+                entry_meta.update(extra_meta[slot_key])
+
+            if slot_key == "relevant_memories" and memory_recall is not None:
+                entry_meta["route_layer"] = memory_recall.route_layer
+                entry_meta["recalled_ids"] = []
+                entry_meta["blocked_candidates"] = list(memory_recall.blocked_candidates or [])
+                entry_meta["degraded_to_fts"] = bool(memory_recall.degraded_to_fts)
+
+            if not enabled:
+                slot_manifests.append(entry_meta)
+                continue
+
+            if section == "static_prefix":
+                rendered, truncated, slot_dropped = await self._render_static_slot(
+                    slot_key=slot_key,
+                    slot_row=slot,
+                    character_id=character_id,
+                    char_name=char_name,
+                    persona_raw=persona_raw,
+                    user_name=user_name,
+                    user_desc=user_desc,
+                    town_world_prompt=town_world_prompt,
+                    scope_place_id=scope_place_id,
+                    scope_room_id=scope_room_id,
+                    max_chars=max_chars,
+                    wb_result=wb_result,
+                    wb_static_dropped=wb_static_dropped,
+                    memory_recall=memory_recall,
+                )
+                dropped_items.extend(slot_dropped)
+                if slot_key == "wb_static" and wb_result is not None:
+                    entry_meta["matched_entries"] = wb_static_matched
+                if rendered != "":
+                    static_blocks.append(rendered)
+                    entry_meta["chars"] = len(rendered)
+                    entry_meta["truncated"] = truncated
+                    entry_meta["rendered_text"] = rendered
+                slot_manifests.append(entry_meta)
+
+            elif section == "history":
+                built_msgs, hist_summary, v_stats, hist_dropped = self._build_history_messages(
+                    character_id=character_id,
+                    hist_rows=raw_hist_rows,
+                    local_tz=local_tz,
+                    vision_recent_turns=vision_recent_turns,
+                    current_room_key=effective_room_key or None,
+                    reference_local_date=today_local_date,
+                    blocked_reply_ids=hidden_reply_ids,
+                    voice_meta_by_msg_id=voice_meta_by_msg_id,
+                    audio_duration_by_asset_id=audio_duration_by_asset_id,
+                )
+                messages = built_msgs
+                vision_stats = v_stats
+                dropped_items.extend(hist_dropped)
+                history_summary_text = hist_summary
+
+                entry_meta["chars"] = len(history_summary_text)
+                entry_meta["message_count"] = len(messages)
+                entry_meta["vision"] = vision_stats
+                entry_meta["rendered_text"] = hist_summary
+                slot_manifests.append(entry_meta)
+
+            elif section == "dynamic_tail":
+                tag = DYNAMIC_SLOT_TAGS.get(slot_key, "system_note")
+                if slot_key == "live_state":
+                    raw_body, on_demand_tl = await self._render_live_state_body(
+                        character_id=character_id,
+                        char_name=char_name,
+                        user_name=user_name,
+                        channel=channel,
+                        state_row=state_row,
+                        char_loc=char_loc,
+                        active_loc=active_loc,
+                        user_loc=user_loc,
+                        local_tz=local_tz,
+                        now_utc=now_utc,
+                        extra_text=extra_dyn.get("live_state", ""),
+                        latest_user_text=latest_user_text,
+                        last_history_dt=last_history_dt,
+                        effective_now_utc=effective_now_utc,
+                    )
+                    if on_demand_tl:
+                        on_demand_timeline_text = on_demand_tl
+                elif slot_key == "wb_dynamic":
+                    if wb_result is not None:
+                        entry_meta["matched_entries"] = wb_dynamic_matched
+                        dropped_items.extend(wb_dynamic_dropped)
+                        raw_body = _join_non_empty(
+                            str(wb_result.dynamic_text or ""),
+                            extra_dyn.get("wb_dynamic", ""),
+                        )
+                    else:
+                        raw_body = extra_dyn.get("wb_dynamic", "")
+                elif slot_key == "memory_briefing":
+                    mem_brief = (
+                        str(memory_recall.memory_briefing_text or "")
+                        if memory_recall is not None
+                        else ""
+                    )
+                    raw_body = _join_non_empty(mem_brief, extra_dyn.get("memory_briefing", ""))
+                elif slot_key == "relevant_memories":
+                    mem_text = (
+                        str(memory_recall.relevant_memories_text or "")
+                        if memory_recall is not None
+                        else ""
+                    )
+                    if memory_recall is not None:
+                        for blocked in memory_recall.blocked_candidates or []:
+                            if blocked.get("reason") == "budget_truncated":
+                                dropped_items.append(
+                                    {
+                                        "source": f"memory:{blocked.get('id')}",
+                                        "reason": "budget_truncated",
+                                    }
+                                )
+                    raw_body = _join_non_empty(mem_text, extra_dyn.get("relevant_memories", ""))
+                elif slot_key == "current_state_peer":
+                    unread_peer_text = await self._render_unread_peer_dynamics(
+                        character_id=character_id,
+                        room_key=room_key,
+                        active_room_id=active_room_id,
+                        local_tz=local_tz,
+                        reference_local_date=today_local_date,
+                    )
+                    wardrobe_catalog_text = ""
+                    if latest_user_text and wardrobe_store.needs_wardrobe_prompt_context(latest_user_text):
+                        try:
+                            catalog = await wardrobe_store.build_compact_wardrobe_catalog(
+                                self.db,
+                                character_id,
+                                limit=12,
+                            )
+                            if catalog and catalog.strip():
+                                cleaned_catalog = catalog.strip()
+                                if cleaned_catalog.startswith(("衣橱", "你的衣橱", "个人衣橱", "【衣橱", "【你的衣橱")):
+                                    wardrobe_catalog_text = cleaned_catalog
+                                else:
+                                    wardrobe_catalog_text = f"你的衣橱目录（按需参考）：\n{cleaned_catalog}"
+                        except Exception as exc:
+                            logger.warning("On-demand wardrobe catalog failed for %s: %s", character_id, exc)
+                    raw_body = _join_non_empty(
+                        unread_peer_text,
+                        on_demand_timeline_text,
+                        wardrobe_catalog_text,
+                        extra_dyn.get("current_state_peer", ""),
+                    )
+                else:
+                    raw_body = extra_dyn.get(slot_key, "")
+
+                if raw_body:
+                    raw_body = substitute_template_vars(
+                        raw_body,
+                        user_name=user_name,
+                        char_name=char_name,
+                    )
+                    if slot_key == "live_state" and formatted_voice_directive:
+                        # Reserve budget for dynamic voice_directive so long live_state never truncates it.
+                        if max_chars is not None and max_chars > 0:
+                            reserved = len(formatted_voice_directive) + 1
+                            base_budget = int(max_chars) - reserved
+                            if base_budget > 0:
+                                truncated_base, truncated = _truncate_text(raw_body, base_budget)
+                            else:
+                                truncated_base, truncated = "", bool(raw_body)
+                            truncated_body = (
+                                f"{truncated_base}\n{formatted_voice_directive}"
+                                if truncated_base
+                                else formatted_voice_directive
+                            )
+                        else:
+                            truncated_body = f"{raw_body}\n{formatted_voice_directive}"
+                            truncated = False
+                        voice_directive_injected = True
+                    else:
+                        truncated_body, truncated = _truncate_text(raw_body, max_chars)
+                    if truncated:
+                        dropped_items.append(
+                            {"source": slot_key, "reason": "slot_max_chars_exceeded"}
+                        )
+                    wrapped = flatten_dynamic_block(tag, truncated_body)
+                    if wrapped:
+                        dynamic_blocks.append(wrapped)
+                        entry_meta["chars"] = len(wrapped)
+                        entry_meta["truncated"] = truncated
+                        entry_meta["rendered_text"] = wrapped
+
+                        # Record actually injected memory IDs ONLY when slot rendered non-empty!
+                        if slot_key == "relevant_memories" and memory_recall is not None:
+                            if str(memory_recall.relevant_memories_text or "").strip():
+                                recalled_items = memory_recall.recalled or []
+                                if recalled_items:
+                                    rel_ids = _dedupe_int_ids(
+                                        [
+                                            int(r["id"])
+                                            for r in recalled_items
+                                            if r.get("injected_into", "relevant_memories") == "relevant_memories"
+                                        ]
+                                    )
+                                else:
+                                    rel_ids = _dedupe_int_ids(list(memory_recall.recalled_ids or []))
+                                entry_meta["recalled_ids"] = rel_ids
+                                final_recalled_memory_ids.extend(rel_ids)
+                        elif slot_key == "memory_briefing" and memory_recall is not None:
+                            if str(memory_recall.memory_briefing_text or "").strip():
+                                brief_ids = _dedupe_int_ids(
+                                    [
+                                        int(r["id"])
+                                        for r in (memory_recall.recalled or [])
+                                        if r.get("injected_into") == "memory_briefing"
+                                    ]
+                                )
+                                if brief_ids:
+                                    entry_meta["recalled_ids"] = brief_ids
+                                    final_recalled_memory_ids.extend(brief_ids)
+                slot_manifests.append(entry_meta)
+
+        final_recalled_memory_ids = _dedupe_int_ids(final_recalled_memory_ids)
+
+        # Append constant <voice> tool spec to static_prefix tail (byte-stable across turns for KV-Cache).
+        static_blocks.append(VOICE_TOOL_STATIC_SPEC)
+
+        # Fallback if live_state slot was disabled in prompt_slots while a dynamic voice directive is active.
+        if formatted_voice_directive and not voice_directive_injected:
+            fallback_voice_block = flatten_dynamic_block("system_note", formatted_voice_directive)
+            if fallback_voice_block:
+                dynamic_blocks.append(fallback_voice_block)
+
+        static_text = "\n\n".join(static_blocks)
+        dynamic_text = "\n\n".join(dynamic_blocks)
+        if static_text and dynamic_text:
+            system_prompt = f"{static_text}\n\n{dynamic_text}"
+        else:
+            system_prompt = static_text or dynamic_text
+
+        total_chars = len(system_prompt) + len(history_summary_text)
+        manifest: dict[str, Any] = {
+            "channel": channel,
+            "character_id": character_id,
+            "room_id": active_room_id,
+            "room_key": room_key,
+            "total_chars": total_chars,
+            "estimated_tokens": estimate_tokens(system_prompt) + estimate_tokens(history_summary_text),
+            "route_layer": memory_recall.route_layer if memory_recall is not None else None,
+            "recalled_memory_ids": final_recalled_memory_ids,
+            "should_curate": bool(memory_recall.should_curate) if memory_recall is not None else False,
+            "degraded_to_fts": bool(memory_recall.degraded_to_fts) if memory_recall is not None else False,
+            "blocked_candidates": (
+                list(memory_recall.blocked_candidates or []) if memory_recall is not None else []
+            ),
+            "slots": slot_manifests,
+            "dropped_items": dropped_items,
+            "vision": vision_stats,
+            "voice_directive": formatted_voice_directive or None,
+        }
+
+        return ComposedPrompt(
+            system_prompt=system_prompt,
+            messages=messages,
+            manifest=manifest,
+        )
+
+    async def _render_static_slot(
+        self,
+        *,
+        slot_key: str,
+        slot_row: Any,
+        character_id: str,
+        char_name: str,
+        persona_raw: str,
+        user_name: str,
+        user_desc: str,
+        town_world_prompt: str,
+        scope_place_id: str | None,
+        scope_room_id: str | None,
+        max_chars: int | None,
+        wb_result: Any = None,
+        wb_static_dropped: list[dict[str, Any]] | None = None,
+        memory_recall: Any = None,
+    ) -> tuple[str, bool, list[dict[str, Any]]]:
+        dropped: list[dict[str, Any]] = []
+
+        if slot_key == "persona":
+            # Byte-for-byte faithful: NEVER strip() and NEVER wrap!
+            rendered = substitute_template_vars(
+                persona_raw,
+                user_name=user_name,
+                char_name=char_name,
+            )
+            rendered, truncated = _truncate_text(rendered, max_chars)
+            return rendered, truncated, dropped
+
+        if slot_key == "user_persona":
+            name_clean = user_name.strip()
+            desc_clean = user_desc.strip()
+            if not desc_clean and name_clean in ("", "你"):
+                return "", False, dropped
+            lines = ["【用户资料】"]
+            if name_clean:
+                lines.append(f"称呼：{name_clean}")
+            if desc_clean:
+                lines.append(desc_clean)
+            rendered = substitute_template_vars(
+                "\n".join(lines),
+                user_name=user_name,
+                char_name=char_name,
+            )
+            rendered, truncated = _truncate_text(rendered, max_chars)
+            if truncated:
+                dropped.append({"source": "user_persona", "reason": "slot_max_chars_exceeded"})
+            return rendered, truncated, dropped
+
+        if slot_key == "char_core_card":
+            budget = max_chars if (max_chars is not None and max_chars > 0) else 600
+            if memory_recall is not None:
+                cards_list = list(getattr(memory_recall, "core_cards", None) or [])
+                if cards_list:
+                    return self._format_core_cards(
+                        cards_list,
+                        user_name=user_name,
+                        char_name=char_name,
+                        budget=budget,
+                    )
+                raw_cc_text = str(getattr(memory_recall, "core_cards_text", "") or "")
+                if not raw_cc_text.strip():
+                    return "", False, dropped
+                safe_cc = escape_angle_brackets(
+                    substitute_template_vars(raw_cc_text, user_name=user_name, char_name=char_name)
+                )
+                if not safe_cc.startswith("【核心人物卡】"):
+                    safe_cc = f"【核心人物卡】\n{safe_cc}"
+                rendered, truncated = _truncate_text(safe_cc, budget)
+                if truncated:
+                    dropped.append({"source": "char_core_card", "reason": "slot_max_chars_exceeded"})
+                return rendered, truncated, dropped
+
+            cards = await self.db.fetchall(
+                """
+                SELECT id, label, kind, content, priority
+                FROM character_core_cards
+                WHERE character_id = ? AND enabled = 1
+                ORDER BY priority DESC, id ASC
+                """,
+                (character_id,),
+            )
+            if not cards:
+                return "", False, dropped
+            return self._format_core_cards(
+                cards,
+                user_name=user_name,
+                char_name=char_name,
+                budget=budget,
+            )
+
+        if slot_key == "town_world":
+            if not town_world_prompt or town_world_prompt.strip() == "":
+                return "", False, dropped
+            rendered = substitute_template_vars(
+                town_world_prompt,
+                user_name=user_name,
+                char_name=char_name,
+            )
+            rendered, truncated = _truncate_text(rendered, max_chars)
+            if truncated:
+                dropped.append({"source": "town_world", "reason": "slot_max_chars_exceeded"})
+            return rendered, truncated, dropped
+
+        if slot_key == "wb_static":
+            if wb_result is not None:
+                if wb_static_dropped:
+                    dropped.extend(wb_static_dropped)
+                raw_static = str(wb_result.static_text or "")
+                if not raw_static.strip():
+                    return "", False, dropped
+                rendered = substitute_template_vars(
+                    raw_static,
+                    user_name=user_name,
+                    char_name=char_name,
+                )
+                rendered, truncated = _truncate_text(rendered, max_chars)
+                if truncated:
+                    dropped.append({"source": "wb_static", "reason": "slot_max_chars_exceeded"})
+                return rendered, truncated, dropped
+
+            entries = await self.db.fetchall(
+                """
+                SELECT id, name, content, priority
+                FROM worldbook_entries
+                WHERE enabled = 1
+                  AND trigger_mode = 'constant'
+                  AND insertion_slot = 'static_prefix'
+                  AND (scope_character_id IS NULL OR scope_character_id = ?)
+                  AND (scope_place_id IS NULL OR scope_place_id = ?)
+                  AND (scope_room_id IS NULL OR scope_room_id = ?)
+                ORDER BY priority ASC, id ASC
+                """,
+                (character_id, scope_place_id, scope_room_id),
+            )
+            if not entries:
+                return "", False, dropped
+
+            parts = []
+            used = 0
+            truncated = False
+            for entry in entries:
+                piece = substitute_template_vars(
+                    str(entry["content"]),
+                    user_name=user_name,
+                    char_name=char_name,
+                )
+                if not piece.strip():
+                    continue
+                sep = 1 if parts else 0
+                if max_chars is not None and max_chars > 0 and (used + sep + len(piece) > max_chars):
+                    truncated = True
+                    dropped.append(
+                        {"source": f"wb_static:{entry['id']}", "reason": "slot_max_chars_exceeded"}
+                    )
+                    continue
+                parts.append(piece)
+                used += sep + len(piece)
+
+            return "\n".join(parts), truncated, dropped
+
+        if slot_key == "custom_text":
+            tpl = slot_row["template_text"] or ""
+            if tpl.strip() == "":
+                return "", False, dropped
+            rendered = substitute_template_vars(
+                tpl,
+                user_name=user_name,
+                char_name=char_name,
+            )
+            rendered, truncated = _truncate_text(rendered, max_chars)
+            if truncated:
+                dropped.append({"source": "custom_text", "reason": "slot_max_chars_exceeded"})
+            return rendered, truncated, dropped
+
+        # Fallback for any future static slot with template_text
+        tpl = slot_row["template_text"] or ""
+        if tpl.strip() == "":
+            return "", False, dropped
+        rendered = substitute_template_vars(tpl, user_name=user_name, char_name=char_name)
+        rendered, truncated = _truncate_text(rendered, max_chars)
+        return rendered, truncated, dropped
+
+    @staticmethod
+    def _format_core_cards(
+        cards: Any,
+        *,
+        user_name: str,
+        char_name: str,
+        budget: int,
+    ) -> tuple[str, bool, list[dict[str, Any]]]:
+        """Render character core cards cleanly into static_prefix with angle-bracket escaping."""
+        dropped: list[dict[str, Any]] = []
+        parts: list[str] = ["【核心人物卡】"]
+        used = len(parts[0])
+        truncated = False
+
+        for card in cards:
+            safe_label = escape_angle_brackets(
+                substitute_template_vars(str(card["label"]), user_name=user_name, char_name=char_name)
+            )
+            safe_content = escape_angle_brackets(
+                substitute_template_vars(str(card["content"]), user_name=user_name, char_name=char_name)
+            )
+            line = f"- {safe_label}：{safe_content}"
+            if used + 1 + len(line) > budget:
+                remaining = budget - used - 1
+                if len(parts) == 1 and remaining > 0:
+                    parts.append(line[:remaining])
+                truncated = True
+                dropped.append(
+                    {
+                        "source": f"core_card:{card['id']}:{card['label']}",
+                        "reason": "slot_max_chars_exceeded",
+                    }
+                )
+                continue
+            parts.append(line)
+            used += 1 + len(line)
+
+        if len(parts) == 1:
+            return "", truncated, dropped
+        return "\n".join(parts), truncated, dropped
+
+    async def _render_unread_peer_dynamics(
+        self,
+        *,
+        character_id: str,
+        room_key: str | None,
+        active_room_id: str | None,
+        local_tz: ZoneInfo,
+        reference_local_date: date | None = None,
+    ) -> str:
+        """Load up to 10 unread visible peer/backstage records for <current_state>."""
+        if room_key:
+            cursor_row = await self.db.fetchone(
+                """
+                SELECT MAX(last_seen_seq) AS seq
+                FROM character_read_cursors
+                WHERE character_id = ? AND scope_key IN (?, 'global')
+                """,
+                (character_id, room_key),
+            )
+        else:
+            cursor_row = await self.db.fetchone(
+                """
+                SELECT MAX(last_seen_seq) AS seq
+                FROM character_read_cursors
+                WHERE character_id = ? AND scope_key = 'global'
+                """,
+                (character_id,),
+            )
+        last_seen_seq = int(cursor_row["seq"]) if (cursor_row is not None and cursor_row["seq"] is not None) else 0
+
+        rows = await self.db.fetchall(
+            """
+            SELECT tm.id, tm.seq, tm.channel, tm.room_key, tm.room_id,
+                   tm.sender_type, tm.sender_id, tm.visible_char_ids_json,
+                   tm.content, tm.created_at,
+                   c.name AS sender_name,
+                   r.name AS room_name,
+                   tp.name AS place_name
+            FROM timeline_messages tm
+            LEFT JOIN characters c ON c.id = tm.sender_id AND tm.sender_type = 'character'
+            LEFT JOIN rooms r ON r.id = tm.room_id
+            LEFT JOIN town_places tp ON tp.id = r.place_id
+            WHERE tm.recalled_at IS NULL
+              AND tm.seq > ?
+              AND tm.sender_type = 'character'
+              AND tm.sender_id != ?
+              AND EXISTS (
+                SELECT 1 FROM json_each(tm.visible_char_ids_json)
+                WHERE json_each.value = ?
+              )
+              AND (
+                tm.channel = 'backstage'
+                OR (? IS NOT NULL AND tm.room_key = ?)
+                OR (? IS NOT NULL AND tm.room_id = ?)
+              )
+            ORDER BY tm.seq DESC
+            LIMIT 10
+            """,
+            (
+                last_seen_seq,
+                character_id,
+                character_id,
+                room_key,
+                room_key,
+                active_room_id,
+                active_room_id,
+            ),
+        )
+        if not rows:
+            return ""
+
+        # Defense-in-depth visibility verification in Python; render chronologically (seq ASC)
+        lines: list[str] = []
+        for row in reversed(rows):
+            try:
+                vis = json.loads(row["visible_char_ids_json"] or "[]")
+            except (TypeError, ValueError):
+                vis = []
+            if character_id not in vis:
+                continue
+            raw_text = " ".join(str(row["content"] or "").split())
+            if not raw_text:
+                continue
+            hhmm = _format_local_hhmm(
+                row["created_at"],
+                local_tz,
+                reference_local_date=reference_local_date,
+            )
+            peer_name = str(row["sender_name"] or row["sender_id"])
+            if row["channel"] == "backstage":
+                place_name = str(row["place_name"] or "")
+                room_name = str(row["room_name"] or "")
+                loc_label = f"{place_name}·{room_name}" if (place_name and room_name) else (room_name or place_name or "房间")
+                lines.append(f"[{hhmm} · 幕后·{loc_label} · {peer_name}] {raw_text}")
+            elif row["channel"] == "phone":
+                phone_label = format_phone_channel_label(row["room_key"])
+                lines.append(f"[{hhmm} · {phone_label} · {peer_name}] {raw_text}")
+            else:
+                lines.append(f"[{hhmm} · 同房同伴 · {peer_name}] {raw_text}")
+
+        if not lines:
+            return ""
+        return "未读同伴动态：\n" + "\n".join(lines)
+
+    async def _render_live_state_body(
+        self,
+        *,
+        character_id: str,
+        char_name: str,
+        user_name: str,
+        channel: str,
+        state_row: Any,
+        char_loc: dict[str, Any] | None,
+        active_loc: dict[str, Any] | None,
+        user_loc: dict[str, Any] | None,
+        local_tz: ZoneInfo,
+        now_utc: datetime | None,
+        extra_text: str,
+        latest_user_text: str = "",
+        last_history_dt: datetime | None = None,
+        effective_now_utc: datetime | None = None,
+    ) -> tuple[str, str]:
+        resolved_now_utc = effective_now_utc or now_utc or datetime.now(timezone.utc)
+        current_dt = resolved_now_utc.astimezone(local_tz)
+        local_date_str = current_dt.strftime("%Y-%m-%d")
+        weekday = _WEEKDAY_CN[current_dt.weekday()]
+        lines: list[str] = [
+            f"当前时间：{current_dt.strftime('%Y-%m-%d %H:%M')}（{weekday}）"
+        ]
+
+        if channel == "in_person":
+            loc = active_loc or char_loc or user_loc
+            place_name = loc["place_name"] if loc else "小镇"
+            room_name = loc["room_name"] if loc else "房间"
+            lines.append(f"此刻你与{user_name}正面对面同处「{place_name} · {room_name}」。")
+
+            if loc and loc["place_description"]:
+                lines.append(f"地点环境：{loc['place_description']}")
+            if loc and loc["room_description"]:
+                lines.append(f"房间环境：{loc['room_description']}")
+
+            # Layer 3: who else is in the same room (with sleep_state & brief current outfit when available)
+            peers: list[Any] = []
+            if loc and loc["room_id"]:
+                peers = await self.db.fetchall(
+                    """
+                    SELECT c.id, c.name, cs.activity_text, cs.current_outfit_json, cs.sleep_state
+                    FROM character_states cs
+                    JOIN characters c ON c.id = cs.character_id
+                    WHERE cs.room_id = ? AND c.enabled = 1 AND c.id != ?
+                    ORDER BY c.sort_order ASC, c.id ASC
+                    """,
+                    (loc["room_id"], character_id),
+                )
+            if peers:
+                peer_entries: list[str] = []
+                has_asleep_peer = False
+                for p in peers:
+                    activity_label = p["activity_text"] or "在场"
+                    peer_sleep = str(p["sleep_state"] or "awake").strip()
+                    if peer_sleep == "asleep":
+                        has_asleep_peer = True
+                    sleep_badge = (
+                        "（正在熟睡）"
+                        if peer_sleep == "asleep"
+                        else ("（迷糊犯困）" if peer_sleep == "drowsy" else "")
+                    )
+                    peer_outfit_line = ""
+                    try:
+                        parsed_peer_outfit = _parse_outfit_json(p["current_outfit_json"])
+                        if parsed_peer_outfit is not None:
+                            peer_outfit_line = wardrobe_store.format_outfit_one_line(
+                                parsed_peer_outfit,
+                                max_chars=48,
+                            )
+                        if not peer_outfit_line:
+                            fallback_peer_outfit = await wardrobe_store.get_current_outfit(
+                                self.db,
+                                str(p["id"]),
+                                local_date=local_date_str,
+                            )
+                            if fallback_peer_outfit is not None:
+                                peer_outfit_line = wardrobe_store.format_outfit_one_line(
+                                    fallback_peer_outfit,
+                                    max_chars=48,
+                                )
+                    except Exception as exc:
+                        logger.warning("Peer outfit lookup failed for %s: %s", p["id"], exc)
+
+                    if sleep_badge:
+                        if peer_outfit_line:
+                            peer_entries.append(
+                                f"{p['name']}{sleep_badge}（{activity_label} · 身穿：{peer_outfit_line}）"
+                            )
+                        elif activity_label in ("在场", "睡觉", "熟睡", "正在熟睡", "迷糊犯困"):
+                            peer_entries.append(f"{p['name']}{sleep_badge}")
+                        else:
+                            peer_entries.append(f"{p['name']}{sleep_badge}（{activity_label}）")
+                    elif peer_outfit_line:
+                        peer_entries.append(f"{p['name']}（{activity_label} · 身穿：{peer_outfit_line}）")
+                    else:
+                        peer_entries.append(f"{p['name']}（{activity_label}）")
+                peer_desc = "、".join(peer_entries)
+                if has_asleep_peer:
+                    lines.append(
+                        f"同房在场人：除你和{user_name}外，还有 {peer_desc}（熟睡中的同伴听不见你们说话）。"
+                    )
+                else:
+                    lines.append(f"同房在场人：除你和{user_name}外，还有 {peer_desc}。")
+            else:
+                lines.append(f"同房在场人：只有你和{user_name}。")
+        else:
+            c_place = char_loc["place_name"] if char_loc else "小镇"
+            c_room = char_loc["room_name"] if char_loc else "自己的位置"
+            u_place = user_loc["place_name"] if user_loc else "小镇"
+            u_room = user_loc["room_name"] if user_loc else "另一处房间"
+            lines.append(
+                f"此刻你位于「{c_place} · {c_room}」，{user_name}位于「{u_place} · {u_room}」，"
+                "你们不在同一个房间，正在通过手机发消息联系"
+                "（请保持自然的文字回复与你这头环境的描写，勿描写跨房间直接肢体接触）。"
+            )
+            if char_loc and char_loc["place_description"]:
+                lines.append(f"你所在地点环境：{char_loc['place_description']}")
+            if char_loc and char_loc["room_description"]:
+                lines.append(f"你所在房间环境：{char_loc['room_description']}")
+
+        on_demand_timeline = ""
+        if self.calendar_service is not None:
+            try:
+                cal_tag = await self.calendar_service.get_live_tag(now_utc=now_utc)
+                if cal_tag:
+                    lines.insert(1, f"今日历法与天气：{cal_tag}（未被问及时不必刻意报时令）")
+            except Exception as exc:
+                logger.warning("Calendar live tag failed: %s", exc)
+
+        self_outfit_line = ""
+        try:
+            cur_outfit = await wardrobe_store.get_current_outfit(
+                self.db,
+                character_id,
+                local_date=local_date_str,
+            )
+            if cur_outfit is None:
+                cur_outfit = await wardrobe_store.get_current_outfit(self.db, character_id)
+            if cur_outfit is not None:
+                self_outfit_line = wardrobe_store.format_outfit_one_line(cur_outfit, max_chars=80)
+        except Exception as exc:
+            logger.warning("Current outfit lookup failed for %s: %s", character_id, exc)
+
+        live_schedule_text = ""
+        if self.schedule_service is not None:
+            try:
+                prev_fp = self._last_schedule_fp_by_char.get(character_id)
+                sched_ctx = await self.schedule_service.build_prompt_schedule_context(
+                    character_id,
+                    latest_user_text,
+                    prev_fingerprint=prev_fp,
+                    now=now_utc,
+                )
+                if sched_ctx.get("fingerprint"):
+                    self._last_schedule_fp_by_char[character_id] = str(sched_ctx["fingerprint"])
+                if not self_outfit_line and sched_ctx.get("daily_outfit"):
+                    self_outfit_line = str(sched_ctx["daily_outfit"]).strip()
+                if sched_ctx.get("live_schedule_text"):
+                    live_schedule_text = str(sched_ctx["live_schedule_text"])
+                if sched_ctx.get("on_demand_timeline_text"):
+                    on_demand_timeline = str(sched_ctx["on_demand_timeline_text"])
+            except Exception as exc:
+                logger.warning("Schedule prompt context failed for %s: %s", character_id, exc)
+
+        if self_outfit_line:
+            lines.append(f"当前穿搭：{self_outfit_line}")
+
+        if live_schedule_text:
+            lines.append(live_schedule_text)
+        elif self.schedule_service is None and state_row is not None and state_row["activity_text"]:
+            basis = state_row["activity_basis"] or "planned"
+            lines.append(f"你此刻的状态：{state_row['activity_text']}（{basis}）")
+
+        if self.state_service is not None:
+            try:
+                mood_line = await self.state_service.format_state_for_prompt(
+                    character_id, include_care_context=False, now=now_utc
+                )
+                if mood_line:
+                    lines.append(mood_line)
+            except Exception as exc:
+                logger.warning("State prompt formatting failed for %s: %s", character_id, exc)
+
+        if extra_text and extra_text.strip():
+            lines.append(extra_text)
+
+        if last_history_dt is not None:
+            idle_delta = (resolved_now_utc - last_history_dt).total_seconds()
+            idle_live_hint = format_idle_gap_hint(idle_delta, for_live_state=True)
+            if idle_live_hint:
+                lines.append(idle_live_hint)
+
+        return "\n".join(lines), on_demand_timeline
+
+    async def _load_room_context(self, room_id: str | None) -> dict[str, Any] | None:
+        if not room_id:
+            return None
+        row = await self.db.fetchone(
+            """
+            SELECT r.id AS room_id,
+                   r.name AS room_name,
+                   r.description AS room_description,
+                   tp.id AS place_id,
+                   tp.name AS place_name,
+                   tp.description AS place_description
+            FROM rooms r
+            JOIN town_places tp ON tp.id = r.place_id
+            WHERE r.id = ?
+            """,
+            (room_id,),
+        )
+        if row is None:
+            return None
+        return {
+            "room_id": row["room_id"],
+            "room_name": row["room_name"],
+            "room_description": row["room_description"] or "",
+            "place_id": row["place_id"],
+            "place_name": row["place_name"],
+            "place_description": row["place_description"] or "",
+        }
+
+    def _build_history_messages(
+        self,
+        *,
+        character_id: str,
+        hist_rows: list[dict[str, Any]],
+        local_tz: ZoneInfo,
+        vision_recent_turns: int,
+        current_room_key: str | None = None,
+        reference_local_date: date | None = None,
+        blocked_reply_ids: set[int] | None = None,
+        voice_meta_by_msg_id: dict[str, dict[str, Any]] | None = None,
+        audio_duration_by_asset_id: dict[str, int] | None = None,
+    ) -> tuple[list[dict[str, Any]], str, dict[str, Any], list[dict[str, Any]]]:
+        """Convert timeline rows into OpenAI-style chat messages with strict same-room vision isolation."""
+        normalized_current_rk = str(current_room_key or "").strip()
+        eligible_image_user_indices = [
+            idx
+            for idx, m in enumerate(hist_rows)
+            if m.get("sender_type") == "user"
+            and m.get("attachments")
+            and _is_same_room_for_vision(m, normalized_current_rk)
+        ]
+        keep_count = max(0, int(vision_recent_turns))
+        active_image_indices = (
+            set(eligible_image_user_indices[-keep_count:]) if keep_count > 0 else set()
+        )
+
+        messages: list[dict[str, Any]] = []
+        summary_lines: list[str] = []
+        dropped_items: list[dict[str, Any]] = []
+        attached_image_count = 0
+        degraded_image_count = 0
+        degraded_message_ids: list[int] = []
+        prev_msg_dt: datetime | None = None
+
+        for idx, msg in enumerate(hist_rows):
+            sender_type = msg["sender_type"]
+            sender_id = msg["sender_id"]
+            is_self = sender_type == "character" and sender_id == character_id
+            role = "assistant" if is_self else "user"
+            merge_room_key = _resolve_msg_merge_room_key(msg)
+
+            msg_created_at = msg.get("created_at")
+            msg_dt = _parse_iso_utc_optional(msg_created_at)
+            gap_hint = ""
+            if prev_msg_dt is not None and msg_dt is not None:
+                gap_hint = format_idle_gap_hint((msg_dt - prev_msg_dt).total_seconds())
+            if msg_dt is not None:
+                prev_msg_dt = msg_dt
+
+            hhmm = _format_local_hhmm(
+                msg_created_at,
+                local_tz,
+                reference_local_date=reference_local_date,
+            )
+            channel = msg.get("channel") or "in_person"
+            raw_content = _format_history_voice_content(
+                str(msg.get("content") or ""),
+                msg,
+                voice_meta_by_msg_id,
+                audio_duration_by_asset_id,
+            )
+
+            if is_self:
+                # Never wrap assistant's own history with [MM-DD HH:MM · ...] system prefixes:
+                # stops the model from echoing phone/room tags while avoiding double-wrapping legacy rows.
+                prefix = ""
+            elif _LEADING_TIME_CHANNEL_PREFIX_RE.match(raw_content):
+                # Legacy/already-tagged message content -> avoid double-wrapping.
+                prefix = ""
+            elif channel == "in_person":
+                place_name = msg.get("place_name") or ""
+                room_name = msg.get("room_name") or ""
+                if place_name and room_name:
+                    loc_label = f"{place_name}·{room_name}"
+                else:
+                    loc_label = room_name or place_name or "房间"
+
+                if sender_type == "character":
+                    peer_name = msg.get("sender_name") or sender_id
+                    prefix = f"[{hhmm} · {loc_label}当面 · {peer_name}] "
+                else:
+                    prefix = f"[{hhmm} · {loc_label}当面] "
+            else:
+                phone_label = format_phone_channel_label(msg.get("room_key"))
+                if sender_type == "character":
+                    peer_name = msg.get("sender_name") or sender_id
+                    prefix = f"[{hhmm} · {phone_label} · {peer_name}] "
+                else:
+                    prefix = f"[{hhmm} · {phone_label}] "
+
+            attachments = msg.get("attachments") or []
+            reply_to = msg.get("reply_to")
+            quote_line = (
+                _format_reply_quote_line(reply_to)
+                if _is_reply_visible_to_character(msg, reply_to, character_id, blocked_reply_ids)
+                else ""
+            )
+
+            if attachments and sender_type == "user":
+                if idx in active_image_indices:
+                    text_value = f"{prefix}{raw_content}" if raw_content else prefix.rstrip()
+                    if quote_line:
+                        text_value = f"{quote_line}\n{text_value}"
+                    if gap_hint:
+                        text_value = f"{gap_hint}\n{text_value}"
+                    content_parts: list[dict[str, Any]] = [{"type": "text", "text": text_value}]
+                    summary_img_tags: list[str] = []
+
+                    for att in attachments:
+                        img_bytes, mime = self._read_attachment_bytes(att)
+                        b64 = base64.b64encode(img_bytes).decode("ascii")
+                        content_parts.append(
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{mime};base64,{b64}"},
+                            }
+                        )
+                        attached_image_count += 1
+                        summary_img_tags.append(f"[图片:{att.get('id', 'unknown')}]")
+
+                    messages.append(
+                        {"role": role, "content": content_parts, "_room_key": merge_room_key}
+                    )
+                    summary_lines.append(
+                        f"{role}: {text_value} {' '.join(summary_img_tags)}".strip()
+                    )
+                else:
+                    is_cross_channel_img = not _is_same_room_for_vision(msg, normalized_current_rk)
+                    if is_cross_channel_img:
+                        single_placeholder = _format_cross_channel_image_placeholder(msg)
+                        placeholders = " ".join(single_placeholder for _ in attachments)
+                        drop_reason = "cross_channel_image_isolated"
+                        logger.info(
+                            "Isolated %d cross-channel image(s) on message_id=%s "
+                            "(msg_room=%r != current_room=%r) for character_id=%s",
+                            len(attachments),
+                            msg.get("id"),
+                            str(msg.get("room_key") or "").strip() or None,
+                            normalized_current_rk or None,
+                            character_id,
+                        )
+                    else:
+                        placeholders = " ".join("[图片]" for _ in attachments)
+                        drop_reason = "vision_recent_turns_exceeded"
+
+                    if raw_content:
+                        degraded_text = f"{prefix}{raw_content} {placeholders}"
+                    else:
+                        degraded_text = f"{prefix}{placeholders}"
+                    if quote_line:
+                        degraded_text = f"{quote_line}\n{degraded_text}"
+                    if gap_hint:
+                        degraded_text = f"{gap_hint}\n{degraded_text}"
+                    messages.append(
+                        {"role": role, "content": degraded_text, "_room_key": merge_room_key}
+                    )
+                    summary_lines.append(f"{role}: {degraded_text}")
+
+                    degraded_image_count += len(attachments)
+                    msg_id = msg.get("id")
+                    if msg_id is not None:
+                        degraded_message_ids.append(int(msg_id))
+                    dropped_items.append(
+                        {
+                            "source": f"message:{msg_id}:image",
+                            "reason": drop_reason,
+                        }
+                    )
+            else:
+                full_text = f"{prefix}{raw_content}"
+                if quote_line:
+                    full_text = f"{quote_line}\n{full_text}"
+                if gap_hint:
+                    full_text = f"{gap_hint}\n{full_text}"
+                messages.append({"role": role, "content": full_text, "_room_key": merge_room_key})
+                summary_lines.append(f"{role}: {full_text}")
+
+        merged_messages = _merge_consecutive_user_messages(messages)
+
+        vision_stats = {
+            "recent_turns": keep_count,
+            "attached_image_count": attached_image_count,
+            "degraded_image_count": degraded_image_count,
+            "degraded_message_ids": degraded_message_ids,
+        }
+        return merged_messages, "\n".join(summary_lines), vision_stats, dropped_items
+
+    def _read_attachment_bytes(self, attachment: dict[str, Any]) -> tuple[bytes, str]:
+        """Read image bytes from uploads/; raise AppError(ERR_IMAGE_READ_FAILED) on any failure."""
+        att_id = str(attachment.get("id") or "")
+        mime = str(attachment.get("mime") or "image/png")
+        raw_path = attachment.get("path")
+
+        candidate: Path | None = None
+        if raw_path:
+            p = Path(raw_path)
+            if p.is_file():
+                candidate = p
+
+        if candidate is None and att_id:
+            try:
+                candidate, resolved_mime = resolve_upload_file(self.settings, att_id)
+                mime = resolved_mime
+            except AppError as exc:
+                logger.error("Image attachment missing on disk: attachment_id=%r path=%r", att_id, raw_path)
+                raise AppError(
+                    "ERR_IMAGE_READ_FAILED",
+                    f"无法读取图片附件：{att_id or raw_path}",
+                    status_code=500,
+                    detail={"attachment_id": att_id, "path": raw_path},
+                ) from exc
+
+        if candidate is None:
+            logger.error("Image attachment has no readable path: attachment=%r", attachment)
+            raise AppError(
+                "ERR_IMAGE_READ_FAILED",
+                "图片附件路径无效或文件已丢失",
+                status_code=500,
+                detail={"attachment_id": att_id, "path": raw_path},
+            )
+
+        try:
+            data = candidate.read_bytes()
+        except OSError as exc:
+            logger.error("OS error reading image attachment %s: %s", candidate, exc)
+            raise AppError(
+                "ERR_IMAGE_READ_FAILED",
+                f"读取图片附件失败：{att_id or candidate.name}",
+                status_code=500,
+                detail={"attachment_id": att_id, "path": str(candidate)},
+            ) from exc
+
+        if not data:
+            logger.error("Image attachment is 0 bytes on disk: %s", candidate)
+            raise AppError(
+                "ERR_IMAGE_READ_FAILED",
+                f"图片附件文件为空：{att_id or candidate.name}",
+                status_code=500,
+                detail={"attachment_id": att_id, "path": str(candidate)},
+            )
+
+        return data, mime
+
+
+def _resolve_msg_merge_room_key(msg: dict[str, Any]) -> str:
+    """Derive a stable room-scope key so user turns only merge within the exact same channel/room."""
+    rk = str(msg.get("room_key") or "").strip()
+    if rk:
+        return rk
+    channel = str(msg.get("channel") or "in_person").strip()
+    if channel == "in_person":
+        room_part = str(msg.get("room_id") or msg.get("room_name") or "").strip()
+        return f"in_person:{room_part}"
+    return channel
+
+
+def _is_same_room_for_vision(msg: dict[str, Any], current_room_key: str) -> bool:
+    """Allow raw multimodal image injection ONLY when `msg.room_key` matches `current_room_key`."""
+    msg_rk = str(msg.get("room_key") or "").strip()
+    if current_room_key:
+        return msg_rk == current_room_key
+    return msg_rk == ""
+
+
+def _format_cross_channel_image_placeholder(msg: dict[str, Any]) -> str:
+    """Render an unambiguous text placeholder for historical images from another channel/room."""
+    channel = str(msg.get("channel") or "in_person").strip()
+    msg_rk = str(msg.get("room_key") or "").strip()
+    if channel == "phone" or msg_rk.startswith("phone:"):
+        if msg_rk == "phone:group":
+            return "[你在手机群聊发了一张图片]"
+        if msg_rk.startswith("phone:dm:"):
+            return "[你在手机私聊发了一张图片]"
+        return "[你在手机发了一张图片]"
+    place_name = str(msg.get("place_name") or "").strip()
+    room_name = str(msg.get("room_name") or "").strip()
+    if place_name and room_name:
+        return f"[你在{place_name}·{room_name}当面发了一张图片]"
+    if room_name or place_name:
+        return f"[你在{room_name or place_name}当面发了一张图片]"
+    return "[你在当面发了一张图片]"
+
+
+def _merge_consecutive_user_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge consecutive `role='user'` messages ONLY within the same room_key.
+
+    Preserves debounced bursts in the same channel/room while strictly preventing cross-room
+    user messages (e.g. `phone:group` followed by `phone:dm:*`) from collapsing into one turn.
+    Always strips internal/room metadata so wire payloads contain strictly standard `role`/`content`.
+    """
+    if not messages:
+        return []
+
+    merged: list[dict[str, Any]] = []
+    merged_room_keys: list[str | None] = []
+    for msg in messages:
+        role = msg["role"]
+        curr_content = msg["content"]
+        raw_rk = msg.get("_room_key") if "_room_key" in msg else msg.get("room_key")
+        curr_rk: str | None = str(raw_rk).strip() if raw_rk is not None else None
+
+        if (
+            merged
+            and merged[-1]["role"] == "user"
+            and role == "user"
+            and merged_room_keys[-1] == curr_rk
+        ):
+            prev_content = merged[-1]["content"]
+            if isinstance(prev_content, str) and isinstance(curr_content, str):
+                merged[-1]["content"] = f"{prev_content}\n{curr_content}"
+            else:
+                prev_parts = (
+                    [{"type": "text", "text": prev_content}]
+                    if isinstance(prev_content, str)
+                    else list(prev_content)
+                )
+                curr_parts = (
+                    [{"type": "text", "text": curr_content}]
+                    if isinstance(curr_content, str)
+                    else list(curr_content)
+                )
+                merged[-1]["content"] = prev_parts + curr_parts
+        else:
+            clean_msg = {
+                k: (list(v) if k == "content" and isinstance(v, list) else v)
+                for k, v in msg.items()
+                if k != "room_key" and not str(k).startswith("_")
+            }
+            merged.append(clean_msg)
+            merged_room_keys.append(curr_rk)
+    return merged

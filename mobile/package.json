@@ -1,0 +1,24 @@
+{
+  "name": "private-rp-town-mobile",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Private RP Town — Capacitor 8 Android 16 (API 36) native shell",
+  "scripts": {
+    "build:web": "pnpm --dir ../frontend run build",
+    "cap:add:android": "cap add android",
+    "cap:sync": "cap sync android",
+    "cap:copy": "cap copy android",
+    "cap:update": "cap update android",
+    "cap:doctor": "cap doctor android",
+    "build:sync": "pnpm run build:web && pnpm run cap:sync"
+  },
+  "dependencies": {
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/core": "^8.6.3"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.6.3",
+    "typescript": "^5.8.3"
+  }
+}
