@@ -10,6 +10,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Iterable, Sequence
@@ -53,8 +54,16 @@ DEFAULT_JUDGE_TIMEOUT_S: float = 6.0
 DEFAULT_JUDGE_MAX_TOKENS: int = 220
 DEFAULT_ACTIVE_WINDOW_S: float = 240.0
 DEFAULT_BLACKBOARD_LIMIT: int = 8
-DEFAULT_MAX_BOT_CHAIN: int = 1
+DEFAULT_MAX_BOT_CHAIN: int = 2
 MAX_BOT_CHAIN_HARD_LIMIT: int = 4
+DEFAULT_ALLOW_BANTER: bool = True
+DEFAULT_FOLLOWUP_MODE: str = "judge"
+VALID_FOLLOWUP_MODES: frozenset[str] = frozenset({"judge", "rule"})
+DEFAULT_FOLLOWUP_JUDGE_TIMEOUT_S: float = 2.5
+DEFAULT_FOLLOWUP_JUDGE_MAX_TOKENS: int = 32
+DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT: int = 6
+FOLLOWUP_TRAIT_MAX_CHARS: int = 36
+VALID_FOLLOWUP_STYLES: frozenset[str] = frozenset({"banter", "add_on", "answer", "stop"})
 SHORT_BIO_MAX_CHARS: int = 120
 SILENT_TOKEN: str = "[SILENT]"
 
@@ -125,6 +134,30 @@ class AirDecision:
 
 
 @dataclass(slots=True)
+class FollowupDecision:
+    """Structured followup speaker decision (extensible for future decision engines)."""
+
+    next_char_id: str | None
+    style: str = "stop"  # "banter" | "add_on" | "answer" | "stop"
+    reason: str = ""
+    path: str = ""
+    latency_ms: int = 0
+    trace_id: str | None = None
+    purpose: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "next_char_id": self.next_char_id,
+            "style": self.style,
+            "reason": self.reason,
+            "path": self.path,
+            "latency_ms": self.latency_ms,
+            "trace_id": self.trace_id,
+            "purpose": self.purpose,
+        }
+
+
+@dataclass(slots=True)
 class SharedBlackboard:
     """Co-visible recent messages & participant presence snapshot for a room."""
 
@@ -189,13 +222,62 @@ def is_silent_reply(text: str | None) -> bool:
 
 def clamp_max_bot_chain(max_bot_chain: int | None) -> int:
     """Clamp max_bot_chain strictly into [0, MAX_BOT_CHAIN_HARD_LIMIT (4)]."""
-    if max_bot_chain is None:
+    if max_bot_chain is None or isinstance(max_bot_chain, bool):
         return DEFAULT_MAX_BOT_CHAIN
     try:
         value = int(max_bot_chain)
     except (TypeError, ValueError):
         return DEFAULT_MAX_BOT_CHAIN
     return max(0, min(value, MAX_BOT_CHAIN_HARD_LIMIT))
+
+
+def normalize_allow_banter(raw: Any, default: bool = DEFAULT_ALLOW_BANTER) -> bool:
+    """Normalize air_allow_banter config value defensively."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes", "y", "on"):
+            return True
+        if low in ("false", "0", "no", "n", "off"):
+            return False
+    return default
+
+
+def normalize_followup_mode(raw: Any, default: str = DEFAULT_FOLLOWUP_MODE) -> str:
+    """Normalize air_followup_mode into {'judge', 'rule'}, falling back cleanly."""
+    if raw is None:
+        return default
+    cleaned = str(raw).strip().lower()
+    if cleaned in VALID_FOLLOWUP_MODES:
+        return cleaned
+    if cleaned:
+        logger.warning(
+            "Invalid air_followup_mode=%r; falling back to %r",
+            raw,
+            default,
+        )
+    return default
+
+
+def _compact_one_line_trait(bio: str | None, max_chars: int = FOLLOWUP_TRAIT_MAX_CHARS) -> str:
+    """Extract a concise single-clause character trait for the compact followup judge prompt."""
+    if not bio:
+        return "普通室友"
+    compact = re.sub(r"\s+", " ", str(bio)).strip()
+    if not compact:
+        return "普通室友"
+    for sep in ("。", "！", "!", "；", ";", "\n"):
+        idx = compact.find(sep)
+        if 6 <= idx <= max_chars:
+            return compact[:idx]
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max_chars - 1].rstrip() + "…"
 
 
 def truncate_short_bio(bio: str | None, max_chars: int = SHORT_BIO_MAX_CHARS) -> str:
@@ -403,6 +485,41 @@ def match_alias_mentions(
     return _find_term_matches(text, profiles, require_at_prefix=False)
 
 
+def extract_mentioned_peers(
+    reply_text: str,
+    profiles: Sequence[CharacterProfile],
+    *,
+    exclude_ids: Iterable[str] | None = None,
+    explicit_only: bool = False,
+) -> list[str]:
+    """Extract mentioned peer character IDs ordered by appearance (longest-match safe).
+
+    Matches against ALL present profiles first so a speaker's longer self-name cannot be
+    misattributed to another character whose name is a substring, then filters out
+    `exclude_ids` while preserving order and deduplicating.
+    """
+    if not reply_text or is_silent_reply(reply_text) or not profiles:
+        return []
+    excluded = {str(cid) for cid in (exclude_ids or ())}
+    ordered: list[str] = []
+    seen: set[str] = set()
+    tiers = (
+        (match_explicit_mentions(reply_text, profiles),)
+        if explicit_only
+        else (
+            match_explicit_mentions(reply_text, profiles),
+            match_alias_mentions(reply_text, profiles),
+        )
+    )
+    for hits in tiers:
+        for _, char_id, _ in hits:
+            if char_id in excluded or char_id in seen:
+                continue
+            seen.add(char_id)
+            ordered.append(char_id)
+    return ordered
+
+
 def extract_mentioned_unspoken_peers(
     reply_text: str,
     profiles: Sequence[CharacterProfile],
@@ -416,21 +533,12 @@ def extract_mentioned_unspoken_peers(
     Explicit `@mention` targets are prioritized ahead of plain name/alias mentions,
     with each tier ordered strictly by earliest appearance index.
     """
-    if not reply_text or is_silent_reply(reply_text) or not profiles:
-        return []
-    spoken_set = {str(cid) for cid in (spoken_ids or ())}
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for hits in (
-        match_explicit_mentions(reply_text, profiles),
-        match_alias_mentions(reply_text, profiles),
-    ):
-        for _, char_id, _ in hits:
-            if char_id in spoken_set or char_id in seen:
-                continue
-            seen.add(char_id)
-            ordered.append(char_id)
-    return ordered
+    return extract_mentioned_peers(
+        reply_text,
+        profiles,
+        exclude_ids=spoken_ids,
+        explicit_only=False,
+    )
 
 
 def _pick_least_recently_spoken(
@@ -593,6 +701,156 @@ def parse_air_judge_json(
     return validated, followup, reason
 
 
+def parse_followup_judge_json(
+    raw_content: str,
+    eligible_profiles: Sequence[CharacterProfile],
+) -> tuple[str | None, str]:
+    """Parse and strictly validate ultra-compact followup judge JSON.
+
+    Expected schema:
+      {"n": "<char_id or null>", "s": "banter|add_on|answer|stop"}
+
+    Validation guarantees:
+    - `n` must be `null` (or empty/`"null"`/`"none"`/`"stop"`) OR match an ID in
+      `eligible_profiles`.
+    - If the model outputs a candidate's name/alias instead of ID, reverse-lookup ONLY when
+      there is a unique exact match in `eligible_profiles`.
+    - Any unknown, ineligible, or ambiguous target raises `ValueError` so the caller safely
+      converges to stop (`None`) with logging.
+    """
+    payload = _extract_json_object_raw(raw_content)
+    if "n" not in payload:
+        raise ValueError("followup judge JSON missing key 'n'")
+
+    raw_n = payload.get("n")
+    raw_s = str(payload.get("s") or "").strip().lower()
+
+    if raw_n is None:
+        return None, "stop"
+    if not isinstance(raw_n, str):
+        raise ValueError(f"followup judge 'n' must be string or null, got {type(raw_n).__name__}")
+
+    cand = raw_n.strip()
+    if not cand or cand.lower() in ("null", "none", "stop"):
+        return None, "stop"
+
+    eligible_ids = {p.id for p in eligible_profiles}
+    matched_id: str | None = None
+    if cand in eligible_ids:
+        matched_id = cand
+    else:
+        # Exact unique name reverse lookup
+        cand_lower = cand.lower()
+        name_matches = [
+            p.id
+            for p in eligible_profiles
+            if p.name.strip() == cand or (cand.isascii() and p.name.strip().lower() == cand_lower)
+        ]
+        if len(name_matches) == 1:
+            matched_id = name_matches[0]
+            logger.info(
+                "Followup judge returned candidate name %r instead of ID; resolved uniquely to %s",
+                cand,
+                matched_id,
+            )
+        elif len(name_matches) > 1:
+            raise ValueError(f"followup judge returned ambiguous candidate name: {cand!r}")
+        else:
+            # Exact unique alias reverse lookup
+            alias_matches = [
+                p.id
+                for p in eligible_profiles
+                if any(
+                    a.strip() == cand or (cand.isascii() and a.strip().lower() == cand_lower)
+                    for a in p.aliases
+                )
+            ]
+            if len(alias_matches) == 1:
+                matched_id = alias_matches[0]
+                logger.info(
+                    "Followup judge returned candidate alias %r instead of ID; resolved uniquely to %s",
+                    cand,
+                    matched_id,
+                )
+            else:
+                raise ValueError(
+                    f"followup judge returned ineligible/unknown target {cand!r} "
+                    f"(eligible={sorted(eligible_ids)!r})"
+                )
+
+    style = raw_s if raw_s in ("banter", "add_on", "answer") else "add_on"
+    return matched_id, style
+
+
+def _build_followup_judge_prompts(
+    *,
+    eligible_profiles: Sequence[CharacterProfile],
+    speak_counts: dict[str, int],
+    last_speaker_id: str,
+    last_speaker_name: str,
+    latest_reply_text: str,
+    recent_messages: Sequence[dict[str, Any]] | None,
+    bot_chain_count: int,
+    max_bot_chain: int,
+    hop_initial_followup: bool = False,
+) -> tuple[str, str]:
+    """Build ultra-compact prompts for 1-second followup director judge (no verbose reason)."""
+    remaining_hops = max(0, max_bot_chain - bot_chain_count)
+    system_prompt = (
+        "你是群聊接力导演。只输出一个极短JSON，禁止输出任何多余文字或解释：\n"
+        '{"n":"候选ID或null","s":"banter|add_on|answer|stop"}\n'
+        "判断规则：\n"
+        "1. n只能填写下方候选ID之一，或填null把话筒交还用户。\n"
+        "2. 若刚回复在调侃/反问/逗某位候选人，或候选人有明显接梗、吃醋插嘴、吐槽或被点名回应的戏份，选她；\n"
+        "   s取值：banter=回嘴调侃，add_on=起哄/吃醋补充，answer=回应点名或提问，stop=收麦。\n"
+        "3. 若话题已自然闭环、只是礼貌附和，或跳数偏高且无明显互动点，果断返回{\"n\":null,\"s\":\"stop\"}。"
+    )
+
+    msg_lines: list[str] = []
+    trimmed_recent = list(recent_messages[-DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT:]) if recent_messages else []
+    for entry in trimmed_recent:
+        if not isinstance(entry, dict):
+            continue
+        sender = str(entry.get("sender_name") or entry.get("sender_id") or "成员").strip()
+        raw_txt = re.sub(r"\s+", " ", str(entry.get("content") or "")).strip()
+        if not raw_txt:
+            continue
+        if len(raw_txt) > 160:
+            raw_txt = raw_txt[:159].rstrip() + "…"
+        msg_lines.append(f"{sender}: {raw_txt}")
+
+    compact_latest = re.sub(r"\s+", " ", str(latest_reply_text or "")).strip()
+    if compact_latest and not is_silent_reply(compact_latest):
+        if len(compact_latest) > 180:
+            compact_latest = compact_latest[:179].rstrip() + "…"
+        already_last = bool(msg_lines) and (compact_latest[:40] in msg_lines[-1])
+        if not already_last:
+            speaker_label = last_speaker_name or last_speaker_id
+            msg_lines.append(f"{speaker_label}: {compact_latest}")
+            if len(msg_lines) > DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT:
+                msg_lines = msg_lines[-DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT:]
+
+    cand_lines: list[str] = []
+    for p in eligible_profiles:
+        trait = _compact_one_line_trait(p.short_bio)
+        cnt = int(speak_counts.get(p.id, 0))
+        cand_lines.append(f"- {p.id} | {p.name} | {trait} | 已说{cnt}次")
+
+    progress_line = f"当前第{bot_chain_count}跳 / 上限{max_bot_chain}跳（剩余{remaining_hops}跳）"
+    if hop_initial_followup:
+        progress_line += "；首轮裁判提示可能有同伴顺势补一句"
+
+    user_prompt = (
+        "【近期对话】\n"
+        + ("\n".join(msg_lines) if msg_lines else "(暂无近期对话)")
+        + "\n\n【合格候选人】\n"
+        + "\n".join(cand_lines)
+        + "\n\n【接力进度】\n"
+        + progress_line
+    )
+    return system_prompt, user_prompt
+
+
 def _resolve_quoted_profile(
     reply_to: dict[str, Any] | None,
     profiles: Sequence[CharacterProfile],
@@ -752,13 +1010,59 @@ class AirCoordinator:
         """Return current bot-to-bot followup count for room_key."""
         return self._bot_chain_count.get(room_key, 0)
 
+    def record_followup_hop(self, room_key: str, count: int | None = None) -> int:
+        """Advance or set the bot-to-bot followup counter for room_key."""
+        new_count = (
+            max(0, int(count))
+            if count is not None
+            else self._bot_chain_count.get(room_key, 0) + 1
+        )
+        self._bot_chain_count[room_key] = new_count
+        return new_count
+
     def get_last_followup_reason(self, room_key: str) -> str:
-        """Return the reason recorded by the most recent `evaluate_followup_speaker` call."""
+        """Return the reason recorded by the most recent followup decision."""
         return self._last_followup_reason.get(room_key, "")
 
     def get_cached_blackboard(self, room_key: str) -> SharedBlackboard | None:
         """Return the most recently refreshed shared blackboard snapshot for room_key."""
         return self._latest_blackboards.get(room_key)
+
+    async def _load_max_bot_chain(self, override: int | None = None) -> int:
+        if override is not None:
+            return clamp_max_bot_chain(override)
+        configured = await self.db.get_config("air_max_bot_chain", DEFAULT_MAX_BOT_CHAIN)
+        return clamp_max_bot_chain(configured)
+
+    async def _load_allow_banter(self, override: bool | None = None) -> bool:
+        if override is not None:
+            return bool(override)
+        configured = await self.db.get_config("air_allow_banter", DEFAULT_ALLOW_BANTER)
+        return normalize_allow_banter(configured, default=DEFAULT_ALLOW_BANTER)
+
+    async def _load_followup_mode(self, override: str | None = None) -> str:
+        if override is not None:
+            return normalize_followup_mode(override, default=DEFAULT_FOLLOWUP_MODE)
+        configured = await self.db.get_config("air_followup_mode", DEFAULT_FOLLOWUP_MODE)
+        return normalize_followup_mode(configured, default=DEFAULT_FOLLOWUP_MODE)
+
+    async def load_relay_config(
+        self,
+        *,
+        max_bot_chain: int | None = None,
+        allow_banter: bool | None = None,
+        followup_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Load normalized multi-character relay settings with old-DB safe defaults."""
+        eff_max = await self._load_max_bot_chain(max_bot_chain)
+        eff_banter = await self._load_allow_banter(allow_banter)
+        eff_mode = await self._load_followup_mode(followup_mode)
+        return {
+            "max_bot_chain": eff_max,
+            "allow_banter": eff_banter,
+            "per_char_cap": 2 if eff_banter else 1,
+            "followup_mode": eff_mode,
+        }
 
     # ------------------------------------------------------------------
     # Internal metadata resolution
@@ -859,7 +1163,7 @@ class AirCoordinator:
 
         return last_spoke
 
-    async def _resolve_profiles(
+    async def resolve_profiles(
         self,
         present_characters: Sequence[str | dict[str, Any] | CharacterProfile],
         *,
@@ -977,6 +1281,20 @@ class AirCoordinator:
         profiles.sort(key=lambda p: (p.sort_order, p.id))
         return profiles
 
+    async def _resolve_profiles(
+        self,
+        present_characters: Sequence[str | dict[str, Any] | CharacterProfile],
+        *,
+        room_key: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> list[CharacterProfile]:
+        """Backwards-compatible internal alias for :meth:`resolve_profiles`."""
+        return await self.resolve_profiles(
+            present_characters,
+            room_key=room_key,
+            now_utc=now_utc,
+        )
+
     # ------------------------------------------------------------------
     # Shared blackboard (strict co-visibility isolation)
     # ------------------------------------------------------------------
@@ -997,7 +1315,7 @@ class AirCoordinator:
         """
         clean_visible = _dedupe_preserve_order(visible_char_ids)
         now_dt = _ensure_utc(now_utc)
-        profiles = await self._resolve_profiles(clean_visible, room_key=room_key, now_utc=now_dt)
+        profiles = await self.resolve_profiles(clean_visible, room_key=room_key, now_utc=now_dt)
 
         if not clean_visible:
             board = SharedBlackboard(
@@ -1134,9 +1452,10 @@ class AirCoordinator:
         return (provider_id, provider_key_id, model_id)
 
     async def _select_judge_purposes(self) -> list[str]:
-        """Select active judge route purpose(s): dual race when distinct routes configured,
-        single call when only one route exists or both resolve to the identical
-        `(provider_id, provider_key_id, model_id)`.
+        """Select active initial L4 judge route purpose(s):
+        - Prefer `air_judge_a`; if `air_judge_b` has a distinct `(provider_id, provider_key_id, model_id)`,
+          run concurrent dual race.
+        - If `air_judge_a` is unconfigured/unavailable, fall back to `air_judge_b` -> `utility_default`.
         """
         if self.llm_client is None:
             return []
@@ -1150,22 +1469,21 @@ class AirCoordinator:
             """
             SELECT purpose, provider_id, model_id
             FROM model_routes
-            WHERE purpose IN ('air_judge_a', 'air_judge_b')
+            WHERE purpose IN ('air_judge_a', 'air_judge_b', 'utility_default')
             """
         )
-        explicit: list[str] = []
         row_map = {str(r["purpose"]): r for r in rows}
-        for purpose in _JUDGE_PURPOSES:
-            r = row_map.get(purpose)
-            if r is not None and r["provider_id"] and r["model_id"]:
-                explicit.append(purpose)
 
-        # If explicit judge route(s) are set, validate them; otherwise try single fallback via utility_default.
-        candidates = explicit if explicit else ["air_judge_a"]
+        def _is_explicit(purpose: str) -> bool:
+            r = row_map.get(purpose)
+            return bool(r is not None and r["provider_id"] and r["model_id"] and str(r["model_id"]).strip())
+
+        explicit: list[str] = [p for p in _JUDGE_PURPOSES if _is_explicit(p)]
 
         available: list[str] = []
         seen_signatures: dict[tuple[str, str | None, str], str] = {}
-        for purpose in candidates:
+
+        async def _try_add(purpose: str) -> bool:
             try:
                 res = resolve_fn(purpose)
                 if inspect.isawaitable(res):
@@ -1179,16 +1497,89 @@ class AirCoordinator:
                         sig,
                         seen_signatures[sig],
                     )
-                    continue
+                    return True
                 if sig is not None:
                     seen_signatures[sig] = purpose
                 available.append(purpose)
+                return True
             except AppError as exc:
                 logger.warning("Air judge route '%s' unavailable: %s", purpose, exc.message)
             except Exception as exc:
                 logger.warning("Air judge route '%s' resolution error: %s", purpose, exc)
+            return False
 
+        if explicit:
+            for purpose in explicit:
+                await _try_add(purpose)
+            if not available:
+                # Configured judge route(s) unavailable (e.g. disabled provider) -> fall back to utility_default.
+                await _try_add("utility_default")
+            return available
+
+        fallback_order = (
+            ("utility_default",)
+            if _is_explicit("utility_default")
+            else ("air_judge_a", "air_judge_b", "utility_default")
+        )
+        for purpose in fallback_order:
+            if await _try_add(purpose):
+                break
         return available
+
+    async def _select_followup_judge_purpose(self) -> str | None:
+        """Resolve followup director judge route: `air_judge_b` -> `air_judge_a` -> `utility_default`.
+
+        Checks explicit DB rows first so an unconfigured `air_judge_b` properly falls back to
+        `air_judge_a` before `utility_default` (instead of letting `LLMClient.resolve_route`
+        jump directly from `air_judge_b` to `utility_default`).
+        """
+        if self.llm_client is None:
+            return None
+        complete_fn = getattr(self.llm_client, "complete", None)
+        if not callable(complete_fn):
+            return None
+
+        resolve_fn = getattr(self.llm_client, "resolve_route", None)
+        if not callable(resolve_fn):
+            # Duck-typed test stub without DB route resolution -> always invoke air_judge_b.
+            return "air_judge_b"
+
+        rows = await self.db.fetchall(
+            """
+            SELECT purpose, provider_id, model_id
+            FROM model_routes
+            WHERE purpose IN ('air_judge_b', 'air_judge_a', 'utility_default')
+            """
+        )
+        row_map = {str(r["purpose"]): r for r in rows}
+        priority_order = ("air_judge_b", "air_judge_a", "utility_default")
+        explicit_candidates = [
+            p
+            for p in priority_order
+            if (r := row_map.get(p)) is not None
+            and r["provider_id"]
+            and r["model_id"]
+            and str(r["model_id"]).strip()
+        ]
+        candidates = explicit_candidates if explicit_candidates else list(priority_order)
+
+        for purpose in candidates:
+            try:
+                res = resolve_fn(purpose)
+                if inspect.isawaitable(res):
+                    res = await res
+                if res is not None:
+                    return purpose
+            except AppError as exc:
+                logger.warning("Air followup judge route '%s' unavailable: %s", purpose, exc.message)
+            except Exception as exc:
+                logger.warning("Air followup judge route '%s' resolution error: %s", purpose, exc)
+
+        return None
+
+    async def has_followup_judge_route(self) -> bool:
+        """Return True if a followup judge route (`air_judge_b`/`air_judge_a`/`utility_default`) is usable."""
+        return (await self._select_followup_judge_purpose()) is not None
 
     async def _invoke_single_judge(
         self,
@@ -1220,8 +1611,10 @@ class AirCoordinator:
                 "temperature": 0.0,
                 "max_tokens": DEFAULT_JUDGE_MAX_TOKENS,
                 "timeout_s": timeout_s,
+                "disable_thinking": True,
             },
             "cancel_event": cancel_event,
+            "disable_thinking": True,
         }
 
         sig = inspect.signature(complete_fn)
@@ -1308,8 +1701,24 @@ class AirCoordinator:
         timeout_s: float,
         reply_to: dict[str, Any] | None = None,
         quoted_profile: CharacterProfile | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> AirDecision:
         """Run concurrent race across air_judge_a / air_judge_b with FIRST_COMPLETED & fallback."""
+        start_mono = time.monotonic()
+        if cancel_event is not None and cancel_event.is_set():
+            logger.info(
+                "air_interrupted room_key=%s stage=level4_judge_before_dispatch latency_ms=0",
+                room_key,
+            )
+            return AirDecision(
+                targets=[],
+                followup=False,
+                level="cancelled",
+                reason="cancelled",
+                judge_trace_ids=[],
+                fallback_used=False,
+            )
+
         valid_char_ids = [p.id for p in profiles]
         purposes = await self._select_judge_purposes()
 
@@ -1383,6 +1792,11 @@ class AirCoordinator:
             tasks[task] = (purpose, cancel_ev)
 
         pending: set[asyncio.Task[Any]] = set(tasks.keys())
+        cancel_waiter: asyncio.Task[Any] | None = (
+            asyncio.create_task(cancel_event.wait(), name="air-judge-cancel-waiter")
+            if cancel_event is not None
+            else None
+        )
         trace_ids: list[str] = []
         failures: list[str] = []
 
@@ -1412,13 +1826,34 @@ class AirCoordinator:
 
         try:
             while pending:
+                if cancel_event is not None and cancel_event.is_set():
+                    await _cancel_remaining(pending)
+                    pending = set()
+                    logger.info(
+                        "air_interrupted room_key=%s stage=level4_judge latency_ms=%d",
+                        room_key,
+                        int((time.monotonic() - start_mono) * 1000),
+                    )
+                    return AirDecision(
+                        targets=[],
+                        followup=False,
+                        level="cancelled",
+                        reason="cancelled",
+                        judge_trace_ids=trace_ids,
+                        fallback_used=False,
+                    )
+
                 remaining_s = deadline - loop.time()
                 if remaining_s <= 0:
                     failures.append(f"timeout({effective_timeout:.2f}s)")
                     break
 
-                done, pending = await asyncio.wait(
-                    pending,
+                wait_set: set[asyncio.Task[Any]] = set(pending)
+                if cancel_waiter is not None:
+                    wait_set.add(cancel_waiter)
+
+                done, _still_waiting = await asyncio.wait(
+                    wait_set,
                     timeout=remaining_s,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
@@ -1426,7 +1861,28 @@ class AirCoordinator:
                     failures.append(f"timeout({effective_timeout:.2f}s)")
                     break
 
-                for finished in done:
+                if cancel_waiter is not None and cancel_waiter in done and cancel_event is not None and cancel_event.is_set():
+                    pending.difference_update(done - {cancel_waiter})
+                    await _cancel_remaining(pending)
+                    pending = set()
+                    logger.info(
+                        "air_interrupted room_key=%s stage=level4_judge latency_ms=%d",
+                        room_key,
+                        int((time.monotonic() - start_mono) * 1000),
+                    )
+                    return AirDecision(
+                        targets=[],
+                        followup=False,
+                        level="cancelled",
+                        reason="cancelled",
+                        judge_trace_ids=trace_ids,
+                        fallback_used=False,
+                    )
+
+                judge_done = {t for t in done if t is not cancel_waiter}
+                pending.difference_update(judge_done)
+
+                for finished in judge_done:
                     purpose_name, _ = tasks[finished]
                     if finished.cancelled():
                         failures.append(f"{purpose_name}:cancelled")
@@ -1486,6 +1942,12 @@ class AirCoordinator:
                         fallback_used=False,
                     )
         finally:
+            if cancel_waiter is not None and not cancel_waiter.done():
+                cancel_waiter.cancel()
+                try:
+                    await cancel_waiter
+                except asyncio.CancelledError:
+                    pass
             if pending:
                 await _cancel_remaining(pending)
 
@@ -1544,6 +2006,7 @@ class AirCoordinator:
         blackboard_limit: int = DEFAULT_BLACKBOARD_LIMIT,
         now_utc: datetime | None = None,
         reply_to: dict[str, Any] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> AirDecision:
         """Execute the 5-level speaker selection funnel (with single-character 0-cost bypass)."""
         deduped_ids = _dedupe_preserve_order(
@@ -1579,7 +2042,7 @@ class AirCoordinator:
             )
 
         now_dt = _ensure_utc(now_utc)
-        profiles = await self._resolve_profiles(present_characters, room_key=room_key, now_utc=now_dt)
+        profiles = await self.resolve_profiles(present_characters, room_key=room_key, now_utc=now_dt)
         present_count = len(profiles)
         if present_count <= 1:
             return self._log_decision(
@@ -1686,6 +2149,7 @@ class AirCoordinator:
             timeout_s=effective_timeout,
             reply_to=reply_to,
             quoted_profile=quoted_profile,
+            cancel_event=cancel_event,
         )
         return self._log_decision(
             room_key=room_key,
@@ -1694,7 +2158,7 @@ class AirCoordinator:
         )
 
     # ------------------------------------------------------------------
-    # Controlled bot-to-bot followup evaluation
+    # Controlled bot-to-bot followup evaluation & director judge
     # ------------------------------------------------------------------
 
     async def collect_initial_followup_queue(
@@ -1704,20 +2168,736 @@ class AirCoordinator:
         initial_replies: Sequence[str],
         present_characters: Sequence[str | dict[str, Any] | CharacterProfile],
         spoken_ids: Iterable[str],
+        explicit_only: bool = False,
     ) -> list[str]:
         """Scan all non-silent initial replies and collect mentioned unspoken peers in order."""
         if not initial_replies:
             return []
-        profiles = await self._resolve_profiles(present_characters, room_key=room_key)
+        profiles = await self.resolve_profiles(present_characters, room_key=room_key)
         spoken_set = {str(cid) for cid in spoken_ids}
         queue: list[str] = []
         seen: set[str] = set()
         for text in initial_replies:
-            for peer_id in extract_mentioned_unspoken_peers(text, profiles, spoken_set):
+            for peer_id in extract_mentioned_peers(
+                text,
+                profiles,
+                exclude_ids=spoken_set,
+                explicit_only=explicit_only,
+            ):
                 if peer_id not in seen:
                     seen.add(peer_id)
                     queue.append(peer_id)
         return queue
+
+    def _decide_followup_by_rule(
+        self,
+        *,
+        room_key: str,
+        speak_counts: dict[str, int],
+        last_speaker_id: str,
+        safe_eligible: Sequence[CharacterProfile],
+        match_profiles: Sequence[CharacterProfile],
+        latest_reply_text: str,
+        hop_initial_followup: bool,
+        pending_queue: list[str],
+        recent_messages: Sequence[dict[str, Any]] | None,
+        allow_banter: bool,
+        path: str = "rule",
+    ) -> FollowupDecision:
+        """0ms deterministic followup rule engine:
+        1. Unspoken peer mentioned (queued or in `latest_reply_text`) -> `style="answer"`
+        2. Spoken-once peer (`!= last_speaker_id`, `allow_banter=True`) mentioned -> `style="banter"`
+        3. `hop_initial_followup=True` -> least-recently-spoken unspoken peer (`style="add_on"`)
+        4. Otherwise stop (`None`).
+        """
+        eligible_ids = {p.id for p in safe_eligible}
+        unspoken_profiles = [p for p in safe_eligible if speak_counts.get(p.id, 0) == 0]
+        unspoken_ids = {p.id for p in unspoken_profiles}
+
+        # 1. Check already-queued unspoken peers first.
+        for idx, cid in enumerate(pending_queue):
+            if cid in unspoken_ids:
+                picked_id = pending_queue.pop(idx)
+                return FollowupDecision(
+                    next_char_id=picked_id,
+                    style="answer",
+                    reason="peer_mentioned",
+                    path=path,
+                    latency_ms=0,
+                )
+
+        # 2. Extract newly mentioned peers from latest_reply_text (longest-match safe).
+        newly_mentioned = (
+            extract_mentioned_peers(
+                latest_reply_text,
+                match_profiles,
+                exclude_ids={last_speaker_id},
+                explicit_only=False,
+            )
+            if (latest_reply_text and not is_silent_reply(latest_reply_text))
+            else []
+        )
+        newly_unspoken = [cid for cid in newly_mentioned if cid in unspoken_ids]
+        if newly_unspoken:
+            existing = set(pending_queue)
+            for cid in newly_unspoken:
+                if cid not in existing:
+                    existing.add(cid)
+                    pending_queue.append(cid)
+            for idx, cid in enumerate(pending_queue):
+                if cid in unspoken_ids:
+                    picked_id = pending_queue.pop(idx)
+                    return FollowupDecision(
+                        next_char_id=picked_id,
+                        style="answer",
+                        reason="peer_mentioned",
+                        path=path,
+                        latency_ms=0,
+                    )
+
+        # 3. Spoken-once peer banter mention (ONLY when allow_banter=True and != last_speaker_id).
+        if allow_banter:
+            spoken_once_ids = {p.id for p in safe_eligible if speak_counts.get(p.id, 0) == 1}
+            for idx, cid in enumerate(pending_queue):
+                if cid in spoken_once_ids:
+                    picked_id = pending_queue.pop(idx)
+                    return FollowupDecision(
+                        next_char_id=picked_id,
+                        style="banter",
+                        reason="peer_mentioned_banter",
+                        path=path,
+                        latency_ms=0,
+                    )
+            for cid in newly_mentioned:
+                if cid in spoken_once_ids:
+                    return FollowupDecision(
+                        next_char_id=cid,
+                        style="banter",
+                        reason="peer_mentioned_banter",
+                        path=path,
+                        latency_ms=0,
+                    )
+
+        # 4. Initial judge suggested a followup -> pick least-recently-spoken unspoken peer.
+        if hop_initial_followup and unspoken_profiles:
+            effective_recent = recent_messages
+            if effective_recent is None:
+                cached_board = self._latest_blackboards.get(room_key)
+                if cached_board is not None:
+                    effective_recent = cached_board.entries
+            picked = _pick_least_recently_spoken(unspoken_profiles, effective_recent)
+            if picked is not None and picked.id in eligible_ids:
+                return FollowupDecision(
+                    next_char_id=picked.id,
+                    style="add_on",
+                    reason="initial_followup",
+                    path=path,
+                    latency_ms=0,
+                )
+
+        return FollowupDecision(
+            next_char_id=None,
+            style="stop",
+            reason="no_trigger",
+            path=path,
+            latency_ms=0,
+        )
+
+    async def _invoke_followup_judge(
+        self,
+        *,
+        room_key: str,
+        purpose: str,
+        safe_eligible: Sequence[CharacterProfile],
+        speak_counts: dict[str, int],
+        last_speaker_id: str,
+        last_speaker_name: str,
+        latest_reply_text: str,
+        recent_messages: Sequence[dict[str, Any]] | None,
+        bot_chain_count: int,
+        max_bot_chain: int,
+        hop_initial_followup: bool,
+        timeout_s: float,
+        cancel_event: asyncio.Event | None,
+    ) -> FollowupDecision:
+        """Invoke the compact followup director judge with strict timeout and instant cancellation."""
+        start_mono = time.monotonic()
+        complete_fn = getattr(self.llm_client, "complete", None)
+        if not callable(complete_fn):
+            return FollowupDecision(
+                next_char_id=None,
+                style="stop",
+                reason="judge_unavailable",
+                path="judge_fallback_stop",
+                latency_ms=0,
+                purpose=purpose,
+            )
+
+        system_prompt, user_prompt = _build_followup_judge_prompts(
+            eligible_profiles=safe_eligible,
+            speak_counts=speak_counts,
+            last_speaker_id=last_speaker_id,
+            last_speaker_name=last_speaker_name,
+            latest_reply_text=latest_reply_text,
+            recent_messages=recent_messages,
+            bot_chain_count=bot_chain_count,
+            max_bot_chain=max_bot_chain,
+            hop_initial_followup=hop_initial_followup,
+        )
+
+        effective_timeout = max(0.05, float(timeout_s))
+        eligible_ids = [p.id for p in safe_eligible]
+        manifest: dict[str, Any] = {
+            "component": "air_followup_judge",
+            "purpose": purpose,
+            "room_key": room_key,
+            "last_speaker_id": last_speaker_id,
+            "eligible_character_ids": eligible_ids,
+            "bot_chain_count": bot_chain_count,
+            "max_bot_chain": max_bot_chain,
+            "slots": [
+                {
+                    "slot_key": "air_followup_system",
+                    "chars": len(system_prompt),
+                    "rendered_text": system_prompt,
+                },
+                {
+                    "slot_key": "air_followup_context",
+                    "chars": len(user_prompt),
+                    "rendered_text": user_prompt,
+                },
+            ],
+        }
+
+        # Use an internal cancel_event so judge timeouts NEVER mutate the caller's turn cancel_event.
+        internal_cancel = asyncio.Event()
+        candidate_kwargs: dict[str, Any] = {
+            "purpose": purpose,
+            "system_prompt": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+            "manifest": manifest,
+            "character_id": None,
+            "params": {
+                "temperature": 0.0,
+                "max_tokens": DEFAULT_FOLLOWUP_JUDGE_MAX_TOKENS,
+                "timeout_s": effective_timeout,
+                "disable_thinking": True,
+            },
+            "cancel_event": internal_cancel,
+            "disable_thinking": True,
+        }
+        sig = inspect.signature(complete_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        call_kwargs = (
+            candidate_kwargs
+            if has_var_kw
+            else {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+        )
+
+        # Secondary cancel guard immediately before dispatching the judge task
+        # (covers cancellation arriving while awaiting route selection or config).
+        if cancel_event is not None and cancel_event.is_set():
+            elapsed_ms = max(0, int((time.monotonic() - start_mono) * 1000))
+            logger.info(
+                "air_interrupted room_key=%s stage=followup_judge_before_dispatch purpose=%s latency_ms=%d",
+                room_key,
+                purpose,
+                elapsed_ms,
+            )
+            return FollowupDecision(
+                next_char_id=None,
+                style="stop",
+                reason="cancelled",
+                path="cancelled",
+                latency_ms=elapsed_ms,
+                purpose=purpose,
+            )
+
+        judge_task = asyncio.create_task(
+            complete_fn(**call_kwargs),
+            name=f"air-followup-judge-{purpose}",
+        )
+        cancel_waiter: asyncio.Task[Any] | None = (
+            asyncio.create_task(cancel_event.wait(), name="air-followup-cancel-waiter")
+            if cancel_event is not None
+            else None
+        )
+
+        abort_attempted = False
+        late_callback_attached = False
+
+        def _consume_late_task_exception(task: asyncio.Task[Any]) -> None:
+            if task.cancelled():
+                return
+            try:
+                exc = task.exception()
+            except asyncio.CancelledError:
+                return
+            if exc is not None:
+                logger.debug(
+                    "Swallowed late exception from aborted followup judge task "
+                    "(room_key=%s, purpose=%s): %s: %s",
+                    room_key,
+                    purpose,
+                    type(exc).__name__,
+                    exc,
+                )
+
+        def _attach_late_reaper(task: asyncio.Task[Any]) -> None:
+            nonlocal late_callback_attached
+            if not late_callback_attached:
+                late_callback_attached = True
+                task.add_done_callback(_consume_late_task_exception)
+
+        async def _abort_judge_task() -> None:
+            nonlocal abort_attempted
+            abort_attempted = True
+            internal_cancel.set()
+            if not judge_task.done():
+                judge_task.cancel()
+            try:
+                done_reap, pending_reap = await asyncio.wait({judge_task}, timeout=0.15)
+            except BaseException:
+                _attach_late_reaper(judge_task)
+                raise
+            for t in done_reap:
+                if not t.cancelled():
+                    _ = t.exception()
+            for t in pending_reap:
+                _attach_late_reaper(t)
+
+        trace_id: str | None = None
+        try:
+            wait_tasks: set[asyncio.Task[Any]] = {judge_task}
+            if cancel_waiter is not None:
+                wait_tasks.add(cancel_waiter)
+
+            done, _ = await asyncio.wait(
+                wait_tasks,
+                timeout=effective_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            elapsed_ms = max(0, int((time.monotonic() - start_mono) * 1000))
+
+            if cancel_waiter is not None and cancel_waiter in done and cancel_event is not None and cancel_event.is_set():
+                await _abort_judge_task()
+                logger.info(
+                    "air_interrupted room_key=%s stage=followup_judge purpose=%s latency_ms=%d",
+                    room_key,
+                    purpose,
+                    elapsed_ms,
+                )
+                return FollowupDecision(
+                    next_char_id=None,
+                    style="stop",
+                    reason="cancelled",
+                    path="cancelled",
+                    latency_ms=elapsed_ms,
+                    purpose=purpose,
+                )
+
+            if judge_task not in done:
+                await _abort_judge_task()
+                logger.warning(
+                    "Air followup judge '%s' timed out after %.2fs in room_key=%s; stopping chain safely",
+                    purpose,
+                    effective_timeout,
+                    room_key,
+                )
+                logger.info(
+                    "air_followup_judge room_key=%s purpose=%s status=timeout next_char_id=None "
+                    "style=stop latency_ms=%d trace_id=None eligible=%s bot_chain=%d/%d detail=timeout(%.2fs)",
+                    room_key,
+                    purpose,
+                    elapsed_ms,
+                    eligible_ids,
+                    bot_chain_count,
+                    max_bot_chain,
+                    effective_timeout,
+                )
+                return FollowupDecision(
+                    next_char_id=None,
+                    style="stop",
+                    reason="judge_timeout",
+                    path="judge_fallback_stop",
+                    latency_ms=elapsed_ms,
+                    purpose=purpose,
+                )
+
+            if judge_task.cancelled():
+                return FollowupDecision(
+                    next_char_id=None,
+                    style="stop",
+                    reason="cancelled",
+                    path="cancelled",
+                    latency_ms=elapsed_ms,
+                    purpose=purpose,
+                )
+
+            exc = judge_task.exception()
+            if exc is not None:
+                if isinstance(exc, AppError) and isinstance(exc.detail, dict) and exc.detail.get("trace_id"):
+                    trace_id = str(exc.detail["trace_id"])
+                err_desc = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Air followup judge '%s' failed in room_key=%s (trace_id=%s): %s",
+                    purpose,
+                    room_key,
+                    trace_id,
+                    err_desc,
+                )
+                logger.info(
+                    "air_followup_judge room_key=%s purpose=%s status=error next_char_id=None "
+                    "style=stop latency_ms=%d trace_id=%s eligible=%s bot_chain=%d/%d detail=%s",
+                    room_key,
+                    purpose,
+                    elapsed_ms,
+                    trace_id,
+                    eligible_ids,
+                    bot_chain_count,
+                    max_bot_chain,
+                    err_desc[:160],
+                )
+                return FollowupDecision(
+                    next_char_id=None,
+                    style="stop",
+                    reason="judge_error",
+                    path="judge_fallback_stop",
+                    latency_ms=elapsed_ms,
+                    trace_id=trace_id,
+                    purpose=purpose,
+                )
+
+            llm_res = judge_task.result()
+            raw_tid = getattr(llm_res, "trace_id", None)
+            trace_id = str(raw_tid) if raw_tid else None
+            raw_content = llm_res if isinstance(llm_res, str) else getattr(llm_res, "content", "")
+
+            try:
+                next_char_id, style = parse_followup_judge_json(str(raw_content or ""), safe_eligible)
+            except Exception as parse_exc:
+                logger.warning(
+                    "Air followup judge '%s' returned invalid/ineligible output in room_key=%s "
+                    "(trace_id=%s): %s",
+                    purpose,
+                    room_key,
+                    trace_id,
+                    parse_exc,
+                )
+                logger.info(
+                    "air_followup_judge room_key=%s purpose=%s status=invalid next_char_id=None "
+                    "style=stop latency_ms=%d trace_id=%s eligible=%s bot_chain=%d/%d detail=%s",
+                    room_key,
+                    purpose,
+                    elapsed_ms,
+                    trace_id,
+                    eligible_ids,
+                    bot_chain_count,
+                    max_bot_chain,
+                    str(parse_exc)[:160],
+                )
+                return FollowupDecision(
+                    next_char_id=None,
+                    style="stop",
+                    reason="judge_invalid_output",
+                    path="judge_fallback_stop",
+                    latency_ms=elapsed_ms,
+                    trace_id=trace_id,
+                    purpose=purpose,
+                )
+
+            # Final iron-rule guard: NEVER allow next_char_id == last_speaker_id.
+            if next_char_id is not None and next_char_id == last_speaker_id:
+                logger.warning(
+                    "Blocked self-consecutive followup %s == last_speaker_id in room_key=%s",
+                    next_char_id,
+                    room_key,
+                )
+                next_char_id = None
+                style = "stop"
+
+            reason = f"judge_{style}" if next_char_id is not None else "judge_stop"
+            logger.info(
+                "air_followup_judge room_key=%s purpose=%s status=ok next_char_id=%s "
+                "style=%s latency_ms=%d trace_id=%s eligible=%s bot_chain=%d/%d detail=%s",
+                room_key,
+                purpose,
+                next_char_id,
+                style,
+                elapsed_ms,
+                trace_id,
+                eligible_ids,
+                bot_chain_count,
+                max_bot_chain,
+                reason,
+            )
+            return FollowupDecision(
+                next_char_id=next_char_id,
+                style=style,
+                reason=reason,
+                path="judge",
+                latency_ms=elapsed_ms,
+                trace_id=trace_id,
+                purpose=purpose,
+            )
+        finally:
+            if cancel_waiter is not None and not cancel_waiter.done():
+                cancel_waiter.cancel()
+                try:
+                    await cancel_waiter
+                except asyncio.CancelledError:
+                    pass
+            if not judge_task.done() and not abort_attempted:
+                await _abort_judge_task()
+
+    async def decide_followup_speaker(
+        self,
+        *,
+        room_key: str,
+        speak_counts: dict[str, int],
+        last_speaker_id: str,
+        eligible_profiles: Sequence[CharacterProfile],
+        bot_chain_count: int,
+        max_bot_chain: int,
+        recent_messages: Sequence[dict[str, Any]] | None = None,
+        latest_reply_text: str = "",
+        hop_initial_followup: bool = False,
+        pending_mentioned_queue: list[str] | None = None,
+        cancel_event: asyncio.Event | None = None,
+        all_profiles: Sequence[CharacterProfile] | None = None,
+        allow_banter: bool | None = None,
+        followup_mode: str | None = None,
+        judge_timeout_s: float | None = None,
+    ) -> FollowupDecision:
+        """Unified extensible followup speaker decision engine (0ms fast-paths + rule / `air_judge_b`).
+
+        Invariants enforced unconditionally:
+        - NEVER returns `last_speaker_id` (no same-speaker consecutive bubbles).
+        - NEVER returns a character whose `speak_counts[cid] >= per_char_cap` (2 when banter on, 1 off).
+        - NEVER invokes the LLM judge when `max_bot_chain <= 0`, `bot_chain_count >= max_bot_chain`,
+          or `eligible_profiles` is empty (0ms immediate stop).
+        """
+        effective_allow_banter = (
+            bool(allow_banter) if allow_banter is not None else await self._load_allow_banter()
+        )
+        per_char_cap = 2 if effective_allow_banter else 1
+        effective_mode = (
+            normalize_followup_mode(followup_mode)
+            if followup_mode is not None
+            else await self._load_followup_mode()
+        )
+        effective_max = clamp_max_bot_chain(max_bot_chain)
+        last_sid = str(last_speaker_id or "")
+
+        def _finalize(dec: FollowupDecision) -> FollowupDecision:
+            self._last_followup_reason[room_key] = dec.reason
+            logger.info(
+                "air_followup_result room_key=%s prev_speaker=%s next_char_id=%s style=%s "
+                "path=%s reason=%s latency_ms=%d bot_chain=%d/%d",
+                room_key,
+                last_sid,
+                dec.next_char_id,
+                dec.style,
+                dec.path,
+                dec.reason,
+                dec.latency_ms,
+                bot_chain_count,
+                effective_max,
+            )
+            return dec
+
+        # 0. Instant cancel guard (0ms).
+        if cancel_event is not None and cancel_event.is_set():
+            logger.info(
+                "air_interrupted room_key=%s stage=decide_followup_before_dispatch latency_ms=0",
+                room_key,
+            )
+            return _finalize(
+                FollowupDecision(
+                    next_char_id=None,
+                    style="stop",
+                    reason="cancelled",
+                    path="cancelled",
+                    latency_ms=0,
+                )
+            )
+
+        # Defense-in-depth filtering of eligible_profiles (enforce per_char_cap & != last_speaker_id).
+        safe_eligible: list[CharacterProfile] = []
+        seen_elig: set[str] = set()
+        for prof in eligible_profiles:
+            if not prof.id or prof.id in seen_elig:
+                continue
+            if prof.id == last_sid:
+                continue
+            if int(speak_counts.get(prof.id, 0)) >= per_char_cap:
+                continue
+            seen_elig.add(prof.id)
+            safe_eligible.append(prof)
+
+        eligible_ids = {p.id for p in safe_eligible}
+        unspoken_ids = {p.id for p in safe_eligible if int(speak_counts.get(p.id, 0)) == 0}
+
+        # 1. Zero-latency cap & eligibility short-circuit (NEVER invoke judge when capped/empty!).
+        if effective_max <= 0 or bot_chain_count >= effective_max:
+            return _finalize(
+                FollowupDecision(
+                    next_char_id=None,
+                    style="stop",
+                    reason="capped",
+                    path="capped",
+                    latency_ms=0,
+                )
+            )
+        if not safe_eligible:
+            return _finalize(
+                FollowupDecision(
+                    next_char_id=None,
+                    style="stop",
+                    reason="no_eligible_peers",
+                    path="no_eligible_peers",
+                    latency_ms=0,
+                )
+            )
+
+        # Clean caller queue in place against current eligible set.
+        queue = pending_mentioned_queue if pending_mentioned_queue is not None else []
+        if queue:
+            cleaned_q: list[str] = []
+            seen_q: set[str] = set()
+            for cid in queue:
+                if cid in eligible_ids and cid not in seen_q:
+                    seen_q.add(cid)
+                    cleaned_q.append(cid)
+            queue[:] = cleaned_q
+
+        match_profiles = list(all_profiles) if all_profiles is not None else list(safe_eligible)
+
+        # 2. Zero-latency fast_mention short-circuit:
+        #    (a) queued unspoken eligible peer in pending_mentioned_queue, OR
+        #    (b) explicit `@mention` of an unspoken eligible peer in latest_reply_text.
+        if latest_reply_text and not is_silent_reply(latest_reply_text):
+            explicit_unspoken = [
+                cid
+                for cid in extract_mentioned_peers(
+                    latest_reply_text,
+                    match_profiles,
+                    exclude_ids={last_sid},
+                    explicit_only=True,
+                )
+                if cid in unspoken_ids
+            ]
+            if explicit_unspoken:
+                existing_q = set(queue)
+                for cid in explicit_unspoken:
+                    if cid not in existing_q:
+                        existing_q.add(cid)
+                        queue.append(cid)
+
+        for idx, cid in enumerate(queue):
+            if cid in unspoken_ids:
+                picked_id = queue.pop(idx)
+                return _finalize(
+                    FollowupDecision(
+                        next_char_id=picked_id,
+                        style="answer",
+                        reason="peer_mentioned",
+                        path="fast_mention",
+                        latency_ms=0,
+                    )
+                )
+
+        # If latest reply was [SILENT] and no queued unspoken peers remain, stop immediately (0ms).
+        if is_silent_reply(latest_reply_text):
+            return _finalize(
+                FollowupDecision(
+                    next_char_id=None,
+                    style="stop",
+                    reason="silent",
+                    path="silent",
+                    latency_ms=0,
+                )
+            )
+
+        # 3. Pure rule mode (0ms, 0 LLM calls).
+        if effective_mode == "rule":
+            return _finalize(
+                self._decide_followup_by_rule(
+                    room_key=room_key,
+                    speak_counts=speak_counts,
+                    last_speaker_id=last_sid,
+                    safe_eligible=safe_eligible,
+                    match_profiles=match_profiles,
+                    latest_reply_text=latest_reply_text,
+                    hop_initial_followup=hop_initial_followup,
+                    pending_queue=queue,
+                    recent_messages=recent_messages,
+                    allow_banter=effective_allow_banter,
+                    path="rule",
+                )
+            )
+
+        # 4. Smart compact director judge (`air_judge_b` -> `air_judge_a` -> `utility_default`).
+        judge_purpose = await self._select_followup_judge_purpose()
+        if judge_purpose is None:
+            fallback_dec = self._decide_followup_by_rule(
+                room_key=room_key,
+                speak_counts=speak_counts,
+                last_speaker_id=last_sid,
+                safe_eligible=safe_eligible,
+                match_profiles=match_profiles,
+                latest_reply_text=latest_reply_text,
+                hop_initial_followup=hop_initial_followup,
+                pending_queue=queue,
+                recent_messages=recent_messages,
+                allow_banter=effective_allow_banter,
+                path="rule_fallback",
+            )
+            logger.info(
+                "air_followup_judge room_key=%s purpose=none status=fallback_rule next_char_id=%s "
+                "style=%s latency_ms=0 trace_id=None eligible=%s bot_chain=%d/%d detail=no_judge_route_configured",
+                room_key,
+                fallback_dec.next_char_id,
+                fallback_dec.style,
+                [p.id for p in safe_eligible],
+                bot_chain_count,
+                effective_max,
+            )
+            return _finalize(fallback_dec)
+
+        last_speaker_name = last_sid
+        for prof in match_profiles:
+            if prof.id == last_sid:
+                last_speaker_name = prof.name or last_sid
+                break
+
+        effective_recent = recent_messages
+        if effective_recent is None:
+            cached_board = self._latest_blackboards.get(room_key)
+            if cached_board is not None:
+                effective_recent = cached_board.entries
+
+        effective_timeout = (
+            DEFAULT_FOLLOWUP_JUDGE_TIMEOUT_S
+            if judge_timeout_s is None
+            else float(judge_timeout_s)
+        )
+        judge_decision = await self._invoke_followup_judge(
+            room_key=room_key,
+            purpose=judge_purpose,
+            safe_eligible=safe_eligible,
+            speak_counts=speak_counts,
+            last_speaker_id=last_sid,
+            last_speaker_name=last_speaker_name,
+            latest_reply_text=latest_reply_text,
+            recent_messages=effective_recent,
+            bot_chain_count=bot_chain_count,
+            max_bot_chain=effective_max,
+            hop_initial_followup=hop_initial_followup,
+            timeout_s=effective_timeout,
+            cancel_event=cancel_event,
+        )
+        return _finalize(judge_decision)
 
     async def evaluate_followup_speaker(
         self,
@@ -1730,105 +2910,68 @@ class AirCoordinator:
         spoken_ids: Iterable[str] | None = None,
         pending_queue: list[str] | None = None,
         recent_messages: Sequence[dict[str, Any]] | None = None,
+        *,
+        speak_counts: dict[str, int] | None = None,
+        allow_banter: bool | None = None,
     ) -> str | None:
-        """Determine whether an unspoken present character gets a controlled followup turn.
+        """Backwards-compatible deterministic followup helper adapted to `speak_counts` & `per_char_cap`.
 
-        - Immediately terminates chain if `reply_text` is `[SILENT]`.
-        - Excludes `speaker_id` and every ID in `spoken_ids` (at most 1 turn per speaker
-          per round, eliminating A->B->A ping-pong).
-        - Extracts ALL newly mentioned unspoken peers from `reply_text` into `pending_queue`
-          (preserving appearance order and deduplicating), then pops the next queued peer
-          with reason `peer_mentioned`.
-        - When `pending_queue` is empty and `initial_followup=True`, selects the unspoken
-          peer who has gone the longest without speaking (using `recent_messages` and DB
-          `last_spoke_at`), with reason `initial_followup`.
-        - Smart anti-spam cap:
-          * When `max_bot_chain` is explicitly provided (not None), clamps to `[0, 4]`.
-          * When `max_bot_chain` is None (unconfigured), keeps spontaneous unmentioned
-            followup conservative at `1` hop, while allowing explicitly mentioned unspoken
-            peers to drain up to `min(len(present) - 1, MAX_BOT_CHAIN_HARD_LIMIT)`.
+        - Immediately terminates chain if `reply_text` is `[SILENT]` (unless queued unspoken peers remain).
+        - Supports both legacy `spoken_ids` (each treated as count=1) and new `speak_counts`.
+        - Enforces `per_char_cap` (2 when `allow_banter=True`, 1 when `allow_banter=False`) and
+          strictly forbids returning `speaker_id` (no consecutive self-replies).
+        - Runs 0ms deterministic rule logic without invoking LLM judges.
         """
-        if is_silent_reply(reply_text):
-            logger.info(
-                "Followup chain terminated immediately due to [SILENT] from %s in room_key=%s",
-                speaker_id,
-                room_key,
-            )
-            self._last_followup_reason[room_key] = "silent"
-            return None
+        profiles = await self.resolve_profiles(present_characters, room_key=room_key)
+        last_sid = str(speaker_id)
 
-        profiles = await self._resolve_profiles(present_characters, room_key=room_key)
-        effective_spoken = {str(speaker_id)}
-        if spoken_ids is not None:
-            effective_spoken.update(str(cid) for cid in spoken_ids if str(cid))
+        effective_allow_banter = (
+            bool(allow_banter) if allow_banter is not None else await self._load_allow_banter()
+        )
+        per_char_cap = 2 if effective_allow_banter else 1
 
-        unspoken_profiles = [p for p in profiles if p.id not in effective_spoken]
-        unspoken_id_set = {p.id for p in unspoken_profiles}
+        effective_counts: dict[str, int] = {}
+        if speak_counts is not None:
+            for cid, cnt in speak_counts.items():
+                if str(cid):
+                    effective_counts[str(cid)] = max(0, int(cnt))
+        elif spoken_ids is not None:
+            for cid in spoken_ids:
+                if str(cid):
+                    effective_counts[str(cid)] = 1
+        effective_counts[last_sid] = max(1, effective_counts.get(last_sid, 0))
 
-        queue = pending_queue if pending_queue is not None else []
-        if queue:
-            cleaned_queue: list[str] = []
-            seen_q: set[str] = set()
-            for cid in queue:
-                if cid in unspoken_id_set and cid not in seen_q:
-                    seen_q.add(cid)
-                    cleaned_queue.append(cid)
-            queue[:] = cleaned_queue
-
-        if not unspoken_profiles:
-            self._last_followup_reason[room_key] = "no_unspoken_peers"
-            return None
-
-        # Merge newly mentioned unspoken peers from reply_text into pending_queue in order.
-        existing_in_queue = set(queue)
-        for peer_id in extract_mentioned_unspoken_peers(reply_text, profiles, effective_spoken):
-            if peer_id not in existing_in_queue:
-                existing_in_queue.add(peer_id)
-                queue.append(peer_id)
-
-        has_mentioned = bool(queue)
-        if max_bot_chain is not None:
-            effective_max = clamp_max_bot_chain(max_bot_chain)
-        elif has_mentioned:
-            effective_max = min(max(0, len(profiles) - 1), MAX_BOT_CHAIN_HARD_LIMIT)
-        else:
-            effective_max = DEFAULT_MAX_BOT_CHAIN
-
+        eligible_profiles = [
+            p
+            for p in profiles
+            if p.id != last_sid and effective_counts.get(p.id, 0) < per_char_cap
+        ]
+        effective_max = (
+            clamp_max_bot_chain(max_bot_chain)
+            if max_bot_chain is not None
+            else await self._load_max_bot_chain(None)
+        )
         current_count = self._bot_chain_count.get(room_key, 0)
-        if current_count >= effective_max:
-            logger.info(
-                "Followup chain capped in room_key=%s: count=%d >= max=%d (raw=%r, queue_len=%d)",
-                room_key,
-                current_count,
-                effective_max,
-                max_bot_chain,
-                len(queue),
-            )
-            self._last_followup_reason[room_key] = "capped"
+
+        decision = await self.decide_followup_speaker(
+            room_key=room_key,
+            speak_counts=effective_counts,
+            last_speaker_id=last_sid,
+            eligible_profiles=eligible_profiles,
+            bot_chain_count=current_count,
+            max_bot_chain=effective_max,
+            recent_messages=recent_messages,
+            latest_reply_text=reply_text,
+            hop_initial_followup=initial_followup,
+            pending_mentioned_queue=pending_queue,
+            all_profiles=profiles,
+            allow_banter=effective_allow_banter,
+            followup_mode="rule",
+        )
+        if decision.next_char_id is None:
             return None
-
-        if has_mentioned:
-            next_char_id = queue.pop(0)
-            self._bot_chain_count[room_key] = current_count + 1
-            self._last_followup_reason[room_key] = "peer_mentioned"
-            return next_char_id
-
-        if initial_followup:
-            effective_recent = recent_messages
-            if effective_recent is None:
-                cached_board = self._latest_blackboards.get(room_key)
-                if cached_board is not None:
-                    effective_recent = cached_board.entries
-            picked = _pick_least_recently_spoken(unspoken_profiles, effective_recent)
-            if picked is None:
-                self._last_followup_reason[room_key] = "no_unspoken_peers"
-                return None
-            self._bot_chain_count[room_key] = current_count + 1
-            self._last_followup_reason[room_key] = "initial_followup"
-            return picked.id
-
-        self._last_followup_reason[room_key] = "no_trigger"
-        return None
+        self._bot_chain_count[room_key] = current_count + 1
+        return decision.next_char_id
 
     # ------------------------------------------------------------------
     # High-level serialized multi-character turn execution
@@ -1949,6 +3092,9 @@ class AirCoordinator:
         acquire_lock: bool = True,
         now_utc: datetime | None = None,
         reply_to: dict[str, Any] | None = None,
+        allow_banter: bool | None = None,
+        followup_mode: str | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> MultiTurnResult:
         """Run a full serialized multi-character turn:
         1. Acquire room lock (unless caller already holds it).
@@ -1956,11 +3102,31 @@ class AirCoordinator:
         3. Decide initial speaker(s) via the 5-level funnel.
         4. Execute each selected speaker STRICTLY SEQUENTIALLY, advancing the shared blackboard
            immediately after each reply so the next speaker sees the complete reply.
-        5. Whenever unspoken present peers remain after non-silent initial replies, run the
-           controlled unspoken-peer followup queue (at most 1 turn per character per round,
-           bounded by configured `air_max_bot_chain` or smart anti-spam cap up to
-           `MAX_BOT_CHAIN_HARD_LIMIT`), swallowing `[SILENT]`.
+        5. Run the multi-turn followup coordinator (`decide_followup_speaker`) with per-character
+           speak_counts (cap=2 when `air_allow_banter=True`, cap=1 when False), forbidding
+           same-speaker consecutive turns and swallowing `[SILENT]`.
         """
+
+        async def _call_generate(
+            char_id: str,
+            *,
+            is_followup: bool,
+            followup_style: str | None = None,
+        ) -> Any:
+            try:
+                sig = inspect.signature(generate_for_char)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if followup_style is not None and (has_var_kw or "followup_style" in sig.parameters):
+                    return await generate_for_char(
+                        char_id,
+                        is_followup=is_followup,
+                        followup_style=followup_style,
+                    )
+            except (TypeError, ValueError):
+                pass
+            return await generate_for_char(char_id, is_followup=is_followup)
 
         async def _execute() -> MultiTurnResult:
             self.reset_bot_chain(room_key)
@@ -1974,6 +3140,7 @@ class AirCoordinator:
                 blackboard_limit=blackboard_limit,
                 now_utc=now_utc,
                 reply_to=reply_to,
+                cancel_event=cancel_event,
             )
 
             visible_ids = _dedupe_preserve_order(
@@ -1992,8 +3159,12 @@ class AirCoordinator:
                 )
 
             # Strictly sequential execution of initial targets (NEVER concurrent!).
+            speak_counts: dict[str, int] = {}
+            silent_ids: set[str] = set()
             for char_id in decision.targets:
-                raw_res = await generate_for_char(char_id, is_followup=False)
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                raw_res = await _call_generate(char_id, is_followup=False)
                 content, msg_dict, silent = self._normalize_generation_result(raw_res)
 
                 if silent:
@@ -2002,6 +3173,7 @@ class AirCoordinator:
                         char_id,
                         room_key,
                     )
+                    silent_ids.add(char_id)
                     outcomes.append(
                         SpeakerTurnOutcome(
                             character_id=char_id,
@@ -2027,6 +3199,7 @@ class AirCoordinator:
                     now_utc=now_utc,
                 )
                 latest_seq = board.latest_seq
+                speak_counts[char_id] = speak_counts.get(char_id, 0) + 1
                 outcomes.append(
                     SpeakerTurnOutcome(
                         character_id=char_id,
@@ -2038,112 +3211,167 @@ class AirCoordinator:
                     )
                 )
 
-            # Controlled unspoken-peer followup queue: unified across 2+ and 3+ character rooms.
-            spoken_ids: set[str] = {str(cid) for cid in decision.targets}
+            # Controlled multi-turn followup relay (supports banter A->B->A and 3+ relays).
             non_silent_initial = [o for o in outcomes if not o.silent]
-            if len(visible_ids) > 1 and non_silent_initial and len(spoken_ids) < len(visible_ids):
-                configured_max_chain = await self._resolve_configured_max_bot_chain(max_bot_chain)
-                pending_followup_queue = await self.collect_initial_followup_queue(
-                    room_key=room_key,
-                    initial_replies=[o.content for o in non_silent_initial],
-                    present_characters=present_characters,
-                    spoken_ids=spoken_ids,
+            if (
+                len(visible_ids) > 1
+                and non_silent_initial
+                and not (cancel_event is not None and cancel_event.is_set())
+            ):
+                relay_cfg = await self.load_relay_config(
+                    max_bot_chain=max_bot_chain,
+                    allow_banter=allow_banter,
+                    followup_mode=followup_mode,
                 )
-                cached_board = self.get_cached_blackboard(room_key)
-                recent_messages = cached_board.entries if cached_board is not None else None
-                last_speaker_id = non_silent_initial[-1].character_id
-                last_reply_content = non_silent_initial[-1].content
-                hop = 0
+                eff_max_chain = int(relay_cfg["max_bot_chain"])
+                eff_allow_banter = bool(relay_cfg["allow_banter"])
+                per_char_cap = int(relay_cfg["per_char_cap"])
+                eff_followup_mode = str(relay_cfg["followup_mode"])
 
-                while len(spoken_ids) < len(visible_ids):
-                    hop_initial_followup = decision.followup if hop == 0 else False
-                    next_char_id = await self.evaluate_followup_speaker(
+                if eff_max_chain > 0:
+                    all_profiles = await self.resolve_profiles(
+                        present_characters,
                         room_key=room_key,
-                        speaker_id=last_speaker_id,
-                        reply_text=last_reply_content,
-                        present_characters=present_characters,
-                        initial_followup=hop_initial_followup,
-                        max_bot_chain=configured_max_chain,
-                        spoken_ids=spoken_ids,
-                        pending_queue=pending_followup_queue,
-                        recent_messages=recent_messages,
+                        now_utc=now_utc,
                     )
-                    if next_char_id is None or next_char_id in spoken_ids:
-                        break
-
-                    followup_reason = self.get_last_followup_reason(room_key)
-                    logger.info(
-                        "air_followup room_key=%s hop=%d prev_speaker=%s next_speaker=%s reason=%s queue_remaining=%d",
-                        room_key,
-                        hop,
-                        last_speaker_id,
-                        next_char_id,
-                        followup_reason,
-                        len(pending_followup_queue),
+                    has_judge_route = (
+                        eff_followup_mode == "judge" and await self.has_followup_judge_route()
                     )
-                    spoken_ids.add(next_char_id)
+                    initial_spoken = set(speak_counts.keys()) | silent_ids
+                    pending_followup_queue = await self.collect_initial_followup_queue(
+                        room_key=room_key,
+                        initial_replies=[o.content for o in non_silent_initial],
+                        present_characters=all_profiles,
+                        spoken_ids=initial_spoken,
+                        explicit_only=has_judge_route,
+                    )
+                    cached_board = self.get_cached_blackboard(room_key)
+                    recent_messages = cached_board.entries if cached_board is not None else None
+                    last_speaker_id = non_silent_initial[-1].character_id
+                    last_reply_content = non_silent_initial[-1].content
+                    bot_chain_count = 0
+                    hop = 0
 
-                    raw_res = await generate_for_char(next_char_id, is_followup=True)
-                    content, msg_dict, silent = self._normalize_generation_result(raw_res)
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        eligible_profiles = [
+                            p
+                            for p in all_profiles
+                            if p.id != last_speaker_id
+                            and p.id not in silent_ids
+                            and speak_counts.get(p.id, 0) < per_char_cap
+                        ]
+                        hop_initial_followup = decision.followup if hop == 0 else False
+                        fu_decision = await self.decide_followup_speaker(
+                            room_key=room_key,
+                            speak_counts=dict(speak_counts),
+                            last_speaker_id=last_speaker_id,
+                            eligible_profiles=eligible_profiles,
+                            bot_chain_count=bot_chain_count,
+                            max_bot_chain=eff_max_chain,
+                            recent_messages=recent_messages,
+                            latest_reply_text=last_reply_content,
+                            hop_initial_followup=hop_initial_followup,
+                            pending_mentioned_queue=pending_followup_queue,
+                            cancel_event=cancel_event,
+                            all_profiles=all_profiles,
+                            allow_banter=eff_allow_banter,
+                            followup_mode=eff_followup_mode,
+                        )
+                        next_char_id = fu_decision.next_char_id
+                        if (
+                            next_char_id is None
+                            or next_char_id == last_speaker_id
+                            or next_char_id in silent_ids
+                            or speak_counts.get(next_char_id, 0) >= per_char_cap
+                        ):
+                            break
 
-                    if silent:
+                        bot_chain_count += 1
+                        self.record_followup_hop(room_key, bot_chain_count)
+                        logger.info(
+                            "air_followup room_key=%s hop=%d prev_speaker=%s next_speaker=%s "
+                            "style=%s path=%s reason=%s latency_ms=%d speak_count=%d queue_remaining=%d",
+                            room_key,
+                            hop,
+                            last_speaker_id,
+                            next_char_id,
+                            fu_decision.style,
+                            fu_decision.path,
+                            fu_decision.reason,
+                            fu_decision.latency_ms,
+                            speak_counts.get(next_char_id, 0) + 1,
+                            len(pending_followup_queue),
+                        )
+
+                        raw_res = await _call_generate(
+                            next_char_id,
+                            is_followup=True,
+                            followup_style=fu_decision.style,
+                        )
+                        content, msg_dict, silent = self._normalize_generation_result(raw_res)
+
+                        if silent:
+                            silent_ids.add(next_char_id)
+                            outcomes.append(
+                                SpeakerTurnOutcome(
+                                    character_id=next_char_id,
+                                    is_followup=True,
+                                    content=content,
+                                    silent=True,
+                                    message=None,
+                                    raw_result=raw_res,
+                                )
+                            )
+                            if pending_followup_queue:
+                                logger.info(
+                                    "Followup speaker %s returned [SILENT] in room_key=%s; "
+                                    "swallowing bubble and continuing remaining queued peers (%d)",
+                                    next_char_id,
+                                    room_key,
+                                    len(pending_followup_queue),
+                                )
+                                last_speaker_id = next_char_id
+                                last_reply_content = SILENT_TOKEN
+                                hop += 1
+                                continue
+                            logger.info(
+                                "Followup speaker %s returned [SILENT] in room_key=%s; "
+                                "swallowing bubble and terminating chain",
+                                next_char_id,
+                                room_key,
+                            )
+                            break
+
+                        saved_msg, board = await self._advance_blackboard_after_reply(
+                            room_key=room_key,
+                            char_id=next_char_id,
+                            visible_char_ids=visible_ids,
+                            content=content,
+                            message_dict=msg_dict,
+                            channel=channel,
+                            room_id=room_id,
+                            persist_if_missing=persist_if_missing,
+                            blackboard_limit=blackboard_limit,
+                            now_utc=now_utc,
+                        )
+                        latest_seq = board.latest_seq
+                        recent_messages = board.entries
+                        speak_counts[next_char_id] = speak_counts.get(next_char_id, 0) + 1
                         outcomes.append(
                             SpeakerTurnOutcome(
                                 character_id=next_char_id,
                                 is_followup=True,
                                 content=content,
-                                silent=True,
-                                message=None,
+                                silent=False,
+                                message=saved_msg,
                                 raw_result=raw_res,
                             )
                         )
-                        if pending_followup_queue:
-                            logger.info(
-                                "Followup speaker %s returned [SILENT] in room_key=%s; "
-                                "swallowing bubble and continuing remaining queued peers (%d)",
-                                next_char_id,
-                                room_key,
-                                len(pending_followup_queue),
-                            )
-                            last_speaker_id = next_char_id
-                            last_reply_content = ""
-                            hop += 1
-                            continue
-                        logger.info(
-                            "Followup speaker %s returned [SILENT] in room_key=%s; "
-                            "swallowing bubble and terminating chain",
-                            next_char_id,
-                            room_key,
-                        )
-                        break
-
-                    saved_msg, board = await self._advance_blackboard_after_reply(
-                        room_key=room_key,
-                        char_id=next_char_id,
-                        visible_char_ids=visible_ids,
-                        content=content,
-                        message_dict=msg_dict,
-                        channel=channel,
-                        room_id=room_id,
-                        persist_if_missing=persist_if_missing,
-                        blackboard_limit=blackboard_limit,
-                        now_utc=now_utc,
-                    )
-                    latest_seq = board.latest_seq
-                    recent_messages = board.entries
-                    outcomes.append(
-                        SpeakerTurnOutcome(
-                            character_id=next_char_id,
-                            is_followup=True,
-                            content=content,
-                            silent=False,
-                            message=saved_msg,
-                            raw_result=raw_res,
-                        )
-                    )
-                    last_speaker_id = next_char_id
-                    last_reply_content = content
-                    hop += 1
+                        last_speaker_id = next_char_id
+                        last_reply_content = content
+                        hop += 1
 
             return MultiTurnResult(
                 room_key=room_key,

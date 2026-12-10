@@ -1,3 +1,4 @@
+import { normalizeAirRelayConfig } from './chatStreamMerge';
 import { DEFAULT_NATIVE_API_BASE } from './serverPresets';
 import type {
   ActiveChatDraft,
@@ -86,6 +87,7 @@ import type {
   ScheduleSplitHourPayload,
   StopChatGenerationResponse,
   SystemConfig,
+  SystemConfigPatch,
   TimeOfDay,
   TimelineMessage,
   TimelineMessageMetadata,
@@ -1526,6 +1528,7 @@ function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfig {
   const cfg = (raw.config ?? raw) as Record<string, unknown>;
   const multiCharReplyMode: MultiCharReplyMode =
     cfg.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial';
+  const airRelay = normalizeAirRelayConfig(cfg);
   const importantDatesRaw = Array.isArray(cfg.important_dates) ? cfg.important_dates : [];
   const importantDates = importantDatesRaw
     .map((item) => normalizeImportantDateItem(item))
@@ -1550,6 +1553,9 @@ function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfig {
     sleep_gate_enabled:
       cfg.sleep_gate_enabled === undefined ? undefined : Boolean(cfg.sleep_gate_enabled),
     multi_char_reply_mode: multiCharReplyMode,
+    air_max_bot_chain: airRelay.air_max_bot_chain,
+    air_allow_banter: airRelay.air_allow_banter,
+    air_followup_mode: airRelay.air_followup_mode,
     important_dates: importantDates,
     holiday_overrides: holidayOverrides,
     trace_max_rows: Number(cfg.trace_max_rows ?? 300),
@@ -3111,7 +3117,7 @@ export const api = {
     return normalizeSystemConfig(raw);
   },
 
-  updateSystemConfig: async (patch: Partial<SystemConfig>): Promise<SystemConfig> => {
+  updateSystemConfig: async (patch: SystemConfigPatch): Promise<SystemConfig> => {
     const body: Record<string, unknown> = { ...patch };
     if (patch.user_persona && typeof patch.user_persona === 'object') {
       // Only send editable fields; never send ref_image_* (preserved by backend).
@@ -3626,16 +3632,23 @@ export const api = {
     const draftsRaw = Array.isArray(obj.drafts) ? obj.drafts : [];
     const drafts: ActiveChatDraft[] = draftsRaw
       .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
-      .map((d) => ({
-        character_id: String(d.character_id ?? ''),
-        character_name: typeof d.character_name === 'string' ? d.character_name : undefined,
-        content: typeof d.content === 'string' ? d.content : '',
-        thought_content: typeof d.thought_content === 'string' ? d.thought_content : '',
-        started_at: typeof d.started_at === 'string' ? d.started_at : null,
-        status: typeof d.status === 'string' ? d.status : undefined,
-        delta_seq: asOptionalNumber(d.delta_seq),
-        is_followup: d.is_followup === undefined ? undefined : Boolean(d.is_followup),
-      }))
+      .map((d) => {
+        const rawDraftId = typeof d.draft_id === 'string' ? d.draft_id.trim() : '';
+        const rawFollowupStyle =
+          typeof d.followup_style === 'string' ? d.followup_style.trim() : '';
+        return {
+          draft_id: rawDraftId || undefined,
+          character_id: String(d.character_id ?? ''),
+          character_name: typeof d.character_name === 'string' ? d.character_name : undefined,
+          content: typeof d.content === 'string' ? d.content : '',
+          thought_content: typeof d.thought_content === 'string' ? d.thought_content : '',
+          started_at: typeof d.started_at === 'string' ? d.started_at : null,
+          status: typeof d.status === 'string' ? d.status : undefined,
+          delta_seq: asOptionalNumber(d.delta_seq),
+          is_followup: d.is_followup === undefined ? undefined : Boolean(d.is_followup),
+          followup_style: rawFollowupStyle || undefined,
+        };
+      })
       .filter((d) => d.character_id !== '');
     const active = obj.active === undefined ? drafts.length > 0 : Boolean(obj.active);
     return {

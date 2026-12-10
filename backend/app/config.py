@@ -9,6 +9,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+APP_VERSION = "1.0.0"
 DEFAULT_WALK_SECONDS_PER_HOP: float = 5.0
 
 

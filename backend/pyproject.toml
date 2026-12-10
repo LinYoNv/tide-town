@@ -1,6 +1,6 @@
 [project]
 name = "private-rp-town-backend"
-version = "0.1.0"
+version = "1.0.0"
 description = "Private lightweight AI Town & RP companion backend"
 requires-python = ">=3.12"
 dependencies = [

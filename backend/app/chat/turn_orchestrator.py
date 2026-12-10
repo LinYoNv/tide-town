@@ -12,10 +12,14 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
 
 from app.chat.air_coordinator import (
+    DEFAULT_ALLOW_BANTER,
+    DEFAULT_FOLLOWUP_MODE,
     DEFAULT_MAX_BOT_CHAIN,
     SILENT_TOKEN,
     clamp_max_bot_chain,
     is_silent_reply,
+    normalize_allow_banter,
+    normalize_followup_mode,
 )
 from app.chat.timeline_service import TimelineService
 from app.chat.voice_tag import (
@@ -68,10 +72,27 @@ _SUSPENSE_OPENERS: tuple[str, ...] = (
 _TRAILING_CONTINUATION_SUFFIXES: tuple[str, ...] = ("，", ",", "、", "...", "……", "——")
 _COMPLETE_SENTENCE_ENDINGS: tuple[str, ...] = ("。", "！", "!", "？", "?")
 
-_FOLLOWUP_SILENT_HINT = (
-    "刚才同伴提到了你或话头留给了你；如需自然接话请简短回应，"
-    "若觉得无需插话请只回复 [SILENT] 保持安静。"
-)
+_FOLLOWUP_STYLE_HINTS: dict[str, str] = {
+    "banter": (
+        "刚才同伴顺着话头调侃或逗了你，像真人群聊一样自然简短地回 1~2 句接梗/回嘴即可，"
+        "别长篇大论；若觉得无需插话再回复 [SILENT]。"
+    ),
+    "add_on": (
+        "刚才同伴的话很有意思，顺势自然地简短插 1~2 句（吐槽、起哄或补充都行），"
+        "别抢长篇；若觉得无需插话再回复 [SILENT]。"
+    ),
+    "answer": (
+        "刚才同伴提到了你或把话头抛给了你，自然简短地回应 1~2 句即可；"
+        "若觉得无需插话再回复 [SILENT]。"
+    ),
+}
+_FOLLOWUP_SILENT_HINT = _FOLLOWUP_STYLE_HINTS["answer"]
+
+
+def _get_followup_hint(style: str | None) -> str:
+    """Resolve short style-tailored followup guidance while keeping [SILENT] fallback."""
+    key = str(style or "").strip().lower()
+    return _FOLLOWUP_STYLE_HINTS.get(key, _FOLLOWUP_STYLE_HINTS["add_on"])
 
 _DEFAULT_MULTI_CHAR_REPLY_MODE = "serial"
 
@@ -309,9 +330,12 @@ class _CharacterDraft:
     status: str = "streaming"  # streaming | done | silent | error | stopped
     delta_seq: int = 0
     is_followup: bool = False
+    draft_id: str = field(default_factory=lambda: f"draft_{uuid.uuid4().hex[:10]}")
+    followup_style: str | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
+            "draft_id": self.draft_id,
             "character_id": self.character_id,
             "character_name": self.character_name,
             "content": self.content,
@@ -321,6 +345,9 @@ class _CharacterDraft:
             "delta_seq": self.delta_seq,
             "is_followup": self.is_followup,
         }
+        if self.followup_style:
+            payload["followup_style"] = self.followup_style
+        return payload
 
 
 @dataclass
@@ -335,6 +362,7 @@ class _RoomGenerationRun:
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[Any] | None = None
     drafts: dict[str, _CharacterDraft] = field(default_factory=dict)
+    active_draft_by_char: dict[str, str] = field(default_factory=dict)
     subscribers: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
     finished: bool = False
     stopped: bool = False
@@ -475,9 +503,9 @@ class TurnOrchestrator:
             run.cancel_event.set()
 
         logger.info(
-            "Explicitly stopping %d active generation run(s) for room_key=%s",
-            len(runs),
+            "air_interrupted room_key=%s stage=stop_room_generation stopped_count=%d reason=stopped_by_user",
             room_key,
+            len(runs),
         )
 
         # Wait briefly for graceful stream abort; fall back to direct task cancel if blocked.
@@ -548,43 +576,63 @@ class TurnOrchestrator:
             q.put_nowait(evt)
 
         evt_type = str(evt.get("type") or "")
+
+        def _resolve_active_draft(cid: str, raw_draft_id: Any) -> _CharacterDraft | None:
+            did = str(raw_draft_id or "").strip()
+            if did and did in run.drafts:
+                return run.drafts[did]
+            if cid:
+                active_did = run.active_draft_by_char.get(cid)
+                if active_did and active_did in run.drafts:
+                    return run.drafts[active_did]
+            return None
+
         if evt_type == "character_start":
             cid = str(evt.get("character_id") or "")
             cname = str(evt.get("character_name") or "")
             is_followup = bool(evt.get("is_followup", False))
+            followup_style = str(evt.get("followup_style") or "").strip() or None
             if cid:
+                draft_id = str(evt.get("draft_id") or "").strip() or f"draft_{uuid.uuid4().hex[:10]}"
                 draft = _CharacterDraft(
+                    draft_id=draft_id,
                     character_id=cid,
                     character_name=cname,
                     is_followup=is_followup,
+                    followup_style=followup_style,
                 )
-                run.drafts[cid] = draft
-                await self._broadcast_ws(
-                    "chat.character_start",
-                    {
-                        "run_id": run.run_id,
-                        "room_key": run.room_key,
-                        "channel": run.channel,
-                        "character_id": cid,
-                        "character_name": cname,
-                        "started_at": draft.started_at,
-                        "is_followup": is_followup,
-                    },
-                )
+                run.drafts[draft_id] = draft
+                run.active_draft_by_char[cid] = draft_id
+                ws_start_payload: dict[str, Any] = {
+                    "run_id": run.run_id,
+                    "draft_id": draft_id,
+                    "room_key": run.room_key,
+                    "channel": run.channel,
+                    "character_id": cid,
+                    "character_name": cname,
+                    "started_at": draft.started_at,
+                    "is_followup": is_followup,
+                }
+                if followup_style:
+                    ws_start_payload["followup_style"] = followup_style
+                await self._broadcast_ws("chat.character_start", ws_start_payload)
         elif evt_type == "thought_delta":
             cid = str(evt.get("character_id") or "")
             delta = str(evt.get("delta") or "")
             if cid and delta:
-                draft = run.drafts.get(cid)
+                draft = _resolve_active_draft(cid, evt.get("draft_id"))
                 if draft is None:
-                    draft = _CharacterDraft(character_id=cid)
-                    run.drafts[cid] = draft
+                    draft_id = str(evt.get("draft_id") or "").strip() or f"draft_{uuid.uuid4().hex[:10]}"
+                    draft = _CharacterDraft(draft_id=draft_id, character_id=cid)
+                    run.drafts[draft_id] = draft
+                    run.active_draft_by_char[cid] = draft_id
                 draft.thought_content += delta
                 draft.delta_seq += 1
                 await self._broadcast_ws(
                     "chat.delta",
                     {
                         "run_id": run.run_id,
+                        "draft_id": draft.draft_id,
                         "room_key": run.room_key,
                         "character_id": cid,
                         "kind": "thought",
@@ -596,16 +644,19 @@ class TurnOrchestrator:
             cid = str(evt.get("character_id") or "")
             delta = str(evt.get("delta") or "")
             if cid and delta:
-                draft = run.drafts.get(cid)
+                draft = _resolve_active_draft(cid, evt.get("draft_id"))
                 if draft is None:
-                    draft = _CharacterDraft(character_id=cid)
-                    run.drafts[cid] = draft
+                    draft_id = str(evt.get("draft_id") or "").strip() or f"draft_{uuid.uuid4().hex[:10]}"
+                    draft = _CharacterDraft(draft_id=draft_id, character_id=cid)
+                    run.drafts[draft_id] = draft
+                    run.active_draft_by_char[cid] = draft_id
                 draft.content += delta
                 draft.delta_seq += 1
                 await self._broadcast_ws(
                     "chat.delta",
                     {
                         "run_id": run.run_id,
+                        "draft_id": draft.draft_id,
                         "room_key": run.room_key,
                         "character_id": cid,
                         "kind": "content",
@@ -616,7 +667,13 @@ class TurnOrchestrator:
         elif evt_type == "character_done":
             cid = str(evt.get("character_id") or "")
             silent = bool(evt.get("silent", False))
-            draft = run.drafts.get(cid) if cid else None
+            followup_style = str(evt.get("followup_style") or "").strip() or None
+            draft = _resolve_active_draft(cid, evt.get("draft_id")) if cid else None
+            resolved_draft_id = (
+                draft.draft_id
+                if draft is not None
+                else (str(evt.get("draft_id") or "").strip() or None)
+            )
             if draft is not None:
                 draft.status = "silent" if silent else "done"
                 if not silent:
@@ -624,28 +681,32 @@ class TurnOrchestrator:
                         draft.content = str(evt["content"])
                     if evt.get("thought_content") is not None:
                         draft.thought_content = str(evt["thought_content"])
-            await self._broadcast_ws(
-                "chat.character_done",
-                {
-                    "run_id": run.run_id,
-                    "room_key": run.room_key,
-                    "channel": run.channel,
-                    "character_id": cid,
-                    "silent": silent,
-                    "message_id": evt.get("message_id"),
-                    "seq": evt.get("seq"),
-                    "content": evt.get("content"),
-                    "thought_content": evt.get("thought_content"),
-                    "trace_id": evt.get("trace_id"),
-                    "is_followup": bool(evt.get("is_followup", False)),
-                    "message": evt.get("message"),
-                },
-            )
+                if cid and run.active_draft_by_char.get(cid) == draft.draft_id:
+                    run.active_draft_by_char.pop(cid, None)
+            ws_done_payload: dict[str, Any] = {
+                "run_id": run.run_id,
+                "draft_id": resolved_draft_id,
+                "room_key": run.room_key,
+                "channel": run.channel,
+                "character_id": cid,
+                "silent": silent,
+                "message_id": evt.get("message_id"),
+                "seq": evt.get("seq"),
+                "content": evt.get("content"),
+                "thought_content": evt.get("thought_content"),
+                "trace_id": evt.get("trace_id"),
+                "is_followup": bool(evt.get("is_followup", False)),
+                "message": evt.get("message"),
+            }
+            if followup_style:
+                ws_done_payload["followup_style"] = followup_style
+            await self._broadcast_ws("chat.character_done", ws_done_payload)
             if not silent and evt.get("message") is not None:
                 await self._broadcast_ws(
                     "message.new",
                     {
                         "run_id": run.run_id,
+                        "draft_id": resolved_draft_id,
                         "room_key": run.room_key,
                         "channel": run.channel,
                         "character_id": cid,
@@ -656,12 +717,17 @@ class TurnOrchestrator:
                 )
         elif evt_type == "error":
             cid = evt.get("character_id")
-            if isinstance(cid, str) and cid in run.drafts:
-                run.drafts[cid].status = "error"
+            if isinstance(cid, str) and cid:
+                draft = _resolve_active_draft(cid, evt.get("draft_id"))
+                if draft is not None:
+                    draft.status = "error"
+                    if run.active_draft_by_char.get(cid) == draft.draft_id:
+                        run.active_draft_by_char.pop(cid, None)
             await self._broadcast_ws(
                 "chat.error",
                 {
                     "run_id": run.run_id,
+                    "draft_id": evt.get("draft_id"),
                     "room_key": run.room_key,
                     "character_id": cid,
                     "code": str(evt.get("code") or "ERR_LLM_STREAM_FAILED"),
@@ -675,11 +741,13 @@ class TurnOrchestrator:
             for draft in run.drafts.values():
                 if draft.status == "streaming":
                     draft.status = "stopped"
+            run.active_draft_by_char.clear()
         elif evt_type == "stopped":
             run.stopped = True
             for draft in run.drafts.values():
                 if draft.status == "streaming":
                     draft.status = "stopped"
+            run.active_draft_by_char.clear()
 
     async def _finalize_run(self, run: _RoomGenerationRun) -> None:
         run.finished = True
@@ -2156,16 +2224,36 @@ class TurnOrchestrator:
             self._room_locks[room_key] = lock
         return lock
 
-    def _register_phone_turn(
+    def _cancel_room_turn(
         self,
         room_key: str,
-        run: _RoomGenerationRun,
-    ) -> tuple[_ActiveTurn | None, _ActiveTurn]:
+        *,
+        reason: str = "interrupted_by_new_message",
+    ) -> _ActiveTurn | None:
+        """Immediately signal any in-flight turn in `room_key` (in_person or phone) to abort."""
         prev = self._room_turns.get(room_key)
         if prev is not None:
             if prev.run is not None and prev.run.cancel_reason is None:
-                prev.run.cancel_reason = "interrupted_by_new_message"
+                prev.run.cancel_reason = reason
             prev.cancel_event.set()
+            logger.info(
+                "air_interrupted room_key=%s stage=cancel_room_turn prev_turn_id=%d prev_run_id=%s reason=%s",
+                room_key,
+                prev.turn_id,
+                prev.run.run_id if prev.run is not None else None,
+                reason,
+            )
+        return prev
+
+    def _register_room_turn(
+        self,
+        room_key: str,
+        run: _RoomGenerationRun,
+        *,
+        cancel_reason: str = "interrupted_by_new_message",
+    ) -> tuple[_ActiveTurn | None, _ActiveTurn]:
+        """Register a new room-level turn (covering both `in_person` and `phone`) and interrupt any prior turn."""
+        prev = self._cancel_room_turn(room_key, reason=cancel_reason)
         next_id = self._room_turn_counter.get(room_key, 0) + 1
         self._room_turn_counter[room_key] = next_id
         current = _ActiveTurn(
@@ -2176,10 +2264,15 @@ class TurnOrchestrator:
         self._room_turns[room_key] = current
         return prev, current
 
-    def _finish_phone_turn(self, room_key: str, turn: _ActiveTurn) -> None:
+    def _finish_room_turn(self, room_key: str, turn: _ActiveTurn) -> None:
         if self._room_turns.get(room_key) is turn:
             del self._room_turns[room_key]
         turn.done_event.set()
+
+    # Backwards-compatible aliases for legacy callers/tests.
+    _cancel_phone_turn = _cancel_room_turn
+    _register_phone_turn = _register_room_turn
+    _finish_phone_turn = _finish_room_turn
 
     async def _collect_pending_user_turn_text(
         self,
@@ -2857,25 +2950,62 @@ class TurnOrchestrator:
         phone_debounce_ms = int(await self.db.get_config("phone_debounce_ms", 1800))
 
         self._room_runs.setdefault(room_key, []).append(run)
-
-        prev_turn: _ActiveTurn | None = None
-        current_turn: _ActiveTurn | None = None
-        if channel == "phone" and phone_debounce_enabled:
-            prev_turn, current_turn = self._register_phone_turn(room_key, run)
+        # Always register room-level turn for BOTH `in_person` and `phone` so user interjections
+        # immediately interrupt in-flight followup judges or remaining relay hops without conflict.
+        prev_turn, current_turn = self._register_room_turn(room_key, run)
 
         user_msg_id = int(user_msg["id"])
 
         async def _bg() -> None:
             try:
                 merged_from_superseded = False
-                if current_turn is not None:
-                    if prev_turn is not None:
-                        await prev_turn.done_event.wait()
-                        merged_from_superseded = bool(
-                            prev_turn.run is not None and prev_turn.run.superseded
-                        )
+                if prev_turn is not None:
+                    await prev_turn.done_event.wait()
+                    merged_from_superseded = bool(
+                        prev_turn.run is not None and prev_turn.run.superseded
+                    )
 
-                    if current_turn.cancel_event.is_set():
+                if current_turn.cancel_event.is_set():
+                    if run.cancel_reason == "stopped_by_user":
+                        await self._emit_run_event(
+                            run,
+                            {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"},
+                        )
+                        await self._emit_run_event(
+                            run,
+                            {"type": "done", "room_key": room_key, "stopped": True},
+                        )
+                    else:
+                        superseded_reason = (
+                            "debounced_merged"
+                            if (channel == "phone" and phone_debounce_enabled)
+                            else (run.cancel_reason or "interrupted_by_new_message")
+                        )
+                        logger.info(
+                            "air_interrupted room_key=%s stage=before_dispatch turn_id=%d reason=%s",
+                            room_key,
+                            current_turn.turn_id,
+                            superseded_reason,
+                        )
+                        await self._emit_run_event(
+                            run,
+                            {"type": "superseded", "reason": superseded_reason},
+                        )
+                    return
+
+                # Only hold short debounce window for suspenseful text-only openers on phone.
+                if (
+                    channel == "phone"
+                    and phone_debounce_enabled
+                    and not attachments
+                    and is_suspense_opener(content)
+                    and phone_debounce_ms > 0
+                ):
+                    try:
+                        await asyncio.wait_for(
+                            current_turn.cancel_event.wait(),
+                            timeout=phone_debounce_ms / 1000.0,
+                        )
                         if run.cancel_reason == "stopped_by_user":
                             await self._emit_run_event(
                                 run,
@@ -2887,7 +3017,7 @@ class TurnOrchestrator:
                             )
                         else:
                             logger.info(
-                                "Phone turn superseded before debounce: room_key=%s turn_id=%d",
+                                "Phone suspense opener debounced/merged: room_key=%s turn_id=%d",
                                 room_key,
                                 current_turn.turn_id,
                             )
@@ -2896,36 +3026,8 @@ class TurnOrchestrator:
                                 {"type": "superseded", "reason": "debounced_merged"},
                             )
                         return
-
-                    # Only hold short debounce window for suspenseful text-only openers.
-                    if not attachments and is_suspense_opener(content) and phone_debounce_ms > 0:
-                        try:
-                            await asyncio.wait_for(
-                                current_turn.cancel_event.wait(),
-                                timeout=phone_debounce_ms / 1000.0,
-                            )
-                            if run.cancel_reason == "stopped_by_user":
-                                await self._emit_run_event(
-                                    run,
-                                    {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"},
-                                )
-                                await self._emit_run_event(
-                                    run,
-                                    {"type": "done", "room_key": room_key, "stopped": True},
-                                )
-                            else:
-                                logger.info(
-                                    "Phone suspense opener debounced/merged: room_key=%s turn_id=%d",
-                                    room_key,
-                                    current_turn.turn_id,
-                                )
-                                await self._emit_run_event(
-                                    run,
-                                    {"type": "superseded", "reason": "debounced_merged"},
-                                )
-                            return
-                        except asyncio.TimeoutError:
-                            pass
+                    except asyncio.TimeoutError:
+                        pass
 
                 lock = self._get_room_lock(room_key)
                 async with lock:
@@ -2940,6 +3042,12 @@ class TurnOrchestrator:
                                 {"type": "done", "room_key": room_key, "stopped": True},
                             )
                         else:
+                            logger.info(
+                                "air_interrupted room_key=%s stage=after_lock turn_id=%d reason=%s",
+                                room_key,
+                                current_turn.turn_id,
+                                run.cancel_reason or "interrupted_by_new_message",
+                            )
                             await self._emit_run_event(
                                 run,
                                 {"type": "superseded", "reason": "interrupted_by_new_message"},
@@ -2995,8 +3103,7 @@ class TurnOrchestrator:
                     },
                 )
             finally:
-                if current_turn is not None:
-                    self._finish_phone_turn(room_key, current_turn)
+                self._finish_room_turn(room_key, current_turn)
                 await self._finalize_run(run)
 
         task = asyncio.create_task(_bg())
@@ -3766,7 +3873,24 @@ class TurnOrchestrator:
         }
         if _accepts_kwarg(self.air_coordinator.decide_speakers, "reply_to"):
             decide_kwargs["reply_to"] = reply_to
+        if _accepts_kwarg(self.air_coordinator.decide_speakers, "cancel_event"):
+            decide_kwargs["cancel_event"] = cancel_event
         decision = await self.air_coordinator.decide_speakers(**decide_kwargs)
+
+        if cancel_event is not None and cancel_event.is_set():
+            reason = cancel_reason_getter() if cancel_reason_getter else "interrupted_by_new_message"
+            logger.info(
+                "air_interrupted room_key=%s stage=after_initial_decision reason=%s",
+                room_key,
+                reason,
+            )
+            if reason == "stopped_by_user":
+                yield {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"}
+                yield {"type": "done", "room_key": room_key, "stopped": True}
+            else:
+                yield {"type": "superseded", "reason": reason or "interrupted_by_new_message"}
+            return
+
         yield {
             "type": "air_decision",
             "targets": list(decision.targets),
@@ -3838,153 +3962,345 @@ class TurnOrchestrator:
                 if not outcome.get("silent"):
                     await self.air_coordinator.build_shared_blackboard(room_key, deduped_targets)
 
-        # Controlled unspoken-peer followup queue (supports 2+ and 3+ character rooms without ping-pong)
+        # Multi-turn followup relay: supports A->B->A banter (per_char_cap=2 when air_allow_banter=True)
+        # and 3+ character relays, while strictly forbidding same-speaker consecutive turns.
         followup_outcomes: list[dict[str, Any]] = []
-        spoken_ids: set[str] = {str(cid) for cid in decision.targets}
+        speak_counts: dict[str, int] = {}
+        silent_ids: set[str] = set()
         for outcome in initial_outcomes:
-            cid = outcome.get("character_id")
-            if cid:
-                spoken_ids.add(str(cid))
+            cid = str(outcome.get("character_id") or "")
+            if not cid:
+                continue
+            if outcome.get("silent"):
+                silent_ids.add(cid)
+            elif not outcome.get("aborted"):
+                speak_counts[cid] = speak_counts.get(cid, 0) + 1
+
         non_silent_initial = [
             o for o in initial_outcomes if not o.get("silent") and not o.get("aborted")
         ]
-        if non_silent_initial and len(spoken_ids) < len(deduped_targets):
-            raw_cfg_chain = await self.db.get_config("air_max_bot_chain", None)
-            configured_max_chain = (
-                clamp_max_bot_chain(raw_cfg_chain) if raw_cfg_chain is not None else None
-            )
-            pending_followup_queue: list[str] = (
-                await self.air_coordinator.collect_initial_followup_queue(
-                    room_key=room_key,
-                    initial_replies=[str(o.get("content") or "") for o in non_silent_initial],
-                    present_characters=deduped_targets,
-                    spoken_ids=spoken_ids,
+        if non_silent_initial and len(deduped_targets) >= 2:
+            if hasattr(self.air_coordinator, "load_relay_config"):
+                relay_cfg = await self.air_coordinator.load_relay_config()
+                configured_max_chain = int(relay_cfg["max_bot_chain"])
+                allow_banter = bool(relay_cfg["allow_banter"])
+                per_char_cap = int(relay_cfg["per_char_cap"])
+                followup_mode = str(relay_cfg["followup_mode"])
+            else:
+                raw_cfg_chain = await self.db.get_config("air_max_bot_chain", DEFAULT_MAX_BOT_CHAIN)
+                configured_max_chain = clamp_max_bot_chain(raw_cfg_chain)
+                allow_banter = normalize_allow_banter(
+                    await self.db.get_config("air_allow_banter", DEFAULT_ALLOW_BANTER)
                 )
-                if hasattr(self.air_coordinator, "collect_initial_followup_queue")
-                else []
-            )
-            cached_board = (
-                self.air_coordinator.get_cached_blackboard(room_key)
-                if hasattr(self.air_coordinator, "get_cached_blackboard")
-                else None
-            )
-            recent_messages = cached_board.entries if cached_board is not None else None
-            last_outcome = non_silent_initial[-1]
-            last_speaker_id = str(last_outcome["character_id"])
-            last_reply_content = str(last_outcome.get("content") or "")
-            eval_fn = self.air_coordinator.evaluate_followup_speaker
-            supports_queue_api = _accepts_kwarg(eval_fn, "spoken_ids")
-            hop = 0
+                per_char_cap = 2 if allow_banter else 1
+                followup_mode = normalize_followup_mode(
+                    await self.db.get_config("air_followup_mode", DEFAULT_FOLLOWUP_MODE)
+                )
 
-            while len(spoken_ids) < len(deduped_targets):
-                if cancel_event is not None and cancel_event.is_set():
-                    if cancel_reason_getter and cancel_reason_getter() == "stopped_by_user":
-                        yield {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"}
-                        yield {"type": "done", "room_key": room_key, "stopped": True}
+            supports_director_api = callable(
+                getattr(self.air_coordinator, "decide_followup_speaker", None)
+            )
+            if supports_director_api:
+                if configured_max_chain > 0:
+                    all_profiles = await self.air_coordinator.resolve_profiles(
+                        deduped_targets,
+                        room_key=room_key,
+                    )
+                    has_judge_route = (
+                        followup_mode == "judge"
+                        and callable(getattr(self.air_coordinator, "has_followup_judge_route", None))
+                        and await self.air_coordinator.has_followup_judge_route()
+                    )
+                    initial_spoken = set(speak_counts.keys()) | silent_ids
+                    if hasattr(self.air_coordinator, "collect_initial_followup_queue"):
+                        collect_kwargs: dict[str, Any] = {
+                            "room_key": room_key,
+                            "initial_replies": [str(o.get("content") or "") for o in non_silent_initial],
+                            "present_characters": all_profiles,
+                            "spoken_ids": initial_spoken,
+                        }
+                        if _accepts_kwarg(
+                            self.air_coordinator.collect_initial_followup_queue, "explicit_only"
+                        ):
+                            collect_kwargs["explicit_only"] = has_judge_route
+                        pending_followup_queue = await self.air_coordinator.collect_initial_followup_queue(
+                            **collect_kwargs
+                        )
                     else:
-                        yield {"type": "superseded", "reason": "interrupted_by_new_message"}
-                    return
+                        pending_followup_queue = []
 
-                hop_initial_followup = bool(decision.followup) if hop == 0 else False
-                eval_kwargs: dict[str, Any] = {
-                    "room_key": room_key,
-                    "speaker_id": last_speaker_id,
-                    "reply_text": last_reply_content,
-                    "present_characters": deduped_targets,
-                    "initial_followup": hop_initial_followup,
-                    "max_bot_chain": (
-                        configured_max_chain
-                        if supports_queue_api
-                        else (DEFAULT_MAX_BOT_CHAIN if configured_max_chain is None else configured_max_chain)
-                    ),
-                }
-                if supports_queue_api:
-                    eval_kwargs["spoken_ids"] = spoken_ids
-                if _accepts_kwarg(eval_fn, "pending_queue"):
-                    eval_kwargs["pending_queue"] = pending_followup_queue
-                if _accepts_kwarg(eval_fn, "recent_messages"):
-                    eval_kwargs["recent_messages"] = recent_messages
+                    cached_board = (
+                        self.air_coordinator.get_cached_blackboard(room_key)
+                        if hasattr(self.air_coordinator, "get_cached_blackboard")
+                        else None
+                    )
+                    recent_messages = cached_board.entries if cached_board is not None else None
+                    last_outcome = non_silent_initial[-1]
+                    last_speaker_id = str(last_outcome["character_id"])
+                    last_reply_content = str(last_outcome.get("content") or "")
+                    bot_chain_count = 0
+                    hop = 0
 
-                next_char_id = await eval_fn(**eval_kwargs)
-                if next_char_id is None or next_char_id in spoken_ids:
-                    break
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            reason = (
+                                cancel_reason_getter()
+                                if cancel_reason_getter
+                                else "interrupted_by_new_message"
+                            )
+                            logger.info(
+                                "air_interrupted room_key=%s stage=before_followup_decision hop=%d reason=%s",
+                                room_key,
+                                hop,
+                                reason,
+                            )
+                            if reason == "stopped_by_user":
+                                yield {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"}
+                                yield {"type": "done", "room_key": room_key, "stopped": True}
+                            else:
+                                yield {"type": "superseded", "reason": reason or "interrupted_by_new_message"}
+                            return
 
-                followup_reason = (
-                    self.air_coordinator.get_last_followup_reason(room_key)
-                    if hasattr(self.air_coordinator, "get_last_followup_reason")
-                    else ("initial_followup" if hop_initial_followup else "peer_mentioned")
-                )
-                logger.info(
-                    "air_followup room_key=%s hop=%d prev_speaker=%s next_speaker=%s reason=%s queue_remaining=%d",
-                    room_key,
-                    hop,
-                    last_speaker_id,
-                    next_char_id,
-                    followup_reason,
-                    len(pending_followup_queue),
-                )
-                spoken_ids.add(next_char_id)
+                        eligible_profiles = [
+                            p
+                            for p in all_profiles
+                            if p.id != last_speaker_id
+                            and p.id not in silent_ids
+                            and speak_counts.get(p.id, 0) < per_char_cap
+                        ]
+                        hop_initial_followup = bool(decision.followup) if hop == 0 else False
+                        fu_decision = await self.air_coordinator.decide_followup_speaker(
+                            room_key=room_key,
+                            speak_counts=dict(speak_counts),
+                            last_speaker_id=last_speaker_id,
+                            eligible_profiles=eligible_profiles,
+                            bot_chain_count=bot_chain_count,
+                            max_bot_chain=configured_max_chain,
+                            recent_messages=recent_messages,
+                            latest_reply_text=last_reply_content,
+                            hop_initial_followup=hop_initial_followup,
+                            pending_mentioned_queue=pending_followup_queue,
+                            cancel_event=cancel_event,
+                            all_profiles=all_profiles,
+                            allow_banter=allow_banter,
+                            followup_mode=followup_mode,
+                        )
 
-                followup_extra = dict(extra_dynamic or {})
-                prev_peer = followup_extra.get("current_state_peer", "")
-                followup_extra["current_state_peer"] = (
-                    f"{prev_peer}\n{_FOLLOWUP_SILENT_HINT}" if prev_peer.strip() else _FOLLOWUP_SILENT_HINT
-                )
+                        if cancel_event is not None and cancel_event.is_set():
+                            reason = (
+                                cancel_reason_getter()
+                                if cancel_reason_getter
+                                else "interrupted_by_new_message"
+                            )
+                            logger.info(
+                                "air_interrupted room_key=%s stage=after_followup_decision hop=%d reason=%s",
+                                room_key,
+                                hop,
+                                reason,
+                            )
+                            if reason == "stopped_by_user":
+                                yield {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"}
+                                yield {"type": "done", "room_key": room_key, "stopped": True}
+                            else:
+                                yield {"type": "superseded", "reason": reason or "interrupted_by_new_message"}
+                            return
 
-                followup_outcome: dict[str, Any] = {}
-                async for evt in self._execute_single_character_turn(
-                    char_id=next_char_id,
-                    channel=channel,
-                    room_key=room_key,
-                    room_id=room_id,
-                    visible_char_ids=deduped_visible,
-                    extra_dynamic=followup_extra,
-                    cancel_event=cancel_event,
-                    cancel_reason_getter=cancel_reason_getter,
-                    is_followup=True,
-                    outcome=followup_outcome,
-                    trigger_message_id=trigger_message_id,
-                    merged_from_superseded=merged_from_superseded,
-                ):
-                    yield evt
+                        next_char_id = fu_decision.next_char_id
+                        if (
+                            next_char_id is None
+                            or next_char_id == last_speaker_id
+                            or next_char_id in silent_ids
+                            or speak_counts.get(next_char_id, 0) >= per_char_cap
+                        ):
+                            break
 
-                if followup_outcome.get("aborted"):
-                    if (
-                        cancel_event is not None
-                        and cancel_event.is_set()
-                        and cancel_reason_getter
-                        and cancel_reason_getter() == "stopped_by_user"
-                    ):
-                        yield {"type": "done", "room_key": room_key, "stopped": True}
-                    return
-                if followup_outcome.get("silent"):
-                    if pending_followup_queue:
+                        bot_chain_count += 1
+                        if hasattr(self.air_coordinator, "record_followup_hop"):
+                            self.air_coordinator.record_followup_hop(room_key, bot_chain_count)
+
                         logger.info(
-                            "Followup speaker %s stayed [SILENT] in room_key=%s; "
-                            "continuing remaining queued peers (%d)",
-                            next_char_id,
+                            "air_followup room_key=%s hop=%d prev_speaker=%s next_speaker=%s "
+                            "style=%s path=%s reason=%s latency_ms=%d speak_count=%d queue_remaining=%d",
                             room_key,
+                            hop,
+                            last_speaker_id,
+                            next_char_id,
+                            fu_decision.style,
+                            fu_decision.path,
+                            fu_decision.reason,
+                            fu_decision.latency_ms,
+                            speak_counts.get(next_char_id, 0) + 1,
                             len(pending_followup_queue),
                         )
-                        last_speaker_id = next_char_id
-                        last_reply_content = ""
-                        hop += 1
-                        continue
-                    logger.info(
-                        "Followup speaker %s stayed [SILENT] in room_key=%s; terminating bot chain",
-                        next_char_id,
-                        room_key,
-                    )
-                    break
 
-                if followup_outcome.get("saved_msg") is not None:
-                    followup_outcomes.append(followup_outcome)
-                board = await self.air_coordinator.build_shared_blackboard(room_key, deduped_targets)
-                if board is not None:
-                    recent_messages = board.entries
-                last_speaker_id = next_char_id
-                last_reply_content = str(followup_outcome.get("content") or "")
-                hop += 1
+                        followup_hint = _get_followup_hint(fu_decision.style)
+                        followup_extra = dict(extra_dynamic or {})
+                        prev_peer = followup_extra.get("current_state_peer", "")
+                        followup_extra["current_state_peer"] = (
+                            f"{prev_peer}\n{followup_hint}" if prev_peer.strip() else followup_hint
+                        )
+
+                        followup_outcome: dict[str, Any] = {}
+                        async for evt in self._execute_single_character_turn(
+                            char_id=next_char_id,
+                            channel=channel,
+                            room_key=room_key,
+                            room_id=room_id,
+                            visible_char_ids=deduped_visible,
+                            extra_dynamic=followup_extra,
+                            cancel_event=cancel_event,
+                            cancel_reason_getter=cancel_reason_getter,
+                            is_followup=True,
+                            followup_style=fu_decision.style,
+                            outcome=followup_outcome,
+                            trigger_message_id=trigger_message_id,
+                            merged_from_superseded=merged_from_superseded,
+                        ):
+                            yield evt
+
+                        if followup_outcome.get("aborted"):
+                            if (
+                                cancel_event is not None
+                                and cancel_event.is_set()
+                                and cancel_reason_getter
+                                and cancel_reason_getter() == "stopped_by_user"
+                            ):
+                                yield {"type": "done", "room_key": room_key, "stopped": True}
+                            return
+
+                        if followup_outcome.get("silent"):
+                            silent_ids.add(next_char_id)
+                            if pending_followup_queue:
+                                logger.info(
+                                    "Followup speaker %s stayed [SILENT] in room_key=%s; "
+                                    "continuing remaining queued peers (%d)",
+                                    next_char_id,
+                                    room_key,
+                                    len(pending_followup_queue),
+                                )
+                                last_speaker_id = next_char_id
+                                last_reply_content = SILENT_TOKEN
+                                hop += 1
+                                continue
+                            logger.info(
+                                "Followup speaker %s stayed [SILENT] in room_key=%s; terminating bot chain",
+                                next_char_id,
+                                room_key,
+                            )
+                            break
+
+                        speak_counts[next_char_id] = speak_counts.get(next_char_id, 0) + 1
+                        if followup_outcome.get("saved_msg") is not None:
+                            followup_outcomes.append(followup_outcome)
+                        board = await self.air_coordinator.build_shared_blackboard(room_key, deduped_targets)
+                        if board is not None:
+                            recent_messages = board.entries
+                        last_speaker_id = next_char_id
+                        last_reply_content = str(followup_outcome.get("content") or "")
+                        hop += 1
+            else:
+                # Legacy fallback for minimal mock air_coordinators exposing only evaluate_followup_speaker.
+                spoken_ids: set[str] = set(speak_counts.keys()) | silent_ids
+                pending_followup_queue = (
+                    await self.air_coordinator.collect_initial_followup_queue(
+                        room_key=room_key,
+                        initial_replies=[str(o.get("content") or "") for o in non_silent_initial],
+                        present_characters=deduped_targets,
+                        spoken_ids=spoken_ids,
+                    )
+                    if hasattr(self.air_coordinator, "collect_initial_followup_queue")
+                    else []
+                )
+                cached_board = (
+                    self.air_coordinator.get_cached_blackboard(room_key)
+                    if hasattr(self.air_coordinator, "get_cached_blackboard")
+                    else None
+                )
+                recent_messages = cached_board.entries if cached_board is not None else None
+                last_outcome = non_silent_initial[-1]
+                last_speaker_id = str(last_outcome["character_id"])
+                last_reply_content = str(last_outcome.get("content") or "")
+                eval_fn = self.air_coordinator.evaluate_followup_speaker
+                hop = 0
+
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        if cancel_reason_getter and cancel_reason_getter() == "stopped_by_user":
+                            yield {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"}
+                            yield {"type": "done", "room_key": room_key, "stopped": True}
+                        else:
+                            yield {"type": "superseded", "reason": "interrupted_by_new_message"}
+                        return
+
+                    hop_initial_followup = bool(decision.followup) if hop == 0 else False
+                    eval_kwargs: dict[str, Any] = {
+                        "room_key": room_key,
+                        "speaker_id": last_speaker_id,
+                        "reply_text": last_reply_content,
+                        "present_characters": deduped_targets,
+                        "initial_followup": hop_initial_followup,
+                        "max_bot_chain": configured_max_chain,
+                    }
+                    if _accepts_kwarg(eval_fn, "spoken_ids"):
+                        eval_kwargs["spoken_ids"] = spoken_ids
+                    if _accepts_kwarg(eval_fn, "pending_queue"):
+                        eval_kwargs["pending_queue"] = pending_followup_queue
+                    if _accepts_kwarg(eval_fn, "recent_messages"):
+                        eval_kwargs["recent_messages"] = recent_messages
+
+                    next_char_id = await eval_fn(**eval_kwargs)
+                    if next_char_id is None or next_char_id == last_speaker_id or next_char_id in spoken_ids:
+                        break
+
+                    spoken_ids.add(next_char_id)
+                    followup_extra = dict(extra_dynamic or {})
+                    prev_peer = followup_extra.get("current_state_peer", "")
+                    followup_extra["current_state_peer"] = (
+                        f"{prev_peer}\n{_FOLLOWUP_SILENT_HINT}" if prev_peer.strip() else _FOLLOWUP_SILENT_HINT
+                    )
+
+                    followup_outcome = {}
+                    async for evt in self._execute_single_character_turn(
+                        char_id=next_char_id,
+                        channel=channel,
+                        room_key=room_key,
+                        room_id=room_id,
+                        visible_char_ids=deduped_visible,
+                        extra_dynamic=followup_extra,
+                        cancel_event=cancel_event,
+                        cancel_reason_getter=cancel_reason_getter,
+                        is_followup=True,
+                        outcome=followup_outcome,
+                        trigger_message_id=trigger_message_id,
+                        merged_from_superseded=merged_from_superseded,
+                    ):
+                        yield evt
+
+                    if followup_outcome.get("aborted"):
+                        if (
+                            cancel_event is not None
+                            and cancel_event.is_set()
+                            and cancel_reason_getter
+                            and cancel_reason_getter() == "stopped_by_user"
+                        ):
+                            yield {"type": "done", "room_key": room_key, "stopped": True}
+                        return
+                    if followup_outcome.get("silent"):
+                        if pending_followup_queue:
+                            last_speaker_id = next_char_id
+                            last_reply_content = ""
+                            hop += 1
+                            continue
+                        break
+
+                    if followup_outcome.get("saved_msg") is not None:
+                        followup_outcomes.append(followup_outcome)
+                    board = await self.air_coordinator.build_shared_blackboard(room_key, deduped_targets)
+                    if board is not None:
+                        recent_messages = board.entries
+                    last_speaker_id = next_char_id
+                    last_reply_content = str(followup_outcome.get("content") or "")
+                    hop += 1
 
         self._schedule_room_wardrobe_turn(
             room_key=room_key,
@@ -4018,12 +4334,16 @@ class TurnOrchestrator:
         outcome: dict[str, Any],
         trigger_message_id: int | None = None,
         merged_from_superseded: bool = False,
+        followup_style: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream, persist, and schedule post-turn hooks for a single character turn."""
+        draft_id = f"draft_{uuid.uuid4().hex[:10]}"
         outcome.update(
             {
                 "character_id": char_id,
+                "draft_id": draft_id,
                 "is_followup": is_followup,
+                "followup_style": followup_style,
                 "aborted": False,
                 "silent": False,
                 "content": "",
@@ -4040,9 +4360,10 @@ class TurnOrchestrator:
 
         if cancel_event is not None and cancel_event.is_set():
             logger.info(
-                "Turn interrupted before character_start: room_key=%s char=%s",
+                "air_interrupted room_key=%s stage=before_character_start char=%s reason=%s",
                 room_key,
                 char_id,
+                cancel_reason_getter() if cancel_reason_getter else "interrupted",
             )
             outcome["aborted"] = True
             yield _build_cancel_event()
@@ -4056,6 +4377,7 @@ class TurnOrchestrator:
             outcome["aborted"] = True
             yield {
                 "type": "error",
+                "draft_id": draft_id,
                 "character_id": char_id,
                 "code": "ERR_CHARACTER_NOT_FOUND",
                 "message": f"角色不存在：{char_id}",
@@ -4067,11 +4389,14 @@ class TurnOrchestrator:
         outcome["character_name"] = char_name
         start_evt: dict[str, Any] = {
             "type": "character_start",
+            "draft_id": draft_id,
             "character_id": char_id,
             "character_name": char_name,
         }
         if is_followup:
             start_evt["is_followup"] = True
+            if followup_style:
+                start_evt["followup_style"] = followup_style
         yield start_evt
 
         # Resolve triggering user text once so 0ms voice intent detection & cooldown gate inform dynamic_tail.
@@ -4142,12 +4467,15 @@ class TurnOrchestrator:
             }
             if _accepts_kwarg(self.prompt_composer.build, "voice_directive"):
                 build_kwargs["voice_directive"] = voice_directive
+            if room_key == "phone:group" and _accepts_kwarg(self.prompt_composer.build, "group_members"):
+                build_kwargs["group_members"] = list(visible_char_ids)
             composed = await self.prompt_composer.build(**build_kwargs)
         except AppError as exc:
             logger.error("Prompt composition failed for character_id=%s: %s", char_id, exc.message)
             outcome["aborted"] = True
             yield {
                 "type": "error",
+                "draft_id": draft_id,
                 "character_id": char_id,
                 "code": exc.code,
                 "message": exc.message,
@@ -4179,7 +4507,7 @@ class TurnOrchestrator:
                 cancelled, exhausted, raw_chunk = await _next_with_cancel(aiter, cancel_event)
                 if cancelled:
                     logger.info(
-                        "LLM generation interrupted: room_key=%s char=%s reason=%s (discarded partial output)",
+                        "air_interrupted room_key=%s stage=llm_stream_chunk char=%s reason=%s (discarded partial output)",
                         room_key,
                         char_id,
                         cancel_reason_getter() if cancel_reason_getter else "interrupted",
@@ -4202,6 +4530,7 @@ class TurnOrchestrator:
                         thought_parts.append(delta)
                         yield {
                             "type": "thought_delta",
+                            "draft_id": draft_id,
                             "character_id": char_id,
                             "delta": delta,
                         }
@@ -4223,12 +4552,14 @@ class TurnOrchestrator:
                                     silent_buffer.clear()
                                     yield {
                                         "type": "content_delta",
+                                        "draft_id": draft_id,
                                         "character_id": char_id,
                                         "delta": combined,
                                     }
                             else:
                                 yield {
                                     "type": "content_delta",
+                                    "draft_id": draft_id,
                                     "character_id": char_id,
                                     "delta": visible_delta,
                                 }
@@ -4253,6 +4584,7 @@ class TurnOrchestrator:
                     outcome["aborted"] = True
                     yield {
                         "type": "error",
+                        "draft_id": draft_id,
                         "character_id": char_id,
                         "code": err_code,
                         "message": err_msg,
@@ -4262,7 +4594,7 @@ class TurnOrchestrator:
         except asyncio.CancelledError:
             if cancel_event is not None and cancel_event.is_set():
                 logger.info(
-                    "LLM stream cancelled: room_key=%s char=%s reason=%s",
+                    "air_interrupted room_key=%s stage=llm_stream char=%s reason=%s",
                     room_key,
                     char_id,
                     cancel_reason_getter() if cancel_reason_getter else "cancelled",
@@ -4285,6 +4617,7 @@ class TurnOrchestrator:
             outcome["aborted"] = True
             yield {
                 "type": "error",
+                "draft_id": draft_id,
                 "character_id": char_id,
                 "code": exc.code,
                 "message": exc.message,
@@ -4297,6 +4630,7 @@ class TurnOrchestrator:
             outcome["aborted"] = True
             yield {
                 "type": "error",
+                "draft_id": draft_id,
                 "character_id": char_id,
                 "code": "ERR_LLM_STREAM_FAILED",
                 "message": f"模型流式调用失败：{exc}",
@@ -4312,9 +4646,10 @@ class TurnOrchestrator:
 
         if cancel_event is not None and cancel_event.is_set():
             logger.info(
-                "LLM generation cancelled right before persistence: room_key=%s char=%s",
+                "air_interrupted room_key=%s stage=before_persistence char=%s reason=%s",
                 room_key,
                 char_id,
+                cancel_reason_getter() if cancel_reason_getter else "interrupted",
             )
             outcome["aborted"] = True
             yield _build_cancel_event()
@@ -4355,6 +4690,7 @@ class TurnOrchestrator:
                 if silent_buffer:
                     yield {
                         "type": "content_delta",
+                        "draft_id": draft_id,
                         "character_id": char_id,
                         "delta": "".join(silent_buffer),
                     }
@@ -4362,6 +4698,7 @@ class TurnOrchestrator:
             elif trailing_visible:
                 yield {
                     "type": "content_delta",
+                    "draft_id": draft_id,
                     "character_id": char_id,
                     "delta": trailing_visible,
                 }
@@ -4373,6 +4710,7 @@ class TurnOrchestrator:
             outcome["trace_id"] = trace_id
             done_evt: dict[str, Any] = {
                 "type": "character_done",
+                "draft_id": draft_id,
                 "character_id": char_id,
                 "silent": True,
                 "message_id": None,
@@ -4380,6 +4718,8 @@ class TurnOrchestrator:
             }
             if is_followup:
                 done_evt["is_followup"] = True
+                if followup_style:
+                    done_evt["followup_style"] = followup_style
             yield done_evt
             return
 
@@ -4487,6 +4827,7 @@ class TurnOrchestrator:
             outcome["aborted"] = True
             yield {
                 "type": "error",
+                "draft_id": draft_id,
                 "character_id": char_id,
                 "code": "ERR_EMPTY_LLM_RESPONSE",
                 "message": "模型返回空内容",
@@ -4544,6 +4885,7 @@ class TurnOrchestrator:
 
         done_evt = {
             "type": "character_done",
+            "draft_id": draft_id,
             "character_id": char_id,
             "message_id": saved_msg["id"],
             "seq": saved_msg["seq"],
@@ -4554,6 +4896,8 @@ class TurnOrchestrator:
         }
         if is_followup:
             done_evt["is_followup"] = True
+            if followup_style:
+                done_evt["followup_style"] = followup_style
         yield done_evt
 
         # Async post-turn hooks: reinforce injected memories + M2 mood/schedule + M3 curate/summarize + M4 voice TTS

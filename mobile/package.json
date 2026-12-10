@@ -1,7 +1,7 @@
 {
   "name": "private-rp-town-mobile",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Private RP Town — Capacitor 8 Android 16 (API 36) native shell",
   "scripts": {
     "build:web": "pnpm --dir ../frontend run build",

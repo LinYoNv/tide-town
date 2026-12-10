@@ -619,6 +619,9 @@ DEFAULT_SYSTEM_CONFIG: dict[str, Any] = {
     "trace_max_bytes": 50 * 1024 * 1024,
     "sleep_gate_enabled": False,
     "multi_char_reply_mode": "serial",
+    "air_max_bot_chain": 2,
+    "air_allow_banter": True,
+    "air_followup_mode": "judge",
     "important_dates": [],
     "holiday_overrides": {},
 }

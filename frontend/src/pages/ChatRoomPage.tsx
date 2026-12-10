@@ -66,6 +66,16 @@ import {
   type SseEvent,
 } from '../lib/api';
 import {
+  StreamDraftRegistry,
+  applyActiveSnapshotToTimeline,
+  markPreSnapshotClosedDrafts,
+  normalizeDraftId,
+  parseStreamTimestampMs,
+  prepareTimelineForInterruptSend,
+  upsertPersistedMessage,
+  type ParsedPersistedMessage,
+} from '../lib/chatStreamMerge';
+import {
   extractProactivePushPayload,
   isTestOnlyProactivePush,
   registerActivePhoneRoom,
@@ -454,12 +464,6 @@ function restoreMessageInTimeline(
   return inflight.length > 0 ? [...persisted, ...inflight] : persisted;
 }
 
-interface ParsedPersistedMessage {
-  message: TimelineMessage;
-  hasExplicitContent: boolean;
-  hasExplicitThought: boolean;
-}
-
 function unwrapWsPayload(raw: Record<string, unknown>): Record<string, unknown> {
   return raw.payload && typeof raw.payload === 'object' && !Array.isArray(raw.payload)
     ? (raw.payload as Record<string, unknown>)
@@ -482,16 +486,7 @@ function readTrimmedString(val: unknown): string | undefined {
 }
 
 function parseTimestampMs(iso?: string | null): number | null {
-  if (!iso || typeof iso !== 'string') return null;
-  const raw = iso.trim();
-  if (!raw) return null;
-  // Normalize SQLite "YYYY-MM-DD HH:MM:SS" to UTC ISO string before Date.parse
-  const normalized =
-    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(raw) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)
-      ? `${raw.replace(' ', 'T')}Z`
-      : raw;
-  const ms = Date.parse(normalized);
-  return Number.isFinite(ms) ? ms : null;
+  return parseStreamTimestampMs(iso);
 }
 
 const HISTORY_GAP_THRESHOLD_MS = 3600 * 1000;
@@ -532,6 +527,11 @@ function extractEventRoomKey(raw: Record<string, unknown>): string | undefined {
 function extractEventRunId(raw: Record<string, unknown>): string | undefined {
   const inner = unwrapWsPayload(raw);
   return readTrimmedString(raw.run_id ?? inner.run_id);
+}
+
+function extractEventDraftId(raw: Record<string, unknown>): string | undefined {
+  const inner = unwrapWsPayload(raw);
+  return readTrimmedString(raw.draft_id ?? inner.draft_id);
 }
 
 function normalizeAttachmentsFromRaw(raw: unknown): ChatAttachment[] {
@@ -824,112 +824,6 @@ function parsePersistedMessageFromEvent(
     hasExplicitContent: explicitContent !== undefined,
     hasExplicitThought: explicitThought !== undefined,
   };
-}
-
-function mergePersistedFields(
-  base: TimelineMessage,
-  parsed: ParsedPersistedMessage,
-): TimelineMessage {
-  const inc = parsed.message;
-  const resolvedAudioAssetId = inc.audio_asset_id ?? base.audio_asset_id ?? null;
-  const hasExistingAudioError = Boolean(!resolvedAudioAssetId && base.audio_error && !inc.audio_error);
-  return {
-    ...base,
-    ...inc,
-    id: inc.id > 0 ? inc.id : base.id,
-    seq: inc.seq || base.seq,
-    content: parsed.hasExplicitContent ? inc.content : base.content,
-    thought_content: parsed.hasExplicitThought
-      ? inc.thought_content
-      : (base.thought_content ?? null),
-    attachments: inc.attachments.length > 0 ? inc.attachments : base.attachments,
-    audio_asset_id: resolvedAudioAssetId,
-    audio_duration_ms: inc.audio_duration_ms ?? base.audio_duration_ms ?? null,
-    audio_used_default_voice:
-      inc.audio_used_default_voice ?? base.audio_used_default_voice,
-    audio_generating:
-      resolvedAudioAssetId || hasExistingAudioError
-        ? false
-        : (inc.audio_generating ?? base.audio_generating),
-    audio_target_sec: inc.audio_target_sec ?? base.audio_target_sec ?? null,
-    audio_error: resolvedAudioAssetId ? null : (inc.audio_error ?? base.audio_error ?? null),
-    metadata: inc.metadata ?? base.metadata ?? null,
-    trace_id: inc.trace_id ?? base.trace_id ?? null,
-    reply_to_message_id: inc.reply_to_message_id ?? base.reply_to_message_id ?? null,
-    reply_to: inc.reply_to ?? base.reply_to ?? null,
-    is_proactive: inc.is_proactive || base.is_proactive,
-    created_at: inc.created_at || base.created_at,
-    _streaming: false,
-    _pending: false,
-  };
-}
-
-function upsertPersistedMessage(
-  prev: TimelineMessage[],
-  parsed: ParsedPersistedMessage,
-  replaceTempId?: number | null,
-): TimelineMessage[] {
-  const inc = parsed.message;
-  if (inc.recalled_at) return prev;
-
-  const existingRealIdx = inc.id > 0 ? prev.findIndex((m) => m.id === inc.id) : -1;
-
-  let tempIdx =
-    replaceTempId !== undefined && replaceTempId !== null && replaceTempId < 0
-      ? prev.findIndex((m) => m.id === replaceTempId)
-      : -1;
-
-  if (tempIdx < 0 && inc.sender_type === 'character' && inc.sender_id) {
-    tempIdx = prev.findIndex(
-      (m) =>
-        m.id < 0 &&
-        m._streaming &&
-        m.sender_type === 'character' &&
-        m.sender_id === inc.sender_id,
-    );
-  } else if (tempIdx < 0 && inc.sender_type === 'user') {
-    tempIdx = prev.findIndex(
-      (m) =>
-        m.id < 0 &&
-        m._pending &&
-        m.sender_type === 'user' &&
-        m.content === inc.content,
-    );
-  }
-
-  if (existingRealIdx >= 0 && tempIdx >= 0 && tempIdx !== existingRealIdx) {
-    const merged = mergePersistedFields(prev[existingRealIdx], parsed);
-    return prev
-      .map((m, idx) => (idx === existingRealIdx ? merged : m))
-      .filter((_, idx) => idx !== tempIdx);
-  }
-
-  if (existingRealIdx >= 0) {
-    const merged = mergePersistedFields(prev[existingRealIdx], parsed);
-    const next = prev.slice();
-    next[existingRealIdx] = merged;
-    return next;
-  }
-
-  if (tempIdx >= 0) {
-    const merged = mergePersistedFields(prev[tempIdx], parsed);
-    const next = prev.slice();
-    next[tempIdx] = merged;
-    return next;
-  }
-
-  if (inc.id <= 0 && !inc.content && !inc.thought_content) {
-    return prev;
-  }
-
-  return [
-    ...prev,
-    {
-      ...inc,
-      _streaming: false,
-      _pending: false,
-    },
-  ];
 }
 
 function formatTypingStatus(
@@ -1707,6 +1601,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [uploadError, setUploadError] = useState<{ code: string; message: string } | null>(null);
   const [streamError, setStreamError] = useState<{ code: string; message: string } | null>(null);
   const [sending, setSending] = useState(false);
+  const [submittingSend, setSubmittingSend] = useState(false);
   const [airStatus, setAirStatus] = useState<string | null>(null);
   const [asleepNotices, setAsleepNotices] = useState<AsleepNoticeItem[]>([]);
   const asleepNoticeLines = useMemo(
@@ -1814,17 +1709,23 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const activeAutoPlayMsgIdRef = useRef<number | null>(null);
   const pendingAudioByMsgIdRef = useRef<Map<number, PendingAudioPatch>>(new Map());
 
-  // Per-room streaming state registries + rAF delta batching buffer
-  const streamingTempIdByCharRef = useRef<Map<string, number>>(new Map());
+  // Per-room streaming state registries (draft_id-scoped) + rAF delta batching
+  const streamDraftsRef = useRef<StreamDraftRegistry>(new StreamDraftRegistry());
   const finalizedMsgIdByCharRef = useRef<Map<string, number>>(new Map());
-  const activeStreamingCharsRef = useRef<Set<string>>(new Set());
-  const deltaSeqByCharRef = useRef<Map<string, number>>(new Map());
-  const pendingDeltasRef = useRef<Map<string, { thought: string; content: string }>>(new Map());
+  const persistedCharMsgIdsRef = useRef<Set<number>>(new Set());
   const deltaRafIdRef = useRef<number | null>(null);
   const activeWsRunIdRef = useRef<string | null>(null);
   const hasActiveSseRef = useRef<boolean>(false);
   const activeSseSessionRef = useRef<ActiveSseSession | null>(null);
+  const activeSendInFlightSessionRef = useRef<ActiveSseSession | null>(null);
   const stoppingRef = useRef<boolean>(false);
+
+  const releaseSendInFlight = useCallback((session: ActiveSseSession) => {
+    if (activeSendInFlightSessionRef.current === session) {
+      activeSendInFlightSessionRef.current = null;
+      setSubmittingSend(false);
+    }
+  }, []);
 
   const clearScheduleBannerTimers = useCallback(() => {
     if (scheduleBannerTimerRef.current !== null) {
@@ -1892,7 +1793,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       window.cancelAnimationFrame(deltaRafIdRef.current);
       deltaRafIdRef.current = null;
     }
-    pendingDeltasRef.current.clear();
+    streamDraftsRef.current.clearPendingDeltas();
   }, []);
 
   const flushPendingDeltas = useCallback(() => {
@@ -1900,17 +1801,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       window.cancelAnimationFrame(deltaRafIdRef.current);
       deltaRafIdRef.current = null;
     }
-    if (pendingDeltasRef.current.size === 0) return;
-    const batch = new Map(pendingDeltasRef.current);
-    pendingDeltasRef.current.clear();
-
-    const updatesByTempId = new Map<number, { thought: string; content: string }>();
-    for (const [cid, chunk] of batch.entries()) {
-      const tempId = streamingTempIdByCharRef.current.get(cid);
-      if (tempId !== undefined && (chunk.thought || chunk.content)) {
-        updatesByTempId.set(tempId, chunk);
-      }
-    }
+    const updatesByTempId = streamDraftsRef.current.drainPendingDeltasByTempId();
     if (updatesByTempId.size === 0) return;
 
     setMessages((prev) => {
@@ -1939,17 +1830,24 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     }
   }, [scrollMessageListToBottom]);
 
-  const clearRoomStreamTracking = useCallback(() => {
-    clearPendingDeltas();
-    streamingTempIdByCharRef.current.clear();
-    finalizedMsgIdByCharRef.current.clear();
-    activeStreamingCharsRef.current.clear();
-    deltaSeqByCharRef.current.clear();
-    activeWsRunIdRef.current = null;
-  }, [clearPendingDeltas]);
+  const clearRoomStreamTracking = useCallback(
+    (opts?: { resetClosedDrafts?: boolean }) => {
+      clearPendingDeltas();
+      if (opts?.resetClosedDrafts) {
+        streamDraftsRef.current.reset();
+      } else {
+        streamDraftsRef.current.clearActiveAndMarkClosed();
+      }
+      finalizedMsgIdByCharRef.current.clear();
+      activeWsRunIdRef.current = null;
+    },
+    [clearPendingDeltas],
+  );
 
   const syncTypingAirStatus = useCallback(() => {
-    setAirStatus(formatTypingStatus(activeStreamingCharsRef.current, charMapRef.current));
+    setAirStatus(
+      formatTypingStatus(streamDraftsRef.current.getActiveCharacterIds(), charMapRef.current),
+    );
   }, []);
 
   const enqueueAutoPlayMessage = useCallback((msgId: number) => {
@@ -1996,24 +1894,22 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     }
   }, [autoPlayVoice]);
 
-  const ensureStreamingBubble = useCallback(
+  const buildStreamingDraftStub = useCallback(
     (
       cid: string,
-      opts?: { content?: string; thought_content?: string; created_at?: string | null },
-    ): { tempId: number; created: boolean } => {
-      const existingTempId = streamingTempIdByCharRef.current.get(cid);
-      if (existingTempId !== undefined) {
-        activeStreamingCharsRef.current.add(cid);
-        return { tempId: existingTempId, created: false };
-      }
-
-      const tempId = tempIdCounter.current--;
-      streamingTempIdByCharRef.current.set(cid, tempId);
-      activeStreamingCharsRef.current.add(cid);
-
-      const curMode = modeRef.current;
-      const curRoomKey = activeRoomKeyRef.current;
-      const stub: TimelineMessage = {
+      tempId: number,
+      opts?: {
+        draftId?: string | null;
+        content?: string;
+        thought_content?: string;
+        created_at?: string | null;
+        channel?: 'in_person' | 'phone';
+        roomKey?: string;
+      },
+    ): TimelineMessage => {
+      const curMode = opts?.channel ?? modeRef.current;
+      const curRoomKey = opts?.roomKey ?? activeRoomKeyRef.current;
+      return {
         id: tempId,
         seq: 0,
         channel: curMode,
@@ -2027,22 +1923,55 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         thought_content: opts?.thought_content ?? '',
         created_at: opts?.created_at || new Date().toISOString(),
         _streaming: true,
+        _draft_id: opts?.draftId ?? undefined,
       };
-      setMessages((prev) => (prev.some((m) => m.id === tempId) ? prev : [...prev, stub]));
-      return { tempId, created: true };
     },
     [],
   );
 
-  const resolveStreamCharId = useCallback((rawCid?: string): string | null => {
-    const cid = rawCid?.trim();
-    if (cid) return cid;
-    // Fallback ONLY when event omits character_id completely (legacy single-stream safety)
-    if (streamingTempIdByCharRef.current.size === 1) {
-      return streamingTempIdByCharRef.current.keys().next().value ?? null;
-    }
-    return visibleCharIdsRef.current[0] ?? 'assistant';
-  }, []);
+  const ensureStreamingBubble = useCallback(
+    (
+      cid: string,
+      opts?: {
+        draftId?: string | null;
+        content?: string;
+        thought_content?: string;
+        created_at?: string | null;
+        initialDeltaSeq?: number;
+      },
+    ): { status: 'ignored_stale' | 'existing' | 'created'; tempId: number | null } => {
+      const res = streamDraftsRef.current.startDraft(
+        cid,
+        opts?.draftId,
+        () => tempIdCounter.current--,
+        opts?.initialDeltaSeq ?? 0,
+      );
+      if (res.status === 'ignored_stale') {
+        return { status: 'ignored_stale', tempId: null };
+      }
+
+      if (res.status === 'created' || res.evictedTempIds.length > 0) {
+        const evicted = res.evictedTempIds.length > 0 ? new Set(res.evictedTempIds) : null;
+        const stub =
+          res.status === 'created'
+            ? buildStreamingDraftStub(res.draft.characterId, res.draft.tempId, {
+                draftId: res.draft.draftId,
+                content: opts?.content,
+                thought_content: opts?.thought_content,
+                created_at: opts?.created_at,
+              })
+            : null;
+        setMessages((prev) => {
+          const base = evicted ? prev.filter((m) => !evicted.has(m.id)) : prev;
+          if (!stub) return base;
+          return base.some((m) => m.id === stub.id) ? base : [...base, stub];
+        });
+      }
+
+      return { status: res.status, tempId: res.draft.tempId };
+    },
+    [buildStreamingDraftStub],
+  );
 
   const applyStreamDelta = useCallback(
     (
@@ -2050,37 +1979,41 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       kind: 'thought' | 'content',
       delta: string,
       deltaSeq?: number | null,
-    ) => {
-      if (!delta) return;
-      const cid = resolveStreamCharId(rawCid);
-      if (!cid) return;
-
-      if (deltaSeq !== undefined && deltaSeq !== null) {
-        const prevSeq = deltaSeqByCharRef.current.get(cid) ?? 0;
-        if (deltaSeq <= prevSeq) return;
-        deltaSeqByCharRef.current.set(cid, deltaSeq);
+      rawDraftId?: string,
+    ): boolean => {
+      if (!delta) return false;
+      const res = streamDraftsRef.current.applyDelta({
+        rawCid,
+        rawDraftId,
+        kind,
+        delta,
+        deltaSeq,
+        fallbackCharId: visibleCharIdsRef.current[0] ?? 'assistant',
+        allocateTempId: () => tempIdCounter.current--,
+      });
+      if (res.status === 'ignored_stale') {
+        return false;
+      }
+      if (res.status === 'deduped') {
+        return true;
       }
 
-      const { created } = ensureStreamingBubble(cid);
-      if (created) {
+      if (res.created) {
+        const stub = buildStreamingDraftStub(res.draft.characterId, res.draft.tempId, {
+          draftId: res.draft.draftId,
+        });
+        setMessages((prev) => (prev.some((m) => m.id === stub.id) ? prev : [...prev, stub]));
         syncTypingAirStatus();
       }
-
-      const entry = pendingDeltasRef.current.get(cid) ?? { thought: '', content: '' };
-      if (kind === 'thought') {
-        entry.thought += delta;
-      } else {
-        entry.content += delta;
-      }
-      pendingDeltasRef.current.set(cid, entry);
 
       if (deltaRafIdRef.current === null && typeof window !== 'undefined') {
         deltaRafIdRef.current = window.requestAnimationFrame(() => {
           flushPendingDeltas();
         });
       }
+      return true;
     },
-    [ensureStreamingBubble, flushPendingDeltas, resolveStreamCharId, syncTypingAirStatus],
+    [buildStreamingDraftStub, flushPendingDeltas, syncTypingAirStatus],
   );
 
   const syncPhoneReadReceipt = useCallback(
@@ -2151,24 +2084,33 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   );
 
   const applyCharacterDone = useCallback(
-    (raw: Record<string, unknown>, rawCid?: string, silent = false): number | null => {
-      flushPendingDeltas();
-      const cid = rawCid?.trim() || (streamingTempIdByCharRef.current.size === 1
-        ? streamingTempIdByCharRef.current.keys().next().value
-        : undefined);
-      const tempId = cid ? streamingTempIdByCharRef.current.get(cid) : undefined;
-
-      if (cid) {
-        pendingDeltasRef.current.delete(cid);
-        streamingTempIdByCharRef.current.delete(cid);
-        activeStreamingCharsRef.current.delete(cid);
-        deltaSeqByCharRef.current.delete(cid);
-      }
-      syncTypingAirStatus();
+    (
+      raw: Record<string, unknown>,
+      rawCid?: string,
+      silent = false,
+      opts?: { skipStreamCleanup?: boolean; draftId?: string },
+    ): number | null => {
+      const skipCleanup = Boolean(opts?.skipStreamCleanup);
+      const draftId = opts?.draftId ?? extractEventDraftId(raw);
+      const cid =
+        rawCid?.trim() ||
+        (draftId ? streamDraftsRef.current.getByDraftId(draftId)?.characterId : undefined) ||
+        streamDraftsRef.current.getSingleActiveCharacterId();
 
       if (silent) {
-        if (tempId !== undefined) {
-          setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        if (skipCleanup) {
+          if (draftId) {
+            streamDraftsRef.current.markClosed(draftId);
+          }
+          return null;
+        }
+        const { matched } = streamDraftsRef.current.consumeForCompletion({
+          cid,
+          rawDraftId: draftId,
+        });
+        if (matched) {
+          syncTypingAirStatus();
+          setMessages((prev) => prev.filter((m) => m.id !== matched.tempId));
         }
         return null;
       }
@@ -2181,16 +2123,50 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         visibleCharIds: visibleCharIdsRef.current,
         fallbackSenderId: cid,
       });
+
+      const realId = parsed?.message.id ?? 0;
+      const alreadyPersisted =
+        realId > 0 &&
+        (persistedCharMsgIdsRef.current.has(realId) ||
+          messagesRef.current.some((m) => m.id === realId));
+
+      // Same-character multi-bubble safety (`A -> B -> A`):
+      // Match strictly by `draft_id` when present (only falling back to `character_id` for legacy
+      // events without `draft_id`), so a late event for `draft_1` NEVER touches `draft_3`.
+      const hasDraftToConsume =
+        !skipCleanup &&
+        (draftId
+          ? Boolean(streamDraftsRef.current.getByDraftId(draftId)) ||
+            Boolean(
+              !alreadyPersisted &&
+                cid &&
+                streamDraftsRef.current.getActiveByChar(cid)?.draftId === null,
+            )
+          : !alreadyPersisted && Boolean(cid && streamDraftsRef.current.getActiveByChar(cid)));
+
+      if (hasDraftToConsume) {
+        flushPendingDeltas();
+      }
+
+      const { matched, replaceTempId } = streamDraftsRef.current.consumeForCompletion({
+        cid,
+        rawDraftId: draftId,
+        alreadyPersisted,
+        skipStreamCleanup: skipCleanup,
+      });
+      if (matched) {
+        syncTypingAirStatus();
+      }
+
       if (!parsed) {
-        if (tempId !== undefined) {
+        if (matched && matched.tempId < 0) {
           setMessages((prev) =>
-            prev.map((m) => (m.id === tempId ? { ...m, _streaming: false } : m)),
+            prev.map((m) => (m.id === matched.tempId ? { ...m, _streaming: false } : m)),
           );
         }
         return null;
       }
 
-      const realId = parsed.message.id;
       const bufferedAudio = realId > 0 ? pendingAudioByMsgIdRef.current.get(realId) : undefined;
       if (bufferedAudio) {
         parsed.message = applyPendingAudioPatch(parsed.message, bufferedAudio);
@@ -2198,15 +2174,23 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       }
 
       const resolvedCharId = cid || parsed.message.sender_id;
-      if (resolvedCharId && realId > 0) {
-        finalizedMsgIdByCharRef.current.set(resolvedCharId, realId);
+      if (realId > 0) {
+        persistedCharMsgIdsRef.current.add(realId);
+        if (resolvedCharId && !alreadyPersisted && !skipCleanup) {
+          finalizedMsgIdByCharRef.current.set(resolvedCharId, realId);
+        }
       }
 
-      setMessages((prev) => upsertPersistedMessage(prev, parsed, tempId));
+      setMessages((prev) => upsertPersistedMessage(prev, parsed, replaceTempId));
 
-      if (tempId !== undefined && realId > 0 && realId !== tempId) {
+      if (
+        replaceTempId !== undefined &&
+        replaceTempId !== null &&
+        realId > 0 &&
+        realId !== replaceTempId
+      ) {
         setCuratedBadges((prev) =>
-          prev.map((b) => (b.anchor_msg_id === tempId ? { ...b, anchor_msg_id: realId } : b)),
+          prev.map((b) => (b.anchor_msg_id === replaceTempId ? { ...b, anchor_msg_id: realId } : b)),
         );
       }
       if (realId > 0 && parsed.message.audio_asset_id) {
@@ -2233,8 +2217,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const applyPersistedMessageNew = useCallback(
     (raw: Record<string, unknown>) => {
-      flushPendingDeltas();
       const curMode = modeRef.current;
+      const draftId = extractEventDraftId(raw);
       const parsed = parsePersistedMessageFromEvent(raw, {
         channel: curMode,
         roomKey: activeRoomKeyRef.current,
@@ -2251,15 +2235,39 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         pendingAudioByMsgIdRef.current.delete(msg.id);
       }
 
-      let tempId: number | undefined;
+      const alreadyPersisted =
+        persistedCharMsgIdsRef.current.has(msg.id) ||
+        messagesRef.current.some((m) => m.id === msg.id);
+
+      let replaceTempId: number | null | undefined = alreadyPersisted ? null : undefined;
       if (msg.sender_type === 'character' && msg.sender_id) {
-        tempId = streamingTempIdByCharRef.current.get(msg.sender_id);
-        pendingDeltasRef.current.delete(msg.sender_id);
-        streamingTempIdByCharRef.current.delete(msg.sender_id);
-        activeStreamingCharsRef.current.delete(msg.sender_id);
-        deltaSeqByCharRef.current.delete(msg.sender_id);
-        finalizedMsgIdByCharRef.current.set(msg.sender_id, msg.id);
-        syncTypingAirStatus();
+        persistedCharMsgIdsRef.current.add(msg.id);
+        const allowLegacyCharFallback = !msg.is_proactive;
+        const hasDraftToConsume = draftId
+          ? Boolean(streamDraftsRef.current.getByDraftId(draftId)) ||
+            Boolean(
+              !alreadyPersisted &&
+                streamDraftsRef.current.getActiveByChar(msg.sender_id)?.draftId === null,
+            )
+          : !alreadyPersisted &&
+            allowLegacyCharFallback &&
+            Boolean(streamDraftsRef.current.getActiveByChar(msg.sender_id));
+        if (hasDraftToConsume) {
+          flushPendingDeltas();
+        }
+        const consumed = streamDraftsRef.current.consumeForCompletion({
+          cid: msg.sender_id,
+          rawDraftId: draftId,
+          alreadyPersisted,
+          allowLegacyCharFallback,
+        });
+        replaceTempId = consumed.replaceTempId;
+        if (!alreadyPersisted) {
+          finalizedMsgIdByCharRef.current.set(msg.sender_id, msg.id);
+        }
+        if (consumed.matched) {
+          syncTypingAirStatus();
+        }
         setAsleepNotices((prev) =>
           prev.some((item) => item.characterId === msg.sender_id)
             ? prev.filter((item) => item.characterId !== msg.sender_id)
@@ -2267,11 +2275,16 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         );
       }
 
-      setMessages((prev) => upsertPersistedMessage(prev, parsed, tempId));
+      setMessages((prev) => upsertPersistedMessage(prev, parsed, replaceTempId));
 
-      if (tempId !== undefined && msg.id > 0 && msg.id !== tempId) {
+      if (
+        replaceTempId !== undefined &&
+        replaceTempId !== null &&
+        msg.id > 0 &&
+        msg.id !== replaceTempId
+      ) {
         setCuratedBadges((prev) =>
-          prev.map((b) => (b.anchor_msg_id === tempId ? { ...b, anchor_msg_id: msg.id } : b)),
+          prev.map((b) => (b.anchor_msg_id === replaceTempId ? { ...b, anchor_msg_id: msg.id } : b)),
         );
       }
       if (msg.sender_type === 'character' && msg.audio_asset_id) {
@@ -2292,28 +2305,40 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   );
 
   const applyStreamError = useCallback(
-    (params: { cid?: string; code: string; message: string }) => {
+    (params: { cid?: string; draftId?: string; code: string; message: string }) => {
       const cid = params.cid?.trim();
-      if (cid) {
-        pendingDeltasRef.current.delete(cid);
+      const did = normalizeDraftId(params.draftId);
+      if (did) {
+        const wasAlreadyClosed = streamDraftsRef.current.isClosed(did);
+        const exactMatch = streamDraftsRef.current.getByDraftId(did);
+        const activeForChar = cid ? streamDraftsRef.current.getActiveByChar(cid) : undefined;
+        const isMismatchedStaleDraft =
+          !exactMatch &&
+          (wasAlreadyClosed ||
+            Boolean(activeForChar && activeForChar.draftId !== null && activeForChar.draftId !== did));
+        streamDraftsRef.current.markClosed(did);
+        if (isMismatchedStaleDraft) {
+          return;
+        }
+        const { matched } = streamDraftsRef.current.consumeForCompletion({
+          cid,
+          rawDraftId: did,
+        });
+        if (matched && matched.tempId < 0) {
+          setMessages((prev) => prev.filter((m) => m.id !== matched.tempId));
+        }
+        syncTypingAirStatus();
+      } else if (cid) {
         // Surgical cleanup: remove ONLY the failed character's unpersisted temp bubble;
         // never delete persisted messages or other concurrent characters' bubbles.
-        const failedTempId = streamingTempIdByCharRef.current.get(cid);
-        streamingTempIdByCharRef.current.delete(cid);
-        activeStreamingCharsRef.current.delete(cid);
-        deltaSeqByCharRef.current.delete(cid);
-        if (failedTempId !== undefined && failedTempId < 0) {
-          setMessages((prev) => prev.filter((m) => m.id !== failedTempId));
+        const { matched } = streamDraftsRef.current.consumeForCompletion({ cid });
+        if (matched && matched.tempId < 0) {
+          setMessages((prev) => prev.filter((m) => m.id !== matched.tempId));
         }
         syncTypingAirStatus();
       } else {
         clearPendingDeltas();
-        const tempIdsToDrop = new Set(
-          Array.from(streamingTempIdByCharRef.current.values()).filter((id) => id < 0),
-        );
-        streamingTempIdByCharRef.current.clear();
-        activeStreamingCharsRef.current.clear();
-        deltaSeqByCharRef.current.clear();
+        const tempIdsToDrop = streamDraftsRef.current.clearActiveAndMarkClosed();
         if (tempIdsToDrop.size > 0) {
           setMessages((prev) => prev.filter((m) => !tempIdsToDrop.has(m.id)));
         }
@@ -2338,12 +2363,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       } else {
         flushPendingDeltas();
       }
-      const tempIdsToDrop = new Set(
-        Array.from(streamingTempIdByCharRef.current.values()).filter((id) => id < 0),
-      );
-      streamingTempIdByCharRef.current.clear();
-      activeStreamingCharsRef.current.clear();
-      deltaSeqByCharRef.current.clear();
+      const tempIdsToDrop = streamDraftsRef.current.clearActiveAndMarkClosed();
       activeWsRunIdRef.current = null;
       if (!opts?.keepStopping) {
         stoppingRef.current = false;
@@ -2378,22 +2398,39 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     (evt: WsMessage) => {
       const inner = unwrapWsPayload(evt);
       const evtRunId = extractEventRunId(evt);
+      const evtDraftId = extractEventDraftId(evt);
 
       switch (evt.type) {
         case 'chat.character_start': {
           if (stoppingRef.current) return;
           const cid = readTrimmedString(evt.character_id ?? inner.character_id);
           if (!cid) return;
+          if (evtDraftId && streamDraftsRef.current.isClosed(evtDraftId)) {
+            return;
+          }
           const isNewRun = Boolean(
             evtRunId && activeWsRunIdRef.current && evtRunId !== activeWsRunIdRef.current,
           );
+          if (isNewRun) {
+            // Drop any stale unpersisted streaming placeholders from the superseded run before starting the new run.
+            clearPendingDeltas();
+            const staleTempIds = streamDraftsRef.current.clearActiveAndMarkClosed();
+            if (staleTempIds.size > 0) {
+              setMessages((prev) => prev.filter((m) => !staleTempIds.has(m.id)));
+            }
+          } else {
+            flushPendingDeltas();
+          }
           if (evtRunId) {
             activeWsRunIdRef.current = evtRunId;
           }
           const startedAt = readTrimmedString(evt.started_at ?? inner.started_at) ?? null;
-          const { created } = ensureStreamingBubble(cid, { created_at: startedAt });
-          if (created || isNewRun) {
-            deltaSeqByCharRef.current.set(cid, 0);
+          const startRes = ensureStreamingBubble(cid, {
+            draftId: evtDraftId,
+            created_at: startedAt,
+          });
+          if (startRes.status === 'ignored_stale') {
+            return;
           }
           setSending(true);
           syncTypingAirStatus();
@@ -2402,6 +2439,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         case 'chat.delta': {
           if (stoppingRef.current) return;
           if (evtRunId && activeWsRunIdRef.current && evtRunId !== activeWsRunIdRef.current) {
+            return;
+          }
+          if (evtDraftId && streamDraftsRef.current.isClosed(evtDraftId)) {
             return;
           }
           if (evtRunId && !activeWsRunIdRef.current) {
@@ -2414,14 +2454,27 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           const kindRaw = readTrimmedString(evt.kind ?? inner.kind);
           const kind: 'thought' | 'content' = kindRaw === 'thought' ? 'thought' : 'content';
           const deltaSeq = readOptionalFiniteNumber(evt.delta_seq ?? inner.delta_seq);
-          setSending(true);
-          applyStreamDelta(cid, kind, delta, deltaSeq);
+          if (applyStreamDelta(cid, kind, delta, deltaSeq, evtDraftId)) {
+            setSending(true);
+          }
           break;
         }
         case 'chat.character_done': {
           const cid = readTrimmedString(evt.character_id ?? inner.character_id);
           const silent = Boolean(evt.silent ?? inner.silent);
-          applyCharacterDone(evt, cid, silent);
+          const isStaleRun = Boolean(
+            evtRunId && activeWsRunIdRef.current && evtRunId !== activeWsRunIdRef.current,
+          );
+          if (isStaleRun && silent) {
+            if (evtDraftId) {
+              streamDraftsRef.current.markClosed(evtDraftId);
+            }
+            return;
+          }
+          applyCharacterDone(evt, cid, silent, {
+            skipStreamCleanup: isStaleRun,
+            draftId: evtDraftId,
+          });
           break;
         }
         case 'message.new': {
@@ -2435,7 +2488,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           const cid = readTrimmedString(evt.character_id ?? inner.character_id);
           const code = readTrimmedString(evt.code ?? inner.code) ?? 'CHAT_STREAM_ERROR';
           const message = readTrimmedString(evt.message ?? inner.message) ?? '模型回复失败';
-          applyStreamError({ cid, code, message });
+          applyStreamError({ cid, draftId: evtDraftId, code, message });
           break;
         }
         case 'chat.done': {
@@ -2467,7 +2520,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       applyStreamDelta,
       applyStreamDone,
       applyStreamError,
+      clearPendingDeltas,
       ensureStreamingBubble,
+      flushPendingDeltas,
       syncPhoneReadReceipt,
       syncTypingAirStatus,
     ],
@@ -2519,12 +2574,67 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         ]);
         if (activeRoomKeyRef.current !== targetRoomKey || hasActiveSseRef.current) return;
 
-        setMessages((prev) =>
-          mergeTimelineById(prev, latestList, {
-            preserveLocalAudio: true,
-            bookmarkedIds: bookmarkedIdsSetRef.current,
-          }),
-        );
+        const persistedNow = latestList.filter((m) => !m.recalled_at);
+        for (const m of persistedNow) {
+          if (m.id > 0) {
+            persistedCharMsgIdsRef.current.add(m.id);
+          }
+        }
+
+        if (activeRes !== null) {
+          const reconciled = streamDraftsRef.current.reconcileActiveSnapshot(
+            activeRes,
+            persistedNow,
+            {
+              prevRunId: activeWsRunIdRef.current,
+              allocateTempId: () => tempIdCounter.current--,
+            },
+          );
+          if (
+            !streamDraftsRef.current.hasPendingDeltas() &&
+            deltaRafIdRef.current !== null &&
+            typeof window !== 'undefined'
+          ) {
+            window.cancelAnimationFrame(deltaRafIdRef.current);
+            deltaRafIdRef.current = null;
+          }
+
+          activeWsRunIdRef.current = reconciled.runId;
+          setMessages((prev) => {
+            const merged = mergeTimelineById(prev, latestList, {
+              preserveLocalAudio: true,
+              bookmarkedIds: bookmarkedIdsSetRef.current,
+            });
+            return applyActiveSnapshotToTimeline(merged, reconciled, (draft, record) =>
+              buildStreamingDraftStub(record.characterId, record.tempId, {
+                draftId: record.draftId,
+                content: draft.content ?? '',
+                thought_content: draft.thought_content ?? '',
+                created_at: draft.started_at ?? null,
+                roomKey: targetRoomKey,
+              }),
+            );
+          });
+
+          if (reconciled.shouldKeepSending) {
+            setSending(true);
+            setAirStatus(
+              formatTypingStatus(streamDraftsRef.current.getActiveCharacterIds(), charMapRef.current) ??
+                '正在思考…',
+            );
+          } else {
+            setSending(false);
+            setAirStatus(null);
+          }
+        } else {
+          setMessages((prev) =>
+            mergeTimelineById(prev, latestList, {
+              preserveLocalAudio: true,
+              bookmarkedIds: bookmarkedIdsSetRef.current,
+            }),
+          );
+        }
+
         if (modeRef.current === 'phone') {
           const { maxSeq, maxCharSeq } = getMaxTimelineSeq(latestList);
           syncPhoneReadReceipt(targetRoomKey, {
@@ -2532,45 +2642,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             maxCharSeq,
           });
         }
-
-        if (activeRes?.active) {
-          activeWsRunIdRef.current = activeRes.run_id ?? activeWsRunIdRef.current;
-          const persistedNow = latestList.filter((m) => !m.recalled_at);
-          let restoredAny = false;
-          for (const draft of activeRes.drafts) {
-            const cid = draft.character_id.trim();
-            if (!cid || streamingTempIdByCharRef.current.has(cid)) continue;
-            const draftStartedMs = parseTimestampMs(draft.started_at);
-            if (
-              draftStartedMs !== null &&
-              persistedNow.some((m) => {
-                if (m.id <= 0 || m.sender_type !== 'character' || m.sender_id !== cid) return false;
-                const msgMs = parseTimestampMs(m.created_at);
-                return msgMs !== null && msgMs >= draftStartedMs;
-              })
-            ) {
-              continue;
-            }
-            ensureStreamingBubble(cid, {
-              content: draft.content ?? '',
-              thought_content: draft.thought_content ?? '',
-              created_at: draft.started_at ?? null,
-            });
-            if (typeof draft.delta_seq === 'number' && Number.isFinite(draft.delta_seq)) {
-              deltaSeqByCharRef.current.set(cid, draft.delta_seq);
-            }
-            restoredAny = true;
-          }
-          if (restoredAny || activeRes.drafts.length === 0) {
-            setSending(true);
-            syncTypingAirStatus();
-          }
-        }
       } catch (err) {
         console.warn('[ChatRoomPage] silent room sync failed:', err);
       }
     },
-    [ensureStreamingBubble, isGroup, syncPhoneReadReceipt, syncTypingAirStatus, target],
+    [buildStreamingDraftStub, isGroup, syncPhoneReadReceipt, target],
   );
 
   // Load timeline + active background generation snapshot + bookmarks concurrently, subscribe to WS chat.* resume,
@@ -2580,7 +2656,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     let hydrated = false;
     const bufferedWsEvents: WsMessage[] = [];
 
-    clearRoomStreamTracking();
+    clearRoomStreamTracking({ resetClosedDrafts: true });
     stoppingRef.current = false;
     pendingUnseqPhoneCharReplyRef.current = false;
     pendingInitialScrollRef.current = true;
@@ -2589,6 +2665,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     autoPlayQueueRef.current = [];
     activeAutoPlayMsgIdRef.current = null;
     pendingAudioByMsgIdRef.current.clear();
+    persistedCharMsgIdsRef.current.clear();
+    activeSendInFlightSessionRef.current = null;
     setShowScrollBottomBtn(false);
     setHasMoreHistory(false);
     setLoadingOlder(false);
@@ -2600,6 +2678,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     setAudioPlaySignalByMsgId({});
     setLoadingTimeline(true);
     setSending(false);
+    setSubmittingSend(false);
     setAirStatus(null);
     setStreamError(null);
     setUploadError(null);
@@ -2690,59 +2769,45 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           .map((m) =>
             nextBookmarkSet.has(m.id) && !m.bookmarked ? { ...m, bookmarked: true } : m,
           );
+        // Pre-populate persisted IDs BEFORE replaying buffered WS events so delayed
+        // `chat.character_done` / `message.new` frames for already-persisted bubbles
+        // never misclassify as brand-new and delete an active newer streaming bubble.
+        for (const m of persisted) {
+          if (m.id > 0) {
+            persistedCharMsgIdsRef.current.add(m.id);
+          }
+        }
+
         const restoredDrafts: TimelineMessage[] = [];
 
         if (!hasActiveSseRef.current && activeRes?.active) {
-          activeWsRunIdRef.current = activeRes.run_id ?? null;
-          for (const draft of activeRes.drafts) {
-            const cid = draft.character_id.trim();
-            if (!cid) continue;
-            // Guard against 1ms race where getActive saw a draft right before getTimeline saw the persisted row
-            const draftStartedMs = parseTimestampMs(draft.started_at);
-            if (
-              draftStartedMs !== null &&
-              persisted.some((m) => {
-                if (m.id <= 0 || m.sender_type !== 'character' || m.sender_id !== cid) {
-                  return false;
-                }
-                const msgMs = parseTimestampMs(m.created_at);
-                return msgMs !== null && msgMs >= draftStartedMs;
-              })
-            ) {
-              continue;
-            }
-            const tempId = tempIdCounter.current--;
-            streamingTempIdByCharRef.current.set(cid, tempId);
-            activeStreamingCharsRef.current.add(cid);
-            if (typeof draft.delta_seq === 'number' && Number.isFinite(draft.delta_seq)) {
-              deltaSeqByCharRef.current.set(cid, draft.delta_seq);
-            }
-            restoredDrafts.push({
-              id: tempId,
-              seq: 0,
-              channel: mode,
-              room_key: roomKey,
-              room_id: mode === 'in_person' ? roomIdRef.current ?? null : null,
-              sender_type: 'character',
-              sender_id: cid,
-              visible_char_ids: visibleCharIdsRef.current,
-              content: draft.content ?? '',
-              attachments: [],
-              thought_content: draft.thought_content ?? '',
-              created_at: draft.started_at || new Date().toISOString(),
-              _streaming: true,
-            });
+          const reconciled = streamDraftsRef.current.reconcileActiveSnapshot(
+            activeRes,
+            persisted,
+            {
+              prevRunId: null,
+              allocateTempId: () => tempIdCounter.current--,
+            },
+          );
+          for (const { draft, record } of reconciled.addedDrafts) {
+            restoredDrafts.push(
+              buildStreamingDraftStub(record.characterId, record.tempId, {
+                draftId: record.draftId,
+                content: draft.content ?? '',
+                thought_content: draft.thought_content ?? '',
+                created_at: draft.started_at ?? null,
+                channel: mode,
+                roomKey,
+              }),
+            );
           }
-          const shouldRestoreSending =
-            activeRes.drafts.length === 0 || restoredDrafts.length > 0;
-          if (shouldRestoreSending) {
+          activeWsRunIdRef.current = reconciled.runId;
+          if (reconciled.shouldKeepSending) {
             setSending(true);
             setAirStatus(
-              formatTypingStatus(activeStreamingCharsRef.current, charMapRef.current) ??
+              formatTypingStatus(streamDraftsRef.current.getActiveCharacterIds(), charMapRef.current) ??
                 '正在思考…',
             );
-          } else {
-            activeWsRunIdRef.current = null;
           }
         }
 
@@ -2761,6 +2826,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         hydrated = true;
         if (!hasActiveSseRef.current && bufferedWsEvents.length > 0) {
           const toReplay = bufferedWsEvents.splice(0, bufferedWsEvents.length);
+          markPreSnapshotClosedDrafts(
+            streamDraftsRef.current,
+            toReplay,
+            persistedCharMsgIdsRef.current,
+            activeRes,
+          );
           for (const evt of toReplay) {
             applyWsChatEventRef.current(evt);
           }
@@ -2804,13 +2875,14 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           session.controller.abort();
         }
       }
-      clearRoomStreamTracking();
+      clearRoomStreamTracking({ resetClosedDrafts: true });
     };
   }, [
     roomKey,
     mode,
     isGroup,
     target,
+    buildStreamingDraftStub,
     pushApiError,
     clearRoomStreamTracking,
     clearScheduleBannerTimers,
@@ -3246,6 +3318,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     if (recalledIds.size === 0) return;
     for (const id of recalledIds) {
       generatingImageIdsRef.current.delete(id);
+      persistedCharMsgIdsRef.current.delete(id);
       msgRowRefs.current.delete(id);
     }
     setGeneratingImageByMsgId((prev) => {
@@ -4397,6 +4470,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
     return (evt: SseEvent) => {
       session.serverAccepted = true;
+      releaseSendInFlight(session);
       if (session.detached || activeRoomKeyRef.current !== session.roomKey) {
         // Page navigated away before the first SSE frame arrived: now that the server
         // has accepted the request and started the decoupled background task, safely
@@ -4458,27 +4532,40 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         case 'character_start': {
           const cid =
             readTrimmedString(d.character_id) ?? visibleCharIdsRef.current[0] ?? 'assistant';
+          const draftId = readTrimmedString(d.draft_id);
           const startedAt = readTrimmedString(d.started_at) ?? null;
-          ensureStreamingBubble(cid, { created_at: startedAt });
+          flushPendingDeltas();
+          const startRes = ensureStreamingBubble(cid, {
+            draftId,
+            created_at: startedAt,
+          });
+          if (startRes.status === 'ignored_stale') {
+            break;
+          }
           syncTypingAirStatus();
           break;
         }
         case 'thought_delta': {
           const cid = readTrimmedString(d.character_id);
+          const draftId = readTrimmedString(d.draft_id);
+          const deltaSeq = readOptionalFiniteNumber(d.delta_seq);
           const delta = String(d.delta ?? d.text ?? d.content ?? '');
-          applyStreamDelta(cid, 'thought', delta);
+          applyStreamDelta(cid, 'thought', delta, deltaSeq, draftId);
           break;
         }
         case 'content_delta': {
           const cid = readTrimmedString(d.character_id);
+          const draftId = readTrimmedString(d.draft_id);
+          const deltaSeq = readOptionalFiniteNumber(d.delta_seq);
           const delta = String(d.delta ?? d.text ?? d.content ?? '');
-          applyStreamDelta(cid, 'content', delta);
+          applyStreamDelta(cid, 'content', delta, deltaSeq, draftId);
           break;
         }
         case 'character_done': {
           const cid = readTrimmedString(d.character_id);
+          const draftId = readTrimmedString(d.draft_id);
           const silent = Boolean(d.silent);
-          const persistedId = applyCharacterDone(d, cid, silent);
+          const persistedId = applyCharacterDone(d, cid, silent, { draftId });
           if (persistedId && persistedId > 0) {
             session.replacementSaved = true;
           }
@@ -4488,7 +4575,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           const cid = readTrimmedString(d.character_id);
           const fallbackAnchor =
             (cid ? finalizedMsgIdByCharRef.current.get(cid) : undefined) ??
-            (cid ? streamingTempIdByCharRef.current.get(cid) : undefined) ??
+            (cid ? streamDraftsRef.current.getTempIdForChar(cid) : undefined) ??
             savedUserMsgId;
           recordMemoryCurated(d, fallbackAnchor);
           break;
@@ -4518,8 +4605,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             }
             return [...prev, item];
           });
-          if (item.characterId && activeStreamingCharsRef.current.has(item.characterId)) {
-            activeStreamingCharsRef.current.delete(item.characterId);
+          if (item.characterId && streamDraftsRef.current.getActiveByChar(item.characterId)) {
             syncTypingAirStatus();
           }
           break;
@@ -4527,9 +4613,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         case 'error': {
           const errObj = (d.error as Record<string, unknown> | undefined) ?? d;
           const cid = readTrimmedString(d.character_id ?? errObj.character_id);
+          const draftId = readTrimmedString(d.draft_id ?? errObj.draft_id);
           const code = String(errObj.code ?? 'CHAT_STREAM_ERROR');
           const msg = String(errObj.message ?? d.message ?? '模型回复失败');
-          applyStreamError({ cid, code, message: msg });
+          applyStreamError({ cid, draftId, code, message: msg });
           break;
         }
         case 'done': {
@@ -4560,9 +4647,17 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     };
   };
 
+  const allowInterruptSend =
+    !blockedSameRoom &&
+    busyMsgId === null &&
+    (isGroup ||
+      (mode === 'in_person' && (presentChars.length >= 2 || visibleCharIds.length >= 2)));
+
   const handleStopGeneration = useCallback(async () => {
     const targetRoomKey = activeRoomKeyRef.current;
     stoppingRef.current = true;
+    activeSendInFlightSessionRef.current = null;
+    setSubmittingSend(false);
 
     const session = activeSseSessionRef.current;
     const origToRestore =
@@ -4601,8 +4696,24 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const handleSendText = useCallback(
     async (rawContent: string) => {
-      if (blockedSameRoom || sending || uploadingCount > 0) return;
+      if (blockedSameRoom || uploadingCount > 0 || activeSendInFlightSessionRef.current !== null) {
+        return;
+      }
+      if (sending && !allowInterruptSend) return;
       if (!rawContent.trim() && pendingAttachments.length === 0) return;
+
+      const prevSession = activeSseSessionRef.current;
+      const hadDiscardedStreamingDraft = streamDraftsRef.current.hasActiveDrafts();
+
+      // Interrupt / barge-in send: cleanly detach & abort previous SSE reader and clear
+      // unpersisted streaming drafts while keeping every already-persisted bubble intact.
+      if (prevSession) {
+        prevSession.detached = true;
+        prevSession.userStopped = true;
+        activeSseSessionRef.current = null;
+        hasActiveSseRef.current = false;
+        prevSession.controller.abort();
+      }
 
       clearRoomStreamTracking();
       // Reset any stale paused voice queue so the new turn can autoplay cleanly
@@ -4614,6 +4725,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       setStreamError(null);
       setUploadError(null);
       setAsleepNotices([]);
+      setAirStatus(null);
       setSending(true);
 
       const attachmentsToSend = [...pendingAttachments];
@@ -4636,7 +4748,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         _pending: true,
       };
 
-      setMessages((prev) => [...prev, optimisticUserMsg]);
+      setMessages((prev) => prepareTimelineForInterruptSend(prev, optimisticUserMsg));
       setPendingAttachments([]);
       setReplyTarget(null);
 
@@ -4649,6 +4761,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         userStopped: false,
         userSaved: false,
       };
+      activeSendInFlightSessionRef.current = session;
+      setSubmittingSend(true);
       activeSseSessionRef.current = session;
       hasActiveSseRef.current = true;
 
@@ -4686,12 +4800,16 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               : '发送消息失败';
         applyStreamError({ code, message });
       } finally {
+        releaseSendInFlight(session);
         if (activeSseSessionRef.current === session) {
           activeSseSessionRef.current = null;
           hasActiveSseRef.current = false;
         }
         if (!session.detached && activeRoomKeyRef.current === session.roomKey) {
           applyStreamDone({ clearSending: true });
+          if (hadDiscardedStreamingDraft) {
+            void syncLatestRoomStateSilent(session.roomKey);
+          }
         }
       }
     },
@@ -4699,6 +4817,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     [
       blockedSameRoom,
       sending,
+      allowInterruptSend,
       uploadingCount,
       pendingAttachments,
       replyTarget,
@@ -4707,8 +4826,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       roomId,
       visibleCharIds,
       clearRoomStreamTracking,
+      releaseSendInFlight,
       applyStreamError,
       applyStreamDone,
+      syncLatestRoomStateSilent,
     ],
   );
 
@@ -6374,6 +6495,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             onPreviewAttachment={setLightbox}
             uploadingCount={uploadingCount}
             sending={sending}
+            allowInterruptSend={allowInterruptSend}
+            submittingSend={submittingSend}
             onUploadFiles={handleUploadFiles}
             onSendText={handleSendText}
             onStop={handleStopGeneration}

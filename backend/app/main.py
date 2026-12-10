@@ -39,7 +39,7 @@ from app.auth.service import AuthService
 from app.chat.air_coordinator import AirCoordinator
 from app.chat.timeline_service import TimelineService
 from app.chat.turn_orchestrator import TurnOrchestrator
-from app.config import AppError, Settings
+from app.config import APP_VERSION, AppError, Settings
 from app.db.crypto import SecretManager
 from app.db.database import Database
 from app.db.migrations import run_migrations
@@ -72,13 +72,49 @@ except ImportError:  # pragma: no cover - optional parallel module during staged
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "0.6.0"
 SHARED_HTTP_MAX_CONNECTIONS = 64
 SHARED_HTTP_MAX_KEEPALIVE_CONNECTIONS = 24
 DEFAULT_OPS_MAINTENANCE_CHECK_INTERVAL_S = 3600
 DEFAULT_OPS_NIGHTLY_HOUR = 4
 DEFAULT_MINUTE_SYNC_INTERVAL_S = 60
 _VALID_CHECKPOINT_MODES = frozenset({"PASSIVE", "TRUNCATE"})
+
+
+def _has_real_handler(target_logger: logging.Logger) -> bool:
+    """Return True if ``target_logger`` already has at least one non-NullHandler handler."""
+    return any(not isinstance(h, logging.NullHandler) for h in target_logger.handlers)
+
+
+def _configure_app_logging(*, attach_handler: bool = True) -> logging.Logger:
+    """Ensure ``app`` namespace emits INFO logs without breaking pytest ``caplog`` or duplicating lines.
+
+    - Sets ``logging.getLogger("app")`` to ``INFO`` when unset or stricter than ``INFO``.
+    - Keeps ``propagate = True`` so pytest ``caplog`` (attached to root logger) captures all ``app.*`` records.
+    - When ``attach_handler=True``, mounts a single clean ``StreamHandler`` on ``app`` only if neither
+      ``app`` nor the root logger already has a non-NullHandler handler (e.g., standard ``uvicorn`` leaves
+      root unconfigured so ``journalctl`` sees ``app.*`` INFO logs, while pytest / custom ``basicConfig``
+      already own root handlers and emit each line once).
+    """
+    app_logger = logging.getLogger("app")
+    if app_logger.level == logging.NOTSET or app_logger.level > logging.INFO:
+        app_logger.setLevel(logging.INFO)
+    if attach_handler:
+        root_logger = logging.getLogger()
+        if not _has_real_handler(app_logger) and not _has_real_handler(root_logger):
+            handler = logging.StreamHandler()
+            handler.setLevel(logging.NOTSET)
+            handler.setFormatter(
+                logging.Formatter(
+                    "%(asctime)s %(levelname)s [%(name)s] %(message)s",
+                    datefmt="%Y-%m-%d %H:%M:%S",
+                )
+            )
+            setattr(handler, "_rp_town_app_handler", True)
+            app_logger.addHandler(handler)
+    return app_logger
+
+
+_configure_app_logging(attach_handler=False)
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -587,6 +623,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        _configure_app_logging(attach_handler=True)
         cfg.ensure_data_dirs()
         db = Database(cfg.db_path)
         await db.connect()

@@ -45,6 +45,8 @@ export interface ChatComposerProps {
   onPreviewAttachment?: (payload: ChatComposerPreviewPayload) => void;
   uploadingCount: number;
   sending: boolean;
+  allowInterruptSend?: boolean;
+  submittingSend?: boolean;
   onUploadFiles: (files: FileList | File[]) => void;
   onSendText: (text: string) => void;
   onStop: () => void;
@@ -175,6 +177,7 @@ function ChatComposerImpl(props: ChatComposerProps) {
     mode, isGroup, dmCharName, dmCharRoomName, blockedSameRoom, guardTargetRoomId,
     onGotoGuardRoom, replyTarget, onCancelReply, pendingAttachments,
     onRemovePendingAttachment, onPreviewAttachment, uploadingCount, sending,
+    allowInterruptSend = false, submittingSend = false,
     onUploadFiles, onSendText, onStop, fileInputRef, textareaRef, composerHandleRef,
   } = props;
 
@@ -227,11 +230,15 @@ function ChatComposerImpl(props: ChatComposerProps) {
     [textareaRef],
   );
 
+  const hasDraftContent = Boolean(inputText.trim()) || pendingAttachments.length > 0;
+  const isInterruptSend = sending && allowInterruptSend;
   const canSend =
     !blockedSameRoom &&
-    !sending &&
+    !submittingSend &&
+    (!sending || allowInterruptSend) &&
     uploadingCount === 0 &&
-    (Boolean(inputText.trim()) || pendingAttachments.length > 0);
+    hasDraftContent;
+  const showStopButton = sending && (!allowInterruptSend || !hasDraftContent);
 
   const triggerSend = useCallback(() => {
     if (!canSend) return;
@@ -426,11 +433,11 @@ function ChatComposerImpl(props: ChatComposerProps) {
         <button
           type="button"
           data-testid="chat-upload-btn"
-          disabled={sending}
+          disabled={submittingSend || (sending && !allowInterruptSend)}
           onClick={() => fileInputRef.current?.click()}
           aria-label="上传图片"
           title="上传图片（大图自动压缩，支持粘贴或拖拽）"
-          className={`w-[42px] h-[42px] inline-flex items-center justify-center rounded-xl bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#E8E0D5] text-[#6E6259] hover:text-[#B35B3D] disabled:opacity-50 shrink-0 transition-colors cursor-pointer ${FOCUS_RING}`}
+          className={`w-[42px] h-[42px] inline-flex items-center justify-center rounded-xl bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#E8E0D5] text-[#6E6259] hover:text-[#B35B3D] disabled:opacity-50 shrink-0 motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
         >
           {uploadingCount > 0 ? (
             <Loader2 className="w-5 h-5 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
@@ -457,18 +464,18 @@ function ChatComposerImpl(props: ChatComposerProps) {
           }}
           onKeyDown={handleTextareaKeyDown}
           onPaste={handlePaste}
-          placeholder={sending ? '回复生成中…' : '说点什么…'}
-          className={`tide-autogrow-textarea flex-1 min-w-0 w-full resize-none max-h-[8.5rem] px-3.5 py-2 sm:py-2.5 rounded-2xl bg-[#FAF7F2] border border-[#E8E0D5] text-base sm:text-sm text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus:bg-white transition-colors ${FOCUS_RING}`}
+          placeholder="说点什么…"
+          className={`tide-autogrow-textarea flex-1 min-w-0 w-full resize-none max-h-[8.5rem] px-3.5 py-2 sm:py-2.5 rounded-2xl bg-[#FAF7F2] border border-[#E8E0D5] text-base sm:text-sm text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus:bg-white motion-safe:transition-colors ${FOCUS_RING}`}
         />
 
-        {sending ? (
+        {showStopButton ? (
           <button
             type="button"
             data-testid="chat-stop"
             onClick={onStop}
             aria-label="停止生成"
             title="停止生成"
-            className={`w-[42px] h-[42px] inline-flex items-center justify-center rounded-xl bg-[#EFE8DC] hover:bg-[#E4DACB] text-[#2C2520] shrink-0 transition-colors cursor-pointer ${FOCUS_RING}`}
+            className={`w-[42px] h-[42px] inline-flex items-center justify-center rounded-xl bg-[#EFE8DC] hover:bg-[#E4DACB] text-[#2C2520] shrink-0 motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
           >
             <Square className="w-5 h-5 fill-current" aria-hidden="true" />
           </button>
@@ -476,12 +483,19 @@ function ChatComposerImpl(props: ChatComposerProps) {
           <button
             type="submit"
             data-testid="chat-send"
+            data-interrupt={isInterruptSend ? 'true' : undefined}
             disabled={!canSend}
-            aria-label="发送"
-            className={`h-[42px] min-w-[42px] px-3 sm:px-4 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-45 text-white shrink-0 transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium cursor-pointer ${FOCUS_RING}`}
+            aria-busy={submittingSend || undefined}
+            aria-label={isInterruptSend ? '插话发送' : '发送'}
+            title={isInterruptSend ? '插话发送（中止当前剩余接力并直接发送）' : '发送消息'}
+            className={`h-[42px] min-w-[42px] px-3 sm:px-4 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-45 text-white shrink-0 motion-safe:transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium cursor-pointer ${FOCUS_RING}`}
           >
-            <Send className="w-4 h-4" aria-hidden="true" />
-            <span className="hidden sm:inline">发送</span>
+            {submittingSend ? (
+              <Loader2 className="w-4 h-4 motion-safe:animate-spin" aria-hidden="true" />
+            ) : (
+              <Send className="w-4 h-4" aria-hidden="true" />
+            )}
+            <span className="hidden sm:inline">{isInterruptSend ? '插话' : '发送'}</span>
           </button>
         )}
       </div>

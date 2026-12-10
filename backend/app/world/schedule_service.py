@@ -33,6 +33,7 @@ import httpx
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.world import wardrobe_store
+from app.world.calendar_context import get_local_now
 
 try:
     import jieba
@@ -1396,7 +1397,11 @@ def _default_outfit(default_routine: dict[str, Any], dt: datetime, char_idx: int
 
 def _resolve_local_dt(tz: ZoneInfo, now: datetime | None = None) -> datetime:
     if now is None:
-        return datetime.now(timezone.utc).astimezone(tz)
+        tz_name = getattr(tz, "key", None) or "Asia/Shanghai"
+        resolved = get_local_now(tz_name)
+        if resolved.tzinfo is None:
+            return resolved.replace(tzinfo=tz)
+        return resolved.astimezone(tz)
     if now.tzinfo is None:
         return now.replace(tzinfo=tz)
     return now.astimezone(tz)

@@ -24,6 +24,7 @@ import pytest
 
 from app.chat.air_coordinator import (
     DEFAULT_JUDGE_MAX_TOKENS,
+    DEFAULT_MAX_BOT_CHAIN,
     MAX_BOT_CHAIN_HARD_LIMIT,
     AirCoordinator,
     CharacterProfile,
@@ -210,6 +211,8 @@ async def _init_env(
     user_room_id: str = "home_living",
     sleep_gate_enabled: bool = True,
     multi_char_reply_mode: str = "serial",
+    air_followup_mode: str = "rule",
+    air_allow_banter: bool = False,
     subdir: str = "data",
 ) -> dict[str, Any]:
     """Spin up real SQLite + real AirCoordinator + real TurnOrchestrator with [STUB: LLM]."""
@@ -222,6 +225,8 @@ async def _init_env(
     await db.set_config("sleep_gate_enabled", sleep_gate_enabled)
     await db.set_config("phone_debounce_enabled", False)
     await db.set_config("multi_char_reply_mode", multi_char_reply_mode)
+    await db.set_config("air_followup_mode", air_followup_mode)
+    await db.set_config("air_allow_banter", air_allow_banter)
     await db.set_config("user_room_id", user_room_id)
     await db.set_config("user_persona", {"name": "林阳", "description": "潮汐小镇的房东"})
     await db.set_config("system_timezone", "Asia/Shanghai")
@@ -445,7 +450,13 @@ async def test_2117_level4_three_resident_judge_prompt_max_tokens_220_and_all_th
     def _stream(call: dict[str, Any], _idx: int) -> str:
         return f"你好呀，我是{call['character_id']}！"
 
-    env = await _init_env(tmp_path, stream_handler=_stream, complete_handler=_judge)
+    env = await _init_env(
+        tmp_path,
+        stream_handler=_stream,
+        complete_handler=_judge,
+        air_followup_mode="judge",
+        air_allow_banter=False,
+    )
     try:
         orchestrator: TurnOrchestrator = env["orchestrator"]
         llm: _StubMultiResidentLLM = env["llm"]
@@ -737,8 +748,8 @@ async def test_2122_group_photo_level2_and_single_speaker_mentions_two_peers_in_
 async def test_unmentioned_casual_chat_1_hop_antispam_and_least_recently_spoken_picks_xingye(
     tmp_path: Path,
 ) -> None:
-    """Without explicit mentions:
-    - Unconfigured air_max_bot_chain stays conservative at 1 hop (prevents 3-way spam).
+    """Without explicit mentions (rule mode, banter off):
+    - Even under default air_max_bot_chain=2, unmentioned casual chat stays at 1 hop (hop_initial_followup fires on hop 0 only).
     - Fallback selects least-recently-spoken peer (星野 / char_gamma_03), NOT alphabetical/sort_order first.
     """
     def _judge(_call: dict[str, Any], _idx: int) -> dict[str, Any]:
@@ -859,7 +870,7 @@ async def test_unmentioned_casual_chat_1_hop_antispam_and_least_recently_spoken_
 
 @pytest.mark.asyncio
 async def test_no_ping_pong_in_2_and_3_resident_rooms_even_under_max_chain_99(tmp_path: Path) -> None:
-    """Even with air_max_bot_chain=99, 2-char and 3-char rooms NEVER ping-pong (at most 1 turn per resident)."""
+    """Distinguish air_allow_banter=False (strictly 1 turn per resident) vs air_allow_banter=True (banter capped at 2, no A->A)."""
     def _stream(call: dict[str, Any], _idx: int) -> str:
         cid = str(call["character_id"])
         if cid == CHAR_LINXI:
@@ -870,7 +881,7 @@ async def test_no_ping_pong_in_2_and_3_resident_rooms_even_under_max_chain_99(tm
         # 星野 mentions both already-spoken companions
         return "林汐和白桃都别闹啦！"
 
-    env = await _init_env(tmp_path, stream_handler=_stream)
+    env = await _init_env(tmp_path, stream_handler=_stream, air_followup_mode="rule", air_allow_banter=False)
     try:
         db: Database = env["db"]
         orchestrator: TurnOrchestrator = env["orchestrator"]
@@ -878,7 +889,8 @@ async def test_no_ping_pong_in_2_and_3_resident_rooms_even_under_max_chain_99(tm
 
         await db.set_config("air_max_bot_chain", 99)
 
-        # 1. 2-resident room: strictly [林汐, 白桃], NEVER A->B->A
+        # 1. air_allow_banter=False -> strictly 1 turn per resident (NEVER A->B->A)
+        await db.set_config("air_allow_banter", False)
         events_2 = await _collect_events(
             orchestrator.send_turn(
                 channel="in_person",
@@ -893,7 +905,6 @@ async def test_no_ping_pong_in_2_and_3_resident_rooms_even_under_max_chain_99(tm
         assert len({e["character_id"] for e in done_2}) == 2
         assert air.get_bot_chain_count("room:home_living") == 1
 
-        # 2. 3-resident room: strictly [林汐, 白桃, 星野], 0 duplicates, 林汐 NEVER re-triggered
         events_3 = await _collect_events(
             orchestrator.send_turn(
                 channel="in_person",
@@ -907,13 +918,46 @@ async def test_no_ping_pong_in_2_and_3_resident_rooms_even_under_max_chain_99(tm
         assert [e["character_id"] for e in done_3] == [CHAR_LINXI, CHAR_BAITAO, CHAR_XINGYE]
         assert len({e["character_id"] for e in done_3}) == 3
         assert air.get_bot_chain_count("room:home_living") == 2
+
+        # 2. air_allow_banter=True -> allows A->B->A banter, strictly capped at 2 turns per resident, NEVER A->A
+        await db.set_config("air_allow_banter", True)
+        await db.set_config("air_max_bot_chain", 2)
+        events_2_banter = await _collect_events(
+            orchestrator.send_turn(
+                channel="in_person",
+                room_key="room:home_living",
+                room_id="home_living",
+                visible_char_ids=[CHAR_LINXI, CHAR_BAITAO],
+                content="@林汐 我们俩拌拌嘴吧",
+            )
+        )
+        done_2_banter = [e for e in events_2_banter if e.get("type") == "character_done"]
+        assert [e["character_id"] for e in done_2_banter] == [CHAR_LINXI, CHAR_BAITAO, CHAR_LINXI]
+        assert air.get_bot_chain_count("room:home_living") == 2
+
+        await db.set_config("air_max_bot_chain", 99)
+        events_2_cap = await _collect_events(
+            orchestrator.send_turn(
+                channel="in_person",
+                room_key="room:home_living",
+                room_id="home_living",
+                visible_char_ids=[CHAR_LINXI, CHAR_BAITAO],
+                content="@林汐 继续拌嘴测单人上限2",
+            )
+        )
+        done_2_cap = [e["character_id"] for e in events_2_cap if e.get("type") == "character_done"]
+        assert done_2_cap == [CHAR_LINXI, CHAR_BAITAO, CHAR_LINXI, CHAR_BAITAO]
+        assert done_2_cap.count(CHAR_LINXI) == 2
+        assert done_2_cap.count(CHAR_BAITAO) == 2
+        assert all(a != b for a, b in zip(done_2_cap, done_2_cap[1:]))
+        assert air.get_bot_chain_count("room:home_living") == 3
     finally:
         await _close_env(env)
 
 
 @pytest.mark.asyncio
 async def test_six_resident_room_hard_cap_4_hops_via_orchestrator(tmp_path: Path) -> None:
-    """In a 6-resident room, both unconfigured and air_max_bot_chain=99 are strictly capped at 4 hops (5 replies, 0 dupes)."""
+    """In a 6-resident room, default air_max_bot_chain=2 runs 2 hops (3 replies) and =99 is hard-clamped at 4 hops (5 replies)."""
     six_specs = [
         {
             "id": f"char_r{i}",
@@ -945,9 +989,10 @@ async def test_six_resident_room_hard_cap_4_hops_via_orchestrator(tmp_path: Path
         orchestrator: TurnOrchestrator = env["orchestrator"]
         air: AirCoordinator = env["air"]
 
+        assert DEFAULT_MAX_BOT_CHAIN == 2
         assert MAX_BOT_CHAIN_HARD_LIMIT == 4
 
-        # 1. Default unconfigured air_max_bot_chain -> smart cap min(6-1, 4) == 4 hops
+        # 1. Default air_max_bot_chain == 2 -> strictly 2 hops (3 replies, 0 dupes)
         events_default = await _collect_events(
             orchestrator.send_turn(
                 channel="in_person",
@@ -958,11 +1003,11 @@ async def test_six_resident_room_hard_cap_4_hops_via_orchestrator(tmp_path: Path
             )
         )
         done_default = [e for e in events_default if e.get("type") == "character_done"]
-        assert [e["character_id"] for e in done_default] == ["char_r1", "char_r2", "char_r3", "char_r4", "char_r5"]
-        assert len({e["character_id"] for e in done_default}) == 5
-        assert air.get_bot_chain_count("room:home_living") == 4
+        assert [e["character_id"] for e in done_default] == ["char_r1", "char_r2", "char_r3"]
+        assert len({e["character_id"] for e in done_default}) == 3
+        assert air.get_bot_chain_count("room:home_living") == 2
 
-        # 2. Explicit air_max_bot_chain=99 -> still hard-clamped at 4 hops (char_r6 blocked)
+        # 2. Explicit air_max_bot_chain=99 -> hard-clamped at 4 hops (5 replies, char_r6 blocked)
         await db.set_config("air_max_bot_chain", 99)
         events_99 = await _collect_events(
             orchestrator.send_turn(
@@ -1368,7 +1413,13 @@ async def test_structured_info_logs_air_decision_and_air_followup(
             assert "room_key=room:direct_log" in direct_dec_logs[0]
             assert "level=level1_at_mention" in direct_dec_logs[0]
             assert len(direct_fu_logs) == 2
-            assert f"hop=0 prev_speaker={CHAR_LINXI} next_speaker={CHAR_BAITAO} reason=peer_mentioned queue_remaining=1" in direct_fu_logs[0]
-            assert f"hop=1 prev_speaker={CHAR_BAITAO} next_speaker={CHAR_XINGYE} reason=peer_mentioned queue_remaining=0" in direct_fu_logs[1]
+            assert f"hop=0 prev_speaker={CHAR_LINXI} next_speaker={CHAR_BAITAO}" in direct_fu_logs[0]
+            assert "style=answer" in direct_fu_logs[0]
+            assert "reason=peer_mentioned" in direct_fu_logs[0]
+            assert "queue_remaining=1" in direct_fu_logs[0]
+            assert f"hop=1 prev_speaker={CHAR_BAITAO} next_speaker={CHAR_XINGYE}" in direct_fu_logs[1]
+            assert "style=answer" in direct_fu_logs[1]
+            assert "reason=peer_mentioned" in direct_fu_logs[1]
+            assert "queue_remaining=0" in direct_fu_logs[1]
     finally:
         await _close_env(env)

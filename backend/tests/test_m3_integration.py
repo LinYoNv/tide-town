@@ -264,6 +264,8 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
     async with _running_m3_app(tmp_path, monkeypatch) as (_app, container, client, headers):
         await _seed_two_characters(client, headers, room_a="home_living", room_b="home_living")
         await container.db.set_config("multi_char_reply_mode", "serial")
+        await container.db.set_config("air_followup_mode", "rule")
+        await container.db.set_config("air_allow_banter", False)
 
         main_calls: list[dict[str, Any]] = []
         air_judge_calls: list[dict[str, Any]] = []
@@ -460,6 +462,8 @@ async def test_m3_03_max_bot_chain_cap_and_silent_swallow(
     async with _running_m3_app(tmp_path, monkeypatch) as (_app, container, client, headers):
         await _seed_two_characters(client, headers, room_a="home_living", room_b="home_living")
         await container.db.set_config("air_max_bot_chain", 1)
+        await container.db.set_config("air_followup_mode", "rule")
+        await container.db.set_config("air_allow_banter", False)
 
         main_calls: list[dict[str, Any]] = []
         reply_queue: list[str] = [

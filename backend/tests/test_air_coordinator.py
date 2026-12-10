@@ -36,6 +36,7 @@ except ImportError:  # pragma: no cover - allows non-HTTP suite execution withou
 
 from app.chat.air_coordinator import (
     DEFAULT_JUDGE_MAX_TOKENS,
+    DEFAULT_MAX_BOT_CHAIN,
     MAX_BOT_CHAIN_HARD_LIMIT,
     AirCoordinator,
     AirDecision,
@@ -273,13 +274,16 @@ def test_pure_helpers_silent_clamp_and_json_parser() -> None:
     assert is_silent_reply("我不会[SILENT]的") is False
     assert is_silent_reply("[silent]") is False
 
-    # Hard clamp max_bot_chain into [0, 4] (aligned with MAX_BOT_CHAIN_HARD_LIMIT = 4)
+    # Hard clamp max_bot_chain into [0, 4] (aligned with DEFAULT_MAX_BOT_CHAIN = 2, HARD_LIMIT = 4)
+    assert DEFAULT_MAX_BOT_CHAIN == 2
     assert MAX_BOT_CHAIN_HARD_LIMIT == 4
     assert DEFAULT_JUDGE_MAX_TOKENS == 220
-    assert clamp_max_bot_chain(None) == 1
+    assert clamp_max_bot_chain(None) == 2
+    assert clamp_max_bot_chain(True) == 2  # bools fall back to default
     assert clamp_max_bot_chain(-10) == 0
     assert clamp_max_bot_chain(0) == 0
     assert clamp_max_bot_chain(1) == 1
+    assert clamp_max_bot_chain(2) == 2
     assert clamp_max_bot_chain(3) == 3
     assert clamp_max_bot_chain(4) == 4
     assert clamp_max_bot_chain(99) == 4
@@ -468,6 +472,8 @@ async def test_m3_01_sequential_execution_second_speaker_sees_first_reply(tmp_pa
             generate_for_char=generate_for_char,
             channel="in_person",
             room_id="home_living",
+            allow_banter=False,
+            followup_mode="rule",
         )
 
         assert result.decision.level == "level3_alias_mention"
@@ -1005,6 +1011,7 @@ async def test_m3_03_followup_chain_cap_1_and_human_reset(tmp_path: Path) -> Non
             present_characters=present,
             generate_for_char=gen,
             max_bot_chain=1,
+            followup_mode="rule",
         )
 
         # A speaks initially -> mentions B -> B follows up -> B mentions A -> FORCIBLY STOPPED!
@@ -1021,6 +1028,7 @@ async def test_m3_03_followup_chain_cap_1_and_human_reset(tmp_path: Path) -> Non
             present_characters=present,
             generate_for_char=gen,
             max_bot_chain=1,
+            followup_mode="rule",
         )
         assert call_order == [("char_a", False), ("char_b", True)]
         assert res2.bot_chain_count == 1
@@ -1052,6 +1060,7 @@ async def test_m3_03_silent_reply_swallows_bubble_and_stops_chain(tmp_path: Path
             generate_for_char=gen,
             max_bot_chain=3,
             persist_if_missing=True,
+            followup_mode="rule",
         )
 
         assert calls == [("char_a", False), ("char_b", True)]
@@ -1126,6 +1135,7 @@ async def test_m3_03_max_bot_chain_99_hard_clamped_to_4_and_2char_no_ping_pong(t
             generate_for_char=relay_gen,
             max_bot_chain=99,
             persist_if_missing=True,
+            followup_mode="rule",
         )
 
         assert res.bot_chain_count == 4
@@ -1154,6 +1164,7 @@ async def test_m3_03_max_bot_chain_99_hard_clamped_to_4_and_2char_no_ping_pong(t
 
         # Config-driven air_max_bot_chain=99 in system_config is also hard-clamped to 4!
         await db.set_config("air_max_bot_chain", 99)
+        await db.set_config("air_followup_mode", "rule")
         calls.clear()
         res_cfg = await coord.run_multi_character_turn(
             room_key=room_key,
@@ -1168,8 +1179,8 @@ async def test_m3_03_max_bot_chain_99_hard_clamped_to_4_and_2char_no_ping_pong(t
         assert res_cfg.spoken_character_ids == ["char_a", "char_b", "char_c", "char_d", "char_e"]
         assert len(set(res_cfg.spoken_character_ids)) == 5
 
-        # 2. 2-character room anti-ping-pong: even with max_bot_chain=99 (explicit & config),
-        #    A->B->A ping-pong is strictly forbidden (at most 1 followup, 2 replies, 1 turn per speaker).
+        # 2A. 2-character room with air_allow_banter=False: even with max_bot_chain=99 (explicit & config),
+        #     strictly 1 turn per speaker (A->B stops immediately, never bounces back to A).
         present_2 = ["char_a", "char_b"]
         calls_2: list[tuple[str, bool]] = []
 
@@ -1177,34 +1188,97 @@ async def test_m3_03_max_bot_chain_99_hard_clamped_to_4_and_2char_no_ping_pong(t
             calls_2.append((char_id, is_followup))
             return "角色B接球！" if char_id == "char_a" else "角色A接球！"
 
-        res_2 = await coord.run_multi_character_turn(
+        await db.set_config("air_allow_banter", False)
+        res_2_no_banter = await coord.run_multi_character_turn(
             room_key="room:two_char_guard",
-            user_message="@角色A 开始两人接龙",
+            user_message="@角色A 关闭回嘴测试",
             present_characters=present_2,
             generate_for_char=ping_pong_gen,
             max_bot_chain=99,
             persist_if_missing=True,
+            allow_banter=False,
+            followup_mode="rule",
         )
-        assert res_2.bot_chain_count == 1
+        assert res_2_no_banter.bot_chain_count == 1
         assert calls_2 == [("char_a", False), ("char_b", True)]
-        assert len(res_2.visible_replies) == 2
-        assert res_2.spoken_character_ids == ["char_a", "char_b"]
-        assert len(set(res_2.spoken_character_ids)) == 2
+        assert len(res_2_no_banter.visible_replies) == 2
+        assert res_2_no_banter.spoken_character_ids == ["char_a", "char_b"]
 
         calls_2.clear()
-        res_2_cfg = await coord.run_multi_character_turn(
+        res_2_no_banter_cfg = await coord.run_multi_character_turn(
             room_key="room:two_char_guard",
-            user_message="@角色A 配置99也不允许乒乓",
+            user_message="@角色A 配置关闭回嘴也不允许回嘴",
             present_characters=present_2,
             generate_for_char=ping_pong_gen,
             max_bot_chain=None,
             persist_if_missing=True,
         )
-        assert res_2_cfg.bot_chain_count == 1
+        assert res_2_no_banter_cfg.bot_chain_count == 1
         assert calls_2 == [("char_a", False), ("char_b", True)]
-        assert len(res_2_cfg.visible_replies) == 2
-        assert res_2_cfg.spoken_character_ids == ["char_a", "char_b"]
-        assert len(set(res_2_cfg.spoken_character_ids)) == 2
+        assert len(res_2_no_banter_cfg.visible_replies) == 2
+        assert res_2_no_banter_cfg.spoken_character_ids == ["char_a", "char_b"]
+
+        # 2B. 2-character room with air_allow_banter=True: allows A->B->A banter, strictly caps
+        #     each speaker at 2 turns (per_char_cap=2), and NEVER allows consecutive A->A!
+        await db.set_config("air_allow_banter", True)
+        calls_2.clear()
+        res_2_banter_2 = await coord.run_multi_character_turn(
+            room_key="room:two_char_banter",
+            user_message="@角色A 开启回嘴测试2跳",
+            present_characters=present_2,
+            generate_for_char=ping_pong_gen,
+            max_bot_chain=2,
+            persist_if_missing=True,
+            allow_banter=True,
+            followup_mode="rule",
+        )
+        assert res_2_banter_2.bot_chain_count == 2
+        assert calls_2 == [("char_a", False), ("char_b", True), ("char_a", True)]
+        assert res_2_banter_2.spoken_character_ids == ["char_a", "char_b", "char_a"]
+
+        calls_2.clear()
+        res_2_banter_cap = await coord.run_multi_character_turn(
+            room_key="room:two_char_banter",
+            user_message="@角色A 开启回嘴满上限封顶2次",
+            present_characters=present_2,
+            generate_for_char=ping_pong_gen,
+            max_bot_chain=99,
+            persist_if_missing=True,
+            allow_banter=True,
+            followup_mode="rule",
+        )
+        assert res_2_banter_cap.bot_chain_count == 3
+        assert calls_2 == [("char_a", False), ("char_b", True), ("char_a", True), ("char_b", True)]
+        assert res_2_banter_cap.spoken_character_ids == ["char_a", "char_b", "char_a", "char_b"]
+        assert res_2_banter_cap.spoken_character_ids.count("char_a") == 2
+        assert res_2_banter_cap.spoken_character_ids.count("char_b") == 2
+        assert all(
+            a != b
+            for a, b in zip(
+                res_2_banter_cap.spoken_character_ids,
+                res_2_banter_cap.spoken_character_ids[1:],
+            )
+        )
+
+        # Negative check: self-mention NEVER causes A->A consecutive turns even with allow_banter=True
+        calls_self: list[str] = []
+
+        async def self_mention_gen(char_id: str, is_followup: bool = False) -> str:
+            calls_self.append(char_id)
+            return "角色A自己说一句，角色A不喊别人。"
+
+        res_no_consec = await coord.run_multi_character_turn(
+            room_key="room:two_char_no_consec",
+            user_message="@角色A 禁连发测试",
+            present_characters=present_2,
+            generate_for_char=self_mention_gen,
+            max_bot_chain=4,
+            persist_if_missing=True,
+            allow_banter=True,
+            followup_mode="rule",
+        )
+        assert calls_self == ["char_a"]
+        assert res_no_consec.bot_chain_count == 0
     finally:
         await db.close()
 
@@ -1238,6 +1312,8 @@ async def test_m3_03_initial_followup_flag_and_self_mention_safety(tmp_path: Pat
             present_characters=["char_a", "char_b"],
             generate_for_char=gen,
             max_bot_chain=3,
+            allow_banter=False,
+            followup_mode="rule",
         )
         assert calls == [("char_a", False), ("char_b", True)]
         assert res.bot_chain_count == 1

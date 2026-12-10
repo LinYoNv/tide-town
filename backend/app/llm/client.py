@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import uuid
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlsplit
@@ -29,7 +30,7 @@ _DATA_URI_EXTRACT_RE = re.compile(
     r"^data:(?P<mime>[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+)(?:;[^,]*)?;base64,(?P<b64>.*)$",
     re.DOTALL,
 )
-_INTERNAL_PARAM_KEYS = frozenset({"timeout_s", "connect_timeout_s", "stream"})
+_INTERNAL_PARAM_KEYS = frozenset({"timeout_s", "connect_timeout_s", "stream", "disable_thinking"})
 _OPEN_THOUGHT_TAGS: tuple[tuple[str, str], ...] = (
     ("<thought>", "</thought>"),
     ("<think>", "</think>"),
@@ -550,6 +551,7 @@ class LLMClient:
         self.settings = settings
         self._http_client = http_client
         self._owns_http_client = bool(owns_http_client)
+        self._thinking_param_unsupported: set[tuple[str, str, str, str]] = set()
 
     async def aclose(self) -> None:
         """Close an owned HTTP client if present; externally shared clients stay managed by caller."""
@@ -649,7 +651,76 @@ class LLMClient:
             provider_key_name=resolved_key.provider_key_name,
         )
 
-    def _build_request(
+    @staticmethod
+    def _thinking_cache_key(provider: dict[str, Any], model_id: str) -> tuple[str, str, str, str]:
+        return (
+            str(provider.get("id") or ""),
+            str(provider.get("protocol") or ""),
+            str(provider.get("base_url") or "").strip().rstrip("/"),
+            str(model_id),
+        )
+
+    @staticmethod
+    def _apply_disable_thinking(protocol: str, body: dict[str, Any]) -> bool:
+        """Inject protocol-native disable-thinking param if not already explicitly set.
+
+        Returns True iff this call auto-injected a parameter into ``body``.
+        """
+        if protocol == "openai_responses":
+            if "reasoning" not in body:
+                body["reasoning"] = {"effort": "none"}
+                return True
+            return False
+
+        if protocol == "openai_chat":
+            if "reasoning_effort" not in body and "thinking" not in body:
+                body["reasoning_effort"] = "none"
+                return True
+            return False
+
+        if protocol == "gemini_native":
+            camel_cfg = body.get("generationConfig")
+            snake_cfg = body.get("generation_config")
+            for cfg in (camel_cfg, snake_cfg):
+                if isinstance(cfg, dict) and ("thinkingConfig" in cfg or "thinking_config" in cfg):
+                    return False
+            if isinstance(camel_cfg, dict):
+                body["generationConfig"] = {**camel_cfg, "thinkingConfig": {"thinkingBudget": 0}}
+                return True
+            if camel_cfg is None and isinstance(snake_cfg, dict):
+                body["generation_config"] = {**snake_cfg, "thinking_config": {"thinking_budget": 0}}
+                return True
+            if camel_cfg is None and snake_cfg is None:
+                body["generationConfig"] = {"thinkingConfig": {"thinkingBudget": 0}}
+                return True
+            return False
+
+        return False
+
+    @staticmethod
+    def _strip_auto_disable_thinking(protocol: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Return a shallow-copied request body with the auto-injected disable-thinking field stripped."""
+        cleaned = dict(body)
+        if protocol == "openai_responses":
+            cleaned.pop("reasoning", None)
+        elif protocol == "openai_chat":
+            cleaned.pop("reasoning_effort", None)
+        elif protocol == "gemini_native":
+            for cfg_key, thinking_key in (
+                ("generationConfig", "thinkingConfig"),
+                ("generation_config", "thinking_config"),
+            ):
+                gen_cfg = cleaned.get(cfg_key)
+                if isinstance(gen_cfg, dict) and thinking_key in gen_cfg:
+                    new_gen_cfg = dict(gen_cfg)
+                    new_gen_cfg.pop(thinking_key, None)
+                    if new_gen_cfg:
+                        cleaned[cfg_key] = new_gen_cfg
+                    else:
+                        cleaned.pop(cfg_key, None)
+        return cleaned
+
+    def _build_request_with_meta(
         self,
         *,
         provider: dict[str, Any],
@@ -658,7 +729,8 @@ class LLMClient:
         messages: list[dict[str, Any]],
         params: dict[str, Any],
         stream: bool = True,
-    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        disable_thinking: bool | None = None,
+    ) -> tuple[str, dict[str, str], dict[str, Any], bool]:
         protocol = provider["protocol"]
         base_url = str(provider["base_url"]).rstrip("/")
         api_key = provider.get("api_key")
@@ -683,9 +755,7 @@ class LLMClient:
                 if k in _INTERNAL_PARAM_KEYS or v is None:
                     continue
                 body[k] = v
-            return url, headers, body
-
-        if protocol == "openai_responses":
+        elif protocol == "openai_responses":
             url = f"{base_url}/responses"
             if api_key and not any(k.lower() == "authorization" for k in headers):
                 headers["Authorization"] = f"Bearer {api_key}"
@@ -703,9 +773,7 @@ class LLMClient:
                     body["max_output_tokens"] = v
                 else:
                     body[k] = v
-            return url, headers, body
-
-        if protocol == "gemini_native":
+        elif protocol == "gemini_native":
             clean_model = model_id[len("models/") :] if model_id.startswith("models/") else model_id
             action = "streamGenerateContent?alt=sse" if stream else "generateContent"
             url = f"{base_url}/models/{clean_model}:{action}"
@@ -728,20 +796,54 @@ class LLMClient:
                     gen_cfg["maxOutputTokens"] = v
                 elif k == "stop":
                     gen_cfg["stopSequences"] = v if isinstance(v, list) else [v]
-                elif k == "generationConfig" and isinstance(v, dict):
+                elif k in ("generationConfig", "generation_config") and isinstance(v, dict):
                     gen_cfg.update(v)
                 else:
                     body[k] = v
             if gen_cfg:
                 body["generationConfig"] = gen_cfg
-            return url, headers, body
+        else:
+            raise AppError(
+                "ERR_UNSUPPORTED_PROTOCOL",
+                f"不支持的供应商协议: {protocol}",
+                status_code=400,
+                detail={"protocol": protocol},
+            )
 
-        raise AppError(
-            "ERR_UNSUPPORTED_PROTOCOL",
-            f"不支持的供应商协议: {protocol}",
-            status_code=400,
-            detail={"protocol": protocol},
+        injected_disable_thinking = False
+        effective_disable_thinking = (
+            bool(params.get("disable_thinking", False))
+            if disable_thinking is None
+            else bool(disable_thinking)
         )
+        if effective_disable_thinking:
+            cache_key = self._thinking_cache_key(provider, model_id)
+            if cache_key not in self._thinking_param_unsupported:
+                injected_disable_thinking = self._apply_disable_thinking(protocol, body)
+
+        return url, headers, body, injected_disable_thinking
+
+    def _build_request(
+        self,
+        *,
+        provider: dict[str, Any],
+        model_id: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any],
+        stream: bool = True,
+        disable_thinking: bool | None = None,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        url, headers, body, _ = self._build_request_with_meta(
+            provider=provider,
+            model_id=model_id,
+            system_prompt=system_prompt,
+            messages=messages,
+            params=params,
+            stream=stream,
+            disable_thinking=disable_thinking,
+        )
+        return url, headers, body
 
     def _extract_sse_events(
         self,
@@ -856,6 +958,7 @@ class LLMClient:
         character_id: str | None = None,
         params: dict[str, Any] | None = None,
         cancel_event: asyncio.Event | None = None,
+        disable_thinking: bool | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
         resolved_route = await self.resolve_route(purpose)
         provider, model_id, route_params = resolved_route
@@ -867,13 +970,14 @@ class LLMClient:
         timeout_s = float(merged_params.get("timeout_s", 120.0))
         connect_timeout_s = float(merged_params.get("connect_timeout_s", 15.0))
 
-        url, headers, body = self._build_request(
+        url, headers, body, injected_disable_thinking = self._build_request_with_meta(
             provider=provider,
             model_id=model_id,
             system_prompt=system_prompt,
             messages=messages,
             params=merged_params,
             stream=stream_flag,
+            disable_thinking=disable_thinking,
         )
 
         # Last-moment immutable wire snapshot before HTTP dispatch
@@ -914,12 +1018,16 @@ class LLMClient:
         inline_splitter = _InlineThoughtSplitter()
         thought_filter = _ThoughtStreamFilter(enabled=filter_english_cot)
         trace_recorded = False
+        retries_done = 0
+        thinking_fallback_used = False
 
         async def _record(status: str, meta: dict[str, Any]) -> None:
             nonlocal trace_recorded
             if trace_recorded:
                 return
             trace_recorded = True
+            if thinking_fallback_used and "thinking_param_fallback" not in meta:
+                meta = {**meta, "thinking_param_fallback": True}
             await self.wire_inspector.record_trace(
                 trace_id=trace_id,
                 purpose=purpose,
@@ -939,12 +1047,93 @@ class LLMClient:
             owned_client = httpx.AsyncClient(timeout=req_timeout)
             client = owned_client
 
+        attempt_body = body
+        attempt_injected = injected_disable_thinking
+        pending_thinking_cache_key: tuple[str, str, str, str] | None = None
+
         try:
-            async with client.stream(
-                "POST", url, headers=headers, json=body, timeout=req_timeout
-            ) as response:
+            async with AsyncExitStack() as stack:
+                response: httpx.Response | None = None
+                while True:
+                    wire_request = {
+                        "url": redact_url_secrets(url),
+                        "method": "POST",
+                        "headers": redact_headers(headers),
+                        "body": attempt_body,
+                    }
+                    attempt_stack = AsyncExitStack()
+                    resp = await attempt_stack.enter_async_context(
+                        client.stream(
+                            "POST", url, headers=headers, json=attempt_body, timeout=req_timeout
+                        )
+                    )
+                    if resp.status_code in (400, 422) and attempt_injected:
+                        try:
+                            raw_err = await resp.aread()
+                        finally:
+                            await attempt_stack.aclose()
+                        err_body = IncrementalUTF8Decoder().decode(raw_err, final=True)
+                        pending_thinking_cache_key = self._thinking_cache_key(provider, model_id)
+                        logger.info(
+                            "Upstream returned HTTP %d with auto-injected disable_thinking param "
+                            "(provider=%s, protocol=%s, model=%s, purpose=%s); "
+                            "retrying once without it before caching unsupported. body=%s",
+                            resp.status_code,
+                            provider_id,
+                            protocol,
+                            model_id,
+                            purpose,
+                            err_body[:200],
+                        )
+                        attempt_body = self._strip_auto_disable_thinking(protocol, attempt_body)
+                        attempt_injected = False
+                        retries_done = 1
+                        thinking_fallback_used = True
+                        if cancel_event is not None and cancel_event.is_set():
+                            latency_ms = int((time.monotonic() - start_mono) * 1000)
+                            await _record(
+                                "aborted",
+                                {
+                                    "status_code": resp.status_code,
+                                    "latency_ms": latency_ms,
+                                    "aborted": True,
+                                    "retries": retries_done,
+                                },
+                            )
+                            raise asyncio.CancelledError(
+                                "LLM call cancelled before disable_thinking fallback retry"
+                            )
+                        continue
+
+                    stack.push_async_callback(attempt_stack.aclose)
+                    response = resp
+                    break
+
+                assert response is not None
                 elapsed_s = time.monotonic() - start_mono
                 status_code = response.status_code
+
+                if pending_thinking_cache_key is not None:
+                    if status_code == 200:
+                        self._thinking_param_unsupported.add(pending_thinking_cache_key)
+                        logger.info(
+                            "Cached unsupported disable_thinking route after retry succeeded "
+                            "(provider=%s, protocol=%s, model=%s, purpose=%s)",
+                            provider_id,
+                            protocol,
+                            model_id,
+                            purpose,
+                        )
+                    else:
+                        logger.info(
+                            "Skipped caching unsupported disable_thinking route because retry returned HTTP %d "
+                            "(provider=%s, protocol=%s, model=%s, purpose=%s)",
+                            status_code,
+                            provider_id,
+                            protocol,
+                            model_id,
+                            purpose,
+                        )
 
                 if status_code != 200:
                     raw_err = await response.aread()
@@ -959,7 +1148,7 @@ class LLMClient:
                             {
                                 "status_code": 429,
                                 "latency_ms": latency_ms,
-                                "retries": 0,
+                                "retries": retries_done,
                                 "is_bare_429": bare,
                                 "error": err_body[:1000],
                             },
@@ -980,7 +1169,7 @@ class LLMClient:
                         {
                             "status_code": status_code,
                             "latency_ms": latency_ms,
-                            "retries": 0,
+                            "retries": retries_done,
                             "error": err_body[:1000],
                         },
                     )
@@ -1202,7 +1391,7 @@ class LLMClient:
                         {
                             "status_code": 200,
                             "latency_ms": latency_ms,
-                            "retries": 0,
+                            "retries": retries_done,
                             "pseudo_success_error": stream_error,
                         },
                     )
@@ -1221,7 +1410,7 @@ class LLMClient:
                         {
                             "status_code": 200,
                             "latency_ms": latency_ms,
-                            "retries": 0,
+                            "retries": retries_done,
                             "pseudo_success_error": pseudo_reason,
                             "raw_content_preview": full_content[:500],
                         },
@@ -1256,7 +1445,7 @@ class LLMClient:
                     {
                         "status_code": 200,
                         "latency_ms": latency_ms,
-                        "retries": 0,
+                        "retries": retries_done,
                         "usage": usage,
                         "content_chars": len(full_content),
                         "thought_chars": len(display_thought),
@@ -1290,7 +1479,7 @@ class LLMClient:
                 "error",
                 {
                     "latency_ms": latency_ms,
-                    "retries": 0,
+                    "retries": retries_done,
                     "error": f"{type(exc).__name__}: {exc}",
                 },
             )
@@ -1314,6 +1503,7 @@ class LLMClient:
         character_id: str | None = None,
         params: dict[str, Any] | None = None,
         cancel_event: asyncio.Event | None = None,
+        disable_thinking: bool | None = None,
     ) -> LLMResult:
         final_result: LLMResult | None = None
         async for chunk in self.stream_chat(
@@ -1324,6 +1514,7 @@ class LLMClient:
             character_id=character_id,
             params=params,
             cancel_event=cancel_event,
+            disable_thinking=disable_thinking,
         ):
             if chunk.kind == "done" and chunk.result is not None:
                 final_result = chunk.result

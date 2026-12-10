@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
 from app.chat.timeline_service import (
@@ -420,6 +420,7 @@ class PromptComposer:
         current_user_message: dict[str, Any] | None = None,
         now_utc: datetime | None = None,
         voice_directive: str | dict[str, Any] | None = None,
+        group_members: Sequence[str | dict[str, Any]] | None = None,
     ) -> ComposedPrompt:
         char_row = await self.db.fetchone(
             "SELECT * FROM characters WHERE id = ?",
@@ -817,6 +818,8 @@ class PromptComposer:
                         latest_user_text=latest_user_text,
                         last_history_dt=last_history_dt,
                         effective_now_utc=effective_now_utc,
+                        room_key=effective_room_key or None,
+                        group_members=group_members,
                     )
                     if on_demand_tl:
                         on_demand_timeline_text = on_demand_tl
@@ -1327,6 +1330,91 @@ class PromptComposer:
             return ""
         return "未读同伴动态：\n" + "\n".join(lines)
 
+    async def _load_phone_group_peers(
+        self,
+        *,
+        character_id: str,
+        group_members: Sequence[str | dict[str, Any]] | None = None,
+    ) -> list[dict[str, str]]:
+        """Load other group members (id, name, sleep_state) for phone:group <live_state>."""
+        if group_members is not None:
+            ordered_ids: list[str] = []
+            seen: set[str] = set()
+            provided_meta: dict[str, dict[str, str]] = {}
+            for item in group_members:
+                if isinstance(item, dict):
+                    cid = str(item.get("id") or item.get("character_id") or "").strip()
+                    if not cid or cid == character_id or cid in seen:
+                        continue
+                    seen.add(cid)
+                    ordered_ids.append(cid)
+                    provided_meta[cid] = {
+                        "name": str(item.get("name") or "").strip(),
+                        "sleep_state": str(item.get("sleep_state") or "").strip(),
+                    }
+                else:
+                    cid = str(item or "").strip()
+                    if not cid or cid == character_id or cid in seen:
+                        continue
+                    seen.add(cid)
+                    ordered_ids.append(cid)
+
+            if not ordered_ids:
+                return []
+
+            placeholders = ",".join("?" for _ in ordered_ids)
+            rows = await self.db.fetchall(
+                f"""
+                SELECT c.id, c.name, COALESCE(cs.sleep_state, 'awake') AS sleep_state
+                FROM characters c
+                LEFT JOIN character_states cs ON cs.character_id = c.id
+                WHERE c.id IN ({placeholders}) AND c.enabled = 1
+                ORDER BY c.sort_order ASC, c.id ASC
+                """,
+                ordered_ids,
+            )
+            by_id = {str(r["id"]): r for r in rows}
+            peers: list[dict[str, str]] = []
+            for r in rows:
+                cid = str(r["id"])
+                meta = provided_meta.get(cid, {})
+                peers.append(
+                    {
+                        "id": cid,
+                        "name": meta.get("name") or str(r["name"] or cid),
+                        "sleep_state": meta.get("sleep_state") or str(r["sleep_state"] or "awake").strip(),
+                    }
+                )
+            for cid in ordered_ids:
+                if cid not in by_id and cid in provided_meta and provided_meta[cid].get("name"):
+                    peers.append(
+                        {
+                            "id": cid,
+                            "name": provided_meta[cid]["name"],
+                            "sleep_state": provided_meta[cid].get("sleep_state") or "awake",
+                        }
+                    )
+            return peers
+
+        rows = await self.db.fetchall(
+            """
+            SELECT c.id, c.name, COALESCE(cs.sleep_state, 'awake') AS sleep_state
+            FROM characters c
+            LEFT JOIN character_states cs ON cs.character_id = c.id
+            WHERE c.enabled = 1 AND c.id != ?
+            ORDER BY c.sort_order ASC, c.id ASC
+            """,
+            (character_id,),
+        )
+        return [
+            {
+                "id": str(r["id"]),
+                "name": str(r["name"] or r["id"]),
+                "sleep_state": str(r["sleep_state"] or "awake").strip(),
+            }
+            for r in rows
+        ]
+
     async def _render_live_state_body(
         self,
         *,
@@ -1344,6 +1432,8 @@ class PromptComposer:
         latest_user_text: str = "",
         last_history_dt: datetime | None = None,
         effective_now_utc: datetime | None = None,
+        room_key: str | None = None,
+        group_members: Sequence[str | dict[str, Any]] | None = None,
     ) -> tuple[str, str]:
         resolved_now_utc = effective_now_utc or now_utc or datetime.now(timezone.utc)
         current_dt = resolved_now_utc.astimezone(local_tz)
@@ -1448,6 +1538,53 @@ class PromptComposer:
                 lines.append(f"你所在地点环境：{char_loc['place_description']}")
             if char_loc and char_loc["room_description"]:
                 lines.append(f"你所在房间环境：{char_loc['room_description']}")
+
+            normalized_rk = str(room_key or "").strip()
+            has_other_group_members = bool(
+                group_members
+                and any(
+                    (
+                        str(m.get("id") or m.get("character_id") or "").strip()
+                        if isinstance(m, dict)
+                        else str(m or "").strip()
+                    )
+                    not in ("", character_id)
+                    for m in group_members
+                )
+            )
+            if normalized_rk.startswith("phone:dm:"):
+                if has_other_group_members:
+                    logger.warning(
+                        "Ignored group_members passed to phone DM room_key=%s for character=%s",
+                        normalized_rk,
+                        character_id,
+                    )
+            elif normalized_rk == "phone:group" or has_other_group_members:
+                group_peers = await self._load_phone_group_peers(
+                    character_id=character_id,
+                    group_members=group_members,
+                )
+                if group_peers:
+                    peer_entries: list[str] = []
+                    has_asleep_peer = False
+                    for peer in group_peers:
+                        peer_sleep = peer["sleep_state"]
+                        if peer_sleep == "asleep":
+                            has_asleep_peer = True
+                            peer_entries.append(f"{peer['name']}（正在熟睡）")
+                        elif peer_sleep == "drowsy":
+                            peer_entries.append(f"{peer['name']}（在线·迷糊犯困）")
+                        else:
+                            peer_entries.append(f"{peer['name']}（在线）")
+                    peer_desc = "、".join(peer_entries)
+                    if has_asleep_peer:
+                        lines.append(
+                            f"当前群聊成员：除你和{user_name}外，还有 {peer_desc}（熟睡中的同伴暂未看手机）。"
+                        )
+                    else:
+                        lines.append(f"当前群聊成员：除你和{user_name}外，还有 {peer_desc}。")
+                else:
+                    lines.append(f"当前群聊成员：只有你和{user_name}。")
 
         on_demand_timeline = ""
         if self.calendar_service is not None:

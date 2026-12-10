@@ -55,6 +55,9 @@ PUBLIC_CONFIG_KEYS: tuple[str, ...] = (
     "trace_max_bytes",
     "sleep_gate_enabled",
     "multi_char_reply_mode",
+    "air_max_bot_chain",
+    "air_allow_banter",
+    "air_followup_mode",
     "important_dates",
     "holiday_overrides",
 )
@@ -82,6 +85,7 @@ _INT_LIMITS: dict[str, tuple[int, int]] = {
     "phone_debounce_ms": (200, 10_000),
     "trace_max_rows": (10, 5_000),
     "trace_max_bytes": (1 * 1024 * 1024, 500 * 1024 * 1024),
+    "air_max_bot_chain": (0, 4),
 }
 
 _BOOL_KEYS = frozenset(
@@ -89,6 +93,7 @@ _BOOL_KEYS = frozenset(
         "phone_debounce_enabled",
         "aether_filter_english_cot",
         "sleep_gate_enabled",
+        "air_allow_banter",
     }
 )
 _USER_PERSONA_ALLOWED_UPDATE_KEYS = frozenset({"name", "description", "appearance_tags"})
@@ -652,6 +657,16 @@ async def _validate_config_entry(db: Database, key: str, value: Any) -> Any:
                 "multi_char_reply_mode 必须为 'parallel' 或 'serial'",
                 status_code=400,
                 detail={"key": key, "allowed": ["parallel", "serial"]},
+            )
+        return value
+
+    if key == "air_followup_mode":
+        if not isinstance(value, str) or value not in ("judge", "rule"):
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                "air_followup_mode 必须为 'judge' 或 'rule'",
+                status_code=400,
+                detail={"key": key, "allowed": ["judge", "rule"]},
             )
         return value
 

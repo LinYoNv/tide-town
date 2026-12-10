@@ -70,6 +70,8 @@ export interface UserRefImageDeleteResponse {
 
 export type MultiCharReplyMode = 'parallel' | 'serial';
 
+export type AirFollowupMode = 'judge' | 'rule';
+
 export interface ImportantDateItem {
   id?: string;
   title: string;
@@ -101,11 +103,16 @@ export interface SystemConfig {
   aether_filter_english_cot: boolean;
   sleep_gate_enabled?: boolean;
   multi_char_reply_mode?: MultiCharReplyMode;
+  air_max_bot_chain?: number;
+  air_allow_banter?: boolean;
+  air_followup_mode?: AirFollowupMode;
   important_dates?: ImportantDateItem[];
   holiday_overrides?: Record<string, HolidayOverrideValue>;
   trace_max_rows: number;
   trace_max_bytes: number;
 }
+
+export type SystemConfigPatch = Partial<SystemConfig>;
 
 export interface Room {
   id: string;
@@ -439,6 +446,7 @@ export interface TimelineMessage {
   // Client-side UI helpers
   _streaming?: boolean;
   _pending?: boolean;
+  _draft_id?: string;
 }
 
 export interface PromptSlot {
@@ -1099,6 +1107,7 @@ export interface BackgroundTickResult {
 }
 
 export interface ActiveChatDraft {
+  draft_id?: string;
   character_id: string;
   character_name?: string;
   content: string;
@@ -1107,6 +1116,7 @@ export interface ActiveChatDraft {
   status?: string;
   delta_seq?: number;
   is_followup?: boolean;
+  followup_style?: string;
 }
 
 export interface ActiveChatGenerationsResponse {

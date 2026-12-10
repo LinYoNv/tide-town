@@ -1402,11 +1402,13 @@ def test_t5_api_routes_subslots_split_merge_and_invite(
 
     from app.api import schedule as schedule_api
     from app.main import create_app
+    from app.world import schedule_service
 
     monkeypatch.setenv("RP_TOWN_DISABLE_SCHEDULER", "1")
     fixed_now = datetime(2026, 12, 10, 14, 22, tzinfo=TZ)
     target_date = "2026-12-10"
     monkeypatch.setattr(schedule_api, "get_local_now", lambda _tz=None: fixed_now)
+    monkeypatch.setattr(schedule_service, "get_local_now", lambda _tz=None: fixed_now)
 
     password = "ApiSubSlotsV6Pass!2026"
     settings = Settings(data_dir=tmp_path / "api_v6", admin_password=password)

@@ -6,7 +6,7 @@ import inspect
 import json
 import logging
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -301,6 +301,15 @@ async def _broadcast_ws(ws_hub: Any, event_type: str, payload: dict[str, Any]) -
         logger.warning("Schedule API failed to broadcast %s: %r", event_type, exc)
 
 
+async def _resolve_request_local_now(request: Request) -> datetime:
+    container = get_container(request)
+    tz_name = str(
+        await container.db.get_config("system_timezone", container.settings.system_timezone)
+        or "Asia/Shanghai"
+    )
+    return get_local_now(tz_name)
+
+
 @router.get("/schedules")
 async def get_schedules(
     request: Request,
@@ -310,15 +319,19 @@ async def get_schedules(
 ) -> dict[str, Any]:
     target_date = _validate_optional_date(date)
     svc = _get_schedule_service(request)
+    local_now = await _resolve_request_local_now(request)
 
     if character_id:
-        return await svc.get_schedule(character_id, local_date=target_date)
+        return await svc.get_schedule(character_id, local_date=target_date, now=local_now)
 
     container = get_container(request)
     chars = await container.db.fetchall(
         "SELECT id FROM characters WHERE enabled = 1 ORDER BY sort_order ASC, id ASC"
     )
-    schedules = [await svc.get_schedule(str(c["id"]), local_date=target_date) for c in chars]
+    schedules = [
+        await svc.get_schedule(str(c["id"]), local_date=target_date, now=local_now)
+        for c in chars
+    ]
     resolved_date = schedules[0]["local_date"] if schedules else target_date
     return {
         "local_date": resolved_date,
@@ -334,12 +347,14 @@ async def generate_schedules(
 ) -> dict[str, Any]:
     target_date = _validate_optional_date(body.date)
     svc = _get_schedule_service(request)
+    local_now = await _resolve_request_local_now(request)
 
     if body.character_id:
         return await svc.generate_daily_schedule(
             body.character_id,
             local_date=target_date,
             force_unlocked=body.force_unlocked,
+            now=local_now,
         )
 
     container = get_container(request)
@@ -351,6 +366,7 @@ async def generate_schedules(
             str(c["id"]),
             local_date=target_date,
             force_unlocked=body.force_unlocked,
+            now=local_now,
         )
         for c in chars
     ]
@@ -369,10 +385,11 @@ async def patch_schedule_slot(
     _session: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
     svc = _get_schedule_service(request)
+    local_now = await _resolve_request_local_now(request)
     patch_data = body.model_dump(exclude_unset=True)
     if "companion_with" in patch_data and patch_data["companion_with"] is not None:
         patch_data["companion_with"] = _normalize_companions(patch_data["companion_with"])
-    updated = await svc.patch_slot(slot_id, patch_data)
+    updated = await svc.patch_slot(slot_id, patch_data, now=local_now)
     return {"slot": updated}
 
 
@@ -405,6 +422,7 @@ async def split_schedule_hour(
             )
 
     svc = _get_schedule_service(request)
+    local_now = await _resolve_request_local_now(request)
     try:
         slots = await svc.split_hour(
             char_id,
@@ -414,6 +432,7 @@ async def split_schedule_hour(
             split_at_minute=body.split_at_minute,
             second_room_id=body.second_room_id,
             second_activity=body.second_activity,
+            now=local_now,
         )
     except AppError:
         raise
@@ -445,12 +464,14 @@ async def merge_schedule_hour(
 
     target_date = _validate_required_date(body.date)
     svc = _get_schedule_service(request)
+    local_now = await _resolve_request_local_now(request)
     try:
         slot = await svc.merge_hour(
             char_id,
             target_date,
             body.hour,
             keep_slot_id=body.keep_slot_id,
+            now=local_now,
         )
     except AppError:
         raise
@@ -1118,7 +1139,8 @@ async def get_character_schedule(
         raise AppError("ERR_INVALID_CHARACTER", "character_id 不能为空", status_code=400)
     target_date = _validate_optional_date(date)
     svc = _get_schedule_service(request)
-    return await svc.get_schedule(char_id, local_date=target_date)
+    local_now = await _resolve_request_local_now(request)
+    return await svc.get_schedule(char_id, local_date=target_date, now=local_now)
 
 
 @router.post("/schedules/tick")

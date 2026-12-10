@@ -46,7 +46,9 @@ import {
   Info,
 } from 'lucide-react';
 import { api, buildApiUrl } from '../lib/api';
+import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
 import type {
+  AirFollowupMode,
   ImportantDateItem,
   ModelPurpose,
   ModelRoute,
@@ -196,8 +198,18 @@ const UTILITY_SUBTASKS: Array<{
   desc: string;
   isTextUtility: boolean;
 }> = [
-  { purpose: 'air_judge_a', label: '读空气裁判 A', desc: '双角色在场时的发言抢答裁判', isTextUtility: true },
-  { purpose: 'air_judge_b', label: '读空气裁判 B', desc: '多轮轮流发言与插话协调裁判', isTextUtility: true },
+  {
+    purpose: 'air_judge_a',
+    label: '读空气裁判 A',
+    desc: '初始发言选人裁判（多角色未点名时判读谁先接话）',
+    isTextUtility: true,
+  },
+  {
+    purpose: 'air_judge_b',
+    label: '读空气裁判 B',
+    desc: '回复后接力与插话协调裁判（判读同伴是否回嘴/接梗或收麦）',
+    isTextUtility: true,
+  },
   { purpose: 'schedule_planner', label: '日程规划师', desc: 'M2 每日 24 小时作息生成', isTextUtility: true },
   { purpose: 'schedule_revisor', label: '日程动态改写', desc: 'M2 根据聊天约定实时修改日程', isTextUtility: true },
   { purpose: 'memory_summarizer', label: '长期记忆提炼', desc: 'M3 对话摘要与五层记忆归档', isTextUtility: true },
@@ -220,6 +232,25 @@ const ALL_PURPOSES: SettingsModelPurpose[] = [
   'utility_default',
   ...UTILITY_SUBTASKS.map((t) => t.purpose),
 ];
+
+const AIR_MAX_BOT_CHAIN_BASE_OPTIONS: ReadonlyArray<{
+  value: number;
+  label: string;
+  shortLabel: string;
+  hint: string;
+}> = [
+  { value: 0, label: '关闭 (0)', shortLabel: '关闭', hint: '不触发接力' },
+  { value: 1, label: '安静 (1 跳)', shortLabel: '安静 · 1 跳', hint: '最多再接 1 条' },
+  { value: 2, label: '自然 (2 跳 · 推荐)', shortLabel: '自然 · 2 跳', hint: '自然一来一回' },
+  { value: 3, label: '热闹 (3 跳)', shortLabel: '热闹 · 3 跳', hint: '多人热闹接梗' },
+];
+
+const AIR_MAX_BOT_CHAIN_EXTENDED_OPTION = {
+  value: 4,
+  label: '超热闹 (4 跳)',
+  shortLabel: '超热闹 · 4 跳',
+  hint: '服务端扩展上限',
+} as const;
 
 interface ProviderFormState {
   editingId: string | null;
@@ -1289,6 +1320,10 @@ export function ProvidersSettingsPage() {
   // --- TAB 2: PROFILE & SCENES ---
   const sleepGateToggleId = useId();
   const sleepGateDescId = useId();
+  const maxBotChainLabelId = useId();
+  const maxBotChainDescId = useId();
+  const allowBanterToggleId = useId();
+  const allowBanterDescId = useId();
   const userAppearanceTagsId = useId();
   const userAppearanceTagsHintId = useId();
   const newDateTitleId = useId();
@@ -1318,6 +1353,9 @@ export function ProvidersSettingsPage() {
   const [phoneDebounceMs, setPhoneDebounceMs] = useState(2000);
   const [sleepGateEnabled, setSleepGateEnabled] = useState(false);
   const [multiCharReplyMode, setMultiCharReplyMode] = useState<MultiCharReplyMode>('serial');
+  const [airMaxBotChain, setAirMaxBotChain] = useState<number>(2);
+  const [airAllowBanter, setAirAllowBanter] = useState<boolean>(true);
+  const [airFollowupMode, setAirFollowupMode] = useState<AirFollowupMode>('judge');
   const [savingProfile, setSavingProfile] = useState(false);
 
   // Town calendar important dates (solar / lunar)
@@ -1354,6 +1392,12 @@ export function ProvidersSettingsPage() {
     setMultiCharReplyMode(
       systemConfig.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial',
     );
+    const normalizedRelay = normalizeAirRelayConfig(
+      systemConfig as unknown as Record<string, unknown>,
+    );
+    setAirMaxBotChain(normalizedRelay.air_max_bot_chain);
+    setAirAllowBanter(normalizedRelay.air_allow_banter);
+    setAirFollowupMode(normalizedRelay.air_followup_mode);
     setImportantDates(
       Array.isArray(systemConfig.important_dates)
         ? systemConfig.important_dates.map((item) => ({ ...item }))
@@ -1439,6 +1483,30 @@ export function ProvidersSettingsPage() {
   const userRefImageSrc = userRefImageUrl ? buildApiUrl(userRefImageUrl) : null;
   const userRefBusy = uploadingUserRef || extractingUserTags || deletingUserRef;
   const profileFormBusy = savingProfile || userRefBusy;
+  const airMaxBotChainOptions = useMemo(
+    () =>
+      airMaxBotChain === 4
+        ? [...AIR_MAX_BOT_CHAIN_BASE_OPTIONS, AIR_MAX_BOT_CHAIN_EXTENDED_OPTION]
+        : AIR_MAX_BOT_CHAIN_BASE_OPTIONS,
+    [airMaxBotChain],
+  );
+  const activeAirMaxBotChainOption =
+    airMaxBotChainOptions.find((opt) => opt.value === airMaxBotChain) ??
+    AIR_MAX_BOT_CHAIN_BASE_OPTIONS[2];
+  const multiCharPrefsDirty = useMemo(() => {
+    if (!systemConfig) return false;
+    const persistedMode: MultiCharReplyMode =
+      systemConfig.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial';
+    const persistedRelay = normalizeAirRelayConfig(
+      systemConfig as unknown as Record<string, unknown>,
+    );
+    return (
+      multiCharReplyMode !== persistedMode ||
+      airMaxBotChain !== persistedRelay.air_max_bot_chain ||
+      airAllowBanter !== persistedRelay.air_allow_banter ||
+      airFollowupMode !== persistedRelay.air_followup_mode
+    );
+  }, [systemConfig, multiCharReplyMode, airMaxBotChain, airAllowBanter, airFollowupMode]);
 
   const patchStoreUserPersonaRef = useCallback(
     (
@@ -1627,6 +1695,9 @@ export function ProvidersSettingsPage() {
         phone_debounce_ms: Math.max(200, Math.min(10000, Number(phoneDebounceMs) || 2000)),
         sleep_gate_enabled: sleepGateEnabled,
         multi_char_reply_mode: multiCharReplyMode,
+        air_max_bot_chain: airMaxBotChain,
+        air_allow_banter: airAllowBanter,
+        air_followup_mode: airFollowupMode,
         ...(importantDatesDirty
           ? { important_dates: serializeImportantDates(importantDates) }
           : {}),
@@ -3566,78 +3637,303 @@ export function ProvidersSettingsPage() {
 
                 <div
                   data-testid="pref-multi-char-reply-mode"
-                  className="sm:col-span-2 p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] space-y-2.5"
+                  className="sm:col-span-2 p-3.5 sm:p-4 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] space-y-4 min-w-0"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs">
-                      <div className="font-semibold text-[#2C2520] flex items-center gap-1.5">
-                        <Users className="w-3.5 h-3.5 text-[#C86D4E]" />
-                        <span>多人回复模式</span>
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="text-xs min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-[#2C2520] flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                          <span>多角色发言控制</span>
+                        </span>
+                        {multiCharPrefsDirty && (
+                          <span
+                            role="status"
+                            className="px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#E8BFA9] text-[10px] font-medium text-[#B35B3D]"
+                          >
+                            有未保存变更
+                          </span>
+                        )}
                       </div>
-                      <p className="text-[#6E6259] mt-0.5">
-                        同房间有多位角色准备回复时，选择按顺序先后接梗或并发同时发请求
+                      <p className="text-[#6E6259] mt-0.5 leading-relaxed">
+                        控制同房间或手机群聊的多角色回应顺序、回复后自然接力深度与裁决方式（接力期间可随时插话）
                       </p>
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <label
-                      className={`flex items-start gap-2.5 p-3 rounded-xl border transition-colors cursor-pointer ${
-                        multiCharReplyMode === 'serial'
-                          ? 'bg-white border-[#C86D4E] ring-1 ring-[#C86D4E]/15'
-                          : 'bg-[#FCFBF8] border-[#E8E0D5] hover:bg-white'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="multi_char_reply_mode"
-                        value="serial"
-                        data-testid="pref-multi-char-mode-serial"
-                        checked={multiCharReplyMode === 'serial'}
-                        onChange={() => setMultiCharReplyMode('serial')}
-                        className="w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0"
-                      />
-                      <div className="text-xs min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-semibold text-[#2C2520]">顺序先后接梗</span>
-                          <span className="px-1.5 py-0.5 rounded-md bg-[#FCEEE8] text-[#B35B3D] text-[10px] font-medium">
-                            推荐·默认
-                          </span>
+                  {/* 1. Initial multi-char reply ordering (serial / parallel) */}
+                  <fieldset className="space-y-2 min-w-0">
+                    <legend className="text-xs font-semibold text-[#2C2520]">
+                      首轮多人回复方式
+                    </legend>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <label
+                        className={`flex items-start gap-2.5 p-3 rounded-xl border motion-safe:transition-colors cursor-pointer ${
+                          multiCharReplyMode === 'serial'
+                            ? 'bg-white border-[#C86D4E] ring-1 ring-[#C86D4E]/15'
+                            : 'bg-[#FCFBF8] border-[#E8E0D5] hover:bg-white'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="multi_char_reply_mode"
+                          value="serial"
+                          data-testid="pref-multi-char-mode-serial"
+                          checked={multiCharReplyMode === 'serial'}
+                          onChange={() => setMultiCharReplyMode('serial')}
+                          className="w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                        />
+                        <div className="text-xs min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-[#2C2520]">顺序先后接梗</span>
+                            <span className="px-1.5 py-0.5 rounded-md bg-[#FCEEE8] text-[#B35B3D] text-[10px] font-medium">
+                              推荐·默认
+                            </span>
+                          </div>
+                          <p className="text-[#6E6259] mt-0.5 leading-relaxed">
+                            角色依次轮流发言，后一位能读到前一位刚落库的回复再顺势接梗/拆台
+                          </p>
                         </div>
-                        <p className="text-[#6E6259] mt-0.5 leading-relaxed">
-                          角色依次轮流发言，后一位能读到前一位刚落库的回复再顺势接梗/拆台
-                        </p>
+                      </label>
+
+                      <label
+                        className={`flex items-start gap-2.5 p-3 rounded-xl border motion-safe:transition-colors cursor-pointer ${
+                          multiCharReplyMode === 'parallel'
+                            ? 'bg-white border-[#5E836D] ring-1 ring-[#5E836D]/15'
+                            : 'bg-[#FCFBF8] border-[#E8E0D5] hover:bg-white'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="multi_char_reply_mode"
+                          value="parallel"
+                          data-testid="pref-multi-char-mode-parallel"
+                          checked={multiCharReplyMode === 'parallel'}
+                          onChange={() => setMultiCharReplyMode('parallel')}
+                          className="w-4 h-4 mt-0.5 accent-[#5E836D] shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4D6E5A]"
+                        />
+                        <div className="text-xs min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-[#2C2520]">并发同时发请求</span>
+                            <span className="px-1.5 py-0.5 rounded-md bg-[#ECF4EE] text-[#355A44] text-[10px] font-medium">
+                              更快响应
+                            </span>
+                          </div>
+                          <p className="text-[#6E6259] mt-0.5 leading-relaxed">
+                            多位角色同时并发请求上游并独立逐字流式输出，响应更快、不互相等待
+                          </p>
+                        </div>
+                      </label>
+                    </div>
+                  </fieldset>
+
+                  {/* 2. Multi-turn relay controls (max bot chain / banter / followup judge mode) */}
+                  <div className="border-t border-[#E9DFD1] pt-3.5 space-y-3.5">
+                    {/* 2a. Max Bot Chain Depth */}
+                    <div
+                      role="group"
+                      aria-labelledby={maxBotChainLabelId}
+                      aria-describedby={maxBotChainDescId}
+                      data-testid="air-max-bot-chain-group"
+                      className="space-y-2 min-w-0"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          id={maxBotChainLabelId}
+                          className="text-xs font-semibold text-[#2C2520]"
+                        >
+                          多人互动深度（最大接力跳数）
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-white border border-[#E4DACB] text-[10px] font-medium text-[#6E6259]">
+                          当前：{activeAirMaxBotChainOption.shortLabel}
+                        </span>
                       </div>
+                      <p
+                        id={maxBotChainDescId}
+                        className="text-[11px] text-[#6E6259] leading-relaxed"
+                      >
+                        首位角色回复后，同场同伴最多顺着话头再接力的轮次上限；达到上限后 0ms 直接结束
+                      </p>
+                      <div
+                        className={`grid grid-cols-2 ${
+                          airMaxBotChainOptions.length > 4 ? 'sm:grid-cols-5' : 'sm:grid-cols-4'
+                        } gap-2`}
+                      >
+                        {airMaxBotChainOptions.map((opt) => {
+                          const selected = airMaxBotChain === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              data-testid={`air-max-bot-chain-${opt.value}`}
+                              aria-pressed={selected}
+                              disabled={profileFormBusy}
+                              onClick={() => setAirMaxBotChain(opt.value)}
+                              className={`min-h-[44px] min-w-0 px-2.5 py-2 rounded-xl border text-left sm:text-center flex flex-col justify-center gap-0.5 motion-safe:transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] ${
+                                selected
+                                  ? 'bg-white border-[#C86D4E] text-[#B35B3D] ring-1 ring-[#C86D4E]/15 shadow-2xs'
+                                  : 'bg-[#FCFBF8] border-[#E8E0D5] text-[#534A43] hover:bg-white hover:border-[#D9C7B4]'
+                              }`}
+                            >
+                              <span className="text-xs font-semibold leading-snug break-words">
+                                {opt.label}
+                              </span>
+                              <span
+                                className={`text-[10px] leading-tight ${
+                                  selected ? 'text-[#9E5238]' : 'text-[#8C7F74]'
+                                }`}
+                              >
+                                {opt.hint}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* 2b. Allow Peer Banter Toggle */}
+                    <label
+                      htmlFor={allowBanterToggleId}
+                      className={`min-h-[44px] p-3 rounded-xl bg-[#FCFBF8] border border-[#E8E0D5] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 motion-safe:transition-colors select-none ${
+                        profileFormBusy
+                          ? 'opacity-60 cursor-not-allowed'
+                          : 'cursor-pointer hover:bg-white hover:border-[#D9C7B4]'
+                      } ${!profileFormBusy && airMaxBotChain === 0 ? 'opacity-75' : ''}`}
+                    >
+                      <span className="block text-xs min-w-0 space-y-0.5">
+                        <span className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-[#2C2520]">
+                            允许同伴互相回嘴（拌嘴）
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                              airAllowBanter
+                                ? 'bg-[#EEF5F0] border-[#CFE3D6] text-[#355A44]'
+                                : 'bg-white border-[#E4DACB] text-[#7C7066]'
+                            }`}
+                          >
+                            {airAllowBanter ? '已开启' : '已关闭'}
+                          </span>
+                        </span>
+                        <span
+                          id={allowBanterDescId}
+                          className="block text-[11px] text-[#6E6259] leading-relaxed"
+                        >
+                          开启后支持你一言我一语回嘴（单人每轮最多 2 次，严禁连发）
+                          {airMaxBotChain === 0 && ' · 互动深度为 0 时暂不触发'}
+                        </span>
+                      </span>
+                      <span className="inline-flex items-center gap-2 min-h-[36px] px-2 -mr-1 rounded-lg shrink-0 self-end sm:self-center">
+                        <input
+                          id={allowBanterToggleId}
+                          type="checkbox"
+                          role="switch"
+                          aria-checked={airAllowBanter}
+                          aria-describedby={allowBanterDescId}
+                          data-testid="air-allow-banter-toggle"
+                          checked={airAllowBanter}
+                          disabled={profileFormBusy}
+                          onChange={(e) => setAirAllowBanter(e.target.checked)}
+                          className="w-4 h-4 rounded accent-[#5E836D] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                        />
+                        <span
+                          aria-hidden="true"
+                          className="text-xs font-medium text-[#2C2520] select-none"
+                        >
+                          {airAllowBanter ? '允许' : '关闭'}
+                        </span>
+                      </span>
                     </label>
 
-                    <label
-                      className={`flex items-start gap-2.5 p-3 rounded-xl border transition-colors cursor-pointer ${
-                        multiCharReplyMode === 'parallel'
-                          ? 'bg-white border-[#5E836D] ring-1 ring-[#5E836D]/15'
-                          : 'bg-[#FCFBF8] border-[#E8E0D5] hover:bg-white'
+                    {/* 2c. Followup Judge Mode */}
+                    <fieldset
+                      data-testid="air-followup-mode-group"
+                      disabled={profileFormBusy}
+                      className={`space-y-2 min-w-0 motion-safe:transition-opacity ${
+                        profileFormBusy
+                          ? 'opacity-60'
+                          : airMaxBotChain === 0
+                            ? 'opacity-75'
+                            : ''
                       }`}
                     >
-                      <input
-                        type="radio"
-                        name="multi_char_reply_mode"
-                        value="parallel"
-                        data-testid="pref-multi-char-mode-parallel"
-                        checked={multiCharReplyMode === 'parallel'}
-                        onChange={() => setMultiCharReplyMode('parallel')}
-                        className="w-4 h-4 mt-0.5 accent-[#5E836D] shrink-0"
-                      />
-                      <div className="text-xs min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-semibold text-[#2C2520]">并发同时发请求</span>
-                          <span className="px-1.5 py-0.5 rounded-md bg-[#ECF4EE] text-[#355A44] text-[10px] font-medium">
-                            更快响应
-                          </span>
-                        </div>
-                        <p className="text-[#6E6259] mt-0.5 leading-relaxed">
-                          多位角色同时并发请求上游并独立逐字流式输出，响应更快、不互相等待
-                        </p>
+                      <legend className="text-xs font-semibold text-[#2C2520]">
+                        接力裁决模式
+                      </legend>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <label
+                          className={`flex items-start gap-2.5 p-3 rounded-xl border motion-safe:transition-colors ${
+                            profileFormBusy ? 'cursor-not-allowed' : 'cursor-pointer'
+                          } ${
+                            airFollowupMode === 'judge'
+                              ? 'bg-white border-[#C86D4E] ring-1 ring-[#C86D4E]/15'
+                              : profileFormBusy
+                                ? 'bg-[#FCFBF8] border-[#E8E0D5]'
+                                : 'bg-[#FCFBF8] border-[#E8E0D5] hover:bg-white'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name="air_followup_mode"
+                            value="judge"
+                            data-testid="air-followup-mode-judge"
+                            checked={airFollowupMode === 'judge'}
+                            disabled={profileFormBusy}
+                            onChange={() => setAirFollowupMode('judge')}
+                            className="w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                          />
+                          <div className="text-xs min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-[#2C2520]">
+                                智能小模型裁判（推荐）
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded-md bg-[#FCEEE8] text-[#B35B3D] text-[10px] font-medium font-mono">
+                                air_judge_b
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[#6E6259] mt-0.5 leading-relaxed">
+                              复用 air_judge_b 看懂语境与暗梗，判断同伴是否自然接话/回嘴或收麦交还给你
+                            </p>
+                          </div>
+                        </label>
+
+                        <label
+                          className={`flex items-start gap-2.5 p-3 rounded-xl border motion-safe:transition-colors ${
+                            profileFormBusy ? 'cursor-not-allowed' : 'cursor-pointer'
+                          } ${
+                            airFollowupMode === 'rule'
+                              ? 'bg-white border-[#5E836D] ring-1 ring-[#5E836D]/15'
+                              : profileFormBusy
+                                ? 'bg-[#FCFBF8] border-[#E8E0D5]'
+                                : 'bg-[#FCFBF8] border-[#E8E0D5] hover:bg-white'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name="air_followup_mode"
+                            value="rule"
+                            data-testid="air-followup-mode-rule"
+                            checked={airFollowupMode === 'rule'}
+                            disabled={profileFormBusy}
+                            onChange={() => setAirFollowupMode('rule')}
+                            className="w-4 h-4 mt-0.5 accent-[#5E836D] shrink-0 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4D6E5A]"
+                          />
+                          <div className="text-xs min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-[#2C2520]">
+                                纯规则极速 (0ms)
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded-md bg-[#ECF4EE] text-[#355A44] text-[10px] font-medium">
+                                零额外模型
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[#6E6259] mt-0.5 leading-relaxed">
+                              不调额外模型，按正文点名与发言顺位 0ms 触发接力，节省开销
+                            </p>
+                          </div>
+                        </label>
                       </div>
-                    </label>
+                    </fieldset>
                   </div>
                 </div>
               </div>

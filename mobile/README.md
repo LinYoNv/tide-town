@@ -1,6 +1,6 @@
-# 潮汐小镇 · Tide Town Mobile — Capacitor 8 Android 16 (API 36) 原生伴侣工程
+# 潮汐小镇 · Tide Town Mobile（v1.0.0）— Capacitor 8 Android 16 (API 36) 原生伴侣工程
 
-本目录承载「潮汐小镇 · Tide Town」Android 16 原生伴侣应用工程：
+本目录承载「潮汐小镇 · Tide Town」`v1.0.0` Android 16 原生伴侣应用工程：
 - **核心策略**：直接复用 `../frontend/dist` 纯静态 Vite SPA（不重写 Web 业务），通过 **Capacitor 8**（`compileSdk=36` / `targetSdk=36`）打入原生 APK，并支持无需重装 APK 的 **Web OTA 热更新**。
 - **Android 16 强制 Edge-to-Edge**：通过 `capacitor.config.ts` 内置 `SystemBars` 插件（`insetsHandling: 'css'` + `initialViewportFitValueHint: 'cover'` + `style: 'LIGHT'`），配合 `frontend/index.html` 的 `viewport-fit=cover` 与 `env(safe-area-inset-*)` 确保挖孔、状态栏、底部手势小白条与软键盘零遮挡。
 - **原生后台推送保活**：原生 Kotlin `CompanionPushService` 声明 `android:foregroundServiceType="remoteMessaging"`（**严禁使用 `dataSync`**，规避 Android 15/16 的 6 小时强杀配额与开机启动限制），使用独立 OkHttp WebSocket 脱离 WebView 存活，并保留服务端私有 `ntfy` 自动降级兜底。
@@ -60,11 +60,20 @@ mobile/
 - `deepLink`：`{ url?: string, path?: string, characterId?: string }`（热启动点击通知拉起会话；亦兼容标准 Android `ACTION_VIEW` Intent 触发 `@capacitor/app` 的 `appUrlOpen`，前端内置 800ms 幂等去重）。
 - `statusChanged`：同 `getKeepAliveStatus()` 字段，在 WS 状态切换或权限刷新时主动推送前端更新体检页。
 
-### 3. `AppUpdater` 插件与 2 秒 Web OTA 热更新
+### 3. `AppUpdater` 插件与 2 秒免重装 Web OTA 热更新
 
-原生插件 `AppUpdaterPlugin.kt`（`@CapacitorPlugin(name = "AppUpdater")`）提供两类应用内更新能力：
-- **APK 整包更新**：校验 `android-latest.json` 元数据，通过带认证的 OkHttp 流式下载并验证 SHA-256 后拉起系统安装器。
-- **Web Bundle 热更新**：校验 `web-latest.json`（含 `bundle_id`、`sha256`、`min_native_version_code`），下载 `tide-town-web-*.zip` 后执行 Zip Slip / 压缩炸弹防御、SHA-256 核验与原子目录切换，并在下一次启动前由 `guardBeforeBridgeCreate` 监测就绪确认，失败自动回滚防变砖。
+原生插件 `AppUpdaterPlugin.kt`（`@CapacitorPlugin(name = "AppUpdater")`）提供两类应用内免折腾更新能力，对接后端 `backend/app/api/app_release.py` 发布的版本清单：
+
+- **2 秒免重装 Web OTA 热更新（日常前端更新首选）**：
+  - **服务端发布**：执行 `publish_web_bundle.sh` 后，脚本用 Python 标准库 `zipfile` 对 `frontend/dist` 做确定性压缩，生成 `tide-town-web-<YYYYMMDD>-<sha12>.zip` 并原子写入 `${RP_TOWN_DATA_DIR}/releases/web-latest.json`（含 `bundle_id`、`entry_script`、`sha256`、`min_native_version_code` 与 `changelog`）；
+  - **App 自动探测与校验**：App 经认证请求 `GET /api/app/web/latest` 检查新版，若当前原生 `versionCode >= min_native_version_code` 且 `bundle_id` 更新，通过 `GET /api/app/web/download` 流式下载 ZIP；
+  - **安全落地与防变砖回滚**：原生侧通过 `downloadAndApplyWebBundle` 执行严格 **Zip Slip / 符号链接 / 压缩炸弹防御** 与 **SHA-256 摘要校验**，校验通过后原子切换 Capacitor WebView 加载目录并瞬间刷新（通常仅需 ~2 秒）；若新包启动失败未能调用 `confirmWebBundleReady`，`guardBeforeBridgeCreate` 会在下次冷启动挂载 WebView 前自动回滚至上一稳定版本（亦支持通过 `resetWebBundle` 手动回退内置包）。
+- **APK 整包更新**：校验 `GET /api/app/android/latest`（`android-latest.json`），经带认证的 OkHttp 从 `GET /api/app/android/download` 流式下载并核验 SHA-256 后直接拉起系统安装器。
+
+| 改动类型 | 推荐升级方式 | 是否需重编 / 侧载 APK |
+|---|---|---|
+| 前端页面、样式、交互、多角色设置项与 Bug 修复 | **2 秒 Web OTA**（`publish_web_bundle.sh`） | **否**（App 内一键热更生效） |
+| Kotlin 原生插件、AndroidManifest 权限、Capacitor 插件升级或修改 `rp.cleartextHosts` | **重编并发布 APK**（`assembleDebug` + `publish_android_release.sh`） | **是**（需提升 `version.properties`） |
 
 ### 4. 后端 WebSocket 推送与 ACK 协议（对齐 `backend/app/api/map.py` & `dispatcher.py`）
 
@@ -137,12 +146,12 @@ bash mobile/scripts/verify_apk_m5_01.sh
 ### 5. 发布 Web OTA 热更新包或 APK 版本包
 
 ```bash
-# 仅更新前端界面（2 秒热更，无需重装 APK）：
+# 仅更新前端界面（2 秒免重装热更，无需重编 APK）：
 pnpm --dir frontend run build
-bash mobile/scripts/publish_web_bundle.sh --changelog "更新说明"
+bash mobile/scripts/publish_web_bundle.sh --changelog "v1.0.0 多角色接力与随时插话体验升级"
 
-# 发布新的原生 APK 供 App 内检测下载：
-bash mobile/scripts/publish_android_release.sh --changelog "原生壳更新说明"
+# 发布新的原生 APK 供 App 内检测下载（涉及原生代码或白名单变更时使用）：
+bash mobile/scripts/publish_android_release.sh --changelog "v1.0.0 Android 16 伴侣端正式版"
 ```
 
 > 发布目录默认按 `RP_TOWN_RELEASES_DIR` > `${RP_TOWN_DATA_DIR}/releases` > `<repo>/data/releases` 自动解析。
