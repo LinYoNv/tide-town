@@ -56,10 +56,13 @@ from app.world.schedule_service import (
     _is_moderation_refusal,
     _parse_json_dict,
     _resolve_character_bedroom,
+    _resolve_home_place_id,
     _resolve_local_dt,
+    _resolve_user_bedroom_room_id,
     format_slot_time_label,
     get_active_slot_for_time,
     is_sleep_slot,
+    load_active_world_meta,
     serialize_slot_row,
     sync_character_state_from_slot,
 )
@@ -100,6 +103,8 @@ def _naturalize_room_name(
     char_id: str,
     char_bedroom_id: str | None = None,
     bedroom_owner_by_room_id: dict[str, tuple[str, str]] | None = None,
+    home_place_id: str | None = None,
+    user_bedroom_room_id: str | None = None,
 ) -> str:
     """Convert raw map place/room labels into natural spoken Chinese (zero raw placeholders)."""
     rid = (room_id or "").strip()
@@ -107,10 +112,13 @@ def _naturalize_room_name(
     place_id = str(meta.get("place_id") or "").strip()
     place_name = str(meta.get("place_name") or "").strip()
     room_name = str(meta.get("room_name") or "").strip()
+    room_role = str(meta.get("room_role") or "").strip().lower()
 
     if rid and char_bedroom_id and rid == char_bedroom_id:
         return "自己房间"
-    if rid == "home_my_bedroom":
+    if room_role == "user_bedroom" or (user_bedroom_room_id and rid == user_bedroom_room_id) or (
+        user_bedroom_room_id is None and rid == "home_my_bedroom"
+    ):
         return "你的房间"
     if rid and bedroom_owner_by_room_id and rid in bedroom_owner_by_room_id:
         owner_id, owner_name = bedroom_owner_by_room_id[rid]
@@ -120,8 +128,12 @@ def _naturalize_room_name(
     if _GENERIC_ROLE_BEDROOM_RE.search(room_name):
         return "自己房间"
 
-    if place_id == "home" or place_name == "主角的家":
-        if room_name == "我的卧室":
+    is_home_place = bool(
+        (home_place_id and place_id == home_place_id)
+        or (home_place_id is None and (place_id == "home" or place_name == "主角的家"))
+    )
+    if is_home_place:
+        if room_name == "我的卧室" or room_role == "user_bedroom":
             return "你的房间"
         return room_name or "家里"
 
@@ -684,6 +696,10 @@ class BackgroundLifeScheduler:
             cid: str(slot.get("sleep_state") or "awake") for cid, slot in slot_by_char.items()
         }
 
+        world_meta = await load_active_world_meta(self.db)
+        active_home_place_id = _resolve_home_place_id(valid_rooms, world_meta)
+        active_user_bedroom_id = _resolve_user_bedroom_room_id(valid_rooms, world_meta)
+
         char_map: dict[str, dict[str, Any]] = {}
         bedroom_by_char: dict[str, str] = {}
         bedroom_owner_by_room_id: dict[str, tuple[str, str]] = {}
@@ -703,7 +719,7 @@ class BackgroundLifeScheduler:
             }
             try:
                 own_bed = await _resolve_character_bedroom(
-                    self.db, cid, _parse_json_dict(raw_routine), valid_rooms
+                    self.db, cid, _parse_json_dict(raw_routine), valid_rooms, world_meta=world_meta
                 )
                 bedroom_by_char[cid] = own_bed
                 bedroom_owner_by_room_id.setdefault(own_bed, (cid, cname))
@@ -750,6 +766,8 @@ class BackgroundLifeScheduler:
                     char_id=cid,
                     char_bedroom_id=bedroom_by_char.get(cid),
                     bedroom_owner_by_room_id=bedroom_owner_by_room_id,
+                    home_place_id=active_home_place_id,
+                    user_bedroom_room_id=active_user_bedroom_id,
                 )
                 bs_msgs = backstage_result.get("messages") or []
                 snippet_lines = [
@@ -811,6 +829,8 @@ class BackgroundLifeScheduler:
                 char_id=cid,
                 char_bedroom_id=bedroom_by_char.get(cid),
                 bedroom_owner_by_room_id=bedroom_owner_by_room_id,
+                home_place_id=active_home_place_id,
+                user_bedroom_room_id=active_user_bedroom_id,
             )
             slot_info = slot_by_char.get(cid) or {}
             activity = str(moved.get("activity_text") or "").strip()
@@ -881,6 +901,8 @@ class BackgroundLifeScheduler:
                     char_id=cid,
                     char_bedroom_id=bedroom_by_char.get(cid),
                     bedroom_owner_by_room_id=bedroom_owner_by_room_id,
+                    home_place_id=active_home_place_id,
+                    user_bedroom_room_id=active_user_bedroom_id,
                 )
                 candidates.append(
                     {

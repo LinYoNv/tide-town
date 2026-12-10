@@ -9,6 +9,8 @@
   --t-accent: #c85a3a;
   --t-accent-hover: #ad492c;
   --t-accent-soft: rgba(200, 90, 58, 0.12);
+  --t-accent-btn-bg: #c85a3a;
+  --t-accent-btn-ink: #ffffff;
   --t-me-badge: #2c6e63;
   --t-me-soft: rgba(44, 110, 99, 0.13);
   --t-pill-bg: #f4f7f2;
@@ -107,6 +109,8 @@
   --t-accent: #e8a355;
   --t-accent-hover: #d49040;
   --t-accent-soft: rgba(232, 163, 85, 0.22);
+  --t-accent-btn-bg: #e8a355;
+  --t-accent-btn-ink: #161d26;
   --t-me-badge: #86ead5;
   --t-me-soft: rgba(74, 178, 158, 0.25);
   --t-pill-bg: #243449;
@@ -184,12 +188,25 @@
 }
 
 .town-map-svg,
+.town-generic-svg,
 .town-bg-img {
   width: 100%;
   height: 100%;
   display: block;
   object-fit: cover;
   object-position: center;
+}
+
+.town-pin-icon-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 8px;
+  background: var(--t-accent-soft);
+  color: var(--t-accent);
+  flex-shrink: 0;
 }
 
 .town-bg-layer {
@@ -1015,8 +1032,8 @@
   padding: 8px 16px;
   border-radius: 12px;
   border: 0;
-  background: var(--t-accent);
-  color: #ffffff;
+  background: var(--t-accent-btn-bg, var(--t-accent));
+  color: var(--t-accent-btn-ink, #ffffff);
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
@@ -1025,7 +1042,7 @@
 }
 
 .floorplan-shell[data-tod="night"] .floorplan-enter-btn {
-  color: #161d26;
+  color: var(--t-accent-btn-ink, #161d26);
 }
 
 .floorplan-enter-btn:hover:not(:disabled) {

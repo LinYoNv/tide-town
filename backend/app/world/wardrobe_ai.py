@@ -26,6 +26,8 @@ from typing import Any, Callable
 from app.chat.timeline_service import detect_image_magic, resolve_upload_file
 from app.config import AppError, Settings
 from app.db.database import Database
+from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
+from app.world.map_service import get_active_world_id
 from app.world.wardrobe_store import (
     WARDROBE_ASSET_MAX_BYTES,
     WARDROBE_CATEGORIES,
@@ -190,6 +192,22 @@ _MODERATION_ERR_HINT_RE = re.compile(
 # ---------------------------------------------------------------------------
 # Generic Helpers & Normalization
 # ---------------------------------------------------------------------------
+
+
+async def _load_active_world_name(db: Any) -> str:
+    default_name = str(BUILTIN_TIDE_TOWN_META.get("name") or "潮汐小镇")
+    if db is None:
+        return default_name
+    try:
+        active_wid = await get_active_world_id(db)
+        row = await db.fetchone("SELECT name FROM worlds WHERE id = ?", (active_wid,))
+        if row is None and active_wid != BUILTIN_TIDE_TOWN_WORLD_ID:
+            row = await db.fetchone("SELECT name FROM worlds WHERE id = ?", (BUILTIN_TIDE_TOWN_WORLD_ID,))
+        if row is not None and row["name"] and str(row["name"]).strip():
+            return str(row["name"]).strip()
+    except Exception:  # noqa: BLE001
+        return default_name
+    return default_name
 
 
 def _parse_json_dict(raw: Any) -> dict[str, Any]:
@@ -851,8 +869,9 @@ async def generate_starter_wardrobe(
     existing_names = [str(r["name"]).strip() for r in existing_rows if r["name"] and str(r["name"]).strip()]
     existing_name_set = set(existing_names)
 
+    world_name = await _load_active_world_name(db)
     system_prompt = (
-        "你是潮汐小镇的角色衣橱造型师。请根据角色人设与生活习惯，为其设计 4~6 套（推荐 5 套）"
+        f"你是{world_name}的角色衣橱造型师。请根据角色人设与生活习惯，为其设计 4~6 套（推荐 5 套）"
         "贴合性格、区分鲜明的初始衣橱套装预览。\n"
         "严格要求：\n"
         "1. 严格只输出一个合法 JSON 对象：`{\"items\": [...]}`，不要附加任何解释或多余文字。\n"
@@ -1067,8 +1086,9 @@ async def recognize_outfit_from_image(
 
     data_uri, img_meta = prepare_vision_data_uri(resolved_bytes, resolved_mime, max_edge=VISION_MAX_EDGE_PX)
 
+    world_name = await _load_active_world_name(db)
     system_prompt = (
-        "你是潮汐小镇的服饰视觉识别专家。请仔细观察图片中的服饰主体，严格只输出一个合法 JSON 对象，"
+        f"你是{world_name}的服饰视觉识别专家。请仔细观察图片中的服饰主体，严格只输出一个合法 JSON 对象，"
         "不要附加任何解释或多余文字。\n"
         "核心识别规范：\n"
         "1. **严格忽略干扰元素**：完全忽略手机截图黑边、顶部状态栏/信号/电量/时间、电商页面文字与价格、"
@@ -1554,8 +1574,9 @@ async def process_chat_outfit_turn(
         else "（本轮暂无角色回复文本）"
     )
 
+    world_name = await _load_active_world_name(db)
     system_prompt = (
-        "你是潮汐小镇的聊天穿搭与赠衣状态提取器。请结合本轮对话、角色回复以及附图（如有），"
+        f"你是{world_name}的聊天穿搭与赠衣状态提取器。请结合本轮对话、角色回复以及附图（如有），"
         "严格只输出一个合法 JSON 对象，不要附加任何解释或多余文字。\n"
         "判断原则（防误报优先）：\n"
         "1. `changes`（角色实际换装/增减配饰/服饰状态变化）：\n"

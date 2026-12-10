@@ -49,12 +49,14 @@ class PlaceCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str | None = None
+    world_id: str | None = None
     name: str
     description: str = ""
     category: str = "residential"
     map_x: float = 50.0
     map_y: float = 50.0
     cover_image_url: str | None = None
+    cover_prompt: str = ""
     icon: str | None = None
     sort_order: int | None = None
     enabled: bool = True
@@ -69,6 +71,7 @@ class PlaceUpdateRequest(BaseModel):
     map_x: float | None = None
     map_y: float | None = None
     cover_image_url: str | None = None
+    cover_prompt: str | None = None
     icon: str | None = None
     sort_order: int | None = None
     enabled: bool | None = None
@@ -80,6 +83,7 @@ class FloorItemRequest(BaseModel):
     id: str | None = None
     name: str
     sort_order: int | None = None
+    floorplan_prompt: str | None = None
 
 
 class PlaceFloorsUpdateRequest(BaseModel):
@@ -96,9 +100,12 @@ class RoomCreateRequest(BaseModel):
     floor_id: str | None = None
     name: str
     description: str = ""
+    room_role: str = "general"
+    auto_schedule_excluded: bool = False
     room_x: float = 50.0
     room_y: float = 50.0
     bg_image_url: str | None = None
+    bg_prompt: str = ""
     icon: str | None = None
     sort_order: int | None = None
     enabled: bool = True
@@ -111,12 +118,24 @@ class RoomUpdateRequest(BaseModel):
     floor_id: str | None = None
     name: str | None = None
     description: str | None = None
+    room_role: str | None = None
+    auto_schedule_excluded: bool | None = None
     room_x: float | None = None
     room_y: float | None = None
     bg_image_url: str | None = None
+    bg_prompt: str | None = None
     icon: str | None = None
     sort_order: int | None = None
     enabled: bool | None = None
+
+
+class MapConfigUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    time_of_day_override: str | None = None
+    day_prompt: str | None = None
+    night_prompt: str | None = None
+    world_id: str | None = None
 
 
 class MoveUserRequest(BaseModel):
@@ -132,6 +151,7 @@ class MapAssetFromGalleryRequest(BaseModel):
     role: str = "town_bg"
     target_id: str | None = None
     floor_id: str | None = None
+    world_id: str | None = None
 
 
 async def _read_gallery_image_bytes(request: Request, generated_image_id: str) -> tuple[bytes, str]:
@@ -247,18 +267,59 @@ def _extract_ws_token(websocket: WebSocket, cookie_name: str) -> str | None:
 @router.get("/map/town")
 async def get_town_map(
     request: Request,
+    world_id: str | None = Query(default=None),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
-    return await _get_map_service(request).get_town_map()
+    return await _get_map_service(request).get_town_map(world_id=world_id)
+
+
+@router.put("/map/config")
+async def update_map_config(
+    body: MapConfigUpdateRequest,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    fields = body.model_dump(exclude_unset=True)
+    if not fields or set(fields.keys()) == {"world_id"}:
+        raise AppError("ERR_INVALID_MAP_CONFIG", "至少需要提供一个可更新的地图配置字段", status_code=400)
+    kwargs: dict[str, Any] = {}
+    if "time_of_day_override" in fields:
+        kwargs["time_of_day_override"] = fields["time_of_day_override"]
+    if "day_prompt" in fields:
+        kwargs["day_prompt"] = fields["day_prompt"]
+    if "night_prompt" in fields:
+        kwargs["night_prompt"] = fields["night_prompt"]
+    if "world_id" in fields:
+        kwargs["world_id"] = fields["world_id"]
+    return await _get_map_service(request).update_map_config(**kwargs)
 
 
 @router.get("/map/places/{place_id}")
 async def get_place_detail(
     place_id: str,
     request: Request,
+    world_id: str | None = Query(default=None),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
-    return await _get_map_service(request).get_place_detail(place_id)
+    return await _get_map_service(request).get_place_detail(place_id, world_id=world_id)
+
+
+@router.delete("/map/places/{place_id}/cover")
+async def clear_place_cover(
+    place_id: str,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    return await _get_map_service(request).clear_place_cover(place_id)
+
+
+@router.delete("/map/rooms/{room_id}/bg")
+async def clear_room_bg(
+    room_id: str,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    return await _get_map_service(request).clear_room_bg(room_id)
 
 
 # ---------------------------------------------------------------------------
@@ -270,10 +331,12 @@ async def get_place_detail(
 async def list_places(
     request: Request,
     include_disabled: bool = Query(default=False),
+    world_id: str | None = Query(default=None),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
     return await _get_map_service(request).list_places_with_rooms(
         include_disabled=include_disabled,
+        world_id=world_id,
     )
 
 
@@ -285,12 +348,14 @@ async def create_place(
 ) -> dict[str, Any]:
     return await _get_map_service(request).create_place(
         place_id=body.id,
+        world_id=body.world_id,
         name=body.name,
         description=body.description,
         category=body.category,
         map_x=body.map_x,
         map_y=body.map_y,
         cover_image_url=body.cover_image_url,
+        cover_prompt=body.cover_prompt,
         icon=body.icon,
         sort_order=body.sort_order,
         enabled=body.enabled,
@@ -340,11 +405,13 @@ async def list_rooms(
     request: Request,
     place_id: str | None = Query(default=None),
     include_disabled: bool = Query(default=False),
+    world_id: str | None = Query(default=None),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
     rooms = await _get_map_service(request).list_rooms(
         place_id=place_id,
         include_disabled=include_disabled,
+        world_id=world_id,
     )
     return {"rooms": rooms}
 
@@ -361,9 +428,12 @@ async def create_room(
         floor_id=body.floor_id,
         name=body.name,
         description=body.description,
+        room_role=body.room_role,
+        auto_schedule_excluded=body.auto_schedule_excluded,
         room_x=body.room_x,
         room_y=body.room_y,
         bg_image_url=body.bg_image_url,
+        bg_prompt=body.bg_prompt,
         icon=body.icon,
         sort_order=body.sort_order,
         enabled=body.enabled,
@@ -402,6 +472,7 @@ async def upload_map_asset(
     role: str = Form(default="town_bg"),
     target_id: str | None = Form(default=None),
     floor_id: str | None = Form(default=None),
+    world_id: str | None = Form(default=None),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
     # Read at most MAX + 1 bytes to prevent unbounded memory consumption on giant uploads.
@@ -413,6 +484,7 @@ async def upload_map_asset(
         role=role,
         target_id=target_id,
         floor_id=floor_id,
+        world_id=world_id,
     )
 
 
@@ -436,6 +508,7 @@ async def copy_map_asset_from_gallery(
         role=body.role,
         target_id=body.target_id,
         floor_id=body.floor_id,
+        world_id=body.world_id,
     )
     result["source_generated_image_id"] = clean_id
     return _with_town_bg_three_state(result)
@@ -454,20 +527,22 @@ def _with_town_bg_three_state(result: dict[str, Any]) -> dict[str, Any]:
 @router.delete("/map/assets/town-bg")
 async def clear_town_bg(
     request: Request,
+    world_id: str | None = Query(default=None),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
     """Switch town overview background to flat SVG vector mode (bg_cleared=True, bg_mode='svg')."""
-    result = await _get_map_service(request).clear_town_bg()
+    result = await _get_map_service(request).clear_town_bg(world_id=world_id)
     return _with_town_bg_three_state(result)
 
 
 @router.post("/map/assets/town-bg/restore-preset")
 async def restore_preset_town_bg(
     request: Request,
+    world_id: str | None = Query(default=None),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
     """Clear custom town backgrounds and restore built-in watercolor presets (bg_cleared=False, bg_mode='preset')."""
-    result = await _get_map_service(request).restore_preset_town_bg()
+    result = await _get_map_service(request).restore_preset_town_bg(world_id=world_id)
     return _with_town_bg_three_state(result)
 
 

@@ -123,9 +123,10 @@ function buildSearchResultLink(item: ChatSearchResultItem): string {
 function buildSearchChannelLabel(
   item: ChatSearchResultItem,
   charNameMap: Map<string, string>,
+  worldShortName = '小镇',
 ): string {
   const rk = item.room_key || '';
-  if (rk === 'phone:group') return '小镇群聊';
+  if (rk === 'phone:group') return `${worldShortName}群聊`;
   if (rk.startsWith('phone:dm:')) {
     const charId = rk.slice('phone:dm:'.length);
     const name = charNameMap.get(charId) || charId;
@@ -136,7 +137,7 @@ function buildSearchChannelLabel(
   }
   if (item.room_name) return item.room_name;
   if (rk.startsWith('backstage:') || item.channel === 'backstage') return '幕后小剧场';
-  return item.channel === 'phone' ? '手机消息' : '小镇房间';
+  return item.channel === 'phone' ? '手机消息' : `${worldShortName}房间`;
 }
 
 function renderHighlightedSnippet(text: string, query: string) {
@@ -175,6 +176,9 @@ export function PhoneListPage() {
   const places = useAppStore((s) => s.places);
   const userRoomId = useAppStore((s) => s.userRoomId);
   const systemConfig = useAppStore((s) => s.systemConfig);
+  const activeWorld = useAppStore((s) => s.activeWorld);
+  const worldName = activeWorld?.name || '潮汐小镇';
+  const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
   const unreadPhoneByRoom = useAppStore((s) => s.unreadPhoneByRoom);
   const phoneUnreadLoaded = useAppStore((s) => s.phoneUnreadLoaded);
   const refreshPhoneUnread = useAppStore((s) => s.refreshPhoneUnread);
@@ -517,7 +521,7 @@ export function PhoneListPage() {
               <ul className="divide-y divide-[#F2ECE3] max-h-80 overflow-y-auto tide-thin-scrollbar">
                 {searchResults.map((item) => {
                   const targetHref = buildSearchResultLink(item);
-                  const channelLabel = buildSearchChannelLabel(item, charNameMap);
+                  const channelLabel = buildSearchChannelLabel(item, charNameMap, worldShortName);
                   const timeLabel = formatSummaryTime(item.created_at, tz);
                   return (
                     <li key={item.id}>
@@ -572,7 +576,7 @@ export function PhoneListPage() {
           onClick={() => navigate('/town')}
           className={`text-xs font-medium text-[#C86D4E] hover:underline inline-flex items-center gap-1 shrink-0 cursor-pointer rounded ${FOCUS_RING}`}
         >
-          去小镇换房间 <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+          去{worldShortName}换房间 <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
       </div>
 
@@ -669,7 +673,7 @@ export function PhoneListPage() {
                           ) : (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#ECF4EE] text-[#456B54] text-[11px] max-w-full">
                               <span className="truncate">
-                                {ch.place_name || '小镇'}
+                                {ch.place_name || worldName}
                                 {ch.room_name ? ` · ${ch.room_name}` : ''}
                               </span>
                             </span>
@@ -796,7 +800,7 @@ export function PhoneListPage() {
                               allSameRoom ? 'text-[#7C7066]' : 'text-[#2C2520]'
                             }`}
                           >
-                            小镇群聊
+                            {worldShortName}群聊
                           </span>
                           {allSameRoom ? (
                             <span

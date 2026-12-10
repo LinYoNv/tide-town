@@ -45,6 +45,7 @@ import {
   Tag,
   Info,
   RotateCcw,
+  ArrowRight,
 } from 'lucide-react';
 import { api, buildApiUrl } from '../lib/api';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
@@ -77,6 +78,11 @@ const TtsProactiveSettingsPanel = lazy(() =>
 const ImageGenSettingsPanel = lazy(() =>
   import('../components/ImageGenSettingsPanel').then((m) => ({
     default: m.ImageGenSettingsPanel,
+  })),
+);
+const WorldSettingsPanel = lazy(() =>
+  import('../components/settings/WorldSettingsPanel').then((m) => ({
+    default: m.WorldSettingsPanel,
   })),
 );
 
@@ -289,14 +295,15 @@ function SettingsPanelFallback({ label }: { label: string }) {
   );
 }
 
-type SettingsTab = 'providers' | 'profile' | 'voice-proactive' | 'image-gen';
+type SettingsTab = 'providers' | 'profile' | 'voice-proactive' | 'image-gen' | 'world';
 
 function parseSettingsTab(raw: string | null): SettingsTab | null {
   if (
     raw === 'profile' ||
     raw === 'providers' ||
     raw === 'voice-proactive' ||
-    raw === 'image-gen'
+    raw === 'image-gen' ||
+    raw === 'world'
   ) {
     return raw;
   }
@@ -305,6 +312,9 @@ function parseSettingsTab(raw: string | null): SettingsTab | null {
   }
   if (raw === 'image_gen' || raw === 'imggen' || raw === 'image') {
     return 'image-gen';
+  }
+  if (raw === 'worlds' || raw === 'map') {
+    return 'world';
   }
   return null;
 }
@@ -512,23 +522,23 @@ export function ProvidersSettingsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const systemConfig = useAppStore((s) => s.systemConfig);
-  const places = useAppStore((s) => s.places);
   const characters = useAppStore((s) => s.characters);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
-  const refreshWorld = useAppStore((s) => s.refreshWorld);
   const pushToast = useAppStore((s) => s.pushToast);
   const pushApiError = useAppStore((s) => s.pushApiError);
 
   const rawTabParam = searchParams.get('tab');
+  const rawWizardParam = searchParams.get('wizard');
   const isLegacyCharactersRedirect = rawTabParam?.trim().toLowerCase() === 'characters';
   const initialTab = parseSettingsTab(rawTabParam) ?? 'providers';
 
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [autoOpenWorldWizard, setAutoOpenWorldWizard] = useState(false);
   const settingsTabIdPrefix = useId();
   const settingsTabListRef = useRef<HTMLDivElement | null>(null);
   const prevSettingsTabRef = useRef<SettingsTab | null>(null);
 
-  // Sync URL ?tab=... changes & redirect legacy /settings?tab=characters deep links
+  // Sync URL ?tab=... changes, handle ?tab=world&wizard=1, & redirect legacy /settings?tab=characters deep links
   useEffect(() => {
     if (isLegacyCharactersRedirect) {
       navigate('/characters', { replace: true });
@@ -538,7 +548,15 @@ export function ProvidersSettingsPage() {
     if (parsed) {
       setActiveTab(parsed);
     }
-  }, [isLegacyCharactersRedirect, navigate, rawTabParam]);
+    const wantsWizard =
+      rawWizardParam === '1' || rawWizardParam?.trim().toLowerCase() === 'true';
+    if (parsed === 'world' && wantsWizard) {
+      setAutoOpenWorldWizard(true);
+      const cleaned = new URLSearchParams(searchParams);
+      cleaned.delete('wizard');
+      setSearchParams(cleaned, { replace: true });
+    }
+  }, [isLegacyCharactersRedirect, navigate, rawTabParam, rawWizardParam, searchParams, setSearchParams]);
 
   useEffect(() => {
     if (prevSettingsTabRef.current !== null && prevSettingsTabRef.current !== activeTab) {
@@ -551,6 +569,7 @@ export function ProvidersSettingsPage() {
   const handleTabChange = (tab: SettingsTab) => {
     setActiveTab(tab);
     const next = new URLSearchParams(searchParams);
+    next.delete('wizard');
     if (tab === 'providers') {
       next.delete('tab');
     } else {
@@ -1577,7 +1596,6 @@ export function ProvidersSettingsPage() {
     message: string;
   } | null>(null);
   const [userRefLightboxOpen, setUserRefLightboxOpen] = useState(false);
-  const [townWorldPrompt, setTownWorldPrompt] = useState('');
   const [filterEnglishCot, setFilterEnglishCot] = useState(true);
   const [phoneDebounceEnabled, setPhoneDebounceEnabled] = useState(true);
   const [phoneDebounceMs, setPhoneDebounceMs] = useState(2000);
@@ -1599,11 +1617,6 @@ export function ProvidersSettingsPage() {
   const [newDateNote, setNewDateNote] = useState('');
   const [newDateError, setNewDateError] = useState<string | null>(null);
 
-  // Room descriptions local drafts (keyed by roomId)
-  const [roomDrafts, setRoomDrafts] = useState<Record<string, string>>({});
-  const [savingRoomId, setSavingRoomId] = useState<string | null>(null);
-  const [expandedPlaces, setExpandedPlaces] = useState<Record<string, boolean>>({});
-
   useEffect(() => {
     if (!systemConfig) return;
     if (systemConfig === selfPatchedSystemConfigRef.current) {
@@ -1614,7 +1627,6 @@ export function ProvidersSettingsPage() {
     setUserDesc(systemConfig.user_persona?.description ?? '');
     setUserAppearanceTags(systemConfig.user_persona?.appearance_tags ?? '');
     setUserRefImageUrl(systemConfig.user_persona?.ref_image_url ?? null);
-    setTownWorldPrompt(systemConfig.town_world_prompt ?? '');
     setFilterEnglishCot(Boolean(systemConfig.aether_filter_english_cot));
     setPhoneDebounceEnabled(Boolean(systemConfig.phone_debounce_enabled));
     setPhoneDebounceMs(Number(systemConfig.phone_debounce_ms ?? 2000));
@@ -1696,19 +1708,6 @@ export function ProvidersSettingsPage() {
       setSavingImportantDates(false);
     }
   };
-
-  useEffect(() => {
-    const nextDrafts: Record<string, string> = {};
-    const nextExpanded: Record<string, boolean> = {};
-    places.forEach((pl, idx) => {
-      nextExpanded[pl.id] = idx < 2;
-      pl.rooms.forEach((r) => {
-        nextDrafts[r.id] = r.description ?? '';
-      });
-    });
-    setRoomDrafts((prev) => ({ ...nextDrafts, ...prev }));
-    setExpandedPlaces((prev) => (Object.keys(prev).length > 0 ? prev : nextExpanded));
-  }, [places]);
 
   const userRefImageSrc = userRefImageUrl ? buildApiUrl(userRefImageUrl) : null;
   const userRefBusy = uploadingUserRef || extractingUserTags || deletingUserRef;
@@ -1919,7 +1918,6 @@ export function ProvidersSettingsPage() {
           description: userDesc,
           appearance_tags: userAppearanceTags,
         },
-        town_world_prompt: townWorldPrompt,
         aether_filter_english_cot: filterEnglishCot,
         phone_debounce_enabled: phoneDebounceEnabled,
         phone_debounce_ms: Math.max(200, Math.min(10000, Number(phoneDebounceMs) || 2000)),
@@ -1935,27 +1933,12 @@ export function ProvidersSettingsPage() {
       await loadBootstrap(true);
       setImportantDatesDirty(false);
       setUserRefNotice(null);
-      pushToast({ type: 'success', message: '我的资料、全局场景与对话偏好已保存' });
+      pushToast({ type: 'success', message: '我的资料与对话偏好已保存' });
     } catch (err) {
       pushApiError(err, '保存资料与偏好失败');
     } finally {
       profileMutationInFlightRef.current = false;
       setSavingProfile(false);
-    }
-  };
-
-  const handleSaveRoomDescription = async (roomId: string, roomName: string) => {
-    setSavingRoomId(roomId);
-    try {
-      // Preserve room description whitespace verbatim (no .trim())
-      const desc = roomDrafts[roomId] ?? '';
-      await api.updateRoom(roomId, { description: desc });
-      await refreshWorld();
-      pushToast({ type: 'success', message: `房间「${roomName}」环境描述已保存` });
-    } catch (err) {
-      pushApiError(err, `保存房间「${roomName}」描述失败`);
-    } finally {
-      setSavingRoomId(null);
     }
   };
 
@@ -2152,11 +2135,11 @@ export function ProvidersSettingsPage() {
             <span>模型与小镇设置</span>
           </h1>
           <p className="text-xs sm:text-sm text-[#6E6259] mt-1">
-            管理独立模型供应商与多 Key 分组、模型分配、我的资料、三层场景、语音推送与生图引擎
+            管理独立模型供应商与多 Key 分组、模型分配、我的资料、语音推送、生图引擎与多世界地图
           </p>
         </div>
 
-        {/* 4 Segmented Tabs (Single-Row Accessible Tablist) */}
+        {/* 5 Segmented Tabs (Single-Row Accessible Tablist) */}
         <div
           ref={settingsTabListRef}
           role="tablist"
@@ -2175,7 +2158,7 @@ export function ProvidersSettingsPage() {
             onClick={() => handleTabChange('providers')}
             onFocus={(e) => scrollTabIntoView(e.currentTarget)}
             {...(activeTab === 'providers' ? ({ focusgroupstart: '' } as Record<string, unknown>) : {})}
-            className={`tide-tab shrink-0 inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
+            className={`tide-tab shrink-0 min-h-[44px] inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
               activeTab === 'providers'
                 ? 'bg-white text-[#2C2520] shadow-xs'
                 : 'text-[#6E6259] hover:text-[#2C2520]'
@@ -2195,7 +2178,7 @@ export function ProvidersSettingsPage() {
             onClick={() => handleTabChange('profile')}
             onFocus={(e) => scrollTabIntoView(e.currentTarget)}
             {...(activeTab === 'profile' ? ({ focusgroupstart: '' } as Record<string, unknown>) : {})}
-            className={`tide-tab shrink-0 inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
+            className={`tide-tab shrink-0 min-h-[44px] inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
               activeTab === 'profile'
                 ? 'bg-white text-[#2C2520] shadow-xs'
                 : 'text-[#6E6259] hover:text-[#2C2520]'
@@ -2215,7 +2198,7 @@ export function ProvidersSettingsPage() {
             onClick={() => handleTabChange('voice-proactive')}
             onFocus={(e) => scrollTabIntoView(e.currentTarget)}
             {...(activeTab === 'voice-proactive' ? ({ focusgroupstart: '' } as Record<string, unknown>) : {})}
-            className={`tide-tab shrink-0 inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
+            className={`tide-tab shrink-0 min-h-[44px] inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
               activeTab === 'voice-proactive'
                 ? 'bg-white text-[#2C2520] shadow-xs'
                 : 'text-[#6E6259] hover:text-[#2C2520]'
@@ -2235,7 +2218,7 @@ export function ProvidersSettingsPage() {
             onClick={() => handleTabChange('image-gen')}
             onFocus={(e) => scrollTabIntoView(e.currentTarget)}
             {...(activeTab === 'image-gen' ? ({ focusgroupstart: '' } as Record<string, unknown>) : {})}
-            className={`tide-tab shrink-0 inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
+            className={`tide-tab shrink-0 min-h-[44px] inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
               activeTab === 'image-gen'
                 ? 'bg-white text-[#2C2520] shadow-xs'
                 : 'text-[#6E6259] hover:text-[#2C2520]'
@@ -2243,6 +2226,26 @@ export function ProvidersSettingsPage() {
           >
             <ImageIcon className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />
             <span>生图引擎</span>
+          </button>
+
+          <button
+            id={`${settingsTabIdPrefix}-world`}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'world'}
+            tabIndex={HAS_NATIVE_FOCUSGROUP ? undefined : activeTab === 'world' ? 0 : -1}
+            data-testid="settings-tab-world"
+            onClick={() => handleTabChange('world')}
+            onFocus={(e) => scrollTabIntoView(e.currentTarget)}
+            {...(activeTab === 'world' ? ({ focusgroupstart: '' } as Record<string, unknown>) : {})}
+            className={`tide-tab shrink-0 min-h-[44px] inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
+              activeTab === 'world'
+                ? 'bg-white text-[#2C2520] shadow-xs'
+                : 'text-[#6E6259] hover:text-[#2C2520]'
+            }`}
+          >
+            <Globe2 className="w-3.5 h-3.5 text-[#5E836D]" aria-hidden="true" />
+            <span>世界与地图</span>
           </button>
         </div>
       </div>
@@ -3896,27 +3899,13 @@ export function ProvidersSettingsPage() {
               </div>
             </section>
 
-            {/* Town World Prompt + Dialogue Preferences */}
+            {/* Dialogue & Sleep Preferences */}
             <section className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-4 shadow-[0_2px_14px_rgba(44,37,32,0.04)]">
               <div className="pb-3 border-b border-[#F2ECE3]">
                 <h2 className="text-base font-semibold text-[#2C2520] flex items-center gap-2">
-                  <Globe2 className="w-4 h-4 text-[#5E836D]" />
-                  <span>小镇全局场景与对话偏好</span>
+                  <Globe2 className="w-4 h-4 text-[#5E836D]" aria-hidden="true" />
+                  <span>对话与作息偏好</span>
                 </h2>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-[#6E6259] mb-1">
-                  小镇全局场景（town_world_prompt）
-                </label>
-                <textarea
-                  rows={4}
-                  data-testid="settings-town-world-prompt"
-                  value={townWorldPrompt}
-                  onChange={(e) => setTownWorldPrompt(e.target.value)}
-                  placeholder="三层场景第一层：描述整个小镇的环境基调、氛围与共同生活背景…"
-                  className="w-full px-3.5 py-2.5 rounded-2xl bg-[#FAF7F2] border border-[#E8E0D5] text-sm text-[#2C2520] leading-relaxed focus:border-[#5E836D] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#4D6E5A]"
-                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
@@ -4618,103 +4607,34 @@ export function ProvidersSettingsPage() {
             )}
           </section>
 
-          {/* Places & Rooms Environment Descriptions (Three-layer scene M1-09) */}
-          <section className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-4 shadow-[0_2px_14px_rgba(44,37,32,0.04)]">
-            <div className="pb-3 border-b border-[#F2ECE3]">
-              <h2 className="text-base font-semibold text-[#2C2520] flex items-center gap-2">
-                <MapPin className="w-4 h-4 text-[#5E836D]" />
-                <span>地点与房间环境描述管理</span>
-              </h2>
-              <p className="text-xs text-[#6E6259] mt-0.5">
-                三层场景的房间细节层：修改任一房间描述后，进入该房间当面聊天会立即感知新环境
-              </p>
+          {/* One-Click Jump Card to Unified "World & Map" Tab */}
+          <section
+            data-testid="profile-world-redirect-card"
+            className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 shadow-[0_2px_14px_rgba(44,37,32,0.04)] flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-2xl bg-[#EEF5F0] border border-[#CFE3D6] text-[#355A44] flex items-center justify-center shrink-0">
+                <MapPin className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div className="min-w-0 space-y-0.5">
+                <h2 className="text-sm sm:text-base font-semibold text-[#2C2520]">
+                  世界观设定与小镇地图
+                </h2>
+                <p className="text-xs text-[#6E6259] leading-relaxed">
+                  世界观设定与小镇地图已统一升级至『世界与地图』标签页，支持多世界切换、主题皮肤、坐标拖拽、房间描述与 AI 生图。
+                </p>
+              </div>
             </div>
 
-            <div className="space-y-3">
-              {places.map((place) => {
-                const isOpen = Boolean(expandedPlaces[place.id]);
-                return (
-                  <div
-                    key={place.id}
-                    className="rounded-2xl border border-[#EAE2D7] overflow-hidden bg-[#FCFBF8]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedPlaces((prev) => ({ ...prev, [place.id]: !prev[place.id] }))
-                      }
-                      className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left hover:bg-[#F5EFE6] transition-colors cursor-pointer"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold text-[#2C2520] flex items-center gap-2">
-                          <span>{place.name}</span>
-                          <span className="text-[11px] font-normal text-[#8C7F74]">
-                            {place.rooms.length} 个房间
-                          </span>
-                        </div>
-                        {place.description && (
-                          <p className="text-xs text-[#6E6259] truncate mt-0.5">
-                            {place.description}
-                          </p>
-                        )}
-                      </div>
-                      {isOpen ? (
-                        <ChevronUp className="w-4 h-4 text-[#9C8F84] shrink-0" />
-                      ) : (
-                        <ChevronDown className="w-4 h-4 text-[#9C8F84] shrink-0" />
-                      )}
-                    </button>
-
-                    {isOpen && (
-                      <div className="p-4 pt-2 border-t border-[#F0EAE0] space-y-3">
-                        {place.rooms.map((room) => (
-                          <div
-                            key={room.id}
-                            data-testid={`room-editor-${room.id}`}
-                            className="p-3.5 rounded-2xl bg-white border border-[#EFE8DC] space-y-2"
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2">
-                                <span className="text-xs font-semibold text-[#2C2520]">
-                                  {room.name}
-                                </span>
-                                <span className="text-[10px] font-mono text-[#9C8F84]">
-                                  {room.id}
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                data-testid={`room-save-${room.id}`}
-                                disabled={savingRoomId === room.id}
-                                onClick={() => void handleSaveRoomDescription(room.id, room.name)}
-                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#5E836D] hover:bg-[#4D6E5A] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
-                              >
-                                {savingRoomId === room.id ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : (
-                                  <Save className="w-3 h-3" />
-                                )}
-                                <span>保存房间描述</span>
-                              </button>
-                            </div>
-                            <textarea
-                              rows={2}
-                              data-testid={`room-desc-input-${room.id}`}
-                              value={roomDrafts[room.id] ?? room.description ?? ''}
-                              onChange={(e) =>
-                                setRoomDrafts((prev) => ({ ...prev, [room.id]: e.target.value }))
-                              }
-                              placeholder="描述这个房间的光线、陈设、气味与细节…"
-                              className="w-full px-3 py-2 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] leading-relaxed focus:border-[#5E836D] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#4D6E5A]"
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            <button
+              type="button"
+              data-testid="profile-goto-world-tab-btn"
+              onClick={() => handleTabChange('world')}
+              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#5E836D] hover:bg-[#4D6E5A] text-white text-xs font-semibold shrink-0 motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#456B54]"
+            >
+              <span>前往管理</span>
+              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
           </section>
         </div>
       )}
@@ -4737,6 +4657,21 @@ export function ProvidersSettingsPage() {
         <div role="tabpanel" aria-labelledby={`${settingsTabIdPrefix}-image-gen`}>
           <Suspense fallback={<SettingsPanelFallback label="正在加载生图引擎配置…" />}>
             <ImageGenSettingsPanel characters={characters} />
+          </Suspense>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 5: WORLD & MAP WORKSPACE                                          */}
+      {/* ===================================================================== */}
+      {activeTab === 'world' && (
+        <div role="tabpanel" aria-labelledby={`${settingsTabIdPrefix}-world`}>
+          <Suspense fallback={<SettingsPanelFallback label="正在加载世界与地图工作台…" />}>
+            <WorldSettingsPanel
+              autoOpenWizard={autoOpenWorldWizard}
+              onAutoOpenWizardConsumed={() => setAutoOpenWorldWizard(false)}
+              onGoToImageGenTab={() => handleTabChange('image-gen')}
+            />
           </Suspense>
         </div>
       )}

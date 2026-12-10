@@ -28,6 +28,7 @@ from app.chat.voice_tag import (
 )
 from app.config import AppError, Settings
 from app.db.database import Database
+from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.prompt.templates import (
     DYNAMIC_SLOT_TAGS,
     escape_angle_brackets,
@@ -36,6 +37,7 @@ from app.prompt.templates import (
     substitute_template_vars,
 )
 from app.world import wardrobe_store
+from app.world.map_service import get_active_world_id
 
 logger = logging.getLogger(__name__)
 
@@ -461,19 +463,40 @@ class PromptComposer:
             user_name = "你"
             user_desc = str(user_persona_cfg or "")
 
-        town_world_prompt = str(await self.db.get_config("town_world_prompt", "") or "")
+        raw_world_prompt = await self.db.get_config("town_world_prompt", None)
+        active_world_id = await get_active_world_id(self.db)
+        world_name = str(BUILTIN_TIDE_TOWN_META.get("name") or "潮汐小镇")
+        world_row_prompt = ""
+        try:
+            wrow = await self.db.fetchone(
+                "SELECT id, name, world_prompt FROM worlds WHERE id = ?",
+                (active_world_id,),
+            )
+            if wrow is None and active_world_id != BUILTIN_TIDE_TOWN_WORLD_ID:
+                wrow = await self.db.fetchone(
+                    "SELECT id, name, world_prompt FROM worlds WHERE id = ?",
+                    (BUILTIN_TIDE_TOWN_WORLD_ID,),
+                )
+            if wrow is not None:
+                if wrow["name"] and str(wrow["name"]).strip():
+                    world_name = str(wrow["name"]).strip()
+                world_row_prompt = str(wrow["world_prompt"] or "")
+        except Exception:  # noqa: BLE001
+            pass
+
+        town_world_prompt = str(raw_world_prompt) if raw_world_prompt is not None else world_row_prompt
         user_room_id = await self.db.get_config("user_room_id", None)
         history_max_turns = int(await self.db.get_config("history_max_turns", 24))
         history_max_chars = int(await self.db.get_config("history_max_chars", 18000))
         vision_recent_turns = int(await self.db.get_config("vision_recent_turns", 3))
 
-        # Resolve character room & user room metadata
+        # Resolve character room & user room metadata strictly within active world
         char_room_id = state_row["room_id"] if state_row is not None else None
         active_room_id = room_id or char_room_id
 
-        char_loc = await self._load_room_context(char_room_id)
-        active_loc = await self._load_room_context(active_room_id)
-        user_loc = await self._load_room_context(user_room_id)
+        char_loc = await self._load_room_context(char_room_id, world_id=active_world_id)
+        active_loc = await self._load_room_context(active_room_id, world_id=active_world_id)
+        user_loc = await self._load_room_context(user_room_id, world_id=active_world_id)
 
         scope_place_id = active_loc["place_id"] if active_loc else None
         scope_room_id = active_loc["room_id"] if active_loc else None
@@ -762,6 +785,7 @@ class PromptComposer:
                     town_world_prompt=town_world_prompt,
                     scope_place_id=scope_place_id,
                     scope_room_id=scope_room_id,
+                    active_world_id=active_world_id,
                     max_chars=max_chars,
                     wb_result=wb_result,
                     wb_static_dropped=wb_static_dropped,
@@ -820,6 +844,7 @@ class PromptComposer:
                         effective_now_utc=effective_now_utc,
                         room_key=effective_room_key or None,
                         group_members=group_members,
+                        world_name=world_name,
                     )
                     if on_demand_tl:
                         on_demand_timeline_text = on_demand_tl
@@ -1015,6 +1040,7 @@ class PromptComposer:
         scope_place_id: str | None,
         scope_room_id: str | None,
         max_chars: int | None,
+        active_world_id: str | None = None,
         wb_result: Any = None,
         wb_static_dropped: list[dict[str, Any]] | None = None,
         memory_recall: Any = None,
@@ -1123,19 +1149,24 @@ class PromptComposer:
                     dropped.append({"source": "wb_static", "reason": "slot_max_chars_exceeded"})
                 return rendered, truncated, dropped
 
+            resolved_wid = active_world_id or await get_active_world_id(self.db)
             entries = await self.db.fetchall(
                 """
-                SELECT id, name, content, priority
-                FROM worldbook_entries
-                WHERE enabled = 1
-                  AND trigger_mode = 'constant'
-                  AND insertion_slot = 'static_prefix'
-                  AND (scope_character_id IS NULL OR scope_character_id = ?)
-                  AND (scope_place_id IS NULL OR scope_place_id = ?)
-                  AND (scope_room_id IS NULL OR scope_room_id = ?)
-                ORDER BY priority ASC, id ASC
+                SELECT wb.id, wb.name, wb.content, wb.priority
+                FROM worldbook_entries wb
+                LEFT JOIN town_places tp_p ON tp_p.id = wb.scope_place_id
+                LEFT JOIN rooms r_s ON r_s.id = wb.scope_room_id
+                LEFT JOIN town_places tp_r ON tp_r.id = r_s.place_id
+                WHERE wb.enabled = 1
+                  AND wb.trigger_mode = 'constant'
+                  AND wb.insertion_slot = 'static_prefix'
+                  AND (wb.scope_world_id IS NULL OR TRIM(wb.scope_world_id) = '' OR wb.scope_world_id = ?)
+                  AND (wb.scope_character_id IS NULL OR wb.scope_character_id = ?)
+                  AND (wb.scope_place_id IS NULL OR (wb.scope_place_id = ? AND tp_p.world_id = ?))
+                  AND (wb.scope_room_id IS NULL OR (wb.scope_room_id = ? AND tp_r.world_id = ?))
+                ORDER BY wb.priority ASC, wb.id ASC
                 """,
-                (character_id, scope_place_id, scope_room_id),
+                (resolved_wid, character_id, scope_place_id, resolved_wid, scope_room_id, resolved_wid),
             )
             if not entries:
                 return "", False, dropped
@@ -1434,6 +1465,7 @@ class PromptComposer:
         effective_now_utc: datetime | None = None,
         room_key: str | None = None,
         group_members: Sequence[str | dict[str, Any]] | None = None,
+        world_name: str = "潮汐小镇",
     ) -> tuple[str, str]:
         resolved_now_utc = effective_now_utc or now_utc or datetime.now(timezone.utc)
         current_dt = resolved_now_utc.astimezone(local_tz)
@@ -1445,7 +1477,7 @@ class PromptComposer:
 
         if channel == "in_person":
             loc = active_loc or char_loc or user_loc
-            place_name = loc["place_name"] if loc else "小镇"
+            place_name = loc["place_name"] if loc else world_name
             room_name = loc["room_name"] if loc else "房间"
             lines.append(f"此刻你与{user_name}正面对面同处「{place_name} · {room_name}」。")
 
@@ -1525,9 +1557,9 @@ class PromptComposer:
             else:
                 lines.append(f"同房在场人：只有你和{user_name}。")
         else:
-            c_place = char_loc["place_name"] if char_loc else "小镇"
+            c_place = char_loc["place_name"] if char_loc else world_name
             c_room = char_loc["room_name"] if char_loc else "自己的位置"
-            u_place = user_loc["place_name"] if user_loc else "小镇"
+            u_place = user_loc["place_name"] if user_loc else world_name
             u_room = user_loc["room_name"] if user_loc else "另一处房间"
             lines.append(
                 f"此刻你位于「{c_place} · {c_room}」，{user_name}位于「{u_place} · {u_room}」，"
@@ -1660,9 +1692,15 @@ class PromptComposer:
 
         return "\n".join(lines), on_demand_timeline
 
-    async def _load_room_context(self, room_id: str | None) -> dict[str, Any] | None:
+    async def _load_room_context(
+        self,
+        room_id: str | None,
+        *,
+        world_id: str | None = None,
+    ) -> dict[str, Any] | None:
         if not room_id:
             return None
+        resolved_wid = world_id or await get_active_world_id(self.db)
         row = await self.db.fetchone(
             """
             SELECT r.id AS room_id,
@@ -1673,9 +1711,9 @@ class PromptComposer:
                    tp.description AS place_description
             FROM rooms r
             JOIN town_places tp ON tp.id = r.place_id
-            WHERE r.id = ?
+            WHERE r.id = ? AND tp.world_id = ?
             """,
-            (room_id,),
+            (room_id, resolved_wid),
         )
         if row is None:
             return None

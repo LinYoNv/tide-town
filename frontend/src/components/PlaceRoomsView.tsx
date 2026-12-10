@@ -2,11 +2,19 @@ import { useState } from 'react';
 import { Flame, KeyRound, Loader2, Lock, MapPin, MessageCircle, Sparkles } from 'lucide-react';
 import { buildApiUrl } from '../lib/api';
 import type { PlaceRoomDetail, Room, TimeOfDay, TownMapPlace } from '../lib/types';
+import { getWorldThemeMeta } from '../lib/worldThemes';
+import { useAppStore } from '../stores/appStore';
 import { StorybookAvatar } from './StorybookAvatar';
 
 export type SpecialRoomIconKind = 'key-round' | 'flame' | 'lock' | 'sparkles';
 
-export function isSecretBasementRoom(room: Pick<Room, 'id' | 'name' | 'floor_id'>): boolean {
+export function isSecretBasementRoom(
+  room: Pick<Room, 'id' | 'name' | 'floor_id'> &
+    Partial<Pick<Room, 'room_role' | 'auto_schedule_excluded'>>,
+): boolean {
+  if (room.room_role === 'private_excluded' || room.auto_schedule_excluded === true) {
+    return true;
+  }
   const id = room.id.trim().toLowerCase();
   const floorId = (room.floor_id ?? '').trim().toLowerCase();
   const name = (room.name ?? '').trim();
@@ -46,8 +54,8 @@ export function RoomAccentIcon({
   return null;
 }
 
-export function getSecretRoomBadgeColors(tod: TimeOfDay) {
-  if (tod === 'night') {
+export function getSecretRoomBadgeColors(tod: TimeOfDay, isDarkTheme = false) {
+  if (tod === 'night' || isDarkTheme) {
     return {
       dot: '#D47282',
       bg: 'rgba(212, 114, 130, 0.16)',
@@ -65,6 +73,10 @@ export function getSecretRoomBadgeColors(tod: TimeOfDay) {
 
 function inferSketchKind(room: PlaceRoomDetail): 'basement' | 'living' | 'kitchen' | 'bath' | 'bed' | 'cafe' | 'book' | 'park' {
   if (isSecretBasementRoom(room)) return 'basement';
+  if (room.room_role === 'user_bedroom' || room.room_role === 'char_bedroom') return 'bed';
+  if (room.room_role === 'living') return 'living';
+  if (room.room_role === 'kitchen') return 'kitchen';
+  if (room.room_role === 'bath') return 'bath';
   const key = `${room.id} ${room.name} ${room.icon ?? ''}`.toLowerCase();
   if (key.includes('bed') || key.includes('卧室')) return 'bed';
   if (key.includes('living') || key.includes('客厅') || key.includes('sofa')) return 'living';
@@ -144,7 +156,12 @@ function RoomBgSketch({ room }: { room: PlaceRoomDetail }) {
   );
 }
 
-function getBedroomOwnerDotColor(room: PlaceRoomDetail): string | null {
+const CHAR_BEDROOM_DOT_PALETTE = ['#d46a84', '#c78b36', '#4fb6c6', '#8d74c7', '#5e836d'] as const;
+
+function getBedroomOwnerDotColor(room: PlaceRoomDetail, userBedroomRoomId?: string | null): string | null {
+  if (room.room_role === 'user_bedroom' || (userBedroomRoomId && room.id === userBedroomRoomId)) {
+    return '#2c6e63';
+  }
   const key = `${room.id} ${room.name}`.toLowerCase();
   if (key.includes('my_bed') || key.includes('bed_me') || key.includes('我的卧室') || key.includes('主角卧室')) {
     return '#2c6e63';
@@ -158,18 +175,40 @@ function getBedroomOwnerDotColor(room: PlaceRoomDetail): string | null {
   if (key.includes('char_c') || key.includes('bed_c') || key.includes('角色c')) {
     return '#4fb6c6';
   }
+  if (room.room_role === 'char_bedroom') {
+    let hash = 0;
+    for (let i = 0; i < room.id.length; i += 1) {
+      hash = (hash * 31 + room.id.charCodeAt(i)) >>> 0;
+    }
+    return CHAR_BEDROOM_DOT_PALETTE[hash % CHAR_BEDROOM_DOT_PALETTE.length];
+  }
   if (key.includes('bed') || key.includes('卧室')) {
     return '#8a7a6d';
   }
   return null;
 }
 
-function isBedroomRoom(room: PlaceRoomDetail, hasMultiFloors: boolean): boolean {
+function isBedroomRoom(
+  room: PlaceRoomDetail,
+  hasMultiFloors: boolean,
+  firstFloorId?: string | null,
+): boolean {
   if (isSecretBasementRoom(room)) return false;
+  if (room.room_role === 'user_bedroom' || room.room_role === 'char_bedroom') {
+    return true;
+  }
+  if (
+    room.room_role === 'living' ||
+    room.room_role === 'kitchen' ||
+    room.room_role === 'bath' ||
+    room.room_role === 'public'
+  ) {
+    return false;
+  }
   const key = `${room.id} ${room.name}`.toLowerCase();
   if (key.includes('bed') || key.includes('卧室')) return true;
   if (hasMultiFloors && room.floor_id) {
-    return room.floor_id !== '1f';
+    return room.floor_id !== (firstFloorId || '1f');
   }
   if (typeof room.room_y === 'number' && room.room_y >= 55) return true;
   return false;
@@ -184,6 +223,7 @@ interface PlaceRoomsViewProps {
   userRoomId: string | null;
   tod: TimeOfDay;
   movingRoomId: string | null;
+  homePlaceId?: string | null;
   onEnterRoom: (room: PlaceRoomDetail, mentionName?: string) => void;
   onMoveOnly: (room: PlaceRoomDetail) => void;
 }
@@ -194,10 +234,15 @@ export function PlaceRoomsView({
   userRoomId,
   tod,
   movingRoomId,
+  homePlaceId,
   onEnterRoom,
   onMoveOnly,
 }: PlaceRoomsViewProps) {
   const [failedImgUrls, setFailedImgUrls] = useState<Record<string, boolean>>({});
+  const activeWorld = useAppStore((s) => s.activeWorld);
+  const resolvedHomePlaceId = homePlaceId ?? activeWorld?.home_place_id ?? null;
+  const userBedroomRoomId = activeWorld?.user_bedroom_room_id ?? null;
+  const isDarkTheme = getWorldThemeMeta(activeWorld?.theme_key).isDark;
 
   const sortedRooms = [...rooms]
     .filter((r) => r.enabled !== false)
@@ -207,23 +252,29 @@ export function PlaceRoomsView({
     ? [...place.floors].sort((a, b) => a.sort_order - b.sort_order)
     : [];
   const hasMultiFloors = sortedFloors.length >= 2;
+  const firstFloorId = sortedFloors[0]?.id ?? null;
   const floorNameById = new Map(sortedFloors.map((f) => [f.id, f.name]));
   const defaultFloorName = sortedFloors[0]?.name ?? null;
 
   const isHomePlace =
-    place.id === 'home' || place.category === 'residential' || place.name.includes('家');
+    (resolvedHomePlaceId ? place.id === resolvedHomePlaceId : place.id === 'home') ||
+    place.category === 'residential';
   const secretRooms = sortedRooms.filter((r) => isSecretBasementRoom(r));
-  const bedroomRooms = sortedRooms.filter((r) => !isSecretBasementRoom(r) && isBedroomRoom(r, hasMultiFloors));
-  const publicRooms = sortedRooms.filter((r) => !isSecretBasementRoom(r) && !isBedroomRoom(r, hasMultiFloors));
+  const bedroomRooms = sortedRooms.filter(
+    (r) => !isSecretBasementRoom(r) && isBedroomRoom(r, hasMultiFloors, firstFloorId),
+  );
+  const publicRooms = sortedRooms.filter(
+    (r) => !isSecretBasementRoom(r) && !isBedroomRoom(r, hasMultiFloors, firstFloorId),
+  );
   const useHomeFloorplan = isHomePlace && publicRooms.length > 0 && bedroomRooms.length > 0;
-  const secretColors = getSecretRoomBadgeColors(tod);
+  const secretColors = getSecretRoomBadgeColors(tod, isDarkTheme);
 
   const renderRoomTile = (room: PlaceRoomDetail) => {
     const occupants = room.characters ?? [];
     const isHere = userRoomId === room.id;
     const isBusy = movingRoomId === room.id;
     const isSecret = isSecretBasementRoom(room);
-    const ownerDot = isSecret ? secretColors.dot : getBedroomOwnerDotColor(room);
+    const ownerDot = isSecret ? secretColors.dot : getBedroomOwnerDotColor(room, userBedroomRoomId);
     const specialIcon = normalizeSpecialRoomIcon(room.icon);
     const bgUrl = room.bg_image_url ? buildApiUrl(room.bg_image_url) : null;
     const showRoomArt = Boolean(bgUrl && !failedImgUrls[bgUrl]);
@@ -366,8 +417,8 @@ export function PlaceRoomsView({
             aria-label={`${enterLabel}：${room.name}`}
             className={`flex-1 min-h-9 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold motion-safe:transition-opacity hover:opacity-95 disabled:opacity-60 cursor-pointer ${FOCUS_RING}`}
             style={{
-              backgroundColor: 'var(--t-accent)',
-              color: tod === 'night' ? '#161d26' : '#ffffff',
+              backgroundColor: 'var(--t-accent-btn-bg, var(--t-accent))',
+              color: 'var(--t-accent-btn-ink, #ffffff)',
             }}
           >
             {isBusy ? (

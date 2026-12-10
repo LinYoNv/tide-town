@@ -22,6 +22,8 @@ from app.config import AppError
 from app.db.database import Database, utc_now_iso
 from app.image_gen.service import ImageGenService
 from app.image_gen.types import IMAGE_GEN_BACKENDS, normalize_prompt
+from app.world.map_service import get_active_world_id
+from app.world.schedule_service import load_active_world_meta
 from app.world.character_assets import (
     APPEARANCE_TAGS_MAX_CHARS,
     CHARACTER_ASSET_MAX_BYTES,
@@ -824,16 +826,115 @@ async def _fetch_character_with_state(
     )
 
 
+async def _resolve_active_world_spawn_room_id(db: Database) -> tuple[str, str | None]:
+    """Resolve (active_world_id, default_spawn_room_id -> first living room -> first enabled room)."""
+    world_meta = await load_active_world_meta(db)
+    active_wid = str(world_meta.get("id") or "tide_town")
+    rows = await db.fetchall(
+        """
+        SELECT r.id, r.room_role, r.auto_schedule_excluded
+        FROM rooms r
+        JOIN town_places tp ON tp.id = r.place_id
+        WHERE tp.world_id = ? AND r.enabled = 1 AND tp.enabled = 1
+        ORDER BY tp.sort_order ASC, r.sort_order ASC, r.id ASC
+        """,
+        (active_wid,),
+    )
+    if not rows:
+        return active_wid, None
+    room_ids = {str(r["id"]) for r in rows}
+    raw_spawn = world_meta.get("default_spawn_room_id")
+    if isinstance(raw_spawn, str) and raw_spawn.strip() in room_ids:
+        return active_wid, raw_spawn.strip()
+    for r in rows:
+        if str(r["room_role"] or "").strip().lower() == "living" and not bool(r["auto_schedule_excluded"]):
+            return active_wid, str(r["id"])
+    for r in rows:
+        if str(r["room_role"] or "").strip().lower() == "living":
+            return active_wid, str(r["id"])
+    for r in rows:
+        if not bool(r["auto_schedule_excluded"]):
+            return active_wid, str(r["id"])
+    return active_wid, str(rows[0]["id"])
+
+
+async def _upsert_character_world_profile_tx(
+    conn: Any,
+    *,
+    char_id: str,
+    world_id: str,
+    room_id: str | None,
+    routine: dict[str, Any],
+    now: str,
+) -> None:
+    """Sync character's (room_id, bedroom_room_id, favorite_rooms) into character_world_profiles for world_id."""
+    async with conn.execute("SELECT 1 FROM worlds WHERE id = ? LIMIT 1", (world_id,)) as cur:
+        if await cur.fetchone() is None:
+            return
+    async with conn.execute(
+        """
+        SELECT r.id
+        FROM rooms r
+        JOIN town_places tp ON tp.id = r.place_id
+        WHERE tp.world_id = ?
+        """,
+        (world_id,),
+    ) as cur:
+        world_room_ids = {str(r["id"]) for r in await cur.fetchall()}
+
+    safe_room_id = room_id.strip() if isinstance(room_id, str) and room_id.strip() in world_room_ids else None
+    raw_bed = routine.get("bedroom_room_id") if isinstance(routine, dict) else None
+    safe_bed_id = raw_bed.strip() if isinstance(raw_bed, str) and raw_bed.strip() in world_room_ids else None
+    raw_favs = routine.get("favorite_rooms") if isinstance(routine, dict) else None
+    safe_favs: list[str] = []
+    if isinstance(raw_favs, list):
+        seen: set[str] = set()
+        for item in raw_favs:
+            if isinstance(item, str) and item.strip() in world_room_ids and item.strip() not in seen:
+                seen.add(item.strip())
+                safe_favs.append(item.strip())
+
+    await conn.execute(
+        """
+        INSERT INTO character_world_profiles
+          (character_id, world_id, room_id, bedroom_room_id, favorite_rooms_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(character_id, world_id) DO UPDATE SET
+          room_id = excluded.room_id,
+          bedroom_room_id = excluded.bedroom_room_id,
+          favorite_rooms_json = excluded.favorite_rooms_json,
+          updated_at = excluded.updated_at
+        """,
+        (
+            char_id,
+            world_id,
+            safe_room_id,
+            safe_bed_id,
+            json.dumps(safe_favs, ensure_ascii=False),
+            now,
+        ),
+    )
+
+
 async def _validate_room_exists(db: Database, room_id: str | None) -> None:
     if room_id is None:
         return
-    row = await db.fetchone("SELECT id FROM rooms WHERE id = ?", (room_id,))
+    active_wid = await get_active_world_id(db)
+    row = await db.fetchone(
+        """
+        SELECT r.id
+        FROM rooms r
+        JOIN town_places tp ON tp.id = r.place_id
+        WHERE r.id = ? AND tp.world_id = ?
+        """,
+        (room_id, active_wid),
+    )
     if row is None:
         raise AppError(
             "ERR_ROOM_NOT_FOUND",
-            f"房间不存在：{room_id}",
+            f"房间不存在或不属于当前世界：{room_id}",
             status_code=400,
-            detail={"room_id": room_id},
+            detail={"room_id": room_id, "world_id": active_wid},
         )
 
 
@@ -850,8 +951,9 @@ async def _validate_and_normalize_default_routine(
         )
 
     normalized: dict[str, Any] = dict(routine)
+    active_wid = await get_active_world_id(db)
 
-    # 1. bedroom_room_id: optional string, must exist in rooms when non-empty
+    # 1. bedroom_room_id: optional string, must exist in active world's rooms when non-empty
     if "bedroom_room_id" in routine:
         raw_bed = routine["bedroom_room_id"]
         if raw_bed is None:
@@ -861,13 +963,21 @@ async def _validate_and_normalize_default_routine(
             if not cleaned_bed:
                 normalized["bedroom_room_id"] = None
             else:
-                row = await db.fetchone("SELECT id FROM rooms WHERE id = ?", (cleaned_bed,))
+                row = await db.fetchone(
+                    """
+                    SELECT r.id
+                    FROM rooms r
+                    JOIN town_places tp ON tp.id = r.place_id
+                    WHERE r.id = ? AND tp.world_id = ?
+                    """,
+                    (cleaned_bed, active_wid),
+                )
                 if row is None:
                     raise AppError(
                         "ERR_INVALID_DEFAULT_ROUTINE",
-                        f"专属卧室房间不存在：{cleaned_bed}",
+                        f"专属卧室房间不存在或不属于当前世界：{cleaned_bed}",
                         status_code=400,
-                        detail={"field": "bedroom_room_id", "room_id": cleaned_bed},
+                        detail={"field": "bedroom_room_id", "room_id": cleaned_bed, "world_id": active_wid},
                     )
                 normalized["bedroom_room_id"] = cleaned_bed
         else:
@@ -878,7 +988,7 @@ async def _validate_and_normalize_default_routine(
                 detail={"field": "bedroom_room_id"},
             )
 
-    # 2. favorite_rooms: list[str] of existing room IDs, deduplicated preserving order
+    # 2. favorite_rooms: list[str] of existing active-world room IDs, deduplicated preserving order
     if "favorite_rooms" in routine:
         raw_favs = routine["favorite_rooms"]
         if raw_favs is None:
@@ -909,17 +1019,22 @@ async def _validate_and_normalize_default_routine(
             if deduped:
                 placeholders = ",".join("?" for _ in deduped)
                 rows = await db.fetchall(
-                    f"SELECT id FROM rooms WHERE id IN ({placeholders})",
-                    deduped,
+                    f"""
+                    SELECT r.id
+                    FROM rooms r
+                    JOIN town_places tp ON tp.id = r.place_id
+                    WHERE r.id IN ({placeholders}) AND tp.world_id = ?
+                    """,
+                    (*deduped, active_wid),
                 )
                 existing_ids = {str(r["id"]) for r in rows}
                 missing = [rid for rid in deduped if rid not in existing_ids]
                 if missing:
                     raise AppError(
                         "ERR_INVALID_DEFAULT_ROUTINE",
-                        f"常去房间不存在：{', '.join(missing)}",
+                        f"常去房间不存在或不属于当前世界：{', '.join(missing)}",
                         status_code=400,
-                        detail={"field": "favorite_rooms", "missing_room_ids": missing},
+                        detail={"field": "favorite_rooms", "missing_room_ids": missing, "world_id": active_wid},
                     )
             normalized["favorite_rooms"] = deduped
 
@@ -1077,22 +1192,41 @@ async def import_character_card(
     if not isinstance(raw_routine, dict):
         raise AppError("ERR_INVALID_DEFAULT_ROUTINE", "default_routine 必须为 JSON 对象", status_code=400)
 
-    # Gracefully drop foreign bedroom/favorite_rooms IDs not present in this instance before standard validation.
+    # Gracefully drop foreign bedroom/favorite_rooms IDs not present in the active world before standard validation.
+    active_wid = await get_active_world_id(db)
     portable_routine = dict(raw_routine)
     if isinstance(portable_routine.get("bedroom_room_id"), str) and portable_routine["bedroom_room_id"].strip():
         bed_id = portable_routine["bedroom_room_id"].strip()
-        if await db.fetchone("SELECT id FROM rooms WHERE id = ?", (bed_id,)) is None:
-            logger.info("Character import dropped unknown bedroom_room_id=%r", bed_id)
+        bed_row = await db.fetchone(
+            """
+            SELECT r.id
+            FROM rooms r
+            JOIN town_places tp ON tp.id = r.place_id
+            WHERE r.id = ? AND tp.world_id = ?
+            """,
+            (bed_id, active_wid),
+        )
+        if bed_row is None:
+            logger.info("Character import dropped unknown/other-world bedroom_room_id=%r (world=%s)", bed_id, active_wid)
             portable_routine["bedroom_room_id"] = None
     if isinstance(portable_routine.get("favorite_rooms"), list):
         valid_favs: list[str] = []
         for rid in portable_routine["favorite_rooms"]:
             if isinstance(rid, str) and rid.strip():
                 clean_rid = rid.strip()
-                if await db.fetchone("SELECT id FROM rooms WHERE id = ?", (clean_rid,)) is not None:
+                fav_row = await db.fetchone(
+                    """
+                    SELECT r.id
+                    FROM rooms r
+                    JOIN town_places tp ON tp.id = r.place_id
+                    WHERE r.id = ? AND tp.world_id = ?
+                    """,
+                    (clean_rid, active_wid),
+                )
+                if fav_row is not None:
                     valid_favs.append(clean_rid)
                 else:
-                    logger.info("Character import dropped unknown favorite_room=%r", clean_rid)
+                    logger.info("Character import dropped unknown/other-world favorite_room=%r (world=%s)", clean_rid, active_wid)
         portable_routine["favorite_rooms"] = valid_favs
     validated_routine = await _validate_and_normalize_default_routine(db, portable_routine)
 
@@ -1113,8 +1247,7 @@ async def import_character_card(
     if initial_room_id is not None:
         await _validate_room_exists(db, initial_room_id)
     else:
-        default_room = await db.fetchone("SELECT id FROM rooms WHERE id = 'home_living'")
-        initial_room_id = "home_living" if default_room is not None else None
+        active_wid, initial_room_id = await _resolve_active_world_spawn_room_id(db)
 
     now = utc_now_iso()
     async with db.write_transaction() as conn:
@@ -1152,6 +1285,14 @@ async def import_character_card(
             VALUES (?, ?, '', 'planned', ?, ?)
             """,
             (char_id, initial_room_id, now, now),
+        )
+        await _upsert_character_world_profile_tx(
+            conn,
+            char_id=char_id,
+            world_id=active_wid,
+            room_id=initial_room_id,
+            routine=validated_routine,
+            now=now,
         )
         for item in prepared_wardrobe:
             item_id = f"wi_{secrets.token_hex(8)}"
@@ -1292,9 +1433,9 @@ async def create_character(
     initial_room_id = body.room_id
     if initial_room_id is not None:
         await _validate_room_exists(container.db, initial_room_id)
+        active_wid = await get_active_world_id(container.db)
     else:
-        default_room = await container.db.fetchone("SELECT id FROM rooms WHERE id = 'home_living'")
-        initial_room_id = "home_living" if default_room is not None else None
+        active_wid, initial_room_id = await _resolve_active_world_spawn_room_id(container.db)
 
     now = utc_now_iso()
     # CRITICAL: Save body.persona_text verbatim with zero strip() or transformation!
@@ -1335,6 +1476,14 @@ async def create_character(
             VALUES (?, ?, ?, 'planned', ?, ?)
             """,
             (char_id, initial_room_id, body.activity_text, now, now),
+        )
+        await _upsert_character_world_profile_tx(
+            conn,
+            char_id=char_id,
+            world_id=active_wid,
+            room_id=initial_room_id,
+            routine=validated_routine,
+            now=now,
         )
 
     user_room_id = await container.db.get_config("user_room_id")
@@ -1485,6 +1634,29 @@ async def update_character(
                     """,
                     (next_room, next_act, now, char_id),
                 )
+
+        if "default_routine" in fields_set or "room_id" in fields_set:
+            active_wid = await get_active_world_id(conn)
+            async with conn.execute(
+                "SELECT room_id FROM character_states WHERE character_id = ?",
+                (char_id,),
+            ) as cur:
+                cur_st = await cur.fetchone()
+            effective_room = cur_st["room_id"] if cur_st is not None else None
+            try:
+                effective_routine = json.loads(new_routine_json or "{}")
+                if not isinstance(effective_routine, dict):
+                    effective_routine = {}
+            except (TypeError, ValueError):
+                effective_routine = {}
+            await _upsert_character_world_profile_tx(
+                conn,
+                char_id=char_id,
+                world_id=active_wid,
+                room_id=effective_room,
+                routine=effective_routine,
+                now=now,
+            )
 
     user_room_id = await container.db.get_config("user_room_id")
     updated = await _fetch_character_with_state(

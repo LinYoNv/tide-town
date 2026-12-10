@@ -323,9 +323,11 @@ export function WardrobePage({
 }: WardrobePageProps = {}) {
   const [searchParams, setSearchParams] = useSearchParams();
   const characters = useAppStore((s) => s.characters);
+  const activeWorld = useAppStore((s) => s.activeWorld);
   const refreshWorld = useAppStore((s) => s.refreshWorld);
   const pushToast = useAppStore((s) => s.pushToast);
   const pushApiError = useAppStore((s) => s.pushApiError);
+  const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
 
   const enabledChars = useMemo(() => {
     const enabled = characters.filter((c) => c.enabled);
@@ -1632,7 +1634,7 @@ export function WardrobePage({
     >
       <CloudSun className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
       <label htmlFor={weatherInputId} className="visually-hidden">
-        今日小镇天气
+        今日{worldShortName}天气
       </label>
       <input
         id={weatherInputId}
@@ -1688,8 +1690,8 @@ export function WardrobePage({
       type="button"
       data-testid="wardrobe-weather-badge"
       onClick={handleOpenWeatherEdit}
-      aria-label={`${weatherDisplayText}，点击微调今日小镇天气`}
-      title="点击微调今日小镇天气（最多 24 字）"
+      aria-label={`${weatherDisplayText}，点击微调今日${worldShortName}天气`}
+      title={`点击微调今日${worldShortName}天气（最多 24 字）`}
       className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 min-h-[34px] rounded-full bg-[#EEF5F7] hover:bg-[#E3EFF3] border border-[#D4E6EC] text-xs font-medium text-[#2F5B6B] motion-safe:transition-colors cursor-pointer max-w-full min-w-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3F5872]"
     >
       <CloudSun className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />

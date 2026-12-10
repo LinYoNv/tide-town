@@ -28,9 +28,11 @@ from app.chat.timeline_service import (
 from app.chat.turn_orchestrator import TurnOrchestrator
 from app.config import AppError
 from app.db.database import Database, utc_now_iso
+from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.image_gen.chat_image import generate_image_for_message
 from app.prompt.composer import PromptComposer
 from app.world.calendar_context import get_calendar_context, get_local_now
+from app.world.map_service import get_active_world_id
 from app.world.wardrobe_assets import build_wardrobe_asset_url, normalize_etag
 
 logger = logging.getLogger(__name__)
@@ -471,11 +473,29 @@ async def _build_memoir_data(
     }
 
 
-def _render_memoir_markdown(memoir: dict[str, Any]) -> str:
+async def _load_active_world_id_and_name(db: Database) -> tuple[str, str]:
+    default_name = str(BUILTIN_TIDE_TOWN_META.get("name") or "潮汐小镇")
+    try:
+        active_wid = await get_active_world_id(db)
+        row = await db.fetchone("SELECT id, name FROM worlds WHERE id = ?", (active_wid,))
+        if row is None and active_wid != BUILTIN_TIDE_TOWN_WORLD_ID:
+            row = await db.fetchone(
+                "SELECT id, name FROM worlds WHERE id = ?",
+                (BUILTIN_TIDE_TOWN_WORLD_ID,),
+            )
+        if row is not None and row["name"] and str(row["name"]).strip():
+            return str(row["id"]), str(row["name"]).strip()
+        return active_wid, default_name
+    except Exception:  # noqa: BLE001
+        return BUILTIN_TIDE_TOWN_WORLD_ID, default_name
+
+
+def _render_memoir_markdown(memoir: dict[str, Any], *, world_name: str | None = None) -> str:
     month = str(memoir.get("month") or "")
+    resolved_world_name = (world_name or str(memoir.get("world_name") or "")).strip() or "潮汐小镇"
     summary = memoir.get("summary") or {}
     lines: list[str] = [
-        f"# 潮汐小镇 · {month} 回忆录",
+        f"# {resolved_world_name} · {month} 回忆录",
         "",
         (
             f"> 共收录 {memoir.get('total_days', 0)} 天时光："
@@ -560,8 +580,9 @@ def _esc_multiline(val: Any) -> str:
     return _esc(val).replace("\r\n", "\n").replace("\n", "<br>")
 
 
-def _render_memoir_html(memoir: dict[str, Any]) -> str:
+def _render_memoir_html(memoir: dict[str, Any], *, world_name: str | None = None) -> str:
     month = _esc(memoir.get("month"))
+    resolved_world_name = _esc((world_name or str(memoir.get("world_name") or "")).strip() or "潮汐小镇")
     summary = memoir.get("summary") or {}
     days = memoir.get("days") or []
 
@@ -654,7 +675,7 @@ def _render_memoir_html(memoir: dict[str, Any]) -> str:
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '  <meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">\n'
-        f"  <title>潮汐小镇 · {month} 回忆录</title>\n"
+        f"  <title>{resolved_world_name} · {month} 回忆录</title>\n"
         "  <style>\n"
         "    body{margin:0;padding:24px 16px;background:#faf6f0;color:#2f2925;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;line-height:1.7;}\n"
         "    main{max-width:760px;margin:0 auto;}\n"
@@ -678,7 +699,7 @@ def _render_memoir_html(memoir: dict[str, Any]) -> str:
         "</head>\n"
         "<body>\n"
         "  <main>\n"
-        f"    <header><h1>潮汐小镇 · {month} 回忆录</h1><p class=\"summary\">{_esc(summary_text)}</p></header>\n"
+        f"    <header><h1>{resolved_world_name} · {month} 回忆录</h1><p class=\"summary\">{_esc(summary_text)}</p></header>\n"
         f"    {''.join(day_blocks)}\n"
         "  </main>\n"
         "</body>\n"
@@ -1168,12 +1189,13 @@ async def get_phone_channel_summaries(
         }
         for c in char_rows
     ]
+    _, active_world_name = await _load_active_world_id_and_name(db)
     target_channels.append(
         {
             "room_key": "phone:group",
             "kind": "group",
             "character_id": None,
-            "title": "小镇群聊",
+            "title": f"{active_world_name}群聊",
             "avatar_url": None,
         }
     )
@@ -1540,15 +1562,17 @@ async def export_chat_memoir(
         month=month,
         limit_days=limit_days,
     )
+    active_wid, active_world_name = await _load_active_world_id_and_name(container.db)
     resolved_month = memoir["month"]
+    file_slug = "tide-town" if active_wid == BUILTIN_TIDE_TOWN_WORLD_ID else re.sub(r"[^a-zA-Z0-9-]+", "-", active_wid).strip("-") or "world"
     if clean_fmt == "md":
-        body_text = _render_memoir_markdown(memoir)
+        body_text = _render_memoir_markdown(memoir, world_name=active_world_name)
         media_type = "text/markdown; charset=utf-8"
-        filename = f"tide-town-memoir-{resolved_month}.md"
+        filename = f"{file_slug}-memoir-{resolved_month}.md"
     else:
-        body_text = _render_memoir_html(memoir)
+        body_text = _render_memoir_html(memoir, world_name=active_world_name)
         media_type = "text/html; charset=utf-8"
-        filename = f"tide-town-memoir-{resolved_month}.html"
+        filename = f"{file_slug}-memoir-{resolved_month}.html"
 
     return Response(
         content=body_text.encode("utf-8"),

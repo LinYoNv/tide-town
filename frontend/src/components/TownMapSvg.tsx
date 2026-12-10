@@ -1,5 +1,49 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { Footprints, Move, Loader2 } from 'lucide-react';
+import {
+  Anchor,
+  Bed,
+  BookOpen,
+  Building2,
+  Castle,
+  Church,
+  Coffee,
+  Compass,
+  Cpu,
+  DoorOpen,
+  Flame,
+  FlaskConical,
+  Footprints,
+  Globe,
+  GraduationCap,
+  Heart,
+  Home,
+  KeyRound,
+  Landmark,
+  Library,
+  Loader2,
+  MapPin,
+  Moon,
+  Mountain,
+  Move,
+  Music,
+  Palette,
+  Radio,
+  Rocket,
+  Server,
+  Shield,
+  ShoppingBag,
+  Sparkles,
+  Star,
+  Store,
+  Sun,
+  Sword,
+  Terminal,
+  TrainFront,
+  Trees,
+  UtensilsCrossed,
+  Waves,
+  type LucideIcon,
+} from 'lucide-react';
 import '../styles/town-map.css';
 import { buildApiUrl, isCharacterTransitExpired } from '../lib/api';
 import {
@@ -7,7 +51,15 @@ import {
   pickRepresentativeBubble,
   selectThoughtBubble,
 } from '../lib/thoughtBubble';
-import type { CharacterTransit, MapCharacterBrief, TimeOfDay, TownMapPlace } from '../lib/types';
+import type {
+  CharacterTransit,
+  MapCharacterBrief,
+  TimeOfDay,
+  TownMapPlace,
+  WorldSummary,
+  WorldThemeKey,
+} from '../lib/types';
+import { resolveWorldThemeKey } from '../lib/worldThemes';
 import { useAppStore } from '../stores/appStore';
 import { CharacterThoughtBubble, useMediaQuery } from './CharacterThoughtBubble';
 import { sampleTransitPose, useActiveTransitClock } from './PlaceFloorplanView';
@@ -48,12 +100,578 @@ function isCrossBuildingTransit(transit: CharacterTransit): boolean {
   return transit.waypoints.some((w) => w.scope === 'town');
 }
 
+const PLACE_ICON_MAP: Record<string, LucideIcon> = {
+  home: Home,
+  house: Home,
+  residence: Home,
+  apartment: Building2,
+  building: Building2,
+  building2: Building2,
+  tower: Building2,
+  coffee: Coffee,
+  cafe: Coffee,
+  tea: Coffee,
+  teahouse: Coffee,
+  book: BookOpen,
+  bookopen: BookOpen,
+  bookstore: BookOpen,
+  library: Library,
+  scroll: BookOpen,
+  trees: Trees,
+  tree: Trees,
+  park: Trees,
+  garden: Trees,
+  forest: Trees,
+  landmark: Landmark,
+  plaza: Landmark,
+  shrine: Landmark,
+  temple: Landmark,
+  castle: Castle,
+  fortress: Castle,
+  palace: Castle,
+  church: Church,
+  cathedral: Church,
+  sparkles: Sparkles,
+  magic: Sparkles,
+  star: Star,
+  observatory: Star,
+  moon: Moon,
+  sun: Sun,
+  cpu: Cpu,
+  chip: Cpu,
+  cyber: Cpu,
+  terminal: Terminal,
+  code: Terminal,
+  server: Server,
+  radio: Radio,
+  signal: Radio,
+  compass: Compass,
+  port: Anchor,
+  harbor: Anchor,
+  anchor: Anchor,
+  waves: Waves,
+  sea: Waves,
+  beach: Waves,
+  mountain: Mountain,
+  peak: Mountain,
+  key: KeyRound,
+  keyround: KeyRound,
+  secret: KeyRound,
+  flame: Flame,
+  fire: Flame,
+  hearth: Flame,
+  utensils: UtensilsCrossed,
+  utensilscrossed: UtensilsCrossed,
+  restaurant: UtensilsCrossed,
+  tavern: UtensilsCrossed,
+  store: Store,
+  shop: Store,
+  market: Store,
+  shoppingbag: ShoppingBag,
+  graduationcap: GraduationCap,
+  academy: GraduationCap,
+  school: GraduationCap,
+  classroom: GraduationCap,
+  flask: FlaskConical,
+  flaskconical: FlaskConical,
+  lab: FlaskConical,
+  alchemy: FlaskConical,
+  shield: Shield,
+  guild: Shield,
+  sword: Sword,
+  arena: Sword,
+  music: Music,
+  theater: Music,
+  palette: Palette,
+  studio: Palette,
+  heart: Heart,
+  bed: Bed,
+  inn: Bed,
+  door: DoorOpen,
+  dooropen: DoorOpen,
+  train: TrainFront,
+  trainfront: TrainFront,
+  station: TrainFront,
+  rocket: Rocket,
+  spaceport: Rocket,
+  globe: Globe,
+  mappin: MapPin,
+};
+
+function resolvePlaceIcon(iconName?: string | null): LucideIcon {
+  if (!iconName) return MapPin;
+  const normalized = iconName.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  return PLACE_ICON_MAP[normalized] ?? MapPin;
+}
+
+interface GenericMapNode {
+  id: string;
+  sx: number;
+  sy: number;
+  isMeHere: boolean;
+  hasChars: boolean;
+}
+
+interface GenericMapEdge {
+  key: string;
+  d: string;
+  secondary?: boolean;
+}
+
+function buildTopologyEdges(nodes: GenericMapNode[]): GenericMapEdge[] {
+  const n = nodes.length;
+  if (n < 2) return [];
+
+  const inTree = new Array<boolean>(n).fill(false);
+  const minDist = new Array<number>(n).fill(Number.POSITIVE_INFINITY);
+  const parent = new Array<number>(n).fill(-1);
+  minDist[0] = 0;
+
+  const pairDistSq = (a: GenericMapNode, b: GenericMapNode) => {
+    const dx = a.sx - b.sx;
+    const dy = a.sy - b.sy;
+    return dx * dx + dy * dy;
+  };
+
+  for (let step = 0; step < n; step += 1) {
+    let u = -1;
+    let best = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < n; i += 1) {
+      if (!inTree[i] && minDist[i] < best) {
+        best = minDist[i];
+        u = i;
+      }
+    }
+    if (u === -1) break;
+    inTree[u] = true;
+    for (let v = 0; v < n; v += 1) {
+      if (!inTree[v]) {
+        const d2 = pairDistSq(nodes[u], nodes[v]);
+        if (d2 < minDist[v]) {
+          minDist[v] = d2;
+          parent[v] = u;
+        }
+      }
+    }
+  }
+
+  const edgePairs: Array<[number, number, boolean]> = [];
+  const usedPairs = new Set<string>();
+  const pairKey = (a: number, b: number) => (a < b ? `${a}-${b}` : `${b}-${a}`);
+
+  for (let v = 1; v < n; v += 1) {
+    const u = parent[v];
+    if (u >= 0) {
+      edgePairs.push([u, v, false]);
+      usedPairs.add(pairKey(u, v));
+    }
+  }
+
+  // Add one gentle secondary chord when >= 4 places so the topology forms an inviting circuit
+  if (n >= 4) {
+    let bestU = -1;
+    let bestV = -1;
+    let bestD2 = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < n; i += 1) {
+      for (let j = i + 1; j < n; j += 1) {
+        if (usedPairs.has(pairKey(i, j))) continue;
+        const d2 = pairDistSq(nodes[i], nodes[j]);
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestU = i;
+          bestV = j;
+        }
+      }
+    }
+    if (bestU >= 0 && bestV >= 0) {
+      edgePairs.push([bestU, bestV, true]);
+    }
+  }
+
+  return edgePairs.map(([u, v, secondary], idx) => {
+    const a = nodes[u];
+    const b = nodes[v];
+    const mx = (a.sx + b.sx) / 2;
+    const my = (a.sy + b.sy) / 2;
+    const dx = b.sx - a.sx;
+    const dy = b.sy - a.sy;
+    const len = Math.hypot(dx, dy) || 1;
+    const bend = Math.min(44, len * 0.14) * (idx % 2 === 0 ? 1 : -1);
+    const cx = mx - (dy / len) * bend;
+    const cy = my + (dx / len) * bend;
+    return {
+      key: `${a.id}__${b.id}`,
+      d: `M ${a.sx.toFixed(1)} ${a.sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${b.sx.toFixed(1)} ${b.sy.toFixed(1)}`,
+      secondary,
+    };
+  });
+}
+
+const STAR_POINTS: ReadonlyArray<[number, number, number]> = [
+  [84, 72, 1.8],
+  [186, 128, 1.3],
+  [272, 66, 2.1],
+  [388, 108, 1.4],
+  [512, 58, 1.9],
+  [648, 92, 1.3],
+  [792, 64, 2.2],
+  [924, 118, 1.5],
+  [1052, 74, 1.8],
+  [1138, 146, 1.4],
+  [134, 260, 1.2],
+  [318, 224, 1.6],
+  [860, 232, 1.5],
+  [1086, 286, 1.7],
+  [118, 490, 1.4],
+  [444, 594, 1.5],
+  [742, 612, 1.8],
+  [1044, 548, 1.4],
+];
+
+function GenericWorldMapSvg({
+  worldName,
+  themeKey,
+  tod,
+  nodes,
+}: {
+  worldName: string;
+  themeKey: WorldThemeKey;
+  tod: TimeOfDay;
+  nodes: GenericMapNode[];
+}) {
+  const edges = useMemo(() => buildTopologyEdges(nodes), [nodes]);
+  const isNight = tod === 'night';
+
+  const palette = useMemo(() => {
+    switch (themeKey) {
+      case 'cyber_neon':
+        return {
+          bgTop: isNight ? '#060a16' : '#091226',
+          bgBottom: isNight ? '#0a1124' : '#0f1c36',
+          glowA: 'rgba(34, 211, 238, 0.24)',
+          glowB: 'rgba(244, 114, 182, 0.20)',
+          grid: 'rgba(34, 211, 238, 0.14)',
+          accent: '#22d3ee',
+          secondary: '#f472b6',
+          road: 'rgba(34, 211, 238, 0.68)',
+          roadGlow: 'rgba(34, 211, 238, 0.22)',
+          pedestalFill: 'rgba(19, 28, 49, 0.86)',
+          pedestalStroke: 'rgba(34, 211, 238, 0.72)',
+          meStroke: '#5eead4',
+        };
+      case 'ink_wash':
+        return isNight
+          ? {
+              bgTop: '#131f20',
+              bgBottom: '#1a2a29',
+              glowA: 'rgba(115, 214, 194, 0.18)',
+              glowB: 'rgba(242, 155, 139, 0.14)',
+              grid: 'rgba(168, 212, 202, 0.12)',
+              accent: '#73d6c2',
+              secondary: '#f29b8b',
+              road: 'rgba(115, 214, 194, 0.56)',
+              roadGlow: 'rgba(115, 214, 194, 0.16)',
+              pedestalFill: 'rgba(24, 38, 38, 0.85)',
+              pedestalStroke: 'rgba(115, 214, 194, 0.65)',
+              meStroke: '#f29b8b',
+            }
+          : {
+              bgTop: '#e7eee6',
+              bgBottom: '#f4f7f1',
+              glowA: 'rgba(47, 111, 101, 0.14)',
+              glowB: 'rgba(184, 74, 57, 0.10)',
+              grid: 'rgba(47, 111, 101, 0.12)',
+              accent: '#2f6f65',
+              secondary: '#b84a39',
+              road: 'rgba(47, 111, 101, 0.55)',
+              roadGlow: 'rgba(47, 111, 101, 0.14)',
+              pedestalFill: 'rgba(250, 251, 248, 0.88)',
+              pedestalStroke: 'rgba(47, 111, 101, 0.62)',
+              meStroke: '#b84a39',
+            };
+      case 'starry_academy':
+        return {
+          bgTop: isNight ? '#0a0c1c' : '#11152e',
+          bgBottom: isNight ? '#131736' : '#1b2144',
+          glowA: 'rgba(226, 183, 107, 0.22)',
+          glowB: 'rgba(157, 139, 244, 0.24)',
+          grid: 'rgba(226, 183, 107, 0.15)',
+          accent: '#e2b76b',
+          secondary: '#a998fa',
+          road: 'rgba(226, 183, 107, 0.65)',
+          roadGlow: 'rgba(157, 139, 244, 0.24)',
+          pedestalFill: 'rgba(28, 33, 64, 0.88)',
+          pedestalStroke: 'rgba(226, 183, 107, 0.72)',
+          meStroke: '#8ee4d4',
+        };
+      case 'gothic_crimson':
+        return {
+          bgTop: isNight ? '#0e080c' : '#171016',
+          bgBottom: isNight ? '#1a1017' : '#241821',
+          glowA: 'rgba(196, 69, 88, 0.24)',
+          glowB: 'rgba(212, 175, 106, 0.18)',
+          grid: 'rgba(212, 175, 106, 0.15)',
+          accent: '#eb7a8b',
+          secondary: '#d4af6a',
+          road: 'rgba(212, 175, 106, 0.62)',
+          roadGlow: 'rgba(196, 69, 88, 0.22)',
+          pedestalFill: 'rgba(33, 24, 31, 0.88)',
+          pedestalStroke: 'rgba(212, 175, 106, 0.72)',
+          meStroke: '#eb7a8b',
+        };
+      default:
+        return isNight
+          ? {
+              bgTop: '#162235',
+              bgBottom: '#1f2f3c',
+              glowA: 'rgba(232, 163, 85, 0.20)',
+              glowB: 'rgba(134, 234, 213, 0.14)',
+              grid: 'rgba(226, 238, 250, 0.12)',
+              accent: '#e8a355',
+              secondary: '#86ead5',
+              road: 'rgba(232, 163, 85, 0.6)',
+              roadGlow: 'rgba(232, 163, 85, 0.18)',
+              pedestalFill: 'rgba(27, 39, 56, 0.88)',
+              pedestalStroke: 'rgba(232, 163, 85, 0.68)',
+              meStroke: '#86ead5',
+            }
+          : {
+              bgTop: '#e3efe6',
+              bgBottom: '#f2efe4',
+              glowA: 'rgba(200, 90, 58, 0.14)',
+              glowB: 'rgba(44, 110, 99, 0.14)',
+              grid: 'rgba(116, 98, 74, 0.14)',
+              accent: '#c85a3a',
+              secondary: '#2c6e63',
+              road: 'rgba(154, 114, 78, 0.56)',
+              roadGlow: 'rgba(200, 90, 58, 0.14)',
+              pedestalFill: 'rgba(255, 253, 249, 0.9)',
+              pedestalStroke: 'rgba(200, 90, 58, 0.58)',
+              meStroke: '#2c6e63',
+            };
+    }
+  }, [themeKey, isNight]);
+
+  return (
+    <svg
+      data-testid="town-generic-svg"
+      data-world-theme={themeKey}
+      role="img"
+      className="town-generic-svg"
+      viewBox="0 0 1200 690"
+      preserveAspectRatio="xMidYMid slice"
+      aria-label={`${worldName}主题坐标地图`}
+    >
+      <defs>
+        <linearGradient id="worldGenBgGrad" x1="0" y1="0" x2="0.4" y2="1">
+          <stop offset="0%" stopColor={palette.bgTop} />
+          <stop offset="100%" stopColor={palette.bgBottom} />
+        </linearGradient>
+        <radialGradient id="worldGenGlowA" cx="24%" cy="28%" r="48%">
+          <stop offset="0%" stopColor={palette.glowA} />
+          <stop offset="100%" stopColor="transparent" />
+        </radialGradient>
+        <radialGradient id="worldGenGlowB" cx="78%" cy="74%" r="52%">
+          <stop offset="0%" stopColor={palette.glowB} />
+          <stop offset="100%" stopColor="transparent" />
+        </radialGradient>
+        <pattern id="worldGenGrid" width="60" height="60" patternUnits="userSpaceOnUse">
+          <path
+            d="M 60 0 L 0 0 0 60"
+            fill="none"
+            stroke={palette.grid}
+            strokeWidth="1"
+          />
+        </pattern>
+      </defs>
+
+      {/* Base atmospheric canvas */}
+      <rect width="1200" height="690" fill="url(#worldGenBgGrad)" />
+      <rect width="1200" height="690" fill="url(#worldGenGlowA)" />
+      <rect width="1200" height="690" fill="url(#worldGenGlowB)" />
+
+      {/* Theme-specific procedural terrain & ornament layer */}
+      {themeKey === 'cyber_neon' && (
+        <g aria-hidden="true">
+          <rect width="1200" height="690" fill="url(#worldGenGrid)" opacity="0.85" />
+          <path
+            d="M0 540 L260 440 L540 480 L840 390 L1200 450"
+            fill="none"
+            stroke={palette.accent}
+            strokeWidth="1.2"
+            strokeOpacity="0.22"
+          />
+          <path
+            d="M0 170 L320 210 L620 150 L920 230 L1200 180"
+            fill="none"
+            stroke={palette.secondary}
+            strokeWidth="1.2"
+            strokeOpacity="0.2"
+          />
+          <circle cx="600" cy="345" r="240" fill="none" stroke={palette.accent} strokeDasharray="4 10" strokeOpacity="0.2" />
+          <circle cx="600" cy="345" r="380" fill="none" stroke={palette.secondary} strokeDasharray="2 14" strokeOpacity="0.16" />
+        </g>
+      )}
+
+      {themeKey === 'ink_wash' && (
+        <g aria-hidden="true">
+          <path
+            d="M0 240 Q180 120 380 205 T790 170 T1200 225 L1200 690 L0 690 Z"
+            fill={palette.accent}
+            opacity="0.08"
+          />
+          <path
+            d="M0 370 Q260 275 540 345 T1010 305 T1200 355 L1200 690 L0 690 Z"
+            fill={palette.accent}
+            opacity="0.07"
+          />
+          <path
+            d="M0 520 Q340 470 680 525 T1200 495"
+            fill="none"
+            stroke={palette.accent}
+            strokeWidth="1.5"
+            strokeOpacity="0.18"
+          />
+          <path
+            d="M0 555 Q310 515 650 562 T1200 538"
+            fill="none"
+            stroke={palette.accent}
+            strokeWidth="1"
+            strokeOpacity="0.14"
+          />
+          <rect
+            x="1096"
+            y="592"
+            width="42"
+            height="42"
+            rx="6"
+            fill="none"
+            stroke={palette.secondary}
+            strokeWidth="1.8"
+            strokeOpacity="0.32"
+          />
+          <circle cx="1117" cy="613" r="10" fill="none" stroke={palette.secondary} strokeWidth="1.2" strokeOpacity="0.28" />
+        </g>
+      )}
+
+      {themeKey === 'starry_academy' && (
+        <g aria-hidden="true">
+          <circle cx="600" cy="345" r="175" fill="none" stroke={palette.accent} strokeWidth="1" strokeOpacity="0.2" />
+          <circle cx="600" cy="345" r="290" fill="none" stroke={palette.secondary} strokeDasharray="5 9" strokeWidth="1.2" strokeOpacity="0.24" />
+          <circle cx="600" cy="345" r="420" fill="none" stroke={palette.accent} strokeDasharray="2 12" strokeWidth="1" strokeOpacity="0.16" />
+          <line x1="600" y1="30" x2="600" y2="660" stroke={palette.grid} strokeWidth="1" />
+          <line x1="60" y1="345" x2="1140" y2="345" stroke={palette.grid} strokeWidth="1" />
+          {STAR_POINTS.map(([cx, cy, r], i) => (
+            <circle
+              key={`star-${i}`}
+              cx={cx}
+              cy={cy}
+              r={r}
+              fill={i % 3 === 0 ? palette.accent : '#f2ecdd'}
+              opacity={0.45 + (i % 4) * 0.12}
+            />
+          ))}
+        </g>
+      )}
+
+      {themeKey === 'gothic_crimson' && (
+        <g aria-hidden="true">
+          <circle cx="600" cy="345" r="210" fill="none" stroke={palette.secondary} strokeWidth="1.2" strokeOpacity="0.22" />
+          <circle cx="600" cy="345" r="228" fill="none" stroke={palette.accent} strokeDasharray="3 8" strokeWidth="1" strokeOpacity="0.26" />
+          <circle cx="600" cy="345" r="360" fill="none" stroke={palette.secondary} strokeWidth="1" strokeOpacity="0.15" />
+          <path
+            d="M600 95 L645 300 L850 345 L645 390 L600 595 L555 390 L350 345 L555 300 Z"
+            fill="none"
+            stroke={palette.secondary}
+            strokeWidth="1"
+            strokeOpacity="0.18"
+          />
+          <rect
+            x="28"
+            y="24"
+            width="1144"
+            height="642"
+            rx="22"
+            fill="none"
+            stroke={palette.secondary}
+            strokeWidth="1"
+            strokeOpacity="0.18"
+          />
+        </g>
+      )}
+
+      {themeKey === 'warm_paper' && (
+        <g aria-hidden="true">
+          <rect width="1200" height="690" fill="url(#worldGenGrid)" opacity="0.55" />
+          <ellipse cx="320" cy="240" rx="260" ry="135" fill="none" stroke={palette.grid} strokeWidth="1.5" />
+          <ellipse cx="320" cy="240" rx="170" ry="85" fill="none" stroke={palette.grid} strokeWidth="1.2" />
+          <ellipse cx="890" cy="460" rx="280" ry="150" fill="none" stroke={palette.grid} strokeWidth="1.5" />
+          <ellipse cx="890" cy="460" rx="180" ry="92" fill="none" stroke={palette.grid} strokeWidth="1.2" />
+          <circle cx="1090" cy="110" r="36" fill="none" stroke={palette.accent} strokeOpacity="0.26" strokeWidth="1.2" />
+          <path d="M1090 66 L1096 110 L1090 154 L1084 110 Z" fill={palette.accent} opacity="0.22" />
+        </g>
+      )}
+
+      {/* Topological connecting roads (MST + circuit chord) */}
+      <g aria-hidden="true">
+        {edges.map((edge) => (
+          <g key={edge.key}>
+            <path
+              d={edge.d}
+              fill="none"
+              stroke={palette.roadGlow}
+              strokeWidth={edge.secondary ? 7 : 10}
+              strokeLinecap="round"
+            />
+            <path
+              d={edge.d}
+              fill="none"
+              stroke={palette.road}
+              strokeWidth={edge.secondary ? 1.8 : 2.6}
+              strokeDasharray={edge.secondary ? '5 8' : '9 7'}
+              strokeLinecap="round"
+              opacity={edge.secondary ? 0.62 : 0.92}
+            />
+          </g>
+        ))}
+      </g>
+
+      {/* Abstract geometric landmark pedestals anchored at each place coordinate */}
+      <g aria-hidden="true">
+        {nodes.map((node) => {
+          const stroke = node.isMeHere ? palette.meStroke : palette.pedestalStroke;
+          return (
+            <g key={`node-${node.id}`} transform={`translate(${node.sx.toFixed(1)}, ${node.sy.toFixed(1)})`}>
+              <circle
+                r={node.hasChars || node.isMeHere ? 34 : 26}
+                fill={node.isMeHere ? palette.glowB : palette.glowA}
+              />
+              <circle
+                r="18"
+                fill={palette.pedestalFill}
+                stroke={stroke}
+                strokeWidth={node.isMeHere ? 2.4 : 1.6}
+              />
+              <circle
+                r="7"
+                fill={node.hasChars ? palette.accent : stroke}
+                opacity={node.hasChars || node.isMeHere ? 0.92 : 0.58}
+              />
+            </g>
+          );
+        })}
+      </g>
+    </svg>
+  );
+}
+
 interface TownMapSvgProps {
   tod: TimeOfDay;
   places: TownMapPlace[];
   userRoomId: string | null;
   userPlaceId: string | null;
   userRoomName: string | null;
+  world?: WorldSummary | null;
   bgImageUrl?: string | null;
   bgNightImageUrl?: string | null;
   adjustMode?: boolean;
@@ -67,6 +685,7 @@ export function TownMapSvg({
   places,
   userPlaceId,
   userRoomName,
+  world,
   bgImageUrl,
   bgNightImageUrl,
   adjustMode = false,
@@ -84,10 +703,40 @@ export function TownMapSvg({
 
   const transitsByChar = useAppStore((s) => s.transitsByChar);
   const storeCharacters = useAppStore((s) => s.characters);
+  const storeActiveWorld = useAppStore((s) => s.activeWorld);
   const clearCharacterTransit = useAppStore((s) => s.clearCharacterTransit);
   const isCompactL1 = useMediaQuery('(max-width: 1023px), (orientation: portrait)');
 
+  const effectiveWorld = world ?? storeActiveWorld;
+  const worldName = effectiveWorld?.name || '潮汐小镇';
+  const worldThemeKey = resolveWorldThemeKey(effectiveWorld?.theme_key);
+
   const enabledPlaces = useMemo(() => places.filter((p) => p.enabled !== false), [places]);
+
+  const useBuiltinSeasideSvg = useMemo(() => {
+    if (effectiveWorld) {
+      return effectiveWorld.id === 'tide_town';
+    }
+    const ids = new Set(enabledPlaces.map((p) => p.id));
+    return ids.has('home') && (ids.has('cafe') || ids.has('bookstore') || ids.has('park'));
+  }, [effectiveWorld, enabledPlaces]);
+
+  const genericMapNodes = useMemo<GenericMapNode[]>(
+    () =>
+      enabledPlaces.map((place) => {
+        const isDraggingThis = dragState?.placeId === place.id;
+        const x = isDraggingThis ? dragState.x : clampCoord(place.map_x, 9.5, 90.5);
+        const y = isDraggingThis ? dragState.y : clampCoord(place.map_y, 12, 88);
+        return {
+          id: place.id,
+          sx: (x / 100) * 1200,
+          sy: (y / 100) * 690,
+          isMeHere: userPlaceId === place.id,
+          hasChars: (place.characters?.length ?? 0) > 0,
+        };
+      }),
+    [enabledPlaces, dragState, userPlaceId],
+  );
 
   const { charInfoById, placeMetaById, crossBuildingCandidates } = useMemo(() => {
     const infoMap = new Map<string, TownAvatarChar>();
@@ -233,7 +882,7 @@ export function TownMapSvg({
   const dayImgSrc = bgImageUrl ? buildApiUrl(bgImageUrl) : null;
   const nightImgSrc = bgNightImageUrl ? buildApiUrl(bgNightImageUrl) : null;
   const activeBgSrc = showNightArt ? nightImgSrc : (dayImgSrc || nightImgSrc);
-  const activeBgAlt = showNightArt ? '潮汐小镇深夜手绘全景底图' : '潮汐小镇手绘全景底图';
+  const activeBgAlt = showNightArt ? `${worldName}深夜全景底图` : `${worldName}全景底图`;
 
   const computePercentCoords = (clientX: number, clientY: number): { x: number; y: number } | null => {
     const el = artFrameRef.current;
@@ -310,14 +959,14 @@ export function TownMapSvg({
             />
             <div className={`town-art-atmosphere ${showNightArt ? 'has-night-art' : ''}`} />
           </>
-        ) : (
+        ) : useBuiltinSeasideSvg ? (
           <svg
             data-testid="town-svg-fallback"
             role="img"
             className="town-map-svg"
             viewBox="0 0 1200 690"
             preserveAspectRatio="xMidYMid slice"
-            aria-label="潮汐小镇手绘俯视底图"
+            aria-label={`${worldName}手绘俯视底图`}
           >
             <defs>
               <linearGradient id="townSkyGrad" x1="0" y1="0" x2="0" y2="1">
@@ -556,6 +1205,13 @@ export function TownMapSvg({
               <circle cx="150" cy="46" r="20" fill="var(--map-win-glow)" opacity="var(--lamp-opacity)" />
             </g>
           </svg>
+        ) : (
+          <GenericWorldMapSvg
+            worldName={worldName}
+            themeKey={worldThemeKey}
+            tod={tod}
+            nodes={genericMapNodes}
+          />
         )}
 
         {!hasCustomArt && <div className="town-tint-overlay" />}
@@ -626,7 +1282,17 @@ export function TownMapSvg({
               }}
             >
               <div className="flex items-center justify-between gap-2 mb-1">
-                <span className="text-[14px] font-bold truncate">{place.name}</span>
+                <span className="flex items-center gap-1.5 min-w-0">
+                  {(() => {
+                    const PlaceIcon = resolvePlaceIcon(place.icon);
+                    return (
+                      <span className="town-pin-icon-badge" aria-hidden="true">
+                        <PlaceIcon className="w-3.5 h-3.5" />
+                      </span>
+                    );
+                  })()}
+                  <span className="text-[14px] font-bold truncate">{place.name}</span>
+                </span>
                 <span className="text-[11px] shrink-0" style={{ color: 'var(--t-ink-soft)' }}>
                   {isSaving ? (
                     <Loader2 className="w-3 h-3 animate-spin inline" aria-hidden="true" />

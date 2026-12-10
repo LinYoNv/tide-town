@@ -82,8 +82,12 @@ function PolaroidTile({
 
 export function MemoirPage() {
   const systemTz = useAppStore((s) => s.systemConfig?.system_timezone) || 'Asia/Shanghai';
+  const activeWorld = useAppStore((s) => s.activeWorld);
   const pushToast = useAppStore((s) => s.pushToast);
   const pushApiError = useAppStore((s) => s.pushApiError);
+  const worldName = activeWorld?.name || '潮汐小镇';
+  const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
+  const memoirTitle = activeWorld && !activeWorld.is_builtin ? `${worldName}回忆录` : '潮汐回忆录';
 
   const monthInputId = useId();
   const reqSeqRef = useRef(0);
@@ -128,7 +132,7 @@ export function MemoirPage() {
       }
       if (seq === reqSeqRef.current) setMemoir(data);
     } catch (err) {
-      if (seq === reqSeqRef.current) { setLoadError(err instanceof Error ? err.message : '加载潮汐回忆录失败'); pushApiError(err, '加载潮汐回忆录失败'); }
+      if (seq === reqSeqRef.current) { setLoadError(err instanceof Error ? err.message : `加载${memoirTitle}失败`); pushApiError(err, `加载${memoirTitle}失败`); }
     } finally { if (seq === reqSeqRef.current) setLoading(false); }
   }, [rangeMode, selectedMonth, systemTz, pushApiError]);
 
@@ -182,9 +186,9 @@ export function MemoirPage() {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
             <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#2C2520] flex items-center gap-2">
-              <BookHeart className="w-5 h-5 text-[#C86D4E] shrink-0" aria-hidden="true" /><span>潮汐回忆录</span>
+              <BookHeart className="w-5 h-5 text-[#C86D4E] shrink-0" aria-hidden="true" /><span>{memoirTitle}</span>
             </h1>
-            <p className="text-xs text-[#7D7066]">按日装订小镇的日记、收藏金句、穿搭拍立得与幕后小剧场</p>
+            <p className="text-xs text-[#7D7066]">按日装订{worldShortName}的日记、收藏金句、穿搭拍立得与幕后小剧场</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <a data-testid="memoir-export-md" href={mdExportUrl} download={`tide-town-memoir-${exportMonth}.md`} onClick={(e) => void handleExportClick(e, 'md', mdExportUrl)} className={`inline-flex items-center gap-1.5 rounded-xl border border-[#DDD3C5] bg-white hover:bg-[#FAF7F2] px-3 py-1.5 text-xs font-medium text-[#5A4F47] transition-colors ${RING}`}>
@@ -220,22 +224,22 @@ export function MemoirPage() {
 
       {loadError && (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#F3C4C1] bg-[#FDF0EF] px-4 py-3 text-xs text-[#9E2F2A]">
-          <span>加载潮汐回忆录失败：{loadError}</span>
+          <span>加载{memoirTitle}失败：{loadError}</span>
           <button type="button" onClick={() => void loadMemoir()} className={`rounded-lg border border-[#EBC4B5] bg-white px-3 py-1 font-medium hover:bg-[#FDF5F4] cursor-pointer ${RING}`}>重试</button>
         </div>
       )}
 
       {loading && !memoir ? (
-        <div role="progressbar" aria-label="正在翻开潮汐回忆录" className="rounded-3xl border border-[#E8E0D5] bg-[#FFFDFA] py-16 flex items-center justify-center text-sm text-[#7D7066]">
-          <Loader2 className="w-4 h-4 mr-2 animate-spin text-[#C86D4E]" aria-hidden="true" /><span>正在装订你们的小镇手账…</span>
+        <div role="progressbar" aria-label={`正在翻开${memoirTitle}`} className="rounded-3xl border border-[#E8E0D5] bg-[#FFFDFA] py-16 flex items-center justify-center text-sm text-[#7D7066]">
+          <Loader2 className="w-4 h-4 mr-2 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" /><span>正在装订你们的{worldShortName}手账…</span>
         </div>
       ) : days.length === 0 ? (
         <section data-testid="memoir-empty" className="rounded-3xl border border-dashed border-[#DFD3C3] bg-[#FFFDFA] py-14 px-6 text-center space-y-3">
           <div className="w-12 h-12 rounded-2xl bg-[#FDF4EB] border border-[#EFE0CC] text-[#C86D4E] flex items-center justify-center mx-auto"><BookHeart className="w-6 h-6" aria-hidden="true" /></div>
           <h2 className="text-base font-semibold text-[#2C2520]">{rangeMode === 'recent30' ? '最近 30 天还没有手账记录' : `${selectedMonth} 还没有手账记录`}</h2>
-          <p className="text-xs sm:text-sm text-[#7D7066] max-w-md mx-auto leading-relaxed">可以在聊天中点击『收藏』金句、生图或等待每晚日记生成，这里会自动汇集成你们的小镇手账</p>
+          <p className="text-xs sm:text-sm text-[#7D7066] max-w-md mx-auto leading-relaxed">可以在聊天中点击『收藏』金句、生图或等待每晚日记生成，这里会自动汇集成你们的{worldShortName}手账</p>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-            <Link to="/town" className={`inline-flex items-center gap-1 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] px-3.5 py-1.5 text-xs font-medium text-[#B35B3D] ${RING}`}><span>回小镇聊天</span><ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" /></Link>
+            <Link to="/town" className={`inline-flex items-center gap-1 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] px-3.5 py-1.5 text-xs font-medium text-[#B35B3D] ${RING}`}><span>回{worldShortName}聊天</span><ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" /></Link>
             <Link to="/gallery" className={`inline-flex items-center gap-1 rounded-xl border border-[#DDD3C5] bg-white hover:bg-[#FAF7F2] px-3.5 py-1.5 text-xs font-medium text-[#5A4F47] ${RING}`}><Images className="w-3.5 h-3.5" aria-hidden="true" /><span>查看生图记录</span></Link>
           </div>
         </section>

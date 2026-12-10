@@ -97,13 +97,43 @@ function formatFormApiError(err: unknown, fallbackMessage: string): string {
   return fallbackMessage;
 }
 
-export const isPrivateBedroomRoom = (room: { id: string; name: string }): boolean =>
-  PRIVATE_BEDROOM_IDS.has(room.id) || room.name.includes('卧室');
+export const isPrivateBedroomRoom = (
+  room: { id: string; name: string; room_role?: string | null },
+  userBedroomRoomId?: string | null,
+): boolean => {
+  if (room.room_role === 'user_bedroom' || room.room_role === 'char_bedroom') return true;
+  if (userBedroomRoomId && room.id === userBedroomRoomId) return true;
+  if (
+    room.room_role === 'living' ||
+    room.room_role === 'kitchen' ||
+    room.room_role === 'bath' ||
+    room.room_role === 'public' ||
+    room.room_role === 'private_excluded'
+  ) {
+    return false;
+  }
+  return PRIVATE_BEDROOM_IDS.has(room.id) || room.name.includes('卧室');
+};
+
+export const isUserBedroomRoom = (
+  room: { id: string; room_role?: string | null },
+  userBedroomRoomId?: string | null,
+): boolean => {
+  if (room.room_role === 'user_bedroom') return true;
+  if (userBedroomRoomId) return room.id === userBedroomRoomId;
+  return room.id === 'home_my_bedroom';
+};
+
 export const isSecretBasementRoom = (room: {
   id: string;
   name?: string | null;
   floor_id?: string | null;
+  room_role?: string | null;
+  auto_schedule_excluded?: boolean;
 }): boolean => {
+  if (room.room_role === 'private_excluded' || room.auto_schedule_excluded === true) {
+    return true;
+  }
   const id = room.id.trim().toLowerCase();
   const floorId = (room.floor_id ?? '').trim().toLowerCase();
   const name = (room.name ?? '').trim();
@@ -123,8 +153,16 @@ const pickDefaultCreateRoomId = (places: TownPlace[]): string => {
   }
   return places[0]?.rooms[0]?.id ?? '';
 };
-export const bedroomSortRank = (room: { id: string; name: string }): number =>
-  room.id === 'home_char_a_bedroom' ? 0 : room.id === 'home_char_b_bedroom' ? 1 : room.id === 'home_my_bedroom' ? 3 : 2;
+export const bedroomSortRank = (
+  room: { id: string; name: string; room_role?: string | null },
+  userBedroomRoomId?: string | null,
+): number => {
+  if (isUserBedroomRoom(room, userBedroomRoomId)) return 3;
+  if (room.id === 'home_char_a_bedroom') return 0;
+  if (room.id === 'home_char_b_bedroom') return 1;
+  if (room.room_role === 'char_bedroom') return 1;
+  return 2;
+};
 export const formatRoutineHour = (hour: number): string => `${String(hour).padStart(2, '0')}:00`;
 export const parseRoutineHourToFormValue = (val: unknown): string => (isValidHour(val) ? String(val) : '');
 export const extractUnknownRoutineFields = (routine?: CharacterDefaultRoutine): Record<string, unknown> =>
@@ -389,16 +427,38 @@ export function CharacterFormPanel({
     }
   };
 
-  const { roomMetaById, bedroomOptions, otherPlaceRoomGroups, selectableBedroomIds, publicRoomCandidates } = useMemo(() => {
-    const bedroomOptions: Array<{ id: string; name: string }> = [];
+  const activeWorld = useAppStore((s) => s.activeWorld);
+  const worldShortName =
+    activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
+  const userBedroomRoomId = activeWorld?.user_bedroom_room_id ?? null;
+
+  const {
+    roomMetaById,
+    bedroomOptions,
+    bedroomGroupLabel,
+    otherPlaceRoomGroups,
+    selectableBedroomIds,
+    publicRoomCandidates,
+  } = useMemo(() => {
+    const bedroomOptions: Array<{ id: string; name: string; room_role?: string | null }> = [];
     const otherPlaceRoomGroups: Array<{ placeId: string; placeName: string; rooms: Array<{ id: string; name: string }> }> = [];
     const publicRoomCandidates: Array<{ id: string; name: string; placeName: string }> = [];
     const selectableBedroomIds = new Set<string>();
+    const homePlace =
+      (activeWorld?.home_place_id
+        ? places.find((p) => p.id === activeWorld.home_place_id)
+        : undefined) ??
+      places.find((p) => p.category === 'residential') ??
+      places.find((p) => p.id === 'home');
+    const bedroomGroupLabel = homePlace ? `${homePlace.name}的卧室` : '专属卧室';
+
     for (const pl of places) {
-      const nonBedrooms = pl.rooms.filter((r) => !isPrivateBedroomRoom(r) && !isSecretBasementRoom(r));
+      const nonBedrooms = pl.rooms.filter(
+        (r) => !isPrivateBedroomRoom(r, userBedroomRoomId) && !isSecretBasementRoom(r),
+      );
       for (const r of pl.rooms) {
-        if (isPrivateBedroomRoom(r)) {
-          bedroomOptions.push({ id: r.id, name: r.name });
+        if (isPrivateBedroomRoom(r, userBedroomRoomId)) {
+          bedroomOptions.push({ id: r.id, name: r.name, room_role: r.room_role });
           selectableBedroomIds.add(r.id);
         } else if (!isSecretBasementRoom(r)) {
           publicRoomCandidates.push({ id: r.id, name: r.name, placeName: pl.name });
@@ -407,15 +467,18 @@ export function CharacterFormPanel({
       }
       if (nonBedrooms.length > 0) otherPlaceRoomGroups.push({ placeId: pl.id, placeName: pl.name, rooms: nonBedrooms });
     }
-    bedroomOptions.sort((a, b) => bedroomSortRank(a) - bedroomSortRank(b));
+    bedroomOptions.sort(
+      (a, b) => bedroomSortRank(a, userBedroomRoomId) - bedroomSortRank(b, userBedroomRoomId),
+    );
     return {
       roomMetaById: buildRoomMetaById(places),
       bedroomOptions,
+      bedroomGroupLabel,
       otherPlaceRoomGroups,
       selectableBedroomIds,
       publicRoomCandidates,
     };
-  }, [places]);
+  }, [places, activeWorld?.home_place_id, userBedroomRoomId]);
 
   const toggleFavoriteRoom = (roomId: string) =>
     setForm((p) => ({
@@ -644,7 +707,7 @@ export function CharacterFormPanel({
                 简短摘要（short_bio）
               </label>
               <p id={shortBioHintId} className="text-[11px] text-[#8C7F74] mb-1">
-                展示在小镇地图与角色名片中
+                展示在{worldShortName}地图与角色名片中
               </p>
               <input
                 id={shortBioId}
@@ -708,7 +771,9 @@ export function CharacterFormPanel({
               />
               <label htmlFor={enabledId} className="text-xs font-medium text-[#2C2520] cursor-pointer">
                 启用该角色
-                <span className="ml-1.5 font-normal text-[#8C7F74]">（停用后不参与小镇日程与自主走动）</span>
+                <span className="ml-1.5 font-normal text-[#8C7F74]">
+                  （停用后不参与{worldShortName}日程与自主走动）
+                </span>
               </label>
             </div>
           </div>
@@ -853,10 +918,10 @@ export function CharacterFormPanel({
                   >
                     <option value="">自动分配（独立卧室）</option>
                     {bedroomOptions.length > 0 && (
-                      <optgroup label="家的卧室">
+                      <optgroup label={bedroomGroupLabel}>
                         {bedroomOptions.map((r) => (
                           <option key={r.id} value={r.id}>
-                            {r.name}{r.id === 'home_my_bedroom' ? '（用户卧室）' : ''}
+                            {r.name}{isUserBedroomRoom(r, userBedroomRoomId) ? '（用户卧室）' : ''}
                           </option>
                         ))}
                       </optgroup>

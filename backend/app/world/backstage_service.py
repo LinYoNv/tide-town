@@ -41,6 +41,7 @@ from app.world.schedule_service import (
     _extract_persona_profile,
     _resolve_local_dt,
     format_slot_time_label,
+    load_active_world_meta,
 )
 from app.world.wardrobe_assets import format_outfit_one_line
 
@@ -949,6 +950,19 @@ class BackstageService:
             tuple(char_ids),
         )
         state_by_char: dict[str, Any] = {str(r["character_id"]): r for r in state_rows}
+        world_meta = await load_active_world_meta(self.db)
+        active_world_id = str(world_meta.get("id") or "tide_town")
+        world_name = str(world_meta.get("name") or "潮汐小镇")
+        active_room_rows = await self.db.fetchall(
+            """
+            SELECT r.id
+            FROM rooms r
+            JOIN town_places tp ON tp.id = r.place_id
+            WHERE tp.world_id = ? AND r.enabled = 1 AND tp.enabled = 1
+            """,
+            (active_world_id,),
+        )
+        active_world_room_ids: set[str] = {str(r["id"]) for r in active_room_rows}
 
         all_chars: list[dict[str, Any]] = []
         rooms_by_char: dict[str, str | None] = {}
@@ -976,7 +990,7 @@ class BackstageService:
             all_chars.append(entry)
             rooms_by_char[cid] = room_id or None
             sleep_by_char[cid] = sleep_state
-            if room_id:
+            if room_id and (not active_world_room_ids or room_id in active_world_room_ids):
                 chars_by_room.setdefault(room_id, []).append(entry)
 
         # Condition 2: at least 2 enabled characters share the exact same non-empty room
@@ -1140,18 +1154,18 @@ class BackstageService:
             participants = ranked[:MAX_BACKSTAGE_PARTICIPANTS]
             participants.sort(key=lambda c: c["sort_index"])
 
-        # Resolve room label & description for scene flavor
+        # Resolve room label & description for scene flavor (scoped to active world)
         room_info = await self.db.fetchone(
             """
             SELECT r.id, r.name AS room_name, r.description AS room_desc,
                    tp.name AS place_name
             FROM rooms r
-            LEFT JOIN town_places tp ON tp.id = r.place_id
-            WHERE r.id = ?
+            JOIN town_places tp ON tp.id = r.place_id
+            WHERE r.id = ? AND tp.world_id = ?
             """,
-            (selected_room_id,),
+            (selected_room_id, active_world_id),
         )
-        place_name = str(room_info["place_name"]) if (room_info and room_info["place_name"]) else "小镇"
+        place_name = str(room_info["place_name"]) if (room_info and room_info["place_name"]) else world_name
         room_name = str(room_info["room_name"]) if (room_info and room_info["room_name"]) else selected_room_id
         room_desc = str(room_info["room_desc"] or "") if room_info else ""
 
@@ -1164,7 +1178,7 @@ class BackstageService:
             outfit_seg = f"，当前穿着={outfit}" if outfit else ""
             header = (
                 f"角色 {idx}：id={char['id']}，名字={char['name']}，"
-                f"简介={char['short_bio'] or '室友'}，当前手头计划={char['activity_text']}{outfit_seg}"
+                f"简介={char['short_bio'] or '同伴'}，当前手头计划={char['activity_text']}{outfit_seg}"
             )
             if char["persona_summary"]:
                 header += f"\n  核心人设摘要：{char['persona_summary']}"
@@ -1176,7 +1190,7 @@ class BackstageService:
         names_spec = "、".join(f"{c['name']}({c['id']})" for c in participants)
 
         system_prompt = (
-            f"你是潮汐小镇的幕后日常推演助手。用户此刻离线，{role_count_label}角色恰好清醒且同处一个房间。\n"
+            f"你是{world_name}的幕后日常推演助手。用户此刻离线，{role_count_label}角色恰好清醒且同处一个房间。\n"
             f"请严格结合每位角色的核心人设摘要与口吻，生成 {turns_range} 轮简短、自然、富有个性的日常对话"
             "（每轮 1~2 句，不推进重大剧情，不编造用户说过的话，不出现任何能量/心情数值或系统字段）。\n"
             "若提供了「今日已演绎过的幕后小剧场提要」，严禁重复相同话题、桥段或雷同台词，必须切入全新的生活细节。\n"
@@ -1394,6 +1408,8 @@ class BackstageService:
         now_utc: datetime,
     ) -> dict[str, Any]:
         """Collect strictly character-isolated 4-tier evidence ledger for `target_date`."""
+        world_meta = await load_active_world_meta(self.db)
+        world_name = str(world_meta.get("name") or "潮汐小镇")
         day_start_utc, day_end_utc = _local_day_utc_bounds(target_date, tz)
 
         unread_group_floor = await get_unread_sleep_group_floor_seq(self.db, character_id)
@@ -1523,7 +1539,7 @@ class BackstageService:
             if status == "completed" and receipt:
                 confirmed_slot_activities.add(activity)
                 confirmed_lines.append(
-                    f"[已确认发生] {time_label} {place_room or '小镇'} · {activity}（执行回执：{receipt}）"
+                    f"[已确认发生] {time_label} {place_room or world_name} · {activity}（执行回执：{receipt}）"
                 )
                 confirmed_highlights.append(receipt)
             elif status != "skipped" and not receipt:
@@ -1534,7 +1550,7 @@ class BackstageService:
                 )
                 planned_only_entries.append(
                     (
-                        f"[原计划，不能声称已完成] {time_label} {place_room or '小镇'} · {activity}（未确认执行）",
+                        f"[原计划，不能声称已完成] {time_label} {place_room or world_name} · {activity}（未确认执行）",
                         is_priority,
                     )
                 )
@@ -1618,6 +1634,7 @@ class BackstageService:
             "recent_diaries": recent_diaries,
             "town_weather": town_weather,
             "outfit_summary": outfit_summary,
+            "world_name": world_name,
         }
 
     def _build_diary_evidence_prompt(
@@ -1628,8 +1645,9 @@ class BackstageService:
         target_date: str,
         evidence: dict[str, Any],
     ) -> str:
+        world_name = str(evidence.get("world_name") or "潮汐小镇")
         sections: list[str] = [
-            f"角色：{char_name}（{short_bio or '小镇居民'}）",
+            f"角色：{char_name}（{short_bio or f'{world_name}居民'}）",
             f"日记日期：{target_date}",
         ]
         if evidence.get("town_weather"):

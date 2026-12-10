@@ -241,6 +241,9 @@ IMAGE_GEN_KINDS: tuple[str, ...] = (
     "wardrobe_ref",
     "daily_outfit",
     "test",
+    "map_overview",
+    "map_floorplan",
+    "map_room",
 )
 
 _HORIZ_WS_RE = re.compile(r"[ \t\u3000]+")

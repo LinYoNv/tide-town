@@ -32,8 +32,10 @@ import httpx
 
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
+from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.world import wardrobe_store
 from app.world.calendar_context import get_local_now
+from app.world.map_service import get_active_world_id
 
 try:
     import jieba
@@ -419,13 +421,37 @@ _ASLEEP_NIGHT_FALLBACK_KEYWORDS: tuple[str, ...] = (
 
 
 _REPLY_PLACE_MOVE_PREFIX = (
-    r"(?:出门去|前往|赶往|溜去|跑去|走进|(?<![望看])过去(?!的)|(?<![望看传])过来(?!的)|"
+    r"(?:出门去|前往|赶往|溜去|跑去|走进|步入|踏入|返回|下到|上到|登上|(?<![望看])过去(?!的)|(?<![望看传])过来(?!的)|"
     r"(?<![望看过])去(?!的)|"
     r"(?<![看听闻提聊想梦感拿买吃收遇找])到(?!的)|"
     r"回(?![忆想复答头顾眸的])|"
     r"(?<![起下本原后从向醒传过])来(?!的))"
     r"[^，。！？；：、（）()【】「」在着\n]{0,6}"
 )
+_PLACE_NAME_SPLIT_RE = re.compile(r"[·•/—\-]+")
+
+
+def _build_place_room_match_names(valid_rooms: dict[str, dict[str, Any]]) -> list[str]:
+    """Build dynamic place/room match terms from the currently active world's enabled rooms."""
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        cleaned = str(raw or "").strip()
+        if len(cleaned) >= 2 and cleaned not in seen:
+            seen.add(cleaned)
+            names.append(cleaned)
+
+    for info in valid_rooms.values():
+        rname = str(info.get("room_name") or "").strip()
+        pname = str(info.get("place_name") or "").strip()
+        _add(rname)
+        _add(pname)
+        for full in (rname, pname):
+            if _PLACE_NAME_SPLIT_RE.search(full):
+                for seg in _PLACE_NAME_SPLIT_RE.split(full):
+                    _add(seg)
+    return names
 
 
 def _match_place_movement_trigger(text: str, place_room_names: Iterable[str]) -> str | None:
@@ -474,6 +500,10 @@ def _match_schedule_revision_trigger(
     if clock_match:
         return f"clock:{clock_match.group(0)}"
 
+    place_move = _match_place_movement_trigger(text, place_room_names)
+    if place_move is not None:
+        return place_move
+
     if allow_bare_place_names:
         for name in place_room_names:
             cleaned = (name or "").strip()
@@ -481,7 +511,7 @@ def _match_schedule_revision_trigger(
                 return f"place_room:{cleaned}"
         return None
 
-    return _match_place_movement_trigger(text, place_room_names)
+    return None
 
 
 def _match_reply_schedule_revision_trigger(
@@ -776,6 +806,8 @@ def _build_schedule_update_summary(
     changed_slots: list[dict[str, Any]],
     *,
     daily_outfit: str | None = None,
+    home_place_id: str | None = None,
+    home_place_name: str | None = None,
 ) -> str:
     """Build a concise human-readable summary string for schedule.updated WS payloads."""
     if changed_slots:
@@ -785,9 +817,15 @@ def _build_schedule_update_summary(
             int(first.get("start_minute", 0)),
             int(first.get("duration_minutes", 60)),
         ))
+        place_id = str(first.get("place_id") or "").strip()
         place_name = str(first.get("place_name") or "").strip()
         room_name = str(first.get("room_name") or "").strip()
-        if place_name and room_name and place_name != "主角的家":
+        is_home = bool(
+            (home_place_id and place_id == home_place_id)
+            or (home_place_name and place_name == home_place_name)
+            or (not home_place_id and not home_place_name and place_name == "主角的家")
+        )
+        if place_name and room_name and not is_home:
             loc = f"{place_name}·{room_name}"
         else:
             loc = room_name or place_name or str(first.get("room_id") or "")
@@ -1421,25 +1459,83 @@ _AUTO_SCHEDULE_EXCLUDED_ROOM_ID_TOKENS: tuple[str, ...] = ("secret_basement", "b
 _AUTO_SCHEDULE_EXCLUDED_ROOM_NAME_TOKENS: tuple[str, ...] = ("地下室", "密室")
 
 
+async def load_active_world_meta(conn: Any) -> dict[str, Any]:
+    """Load active world metadata row with resilient fallback to built-in Tide Town defaults."""
+    fallback: dict[str, Any] = {
+        "id": BUILTIN_TIDE_TOWN_WORLD_ID,
+        "name": str(BUILTIN_TIDE_TOWN_META.get("name") or "潮汐小镇"),
+        "badge_char": str(BUILTIN_TIDE_TOWN_META.get("badge_char") or "潮"),
+        "subtitle": str(BUILTIN_TIDE_TOWN_META.get("subtitle") or ""),
+        "genre_style": str(BUILTIN_TIDE_TOWN_META.get("genre_style") or "slice_of_life"),
+        "theme_key": str(BUILTIN_TIDE_TOWN_META.get("theme_key") or "warm_paper"),
+        "world_prompt": "",
+        "visual_style_prompt": "",
+        "map_negative_prompt": "",
+        "default_spawn_room_id": BUILTIN_TIDE_TOWN_META.get("default_spawn_room_id"),
+        "user_bedroom_room_id": BUILTIN_TIDE_TOWN_META.get("user_bedroom_room_id"),
+        "home_place_id": BUILTIN_TIDE_TOWN_META.get("home_place_id"),
+        "is_builtin": True,
+    }
+    if conn is None:
+        return fallback
+    try:
+        active_wid = await get_active_world_id(conn)
+        sql = """
+            SELECT id, name, badge_char, subtitle, genre_style, theme_key,
+                   world_prompt, visual_style_prompt, map_negative_prompt,
+                   default_spawn_room_id, user_bedroom_room_id, home_place_id, is_builtin
+            FROM worlds
+            WHERE id = ?
+        """
+        row = await _conn_fetchone(conn, sql, (active_wid,))
+        if row is None and active_wid != BUILTIN_TIDE_TOWN_WORLD_ID:
+            row = await _conn_fetchone(conn, sql, (BUILTIN_TIDE_TOWN_WORLD_ID,))
+        if row is not None:
+            return {
+                "id": str(row["id"]),
+                "name": str(row["name"] or fallback["name"]).strip() or fallback["name"],
+                "badge_char": str(row["badge_char"] or fallback["badge_char"]),
+                "subtitle": str(row["subtitle"] or ""),
+                "genre_style": str(row["genre_style"] or "slice_of_life"),
+                "theme_key": str(row["theme_key"] or "warm_paper"),
+                "world_prompt": str(row["world_prompt"] or ""),
+                "visual_style_prompt": str(row["visual_style_prompt"] or ""),
+                "map_negative_prompt": str(row["map_negative_prompt"] or ""),
+                "default_spawn_room_id": row["default_spawn_room_id"],
+                "user_bedroom_room_id": row["user_bedroom_room_id"],
+                "home_place_id": row["home_place_id"],
+                "is_builtin": bool(row["is_builtin"]),
+            }
+    except Exception:  # noqa: BLE001
+        return fallback
+    return fallback
+
+
 def is_auto_schedule_excluded_room(
     room: Any = None,
     floor_id: str | None = None,
     room_name: str | None = None,
     *,
     room_id: str | None = None,
+    room_role: str | None = None,
+    auto_schedule_excluded: bool | int | None = None,
 ) -> bool:
-    """Single-source predicate for private/basement rooms excluded from daily auto-scheduling.
+    """Single-source predicate for private/excluded rooms blocked from daily auto-scheduling.
 
-    Returns True if ANY condition matches:
-    - room_id equals 'home_secret_basement' or contains 'secret_basement' / 'basement';
-    - normalized floor_id equals 'b1' or starts with 'b' + digits (e.g. 'b1', 'b2', 'b1f');
-    - room_name contains '地下室' or '密室'.
-
-    Accepts either a room metadata mapping/row or explicit room_id / floor_id / room_name args.
+    Priority:
+    1. Explicit ``auto_schedule_excluded == 1`` or ``room_role == 'private_excluded'`` -> True.
+    2. Explicitly non-general ``room_role`` (living/kitchen/bath/user_bedroom/char_bedroom/public)
+       with ``auto_schedule_excluded`` unset/False -> False.
+    3. Compatibility fallback (when ``room_role`` is absent or ``'general'``):
+       - room_id equals 'home_secret_basement' or contains 'secret_basement' / 'basement';
+       - normalized floor_id equals 'b1' or starts with 'b' + digits (e.g. 'b1', 'b2', 'b1f');
+       - room_name contains '地下室' or '密室'.
     """
     rid = room_id
     fid = floor_id
     rname = room_name
+    rrole = room_role
+    excluded_flag = auto_schedule_excluded
     if room is not None:
         if isinstance(room, str):
             if rid is None:
@@ -1451,6 +1547,19 @@ def is_auto_schedule_excluded_room(
                 fid = _row_get(room, "floor_id", None)
             if rname is None:
                 rname = _row_get(room, "room_name", None) or _row_get(room, "name", None)
+            if rrole is None:
+                rrole = _row_get(room, "room_role", None)
+            if excluded_flag is None:
+                excluded_flag = _row_get(room, "auto_schedule_excluded", None)
+
+    if excluded_flag is not None and bool(excluded_flag):
+        return True
+
+    norm_role = str(rrole or "").strip().lower()
+    if norm_role == "private_excluded":
+        return True
+    if norm_role and norm_role != "general":
+        return False
 
     norm_rid = str(rid or "").strip().lower()
     if norm_rid == "home_secret_basement" or any(
@@ -1469,19 +1578,115 @@ def is_auto_schedule_excluded_room(
     return False
 
 
+def _resolve_user_bedroom_room_id(
+    valid_rooms: dict[str, dict[str, Any]],
+    world_meta: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve the active world's user bedroom room_id via world metadata -> room_role -> legacy fallback."""
+    if not valid_rooms:
+        return None
+    if isinstance(world_meta, dict):
+        meta_bed = world_meta.get("user_bedroom_room_id")
+        if isinstance(meta_bed, str) and meta_bed.strip() in valid_rooms:
+            return meta_bed.strip()
+    for rid, info in valid_rooms.items():
+        if str(info.get("room_role") or "").strip().lower() == "user_bedroom":
+            return rid
+    if "home_my_bedroom" in valid_rooms:
+        return "home_my_bedroom"
+    return None
+
+
+def _resolve_home_place_id(
+    valid_rooms: dict[str, dict[str, Any]],
+    world_meta: dict[str, Any] | None = None,
+    *,
+    fallback_room_id: str | None = None,
+) -> str | None:
+    """Resolve the active world's home/residential hub place_id dynamically."""
+    if isinstance(world_meta, dict):
+        hp = world_meta.get("home_place_id")
+        if isinstance(hp, str) and hp.strip():
+            return hp.strip()
+    for info in valid_rooms.values():
+        role = str(info.get("room_role") or "").strip().lower()
+        if role in ("living", "user_bedroom", "char_bedroom"):
+            pid = str(info.get("place_id") or "").strip()
+            if pid:
+                return pid
+    if fallback_room_id and fallback_room_id in valid_rooms:
+        pid = str(valid_rooms[fallback_room_id].get("place_id") or "").strip()
+        if pid:
+            return pid
+    for info in valid_rooms.values():
+        if str(info.get("place_id") or "").strip() == "home":
+            return "home"
+    return None
+
+
+def _resolve_role_room(
+    valid_rooms: dict[str, dict[str, Any]],
+    target_role: str,
+    *,
+    home_place_id: str | None = None,
+    legacy_id: str | None = None,
+    fallback: str = "",
+) -> str:
+    """Pick the best non-excluded room matching ``target_role`` (preferring ``home_place_id``)."""
+    first_any = ""
+    for rid, info in valid_rooms.items():
+        if is_auto_schedule_excluded_room(info):
+            continue
+        if str(info.get("room_role") or "").strip().lower() == target_role:
+            if home_place_id and str(info.get("place_id") or "") == home_place_id:
+                return rid
+            if not first_any:
+                first_any = rid
+    if first_any:
+        return first_any
+    if legacy_id and legacy_id in valid_rooms and not is_auto_schedule_excluded_room(valid_rooms[legacy_id]):
+        return legacy_id
+    return fallback
+
+
 def _resolve_safe_auto_fallback_room(
     valid_rooms: dict[str, dict[str, Any]],
     default_room_id: str | None = None,
+    *,
+    world_meta: dict[str, Any] | None = None,
 ) -> str:
-    """Return 'home_living' (if available & non-excluded), else the first non-excluded room."""
-    if "home_living" in valid_rooms and not is_auto_schedule_excluded_room(valid_rooms["home_living"]):
-        return "home_living"
+    """Return active world's default spawn / living room (non-excluded), else first non-excluded room."""
+    if isinstance(world_meta, dict):
+        spawn = world_meta.get("default_spawn_room_id")
+        if (
+            isinstance(spawn, str)
+            and spawn.strip() in valid_rooms
+            and not is_auto_schedule_excluded_room(valid_rooms[spawn.strip()])
+        ):
+            return spawn.strip()
+
+    home_place_id = _resolve_home_place_id(valid_rooms, world_meta)
+    living = _resolve_role_room(
+        valid_rooms,
+        "living",
+        home_place_id=home_place_id,
+        legacy_id="home_living",
+        fallback="",
+    )
+    if living:
+        return living
+
     if (
         default_room_id
         and default_room_id in valid_rooms
         and not is_auto_schedule_excluded_room(valid_rooms[default_room_id])
     ):
         return default_room_id
+
+    user_bed_id = _resolve_user_bedroom_room_id(valid_rooms, world_meta)
+    for rid, info in valid_rooms.items():
+        if rid != user_bed_id and not is_auto_schedule_excluded_room(info):
+            return rid
     for rid, info in valid_rooms.items():
         if not is_auto_schedule_excluded_room(info):
             return rid
@@ -1491,8 +1696,13 @@ def _resolve_safe_auto_fallback_room(
 
 
 def _is_private_bedroom(room: dict[str, Any]) -> bool:
+    role = str(room.get("room_role") or "").strip().lower()
+    if role in ("user_bedroom", "char_bedroom"):
+        return True
+    if role and role != "general":
+        return False
     rid = str(room.get("id") or "")
-    rname = str(room.get("room_name") or "")
+    rname = str(room.get("room_name") or room.get("name") or "")
     return "bedroom" in rid or "卧室" in rname
 
 
@@ -1543,11 +1753,13 @@ async def _resolve_character_bedroom(
     char_id: str,
     routine: dict[str, Any],
     valid_rooms: dict[str, dict[str, Any]],
+    *,
+    world_meta: dict[str, Any] | None = None,
 ) -> str:
     """Resolve a character's stable dedicated bedroom strictly within valid_rooms.
 
     1. Prefer explicit routine['bedroom_room_id'] when it exists in valid_rooms.
-    2. Otherwise assign deterministically from non-user bedrooms using stable roster index.
+    2. Otherwise assign deterministically from non-user char bedrooms using stable roster index.
     """
     if not valid_rooms:
         return ""
@@ -1563,21 +1775,34 @@ async def _resolve_character_bedroom(
                 char_id,
             )
 
+    user_bedroom_id = _resolve_user_bedroom_room_id(valid_rooms, world_meta)
     idx = await _get_character_stable_index(conn, char_id)
+    char_role_bedrooms = [
+        rid
+        for rid, info in valid_rooms.items()
+        if rid != user_bedroom_id
+        and str(info.get("room_role") or "").strip().lower() == "char_bedroom"
+        and not is_auto_schedule_excluded_room(info)
+    ]
+    if char_role_bedrooms:
+        return char_role_bedrooms[idx % len(char_role_bedrooms)]
+
     bedrooms = [
         rid
         for rid, info in valid_rooms.items()
-        if rid != "home_my_bedroom"
+        if rid != user_bedroom_id
+        and str(info.get("room_role") or "").strip().lower() != "user_bedroom"
         and _is_private_bedroom(info)
         and not is_auto_schedule_excluded_room(info)
     ]
     if bedrooms:
         return bedrooms[idx % len(bedrooms)]
 
-    if "home_living" in valid_rooms and not is_auto_schedule_excluded_room(valid_rooms["home_living"]):
-        return "home_living"
+    safe_living = _resolve_safe_auto_fallback_room(valid_rooms, world_meta=world_meta)
+    if safe_living and safe_living in valid_rooms and safe_living != user_bedroom_id:
+        return safe_living
     for rid, info in valid_rooms.items():
-        if rid != "home_my_bedroom" and not is_auto_schedule_excluded_room(info):
+        if rid != user_bedroom_id and not is_auto_schedule_excluded_room(info):
             return rid
     return next(iter(valid_rooms.keys()))
 
@@ -1638,6 +1863,8 @@ def _evaluate_schedule_guard(
     peer_rooms_by_hour: dict[int, set[str]],
     own_bedroom: str,
     locked_hours: set[int],
+    *,
+    user_bedroom_id: str | None = "home_my_bedroom",
 ) -> tuple[list[int], list[int]]:
     """Return (same_room_hours, wrong_my_bedroom_hours) for unlocked slots."""
     same_room_hours: list[int] = []
@@ -1648,7 +1875,7 @@ def _evaluate_schedule_guard(
         rid = str(slots_by_hour[h].get("room_id") or "")
         if rid and rid in peer_rooms_by_hour.get(h, set()):
             same_room_hours.append(h)
-        if own_bedroom != "home_my_bedroom" and rid == "home_my_bedroom":
+        if user_bedroom_id and own_bedroom != user_bedroom_id and rid == user_bedroom_id:
             wrong_my_bedroom_hours.append(h)
     return same_room_hours, wrong_my_bedroom_hours
 
@@ -1683,10 +1910,13 @@ def _choose_character_rooms(
     *,
     char_idx: int = 0,
     bedroom_id_override: str | None = None,
+    world_meta: dict[str, Any] | None = None,
 ) -> tuple[str, str, str, list[str]]:
     """Return (bedroom_id, living_id, kitchen_id, outing_room_ids) strictly inside valid_rooms."""
-    fallback_first = _resolve_safe_auto_fallback_room(valid_rooms)
+    fallback_first = _resolve_safe_auto_fallback_room(valid_rooms, world_meta=world_meta)
     safe_idx = max(0, int(char_idx))
+    user_bedroom_id = _resolve_user_bedroom_room_id(valid_rooms, world_meta)
+    home_place_id = _resolve_home_place_id(valid_rooms, world_meta, fallback_room_id=fallback_first)
 
     # 1. Bedroom preference
     bedroom_id = ""
@@ -1709,11 +1939,12 @@ def _choose_character_rooms(
         sort_order = int(char_row.get("sort_order") or 0)
         for rid, info in valid_rooms.items():
             if (
-                rid != "home_my_bedroom"
+                rid != user_bedroom_id
+                and str(info.get("room_role") or "").strip().lower() != "user_bedroom"
                 and not is_auto_schedule_excluded_room(info)
                 and char_name
                 and char_name in info["room_name"]
-                and "卧室" in info["room_name"]
+                and (_is_private_bedroom(info) or "卧室" in info["room_name"] or "寝室" in info["room_name"])
             ):
                 bedroom_id = rid
                 break
@@ -1721,10 +1952,19 @@ def _choose_character_rooms(
             bedrooms = [
                 rid
                 for rid, info in valid_rooms.items()
-                if rid != "home_my_bedroom"
-                and _is_private_bedroom(info)
+                if rid != user_bedroom_id
+                and str(info.get("room_role") or "").strip().lower() == "char_bedroom"
                 and not is_auto_schedule_excluded_room(info)
             ]
+            if not bedrooms:
+                bedrooms = [
+                    rid
+                    for rid, info in valid_rooms.items()
+                    if rid != user_bedroom_id
+                    and str(info.get("room_role") or "").strip().lower() != "user_bedroom"
+                    and _is_private_bedroom(info)
+                    and not is_auto_schedule_excluded_room(info)
+                ]
             if bedrooms:
                 if safe_idx > 0:
                     bedroom_id = bedrooms[safe_idx % len(bedrooms)]
@@ -1735,14 +1975,24 @@ def _choose_character_rooms(
                 else:
                     bedroom_id = bedrooms[max(0, sort_order) % len(bedrooms)]
         if not bedroom_id:
-            bedroom_id = _resolve_safe_auto_fallback_room(valid_rooms, fallback_first)
+            bedroom_id = _resolve_safe_auto_fallback_room(valid_rooms, fallback_first, world_meta=world_meta)
 
-    living_id = _resolve_safe_auto_fallback_room(valid_rooms, fallback_first)
-    kitchen_id = (
-        "home_kitchen"
-        if ("home_kitchen" in valid_rooms and not is_auto_schedule_excluded_room(valid_rooms["home_kitchen"]))
-        else living_id
+    living_id = _resolve_safe_auto_fallback_room(valid_rooms, fallback_first, world_meta=world_meta)
+    kitchen_id = _resolve_role_room(
+        valid_rooms,
+        "kitchen",
+        home_place_id=home_place_id,
+        legacy_id="home_kitchen",
+        fallback=living_id,
     )
+    bath_id = _resolve_role_room(
+        valid_rooms,
+        "bath",
+        home_place_id=home_place_id,
+        legacy_id="home_bath",
+        fallback="",
+    )
+    domestic_ids = {x for x in (living_id, kitchen_id, bath_id, user_bedroom_id) if x}
 
     outing_ids: list[str] = []
     favs = default_routine.get("favorite_rooms")
@@ -1761,21 +2011,34 @@ def _choose_character_rooms(
             if not _is_private_bedroom(info) and rid not in outing_ids:
                 outing_ids.append(rid)
 
-    available_pool = [
+    # Preserve legacy deterministic ordering if Tide Town outing rooms exist, then dynamically add all public / non-home rooms
+    available_pool: list[str] = [
         rid
         for rid in _DEFAULT_OUTING_POOL
         if rid in valid_rooms
         and rid not in outing_ids
         and not is_auto_schedule_excluded_room(valid_rooms[rid])
     ]
-    # Also include any custom public rooms outside home (strictly excluding private/basement rooms)
     for rid, info in valid_rooms.items():
         if (
             rid not in outing_ids
             and rid not in available_pool
             and not _is_private_bedroom(info)
             and not is_auto_schedule_excluded_room(info)
-            and rid not in (living_id, kitchen_id, "home_bath")
+            and rid not in domestic_ids
+            and (
+                str(info.get("room_role") or "").strip().lower() == "public"
+                or (home_place_id is not None and str(info.get("place_id") or "") != home_place_id)
+            )
+        ):
+            available_pool.append(rid)
+    for rid, info in valid_rooms.items():
+        if (
+            rid not in outing_ids
+            and rid not in available_pool
+            and not _is_private_bedroom(info)
+            and not is_auto_schedule_excluded_room(info)
+            and rid not in domestic_ids
         ):
             available_pool.append(rid)
 
@@ -1796,6 +2059,7 @@ def _build_default_24h_slots(
     *,
     char_idx: int = 0,
     bedroom_id_override: str | None = None,
+    world_meta: dict[str, Any] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Build a complete, valid 0..23 default schedule supporting 0..23 night-owl hours & multi-char diversity."""
     safe_idx = max(0, int(char_idx))
@@ -1805,8 +2069,17 @@ def _build_default_24h_slots(
         default_routine,
         char_idx=safe_idx,
         bedroom_id_override=bedroom_id_override,
+        world_meta=world_meta,
     )
-    bath_id = "home_bath" if "home_bath" in valid_rooms else bedroom_id
+    home_place_id = _resolve_home_place_id(valid_rooms, world_meta, fallback_room_id=bedroom_id)
+    effective_home_place_id = home_place_id or str(valid_rooms.get(bedroom_id, {}).get("place_id") or "")
+    bath_id = _resolve_role_room(
+        valid_rooms,
+        "bath",
+        home_place_id=home_place_id,
+        legacy_id="home_bath",
+        fallback=bedroom_id,
+    )
     out_0 = outing_ids[0]
     out_1 = outing_ids[1 % len(outing_ids)]
     out_2 = outing_ids[2 % len(outing_ids)]
@@ -1855,7 +2128,7 @@ def _build_default_24h_slots(
     middle_1: list[tuple[str, str]] = [
         (out_0, "出门到喜欢的角落点杯饮品看街景"),
         (out_0, "在轻松氛围里画草图或刷刷资讯"),
-        (out_1, "换个地方逛逛感受小镇的慢节奏"),
+        (out_1, "换个地方逛逛感受日常的慢节奏"),
         (kitchen_id, "在厨房慢悠悠做顿合胃口的饭"),
         (living_id, "在客厅窝着听歌放松一会儿"),
         (out_1, "出门采风散心寻找新鲜灵感"),
@@ -1900,7 +2173,11 @@ def _build_default_24h_slots(
                     room_id, activity = middle_1[(pos - 3) % len(middle_1)]
 
             # Keep awake late-night hours (00:00..05:00) indoors instead of closed outdoor/commercial venues
-            if 0 <= h <= 5 and valid_rooms.get(room_id, {}).get("place_id") != "home":
+            if (
+                0 <= h <= 5
+                and effective_home_place_id
+                and valid_rooms.get(room_id, {}).get("place_id") != effective_home_place_id
+            ):
                 if stagger == 0:
                     room_id, activity = bedroom_id, "深夜在自己房间听歌看剧或画草图"
                 else:
@@ -2277,15 +2554,18 @@ class ScheduleService:
             return ZoneInfo("Asia/Shanghai")
 
     async def _load_valid_rooms(self) -> dict[str, dict[str, Any]]:
+        active_wid = await get_active_world_id(self.db)
         rows = await self.db.fetchall(
             """
             SELECT r.id, r.place_id, r.floor_id, r.name AS room_name, r.description AS room_desc,
-                   p.name AS place_name, p.category
+                   r.room_role, r.auto_schedule_excluded,
+                   p.name AS place_name, p.category, p.world_id
             FROM rooms r
             JOIN town_places p ON p.id = r.place_id
-            WHERE r.enabled = 1 AND p.enabled = 1
+            WHERE r.enabled = 1 AND p.enabled = 1 AND p.world_id = ?
             ORDER BY p.sort_order ASC, r.sort_order ASC, r.id ASC
-            """
+            """,
+            (active_wid,),
         )
         return {
             str(r["id"]): {
@@ -2294,8 +2574,11 @@ class ScheduleService:
                 "floor_id": str(r["floor_id"] or "1f").strip().lower(),
                 "room_name": str(r["room_name"]),
                 "room_desc": str(r["room_desc"] or ""),
+                "room_role": str(r["room_role"] or "general").strip().lower(),
+                "auto_schedule_excluded": bool(r["auto_schedule_excluded"]),
                 "place_name": str(r["place_name"]),
                 "category": str(r["category"] or ""),
+                "world_id": str(r["world_id"] or active_wid),
             }
             for r in rows
         }
@@ -2968,9 +3251,12 @@ class ScheduleService:
 
         target_dt = datetime.combine(date.fromisoformat(target_date), local_dt.timetz())
         char_row = await self._get_character(character_id)
+        world_meta = await load_active_world_meta(self.db)
+        world_name = str(world_meta.get("name") or "潮汐小镇")
         valid_rooms = await self._load_valid_rooms()
         if not valid_rooms:
-            raise AppError("ERR_NO_ROOMS", "小镇暂无可用启用房间", status_code=400)
+            raise AppError("ERR_NO_ROOMS", f"{world_name}暂无可用启用房间", status_code=400)
+        user_bedroom_id = _resolve_user_bedroom_room_id(valid_rooms, world_meta)
 
         existing_rows = await self.db.fetchall(
             """
@@ -3007,13 +3293,16 @@ class ScheduleService:
 
         default_routine = _parse_json_dict(char_row.get("default_routine_json"))
         char_idx = await _get_character_stable_index(self.db, character_id)
-        own_bedroom = await _resolve_character_bedroom(self.db, character_id, default_routine, valid_rooms)
+        own_bedroom = await _resolve_character_bedroom(
+            self.db, character_id, default_routine, valid_rooms, world_meta=world_meta
+        )
         default_slots = _build_default_24h_slots(
             char_row,
             valid_rooms,
             default_routine,
             char_idx=char_idx,
             bedroom_id_override=own_bedroom,
+            world_meta=world_meta,
         )
 
         calendar_ctx = await self._resolve_calendar_context(target_dt)
@@ -3163,7 +3452,7 @@ class ScheduleService:
             tags: list[str] = [info["category"]] if info["category"] else []
             if rid == own_bedroom:
                 tags.append("你的专属卧室")
-            elif rid == "home_my_bedroom":
+            elif user_bedroom_id and rid == user_bedroom_id:
                 tags.append("用户的卧室，非约定勿默认占用")
             elif _is_private_bedroom(info):
                 tags.append("其他角色的私人卧室，非邀请勿随意进入")
@@ -3187,10 +3476,15 @@ class ScheduleService:
             else "暂无其他角色当日公共区域安排"
         )
 
+        user_bed_rule = (
+            f"不要默认占用「用户的卧室」（{user_bedroom_id}），"
+            if user_bedroom_id
+            else "不要默认占用「用户的卧室」，"
+        )
         system_prompt = (
-            "你是潮汐小镇的每日日程规划器。请严格只输出一个合法 JSON 对象，不要附加任何解释或多余文字。\n"
+            f"你是{world_name}的每日日程规划器。请严格只输出一个合法 JSON 对象，不要附加任何解释或多余文字。\n"
             "输出格式要求：\n"
-            "1. 输出字段：town_weather（<=10字今日小镇虚拟天气）、daily_outfit（<=80字该角色今日穿搭）、"
+            "1. 输出字段：town_weather（<=10字今日当地虚拟天气）、daily_outfit（<=80字该角色今日穿搭）、"
             "outfit_item_id（可选字符串或null；若角色衣橱清单中有适合今日天气与季节的主体服饰，按近3天不重样优先从中挑选并填写其精确id；严禁把配饰选为全天唯一主穿搭；无合适条目或衣橱为空时填null）、"
             "slots（数组，必须精确包含 hour 0 到 23 共 24 条）。\n"
             "2. 每条 slot 必须包含：hour（整数0-23）、room_id（必须严格取自下方合法房间列表）、"
@@ -3198,7 +3492,7 @@ class ScheduleService:
             "内容与边界硬约束：\n"
             "3. 严格依据「角色核心人设」与「作息偏好」安排生物钟（完整支持 0~23 点及夜猫子/昼伏夜出跨午夜作息）、"
             "宅/外出倾向、具体活动细节与当日穿搭，体现鲜明个性，避免千篇一律的早起晒太阳、喝咖啡与雷同风衣穿搭。\n"
-            "4. 睡眠、补觉与私密独处默认回标注为「你的专属卧室」的房间；不要默认占用「用户的卧室」（home_my_bedroom），"
+            f"4. 睡眠、补觉与私密独处默认回标注为「你的专属卧室」的房间；{user_bed_rule}"
             "也不要随意占用其他角色的私人卧室（仅在后续聊天明确约定过夜时由动态改写调整）。\n"
             "5. 保持独立生活轨迹，严禁逐小时跟随或照抄同伴行程；全天与同伴同处一室的偶遇时长控制在 2~4 小时左右，其余时间各自安排。\n"
             "6. 所有日程仅为当日计划，请勿虚构已完成结果；请避开近3天高频复读饮食或活动意象。\n"
@@ -3232,7 +3526,7 @@ class ScheduleService:
                 f"{persona_block}"
                 f"作息偏好：{json.dumps(planner_routine, ensure_ascii=False)}\n"
                 f"日期与历法：{calendar_ctx.get('summary') or target_date}\n"
-                f"已有今日小镇天气（如非空可沿用或保持一致）：{existing_weather or '未定'}\n"
+                f"已有今日{world_name}天气（如非空可沿用或保持一致）：{existing_weather or '未定'}\n"
                 f"{wardrobe_block}"
                 f"近3天高频复读意象（今日请勿连续复刻）：{repeat_text}\n"
                 f"同伴当日零星动向参考（仅作偶遇灵感，严禁逐小时跟随或照抄）：\n{peer_text}\n"
@@ -3648,7 +3942,11 @@ class ScheduleService:
         # A-4: Post-generation overlap & wrong-my-bedroom self-check guard (at most 1 automatic rewrite)
         if not fallback_used:
             same_hours, wrong_bed_hours = _evaluate_schedule_guard(
-                final_slots, peer_rooms_by_hour, own_bedroom, locked_hours
+                final_slots,
+                peer_rooms_by_hour,
+                own_bedroom,
+                locked_hours,
+                user_bedroom_id=user_bedroom_id,
             )
             if len(same_hours) > 8 or len(wrong_bed_hours) >= 4:
                 logger.info(
@@ -3669,11 +3967,11 @@ class ScheduleService:
                         f"- 上一版草稿在以下 {len(same_hours)} 个时段与同伴处在同一房间（{hrs_str}），重合过高！"
                         "请严格保持独立生活轨迹，把大部分时段分散到不同房间与独立活动，全天同室偶遇控制在 2~4 小时左右。"
                     )
-                if len(wrong_bed_hours) >= 4:
+                if len(wrong_bed_hours) >= 4 and user_bedroom_id:
                     hrs_str = "、".join(f"{h:02d}:00" for h in wrong_bed_hours)
                     conflict_notes.append(
-                        f"- 上一版草稿在以下 {len(wrong_bed_hours)} 个时段错误占用了用户卧室 home_my_bedroom（{hrs_str}）！"
-                        f"睡眠、补觉与私密独处必须回到你的专属卧室 {own_bedroom_label}，不要默认占用 home_my_bedroom。"
+                        f"- 上一版草稿在以下 {len(wrong_bed_hours)} 个时段错误占用了用户卧室 {user_bedroom_id}（{hrs_str}）！"
+                        f"睡眠、补觉与私密独处必须回到你的专属卧室 {own_bedroom_label}，不要默认占用 {user_bedroom_id}。"
                     )
 
                 rewrite_user_prompt = (
@@ -3715,7 +4013,11 @@ class ScheduleService:
                         existing_weather=existing_weather,
                     )
                     rw_same, rw_wrong_bed = _evaluate_schedule_guard(
-                        rw_slots, peer_rooms_by_hour, own_bedroom, locked_hours
+                        rw_slots,
+                        peer_rooms_by_hour,
+                        own_bedroom,
+                        locked_hours,
+                        user_bedroom_id=user_bedroom_id,
                     )
                     init_rank = _guard_violation_rank(same_hours, wrong_bed_hours)
                     rw_rank = _guard_violation_rank(rw_same, rw_wrong_bed)
@@ -3859,7 +4161,9 @@ class ScheduleService:
                     if slot_room_info is not None
                     else is_auto_schedule_excluded_room(slot_rid)
                 ):
-                    corrected_rid = _resolve_safe_auto_fallback_room(valid_rooms, default_slots[h]["room_id"])
+                    corrected_rid = _resolve_safe_auto_fallback_room(
+                        valid_rooms, default_slots[h]["room_id"], world_meta=world_meta
+                    )
                     logger.info(
                         "schedule_planner pre-persist guard intercepted excluded private/basement room_id=%r "
                         "for char=%s date=%s hour=%d; normalizing to %s",
@@ -4125,10 +4429,7 @@ class ScheduleService:
     ) -> dict[str, Any]:
         """Run the 4-gate interactive schedule revision pipeline with minute-level sub-slots and safety fences."""
         valid_rooms = await self._load_valid_rooms()
-        place_room_names: list[str] = []
-        for info in valid_rooms.values():
-            place_room_names.append(info["room_name"])
-            place_room_names.append(info["place_name"])
+        place_room_names = _build_place_room_match_names(valid_rooms)
 
         # Gate 1: 0ms fast intent pre-filter scanning BOTH user_text and reply_content (0 LLM calls on chitchat)
         effective_reply = (reply_content or "").strip()
@@ -4352,8 +4653,22 @@ class ScheduleService:
         ]
 
         remaining_in_hour = 60 - current_bucket_start
+        world_meta = await load_active_world_meta(self.db)
+        world_name = str(world_meta.get("name") or "潮汐小镇")
+        user_bedroom_id = _resolve_user_bedroom_room_id(valid_rooms, world_meta)
+        overnight_rule = (
+            f"6. 虽然角色平时默认回各自专属卧室休息，但若对话中用户与「{char_name}」（或双角色一起）明确约定去用户卧室"
+            f"（{user_bedroom_id}）一起睡、留宿或过夜，应将对应今日晚间/入睡的未锁定槽位（如晚间睡前至 23:00，或凌晨当前小时起的睡眠时段）"
+            f'的 room_id 改写为 "{user_bedroom_id}"，并在 companion_with 中包含 "user"。\n'
+            if user_bedroom_id
+            else (
+                f"6. 虽然角色平时默认回各自专属卧室休息，但若对话中用户与「{char_name}」（或双角色一起）明确约定一起睡、留宿或过夜，"
+                "应将对应今日晚间/入睡的未锁定槽位（如晚间睡前至 23:00，或凌晨当前小时起的睡眠时段）"
+                '改写为约定的卧室 room_id，并在 companion_with 中包含 "user"。\n'
+            )
+        )
         system_prompt = (
-            "你是潮汐小镇的互动日程实时改写器。请根据最近对话判断是否需要改写当前目标角色的当前或后续日程（或今日穿搭）。\n"
+            f"你是{world_name}的互动日程实时改写器。请根据最近对话判断是否需要改写当前目标角色的当前或后续日程（或今日穿搭）。\n"
             "严格只输出一个 JSON 对象，格式如下：\n"
             '{"should_revise": true/false, "daily_outfit": "可选，仅当角色确实换上了另一套不同衣服时填写<=80字；仅提及当前已穿衣服时务必留空或省略", '
             '"revisions": [{"local_date": "YYYY-MM-DD", "hour": 14, "timing": "now或scheduled", '
@@ -4370,9 +4685,7 @@ class ScheduleService:
             "4. room_id 必须严格来自合法房间列表。\n"
             f"5. 多角色同场对话时，请严格核对每条发言的真实说话人；仅当约定明确涉及当前目标角色「{char_name}」"
             f"（或明确包含所有在场角色）时才输出改写，切勿把仅针对其他同伴的约定套用到「{char_name}」身上。\n"
-            f"6. 虽然角色平时默认回各自专属卧室休息，但若对话中用户与「{char_name}」（或双角色一起）明确约定去用户卧室"
-            "（home_my_bedroom）一起睡、留宿或过夜，应将对应今日晚间/入睡的未锁定槽位（如晚间睡前至 23:00，或凌晨当前小时起的睡眠时段）"
-            '的 room_id 改写为 "home_my_bedroom"，并在 companion_with 中包含 "user"。\n'
+            f"{overnight_rule}"
             "7. 若对话并未改变任何行程或穿搭，返回 {\"should_revise\": false, \"revisions\": []}。"
         )
         user_prompt = (
@@ -6237,10 +6550,9 @@ class ScheduleService:
         current_minute = local_dt.minute
 
         valid_rooms = await self._load_valid_rooms()
-        place_room_names: list[str] = []
-        for info in valid_rooms.values():
-            place_room_names.append(info["room_name"])
-            place_room_names.append(info["place_name"])
+        place_room_names = _build_place_room_match_names(valid_rooms)
+        world_meta = await load_active_world_meta(self.db)
+        world_name = str(world_meta.get("name") or "潮汐小镇")
 
         rows = await self.db.fetchall(
             """
@@ -6336,7 +6648,7 @@ class ScheduleService:
             rname = str(slot.get("room_name") or "").strip()
             if pname and rname:
                 return f"{pname}·{rname}"
-            return rname or pname or str(slot.get("room_id") or "小镇")
+            return rname or pname or str(slot.get("room_id") or world_name)
 
         def _time_label(slot: dict[str, Any]) -> str:
             h, sm, dm = _slot_timing(slot)

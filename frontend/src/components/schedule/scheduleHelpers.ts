@@ -178,17 +178,36 @@ export function isSlotFutureOrCurrent(
   return getSlotEndMinutes(slot) > nowMinutes;
 }
 
+/** Return true when `placeId` matches the active world's home place (defaults to `'home'`). */
+export function isHomePlaceId(placeId?: string | null, homePlaceId?: string | null): boolean {
+  const normalizedPlace = (placeId ?? '').trim().toLowerCase();
+  if (!normalizedPlace) return true;
+  const normalizedHome = (homePlaceId ?? '').trim().toLowerCase() || 'home';
+  return normalizedPlace === normalizedHome;
+}
+
+/** Return true when a room is excluded from autonomous daily scheduling. */
+export function isRoomScheduleExcluded(room?: {
+  room_role?: string | null;
+  auto_schedule_excluded?: boolean;
+} | null): boolean {
+  if (!room) return false;
+  return room.auto_schedule_excluded === true || room.room_role === 'private_excluded';
+}
+
 /** Classify a schedule slot into visual mood category (`sleep` / `outing` / `home`). */
 export function classifySlotMood(
   activityText?: string | null,
   placeId?: string | null,
+  homePlaceId?: string | null,
 ): SlotMoodKind {
   const text = (activityText ?? '').trim();
   if (text && SLEEP_ACTIVITY_RE.test(text)) {
     return 'sleep';
   }
   const normalizedPlace = (placeId ?? '').trim().toLowerCase();
-  if (normalizedPlace && normalizedPlace !== 'home') {
+  const normalizedHome = (homePlaceId ?? '').trim().toLowerCase() || 'home';
+  if (normalizedPlace && normalizedPlace !== normalizedHome) {
     return 'outing';
   }
   return 'home';

@@ -121,9 +121,12 @@ export interface Room {
   floor_id?: string;
   name: string;
   description: string;
+  room_role?: RoomRole;
+  auto_schedule_excluded?: boolean;
   room_x?: number;
   room_y?: number;
   bg_image_url?: string | null;
+  bg_prompt?: string;
   icon?: string | null;
   sort_order?: number;
   enabled?: boolean;
@@ -133,12 +136,14 @@ export type TownRoom = Room;
 
 export interface TownPlace {
   id: string;
+  world_id?: string;
   name: string;
   description: string;
   category: string;
   map_x?: number;
   map_y?: number;
   cover_image_url?: string | null;
+  cover_prompt?: string;
   icon?: string | null;
   sort_order?: number;
   enabled?: boolean;
@@ -146,7 +151,10 @@ export interface TownPlace {
   rooms: Room[];
 }
 
+export type Place = TownPlace;
+
 export interface PlacesResponse {
+  world_id?: string;
   user_room_id: string | null;
   places: TownPlace[];
 }
@@ -556,12 +564,16 @@ export interface PlaceFloor {
   has_preset: boolean;
   bg_mode: MapBgMode;
   bg_cleared?: boolean;
+  floorplan_prompt?: string;
 }
+
+export type Floor = PlaceFloor;
 
 export interface FloorItemInput {
   id?: string;
   name: string;
   sort_order?: number;
+  floorplan_prompt?: string | null;
 }
 
 export interface PlaceFloorsUpdateResponse {
@@ -588,9 +600,18 @@ export interface MapConfig {
   bg_night_asset_id?: string | null;
   bg_night_image_url?: string | null;
   time_of_day_override?: TimeOfDay | null;
+  day_prompt?: string;
+  night_prompt?: string;
   bg_cleared?: boolean;
   has_preset_bg?: boolean;
   bg_mode?: MapBgMode;
+}
+
+export interface MapConfigUpdatePayload {
+  time_of_day_override?: TimeOfDay | null;
+  day_prompt?: string;
+  night_prompt?: string;
+  world_id?: string;
 }
 
 export interface MapCharacterBrief {
@@ -611,12 +632,14 @@ export type PlaceRoomCharacter = MapCharacterBrief;
 
 export interface TownMapPlace {
   id: string;
+  world_id?: string;
   name: string;
   description: string;
   category: string;
   map_x: number;
   map_y: number;
   cover_image_url?: string | null;
+  cover_prompt?: string;
   icon?: string | null;
   sort_order?: number;
   enabled?: boolean;
@@ -629,6 +652,7 @@ export interface TownMapPlace {
 export interface TownMapResponse {
   user_room_id: string | null;
   map_config: MapConfig;
+  world?: WorldSummary;
   places: TownMapPlace[];
 }
 
@@ -651,12 +675,14 @@ export type MapAssetRole =
 
 export interface PlaceCreatePayload {
   id?: string;
+  world_id?: string | null;
   name: string;
   description?: string;
   category?: 'residential' | 'commercial' | 'outdoor' | 'public' | string;
   map_x?: number;
   map_y?: number;
   cover_image_url?: string | null;
+  cover_prompt?: string;
   icon?: string | null;
   sort_order?: number | null;
   enabled?: boolean;
@@ -669,6 +695,7 @@ export interface PlaceUpdatePayload {
   map_x?: number;
   map_y?: number;
   cover_image_url?: string | null;
+  cover_prompt?: string;
   icon?: string | null;
   sort_order?: number | null;
   enabled?: boolean;
@@ -680,9 +707,12 @@ export interface RoomCreatePayload {
   floor_id?: string | null;
   name: string;
   description?: string;
+  room_role?: RoomRole;
+  auto_schedule_excluded?: boolean;
   room_x?: number;
   room_y?: number;
   bg_image_url?: string | null;
+  bg_prompt?: string;
   icon?: string | null;
   sort_order?: number | null;
   enabled?: boolean;
@@ -693,9 +723,12 @@ export interface RoomUpdatePayload {
   floor_id?: string | null;
   name?: string;
   description?: string;
+  room_role?: RoomRole;
+  auto_schedule_excluded?: boolean;
   room_x?: number;
   room_y?: number;
   bg_image_url?: string | null;
+  bg_prompt?: string;
   icon?: string | null;
   sort_order?: number | null;
   enabled?: boolean;
@@ -1541,4 +1574,332 @@ export interface CharacterExportBundle {
   id?: string;
   room_id?: string | null;
   enabled?: boolean;
+}
+
+// --- Multi-World & World-Pack Types ---
+
+export type WorldThemeKey =
+  | 'warm_paper'
+  | 'cyber_neon'
+  | 'ink_wash'
+  | 'starry_academy'
+  | 'gothic_crimson';
+
+export type RoomRole =
+  | 'general'
+  | 'living'
+  | 'kitchen'
+  | 'bath'
+  | 'user_bedroom'
+  | 'char_bedroom'
+  | 'public'
+  | 'private_excluded';
+
+export interface WorldSummary {
+  id: string;
+  name: string;
+  badge_char: string;
+  subtitle: string;
+  genre_style: string;
+  theme_key: WorldThemeKey;
+  world_prompt?: string;
+  visual_style_prompt: string;
+  map_negative_prompt?: string;
+  map_config?: MapConfig;
+  default_spawn_room_id: string | null;
+  user_bedroom_room_id: string | null;
+  home_place_id: string | null;
+  rules?: Record<string, unknown>;
+  is_builtin: boolean;
+  is_active?: boolean;
+  sort_order?: number;
+  place_count?: number;
+  room_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface WorldDetail extends WorldSummary {
+  world_prompt: string;
+  map_negative_prompt: string;
+  map_config: MapConfig;
+  rules: Record<string, unknown>;
+  is_active: boolean;
+  sort_order: number;
+  place_count: number;
+  room_count: number;
+  created_at: string;
+  updated_at: string;
+  places: TownPlace[];
+}
+
+export interface WorldListResponse {
+  active_world_id: string;
+  worlds: WorldSummary[];
+}
+
+export interface WorldCreatePayload {
+  id?: string;
+  name: string;
+  badge_char?: string | null;
+  subtitle?: string;
+  genre_style?: string;
+  theme_key?: WorldThemeKey;
+  world_prompt?: string;
+  visual_style_prompt?: string;
+  map_negative_prompt?: string;
+  map_config?: Record<string, unknown> | null;
+  default_spawn_room_id?: string | null;
+  user_bedroom_room_id?: string | null;
+  home_place_id?: string | null;
+  rules?: Record<string, unknown> | null;
+  sort_order?: number | null;
+}
+
+export interface WorldUpdatePayload {
+  name?: string;
+  badge_char?: string | null;
+  subtitle?: string;
+  genre_style?: string;
+  theme_key?: WorldThemeKey;
+  world_prompt?: string;
+  visual_style_prompt?: string;
+  map_negative_prompt?: string;
+  map_config?: Record<string, unknown> | null;
+  default_spawn_room_id?: string | null;
+  user_bedroom_room_id?: string | null;
+  home_place_id?: string | null;
+  rules?: Record<string, unknown> | null;
+  sort_order?: number | null;
+}
+
+export interface WorldActivateResponse {
+  activated: boolean;
+  previous_world_id: string;
+  world_id: string;
+  user_room_id: string | null;
+  world: WorldDetail;
+}
+
+export interface WorldPackWorldMeta {
+  id: string;
+  name: string;
+  badge_char?: string;
+  subtitle?: string;
+  genre_style?: string;
+  theme_key?: WorldThemeKey;
+  world_prompt?: string;
+  visual_style_prompt?: string;
+  map_negative_prompt?: string;
+  time_of_day_override?: TimeOfDay | null;
+  home_place_id?: string | null;
+  default_spawn_room_id?: string | null;
+  user_bedroom_room_id?: string | null;
+  rules?: Record<string, unknown>;
+}
+
+export interface WorldPackOverview {
+  day_asset?: string | null;
+  night_asset?: string | null;
+  day_prompt?: string;
+  night_prompt?: string;
+}
+
+export interface WorldPackFloor {
+  id: string;
+  name: string;
+  sort_order?: number;
+  floorplan_asset?: string | null;
+  floorplan_prompt?: string;
+}
+
+export interface WorldPackRoom {
+  id: string;
+  place_id?: string;
+  floor_id?: string;
+  name: string;
+  description?: string;
+  room_role?: RoomRole;
+  auto_schedule_excluded?: boolean;
+  room_x?: number;
+  room_y?: number;
+  icon?: string | null;
+  sort_order?: number;
+  enabled?: boolean;
+  bg_asset?: string | null;
+  bg_prompt?: string;
+}
+
+export interface WorldPackPlace {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  map_x?: number;
+  map_y?: number;
+  icon?: string | null;
+  sort_order?: number;
+  enabled?: boolean;
+  cover_asset?: string | null;
+  cover_prompt?: string;
+  floors?: WorldPackFloor[];
+  rooms: WorldPackRoom[];
+}
+
+export interface WorldPackWorldbookEntry {
+  id?: string;
+  name: string;
+  content: string;
+  enabled?: boolean;
+  trigger_mode?: WorldbookTriggerMode;
+  keywords?: string[];
+  secondary_keys?: string[];
+  secondary_logic?: WorldbookSecondaryLogic;
+  scan_depth?: number;
+  insertion_slot?: WorldbookInsertionSlot;
+  priority?: number;
+  scope_place_id?: string | null;
+  scope_room_id?: string | null;
+}
+
+export interface WorldPackDraft {
+  format: 'tide-town-world-pack' | string;
+  schema_version: number;
+  world: WorldPackWorldMeta;
+  overview?: WorldPackOverview;
+  places: WorldPackPlace[];
+  rooms?: WorldPackRoom[];
+  worldbook_entries?: WorldPackWorldbookEntry[];
+}
+
+export interface WorldPackIssue {
+  path: string;
+  message: string;
+}
+
+export interface WorldImportSummary {
+  world_id: string;
+  world_name: string;
+  theme_key: WorldThemeKey | string;
+  place_count: number;
+  floor_count: number;
+  room_count: number;
+  worldbook_count: number;
+  asset_count: number;
+}
+
+export interface WorldImportIdRemaps {
+  places: Record<string, string>;
+  rooms: Record<string, string>;
+  worldbook_entries: Record<string, string>;
+}
+
+export interface WorldImportOptions {
+  dry_run?: boolean;
+  activate?: boolean;
+  overwrite_world_id?: string;
+}
+
+export interface WorldImportResult {
+  valid: boolean;
+  dry_run: boolean;
+  imported?: boolean;
+  activated?: boolean;
+  world_id?: string;
+  world?: WorldDetail;
+  errors?: WorldPackIssue[];
+  warnings: WorldPackIssue[];
+  summary: WorldImportSummary;
+  id_remaps: WorldImportIdRemaps;
+}
+
+export interface WorldAiPlanPayload {
+  concept: string;
+  theme_key?: WorldThemeKey;
+  visual_style_hint?: string;
+  place_count?: number;
+  language?: string;
+}
+
+export type WorldAssetJobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type WorldAssetItemStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface WorldAssetJobItem {
+  index: number;
+  role: MapAssetRole | string;
+  target_id: string | null;
+  floor_id: string | null;
+  label: string;
+  status: WorldAssetItemStatus;
+  asset_id: string | null;
+  asset_url: string | null;
+  prompt_used: string | null;
+  backend_used: string | null;
+  error: string | null;
+}
+
+export interface WorldAssetJobCurrentItem {
+  index: number;
+  role: MapAssetRole | string;
+  target_id: string | null;
+  floor_id: string | null;
+  label: string;
+}
+
+export interface WorldAssetJob {
+  job_id: string;
+  world_id: string;
+  status: WorldAssetJobStatus;
+  backend: string;
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  processed: number;
+  skipped: number;
+  current_index: number;
+  current_item: WorldAssetJobCurrentItem | null;
+  cancelled: boolean;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+  items: WorldAssetJobItem[];
+}
+
+export interface WorldBatchGenerateAssetsTarget {
+  role: MapAssetRole | string;
+  target_id?: string | null;
+  floor_id?: string | null;
+  label?: string;
+  prompt?: string | null;
+  negative_prompt?: string | null;
+}
+
+export interface WorldBatchGenerateAssetsPayload {
+  include_overview?: boolean;
+  include_floorplans?: boolean;
+  include_rooms?: boolean;
+  targets?: WorldBatchGenerateAssetsTarget[] | null;
+  backend_override?: string | null;
+  overwrite_existing?: boolean;
+}
+
+export interface WorldSingleGenerateAssetPayload {
+  role: MapAssetRole | string;
+  target_id?: string | null;
+  floor_id?: string | null;
+  prompt?: string | null;
+  negative_prompt?: string | null;
+  backend_override?: string | null;
+}
+
+export interface WorldSingleAssetResult {
+  role: MapAssetRole | string;
+  target_id: string | null;
+  floor_id: string | null;
+  asset_id: string;
+  asset_url: string;
+  prompt_used: string;
+  backend_used: string;
 }

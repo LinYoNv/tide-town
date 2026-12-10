@@ -11,7 +11,7 @@
 [![Android 16 / Capacitor 8](https://img.shields.io/badge/Android%2016-Capacitor%208%20%28API%2036%29-3DDC84?style=flat-square&logo=android&logoColor=white)](mobile/README.md)
 [![SQLite WAL + FTS5](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57?style=flat-square&logo=sqlite&logoColor=white)](backend/app/db/migrations.py)
 
-[为什么做潮汐小镇](#为什么做潮汐小镇) · [核心能力](#核心能力全景) · [系统架构](#系统架构) · [5 分钟快速启动](#5-分钟本地快速启动) · [模型路由推荐](#推荐模型路由搭配) · [生产部署](#ubuntu-生产自托管部署) · [Android 16 & 热更新](#android-16-伴侣-app-与-2-秒-web-ota-热更新) · [FAQ](#常见问题排查)
+[为什么做潮汐小镇](#为什么做潮汐小镇) · [核心能力](#核心能力全景) · [系统架构](#系统架构) · [5 分钟快速启动](#5-分钟本地快速启动) · [自定义世界与地图](#自定义世界观与地图) · [模型路由推荐](#推荐模型路由搭配) · [生产部署](#ubuntu-生产自托管部署) · [Android 16 & 热更新](#android-16-伴侣-app-与-2-秒-web-ota-热更新) · [FAQ](#常见问题排查)
 
 </div>
 
@@ -33,7 +33,7 @@
 | 能力模块 | 核心特性一览（`v1.0.0`） |
 |---|---|
 | **多角色读空气 & 接力导演裁判** | 解除单轮每人仅发言一次的限制，支持 `A → B → A` 自然回嘴拌嘴（单人上限 2 次，严禁 `A → A` 连发）与 3+ 人同房/手机群聊多轮接梗；`air_judge_a` 负责初始选人、`air_judge_b` 担任 1 秒级极简接力导演裁判（支持与 `0ms` 纯规则模式一键切换）；跨协议自动注入关思考并在不兼容中转上安全降级缓存；支持当面与群聊房间级**随时插话打断**，同一角色多气泡独立渲染。 |
-| **双层可编辑小镇地图** | **L1 全镇手绘俯视地图**支持清晨 / 午后 / 黄昏 / 深夜四时段氛围光影、自定义底图上传与建筑坐标拖拽微调；**L2 建筑多楼层户型平面图**支持自由新增/重排楼层（含地下室 `B1` 等秘密空间）及房间背景图替换；地图实时展示角色头顶迷你心声气泡与逐跳步行漫游动画。 |
+| **多世界观与双层可编辑地图** | 内置经典「潮汐小镇」并支持创建、导入与原子切换任意多套自定义世界（历史消息、世界书与角色卧室按世界无损隔离），内置 **5 套视觉主题皮肤**（暖纸绘本 / 赛博霓虹 / 水墨国风 / 星轨学院 / 哥特绯红）；支持应用内 **AI 建图与批量补图** 及外部 Agent 标准地图包（`.json`/`.zip`）一键导入；**L1 全景地图**支持四时段氛围光影与坐标拖拽，**L2 建筑多楼层户型**支持自由新增楼层（含 `B1` 秘密空间），缺图自动降级为动态通用简图 SVG 立即可玩。 |
 | **24h 自主作息与生活感** | 后台分钟级调度器（`BackgroundLifeScheduler`）按真实时区自动规划每日 24 小时行程与换装；角色离线同处一室时自发上演**幕后小剧场**（`BackstageService`），夜间自动沉淀第一人称**每日日记**；**睡眠门禁（`RestGate`）**严格隔离当面与手机频道，角色熟睡不出戏，醒来后自动补回未读手机消息并推送通知。 |
 | **五层长期记忆 + 世界书 + KV-Cache** | 按 `character_id` 硬隔离的五层记忆架构（`pinned` 置顶印记 · `atom` 原子事实/偏好/关系 · `episodic` 情节事件 · `self_experience` 主观小经历 · `diary` 日记），结合 `jieba` 分词（保留否定词）、SQLite FTS5 与可选 `numpy` 向量检索/重排（故障平滑降级 FTS5）、防污染门禁与一句话记忆整理（支持撤销）；兼容 **SillyTavern JSON 世界书**导入导出；提示词采用「静态前缀 + 动态尾注」分离优化 KV-Cache，内置 **Prompt Inspector** 与 **Wire Inspector** 实时透视报文。 |
 | **衣橱换装 + 双轨参考图生图** | 支持角色多套服装管理、聊天赠衣自动入柜与随日程自动换装；对话内自拍/场景生图（`auto` / `scene` / `selfie`）支持**角色参考图 + 主角形象参考图**双轨联动，兼容 **NovelAI 原生**、**NovelAI 兼容中转** 与 **OpenAI Image（`gpt-image-1` 等）**，内置 6 套画风预设与可自定义画师槽位。 |
@@ -168,6 +168,45 @@ pnpm run dev
 
 ---
 
+## 自定义世界观与地图
+
+除内置默认世界 **「潮汐小镇（`tide_town`）」** 外，你可以随时新建、导入并原子切换多套完全不同的世界观与地图（如星轨学院、赛博夜城、水墨江湖、哥特庄园等）。切换世界会自动保存每个世界的角色位置与卧室档案，**绝不删除或破坏既有潮汐小镇的历史消息、记忆与世界书**。
+
+### 方式 1：应用内可视化 / AI 建图（零代码）
+
+进入 Web 端 **「设置 → 世界与地图 → 创建新世界」**：
+- **AI 规划建图**：输入一句话世界观灵感，选择 5 套视觉主题皮肤（`warm_paper` / `cyber_neon` / `ink_wash` / `starry_academy` / `gothic_crimson`），内置 AI 自动生成完整世界提示词、多场所/多楼层/房间布局、排班隐私角色、随世界词条与英文生图提示词；
+- **一键补图或简图即玩**：如已配置生图引擎，可一键后台批量补全总览图、楼层平面图与房间背景图；未配置生图或暂不传图时，自动降级为**动态通用简图 SVG**，同样 100% 立即可玩，后续随时可拖拽微调坐标或上传自定义底图。
+
+### 方式 2：外部 Agent 生成 + 一键导入（生成完直接用）
+
+更习惯用 **Claude / ChatGPT / Cursor / Antigravity** 等外部 Agent 深度共创世界观？完整协议、字段说明、最小可用 JSON 范例与**可直接复制发给外部 Agent 的提示词模板**已整理在：
+
+👉 **[`docs/WORLD_PACK_SPEC.md`](docs/WORLD_PACK_SPEC.md)（外部 Agent 世界地图包规范与提示词手册）**
+
+1. **直接复制提示词模板**发给你的外部 Agent，按偏好生成标准 `tide-town-world-pack` v1 格式的 `.json` 或含图 `.zip` 地图包；
+2. 在 Web 端 **「设置 → 世界与地图 → 创建新世界 → 导入地图包」** 上传文件即可生效，或让外部 Agent 直接通过 3 条 REST API 自动化完成：
+
+```bash
+# 1. 登录获取 30 天 Bearer Token（占位地址与密码请按实际替换）
+TOKEN=$(curl -sS -X POST "http://127.0.0.1:8410/api/auth/login" \
+  -H "Content-Type: application/json" \
+  -d '{"password":"<YOUR_PASSWORD>","device_name":"world-agent","device_type":"web","issue_token":true}' \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+
+# 2. 预检校验（dry_run=true 零写入，返回精确 errors[{path, message}] 供 Agent 自修复）
+curl -sS -X POST "http://127.0.0.1:8410/api/worlds/import?dry_run=true" \
+  -H "Authorization: Bearer ${TOKEN}" -H "Content-Type: application/json" --data-binary @my-world.json
+
+# 3. 正式导入并立即激活（同样支持 -F "file=@my-world.zip" 上传含图压缩包）
+curl -sS -X POST "http://127.0.0.1:8410/api/worlds/import?activate=true" \
+  -H "Authorization: Bearer ${TOKEN}" -H "Content-Type: application/json" --data-binary @my-world.json
+```
+
+> 跨世界同名场所/房间 ID 会在导入时**自动安全重映射**并返回 `id_remaps`，也可先调 `GET /api/worlds/schema` 拉取机器可读 Schema 或调 `GET /api/worlds/tide_town/export` 导出内置潮汐小镇作为范例。
+
+---
+
 ## 推荐模型路由搭配
 
 潮汐小镇支持 **12 条独立模型路由**（同一供应方支持多 Key 分组），建议把「文笔细腻的主力模型」与「低延迟便宜小模型」分工搭配，既保角色扮演质感，又让多人接力保持 1 秒级响应：
@@ -219,7 +258,7 @@ tide-town/
 │   ├── app/
 │   │   ├── config.py            # 环境变量、APP_VERSION 与数据目录配置（默认 ./data）
 │   │   ├── main.py              # FastAPI 应用入口、中间件、日志、调度器与 SPA 托管
-│   │   ├── api/                 # REST & WebSocket 路由（auth/chat/map/schedule/memory/wardrobe/image_gen/tts/proactive/app_release 等）
+│   │   ├── api/                 # REST & WebSocket 路由（auth/chat/map/worlds/schedule/memory/wardrobe/image_gen/tts/proactive/app_release 等）
 │   │   ├── auth/                # 单人密码认证、滑窗防爆破限流、会话管理
 │   │   ├── chat/                # 多角色读空气与接力导演 (AirCoordinator)、时间线与回合编排 (TurnOrchestrator)
 │   │   ├── db/                  # SQLite WAL + FTS5 封装、迁移脚本与密钥加密存储
@@ -253,7 +292,8 @@ tide-town/
 │   ├── systemd/                 # rp-town、rp-town-backup(.timer) 与 ntfy systemd 单元
 │   └── scripts/                 # deploy.sh / backup.sh / restore.sh 运维脚本
 └── docs/
-    └── NAI_MAP_PROMPTS.md       # 手绘小镇地图与房间背景图生图提示词手册
+    ├── NAI_MAP_PROMPTS.md       # 手绘小镇地图与房间背景图生图提示词手册
+    └── WORLD_PACK_SPEC.md       # 外部 Agent 世界地图包协议、导入 API 与提示词模板
 ```
 
 </details>
@@ -432,10 +472,11 @@ bash mobile/scripts/publish_web_bundle.sh --changelog "v1.0.0 多角色接力与
 </details>
 
 <details>
-<summary><strong>5. 如何给小镇换自己的手绘底图、增加地下室 B1 或导入世界书？</strong></summary>
+<summary><strong>5. 如何自定义全新世界观与地图、用外部 Agent 生成导入，或给小镇换底图与导入世界书？</strong></summary>
 
-- **地图与楼层**：在「小镇地图」右上角可直接上传自定义总览底图并拖拽微调建筑坐标；进入建筑内部即可管理/新增楼层（如 `2F`、`B1` 秘密空间）、上传每层户型底图与单间背景图。手绘风格提示词模板见 [`docs/NAI_MAP_PROMPTS.md`](docs/NAI_MAP_PROMPTS.md)。
-- **世界书**：进入「知识库 / 世界书」页面，支持直接导入与导出兼容 SillyTavern 标准的 JSON 世界书。
+- **自定义多世界观 & 外部 Agent 导入**：进入 **「设置 → 世界与地图 → 创建新世界」** 可在应用内使用 AI 建图、挑选 5 套主题皮肤并批量生图；也可将 [`docs/WORLD_PACK_SPEC.md`](docs/WORLD_PACK_SPEC.md) 中的提示词模板直接复制给外部 Agent 生成 `.json`/`.zip` 地图包，通过网页上传或 `POST /api/worlds/import`（支持 `?dry_run=true` 预检与 `?activate=true` 一键激活）立即可用；未配底图时自动降级为动态通用简图 SVG，且跨世界 ID 冲突会自动重映射、不破坏既有潮汐小镇数据。
+- **底图替换与多楼层**：在「小镇地图」右上角可直接上传自定义总览底图并拖拽微调建筑坐标；进入建筑内部即可管理/新增楼层（如 `2F`、`B1` 秘密空间）、上传每层户型底图与单间背景图。手绘风格提示词模板见 [`docs/NAI_MAP_PROMPTS.md`](docs/NAI_MAP_PROMPTS.md)。
+- **世界书**：进入「知识库 / 世界书」页面，支持直接导入与导出兼容 SillyTavern 标准的 JSON 世界书，地图包也可随世界附带专属 `worldbook_entries`。
 
 </details>
 

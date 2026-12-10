@@ -354,8 +354,8 @@ async def _seed_character(
 async def test_schema_v8_to_v9_idempotent_migration_preserves_existing_wardrobe_rows(
     tmp_path: Path,
 ) -> None:
-    """Real SQLite v8 DB upgrades cleanly & idempotently to v9 with wardrobe_items.image_style=''."""
-    assert SCHEMA_VERSION == 9
+    """Real SQLite v8 DB upgrades cleanly & idempotently to v9+ with wardrobe_items.image_style=''."""
+    assert SCHEMA_VERSION >= 9
     now = utc_now_iso()
 
     # Step A: Build a fresh v9 DB and downgrade wardrobe_items & schema_migrations to exact v8 state
@@ -435,7 +435,7 @@ async def test_schema_v8_to_v9_idempotent_migration_preserves_existing_wardrobe_
         await run_migrations(db)
 
         versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
-        assert versions == set(range(1, 10))
+        assert versions == set(range(1, SCHEMA_VERSION + 1))
 
         cols_info = {str(r["name"]): r for r in await db.fetchall("PRAGMA table_info(wardrobe_items)")}
         assert "image_style" in cols_info

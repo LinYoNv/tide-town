@@ -34,6 +34,7 @@ import type {
   MapBgMode,
   MapCharacterBrief,
   MapConfig,
+  MapConfigUpdatePayload,
   MemoirBackstageItem,
   MemoirBookmarkItem,
   MemoirDayGroup,
@@ -75,6 +76,7 @@ import type {
   ProviderUpsertPayload,
   Room,
   RoomCreatePayload,
+  RoomRole,
   RoomUpdatePayload,
   ScheduleInvitePayload,
   ScheduleInviteResponse,
@@ -115,7 +117,9 @@ import type {
   WorldbookTestRequest,
   WorldbookTestResult,
   WorldbookTriggerMode,
+  WorldSummary,
 } from './types';
+import { isValidRoomRole, resolveWorldThemeKey } from './worldThemes';
 
 declare global {
   interface Window {
@@ -1624,6 +1628,7 @@ function normalizePlaceFloor(raw: Record<string, unknown>, fallbackIndex = 0): P
     has_preset: hasPreset,
     bg_mode: bgMode,
     bg_cleared: bgCleared,
+    floorplan_prompt: typeof raw.floorplan_prompt === 'string' ? raw.floorplan_prompt : '',
   };
 }
 
@@ -1642,27 +1647,34 @@ function normalizePlaceFloors(raw: unknown): PlaceFloor[] | undefined {
   return staged.map((entry) => entry.floor);
 }
 
-function normalizeRoom(raw: Record<string, unknown>, fallbackPlaceId = ''): Room {
+export function normalizeRoom(raw: Record<string, unknown>, fallbackPlaceId = ''): Room {
   const floorId =
     typeof raw.floor_id === 'string' && raw.floor_id.trim()
       ? raw.floor_id.trim().toLowerCase()
       : '1f';
+  const roomRole: RoomRole = isValidRoomRole(raw.room_role) ? raw.room_role : 'general';
   return {
     id: String(raw.id ?? ''),
     place_id: String(raw.place_id ?? fallbackPlaceId),
     floor_id: floorId,
     name: String(raw.name ?? ''),
     description: typeof raw.description === 'string' ? raw.description : '',
+    room_role: roomRole,
+    auto_schedule_excluded:
+      raw.auto_schedule_excluded === undefined
+        ? roomRole === 'private_excluded'
+        : Boolean(raw.auto_schedule_excluded),
     room_x: asOptionalNumber(raw.room_x),
     room_y: asOptionalNumber(raw.room_y),
-    bg_image_url: typeof raw.bg_image_url === 'string' ? raw.bg_image_url : null,
+    bg_image_url: typeof raw.bg_image_url === 'string' && raw.bg_image_url ? raw.bg_image_url : null,
+    bg_prompt: typeof raw.bg_prompt === 'string' ? raw.bg_prompt : '',
     icon: typeof raw.icon === 'string' ? raw.icon : null,
     sort_order: asOptionalNumber(raw.sort_order) ?? 0,
     enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
   };
 }
 
-function normalizeTownPlace(raw: Record<string, unknown>): TownPlace {
+export function normalizeTownPlace(raw: Record<string, unknown>): TownPlace {
   const id = String(raw.id ?? '');
   const roomsRaw = Array.isArray(raw.rooms) ? raw.rooms : [];
   const rooms = roomsRaw
@@ -1671,12 +1683,14 @@ function normalizeTownPlace(raw: Record<string, unknown>): TownPlace {
   const floors = normalizePlaceFloors(raw.floors);
   return {
     id,
+    world_id: typeof raw.world_id === 'string' && raw.world_id ? raw.world_id : undefined,
     name: String(raw.name ?? ''),
     description: typeof raw.description === 'string' ? raw.description : '',
     category: typeof raw.category === 'string' ? raw.category : 'public',
     map_x: asOptionalNumber(raw.map_x),
     map_y: asOptionalNumber(raw.map_y),
-    cover_image_url: typeof raw.cover_image_url === 'string' ? raw.cover_image_url : null,
+    cover_image_url: typeof raw.cover_image_url === 'string' && raw.cover_image_url ? raw.cover_image_url : null,
+    cover_prompt: typeof raw.cover_prompt === 'string' ? raw.cover_prompt : '',
     icon: typeof raw.icon === 'string' ? raw.icon : null,
     sort_order: asOptionalNumber(raw.sort_order) ?? 0,
     enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
@@ -1705,7 +1719,7 @@ function normalizeMapCharacter(raw: Record<string, unknown>): MapCharacterBrief 
   };
 }
 
-function normalizeTownMapPlace(raw: Record<string, unknown>): TownMapPlace {
+export function normalizeTownMapPlace(raw: Record<string, unknown>): TownMapPlace {
   const id = String(raw.id ?? '');
   const rooms = Array.isArray(raw.rooms)
     ? raw.rooms
@@ -1716,12 +1730,14 @@ function normalizeTownMapPlace(raw: Record<string, unknown>): TownMapPlace {
   const charsRaw = Array.isArray(raw.characters) ? raw.characters : [];
   return {
     id,
+    world_id: typeof raw.world_id === 'string' && raw.world_id ? raw.world_id : undefined,
     name: String(raw.name ?? ''),
     description: typeof raw.description === 'string' ? raw.description : '',
     category: typeof raw.category === 'string' ? raw.category : 'public',
     map_x: typeof raw.map_x === 'number' && Number.isFinite(raw.map_x) ? raw.map_x : 50,
     map_y: typeof raw.map_y === 'number' && Number.isFinite(raw.map_y) ? raw.map_y : 50,
-    cover_image_url: typeof raw.cover_image_url === 'string' ? raw.cover_image_url : null,
+    cover_image_url: typeof raw.cover_image_url === 'string' && raw.cover_image_url ? raw.cover_image_url : null,
+    cover_prompt: typeof raw.cover_prompt === 'string' ? raw.cover_prompt : '',
     icon: typeof raw.icon === 'string' ? raw.icon : null,
     sort_order: typeof raw.sort_order === 'number' ? raw.sort_order : 0,
     enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
@@ -1737,7 +1753,7 @@ function normalizeTownMapPlace(raw: Record<string, unknown>): TownMapPlace {
   };
 }
 
-function normalizeMapConfig(raw: unknown): MapConfig {
+export function normalizeMapConfig(raw: unknown): MapConfig {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const tod = obj.time_of_day_override;
   const validTod: TimeOfDay | null =
@@ -1761,9 +1777,50 @@ function normalizeMapConfig(raw: unknown): MapConfig {
         ? obj.bg_night_image_url
         : null,
     time_of_day_override: validTod,
+    day_prompt: typeof obj.day_prompt === 'string' ? obj.day_prompt : '',
+    night_prompt: typeof obj.night_prompt === 'string' ? obj.night_prompt : '',
     bg_cleared: bgCleared,
     has_preset_bg: hasPresetBg,
     bg_mode: bgMode,
+  };
+}
+
+export function normalizeWorldSummary(raw: Record<string, unknown>): WorldSummary {
+  const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : '潮汐小镇';
+  const badgeRaw = typeof raw.badge_char === 'string' ? raw.badge_char.trim() : '';
+  const rulesRaw =
+    raw.rules && typeof raw.rules === 'object' && !Array.isArray(raw.rules)
+      ? (raw.rules as Record<string, unknown>)
+      : undefined;
+  return {
+    id: String(raw.id ?? 'tide_town'),
+    name,
+    badge_char: badgeRaw || name[0] || '潮',
+    subtitle: typeof raw.subtitle === 'string' ? raw.subtitle : '',
+    genre_style: typeof raw.genre_style === 'string' && raw.genre_style ? raw.genre_style : 'slice_of_life',
+    theme_key: resolveWorldThemeKey(raw.theme_key),
+    world_prompt: typeof raw.world_prompt === 'string' ? raw.world_prompt : undefined,
+    visual_style_prompt: typeof raw.visual_style_prompt === 'string' ? raw.visual_style_prompt : '',
+    map_negative_prompt: typeof raw.map_negative_prompt === 'string' ? raw.map_negative_prompt : undefined,
+    map_config: raw.map_config ? normalizeMapConfig(raw.map_config) : undefined,
+    default_spawn_room_id:
+      typeof raw.default_spawn_room_id === 'string' && raw.default_spawn_room_id
+        ? raw.default_spawn_room_id
+        : null,
+    user_bedroom_room_id:
+      typeof raw.user_bedroom_room_id === 'string' && raw.user_bedroom_room_id
+        ? raw.user_bedroom_room_id
+        : null,
+    home_place_id:
+      typeof raw.home_place_id === 'string' && raw.home_place_id ? raw.home_place_id : null,
+    rules: rulesRaw,
+    is_builtin: Boolean(raw.is_builtin),
+    is_active: typeof raw.is_active === 'boolean' ? raw.is_active : undefined,
+    sort_order: asOptionalNumber(raw.sort_order),
+    place_count: asOptionalNumber(raw.place_count),
+    room_count: asOptionalNumber(raw.room_count),
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : undefined,
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
   };
 }
 
@@ -2502,6 +2559,7 @@ export async function uploadMapAsset(
   role: MapAssetRole | string = 'town_bg',
   targetId?: string,
   floorId?: string,
+  worldId?: string,
 ): Promise<MapAssetUploadResponse> {
   const form = new FormData();
   form.append('file', file);
@@ -2511,6 +2569,9 @@ export async function uploadMapAsset(
   }
   if (floorId && floorId.trim()) {
     form.append('floor_id', floorId.trim());
+  }
+  if (worldId && worldId.trim()) {
+    form.append('world_id', worldId.trim());
   }
   const raw = await apiRequest<Record<string, unknown>>('/api/map/assets', {
     method: 'POST',
@@ -2526,6 +2587,7 @@ export async function adoptMapAssetFromGallery(body: {
   role: MapAssetRole;
   target_id?: string;
   floor_id?: string;
+  world_id?: string;
 }): Promise<MapAssetUploadResponse> {
   const payload: Record<string, unknown> = {
     generated_image_id: body.generated_image_id,
@@ -2537,6 +2599,9 @@ export async function adoptMapAssetFromGallery(body: {
   if (body.floor_id !== undefined && body.floor_id.trim() !== '') {
     payload.floor_id = body.floor_id.trim();
   }
+  if (body.world_id !== undefined && body.world_id.trim() !== '') {
+    payload.world_id = body.world_id.trim();
+  }
   const raw = await apiRequest<Record<string, unknown>>('/api/map/assets/from-gallery', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -2546,6 +2611,42 @@ export async function adoptMapAssetFromGallery(body: {
 }
 
 export const adoptGalleryImageAsMapAsset = adoptMapAssetFromGallery;
+
+export async function updateMapConfig(body: MapConfigUpdatePayload): Promise<MapConfig> {
+  const raw = await apiRequest<Record<string, unknown>>('/api/map/config', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+  return normalizeMapConfig(raw.map_config ?? raw);
+}
+
+export async function clearPlaceCover(
+  placeId: string,
+): Promise<{ cleared: boolean; place_id: string; place: TownMapPlace }> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/map/places/${encodeURIComponent(placeId)}/cover`,
+    { method: 'DELETE' },
+  );
+  return {
+    cleared: raw.cleared === undefined ? true : Boolean(raw.cleared),
+    place_id: typeof raw.place_id === 'string' && raw.place_id ? raw.place_id : placeId,
+    place: normalizeTownMapPlace((raw.place ?? {}) as Record<string, unknown>),
+  };
+}
+
+export async function clearRoomBg(
+  roomId: string,
+): Promise<{ cleared: boolean; room_id: string; room: Room }> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/map/rooms/${encodeURIComponent(roomId)}/bg`,
+    { method: 'DELETE' },
+  );
+  return {
+    cleared: raw.cleared === undefined ? true : Boolean(raw.cleared),
+    room_id: typeof raw.room_id === 'string' && raw.room_id ? raw.room_id : roomId,
+    room: normalizeRoom((raw.room ?? {}) as Record<string, unknown>),
+  };
+}
 
 export async function clearFloorplanAsset(
   placeId: string,
@@ -3179,8 +3280,15 @@ export const api = {
 
   getTownDigest,
 
-  getPlaces: async (): Promise<PlacesResponse> => {
-    const raw = await apiRequest<unknown>('/api/places');
+  getPlaces: async (opts?: {
+    include_disabled?: boolean;
+    world_id?: string;
+  }): Promise<PlacesResponse> => {
+    const qs = new URLSearchParams();
+    if (opts?.include_disabled) qs.set('include_disabled', 'true');
+    if (opts?.world_id) qs.set('world_id', opts.world_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const raw = await apiRequest<unknown>(`/api/places${suffix}`);
     if (Array.isArray(raw)) {
       return {
         user_room_id: null,
@@ -3196,6 +3304,7 @@ export const api = {
         ? obj.items
         : [];
     return {
+      world_id: typeof obj.world_id === 'string' && obj.world_id ? obj.world_id : undefined,
       user_room_id: typeof obj.user_room_id === 'string' ? obj.user_room_id : null,
       places: listRaw
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
@@ -3727,19 +3836,26 @@ export const api = {
   buildMemoirExportUrl,
 
   // M2 Map & Assets
-  getTownMap: async (): Promise<TownMapResponse> => {
-    const raw = await apiRequest<Record<string, unknown>>('/api/map/town');
+  getTownMap: async (worldId?: string): Promise<TownMapResponse> => {
+    const suffix = worldId ? `?world_id=${encodeURIComponent(worldId)}` : '';
+    const raw = await apiRequest<Record<string, unknown>>(`/api/map/town${suffix}`);
     const placesRaw = Array.isArray(raw.places) ? raw.places : [];
+    const worldRaw =
+      raw.world && typeof raw.world === 'object' && !Array.isArray(raw.world)
+        ? normalizeWorldSummary(raw.world as Record<string, unknown>)
+        : undefined;
     return {
       user_room_id: typeof raw.user_room_id === 'string' ? raw.user_room_id : null,
       map_config: normalizeMapConfig(raw.map_config),
+      world: worldRaw,
       places: placesRaw.map((p) => normalizeTownMapPlace(p as Record<string, unknown>)),
     };
   },
 
-  getPlaceDetail: async (placeId: string): Promise<PlaceDetailResponse> => {
+  getPlaceDetail: async (placeId: string, worldId?: string): Promise<PlaceDetailResponse> => {
+    const suffix = worldId ? `?world_id=${encodeURIComponent(worldId)}` : '';
     const raw = await apiRequest<Record<string, unknown>>(
-      `/api/map/places/${encodeURIComponent(placeId)}`,
+      `/api/map/places/${encodeURIComponent(placeId)}${suffix}`,
     );
     const roomsRaw = Array.isArray(raw.rooms) ? raw.rooms : [];
     const rooms: PlaceRoomDetail[] = roomsRaw.map((item) => {
@@ -3761,13 +3877,16 @@ export const api = {
   },
 
   updatePlace,
+  updateMapConfig,
+  clearPlaceCover,
+  clearRoomBg,
   uploadMapAsset,
   adoptMapAssetFromGallery,
   adoptGalleryImageAsMapAsset,
   clearFloorplanAsset,
   restorePresetFloorplan,
 
-  clearTownBg: async (): Promise<{
+  clearTownBg: async (worldId?: string): Promise<{
     ok?: boolean;
     cleared: boolean;
     bg_mode?: MapBgMode;
@@ -3775,7 +3894,8 @@ export const api = {
     has_preset_bg?: boolean;
     map_config: MapConfig;
   }> => {
-    const raw = await apiRequest<Record<string, unknown>>('/api/map/assets/town-bg', {
+    const qs = worldId?.trim() ? `?world_id=${encodeURIComponent(worldId.trim())}` : '';
+    const raw = await apiRequest<Record<string, unknown>>(`/api/map/assets/town-bg${qs}`, {
       method: 'DELETE',
     });
     const mapConfig = normalizeMapConfig(
@@ -3795,15 +3915,16 @@ export const api = {
     };
   },
 
-  restorePresetTownBg: async (): Promise<{
+  restorePresetTownBg: async (worldId?: string): Promise<{
     restored: boolean;
     bg_mode?: MapBgMode;
     bg_cleared?: boolean;
     has_preset_bg?: boolean;
     map_config: MapConfig;
   }> => {
+    const qs = worldId?.trim() ? `?world_id=${encodeURIComponent(worldId.trim())}` : '';
     const raw = await apiRequest<Record<string, unknown>>(
-      '/api/map/assets/town-bg/restore-preset',
+      `/api/map/assets/town-bg/restore-preset${qs}`,
       { method: 'POST' },
     );
     const mapConfig = normalizeMapConfig(raw.map_config);

@@ -291,9 +291,11 @@ export function CharactersPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const characters = useAppStore((s) => s.characters);
   const places = useAppStore((s) => s.places);
+  const activeWorld = useAppStore((s) => s.activeWorld);
   const refreshWorld = useAppStore((s) => s.refreshWorld);
   const pushToast = useAppStore((s) => s.pushToast);
   const pushApiError = useAppStore((s) => s.pushApiError);
+  const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
 
   const isDesktop = useIsDesktopLg();
 
@@ -990,7 +992,7 @@ export function CharactersPage() {
       <div className="grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)] gap-3 sm:gap-4 lg:gap-5 items-start">
         {/* Resident Roster: Desktop 240px Sticky Card / Mobile Compact Single-Row Bar */}
         <aside
-          aria-label="小镇居民名录"
+          aria-label={`${worldShortName}居民名录`}
           className="min-w-0 lg:sticky lg:top-6 lg:bg-[#FFFDFA] lg:border lg:border-[#E8E0D5] lg:rounded-3xl lg:p-3.5 lg:shadow-[0_2px_14px_rgba(44,37,32,0.04)] lg:flex lg:flex-col lg:max-h-[calc(100dvh-3rem)]"
         >
           {/* Desktop Roster Header */}
@@ -999,7 +1001,7 @@ export function CharactersPage() {
               <div className="w-7 h-7 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] text-[#C86D4E] flex items-center justify-center shrink-0">
                 <Users className="w-3.5 h-3.5" aria-hidden="true" />
               </div>
-              <h2 className="text-sm font-bold text-[#2C2520] truncate">小镇居民</h2>
+              <h2 className="text-sm font-bold text-[#2C2520] truncate">{worldShortName}居民</h2>
             </div>
             <span className="inline-flex items-center justify-center min-w-6 h-5 px-1.5 rounded-full bg-[#F4EFE6] border border-[#E6DDD0] text-[11px] font-semibold text-[#6E6259] tabular-nums shrink-0">
               {characters.length}
@@ -1012,7 +1014,7 @@ export function CharactersPage() {
               <div
                 ref={charTabListRef}
                 role="tablist"
-                aria-label="小镇居民列表"
+                aria-label={`${worldShortName}居民列表`}
                 aria-orientation={isDesktop ? 'vertical' : 'horizontal'}
                 onKeyDown={(e) => handleTabListKeyDown(e, true)}
                 {...({ focusgroup: 'tablist wrap nomemory' } as Record<string, unknown>)}
@@ -1077,9 +1079,9 @@ export function CharactersPage() {
               </div>
             ) : (
               <div className="flex-1 min-w-0 flex items-center gap-2 lg:block lg:py-4 lg:text-center">
-                <span className="text-sm font-bold text-[#2C2520] truncate lg:hidden">小镇居民</span>
+                <span className="text-sm font-bold text-[#2C2520] truncate lg:hidden">{worldShortName}居民</span>
                 <span className="text-xs text-[#8C7F74] tabular-nums lg:hidden">0 位</span>
-                <p className="hidden lg:block text-xs text-[#8C7F74]">还没有居民入住小镇</p>
+                <p className="hidden lg:block text-xs text-[#8C7F74]">还没有居民入住{worldShortName}</p>
               </div>
             )}
 
@@ -1196,7 +1198,7 @@ export function CharactersPage() {
               <div className="w-12 h-12 rounded-2xl bg-[#FCEEE8] border border-[#F3D8CC] text-[#C86D4E] mx-auto flex items-center justify-center">
                 <Users className="w-6 h-6" aria-hidden="true" />
               </div>
-              <h2 className="text-base font-bold text-[#2C2520]">还没有角色入住小镇</h2>
+              <h2 className="text-base font-bold text-[#2C2520]">还没有角色入住{worldShortName}</h2>
               <p className="text-xs text-[#6E6259] max-w-md mx-auto leading-relaxed [text-wrap:pretty]">
                 先创建第一位居民角色或导入已有角色卡，即可在这里统一管理她的人设档案、固定作息与每日衣橱穿搭。
               </p>

@@ -17,9 +17,9 @@ from app.auth.deps import get_container, require_auth
 from app.auth.service import AuthSessionInfo
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
-from app.db.migrations import DEFAULT_SYSTEM_CONFIG
+from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID, DEFAULT_SYSTEM_CONFIG
 from app.world.calendar_context import get_calendar_context, get_local_now, solar_to_lunar
-from app.world.map_service import resolve_room_bg_url
+from app.world.map_service import get_active_world_id, resolve_room_bg_url
 from app.world.state_service import format_mood_whisper
 from app.world.user_assets import (
     USER_APPEARANCE_TAGS_MAX_CHARS,
@@ -41,6 +41,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["system"])
 
 PUBLIC_CONFIG_KEYS: tuple[str, ...] = (
+    "active_world_id",
+    "active_world",
     "system_timezone",
     "user_persona",
     "town_world_prompt",
@@ -62,6 +64,8 @@ PUBLIC_CONFIG_KEYS: tuple[str, ...] = (
     "holiday_overrides",
 )
 _PUBLIC_CONFIG_KEY_SET = frozenset(PUBLIC_CONFIG_KEYS)
+_READONLY_PUBLIC_CONFIG_KEYS = frozenset({"active_world_id", "active_world"})
+_WRITABLE_CONFIG_KEY_SET = _PUBLIC_CONFIG_KEY_SET - _READONLY_PUBLIC_CONFIG_KEYS
 
 _CONFIG_DEFAULTS: dict[str, Any] = {
     **DEFAULT_SYSTEM_CONFIG,
@@ -121,10 +125,19 @@ class UserExtractTagsRequest(BaseModel):
     overwrite_tags: bool = True
 
 
-def _row_to_room(row: Any, settings: Settings | None = None) -> dict[str, Any]:
+def _row_to_room(
+    row: Any,
+    settings: Settings | None = None,
+    *,
+    world_id: str = BUILTIN_TIDE_TOWN_WORLD_ID,
+) -> dict[str, Any]:
     room_id = str(row["id"])
     raw_bg = row["bg_image_url"]
-    bg_url = resolve_room_bg_url(settings, room_id, raw_bg) if settings is not None else raw_bg
+    bg_url = (
+        resolve_room_bg_url(settings, room_id, raw_bg, world_id=world_id)
+        if settings is not None
+        else raw_bg
+    )
     return {
         "id": room_id,
         "place_id": str(row["place_id"]),
@@ -404,17 +417,81 @@ async def _extract_and_persist_user_tags(
     return persisted, tags, None
 
 
+async def _load_active_world_summary(db: Database) -> tuple[str, dict[str, Any], str]:
+    """Return (active_world_id, active_world_summary_dict, world_prompt)."""
+    fallback_summary: dict[str, Any] = {
+        "id": BUILTIN_TIDE_TOWN_WORLD_ID,
+        "name": str(BUILTIN_TIDE_TOWN_META.get("name") or "潮汐小镇"),
+        "badge_char": str(BUILTIN_TIDE_TOWN_META.get("badge_char") or "潮"),
+        "subtitle": str(BUILTIN_TIDE_TOWN_META.get("subtitle") or ""),
+        "genre_style": str(BUILTIN_TIDE_TOWN_META.get("genre_style") or "slice_of_life"),
+        "theme_key": str(BUILTIN_TIDE_TOWN_META.get("theme_key") or "warm_paper"),
+        "visual_style_prompt": "",
+        "home_place_id": BUILTIN_TIDE_TOWN_META.get("home_place_id"),
+        "default_spawn_room_id": BUILTIN_TIDE_TOWN_META.get("default_spawn_room_id"),
+        "user_bedroom_room_id": BUILTIN_TIDE_TOWN_META.get("user_bedroom_room_id"),
+        "is_builtin": True,
+    }
+    try:
+        active_wid = await get_active_world_id(db)
+        row = await db.fetchone(
+            """
+            SELECT id, name, badge_char, subtitle, genre_style, theme_key,
+                   world_prompt, visual_style_prompt, home_place_id,
+                   default_spawn_room_id, user_bedroom_room_id, is_builtin
+            FROM worlds
+            WHERE id = ?
+            """,
+            (active_wid,),
+        )
+        if row is None and active_wid != BUILTIN_TIDE_TOWN_WORLD_ID:
+            row = await db.fetchone(
+                """
+                SELECT id, name, badge_char, subtitle, genre_style, theme_key,
+                       world_prompt, visual_style_prompt, home_place_id,
+                       default_spawn_room_id, user_bedroom_room_id, is_builtin
+                FROM worlds
+                WHERE id = ?
+                """,
+                (BUILTIN_TIDE_TOWN_WORLD_ID,),
+            )
+        if row is not None:
+            summary = {
+                "id": str(row["id"]),
+                "name": str(row["name"] or fallback_summary["name"]),
+                "badge_char": str(row["badge_char"] or fallback_summary["badge_char"]),
+                "subtitle": str(row["subtitle"] or ""),
+                "genre_style": str(row["genre_style"] or "slice_of_life"),
+                "theme_key": str(row["theme_key"] or "warm_paper"),
+                "visual_style_prompt": str(row["visual_style_prompt"] or ""),
+                "home_place_id": row["home_place_id"],
+                "default_spawn_room_id": row["default_spawn_room_id"],
+                "user_bedroom_room_id": row["user_bedroom_room_id"],
+                "is_builtin": bool(row["is_builtin"]),
+            }
+            return str(row["id"]), summary, str(row["world_prompt"] or "")
+    except Exception:  # noqa: BLE001
+        return BUILTIN_TIDE_TOWN_WORLD_ID, fallback_summary, ""
+    return BUILTIN_TIDE_TOWN_WORLD_ID, fallback_summary, ""
+
+
 async def _load_public_config(db: Database) -> dict[str, Any]:
-    placeholders = ",".join("?" for _ in PUBLIC_CONFIG_KEYS)
+    stored_keys = [k for k in PUBLIC_CONFIG_KEYS if k != "active_world"]
+    placeholders = ",".join("?" for _ in stored_keys)
     rows = await db.fetchall(
         f"SELECT key, value_json FROM system_config WHERE key IN ({placeholders})",
-        PUBLIC_CONFIG_KEYS,
+        stored_keys,
     )
     stored = {str(r["key"]): json.loads(r["value_json"]) for r in rows}
+    active_wid, active_world_summary, world_prompt = await _load_active_world_summary(db)
     config = {
         key: stored.get(key, _CONFIG_DEFAULTS.get(key))
         for key in PUBLIC_CONFIG_KEYS
     }
+    config["active_world_id"] = active_wid
+    config["active_world"] = active_world_summary
+    if "town_world_prompt" not in stored and world_prompt:
+        config["town_world_prompt"] = world_prompt
     config["user_persona"] = _serialize_user_persona(config.get("user_persona"))
     return config
 
@@ -640,9 +717,18 @@ async def _validate_config_entry(db: Database, key: str, value: Any) -> Any:
     if key == "user_room_id":
         if not isinstance(value, str) or not value.strip():
             raise AppError("ERR_INVALID_CONFIG", "user_room_id 必须为非空字符串", status_code=400)
-        room = await db.fetchone("SELECT id FROM rooms WHERE id = ? AND enabled = 1", (value,))
+        active_wid = await get_active_world_id(db)
+        room = await db.fetchone(
+            """
+            SELECT r.id
+            FROM rooms r
+            JOIN town_places tp ON tp.id = r.place_id
+            WHERE r.id = ? AND r.enabled = 1 AND tp.world_id = ?
+            """,
+            (value, active_wid),
+        )
         if room is None:
-            raise AppError("ERR_ROOM_NOT_FOUND", f"房间不存在或未启用: {value}", status_code=404)
+            raise AppError("ERR_ROOM_NOT_FOUND", f"房间不存在、未启用或不属于当前世界: {value}", status_code=404)
         return value
 
     if key in _BOOL_KEYS:
@@ -710,7 +796,7 @@ async def update_system_config(
     if not isinstance(payload, dict) or not payload:
         raise AppError("ERR_INVALID_CONFIG", "请求体必须为非空 JSON 对象", status_code=400)
 
-    disallowed = sorted(set(payload.keys()) - _PUBLIC_CONFIG_KEY_SET)
+    disallowed = sorted(set(payload.keys()) - _WRITABLE_CONFIG_KEY_SET)
     if disallowed:
         logger.warning("Rejected system config update for non-whitelisted keys: %s", disallowed)
         raise AppError(
@@ -750,6 +836,12 @@ async def update_system_config(
                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
                 """,
                 (key, json.dumps(value, ensure_ascii=False), now),
+            )
+        if "town_world_prompt" in validated:
+            active_wid = await get_active_world_id(conn)
+            await conn.execute(
+                "UPDATE worlds SET world_prompt = ?, updated_at = ? WHERE id = ?",
+                (validated["town_world_prompt"], now, active_wid),
             )
 
     return await _load_public_config(container.db)
@@ -951,26 +1043,30 @@ async def list_places(
 ) -> dict[str, Any]:
     """Return all enabled town places with their nested enabled rooms and current user_room_id."""
     container = get_container(request)
+    active_wid = await get_active_world_id(container.db)
     place_rows = await container.db.fetchall(
         """
         SELECT id, name, description, category, map_x, map_y, cover_image_url, icon, sort_order, enabled
         FROM town_places
-        WHERE enabled = 1
+        WHERE enabled = 1 AND world_id = ?
         ORDER BY sort_order ASC, id ASC
-        """
+        """,
+        (active_wid,),
     )
     room_rows = await container.db.fetchall(
         """
-        SELECT id, place_id, name, description, room_x, room_y, bg_image_url, icon, sort_order, enabled
-        FROM rooms
-        WHERE enabled = 1
-        ORDER BY sort_order ASC, id ASC
-        """
+        SELECT r.id, r.place_id, r.name, r.description, r.room_x, r.room_y, r.bg_image_url, r.icon, r.sort_order, r.enabled
+        FROM rooms r
+        JOIN town_places tp ON tp.id = r.place_id
+        WHERE r.enabled = 1 AND tp.enabled = 1 AND tp.world_id = ?
+        ORDER BY r.sort_order ASC, r.id ASC
+        """,
+        (active_wid,),
     )
 
     rooms_by_place: dict[str, list[dict[str, Any]]] = {}
     for r in room_rows:
-        room_dict = _row_to_room(r, container.settings)
+        room_dict = _row_to_room(r, container.settings, world_id=active_wid)
         rooms_by_place.setdefault(room_dict["place_id"], []).append(room_dict)
 
     places = []
@@ -1029,14 +1125,17 @@ async def update_room(
 
     updated = await container.db.fetchone(
         """
-        SELECT id, place_id, name, description, room_x, room_y, bg_image_url, icon, sort_order, enabled
-        FROM rooms
-        WHERE id = ?
+        SELECT r.id, r.place_id, r.name, r.description, r.room_x, r.room_y, r.bg_image_url, r.icon, r.sort_order, r.enabled,
+               tp.world_id AS world_id
+        FROM rooms r
+        LEFT JOIN town_places tp ON tp.id = r.place_id
+        WHERE r.id = ?
         """,
         (room_id,),
     )
     assert updated is not None
-    return _row_to_room(updated, container.settings)
+    room_wid = str(updated["world_id"] or BUILTIN_TIDE_TOWN_WORLD_ID)
+    return _row_to_room(updated, container.settings, world_id=room_wid)
 
 
 @router.post("/map/move-user")
@@ -1045,34 +1144,36 @@ async def move_user(
     request: Request,
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
-    """Move the user instantaneously to a valid enabled room and persist ``user_room_id``."""
+    """Move the user instantaneously to a valid enabled room in the active world and persist ``user_room_id``."""
     container = get_container(request)
+    active_wid = await get_active_world_id(container.db)
     room_row = await container.db.fetchone(
         """
-        SELECT id, place_id, name, description, room_x, room_y, bg_image_url, icon, sort_order, enabled
-        FROM rooms
-        WHERE id = ? AND enabled = 1
+        SELECT r.id, r.place_id, r.name, r.description, r.room_x, r.room_y, r.bg_image_url, r.icon, r.sort_order, r.enabled
+        FROM rooms r
+        JOIN town_places tp ON tp.id = r.place_id
+        WHERE r.id = ? AND r.enabled = 1 AND tp.world_id = ?
         """,
-        (body.room_id,),
+        (body.room_id, active_wid),
     )
     if room_row is None:
-        raise AppError("ERR_ROOM_NOT_FOUND", f"目标房间不存在或未启用: {body.room_id}", status_code=404)
+        raise AppError("ERR_ROOM_NOT_FOUND", f"目标房间不存在、未启用或不属于当前世界: {body.room_id}", status_code=404)
 
     place_row = await container.db.fetchone(
         """
         SELECT id, name, description, category, map_x, map_y, cover_image_url, icon, sort_order, enabled
         FROM town_places
-        WHERE id = ? AND enabled = 1
+        WHERE id = ? AND enabled = 1 AND world_id = ?
         """,
-        (room_row["place_id"],),
+        (room_row["place_id"], active_wid),
     )
     if place_row is None:
-        raise AppError("ERR_PLACE_NOT_FOUND", "目标房间所属地点不存在或未启用", status_code=404)
+        raise AppError("ERR_PLACE_NOT_FOUND", "目标房间所属地点不存在、未启用或不属于当前世界", status_code=404)
 
     await container.db.set_config("user_room_id", body.room_id)
     return {
         "user_room_id": body.room_id,
-        "room": _row_to_room(room_row, container.settings),
+        "room": _row_to_room(room_row, container.settings, world_id=active_wid),
         "place": _row_to_place(place_row),
     }
 

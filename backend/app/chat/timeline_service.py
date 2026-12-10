@@ -14,6 +14,7 @@ from typing import Any, Iterable
 from app.config import AppError, Settings
 from app.db.crypto import atomic_write_bytes
 from app.db.database import Database, utc_now_iso
+from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 
 logger = logging.getLogger(__name__)
 
@@ -1222,20 +1223,35 @@ class TimelineService:
             """
         )
         user_display_name = await self._load_user_display_name()
+        group_title = f"{BUILTIN_TIDE_TOWN_META.get('name') or '潮汐小镇'}群聊"
+        try:
+            raw_wid = await self.db.get_config("active_world_id", BUILTIN_TIDE_TOWN_WORLD_ID)
+            active_wid = (
+                str(raw_wid).strip()
+                if isinstance(raw_wid, str) and raw_wid.strip()
+                else BUILTIN_TIDE_TOWN_WORLD_ID
+            )
+            wrow = await self.db.fetchone("SELECT name FROM worlds WHERE id = ?", (active_wid,))
+            if wrow is None and active_wid != BUILTIN_TIDE_TOWN_WORLD_ID:
+                wrow = await self.db.fetchone("SELECT name FROM worlds WHERE id = ?", (BUILTIN_TIDE_TOWN_WORLD_ID,))
+            if wrow is not None and wrow["name"] and str(wrow["name"]).strip():
+                group_title = f"{str(wrow['name']).strip()}群聊"
+        except Exception:  # noqa: BLE001
+            pass
 
         channels: list[tuple[str, str, str | None, str]] = [
             (f"phone:dm:{r['id']}", "dm", str(r["id"]), str(r["name"]))
             for r in char_rows
         ]
         if len(char_rows) >= 2:
-            channels.append(("phone:group", "group", None, "小镇群聊"))
+            channels.append(("phone:group", "group", None, group_title))
         else:
             # Include phone:group if it already has non-recalled messages
             grp_exists = await self.db.fetchone(
                 "SELECT 1 FROM timeline_messages WHERE room_key = 'phone:group' AND recalled_at IS NULL LIMIT 1"
             )
             if grp_exists is not None:
-                channels.append(("phone:group", "group", None, "小镇群聊"))
+                channels.append(("phone:group", "group", None, group_title))
 
         if not channels:
             return []

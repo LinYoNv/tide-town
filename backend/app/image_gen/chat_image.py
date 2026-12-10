@@ -34,6 +34,7 @@ from zoneinfo import ZoneInfo
 from app.chat.timeline_service import detect_image_magic
 from app.config import AppError
 from app.db.database import Database
+from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.image_gen.types import (
     DEFAULT_NEGATIVE_PROMPT,
     MAX_DIRECTOR_REFERENCE_IMAGES,
@@ -1237,10 +1238,26 @@ def _build_image_system_prompt(
     backend_type: str,
     has_companions: bool,
     has_user_persona: bool = False,
+    world_name: str = "",
+    visual_style_prompt: str = "",
+    genre_style: str = "",
 ) -> str:
     is_tag_backend = backend_type in ("sta1n", "nai_native")
+    clean_world_name = str(world_name or "").strip()
+    clean_visual_style = str(visual_style_prompt or "").strip()
+    clean_genre = str(genre_style or "").strip()
 
     if is_tag_backend:
+        world_style_block = ""
+        if clean_visual_style:
+            genre_hint = f"（世界观风格类型：{clean_genre}）" if clean_genre else ""
+            world_label = f"「{clean_world_name}」" if clean_world_name else "当前自定义世界"
+            world_style_block = (
+                f"【当前世界画风与视觉基调】当前世界为{world_label}{genre_hint}，"
+                f"世界视觉基调：`{clean_visual_style}`。"
+                "请将契合该世界观的场景质感、建筑环境、光影氛围与风格元素自然融入标签中"
+                "（仍勿输出泛化画质前缀与画师名）。\n\n"
+            )
         if mode == "selfie":
             selfie_format_rules = (
                 "输出格式铁律（必须严格遵守）：\n"
@@ -1253,11 +1270,17 @@ def _build_image_system_prompt(
                 "【最高服装铁律】`<Role_Profile>` 中提及的默认穿着一律忽略，人物服装**必须严格以「今日穿搭」及其英文 `visual_tags` 为准**，"
                 "且把核心服装标签放在角色描述靠前位置，不得偷懒删减关键颜色、材质与款式（自拍半身/近景镜头可略去不可见的鞋袜，若目标消息正文明确描写即时换装、披衣或脱衣变动则以正文为准）。"
             )
+            selfie_role_intro = (
+                f"你是专业的「{clean_world_name or '角色扮演世界'}」自拍画面视觉提示词提炼师。"
+                if clean_visual_style
+                else "你是专业的动漫/二次元自拍画面视觉提示词提炼师。"
+            )
             return (
-                "你是专业的动漫/二次元自拍画面视觉提示词提炼师。"
+                f"{selfie_role_intro}"
                 "请根据角色人设、今日穿搭、当前所处房间环境光线、天气与近期对话，"
                 "将目标角色回复转化为真实、自然、贴合角色性格的**单人女生自拍**英文标签串。\n\n"
-                "自拍构图与动作要求：\n"
+                + world_style_block
+                + "自拍构图与动作要求：\n"
                 "- 必须为单人自拍视角，包含核心标签：`1girl, solo, selfie, looking at viewer`。\n"
                 "- 结合当前场景挑选最自然的自拍机位：`front camera pov` / `holding phone` / `mirror selfie` / `arm outstretched`，"
                 "并搭配合适景别（`upper body` 或 `close-up` 或 `portrait`）。\n"
@@ -1284,11 +1307,17 @@ def _build_image_system_prompt(
             if has_user_persona
             else "【主角外貌规则】画面中涉及主角（对话中的「你」）时，严格以「主角（对话中的「你」）」区块为准，绝不可盲目硬套 `1boy`；若未提供具体外貌，可用 `1other, from behind` 或侧影自然呈现。"
         )
+        scene_role_intro = (
+            f"你是专业的「{clean_world_name or '角色扮演世界'}」视觉分镜编剧与 NovelAI V4.5/V5 提示词架构师。"
+            if clean_visual_style
+            else "你是专业的动漫/二次元视觉分镜编剧与 NovelAI V4.5/V5 提示词架构师。"
+        )
         return (
-            "你是专业的动漫/二次元视觉分镜编剧与 NovelAI V4.5/V5 提示词架构师。"
+            f"{scene_role_intro}"
             "请根据角色人设、今日穿搭、主角（对话中的「你」）真实外貌、房间环境光线、天气与近期对话，"
             "将目标角色回复定格为一幅富有临场感与互动张力的**场景画**（严禁退化成单人自拍！）。\n\n"
-            f"## 构图三模式与判定铁律\n{companion_note}\n\n"
+            + world_style_block
+            + f"## 构图三模式与判定铁律\n{companion_note}\n\n"
             "1. **`pov_hands`（第一人称 POV 手部互动）**：\n"
             "   - **何时选用**：最近对话或目标回复以主角的**手部轻触/局部互动**为主，如摸头、揉脑袋、揉揉、顺毛、抚摸脸颊、捏脸、挑下巴、牵手、十指相扣、递物、喂食、揪衣角等（不要求主角全身露脸）。\n"
             "   - **必须写法**：将 `pov, pov hands` + 具体互动动作 tag 置顶（如 `headpat, hand on another's head, petting, hand on cheek, pinching cheek, holding hands, from above, looking up`），"
@@ -1324,6 +1353,26 @@ def _build_image_system_prompt(
         )
 
     # Natural-language English prompt for gpt_image
+    if clean_visual_style:
+        genre_part = f", genre: {clean_genre}" if clean_genre else ""
+        gpt_world_setting = (
+            f'the roleplay world "{clean_world_name or "custom world"}"'
+            f" (visual style: {clean_visual_style}{genre_part})"
+        )
+        gpt_style_instruction = (
+            f"Weave the world's visual style ({clean_visual_style}) naturally into the lighting, materials, and atmosphere.\n"
+        )
+    elif clean_genre and clean_genre != "slice_of_life":
+        gpt_world_setting = (
+            f'a {clean_genre} roleplay world ("{clean_world_name}")'
+            if clean_world_name
+            else f"a {clean_genre} roleplay world"
+        )
+        gpt_style_instruction = ""
+    else:
+        gpt_world_setting = "an anime/slice-of-life roleplay town"
+        gpt_style_instruction = ""
+
     if mode == "selfie":
         gpt_selfie_rules = (
             "Output Rules (strict):\n"
@@ -1335,8 +1384,9 @@ def _build_image_system_prompt(
             "the start of the character description, unless the target reply explicitly describes changing clothes)."
         )
         return (
-            "You are a visual prompt writer for an anime/slice-of-life roleplay town. "
+            f"You are a visual prompt writer for {gpt_world_setting}. "
             "Turn the character's latest message into a natural, candid single-person girl's selfie description in English.\n"
+            f"{gpt_style_instruction}"
             "Capture authentic front-camera POV or mirror selfie framing (upper body or close-up, looking at the camera), "
             "a personality-true expression and casual gesture matching her reply, her exact appearance and outfit, "
             "and the real room background with time-of-day and weather lighting.\n\n"
@@ -1344,9 +1394,10 @@ def _build_image_system_prompt(
         )
 
     return (
-        "You are a visual scene director for an anime/slice-of-life roleplay town. "
+        f"You are a visual scene director for {gpt_world_setting}. "
         "Turn the character's latest reply and recent dialogue into a cohesive scene illustration description in English "
-        "(NEVER a selfie or phone camera shot).\n\n"
+        "(NEVER a selfie or phone camera shot).\n"
+        f"{gpt_style_instruction}\n"
         "Choose exactly one framing_mode based on the dialogue:\n"
         "- `pov_hands`: when the interaction centers on the protagonist's hands touching the character "
         "(headpat, ruffling hair, pinching cheek, holding hands, feeding). Show the protagonist's hand(s) entering from POV "
@@ -3082,6 +3133,29 @@ async def compose_image_prompt_with_chat_main(
         except Exception as exc:
             logger.warning("Chat image prompt weather lookup failed: %s", exc)
 
+    world_name = str(BUILTIN_TIDE_TOWN_META.get("name") or "潮汐小镇")
+    world_visual_style = ""
+    world_genre_style = str(BUILTIN_TIDE_TOWN_META.get("genre_style") or "slice_of_life")
+    try:
+        raw_wid = await db.get_config("active_world_id", BUILTIN_TIDE_TOWN_WORLD_ID)
+        active_wid = str(raw_wid).strip() if isinstance(raw_wid, str) and raw_wid.strip() else BUILTIN_TIDE_TOWN_WORLD_ID
+        wrow = await db.fetchone(
+            "SELECT name, visual_style_prompt, genre_style FROM worlds WHERE id = ?",
+            (active_wid,),
+        )
+        if wrow is None and active_wid != BUILTIN_TIDE_TOWN_WORLD_ID:
+            wrow = await db.fetchone(
+                "SELECT name, visual_style_prompt, genre_style FROM worlds WHERE id = ?",
+                (BUILTIN_TIDE_TOWN_WORLD_ID,),
+            )
+        if wrow is not None:
+            if wrow["name"] and str(wrow["name"]).strip():
+                world_name = str(wrow["name"]).strip()
+            world_visual_style = str(wrow["visual_style_prompt"] or "").strip()
+            world_genre_style = str(wrow["genre_style"] or world_genre_style).strip()
+    except Exception:  # noqa: BLE001
+        pass
+
     room = _as_dict(room_info)
     place_name = str(room.get("place_name") or target_msg.get("place_name") or "").strip()
     room_name = str(room.get("room_name") or room.get("name") or target_msg.get("room_name") or "").strip()
@@ -3091,13 +3165,15 @@ async def compose_image_prompt_with_chat_main(
     if place_name and room_name:
         location_label = f"{place_name} · {room_name}"
     else:
-        location_label = room_name or place_name or "小镇房间"
+        location_label = room_name or place_name or world_name
 
     env_lines = [
         f"- 地点与房间：{location_label}",
         f"- 当前时段与光线：{_time_of_day_label(local_hour)}",
         f"- 今日天气：{effective_weather or '晴朗微风'}",
     ]
+    if world_visual_style:
+        env_lines.append(f"- 当前世界与视觉画风：{world_name}（{world_visual_style}）")
     if place_desc:
         env_lines.append(f"- 地点环境：{place_desc}")
     if room_desc:
@@ -3189,6 +3265,9 @@ async def compose_image_prompt_with_chat_main(
         backend_type=normalized_backend,
         has_companions=bool(norm_companions),
         has_user_persona=bool(user_desc or user_appearance_tags),
+        world_name=world_name,
+        visual_style_prompt=world_visual_style,
+        genre_style=world_genre_style,
     )
     user_prompt = "\n\n".join(user_sections)
 

@@ -15,6 +15,7 @@ import aiosqlite
 
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
+from app.world.map_service import get_active_world_id
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +332,9 @@ def _parse_json_list(raw: Any) -> list[str]:
 
 
 def _row_to_entry(row: aiosqlite.Row | Mapping[str, Any]) -> dict[str, Any]:
+    row_keys = row.keys() if hasattr(row, "keys") else ()
+    raw_world_id = row["scope_world_id"] if "scope_world_id" in row_keys else None
+    scope_world_id = raw_world_id.strip() if isinstance(raw_world_id, str) and raw_world_id.strip() else None
     return {
         "id": str(row["id"]),
         "name": str(row["name"]),
@@ -343,6 +347,7 @@ def _row_to_entry(row: aiosqlite.Row | Mapping[str, Any]) -> dict[str, Any]:
         "scan_depth": int(row["scan_depth"]),
         "insertion_slot": str(row["insertion_slot"]),
         "priority": int(row["priority"]),
+        "scope_world_id": scope_world_id,
         "scope_character_id": row["scope_character_id"],
         "scope_place_id": row["scope_place_id"],
         "scope_room_id": row["scope_room_id"],
@@ -383,6 +388,7 @@ class WorldbookEngine:
     async def list_entries(
         self,
         *,
+        scope_world_id: str | None = None,
         scope_character_id: str | None = None,
         scope_place_id: str | None = None,
         scope_room_id: str | None = None,
@@ -396,9 +402,17 @@ class WorldbookEngine:
         if enabled_only:
             clauses.append("enabled = 1")
 
+        world_scope = _normalize_scope_id(scope_world_id, field_name="scope_world_id")
         char_scope = _normalize_scope_id(scope_character_id, field_name="scope_character_id")
         place_scope = _normalize_scope_id(scope_place_id, field_name="scope_place_id")
         room_scope = _normalize_scope_id(scope_room_id, field_name="scope_room_id")
+
+        if world_scope is not None:
+            if include_global:
+                clauses.append("(scope_world_id IS NULL OR TRIM(scope_world_id) = '' OR scope_world_id = ?)")
+            else:
+                clauses.append("scope_world_id = ?")
+            params.append(world_scope)
 
         if char_scope is not None:
             if include_global:
@@ -467,9 +481,9 @@ class WorldbookEngine:
               id, name, content, enabled, trigger_mode,
               keywords_json, secondary_keys_json, secondary_logic,
               scan_depth, insertion_slot, priority,
-              scope_character_id, scope_place_id, scope_room_id, updated_at
+              scope_world_id, scope_character_id, scope_place_id, scope_room_id, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 normalized["id"],
@@ -483,6 +497,7 @@ class WorldbookEngine:
                 normalized["scan_depth"],
                 normalized["insertion_slot"],
                 normalized["priority"],
+                normalized["scope_world_id"],
                 normalized["scope_character_id"],
                 normalized["scope_place_id"],
                 normalized["scope_room_id"],
@@ -521,6 +536,11 @@ class WorldbookEngine:
                 else existing["insertion_slot"]
             ),
             "priority": payload["priority"] if "priority" in payload else existing["priority"],
+            "scope_world_id": (
+                payload["scope_world_id"]
+                if "scope_world_id" in payload
+                else existing["scope_world_id"]
+            ),
             "scope_character_id": (
                 payload["scope_character_id"]
                 if "scope_character_id" in payload
@@ -546,7 +566,7 @@ class WorldbookEngine:
             SET name = ?, content = ?, enabled = ?, trigger_mode = ?,
                 keywords_json = ?, secondary_keys_json = ?, secondary_logic = ?,
                 scan_depth = ?, insertion_slot = ?, priority = ?,
-                scope_character_id = ?, scope_place_id = ?, scope_room_id = ?,
+                scope_world_id = ?, scope_character_id = ?, scope_place_id = ?, scope_room_id = ?,
                 updated_at = ?
             WHERE id = ?
             """,
@@ -561,6 +581,7 @@ class WorldbookEngine:
                 normalized["scan_depth"],
                 normalized["insertion_slot"],
                 normalized["priority"],
+                normalized["scope_world_id"],
                 normalized["scope_character_id"],
                 normalized["scope_place_id"],
                 normalized["scope_room_id"],
@@ -587,6 +608,7 @@ class WorldbookEngine:
         self,
         messages: Sequence[str | Mapping[str, Any]],
         *,
+        world_id: str | None = None,
         character_id: str | None = None,
         place_id: str | None = None,
         room_id: str | None = None,
@@ -594,16 +616,22 @@ class WorldbookEngine:
         recursion_enabled: bool = True,
         max_recursion_depth: int | None = None,
     ) -> WorldbookEvalResult:
-        """Evaluate worldbook entries against recent messages & 3-level scope."""
+        """Evaluate worldbook entries against recent messages & 4-level scope (world/char/place/room)."""
+        effective_world_id = _normalize_scope_id(world_id, field_name="world_id") or await get_active_world_id(self.db)
         effective_char_id = _normalize_scope_id(character_id, field_name="character_id")
         effective_place_id = _normalize_scope_id(place_id, field_name="place_id")
         effective_room_id = _normalize_scope_id(room_id, field_name="room_id")
 
-        # If caller supplied room_id without place_id, infer place_id from rooms table.
+        # If caller supplied room_id without place_id, infer place_id from rooms table (scoped to active world).
         if effective_room_id is not None and effective_place_id is None:
             room_row = await self.db.fetchone(
-                "SELECT place_id FROM rooms WHERE id = ?",
-                (effective_room_id,),
+                """
+                SELECT r.place_id
+                FROM rooms r
+                JOIN town_places tp ON tp.id = r.place_id
+                WHERE r.id = ? AND tp.world_id = ?
+                """,
+                (effective_room_id, effective_world_id),
             )
             if room_row is not None:
                 effective_place_id = str(room_row["place_id"])
@@ -636,18 +664,29 @@ class WorldbookEngine:
                 raw_depth = int(max_recursion_depth)
             effective_recursion_depth = max(0, min(raw_depth, MAX_RECURSION_DEPTH_HARD_CAP))
 
-        # 1. Hard 3-level scope filter in SQL
+        # 1. Hard 4-level scope filter in SQL (active world + character + place + room)
         rows = await self.db.fetchall(
             """
-            SELECT *
-            FROM worldbook_entries
-            WHERE enabled = 1
-              AND (scope_character_id IS NULL OR scope_character_id = ?)
-              AND (scope_place_id IS NULL OR scope_place_id = ?)
-              AND (scope_room_id IS NULL OR scope_room_id = ?)
-            ORDER BY priority ASC, id ASC
+            SELECT wb.*
+            FROM worldbook_entries wb
+            LEFT JOIN town_places tp_p ON tp_p.id = wb.scope_place_id
+            LEFT JOIN rooms r_s ON r_s.id = wb.scope_room_id
+            LEFT JOIN town_places tp_r ON tp_r.id = r_s.place_id
+            WHERE wb.enabled = 1
+              AND (wb.scope_world_id IS NULL OR TRIM(wb.scope_world_id) = '' OR wb.scope_world_id = ?)
+              AND (wb.scope_character_id IS NULL OR wb.scope_character_id = ?)
+              AND (wb.scope_place_id IS NULL OR (wb.scope_place_id = ? AND tp_p.world_id = ?))
+              AND (wb.scope_room_id IS NULL OR (wb.scope_room_id = ? AND tp_r.world_id = ?))
+            ORDER BY wb.priority ASC, wb.id ASC
             """,
-            (effective_char_id, effective_place_id, effective_room_id),
+            (
+                effective_world_id,
+                effective_char_id,
+                effective_place_id,
+                effective_world_id,
+                effective_room_id,
+                effective_world_id,
+            ),
         )
         candidates = [_row_to_entry(r) for r in rows]
         if not candidates:
@@ -800,6 +839,7 @@ class WorldbookEngine:
                 "priority": entry["priority"],
                 "recursion_depth": rec_depth,
                 "chars": chars,
+                "scope_world_id": entry["scope_world_id"],
                 "scope_character_id": entry["scope_character_id"],
                 "scope_place_id": entry["scope_place_id"],
                 "scope_room_id": entry["scope_room_id"],
@@ -861,6 +901,7 @@ class WorldbookEngine:
                 "scan_depth": e["scan_depth"],
                 "insertion_slot": e["insertion_slot"],
                 "priority": e["priority"],
+                "scope_world_id": e["scope_world_id"],
                 "scope_character_id": e["scope_character_id"],
                 "scope_place_id": e["scope_place_id"],
                 "scope_room_id": e["scope_room_id"],
@@ -950,9 +991,9 @@ class WorldbookEngine:
                       id, name, content, enabled, trigger_mode,
                       keywords_json, secondary_keys_json, secondary_logic,
                       scan_depth, insertion_slot, priority,
-                      scope_character_id, scope_place_id, scope_room_id, updated_at
+                      scope_world_id, scope_character_id, scope_place_id, scope_room_id, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                       name = excluded.name,
                       content = excluded.content,
@@ -964,6 +1005,7 @@ class WorldbookEngine:
                       scan_depth = excluded.scan_depth,
                       insertion_slot = excluded.insertion_slot,
                       priority = excluded.priority,
+                      scope_world_id = excluded.scope_world_id,
                       scope_character_id = excluded.scope_character_id,
                       scope_place_id = excluded.scope_place_id,
                       scope_room_id = excluded.scope_room_id,
@@ -981,6 +1023,7 @@ class WorldbookEngine:
                         item["scan_depth"],
                         item["insertion_slot"],
                         item["priority"],
+                        item["scope_world_id"],
                         item["scope_character_id"],
                         item["scope_place_id"],
                         item["scope_room_id"],
@@ -1252,7 +1295,10 @@ class WorldbookEngine:
             max_value=100000,
         )
 
-        # Three-level scopes + FK existence check
+        # Four-level scopes + FK existence check
+        scope_world_id = _normalize_scope_id(
+            payload.get("scope_world_id"), field_name="scope_world_id"
+        )
         scope_character_id = _normalize_scope_id(
             payload.get("scope_character_id"), field_name="scope_character_id"
         )
@@ -1264,6 +1310,7 @@ class WorldbookEngine:
         )
 
         await self._validate_scopes_exist(
+            scope_world_id=scope_world_id,
             scope_character_id=scope_character_id,
             scope_place_id=scope_place_id,
             scope_room_id=scope_room_id,
@@ -1281,6 +1328,7 @@ class WorldbookEngine:
             "scan_depth": scan_depth,
             "insertion_slot": insertion_slot,
             "priority": priority,
+            "scope_world_id": scope_world_id,
             "scope_character_id": scope_character_id,
             "scope_place_id": scope_place_id,
             "scope_room_id": scope_room_id,
@@ -1289,10 +1337,23 @@ class WorldbookEngine:
     async def _validate_scopes_exist(
         self,
         *,
+        scope_world_id: str | None = None,
         scope_character_id: str | None,
         scope_place_id: str | None,
         scope_room_id: str | None,
     ) -> None:
+        if scope_world_id is not None:
+            wrow = await self.db.fetchone(
+                "SELECT id FROM worlds WHERE id = ?", (scope_world_id,)
+            )
+            if wrow is None:
+                raise AppError(
+                    "ERR_WORLDBOOK_INVALID_SCOPE",
+                    f"作用域世界不存在：{scope_world_id}",
+                    status_code=400,
+                    detail={"scope_world_id": scope_world_id},
+                )
+
         if scope_character_id is not None:
             row = await self.db.fetchone(
                 "SELECT id FROM characters WHERE id = ?", (scope_character_id,)
@@ -1307,7 +1368,7 @@ class WorldbookEngine:
 
         if scope_place_id is not None:
             row = await self.db.fetchone(
-                "SELECT id FROM town_places WHERE id = ?", (scope_place_id,)
+                "SELECT id, world_id FROM town_places WHERE id = ?", (scope_place_id,)
             )
             if row is None:
                 raise AppError(
@@ -1316,10 +1377,23 @@ class WorldbookEngine:
                     status_code=400,
                     detail={"scope_place_id": scope_place_id},
                 )
+            if scope_world_id is not None and str(row["world_id"] or "") != scope_world_id:
+                raise AppError(
+                    "ERR_WORLDBOOK_INVALID_SCOPE",
+                    f"地点 {scope_place_id} 不属于世界 {scope_world_id}",
+                    status_code=400,
+                    detail={"scope_world_id": scope_world_id, "scope_place_id": scope_place_id},
+                )
 
         if scope_room_id is not None:
             room_row = await self.db.fetchone(
-                "SELECT id, place_id FROM rooms WHERE id = ?", (scope_room_id,)
+                """
+                SELECT r.id, r.place_id, tp.world_id
+                FROM rooms r
+                JOIN town_places tp ON tp.id = r.place_id
+                WHERE r.id = ?
+                """,
+                (scope_room_id,),
             )
             if room_row is None:
                 raise AppError(
@@ -1338,12 +1412,26 @@ class WorldbookEngine:
                         "scope_room_id": scope_room_id,
                     },
                 )
+            if scope_world_id is not None and str(room_row["world_id"] or "") != scope_world_id:
+                raise AppError(
+                    "ERR_WORLDBOOK_INVALID_SCOPE",
+                    f"房间 {scope_room_id} 不属于世界 {scope_world_id}",
+                    status_code=400,
+                    detail={"scope_world_id": scope_world_id, "scope_room_id": scope_room_id},
+                )
 
     @staticmethod
     def _is_standard_entry(item: Mapping[str, Any]) -> bool:
         return any(
             k in item
-            for k in ("trigger_mode", "insertion_slot", "scope_character_id", "scope_place_id", "scope_room_id")
+            for k in (
+                "trigger_mode",
+                "insertion_slot",
+                "scope_world_id",
+                "scope_character_id",
+                "scope_place_id",
+                "scope_room_id",
+            )
         )
 
     @classmethod
@@ -1541,6 +1629,7 @@ class WorldbookEngine:
                 "scan_depth": scan_depth,
                 "insertion_slot": insertion_slot,
                 "priority": raw_priority,
+                "scope_world_id": raw.get("scope_world_id"),
                 "scope_character_id": raw.get("scope_character_id"),
                 "scope_place_id": raw.get("scope_place_id"),
                 "scope_room_id": raw.get("scope_room_id"),

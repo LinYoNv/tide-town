@@ -5,6 +5,7 @@ import {
   getApiBase,
   isCapacitorNative,
   isCharacterTransitExpired,
+  normalizeWorldSummary,
   setUnauthorizedHandler,
 } from '../lib/api';
 import type {
@@ -14,7 +15,10 @@ import type {
   SystemConfig,
   ToastItem,
   TownPlace,
+  WorldSummary,
 } from '../lib/types';
+import { listWorlds } from '../lib/worldApi';
+import { applyWorldThemeToDocument } from '../lib/worldThemes';
 import { townWs } from '../lib/ws';
 
 export type AuthStatus = 'checking' | 'unauthenticated' | 'authenticated';
@@ -48,6 +52,8 @@ interface AppState {
   bootstrapError: string | null;
 
   systemConfig: SystemConfig | null;
+  activeWorld: WorldSummary | null;
+  worlds: WorldSummary[];
   places: TownPlace[];
   userRoomId: string | null;
   characters: Character[];
@@ -70,6 +76,8 @@ interface AppState {
   setAuthenticated: () => Promise<void>;
   logout: () => Promise<void>;
   loadBootstrap: (force?: boolean) => Promise<void>;
+  loadWorlds: () => Promise<void>;
+  setActiveWorld: (world: WorldSummary | null) => void;
   refreshWorld: (opts?: { immediate?: boolean }) => Promise<void>;
   moveUserToRoom: (roomId: string) => Promise<void>;
 
@@ -254,6 +262,8 @@ export const useAppStore = create<AppState>((set, get) => {
       authStatus: 'unauthenticated',
       bootstrapLoaded: false,
       bootstrapError: null,
+      activeWorld: null,
+      worlds: [],
       transitsByChar: {},
       movedNotice: null,
       unreadPhoneCount: 0,
@@ -264,11 +274,63 @@ export const useAppStore = create<AppState>((set, get) => {
       unreadDiaryCount: 0,
       unreadJournalCount: 0,
     });
+    applyWorldThemeToDocument(null);
   };
 
   // Fail-closed: any 401 on protected HTTP endpoint or 4401 WS close returns user to LoginGate
   setUnauthorizedHandler(handleAuthLost);
   townWs.onAuthError(handleAuthLost);
+
+  // Sync active world, theme, and map state on world.switched / world.updated WS events
+  townWs.subscribeTypes(['world.switched', 'world.updated'], (msg) => {
+    if (get().authStatus !== 'authenticated') return;
+    if (msg.type === 'world.switched') {
+      const worldRaw =
+        msg.world && typeof msg.world === 'object' && !Array.isArray(msg.world)
+          ? normalizeWorldSummary(msg.world as Record<string, unknown>)
+          : null;
+      if (worldRaw) {
+        get().setActiveWorld({ ...worldRaw, is_active: true });
+      }
+      const nextUserRoomId =
+        typeof msg.user_room_id === 'string' && msg.user_room_id ? msg.user_room_id : undefined;
+      set((prev) => ({
+        transitsByChar: {},
+        movedNotice: null,
+        userRoomId: nextUserRoomId !== undefined ? nextUserRoomId : prev.userRoomId,
+      }));
+      void get().loadWorlds();
+      void get().refreshWorld({ immediate: true });
+      void api
+        .getSystemConfig()
+        .then((cfg) => {
+          if (get().authStatus === 'authenticated') {
+            set({ systemConfig: cfg });
+          }
+        })
+        .catch(() => {
+          // ignore transient sync error
+        });
+      return;
+    }
+
+    if (msg.type === 'world.updated') {
+      const worldRaw =
+        msg.world && typeof msg.world === 'object' && !Array.isArray(msg.world)
+          ? normalizeWorldSummary(msg.world as Record<string, unknown>)
+          : null;
+      const curActive = get().activeWorld;
+      if (worldRaw && curActive && worldRaw.id === curActive.id) {
+        get().setActiveWorld({ ...curActive, ...worldRaw, is_active: true });
+      }
+      void get().loadWorlds();
+    }
+  });
+  townWs.onReconnect(() => {
+    if (get().authStatus === 'authenticated') {
+      void get().loadWorlds();
+    }
+  });
 
   const runWorldRefreshNow = (): Promise<void> => {
     if (inflightWorldRefresh) {
@@ -313,6 +375,8 @@ export const useAppStore = create<AppState>((set, get) => {
     bootstrapError: null,
 
     systemConfig: null,
+    activeWorld: null,
+    worlds: [],
     places: [],
     userRoomId: null,
     characters: [],
@@ -393,6 +457,8 @@ export const useAppStore = create<AppState>((set, get) => {
         bootstrapLoaded: false,
         bootstrapError: null,
         systemConfig: null,
+        activeWorld: null,
+        worlds: [],
         places: [],
         characters: [],
         transitsByChar: {},
@@ -406,6 +472,50 @@ export const useAppStore = create<AppState>((set, get) => {
         unreadDiaryCount: 0,
         unreadJournalCount: 0,
       });
+      applyWorldThemeToDocument(null);
+    },
+
+    loadWorlds: async () => {
+      if (get().authStatus !== 'authenticated') return;
+      try {
+        const res = await listWorlds();
+        if (get().authStatus !== 'authenticated') return;
+        const active =
+          res.worlds.find((w) => w.id === res.active_world_id) ??
+          res.worlds.find((w) => w.is_active) ??
+          res.worlds[0] ??
+          null;
+        set({
+          worlds: res.worlds,
+          activeWorld: active,
+        });
+        applyWorldThemeToDocument(active);
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 401)) {
+          console.warn('[worlds] loadWorlds failed:', err);
+        }
+      }
+    },
+
+    setActiveWorld: (world) => {
+      set((prev) => {
+        if (!world) {
+          return { activeWorld: null };
+        }
+        const exists = prev.worlds.some((w) => w.id === world.id);
+        const nextWorlds = exists
+          ? prev.worlds.map((w) =>
+              w.id === world.id
+                ? { ...w, ...world, is_active: true }
+                : { ...w, is_active: false },
+            )
+          : [...prev.worlds.map((w) => ({ ...w, is_active: false })), { ...world, is_active: true }];
+        return {
+          activeWorld: { ...world, is_active: true },
+          worlds: nextWorlds,
+        };
+      });
+      applyWorldThemeToDocument(world);
     },
 
     loadBootstrap: async (force = false) => {
@@ -414,14 +524,24 @@ export const useAppStore = create<AppState>((set, get) => {
       if (state.bootstrapLoaded && !force) return;
       set({ bootstrapLoading: true, bootstrapError: null });
       try {
-        const [config, placesRes, characters] = await Promise.all([
+        const [config, placesRes, characters, worldsRes] = await Promise.all([
           api.getSystemConfig(),
           api.getPlaces(),
           api.getCharacters(),
+          listWorlds().catch(() => null),
         ]);
         const userRoomId = placesRes.user_room_id ?? config.user_room_id ?? null;
+        const nextWorlds = worldsRes?.worlds ?? get().worlds;
+        const nextActiveWorld = worldsRes
+          ? (worldsRes.worlds.find((w) => w.id === worldsRes.active_world_id) ??
+              worldsRes.worlds.find((w) => w.is_active) ??
+              worldsRes.worlds[0] ??
+              null)
+          : get().activeWorld;
         set((prev) => ({
           systemConfig: config,
+          activeWorld: nextActiveWorld,
+          worlds: nextWorlds,
           places: placesRes.places,
           userRoomId,
           characters,
@@ -430,6 +550,7 @@ export const useAppStore = create<AppState>((set, get) => {
           bootstrapLoading: false,
           bootstrapError: null,
         }));
+        applyWorldThemeToDocument(nextActiveWorld);
         // Non-blocking: fetch authoritative server unread counts right after bootstrap
         void get().refreshPhoneUnread({ force: true });
       } catch (err) {

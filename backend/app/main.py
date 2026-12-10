@@ -35,6 +35,7 @@ from app.api import system as system_api
 from app.api import tts as tts_api
 from app.api import wardrobe as wardrobe_api
 from app.api import worldbook as worldbook_api
+from app.api import worlds as worlds_api
 from app.auth.service import AuthService
 from app.chat.air_coordinator import AirCoordinator
 from app.chat.timeline_service import TimelineService
@@ -63,6 +64,7 @@ from app.world.schedule_service import ScheduleService
 from app.world.state_service import StateService
 from app.world.transit_service import CharacterTransitService
 from app.world.wardrobe_service import WardrobeService
+from app.world.world_service import WorldService
 from app.worldbook.engine import WorldbookEngine
 
 try:
@@ -662,6 +664,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         map_service = MapService(**map_kwargs)
         if getattr(map_service, "transit_service", None) is None:
             setattr(map_service, "transit_service", transit_service)
+        world_service = WorldService(
+            db=db,
+            settings=cfg,
+            map_service=map_service,
+            ws_hub=ws_hub,
+            transit_service=transit_service,
+        )
         calendar_context = CalendarContextService(db=db, settings=cfg)
         state_service = StateService(db=db, settings=cfg)
         rest_gate = RestGate(db=db, settings=cfg)
@@ -874,6 +883,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wardrobe_service=wardrobe_service,
             image_gen_service=image_gen_service,
         )
+        setattr(app.state.container, "world_service", world_service)
+        app.state.world_service = world_service
 
         ops_interval_s = int(
             os.environ.get(
@@ -991,6 +1002,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         deduped_routes.append(route)
     app.router.routes[:] = deduped_routes
     app.include_router(map_api.router)
+    app.include_router(worlds_api.router)
     app.include_router(schedule_api.router)
     app.include_router(worldbook_api.router)
     app.include_router(memory_api.router)

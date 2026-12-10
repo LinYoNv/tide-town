@@ -24,6 +24,7 @@ from app.world.schedule_service import (
     ScheduleService,
     floor_quarter_minute,
     format_slot_time_label,
+    load_active_world_meta,
     serialize_slot_row,
     sync_character_state_from_slot,
 )
@@ -226,11 +227,19 @@ def _build_changed_slot_item(slot: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _build_invite_summary(changed_slot: dict[str, Any]) -> str:
+def _build_invite_summary(
+    changed_slot: dict[str, Any],
+    *,
+    home_place_name: str | None = None,
+) -> str:
     label = str(changed_slot.get("time_label") or "")
     place_name = str(changed_slot.get("place_name") or "").strip()
     room_name = str(changed_slot.get("room_name") or "").strip()
-    if place_name and room_name and place_name != "主角的家":
+    is_home = bool(
+        (home_place_name and place_name == home_place_name)
+        or (not home_place_name and place_name == "主角的家")
+    )
+    if place_name and room_name and not is_home:
         loc = f"{place_name}·{room_name}"
     else:
         loc = room_name or place_name or str(changed_slot.get("room_id") or "")
@@ -244,26 +253,55 @@ def _build_invite_summary(changed_slot: dict[str, Any]) -> str:
 async def _resolve_fallback_room_id(db: Any, char_id: str, requested_room_id: str | None) -> str | None:
     if requested_room_id is not None:
         return requested_room_id
+    world_meta = await load_active_world_meta(db)
+    active_wid = str(world_meta.get("id") or "tide_town")
+    default_spawn = world_meta.get("default_spawn_room_id")
     char_state = await db.fetchone(
         "SELECT room_id FROM character_states WHERE character_id = ?",
         (char_id,),
     )
-    user_room_cfg = await db.get_config("user_room_id", "home_living")
+    user_room_cfg = await db.get_config("user_room_id", None)
     for cand in (
         char_state["room_id"] if char_state else None,
         user_room_cfg if isinstance(user_room_cfg, str) else None,
-        "home_living",
+        default_spawn if isinstance(default_spawn, str) else None,
     ):
-        if not cand:
+        if not cand or not str(cand).strip():
             continue
         ok_room = await db.fetchone(
-            "SELECT id FROM rooms WHERE id = ? AND enabled = 1",
-            (cand,),
+            """
+            SELECT r.id
+            FROM rooms r
+            JOIN town_places tp ON tp.id = r.place_id
+            WHERE r.id = ? AND r.enabled = 1 AND tp.enabled = 1 AND tp.world_id = ?
+            """,
+            (str(cand).strip(), active_wid),
         )
         if ok_room is not None:
             return str(ok_room["id"])
+    living_room = await db.fetchone(
+        """
+        SELECT r.id
+        FROM rooms r
+        JOIN town_places tp ON tp.id = r.place_id
+        WHERE tp.world_id = ? AND r.enabled = 1 AND tp.enabled = 1 AND r.room_role = 'living'
+        ORDER BY tp.sort_order ASC, r.sort_order ASC, r.id ASC
+        LIMIT 1
+        """,
+        (active_wid,),
+    )
+    if living_room is not None:
+        return str(living_room["id"])
     any_room = await db.fetchone(
-        "SELECT id FROM rooms WHERE enabled = 1 ORDER BY sort_order ASC, id ASC LIMIT 1"
+        """
+        SELECT r.id
+        FROM rooms r
+        JOIN town_places tp ON tp.id = r.place_id
+        WHERE tp.world_id = ? AND r.enabled = 1 AND tp.enabled = 1
+        ORDER BY tp.sort_order ASC, r.sort_order ASC, r.id ASC
+        LIMIT 1
+        """,
+        (active_wid,),
     )
     return str(any_room["id"]) if any_room is not None else None
 
@@ -536,6 +574,19 @@ async def invite_character_schedule(
 
     _validate_subslot_grid(body.start_minute, body.duration_minutes)
 
+    world_meta = await load_active_world_meta(db)
+    active_wid = str(world_meta.get("id") or "tide_town")
+    world_name = str(world_meta.get("name") or "潮汐小镇")
+    home_place_name: str | None = None
+    raw_home_pid = world_meta.get("home_place_id")
+    if isinstance(raw_home_pid, str) and raw_home_pid.strip():
+        hp_row = await db.fetchone(
+            "SELECT name FROM town_places WHERE id = ? AND world_id = ?",
+            (raw_home_pid.strip(), active_wid),
+        )
+        if hp_row is not None and hp_row["name"]:
+            home_place_name = str(hp_row["name"]).strip()
+
     requested_room_id: str | None = None
     if body.room_id is not None and body.room_id.strip():
         cand_room = body.room_id.strip()
@@ -544,12 +595,12 @@ async def invite_character_schedule(
             SELECT r.id, r.name AS room_name, r.place_id, p.name AS place_name
             FROM rooms r
             JOIN town_places p ON p.id = r.place_id
-            WHERE r.id = ? AND r.enabled = 1 AND p.enabled = 1
+            WHERE r.id = ? AND r.enabled = 1 AND p.enabled = 1 AND p.world_id = ?
             """,
-            (cand_room,),
+            (cand_room, active_wid),
         )
         if room_check is None:
-            raise AppError("ERR_INVALID_ROOM", f"房间不存在或未启用：{cand_room}", status_code=400)
+            raise AppError("ERR_INVALID_ROOM", f"房间不存在、未启用或不属于当前世界：{cand_room}", status_code=400)
         requested_room_id = cand_room
 
     svc = _get_schedule_service(request)
@@ -933,7 +984,7 @@ async def invite_character_schedule(
                     "source": "manual",
                     "trigger_type": "manual",
                     "action": "schedule_invite",
-                    "summary": _build_invite_summary(changed_item),
+                    "summary": _build_invite_summary(changed_item, home_place_name=home_place_name),
                     "changed_slots": [changed_item],
                 },
             )
@@ -1050,7 +1101,7 @@ async def invite_character_schedule(
 
     place_name = str(updated_slot.get("place_name") or "").strip()
     room_name = str(updated_slot.get("room_name") or "").strip()
-    location_label = f"{place_name}·{room_name}" if (place_name and room_name) else (room_name or place_name or "小镇")
+    location_label = f"{place_name}·{room_name}" if (place_name and room_name) else (room_name or place_name or world_name)
     slot_activity = str(updated_slot.get("activity") or "一起待会儿").strip()
     suggested_opener = f"{time_label}要不要一起去{location_label}「{slot_activity}」呀？我已经把这段时间留出来啦～"
 

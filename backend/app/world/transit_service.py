@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from app.db.database import Database, utc_now_iso
-from app.db.migrations import DEFAULT_FALLBACK_FLOORS, DEFAULT_PLACE_FLOORS
+from app.db.migrations import BUILTIN_TIDE_TOWN_WORLD_ID, DEFAULT_FALLBACK_FLOORS, DEFAULT_PLACE_FLOORS
 
 logger = logging.getLogger(__name__)
 Point = tuple[float, float]
@@ -105,15 +105,94 @@ def _resolve_floor_meta(place_id: str, raw_floors_json: Any, raw_floor_id: Any) 
     return ground, 0, ground
 
 
-def _floor_polyline(place_id: str, floor_id: str, start: Point, end: Point) -> list[Point]:
+def _parse_optional_point(raw: Any) -> Point | None:
+    """Parse an optional [x, y] or {'x': ..., 'y': ...} coordinate in [0, 100]."""
+    x_val: Any = None
+    y_val: Any = None
+    if isinstance(raw, dict):
+        x_val = raw.get("x")
+        y_val = raw.get("y")
+    elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+        x_val, y_val = raw[0], raw[1]
+    if isinstance(x_val, bool) or isinstance(y_val, bool):
+        return None
+    if isinstance(x_val, (int, float)) and isinstance(y_val, (int, float)):
+        fx, fy = float(x_val), float(y_val)
+        if math.isfinite(fx) and math.isfinite(fy) and 0.0 <= fx <= 100.0 and 0.0 <= fy <= 100.0:
+            return (round(fx, 2), round(fy, 2))
+    return None
+
+
+def _extract_floor_nav(raw_floors_json: Any) -> dict[str, dict[str, Point]]:
+    """Extract optional per-floor custom 'stairs' and 'door' coordinates from town_places.floors_json."""
+    parsed: Any = raw_floors_json if isinstance(raw_floors_json, list) else None
+    if isinstance(raw_floors_json, str) and (s := raw_floors_json.strip()) not in ("", "[]"):
+        with suppress(json.JSONDecodeError):
+            parsed = json.loads(s)
+    nav: dict[str, dict[str, Point]] = {}
+    if not isinstance(parsed, list):
+        return nav
+    for item in parsed:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        fid = item["id"].strip().lower()
+        if not fid:
+            continue
+        entry: dict[str, Point] = {}
+        stairs_pt = _parse_optional_point(item.get("stairs"))
+        if stairs_pt is None and "stairs_x" in item and "stairs_y" in item:
+            stairs_pt = _parse_optional_point((item.get("stairs_x"), item.get("stairs_y")))
+        if stairs_pt is not None:
+            entry["stairs"] = stairs_pt
+        door_pt = _parse_optional_point(item.get("door"))
+        if door_pt is None and "door_x" in item and "door_y" in item:
+            door_pt = _parse_optional_point((item.get("door_x"), item.get("door_y")))
+        if door_pt is not None:
+            entry["door"] = door_pt
+        if entry:
+            nav[fid] = entry
+    return nav
+
+
+def _use_tide_home_geometry(
+    place_id: str,
+    *,
+    world_id: str | None = None,
+    floor_nav: dict[str, dict[str, Point]] | None = None,
+    floor_id: str | None = None,
+) -> bool:
+    """Use built-in Tide Town 'home' corridor/stairs geometry only when place_id=='home' without custom nav."""
+    if place_id != "home":
+        return False
+    if world_id and world_id != BUILTIN_TIDE_TOWN_WORLD_ID:
+        return False
+    if floor_nav:
+        if floor_id is not None:
+            if floor_id in floor_nav:
+                return False
+        elif any(floor_nav.values()):
+            return False
+    return True
+
+
+def _floor_polyline(
+    place_id: str,
+    floor_id: str,
+    start: Point,
+    end: Point,
+    *,
+    world_id: str | None = None,
+    floor_nav: dict[str, dict[str, Point]] | None = None,
+) -> list[Point]:
     sx, sy, ex, ey = start[0], start[1], end[0], end[1]
     if math.hypot(ex - sx, ey - sy) < 0.25:
         return [(round(sx, 2), round(sy, 2)), (round(ex, 2), round(ey, 2))]
     raw: list[Point] = [start, end]
-    if place_id == "home" and floor_id == "1f":
-        raw = [start, *([(_HOME_1F_X, sy)] if abs(sx - _HOME_1F_X) >= 1.0 else []), *([(_HOME_1F_X, ey)] if abs(ex - _HOME_1F_X) >= 1.0 else []), end]
-    elif place_id == "home" and floor_id == "2f":
-        raw = [start, *([(sx, _HOME_2F_Y)] if abs(sy - _HOME_2F_Y) >= 1.0 else []), *([(ex, _HOME_2F_Y)] if abs(ey - _HOME_2F_Y) >= 1.0 else []), end]
+    if _use_tide_home_geometry(place_id, world_id=world_id, floor_nav=floor_nav, floor_id=floor_id):
+        if floor_id == "1f":
+            raw = [start, *([(_HOME_1F_X, sy)] if abs(sx - _HOME_1F_X) >= 1.0 else []), *([(_HOME_1F_X, ey)] if abs(ex - _HOME_1F_X) >= 1.0 else []), end]
+        elif floor_id == "2f":
+            raw = [start, *([(sx, _HOME_2F_Y)] if abs(sy - _HOME_2F_Y) >= 1.0 else []), *([(ex, _HOME_2F_Y)] if abs(ey - _HOME_2F_Y) >= 1.0 else []), end]
     out: list[Point] = []
     for x, y in raw:
         pt = (round(float(x), 2), round(float(y), 2))
@@ -148,8 +227,17 @@ def _build_waypoints(legs: list[Leg], fallback: tuple[str, str, str | None, Poin
     return out
 
 
-def _stairs(pid: str, fid: str, *, toward_basement: bool = False) -> Point:
-    if pid != "home":
+def _stairs(
+    pid: str,
+    fid: str,
+    *,
+    toward_basement: bool = False,
+    world_id: str | None = None,
+    floor_nav: dict[str, dict[str, Point]] | None = None,
+) -> Point:
+    if floor_nav and fid in floor_nav and "stairs" in floor_nav[fid]:
+        return floor_nav[fid]["stairs"]
+    if not _use_tide_home_geometry(pid, world_id=world_id, floor_nav=floor_nav, floor_id=fid):
         return _DEFAULT_STAIRS
     if fid == "1f" and toward_basement:
         return _HOME_1F_BASEMENT_STAIRS
@@ -160,50 +248,76 @@ def _stairs(pid: str, fid: str, *, toward_basement: bool = False) -> Point:
     return _DEFAULT_STAIRS
 
 
-def _building_legs(pid: str, fid: str, fidx: int, gid: str, xy: Point, *, entering: bool) -> list[Leg]:
+def _door(gid: str, *, floor_nav: dict[str, dict[str, Point]] | None = None) -> Point:
+    if floor_nav and gid in floor_nav and "door" in floor_nav[gid]:
+        return floor_nav[gid]["door"]
+    return _BUILDING_DOOR
+
+
+def _building_legs(
+    pid: str,
+    fid: str,
+    fidx: int,
+    gid: str,
+    xy: Point,
+    *,
+    entering: bool,
+    world_id: str | None = None,
+    floor_nav: dict[str, dict[str, Point]] | None = None,
+) -> list[Leg]:
+    door_pt = _door(gid, floor_nav=floor_nav)
     if fid == gid or fidx == 0:
-        a, b = (_BUILDING_DOOR, xy) if entering else (xy, _BUILDING_DOOR)
-        return [("floor", pid, fid, _floor_polyline(pid, fid, a, b))]
+        a, b = (door_pt, xy) if entering else (xy, door_pt)
+        return [("floor", pid, fid, _floor_polyline(pid, fid, a, b, world_id=world_id, floor_nav=floor_nav))]
     is_basement = fidx < 0
-    g_st = _stairs(pid, gid, toward_basement=is_basement)
-    u_st = _stairs(pid, fid)
-    pair = [(gid, _BUILDING_DOOR, g_st), (fid, u_st, xy)] if entering else [(fid, xy, u_st), (gid, g_st, _BUILDING_DOOR)]
-    return [("floor", pid, fl, _floor_polyline(pid, fl, a, b)) for fl, a, b in pair]
+    g_st = _stairs(pid, gid, toward_basement=is_basement, world_id=world_id, floor_nav=floor_nav)
+    u_st = _stairs(pid, fid, world_id=world_id, floor_nav=floor_nav)
+    pair = [(gid, door_pt, g_st), (fid, u_st, xy)] if entering else [(fid, xy, u_st), (gid, g_st, door_pt)]
+    return [("floor", pid, fl, _floor_polyline(pid, fl, a, b, world_id=world_id, floor_nav=floor_nav)) for fl, a, b in pair]
 
 
 def _assemble_route(
     s_scope: str, s_place: str, s_floor: str | None, s_fidx: int, s_ground: str,
     s_xy: Point, s_map_xy: Point, dest: dict[str, Any], max_hops: int,
+    *,
+    s_world_id: str | None = None,
+    s_floor_nav: dict[str, dict[str, Point]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     d_pid, d_fid, d_fidx, d_gid = dest["place_id"], dest["floor_id"], dest["floor_idx"], dest["ground_floor_id"]
+    d_wid = dest.get("world_id")
+    d_nav = dest.get("floor_nav")
+    s_wid = s_world_id if s_world_id is not None else d_wid
     dest_xy, dest_map, fid = (dest["room_x"], dest["room_y"]), (dest["map_x"], dest["map_y"]), s_floor or s_ground
     if s_scope == "town":
         hops = min(max_hops, 1 + (1 if d_fidx == 0 else 2))
-        legs = [("town", "", None, [s_xy, dest_map]), *_building_legs(d_pid, d_fid, d_fidx, d_gid, dest_xy, entering=True)]
+        legs = [
+            ("town", "", None, [s_xy, dest_map]),
+            *_building_legs(d_pid, d_fid, d_fidx, d_gid, dest_xy, entering=True, world_id=d_wid, floor_nav=d_nav),
+        ]
     elif s_place == d_pid and fid == d_fid:
-        hops, legs = 1, [("floor", d_pid, d_fid, _floor_polyline(d_pid, d_fid, s_xy, dest_xy))]
+        hops, legs = 1, [("floor", d_pid, d_fid, _floor_polyline(d_pid, d_fid, s_xy, dest_xy, world_id=d_wid, floor_nav=d_nav))]
     elif s_place == d_pid:
         hops = min(max_hops, 1 + abs(s_fidx - d_fidx))
         if (s_fidx > 0 and d_fidx < 0) or (s_fidx < 0 and d_fidx > 0):
-            g_from = _stairs(s_place, s_ground, toward_basement=(s_fidx < 0))
-            g_to = _stairs(d_pid, d_gid, toward_basement=(d_fidx < 0))
+            g_from = _stairs(s_place, s_ground, toward_basement=(s_fidx < 0), world_id=d_wid, floor_nav=d_nav)
+            g_to = _stairs(d_pid, d_gid, toward_basement=(d_fidx < 0), world_id=d_wid, floor_nav=d_nav)
             legs = [
-                ("floor", s_place, fid, _floor_polyline(s_place, fid, s_xy, _stairs(s_place, fid))),
-                ("floor", s_place, s_ground, _floor_polyline(s_place, s_ground, g_from, g_to)),
-                ("floor", d_pid, d_fid, _floor_polyline(d_pid, d_fid, _stairs(d_pid, d_fid), dest_xy)),
+                ("floor", s_place, fid, _floor_polyline(s_place, fid, s_xy, _stairs(s_place, fid, world_id=d_wid, floor_nav=d_nav), world_id=d_wid, floor_nav=d_nav)),
+                ("floor", s_place, s_ground, _floor_polyline(s_place, s_ground, g_from, g_to, world_id=d_wid, floor_nav=d_nav)),
+                ("floor", d_pid, d_fid, _floor_polyline(d_pid, d_fid, _stairs(d_pid, d_fid, world_id=d_wid, floor_nav=d_nav), dest_xy, world_id=d_wid, floor_nav=d_nav)),
             ]
         else:
             going_basement = s_fidx < 0 or d_fidx < 0
             legs = [
-                ("floor", s_place, fid, _floor_polyline(s_place, fid, s_xy, _stairs(s_place, fid, toward_basement=going_basement))),
-                ("floor", d_pid, d_fid, _floor_polyline(d_pid, d_fid, _stairs(d_pid, d_fid, toward_basement=going_basement), dest_xy)),
+                ("floor", s_place, fid, _floor_polyline(s_place, fid, s_xy, _stairs(s_place, fid, toward_basement=going_basement, world_id=d_wid, floor_nav=d_nav), world_id=d_wid, floor_nav=d_nav)),
+                ("floor", d_pid, d_fid, _floor_polyline(d_pid, d_fid, _stairs(d_pid, d_fid, toward_basement=going_basement, world_id=d_wid, floor_nav=d_nav), dest_xy, world_id=d_wid, floor_nav=d_nav)),
             ]
     else:
         hops = min(max_hops, (1 if s_fidx == 0 else 2) + 1 + (1 if d_fidx == 0 else 2))
         legs = [
-            *_building_legs(s_place, fid, s_fidx, s_ground, s_xy, entering=False),
+            *_building_legs(s_place, fid, s_fidx, s_ground, s_xy, entering=False, world_id=s_wid, floor_nav=s_floor_nav),
             ("town", "", None, [s_map_xy, dest_map]),
-            *_building_legs(d_pid, d_fid, d_fidx, d_gid, dest_xy, entering=True),
+            *_building_legs(d_pid, d_fid, d_fidx, d_gid, dest_xy, entering=True, world_id=d_wid, floor_nav=d_nav),
         ]
     return hops, _build_waypoints(legs, ("floor", d_pid, d_fid, s_xy, dest_xy))
 
@@ -326,14 +440,31 @@ class CharacterTransitService:
 
     async def _load_room_geo(self, room_id: str) -> dict[str, Any] | None:
         row = await self.db.fetchone(
-            "SELECT r.id AS room_id, r.name AS room_name, r.place_id, r.floor_id, r.room_x, r.room_y, p.name AS place_name, p.map_x, p.map_y, p.floors_json "
+            "SELECT r.id AS room_id, r.name AS room_name, r.place_id, r.floor_id, r.room_x, r.room_y, "
+            "p.name AS place_name, p.map_x, p.map_y, p.floors_json, p.world_id "
             "FROM rooms r JOIN town_places p ON p.id = r.place_id WHERE r.id = ?", (room_id,),
         )
         if row is None:
             return None
         pid = str(row["place_id"])
         fid, fidx, gid = _resolve_floor_meta(pid, row["floors_json"], row["floor_id"])
-        return {"room_id": str(row["room_id"]), "room_name": str(row["room_name"]), "place_id": pid, "place_name": str(row["place_name"]), "floor_id": fid, "floor_idx": fidx, "ground_floor_id": gid, "room_x": float(row["room_x"]), "room_y": float(row["room_y"]), "map_x": float(row["map_x"]), "map_y": float(row["map_y"])}
+        keys = row.keys() if hasattr(row, "keys") else ()
+        wid = str(row["world_id"] or BUILTIN_TIDE_TOWN_WORLD_ID) if "world_id" in keys else BUILTIN_TIDE_TOWN_WORLD_ID
+        return {
+            "room_id": str(row["room_id"]),
+            "room_name": str(row["room_name"]),
+            "place_id": pid,
+            "place_name": str(row["place_name"]),
+            "world_id": wid,
+            "floor_id": fid,
+            "floor_idx": fidx,
+            "ground_floor_id": gid,
+            "floor_nav": _extract_floor_nav(row["floors_json"]),
+            "room_x": float(row["room_x"]),
+            "room_y": float(row["room_y"]),
+            "map_x": float(row["map_x"]),
+            "map_y": float(row["map_y"]),
+        }
 
     def get_transit(self, character_id: str) -> dict[str, Any] | None:
         tr = self._active.get(character_id)
@@ -379,6 +510,7 @@ class CharacterTransitService:
 
             s_scope, s_place, s_floor, s_fidx, s_ground = "floor", from_geo["place_id"], from_geo["floor_id"], from_geo["floor_idx"], from_geo["ground_floor_id"]
             s_xy, s_map_xy = (from_geo["room_x"], from_geo["room_y"]), (from_geo["map_x"], from_geo["map_y"])
+            s_world_id, s_floor_nav = from_geo.get("world_id"), from_geo.get("floor_nav")
             from_meta = (from_geo["room_id"], from_geo["room_name"], from_geo["place_id"], from_geo["place_name"], from_geo["floor_id"])
             if existing is not None:
                 if (old_task := existing.task) is not None and not old_task.done():
@@ -386,12 +518,18 @@ class CharacterTransitService:
                 if now < existing.arrive_at:
                     s_scope, cur_place, cur_floor, cx, cy = existing.sample_position(now)
                     s_xy = (cx, cy)
-                    if s_scope == "floor" and cur_place and (prow := await self.db.fetchone("SELECT map_x, map_y, floors_json FROM town_places WHERE id = ?", (cur_place,))):
+                    if s_scope == "floor" and cur_place and (prow := await self.db.fetchone("SELECT map_x, map_y, floors_json, world_id FROM town_places WHERE id = ?", (cur_place,))):
                         s_floor, s_fidx, s_ground = _resolve_floor_meta(cur_place, prow["floors_json"], cur_floor)
+                        s_floor_nav = _extract_floor_nav(prow["floors_json"])
+                        pkeys = prow.keys() if hasattr(prow, "keys") else ()
+                        s_world_id = str(prow["world_id"] or BUILTIN_TIDE_TOWN_WORLD_ID) if "world_id" in pkeys else BUILTIN_TIDE_TOWN_WORLD_ID
                         s_place, s_map_xy, et = cur_place, (float(prow["map_x"]), float(prow["map_y"])), existing.to_geo
                         from_meta = (et["room_id"], et["room_name"], et["place_id"], et["place_name"], s_floor) if cur_place == et["place_id"] else (*existing.from_meta[:4], s_floor)
 
-            hops, waypoints = _assemble_route(s_scope, s_place, s_floor, s_fidx, s_ground, s_xy, s_map_xy, to_geo, self.max_hops)
+            hops, waypoints = _assemble_route(
+                s_scope, s_place, s_floor, s_fidx, s_ground, s_xy, s_map_xy, to_geo, self.max_hops,
+                s_world_id=s_world_id, s_floor_nav=s_floor_nav,
+            )
             duration_ms = int(round(hops * self.seconds_per_hop * 1000))
             if hops <= 0 or duration_ms <= 0:
                 self._active.pop(character_id, None)
@@ -512,6 +650,25 @@ class CharacterTransitService:
         await _cancel_and_await(old_task)
         if walk_id is not None:
             logger.info("Character walk cancelled: char=%s walk_id=%s", character_id, walk_id)
+
+    async def cancel_all_transits(self) -> int:
+        """Cancel all active in-flight walking transits (used on atomic world switch without stopping service)."""
+        char_ids = list(self._active.keys())
+        cancelled = 0
+        for cid in char_ids:
+            old_task, walk_id = None, None
+            async with self._get_lock(cid):
+                if (old := self._active.pop(cid, None)) is not None:
+                    old_task, walk_id = old.task, old.walk_id
+            await _cancel_and_await(old_task)
+            if walk_id is not None:
+                cancelled += 1
+                logger.info("Character walk cancelled (bulk): char=%s walk_id=%s", cid, walk_id)
+        return cancelled
+
+    async def cancel_all(self) -> int:
+        """Compatibility alias for WorldService.activate_world."""
+        return await self.cancel_all_transits()
 
     async def stop(self) -> None:
         self._stopping = True

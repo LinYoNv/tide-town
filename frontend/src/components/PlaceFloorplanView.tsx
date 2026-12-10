@@ -8,6 +8,7 @@ import {
   selectThoughtBubble,
 } from '../lib/thoughtBubble';
 import type { CharacterTransit, MapCharacterBrief, PlaceFloor, PlaceRoomDetail, Room, TimeOfDay, TownPlace, TransitWaypoint } from '../lib/types';
+import { getWorldThemeMeta } from '../lib/worldThemes';
 import { useAppStore } from '../stores/appStore';
 import { CharacterThoughtBubble, useMediaQuery } from './CharacterThoughtBubble';
 import {
@@ -438,8 +439,10 @@ export function PlaceFloorplanView({
     }
   };
 
+  const activeWorld = useAppStore((s) => s.activeWorld);
+  const isDarkTheme = getWorldThemeMeta(activeWorld?.theme_key).isDark;
   const activeTabId = `floorplan-tab-${place.id}-${activeFloor.id}`;
-  const secretColors = getSecretRoomBadgeColors(normalizedTod);
+  const secretColors = getSecretRoomBadgeColors(normalizedTod, isDarkTheme);
   const isSelectedHere = Boolean(selectedEntry && userRoomId === selectedEntry.room.id);
   const isSelectedBusy = Boolean(selectedEntry && movingRoomId === selectedEntry.room.id);
   const isSelectedSecret = Boolean(selectedEntry && isSecretBasementRoom(selectedEntry.room));

@@ -42,6 +42,8 @@ EXPECTED_BUSINESS_TABLES = {
     "llm_call_traces",
     "proactive_records",
     "auth_sessions",
+    "worlds",
+    "character_world_profiles",
 }
 
 
@@ -75,7 +77,7 @@ async def test_migrations_idempotent_and_defaults(tmp_path: Path) -> None:
             "home_char_b_bedroom",
         }
 
-        assert SCHEMA_VERSION == 9
+        assert SCHEMA_VERSION == 10
         versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
         assert versions == set(range(1, SCHEMA_VERSION + 1))
 

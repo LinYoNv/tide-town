@@ -19,6 +19,8 @@ import httpx
 from app.config import AppError, Settings
 from app.db.crypto import ENC_PREFIX, SecretManager, mask_secret_tail
 from app.db.database import Database, utc_now_iso
+from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
+from app.world.map_service import get_active_world_id
 
 logger = logging.getLogger(__name__)
 
@@ -407,6 +409,7 @@ class NtfyWebhookChannel:
         click_url: str | None = None,
         icon_url: str | None = None,
         timeout_seconds: float | None = None,
+        default_title: str = "潮汐小镇",
     ) -> NtfySendResult:
         base = (ntfy_url or "").strip().rstrip("/")
         clean_topic = (topic or "").strip().strip("/")
@@ -418,7 +421,7 @@ class NtfyWebhookChannel:
         url = f"{base}/{clean_topic}"
         headers: dict[str, str] = {
             "Content-Type": "text/plain; charset=utf-8",
-            "Title": _encode_http_header_value(title or "潮汐小镇"),
+            "Title": _encode_http_header_value(title or default_title or "潮汐小镇"),
         }
         if token and token.strip():
             headers["Authorization"] = f"Bearer {token.strip()}"
@@ -482,6 +485,22 @@ class PushDispatcher:
         self.ws_hub = ws_hub
         self.ntfy_channel = ntfy_channel or NtfyWebhookChannel(http_client=http_client)
         self._seen_apk_client = False
+
+    async def _load_active_world_name(self) -> str:
+        default_name = str(BUILTIN_TIDE_TOWN_META.get("name") or "潮汐小镇")
+        try:
+            active_wid = await get_active_world_id(self.db)
+            row = await self.db.fetchone("SELECT name FROM worlds WHERE id = ?", (active_wid,))
+            if row is None and active_wid != BUILTIN_TIDE_TOWN_WORLD_ID:
+                row = await self.db.fetchone(
+                    "SELECT name FROM worlds WHERE id = ?",
+                    (BUILTIN_TIDE_TOWN_WORLD_ID,),
+                )
+            if row is not None and row["name"] and str(row["name"]).strip():
+                return str(row["name"]).strip()
+        except Exception:  # noqa: BLE001
+            return default_name
+        return default_name
 
     def _apk_client_count(self) -> int:
         if self.ws_hub is None:
@@ -792,10 +811,11 @@ class PushDispatcher:
                     note=delivery_note,
                 )
 
+            ntfy_title = (character_name or "").strip() or await self._load_active_world_name()
             ntfy_res = await self.ntfy_channel.send(
                 ntfy_url=ntfy_url,
                 topic=ntfy_topic,
-                title=character_name,
+                title=ntfy_title,
                 body=summary,
                 token=ntfy_token,
                 click_url=click_url,

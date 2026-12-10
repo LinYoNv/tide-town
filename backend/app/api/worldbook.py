@@ -32,6 +32,7 @@ class WorldbookEntryCreateRequest(BaseModel):
     scan_depth: int = 6
     insertion_slot: str | None = None
     priority: int = 100
+    scope_world_id: str | None = None
     scope_character_id: str | None = None
     scope_place_id: str | None = None
     scope_room_id: str | None = None
@@ -50,6 +51,7 @@ class WorldbookEntryUpdateRequest(BaseModel):
     scan_depth: int | None = None
     insertion_slot: str | None = None
     priority: int | None = None
+    scope_world_id: str | None = None
     scope_character_id: str | None = None
     scope_place_id: str | None = None
     scope_room_id: str | None = None
@@ -59,6 +61,8 @@ class WorldbookTestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     messages: list[str] = Field(default_factory=list)
+    scope_world_id: str | None = None
+    world_id: str | None = None
     character_id: str | None = None
     place_id: str | None = None
     room_id: str | None = None
@@ -91,6 +95,8 @@ def _get_worldbook_engine(request: Request) -> WorldbookEngine:
 @router.get("/worldbook")
 async def list_worldbook_entries(
     request: Request,
+    world_id: str | None = Query(default=None),
+    scope_world_id: str | None = Query(default=None),
     scope_character_id: str | None = Query(default=None),
     scope_place_id: str | None = Query(default=None),
     scope_room_id: str | None = Query(default=None),
@@ -98,7 +104,9 @@ async def list_worldbook_entries(
     include_global: bool = Query(default=False),
 ) -> dict[str, Any]:
     engine = _get_worldbook_engine(request)
+    effective_scope_world_id = scope_world_id if scope_world_id is not None else world_id
     entries = await engine.list_entries(
+        scope_world_id=effective_scope_world_id,
         scope_character_id=scope_character_id,
         scope_place_id=scope_place_id,
         scope_room_id=scope_room_id,
@@ -128,8 +136,14 @@ async def test_worldbook_evaluation(
         if body.recursion_depth is not None
         else body.max_recursion_depth
     )
+    requested_world_id = (
+        body.scope_world_id
+        if body.scope_world_id is not None
+        else body.world_id
+    )
     result = await engine.evaluate(
         body.messages,
+        world_id=requested_world_id,
         character_id=body.character_id,
         place_id=body.place_id,
         room_id=body.room_id,

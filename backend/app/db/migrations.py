@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets as py_secrets
 from typing import Any
 
@@ -9,7 +10,24 @@ from app.db.database import Database, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
+
+BUILTIN_TIDE_TOWN_WORLD_ID = "tide_town"
+BUILTIN_TIDE_TOWN_META: dict[str, Any] = {
+    "id": BUILTIN_TIDE_TOWN_WORLD_ID,
+    "name": "潮汐小镇",
+    "badge_char": "潮",
+    "subtitle": "温暖透明的陪伴空间",
+    "genre_style": "slice_of_life",
+    "theme_key": "warm_paper",
+    "default_spawn_room_id": "home_living",
+    "user_bedroom_room_id": "home_my_bedroom",
+    "home_place_id": "home",
+    "is_builtin": 1,
+    "sort_order": 0,
+}
+
+_BASEMENT_FLOOR_RE = re.compile(r"^b\d+f?$", re.IGNORECASE)
 
 SCHEMA_SQL = """
 -- 0. 迁移版本表
@@ -108,23 +126,28 @@ CREATE TABLE IF NOT EXISTS town_places (
   sort_order      INTEGER NOT NULL DEFAULT 0,
   enabled         INTEGER NOT NULL DEFAULT 1,
   created_at      TEXT NOT NULL,
-  floors_json     TEXT NOT NULL DEFAULT '[]'
+  floors_json     TEXT NOT NULL DEFAULT '[]',
+  world_id        TEXT NOT NULL DEFAULT 'tide_town',
+  cover_prompt    TEXT NOT NULL DEFAULT ''
 );
 
 -- 6. 地点内部二级房间表
 CREATE TABLE IF NOT EXISTS rooms (
-  id              TEXT PRIMARY KEY,
-  place_id        TEXT NOT NULL REFERENCES town_places(id) ON DELETE CASCADE,
-  name            TEXT NOT NULL,
-  description     TEXT NOT NULL DEFAULT '',
-  room_x          REAL NOT NULL DEFAULT 50.0,
-  room_y          REAL NOT NULL DEFAULT 50.0,
-  bg_image_url    TEXT,
-  icon            TEXT,
-  sort_order      INTEGER NOT NULL DEFAULT 0,
-  enabled         INTEGER NOT NULL DEFAULT 1,
-  created_at      TEXT NOT NULL,
-  floor_id        TEXT NOT NULL DEFAULT '1f'
+  id                      TEXT PRIMARY KEY,
+  place_id                TEXT NOT NULL REFERENCES town_places(id) ON DELETE CASCADE,
+  name                    TEXT NOT NULL,
+  description             TEXT NOT NULL DEFAULT '',
+  room_x                  REAL NOT NULL DEFAULT 50.0,
+  room_y                  REAL NOT NULL DEFAULT 50.0,
+  bg_image_url            TEXT,
+  icon                    TEXT,
+  sort_order              INTEGER NOT NULL DEFAULT 0,
+  enabled                 INTEGER NOT NULL DEFAULT 1,
+  created_at              TEXT NOT NULL,
+  floor_id                TEXT NOT NULL DEFAULT '1f',
+  room_role               TEXT NOT NULL DEFAULT 'general',
+  auto_schedule_excluded  INTEGER NOT NULL DEFAULT 0,
+  bg_prompt               TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_rooms_place ON rooms(place_id, sort_order);
 
@@ -254,7 +277,8 @@ CREATE TABLE IF NOT EXISTS worldbook_entries (
   scope_character_id  TEXT REFERENCES characters(id) ON DELETE CASCADE,
   scope_place_id      TEXT REFERENCES town_places(id) ON DELETE CASCADE,
   scope_room_id       TEXT REFERENCES rooms(id) ON DELETE CASCADE,
-  updated_at          TEXT NOT NULL
+  updated_at          TEXT NOT NULL,
+  scope_world_id      TEXT DEFAULT NULL
 );
 
 -- 14. 角色专属核心人物卡表
@@ -518,6 +542,40 @@ CREATE TABLE IF NOT EXISTS message_bookmarks (
   created_at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_message_bookmarks_created ON message_bookmarks(created_at DESC);
+
+-- 28. 多世界观与地图定义表
+CREATE TABLE IF NOT EXISTS worlds (
+  id                    TEXT PRIMARY KEY,
+  name                  TEXT NOT NULL,
+  badge_char            TEXT NOT NULL DEFAULT '潮',
+  subtitle              TEXT NOT NULL DEFAULT '',
+  genre_style           TEXT NOT NULL DEFAULT 'slice_of_life',
+  theme_key             TEXT NOT NULL DEFAULT 'warm_paper',
+  world_prompt          TEXT NOT NULL DEFAULT '',
+  visual_style_prompt   TEXT NOT NULL DEFAULT '',
+  map_negative_prompt   TEXT NOT NULL DEFAULT '',
+  map_config_json       TEXT NOT NULL DEFAULT '{}',
+  default_spawn_room_id TEXT DEFAULT NULL,
+  user_bedroom_room_id  TEXT DEFAULT NULL,
+  home_place_id         TEXT DEFAULT NULL,
+  rules_json            TEXT NOT NULL DEFAULT '{}',
+  is_builtin            INTEGER NOT NULL DEFAULT 0,
+  sort_order            INTEGER NOT NULL DEFAULT 0,
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL
+);
+
+-- 29. 角色跨世界位置与卧室归属档案表
+CREATE TABLE IF NOT EXISTS character_world_profiles (
+  character_id          TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+  world_id              TEXT NOT NULL REFERENCES worlds(id) ON DELETE CASCADE,
+  room_id               TEXT DEFAULT NULL REFERENCES rooms(id) ON DELETE SET NULL,
+  bedroom_room_id       TEXT DEFAULT NULL REFERENCES rooms(id) ON DELETE SET NULL,
+  favorite_rooms_json   TEXT NOT NULL DEFAULT '[]',
+  updated_at            TEXT NOT NULL,
+  PRIMARY KEY (character_id, world_id)
+);
+CREATE INDEX IF NOT EXISTS idx_char_world_profiles_world ON character_world_profiles(world_id);
 """
 
 DEFAULT_PLACES: list[tuple[str, str, str, str, float, float, str, int]] = [
@@ -578,6 +636,21 @@ DEFAULT_ROOMS: list[tuple[str, str, str, str, float, float, str, int]] = [
     ("bookstore_terrace", "bookstore", "二楼露台", "书店二楼的露天小阳台，摆着两把藤椅与小圆桌。", 72.0, 50.0, "sun", 2),
 ]
 
+DEFAULT_ROOM_ROLES: dict[str, tuple[str, int]] = {
+    "home_living": ("living", 0),
+    "home_kitchen": ("kitchen", 0),
+    "home_bath": ("bath", 0),
+    "home_my_bedroom": ("user_bedroom", 0),
+    "home_char_a_bedroom": ("char_bedroom", 0),
+    "home_char_b_bedroom": ("char_bedroom", 0),
+    "cafe_bar": ("public", 0),
+    "cafe_window": ("public", 0),
+    "park_lake": ("public", 0),
+    "park_path": ("public", 0),
+    "bookstore_reading": ("public", 0),
+    "bookstore_terrace": ("public", 0),
+}
+
 DEFAULT_PROMPT_SLOTS: list[tuple[str, str, str, str, int, int, str | None, int | None]] = [
     ("slot_persona", "persona", "角色人格原文", "static_prefix", 10, 1, None, None),
     ("slot_user_persona", "user_persona", "用户自己的人设", "static_prefix", 20, 1, None, 1200),
@@ -609,6 +682,7 @@ DEFAULT_MODEL_PURPOSES: list[str] = [
 ]
 
 DEFAULT_SYSTEM_CONFIG: dict[str, Any] = {
+    "active_world_id": BUILTIN_TIDE_TOWN_WORLD_ID,
     "system_timezone": "Asia/Shanghai",
     "user_persona": {"name": "你", "description": ""},
     "town_world_prompt": "",
@@ -1140,8 +1214,299 @@ async def _migrate_v8_to_v9(conn: Any) -> None:
         )
 
 
+def _infer_legacy_room_role(
+    room_id: str,
+    place_id: str,
+    floor_id: str,
+    name: str,
+) -> tuple[str, int]:
+    """Infer semantic (room_role, auto_schedule_excluded) for legacy Tide Town rooms during v9 -> v10."""
+    if room_id in DEFAULT_ROOM_ROLES:
+        return DEFAULT_ROOM_ROLES[room_id]
+
+    rid_low = (room_id or "").strip().lower()
+    fid_low = (floor_id or "").strip().lower()
+    name_str = name or ""
+
+    if (
+        rid_low == "home_secret_basement"
+        or "secret_basement" in rid_low
+        or "basement" in rid_low
+        or bool(_BASEMENT_FLOOR_RE.fullmatch(fid_low))
+        or "地下室" in name_str
+        or "密室" in name_str
+    ):
+        return ("private_excluded", 1)
+
+    if rid_low == "home_my_bedroom" or "我的卧室" in name_str:
+        return ("user_bedroom", 0)
+    if "bedroom" in rid_low or "卧室" in name_str:
+        return ("char_bedroom", 0)
+    if rid_low == "home_living":
+        return ("living", 0)
+    if rid_low == "home_kitchen":
+        return ("kitchen", 0)
+    if rid_low == "home_bath":
+        return ("bath", 0)
+    if (place_id or "").strip() != "home":
+        return ("public", 0)
+    return ("general", 0)
+
+
+def _is_seeded_flag(raw_value_json: Any) -> bool:
+    if raw_value_json is None:
+        return False
+    if isinstance(raw_value_json, bool):
+        return raw_value_json
+    if isinstance(raw_value_json, int):
+        return raw_value_json == 1
+    text = str(raw_value_json).strip()
+    if text in ("1", "true", "True"):
+        return True
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    return parsed in ("1", 1, True)
+
+
+async def _migrate_v9_to_v10(conn: Any, now: str, *, v10_applied: bool = False) -> None:
+    """Idempotent v9 -> v10 multi-world upgrade: worlds, character_world_profiles, semantic room roles, and backfill."""
+    # 1. Ensure v10 tables exist on upgraded legacy DBs
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS worlds (
+          id                    TEXT PRIMARY KEY,
+          name                  TEXT NOT NULL,
+          badge_char            TEXT NOT NULL DEFAULT '潮',
+          subtitle              TEXT NOT NULL DEFAULT '',
+          genre_style           TEXT NOT NULL DEFAULT 'slice_of_life',
+          theme_key             TEXT NOT NULL DEFAULT 'warm_paper',
+          world_prompt          TEXT NOT NULL DEFAULT '',
+          visual_style_prompt   TEXT NOT NULL DEFAULT '',
+          map_negative_prompt   TEXT NOT NULL DEFAULT '',
+          map_config_json       TEXT NOT NULL DEFAULT '{}',
+          default_spawn_room_id TEXT DEFAULT NULL,
+          user_bedroom_room_id  TEXT DEFAULT NULL,
+          home_place_id         TEXT DEFAULT NULL,
+          rules_json            TEXT NOT NULL DEFAULT '{}',
+          is_builtin            INTEGER NOT NULL DEFAULT 0,
+          sort_order            INTEGER NOT NULL DEFAULT 0,
+          created_at            TEXT NOT NULL,
+          updated_at            TEXT NOT NULL
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS character_world_profiles (
+          character_id          TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+          world_id              TEXT NOT NULL REFERENCES worlds(id) ON DELETE CASCADE,
+          room_id               TEXT DEFAULT NULL REFERENCES rooms(id) ON DELETE SET NULL,
+          bedroom_room_id       TEXT DEFAULT NULL REFERENCES rooms(id) ON DELETE SET NULL,
+          favorite_rooms_json   TEXT NOT NULL DEFAULT '[]',
+          updated_at            TEXT NOT NULL,
+          PRIMARY KEY (character_id, world_id)
+        )
+        """
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_char_world_profiles_world ON character_world_profiles(world_id)"
+    )
+
+    # 2. Idempotent ALTER TABLE columns on town_places, rooms, worldbook_entries
+    #    (column order strictly matches fresh SCHEMA_SQL for 100% PRAGMA table_info parity)
+    async with conn.execute("PRAGMA table_info(town_places)") as cur:
+        tp_cols = {str(r["name"]) for r in await cur.fetchall()}
+    if "world_id" not in tp_cols:
+        logger.info("v10 migration: adding town_places.world_id column")
+        await conn.execute(
+            "ALTER TABLE town_places ADD COLUMN world_id TEXT NOT NULL DEFAULT 'tide_town'"
+        )
+    if "cover_prompt" not in tp_cols:
+        logger.info("v10 migration: adding town_places.cover_prompt column")
+        await conn.execute(
+            "ALTER TABLE town_places ADD COLUMN cover_prompt TEXT NOT NULL DEFAULT ''"
+        )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_town_places_world_id ON town_places(world_id)"
+    )
+
+    async with conn.execute("PRAGMA table_info(rooms)") as cur:
+        rm_cols = {str(r["name"]) for r in await cur.fetchall()}
+    added_room_role_col = False
+    if "room_role" not in rm_cols:
+        logger.info("v10 migration: adding rooms.room_role column")
+        await conn.execute(
+            "ALTER TABLE rooms ADD COLUMN room_role TEXT NOT NULL DEFAULT 'general'"
+        )
+        added_room_role_col = True
+    if "auto_schedule_excluded" not in rm_cols:
+        logger.info("v10 migration: adding rooms.auto_schedule_excluded column")
+        await conn.execute(
+            "ALTER TABLE rooms ADD COLUMN auto_schedule_excluded INTEGER NOT NULL DEFAULT 0"
+        )
+    if "bg_prompt" not in rm_cols:
+        logger.info("v10 migration: adding rooms.bg_prompt column")
+        await conn.execute(
+            "ALTER TABLE rooms ADD COLUMN bg_prompt TEXT NOT NULL DEFAULT ''"
+        )
+
+    async with conn.execute("PRAGMA table_info(worldbook_entries)") as cur:
+        wb_cols = {str(r["name"]) for r in await cur.fetchall()}
+    if "scope_world_id" not in wb_cols:
+        logger.info("v10 migration: adding worldbook_entries.scope_world_id column")
+        await conn.execute(
+            "ALTER TABLE worldbook_entries ADD COLUMN scope_world_id TEXT DEFAULT NULL"
+        )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_worldbook_scope_world ON worldbook_entries(scope_world_id)"
+    )
+
+    # 3. Read existing system_config values for lossless Tide Town world row creation
+    existing_world_prompt = ""
+    async with conn.execute(
+        "SELECT value_json FROM system_config WHERE key = 'town_world_prompt'"
+    ) as cur:
+        wp_row = await cur.fetchone()
+    if wp_row is not None and wp_row["value_json"]:
+        try:
+            parsed_wp = json.loads(wp_row["value_json"])
+            if isinstance(parsed_wp, str):
+                existing_world_prompt = parsed_wp
+        except (TypeError, ValueError):
+            logger.warning("v10 migration: malformed town_world_prompt in system_config; defaulting to empty string")
+
+    existing_map_config_json = "{}"
+    async with conn.execute(
+        "SELECT value_json FROM system_config WHERE key = 'town_map_config'"
+    ) as cur:
+        mc_row = await cur.fetchone()
+    if mc_row is not None and mc_row["value_json"]:
+        try:
+            parsed_mc = json.loads(mc_row["value_json"])
+            if isinstance(parsed_mc, dict):
+                existing_map_config_json = json.dumps(parsed_mc, ensure_ascii=False)
+        except (TypeError, ValueError):
+            logger.warning("v10 migration: malformed town_map_config in system_config; defaulting to '{}'")
+
+    # 4. Insert built-in 'tide_town' world row idempotently
+    await conn.execute(
+        """
+        INSERT OR IGNORE INTO worlds (
+          id, name, badge_char, subtitle, genre_style, theme_key,
+          world_prompt, visual_style_prompt, map_negative_prompt, map_config_json,
+          default_spawn_room_id, user_bedroom_room_id, home_place_id,
+          rules_json, is_builtin, sort_order, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, '{}', ?, ?, ?, ?)
+        """,
+        (
+            BUILTIN_TIDE_TOWN_META["id"],
+            BUILTIN_TIDE_TOWN_META["name"],
+            BUILTIN_TIDE_TOWN_META["badge_char"],
+            BUILTIN_TIDE_TOWN_META["subtitle"],
+            BUILTIN_TIDE_TOWN_META["genre_style"],
+            BUILTIN_TIDE_TOWN_META["theme_key"],
+            existing_world_prompt,
+            existing_map_config_json,
+            BUILTIN_TIDE_TOWN_META["default_spawn_room_id"],
+            BUILTIN_TIDE_TOWN_META["user_bedroom_room_id"],
+            BUILTIN_TIDE_TOWN_META["home_place_id"],
+            BUILTIN_TIDE_TOWN_META["is_builtin"],
+            BUILTIN_TIDE_TOWN_META["sort_order"],
+            now,
+            now,
+        ),
+    )
+
+    # 5. Backfill town_places.world_id -> 'tide_town' where empty/NULL
+    await conn.execute(
+        "UPDATE town_places SET world_id = ? WHERE world_id IS NULL OR TRIM(world_id) = ''",
+        (BUILTIN_TIDE_TOWN_WORLD_ID,),
+    )
+
+    # 6. One-time semantic backfill for rooms.room_role & rooms.auto_schedule_excluded on legacy DBs
+    if not v10_applied or added_room_role_col:
+        async with conn.execute(
+            "SELECT id, place_id, floor_id, name, room_role, auto_schedule_excluded FROM rooms"
+        ) as cur:
+            existing_rooms = await cur.fetchall()
+        for r in existing_rooms:
+            rid = str(r["id"])
+            pid = str(r["place_id"])
+            fid = str(r["floor_id"] or "1f")
+            rname = str(r["name"] or "")
+            inferred_role, inferred_excluded = _infer_legacy_room_role(rid, pid, fid, rname)
+            cur_role = str(r["room_role"] or "general")
+            cur_excluded = int(r["auto_schedule_excluded"] or 0)
+            if cur_role == "general" and (inferred_role != "general" or inferred_excluded != cur_excluded):
+                await conn.execute(
+                    "UPDATE rooms SET room_role = ?, auto_schedule_excluded = ? WHERE id = ?",
+                    (inferred_role, inferred_excluded, rid),
+                )
+
+    # 7. Backfill character_world_profiles for all existing characters (world_id='tide_town')
+    async with conn.execute("SELECT id FROM rooms") as cur:
+        valid_room_ids = {str(r["id"]) for r in await cur.fetchall()}
+
+    async with conn.execute(
+        """
+        SELECT c.id AS character_id, c.default_routine_json, cs.room_id
+        FROM characters c
+        LEFT JOIN character_states cs ON cs.character_id = c.id
+        """
+    ) as cur:
+        char_rows = await cur.fetchall()
+
+    for crow in char_rows:
+        char_id = str(crow["character_id"])
+        raw_cur_room = crow["room_id"]
+        cur_room_id = (
+            str(raw_cur_room).strip()
+            if isinstance(raw_cur_room, str) and raw_cur_room.strip() in valid_room_ids
+            else None
+        )
+        bedroom_room_id: str | None = None
+        favorite_rooms: list[str] = []
+        raw_routine = crow["default_routine_json"]
+        if isinstance(raw_routine, str) and raw_routine.strip():
+            try:
+                routine = json.loads(raw_routine)
+            except (TypeError, ValueError):
+                routine = {}
+            if isinstance(routine, dict):
+                raw_bed = routine.get("bedroom_room_id")
+                if isinstance(raw_bed, str) and raw_bed.strip() in valid_room_ids:
+                    bedroom_room_id = raw_bed.strip()
+                raw_favs = routine.get("favorite_rooms")
+                if isinstance(raw_favs, list):
+                    seen_favs: set[str] = set()
+                    for item in raw_favs:
+                        if isinstance(item, str):
+                            clean_fav = item.strip()
+                            if clean_fav in valid_room_ids and clean_fav not in seen_favs:
+                                seen_favs.add(clean_fav)
+                                favorite_rooms.append(clean_fav)
+
+        await conn.execute(
+            """
+            INSERT OR IGNORE INTO character_world_profiles (
+              character_id, world_id, room_id, bedroom_room_id, favorite_rooms_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                char_id,
+                BUILTIN_TIDE_TOWN_WORLD_ID,
+                cur_room_id,
+                bedroom_room_id,
+                json.dumps(favorite_rooms, ensure_ascii=False),
+                now,
+            ),
+        )
+
+
 async def run_migrations(db: Database) -> None:
-    """Idempotently initialize all business tables + FTS5 + triggers + v2..v9 upgrades + defaults."""
+    """Idempotently initialize all business tables + FTS5 + triggers + v2..v10 upgrades + defaults."""
     now = utc_now_iso()
     async with db._write_lock:
         await db.conn.executescript(SCHEMA_SQL)
@@ -1152,6 +1517,8 @@ async def run_migrations(db: Database) -> None:
             v3_applied = (await cur.fetchone()) is not None
         async with conn.execute("SELECT 1 FROM schema_migrations WHERE version >= 7 LIMIT 1") as cur:
             v7_applied = (await cur.fetchone()) is not None
+        async with conn.execute("SELECT 1 FROM schema_migrations WHERE version >= 10 LIMIT 1") as cur:
+            v10_applied = (await cur.fetchone()) is not None
 
         # Idempotent v1 -> v2 upgrade: add character_states.current_outfit_json if missing
         async with conn.execute("PRAGMA table_info(character_states)") as cur:
@@ -1239,6 +1606,9 @@ async def run_migrations(db: Database) -> None:
         # Idempotent v8 -> v9 upgrade: wardrobe_items.image_style column
         await _migrate_v8_to_v9(conn)
 
+        # Idempotent v9 -> v10 upgrade: multi-world architecture, semantic room roles, profile backfill
+        await _migrate_v9_to_v10(conn, now, v10_applied=v10_applied)
+
         for version in range(1, SCHEMA_VERSION + 1):
             await conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
@@ -1257,30 +1627,82 @@ async def run_migrations(db: Database) -> None:
                 (purpose, now),
             )
 
-        for pid, name, desc, cat, mx, my, icon, sort_order in DEFAULT_PLACES:
-            default_floors_json = json.dumps(
-                DEFAULT_PLACE_FLOORS.get(pid, DEFAULT_FALLBACK_FLOORS),
-                ensure_ascii=False,
-            )
-            await conn.execute(
-                """
-                INSERT OR IGNORE INTO town_places
-                  (id, name, description, category, map_x, map_y, icon, sort_order, enabled, created_at, floors_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-                """,
-                (pid, name, desc, cat, mx, my, icon, sort_order, now, default_floors_json),
-            )
+        # Anti-resurrection guard: seed default Tide Town 4 places + 12 rooms ONLY on genuine fresh cold start.
+        # If legacy DB already has tide_town places, mark seeded='1' immediately so user-deleted defaults never resurrect.
+        async with conn.execute(
+            "SELECT value_json FROM system_config WHERE key = 'builtin_tide_town_seeded'"
+        ) as cur:
+            seeded_row = await cur.fetchone()
+        already_seeded = _is_seeded_flag(seeded_row["value_json"]) if seeded_row is not None else False
 
-        for rid, pid, name, desc, rx, ry, icon, sort_order in DEFAULT_ROOMS:
-            layout = DEFAULT_ROOM_FLOORPLAN_LAYOUT.get(rid)
-            default_floor_id = layout[1] if layout is not None else "1f"
+        if not already_seeded:
+            async with conn.execute(
+                "SELECT COUNT(*) AS cnt FROM town_places WHERE world_id = ?",
+                (BUILTIN_TIDE_TOWN_WORLD_ID,),
+            ) as cur:
+                cnt_row = await cur.fetchone()
+                existing_tide_places = int(cnt_row["cnt"]) if cnt_row is not None else 0
+
+            if existing_tide_places == 0:
+                for pid, name, desc, cat, mx, my, icon, sort_order in DEFAULT_PLACES:
+                    default_floors_json = json.dumps(
+                        DEFAULT_PLACE_FLOORS.get(pid, DEFAULT_FALLBACK_FLOORS),
+                        ensure_ascii=False,
+                    )
+                    await conn.execute(
+                        """
+                        INSERT OR IGNORE INTO town_places
+                          (id, name, description, category, map_x, map_y, icon, sort_order, enabled, created_at, floors_json, world_id, cover_prompt)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, '')
+                        """,
+                        (
+                            pid,
+                            name,
+                            desc,
+                            cat,
+                            mx,
+                            my,
+                            icon,
+                            sort_order,
+                            now,
+                            default_floors_json,
+                            BUILTIN_TIDE_TOWN_WORLD_ID,
+                        ),
+                    )
+
+                for rid, pid, name, desc, rx, ry, icon, sort_order in DEFAULT_ROOMS:
+                    layout = DEFAULT_ROOM_FLOORPLAN_LAYOUT.get(rid)
+                    default_floor_id = layout[1] if layout is not None else "1f"
+                    role, excluded = DEFAULT_ROOM_ROLES.get(rid, ("general", 0))
+                    await conn.execute(
+                        """
+                        INSERT OR IGNORE INTO rooms
+                          (id, place_id, name, description, room_x, room_y, icon, sort_order, enabled, created_at, floor_id, room_role, auto_schedule_excluded, bg_prompt)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, '')
+                        """,
+                        (
+                            rid,
+                            pid,
+                            name,
+                            desc,
+                            rx,
+                            ry,
+                            icon,
+                            sort_order,
+                            now,
+                            default_floor_id,
+                            role,
+                            excluded,
+                        ),
+                    )
+
             await conn.execute(
                 """
-                INSERT OR IGNORE INTO rooms
-                  (id, place_id, name, description, room_x, room_y, icon, sort_order, enabled, created_at, floor_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                INSERT INTO system_config (key, value_json, updated_at)
+                VALUES ('builtin_tide_town_seeded', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
                 """,
-                (rid, pid, name, desc, rx, ry, icon, sort_order, now, default_floor_id),
+                (json.dumps("1"), now),
             )
 
         for sid, skey, dname, section, sorder, enabled, tpl, max_chars in DEFAULT_PROMPT_SLOTS:

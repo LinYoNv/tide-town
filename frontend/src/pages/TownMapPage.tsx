@@ -20,6 +20,7 @@ import {
   Clock,
   CloudSun,
   Edit3,
+  Globe,
   Home,
   ImagePlus,
   Layers,
@@ -58,11 +59,13 @@ import type {
   TownDigestResponse,
   TownMapPlace,
 } from '../lib/types';
+import { getPlaceCategoryLabel, PLACE_CATEGORY_OPTIONS } from '../lib/worldThemes';
 import { townWs } from '../lib/ws';
 import { findRoomMeta, useAppStore } from '../stores/appStore';
 
 const TOD_STORAGE_KEY = 'rp_town_tod_choice';
 const DIGEST_COLLAPSED_KEY = 'rp_town_digest_collapsed';
+const CUSTOM_WORLD_BANNER_DISMISSED_KEY = 'rp_town_custom_world_banner_dismissed';
 const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--t-accent)]';
 const MODAL_FOCUS_RING =
@@ -73,13 +76,6 @@ const TOD_LABELS: Record<TimeOfDay, string> = {
   afternoon: '午后',
   dusk: '黄昏',
   night: '深夜',
-};
-
-const PLACE_CATEGORY_LABELS: Record<string, string> = {
-  residential: '居住',
-  commercial: '商铺',
-  outdoor: '户外',
-  public: '公共',
 };
 
 const FLOORPLAN_BG_MODE_LABELS: Record<PlaceFloor['bg_mode'], string> = {
@@ -196,6 +192,14 @@ function readStoredDigestCollapsed(): boolean {
   }
 }
 
+function readStoredCustomWorldBannerDismissed(): boolean {
+  try {
+    return localStorage.getItem(CUSTOM_WORLD_BANNER_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 function isImeEnter(e: ReactKeyboardEvent<HTMLInputElement>): boolean {
   if (e.key !== 'Enter') return false;
   return e.nativeEvent.isComposing || e.keyCode === 229;
@@ -222,11 +226,20 @@ export function TownMapPage() {
   const storeChars = useAppStore((s) => s.characters);
   const storeUserRoomId = useAppStore((s) => s.userRoomId);
   const systemConfig = useAppStore((s) => s.systemConfig);
+  const activeWorld = useAppStore((s) => s.activeWorld);
+  const worlds = useAppStore((s) => s.worlds);
+  const setActiveWorld = useAppStore((s) => s.setActiveWorld);
   const bootstrapLoading = useAppStore((s) => s.bootstrapLoading);
   const refreshWorld = useAppStore((s) => s.refreshWorld);
   const moveUserToRoom = useAppStore((s) => s.moveUserToRoom);
   const pushToast = useAppStore((s) => s.pushToast);
   const pushApiError = useAppStore((s) => s.pushApiError);
+
+  const worldName = activeWorld?.name || '潮汐小镇';
+  const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
+  const [customWorldBannerDismissed, setCustomWorldBannerDismissed] = useState<boolean>(
+    readStoredCustomWorldBannerDismissed,
+  );
 
   const [mapPlaces, setMapPlaces] = useState<TownMapPlace[] | null>(null);
   const [mapConfig, setMapConfig] = useState<MapConfig>({});
@@ -291,7 +304,7 @@ export function TownMapPage() {
 
   const [showCreatePlaceForm, setShowCreatePlaceForm] = useState(false);
   const [newPlaceName, setNewPlaceName] = useState('');
-  const [newPlaceCategory, setNewPlaceCategory] = useState<'residential' | 'commercial' | 'outdoor' | 'public'>('public');
+  const [newPlaceCategory, setNewPlaceCategory] = useState<string>('public');
   const [newPlaceDesc, setNewPlaceDesc] = useState('');
   const [creatingPlace, setCreatingPlace] = useState(false);
 
@@ -326,7 +339,7 @@ export function TownMapPage() {
       : mapConfig.time_of_day_override ?? clockInfo.autoTod;
 
   // Explicit three-state town background mode: 'preset' (watercolor) | 'custom' | 'svg' (flat vector)
-  const hasPresetBg = mapConfig.has_preset_bg ?? true;
+  const hasPresetBg = mapConfig.has_preset_bg ?? (activeWorld ? activeWorld.is_builtin : true);
   const bgMode: 'preset' | 'custom' | 'svg' = useMemo(() => {
     if (
       mapConfig.bg_mode === 'preset' ||
@@ -337,17 +350,19 @@ export function TownMapPage() {
     }
     if (mapConfig.bg_cleared) return 'svg';
     if (!mapConfig.bg_image_url && !mapConfig.bg_night_image_url) return 'svg';
-    const dayId = mapConfig.bg_asset_id ?? '';
-    const nightId = mapConfig.bg_night_asset_id ?? '';
-    if (
-      dayId.startsWith('town-overview-') ||
-      nightId.startsWith('town-overview-') ||
-      (mapConfig.bg_image_url ?? '').includes('town-overview-')
-    ) {
-      return 'preset';
+    if (hasPresetBg) {
+      const dayId = mapConfig.bg_asset_id ?? '';
+      const nightId = mapConfig.bg_night_asset_id ?? '';
+      if (
+        dayId.startsWith('town-overview-') ||
+        nightId.startsWith('town-overview-') ||
+        (mapConfig.bg_image_url ?? '').includes('town-overview-')
+      ) {
+        return 'preset';
+      }
     }
     return 'custom';
-  }, [mapConfig]);
+  }, [mapConfig, hasPresetBg]);
   const bgActionBusy = uploadingBg || clearingBg || restoringPresetBg;
 
   // Fallback synthesis from global store if /api/map/town hasn't returned yet
@@ -401,6 +416,12 @@ export function TownMapPage() {
         setMapPlaces(res.places);
         setMapConfig(res.map_config ?? {});
         if (res.user_room_id) setMapUserRoomId(res.user_room_id);
+        if (res.world) {
+          const current = useAppStore.getState().activeWorld;
+          if (!current || current.id !== res.world.id) {
+            setActiveWorld(res.world);
+          }
+        }
       } catch {
         // Fallback smoothly to store places on initial load if map endpoint is temporarily unavailable
       } finally {
@@ -457,11 +478,26 @@ export function TownMapPage() {
     return task;
   }, []);
 
-  // Load L1 map & morning/night digest ONCE on mount (never re-trigger on storeUserRoomId bootstrap fill!)
+  // Load L1 map & morning/night digest on mount and whenever active world switches
+  const activeWorldId = activeWorld?.id ?? null;
+  const prevWorldIdRef = useRef<string | null>(activeWorldId);
   useEffect(() => {
     void fetchTownMap(false);
     void fetchTownDigest(false);
   }, [fetchTownMap, fetchTownDigest]);
+
+  useEffect(() => {
+    if (prevWorldIdRef.current && activeWorldId && prevWorldIdRef.current !== activeWorldId) {
+      setPlaceDetailMeta(null);
+      setPlaceDetailRooms(null);
+      if (placeIdRef.current) {
+        navigate('/town', { replace: true });
+      }
+      void fetchTownMap(false);
+      void fetchTownDigest(true);
+    }
+    prevWorldIdRef.current = activeWorldId;
+  }, [activeWorldId, fetchTownMap, fetchTownDigest, navigate]);
 
   // Load L2 detail ONLY when placeId changes
   useEffect(() => {
@@ -511,6 +547,8 @@ export function TownMapPage() {
         'character.moved',
         'user.moved',
         'map.updated',
+        'world.switched',
+        'world.updated',
         'character.woke_up',
         'schedule.updated',
         'diary.created',
@@ -521,7 +559,16 @@ export function TownMapPage() {
         if (msg.type === 'user.moved' && Date.now() - lastSelfMoveAtRef.current < 1500) {
           return;
         }
-        if (msg.type === 'diary.created' || msg.type === 'backstage.created' || msg.type === 'outfit.updated') {
+        if (msg.type === 'world.switched') {
+          if (placeIdRef.current) {
+            navigate('/town', { replace: true });
+          }
+          pendingMap = true;
+          pendingDigest = true;
+        } else if (msg.type === 'world.updated') {
+          pendingMap = true;
+          pendingDetail = true;
+        } else if (msg.type === 'diary.created' || msg.type === 'backstage.created' || msg.type === 'outfit.updated') {
           pendingDigest = true;
         } else if (msg.type === 'map.updated') {
           pendingMap = true;
@@ -615,10 +662,16 @@ export function TownMapPage() {
     return effectivePlaces.find((p) => p.id === placeId);
   }, [placeId, placeDetailMeta, effectivePlaces]);
 
-  const hasHomePlace = useMemo(
-    () => effectivePlaces.some((p) => p.id === 'home' && p.enabled !== false),
-    [effectivePlaces],
-  );
+  const homePlace = useMemo(() => {
+    const enabled = effectivePlaces.filter((p) => p.enabled !== false);
+    if (activeWorld?.home_place_id) {
+      const byWorld = enabled.find((p) => p.id === activeWorld.home_place_id);
+      if (byWorld) return byWorld;
+    }
+    const byResidential = enabled.find((p) => p.category === 'residential');
+    if (byResidential) return byResidential;
+    return enabled.find((p) => p.id === 'home') ?? null;
+  }, [effectivePlaces, activeWorld?.home_place_id]);
 
   const selectedPlaceFloors: PlaceFloor[] = useMemo(() => {
     if (!selectedPlace) return [];
@@ -1205,7 +1258,27 @@ export function TownMapPage() {
     }
   };
 
-  const digestTitle = effectiveTod === 'night' ? '晚安手账' : '潮汐晨报';
+  const digestTitle =
+    effectiveTod === 'night'
+      ? '晚安手账'
+      : activeWorld && !activeWorld.is_builtin
+        ? `${worldName}晨报`
+        : '潮汐晨报';
+
+  const showCustomWorldBanner =
+    !selectedPlace &&
+    worlds.length === 1 &&
+    Boolean(activeWorld?.is_builtin) &&
+    !customWorldBannerDismissed;
+
+  const handleDismissCustomWorldBanner = () => {
+    setCustomWorldBannerDismissed(true);
+    try {
+      localStorage.setItem(CUSTOM_WORLD_BANNER_DISMISSED_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+  };
   const digestCharacters = useMemo(() => {
     if (digest && digest.characters.length > 0) {
       return digest.characters;
@@ -1265,7 +1338,7 @@ export function TownMapPage() {
               <span data-testid="town-location-pill" className="town-me-tag min-w-0">
                 <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
                 <span className="truncate max-w-[165px] sm:max-w-none">
-                  你在：{currentLoc ? `${currentLoc.placeName} · ${currentLoc.roomName}` : '小镇漫步中'}
+                  你在：{currentLoc ? `${currentLoc.placeName} · ${currentLoc.roomName}` : `${worldShortName}漫步中`}
                 </span>
               </span>
             </div>
@@ -1302,7 +1375,7 @@ export function TownMapPage() {
             </label>
 
             {/* L1 Quick Shortcut to Home Floorplan */}
-            {!selectedPlace && hasHomePlace && (
+            {!selectedPlace && homePlace && (
               <button
                 type="button"
                 data-testid="town-quick-home-btn"
@@ -1310,17 +1383,17 @@ export function TownMapPage() {
                   setAdjustMode(false);
                   setL2ViewMode('floorplan');
                   setL2AdjustMode(false);
-                  navigate('/town/home');
+                  navigate(`/town/${encodeURIComponent(homePlace.id)}`);
                 }}
-                className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer transition-opacity hover:opacity-95 shrink-0 whitespace-nowrap ${FOCUS_RING}`}
+                className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer motion-safe:transition-opacity hover:opacity-95 shrink-0 whitespace-nowrap ${FOCUS_RING}`}
                 style={{
-                  background: 'var(--t-accent)',
-                  border: '1px solid var(--t-accent)',
-                  color: effectiveTod === 'night' ? '#161d26' : '#ffffff',
+                  background: 'var(--t-accent-btn-bg, var(--t-accent))',
+                  border: '1px solid var(--t-accent-btn-bg, var(--t-accent))',
+                  color: 'var(--t-accent-btn-ink, #ffffff)',
                 }}
               >
                 <Home className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>我家平面图</span>
+                <span>{homePlace.id === 'home' ? '我家平面图' : `${homePlace.name}平面图`}</span>
               </button>
             )}
 
@@ -1333,7 +1406,7 @@ export function TownMapPage() {
                   setAdjustMode(false);
                   setL1Mode((m) => (m === 'map' ? 'list' : 'map'));
                 }}
-                className={`town-topbar-pill inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer transition-colors shrink-0 whitespace-nowrap ${FOCUS_RING}`}
+                className={`town-topbar-pill inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer motion-safe:transition-colors shrink-0 whitespace-nowrap ${FOCUS_RING}`}
               >
                 {l1Mode === 'map' ? (
                   <>
@@ -1343,7 +1416,7 @@ export function TownMapPage() {
                 ) : (
                   <>
                     <MapIcon className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>切手绘地图</span>
+                    <span>切地图视图</span>
                   </>
                 )}
               </button>
@@ -1354,10 +1427,22 @@ export function TownMapPage() {
               type="button"
               data-testid="town-space-manage-btn"
               onClick={() => setSpaceDialogOpen(true)}
-              className={`town-topbar-pill inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer transition-colors shrink-0 whitespace-nowrap ${FOCUS_RING}`}
+              className={`town-topbar-pill inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer motion-safe:transition-colors shrink-0 whitespace-nowrap ${FOCUS_RING}`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5" style={{ color: 'var(--t-accent)' }} aria-hidden="true" />
               <span>空间与底图</span>
+            </button>
+
+            {/* World Management Shortcut */}
+            <button
+              type="button"
+              data-testid="map-manage-world-btn"
+              onClick={() => navigate('/settings?tab=world')}
+              title="切换、创建或导入世界观与地图"
+              className={`town-topbar-pill inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer motion-safe:transition-colors shrink-0 whitespace-nowrap ${FOCUS_RING}`}
+            >
+              <Globe className="w-3.5 h-3.5" style={{ color: 'var(--t-accent)' }} aria-hidden="true" />
+              <span>管理世界</span>
             </button>
 
             {/* Three-State Town Background Toolbar (100% intact for Bug #7) */}
@@ -1399,9 +1484,9 @@ export function TownMapPage() {
                     onClick={() => void handleRestorePresetBg()}
                     className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer disabled:opacity-60 transition-opacity hover:opacity-95 shrink-0 whitespace-nowrap ${FOCUS_RING}`}
                     style={{
-                      background: 'var(--t-accent)',
-                      border: '1px solid var(--t-accent)',
-                      color: effectiveTod === 'night' ? '#161d26' : '#ffffff',
+                      background: 'var(--t-accent-btn-bg, var(--t-accent))',
+                      border: '1px solid var(--t-accent-btn-bg, var(--t-accent))',
+                      color: 'var(--t-accent-btn-ink, #ffffff)',
                     }}
                   >
                     {restoringPresetBg ? (
@@ -1437,9 +1522,9 @@ export function TownMapPage() {
                   style={
                     adjustMode
                       ? {
-                          background: 'var(--t-accent)',
-                          border: '1px solid var(--t-accent)',
-                          color: effectiveTod === 'night' ? '#161d26' : '#ffffff',
+                          background: 'var(--t-accent-btn-bg, var(--t-accent))',
+                          border: '1px solid var(--t-accent-btn-bg, var(--t-accent))',
+                          color: 'var(--t-accent-btn-ink, #ffffff)',
                         }
                       : undefined
                   }
@@ -1461,6 +1546,59 @@ export function TownMapPage() {
             </button>
           </div>
         </header>
+
+        {/* 3A Dismissible Custom-World Gentle Onboarding Banner */}
+        {showCustomWorldBanner && (
+          <div
+            data-testid="map-custom-world-banner"
+            role="region"
+            aria-label="自定义世界提示"
+            className="rounded-2xl px-3.5 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+            style={{
+              background: 'var(--t-surface)',
+              border: '1px solid var(--t-line)',
+              boxShadow: 'var(--t-shadow-sm)',
+              color: 'var(--t-ink)',
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span
+                aria-hidden="true"
+                className="inline-flex items-center justify-center w-6 h-6 rounded-lg shrink-0"
+                style={{ background: 'var(--t-accent-soft)', color: 'var(--t-accent)' }}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+              </span>
+              <p className="text-xs leading-relaxed min-w-0">
+                当前为内置示例世界「潮汐小镇」· 想换成贴合自己人设的世界观和地图？
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => navigate('/settings?tab=world&wizard=1')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer motion-safe:transition-opacity hover:opacity-95 whitespace-nowrap ${FOCUS_RING}`}
+                style={{
+                  background: 'var(--t-accent-btn-bg, var(--t-accent))',
+                  color: 'var(--t-accent-btn-ink, #ffffff)',
+                }}
+              >
+                <Globe className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>创建 / 导入我的世界</span>
+              </button>
+              <button
+                type="button"
+                data-testid="map-custom-world-banner-dismiss"
+                aria-label="关闭自定义世界提示"
+                title="不再提示"
+                onClick={handleDismissCustomWorldBanner}
+                className={`town-topbar-pill inline-flex items-center justify-center w-7 h-7 rounded-full cursor-pointer shrink-0 ${FOCUS_RING}`}
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Collapsible Tide Morning Digest / Night Journal Card (L1 Overview) */}
         {!selectedPlace && (
@@ -1574,11 +1712,11 @@ export function TownMapPage() {
                             data-testid="town-digest-upcoming-pill"
                             className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold"
                             style={{
-                              background: item.is_today ? 'var(--t-accent)' : 'var(--t-accent-soft)',
+                              background: item.is_today
+                                ? 'var(--t-accent-btn-bg, var(--t-accent))'
+                                : 'var(--t-accent-soft)',
                               color: item.is_today
-                                ? effectiveTod === 'night'
-                                  ? '#161d26'
-                                  : '#ffffff'
+                                ? 'var(--t-accent-btn-ink, #ffffff)'
                                 : 'var(--t-accent)',
                             }}
                             title={item.note || item.target_date}
@@ -1739,7 +1877,7 @@ export function TownMapPage() {
                       className={`town-topbar-pill inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer transition-colors shrink-0 whitespace-nowrap ${FOCUS_RING}`}
                     >
                       <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>返回小镇总览</span>
+                      <span>返回{worldShortName}总览</span>
                     </button>
                     <ChevronRight className="w-4 h-4 shrink-0" style={{ color: 'var(--t-ink-soft)' }} aria-hidden="true" />
                     <h1 className="text-base sm:text-lg font-bold truncate">{selectedPlace.name}</h1>
@@ -1809,9 +1947,9 @@ export function TownMapPage() {
                             style={
                               l2AdjustMode
                                 ? {
-                                    background: 'var(--t-accent)',
-                                    border: '1px solid var(--t-accent)',
-                                    color: effectiveTod === 'night' ? '#161d26' : '#ffffff',
+                                    background: 'var(--t-accent-btn-bg, var(--t-accent))',
+                                    border: '1px solid var(--t-accent-btn-bg, var(--t-accent))',
+                                    color: 'var(--t-accent-btn-ink, #ffffff)',
                                   }
                                 : undefined
                             }
@@ -1849,9 +1987,9 @@ export function TownMapPage() {
                               }
                               className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer disabled:opacity-60 transition-opacity hover:opacity-95 shrink-0 whitespace-nowrap ${FOCUS_RING}`}
                               style={{
-                                background: 'var(--t-accent)',
-                                border: '1px solid var(--t-accent)',
-                                color: effectiveTod === 'night' ? '#161d26' : '#ffffff',
+                                background: 'var(--t-accent-btn-bg, var(--t-accent))',
+                                border: '1px solid var(--t-accent-btn-bg, var(--t-accent))',
+                                color: 'var(--t-accent-btn-ink, #ffffff)',
                               }}
                             >
                               {restoringThisFloor ? (
@@ -1893,7 +2031,7 @@ export function TownMapPage() {
               ) : (
                 <>
                   <div className="flex items-center gap-2">
-                    <h1 className="text-base sm:text-lg font-bold">潮汐小镇 · 总览地图</h1>
+                    <h1 className="text-base sm:text-lg font-bold">{worldName} · 总览地图</h1>
                   </div>
                   <p className="text-xs" style={{ color: 'var(--t-ink-soft)' }}>
                     点任意地点进入内部房间，随时间自动切换清晨/午后/黄昏/深夜天色
@@ -1920,15 +2058,18 @@ export function TownMapPage() {
               style={{ background: 'var(--t-paper)', border: '1px solid var(--t-line)' }}
             >
               <p className="text-sm" style={{ color: 'var(--t-ink-soft)' }}>
-                没有找到编号为 “{placeId}” 的小镇地点。
+                没有找到编号为 “{placeId}” 的{worldShortName}地点。
               </p>
               <button
                 type="button"
                 onClick={() => navigate('/town')}
                 className={`px-4 py-2 rounded-full text-xs font-semibold cursor-pointer ${FOCUS_RING}`}
-                style={{ background: 'var(--t-accent)', color: '#ffffff' }}
+                style={{
+                  background: 'var(--t-accent-btn-bg, var(--t-accent))',
+                  color: 'var(--t-accent-btn-ink, #ffffff)',
+                }}
               >
-                返回小镇总览
+                返回{worldShortName}总览
               </button>
             </div>
           ) : selectedPlace ? (
@@ -1959,6 +2100,7 @@ export function TownMapPage() {
                 userRoomId={effectiveUserRoomId}
                 tod={effectiveTod}
                 movingRoomId={movingRoomId}
+                homePlaceId={activeWorld?.home_place_id}
                 onEnterRoom={(room, mention) => void handleEnterRoom(room, mention)}
                 onMoveOnly={(room) => void handleMoveOnly(room)}
               />
@@ -1970,6 +2112,7 @@ export function TownMapPage() {
               userRoomId={effectiveUserRoomId}
               userPlaceId={currentLoc?.placeId ?? null}
               userRoomName={currentLoc?.roomName ?? null}
+              world={activeWorld}
               bgImageUrl={mapConfig.bg_image_url}
               bgNightImageUrl={mapConfig.bg_night_image_url}
               adjustMode={adjustMode}
@@ -2052,7 +2195,7 @@ export function TownMapPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1 font-semibold">
                   <Users className="w-3.5 h-3.5" style={{ color: 'var(--t-accent)' }} aria-hidden="true" />
-                  此刻小镇里：
+                  此刻{worldShortName}里：
                 </span>
                 {enabledChars.map((ch) => (
                   <button
@@ -2065,20 +2208,22 @@ export function TownMapPage() {
                         navigate(`/town/${encodeURIComponent(ch.place_id)}`);
                       }
                     }}
-                    className={`town-char-pill hover:border-[var(--t-accent)] transition-colors cursor-pointer ${FOCUS_RING}`}
+                    className={`town-char-pill hover:border-[var(--t-accent)] motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
                     style={{ color: 'var(--t-ink)' }}
                   >
                     <StorybookAvatar char={ch} size={22} moodWhisper={ch.mood_whisper} />
                     <span className="font-semibold">{ch.name}</span>
                     <span style={{ color: 'var(--t-ink-soft)' }}>
-                      · {ch.place_name || '小镇'}
+                      · {ch.place_name || worldName}
                       {ch.room_name ? ` ${ch.room_name}` : ''}
                     </span>
                   </button>
                 ))}
               </div>
               <span className="text-[11px] hidden lg:inline">
-                手绘俯视小镇 · 四档天色与深夜窗灯 · 主角的家真实户型
+                {activeWorld && !activeWorld.is_builtin
+                  ? activeWorld.subtitle || `${worldName} · 主题地图与四档天色`
+                  : '手绘俯视小镇 · 四档天色与深夜窗灯 · 主角的家真实户型'}
               </span>
             </div>
           )}
@@ -2147,7 +2292,7 @@ export function TownMapPage() {
               <section className="rounded-2xl bg-white border border-[#E8E0D5] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="text-sm font-bold text-[#2C2520]">小镇昼 / 夜全景底图</h2>
+                    <h2 className="text-sm font-bold text-[#2C2520]">{worldShortName}昼 / 夜全景底图</h2>
                     <p className="text-[11px] text-[#6E6259]">
                       当前模式：{bgMode === 'preset' ? '手绘水彩预设' : bgMode === 'custom' ? '自定义全景图' : '扁平矢量'}
                     </p>
@@ -2251,7 +2396,7 @@ export function TownMapPage() {
                     onSubmit={(e) => void handleCreatePlace(e)}
                     className="rounded-2xl bg-[#FFF9F5] border border-[#EBC5B3] p-4 space-y-3"
                   >
-                    <div className="text-xs font-bold text-[#B35B3D]">新建小镇场所</div>
+                    <div className="text-xs font-bold text-[#B35B3D]">新建{worldShortName}场所</div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div className="space-y-1">
                         <label htmlFor="new-place-name" className="block text-[11px] font-semibold text-[#534A43]">
@@ -2281,17 +2426,14 @@ export function TownMapPage() {
                           id="new-place-cat"
                           name="place_category"
                           value={newPlaceCategory}
-                          onChange={(e) =>
-                            setNewPlaceCategory(
-                              e.target.value as 'residential' | 'commercial' | 'outdoor' | 'public',
-                            )
-                          }
+                          onChange={(e) => setNewPlaceCategory(e.target.value)}
                           className={`w-full px-3 py-2 rounded-xl bg-white border border-[#E6DDD0] text-xs text-[#2C2520] ${MODAL_FOCUS_RING}`}
                         >
-                          <option value="public">公共空间</option>
-                          <option value="commercial">商铺 / 咖啡馆</option>
-                          <option value="outdoor">户外公园</option>
-                          <option value="residential">居住空间</option>
+                          {PLACE_CATEGORY_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
                         </select>
                       </div>
                     </div>
@@ -2375,7 +2517,7 @@ export function TownMapPage() {
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 <h3 className="text-sm font-bold text-[#2C2520]">{place.name}</h3>
                                 <span className="px-2 py-0.5 rounded-full bg-white border border-[#E6DDD0] text-[10px] font-medium text-[#6E6259]">
-                                  {PLACE_CATEGORY_LABELS[place.category] ?? place.category}
+                                  {getPlaceCategoryLabel(place.category)}
                                 </span>
                                 <span className="text-[11px] text-[#8C7F74] tabular-nums">
                                   {placeFloors.length} 层 · {place.rooms.length} 间

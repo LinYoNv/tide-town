@@ -455,12 +455,14 @@ function MobileMoreDrawer({
   open,
   pathname,
   availableUpdate,
+  memoirLabel,
   onClose,
 }: {
   id: string;
   open: boolean;
   pathname: string;
   availableUpdate: AvailableUpdateNotice | null;
+  memoirLabel: string;
   onClose: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -562,6 +564,7 @@ function MobileMoreDrawer({
               const active = item.match(pathname);
               const showUpdateDot = item.badgeKey === 'update' && availableUpdate !== null;
               const descText = showUpdateDot ? availableUpdate.navLabel : item.description;
+              const itemLabel = item.to === '/memoir' ? memoirLabel : item.label;
               return (
                 <li key={item.to}>
                   <NavLink
@@ -569,10 +572,10 @@ function MobileMoreDrawer({
                     data-testid={item.testId}
                     aria-current={active ? 'page' : undefined}
                     aria-label={
-                      showUpdateDot ? `${item.label}，${availableUpdate.navLabel}` : undefined
+                      showUpdateDot ? `${itemLabel}，${availableUpdate.navLabel}` : undefined
                     }
                     onClick={onClose}
-                    className={`flex items-start gap-3 p-3.5 rounded-2xl border transition-colors ${FOCUS_RING} ${
+                    className={`flex items-start gap-3 p-3.5 rounded-2xl border motion-safe:transition-colors ${FOCUS_RING} ${
                       active
                         ? 'bg-[#FCEEE8] border-[#E8BBAE] text-[#B35B3D]'
                         : 'bg-white border-[#EFE8DC] text-[#2C2520] hover:bg-[#FAF7F2]'
@@ -590,7 +593,7 @@ function MobileMoreDrawer({
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="flex items-center gap-1.5 text-[13px] font-semibold leading-snug">
-                        <span className="truncate">{item.label}</span>
+                        <span className="truncate">{itemLabel}</span>
                         {showUpdateDot && (
                           <span
                             data-testid="nav-update-dot"
@@ -682,6 +685,27 @@ export function Layout({ children }: { children: ReactNode }) {
     };
   }, [authStatus]);
 
+  const activeWorld = useAppStore((s) => s.activeWorld);
+  const worldName = activeWorld?.name || '潮汐小镇';
+  const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
+  const worldBadgeChar = activeWorld?.badge_char?.trim() || Array.from(worldName)[0] || '潮';
+  const worldSubtitle = activeWorld?.subtitle?.trim()
+    ? `Tide Town · ${activeWorld.subtitle.trim()}`
+    : 'Tide Town · 温暖透明的陪伴空间';
+  const mapNavLabel = activeWorld && !activeWorld.is_builtin ? `${worldName}地图` : '小镇地图';
+  const mapShortLabel = activeWorld && !activeWorld.is_builtin ? '地图' : '小镇';
+  const memoirNavLabel = activeWorld && !activeWorld.is_builtin ? `${worldName}回忆录` : '潮汐回忆录';
+
+  const resolveNavLabel = (item: NavItem) => {
+    if (item.to === '/') return mapNavLabel;
+    if (item.to === '/memoir') return memoirNavLabel;
+    return item.label;
+  };
+  const resolveNavShortLabel = (item: NavItem) => {
+    if (item.to === '/') return mapShortLabel;
+    return item.shortLabel;
+  };
+
   const currentLoc = findRoomMeta(places, userRoomId);
   const isChatScreen =
     location.pathname.startsWith('/room/') ||
@@ -724,24 +748,24 @@ export function Layout({ children }: { children: ReactNode }) {
 
       {/* Desktop Left Sidebar (>=1024px landscape only; 10 full direct routes) */}
       <aside className="app-desktop-sidebar shrink-0 bg-white border-r border-[#E8E0D5] sticky top-0 h-[100dvh] self-start">
-        <div className="px-5 pt-6 pb-4 border-b border-[#F2ECE3]">
+        <div className="world-divider px-5 pt-6 pb-4 border-b border-[#F2ECE3]">
           <button
             type="button"
             onClick={() => navigate('/')}
-            className={`flex items-center gap-3 text-left group cursor-pointer rounded-xl ${FOCUS_RING}`}
+            className={`flex items-center gap-3 text-left group cursor-pointer rounded-xl max-w-full ${FOCUS_RING}`}
           >
             <div
               aria-hidden="true"
-              className="w-9 h-9 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] flex items-center justify-center text-[#C86D4E] font-semibold text-sm"
+              className="world-brand-badge w-9 h-9 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] flex items-center justify-center text-[#C86D4E] font-semibold text-sm shrink-0"
             >
-              潮
+              {worldBadgeChar}
             </div>
             <div className="min-w-0">
-              <div className="font-semibold text-[15px] text-[#2C2520] leading-tight group-hover:text-[#C86D4E] transition-colors">
-                潮汐小镇
+              <div className="world-brand-title font-semibold text-[15px] text-[#2C2520] leading-tight truncate group-hover:text-[#C86D4E] motion-safe:transition-colors">
+                {worldName}
               </div>
-              <div className="text-[11px] text-[#9C8F84] mt-0.5 truncate">
-                Tide Town · 温暖透明的陪伴空间
+              <div className="world-brand-subtitle text-[11px] text-[#9C8F84] mt-0.5 truncate">
+                {worldSubtitle}
               </div>
             </div>
           </button>
@@ -752,6 +776,7 @@ export function Layout({ children }: { children: ReactNode }) {
             {DESKTOP_NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = item.match(location.pathname);
+              const displayLabel = resolveNavLabel(item);
               const badgeCount = getBadgeCount(item.badgeKey);
               const showUpdateDot = item.badgeKey === 'update' && availableUpdate !== null;
               const badgeAriaLabel =
@@ -766,8 +791,8 @@ export function Layout({ children }: { children: ReactNode }) {
                     to={item.to}
                     data-testid={item.testId}
                     aria-current={active ? 'page' : undefined}
-                    aria-label={badgeAriaLabel ? `${item.label}，${badgeAriaLabel}` : undefined}
-                    className={`tide-nav-link flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${FOCUS_RING} ${
+                    aria-label={badgeAriaLabel ? `${displayLabel}，${badgeAriaLabel}` : undefined}
+                    className={`tide-nav-link flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium motion-safe:transition-colors ${FOCUS_RING} ${
                       active
                         ? 'bg-[#FCEEE8] text-[#B35B3D]'
                         : 'text-[#6E6259] hover:bg-[#FAF7F2] hover:text-[#2C2520]'
@@ -778,7 +803,7 @@ export function Layout({ children }: { children: ReactNode }) {
                       strokeWidth={active ? 2.1 : 1.8}
                       aria-hidden="true"
                     />
-                    <span className="truncate flex-1">{item.label}</span>
+                    <span className="truncate flex-1">{displayLabel}</span>
                     {badgeCount > 0 && (
                       <span
                         data-testid={`${item.testId}-badge`}
@@ -805,17 +830,17 @@ export function Layout({ children }: { children: ReactNode }) {
           </ul>
         </nav>
 
-        <div className="p-3 border-t border-[#F2ECE3] space-y-2">
-          <div className="px-3 py-2.5 rounded-xl bg-[#FAF7F2] border border-[#EFE8DC]">
+        <div className="world-divider p-3 border-t border-[#F2ECE3] space-y-2">
+          <div className="world-loc-card px-3 py-2.5 rounded-xl bg-[#FAF7F2] border border-[#EFE8DC]">
             <div className="flex items-center gap-1.5 text-[11px] text-[#9C8F84]">
               <MapPin className="w-3.5 h-3.5 text-[#5E836D] shrink-0" aria-hidden="true" />
               <span>当前所在</span>
             </div>
             <div
               data-testid="sidebar-current-location"
-              className="text-xs font-medium text-[#2C2520] mt-1 truncate"
+              className="world-loc-value text-xs font-medium text-[#2C2520] mt-1 truncate"
             >
-              {currentLoc ? `${currentLoc.place.name} · ${currentLoc.room.name}` : '小镇漫步中'}
+              {currentLoc ? `${currentLoc.place.name} · ${currentLoc.room.name}` : `${worldShortName}漫步中`}
             </div>
           </div>
 
@@ -845,22 +870,22 @@ export function Layout({ children }: { children: ReactNode }) {
             <button
               type="button"
               onClick={() => navigate('/')}
-              className={`flex items-center gap-2 shrink-0 text-left cursor-pointer group rounded-lg ${FOCUS_RING}`}
+              className={`flex items-center gap-2 shrink-0 text-left cursor-pointer group rounded-lg max-w-[52%] ${FOCUS_RING}`}
             >
               <div
                 aria-hidden="true"
-                className="w-7 h-7 rounded-lg bg-[#FCEEE8] border border-[#F3D8CC] text-[#C86D4E] flex items-center justify-center text-xs font-semibold shrink-0"
+                className="world-brand-badge w-7 h-7 rounded-lg bg-[#FCEEE8] border border-[#F3D8CC] text-[#C86D4E] flex items-center justify-center text-xs font-semibold shrink-0"
               >
-                潮
+                {worldBadgeChar}
               </div>
-              <span className="text-sm font-semibold text-[#2C2520] whitespace-nowrap leading-tight group-hover:text-[#C86D4E] transition-colors">
-                潮汐小镇
+              <span className="world-brand-title text-sm font-semibold text-[#2C2520] truncate leading-tight group-hover:text-[#C86D4E] motion-safe:transition-colors">
+                {worldName}
               </span>
             </button>
-            <div className="inline-flex items-center gap-1 min-w-0 px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EFE8DC] text-[11px] text-[#6E6259]">
+            <div className="world-loc-card inline-flex items-center gap-1 min-w-0 px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EFE8DC] text-[11px] text-[#6E6259]">
               <MapPin className="w-3 h-3 text-[#5E836D] shrink-0" aria-hidden="true" />
               <span className="truncate">
-                {currentLoc ? `${currentLoc.place.name} · ${currentLoc.room.name}` : '小镇漫步中'}
+                {currentLoc ? `${currentLoc.place.name} · ${currentLoc.room.name}` : `${worldShortName}漫步中`}
               </span>
             </div>
           </div>
@@ -905,6 +930,7 @@ export function Layout({ children }: { children: ReactNode }) {
             {MOBILE_PRIMARY_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = item.match(location.pathname);
+              const shortLabel = resolveNavShortLabel(item);
               const badgeCount = getBadgeCount(item.badgeKey);
               const badgeAriaLabel =
                 badgeCount > 0 ? formatBadgeAriaLabel(item.badgeKey, badgeCount) : undefined;
@@ -914,13 +940,13 @@ export function Layout({ children }: { children: ReactNode }) {
                     to={item.to}
                     data-testid={`${item.testId}-mobile`}
                     aria-current={active ? 'page' : undefined}
-                    aria-label={badgeAriaLabel ? `${item.shortLabel}，${badgeAriaLabel}` : undefined}
-                    className={`tide-mobile-nav-link w-full h-full flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#B35B3D] ${
+                    aria-label={badgeAriaLabel ? `${shortLabel}，${badgeAriaLabel}` : undefined}
+                    className={`tide-mobile-nav-link w-full h-full flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium whitespace-nowrap motion-safe:transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#B35B3D] ${
                       active ? 'text-[#C86D4E]' : 'text-[#8C7F74] hover:text-[#2C2520]'
                     }`}
                   >
                     <span
-                      className={`relative flex items-center justify-center w-9 h-6 rounded-full transition-colors ${
+                      className={`world-mobile-nav-pill relative flex items-center justify-center w-9 h-6 rounded-full motion-safe:transition-colors ${
                         active ? 'bg-[#FCEEE8]' : ''
                       }`}
                     >
@@ -940,7 +966,7 @@ export function Layout({ children }: { children: ReactNode }) {
                       )}
                     </span>
                     <span className="truncate max-w-full text-[11px] leading-none whitespace-nowrap">
-                      {item.shortLabel}
+                      {shortLabel}
                     </span>
                   </NavLink>
                 </li>
@@ -966,7 +992,7 @@ export function Layout({ children }: { children: ReactNode }) {
                 }`}
               >
                 <span
-                  className={`relative flex items-center justify-center w-9 h-6 rounded-full transition-colors ${
+                  className={`world-mobile-nav-pill relative flex items-center justify-center w-9 h-6 rounded-full motion-safe:transition-colors ${
                     isMoreActive || moreOpen ? 'bg-[#FCEEE8]' : ''
                   }`}
                 >
@@ -997,6 +1023,7 @@ export function Layout({ children }: { children: ReactNode }) {
         open={moreOpen}
         pathname={location.pathname}
         availableUpdate={availableUpdate}
+        memoirLabel={memoirNavLabel}
         onClose={() => setMoreOpen(false)}
       />
 

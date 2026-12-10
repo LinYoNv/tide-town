@@ -1407,6 +1407,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const characters = useAppStore((s) => s.characters);
   const userRoomId = useAppStore((s) => s.userRoomId);
   const systemConfig = useAppStore((s) => s.systemConfig);
+  const activeWorld = useAppStore((s) => s.activeWorld);
+  const worldName = activeWorld?.name || '潮汐小镇';
+  const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
   const movedNotice = useAppStore((s) => s.movedNotice);
   const transitsByChar = useAppStore((s) => s.transitsByChar);
   const moveUserToRoom = useAppStore((s) => s.moveUserToRoom);
@@ -5130,7 +5133,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         ? `${roomMeta.place.name} · ${roomMeta.room.name}`
         : `房间 (${roomId ?? ''})`
       : isGroup
-        ? '手机 · 小镇群聊'
+        ? `手机 · ${worldShortName}群聊`
         : `手机 · ${dmChar?.name ?? target ?? '私聊'}`;
 
   const userDisplayName = systemConfig?.user_persona?.name || '我';
@@ -5219,7 +5222,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
               {mode === 'phone' && !isGroup && dmChar && (() => {
                 const dmSleep = getSleepBadgeMeta(dmChar.sleep_state);
-                const dmLoc = `${dmChar.place_name || '小镇'}${dmChar.room_name ? ` · ${dmChar.room_name}` : ''}`;
+                const dmLoc = `${dmChar.place_name || worldName}${dmChar.room_name ? ` · ${dmChar.room_name}` : ''}`;
                 const dmMood = dmChar.mood_whisper?.trim() || '';
                 return (
                   <div
@@ -5665,7 +5668,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       {/* 2A Non-blocking character moved / walking notice */}
       {followBannerActive && movedNotice && (() => {
           const targetMeta = findRoomMeta(places, movedNotice.to_room_id);
-          const toPlaceLabel = movedNotice.to_place_name || targetMeta?.place.name || '小镇';
+          const toPlaceLabel = movedNotice.to_place_name || targetMeta?.place.name || worldName;
           const toRoomLabel = movedNotice.to_room_name || targetMeta?.room.name || movedNotice.to_room_id;
           const targetLabel = `${toPlaceLabel} · ${toRoomLabel}`;
           const walkSec = followNoticeIsWalking
@@ -5842,7 +5845,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               onClick={() => navigate('/town')}
               className="px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-[#6E6259] cursor-pointer"
             >
-              回小镇地图
+              回{worldShortName}地图
             </button>
           </div>
         </div>
@@ -5914,7 +5917,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                     <div className="absolute top-3 inset-x-3 sm:inset-x-4 flex flex-wrap items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FFFDFA]/88 backdrop-blur-xs border border-[#E8E0D5]/80 text-[11px] font-semibold text-[#534A43] shadow-xs">
                         <MapPin className="w-3 h-3 text-[#5E836D] shrink-0" />
-                        <span>{roomMeta?.place.name || '潮汐小镇'}</span>
+                        <span>{roomMeta?.place.name || worldName}</span>
                       </span>
 
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -6123,7 +6126,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                             房间里现在很安静，暂时没人在这儿
                           </p>
                           <p className="text-xs text-[#8C7F74] leading-relaxed">
-                            看看小镇里的大家此刻分别在哪个房间，点一下就能直接走过去找她。
+                            看看{worldShortName}里的大家此刻分别在哪个房间，点一下就能直接走过去找她。
                           </p>
                         </div>
 
@@ -6133,7 +6136,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                               const sleepMeta = getSleepBadgeMeta(ch.sleep_state);
                               const charRoomMeta = findRoomMeta(places, ch.room_id);
                               const locPlace =
-                                ch.place_name || charRoomMeta?.place.name || '潮汐小镇';
+                                ch.place_name || charRoomMeta?.place.name || worldName;
                               const locRoom =
                                 ch.room_name || charRoomMeta?.room.name || ch.room_id || '未知房间';
                               const isMoving = movingToCharId === ch.id;
@@ -6201,7 +6204,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                             onClick={() => navigate('/town')}
                             className="px-3.5 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#F2EBE0] border border-[#E8E0D5] text-[#6E6259] text-xs font-medium transition-colors cursor-pointer"
                           >
-                            回小镇地图
+                            回{worldShortName}地图
                           </button>
                         </div>
                       </div>
