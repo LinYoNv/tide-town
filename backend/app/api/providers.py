@@ -5,7 +5,7 @@ import logging
 import secrets as py_secrets
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends
 from pydantic import BaseModel, Field, field_validator
 
 from app.auth.deps import get_container, require_auth
@@ -377,6 +377,12 @@ class ModelRouteItemUpdate(BaseModel):
 
 class ModelRoutesBatchUpdate(BaseModel):
     routes: list[ModelRouteItemUpdate] = Field(..., min_length=1)
+
+
+class ModelRouteTestRequest(BaseModel):
+    provider_id: str | None = None
+    provider_key_id: str | None = None
+    model_id: str | None = None
 
 
 def _validate_and_normalize_route_items(
@@ -1253,3 +1259,47 @@ async def apply_utility_default(
         "applied_purposes": list(UTILITY_TEXT_PURPOSES),
         "routes": await _fetch_ordered_routes(container),
     }
+
+
+@router.post("/model-routes/{purpose}/test")
+async def test_model_route(
+    purpose: str,
+    payload: ModelRouteTestRequest | None = Body(default=None),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    if purpose not in ("embedding", "rerank"):
+        raise AppError(
+            "ERR_INVALID_PAYLOAD",
+            f"模型路由连通测试仅支持 embedding 与 rerank，不支持 '{purpose}'",
+            status_code=400,
+            detail={"purpose": purpose, "allowed": ["embedding", "rerank"]},
+        )
+
+    emb_client = getattr(container.memory_retriever, "embedding_client", None)
+    if emb_client is None:
+        from app.memory.retriever import EmbeddingClient
+
+        emb_client = EmbeddingClient(
+            db=container.db,
+            settings=container.settings,
+            llm_client=container.llm_client,
+            secrets=container.secrets,
+            wire_inspector=container.wire_inspector,
+        )
+
+    req = payload or ModelRouteTestRequest()
+    provider_id = _normalize_optional_str(req.provider_id)
+    provider_key_id = _normalize_optional_str(req.provider_key_id)
+    model_id = _normalize_optional_str(req.model_id)
+
+    if purpose == "embedding":
+        return await emb_client.test_embedding(
+            provider_id=provider_id,
+            provider_key_id=provider_key_id,
+            model_id=model_id,
+        )
+    return await emb_client.test_rerank(
+        provider_id=provider_id,
+        provider_key_id=provider_key_id,
+        model_id=model_id,
+    )

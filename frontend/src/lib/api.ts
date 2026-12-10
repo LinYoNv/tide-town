@@ -53,6 +53,8 @@ import type {
   MessageBookmarkItem,
   MessageReplyTo,
   ModelRoute,
+  ModelRouteTestPayload,
+  ModelRouteTestResult,
   MultiCharReplyMode,
   PhoneChannelSummary,
   PhoneReadResponse,
@@ -3539,6 +3541,64 @@ export const api = {
         .map((item) => normalizeModelRoute(item));
     }
     return api.getModelRoutes();
+  },
+
+  testModelRoute: async (
+    purpose: 'embedding' | 'rerank',
+    payload?: ModelRouteTestPayload,
+  ): Promise<ModelRouteTestResult> => {
+    const body: ModelRouteTestPayload = {};
+    if (payload?.provider_id !== undefined) {
+      body.provider_id =
+        typeof payload.provider_id === 'string' && payload.provider_id.trim()
+          ? payload.provider_id.trim()
+          : null;
+    }
+    if (payload?.provider_key_id !== undefined) {
+      body.provider_key_id =
+        typeof payload.provider_key_id === 'string' && payload.provider_key_id.trim()
+          ? payload.provider_key_id.trim()
+          : null;
+    }
+    if (payload?.model_id !== undefined) {
+      body.model_id =
+        typeof payload.model_id === 'string' && payload.model_id.trim()
+          ? payload.model_id.trim()
+          : null;
+    }
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/model-routes/${encodeURIComponent(purpose)}/test`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    );
+    const obj = raw && typeof raw === 'object' ? raw : {};
+    const resolvedPurpose: 'embedding' | 'rerank' =
+      obj.purpose === 'rerank' ? 'rerank' : obj.purpose === 'embedding' ? 'embedding' : purpose;
+    const errRaw = obj.error;
+    const errorText =
+      typeof errRaw === 'string'
+        ? errRaw.trim() || null
+        : errRaw &&
+            typeof errRaw === 'object' &&
+            typeof (errRaw as { message?: unknown }).message === 'string'
+          ? (errRaw as { message: string }).message.trim() || null
+          : null;
+    return {
+      ok: Boolean(obj.ok),
+      purpose: resolvedPurpose,
+      provider_id: asOptionalNullableString(obj.provider_id) ?? null,
+      model_id: asOptionalNullableString(obj.model_id) ?? null,
+      endpoint_url: asOptionalNullableString(obj.endpoint_url) ?? null,
+      dimensions: asOptionalNumber(obj.dimensions) ?? null,
+      top_score: asOptionalNumber(obj.top_score) ?? null,
+      scored_count: asOptionalNumber(obj.scored_count) ?? null,
+      latency_ms: asOptionalNumber(obj.latency_ms) ?? null,
+      status_code: asOptionalNumber(obj.status_code) ?? null,
+      message: asOptionalNullableString(obj.message) ?? null,
+      error: errorText,
+    };
   },
 
   // Characters

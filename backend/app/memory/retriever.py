@@ -26,6 +26,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Sequence
+from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -43,6 +44,7 @@ from app.memory.lifecycle import (
 )
 from app.memory.turn_router import TurnRouteDecision, route_turn
 from app.prompt.templates import escape_angle_brackets
+from app.tts.fish_audio import normalize_proxy_url, redact_proxy_url
 
 logger = logging.getLogger(__name__)
 
@@ -587,12 +589,153 @@ class VectorStore:
 # ---------------------------------------------------------------------------
 
 
+def _extract_row_optional_str(row: Any, key: str) -> str:
+    """Safely read an optional string column from a sqlite3/aiosqlite Row or dict."""
+    if row is None:
+        return ""
+    if isinstance(row, dict):
+        raw = row.get(key)
+    else:
+        try:
+            keys = row.keys() if hasattr(row, "keys") else ()
+            raw = row[key] if key in keys else None
+        except (KeyError, IndexError, TypeError):
+            raw = None
+    return str(raw).strip() if raw is not None else ""
+
+
+def _normalize_optional_proxy_url(raw: str | None) -> str:
+    """Normalize optional proxy URL using shared TTS/ImageGen rules; invalid values degrade to direct."""
+    if raw is None:
+        return ""
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return ""
+    try:
+        return normalize_proxy_url(cleaned)
+    except ValueError as exc:
+        logger.warning(
+            "Invalid Embedding/Rerank proxy_url (%s): %s; falling back to direct connection",
+            redact_proxy_url(cleaned),
+            exc,
+        )
+        return ""
+
+
+def _join_endpoint_url(base_url: str, suffix: str) -> str:
+    """Append an API path suffix to `base_url` without corrupting any query string."""
+    cleaned = str(base_url or "").strip()
+    if "?" not in cleaned and "#" not in cleaned:
+        return f"{cleaned.rstrip('/')}{suffix}"
+    parts = urlsplit(cleaned)
+    joined_path = f"{parts.path.rstrip('/')}{suffix}"
+    return urlunsplit((parts.scheme, parts.netloc, joined_path, parts.query, parts.fragment))
+
+
+def _sanitize_error_text(raw: str, limit: int = 240) -> str:
+    """Redact URL query secrets and embedded proxy credentials from diagnostic error text."""
+    redacted = redact_url_secrets(str(raw or ""))
+    redacted = re.sub(r"://[^/\s@]+@", "://***@", redacted)
+    return redacted.strip()[:limit]
+
+
+def _extract_upstream_error_detail(resp: httpx.Response, limit: int = 240) -> str:
+    """Extract a concise human-readable error snippet from an upstream HTTP response."""
+    try:
+        data = resp.json()
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        err_obj = data.get("error")
+        if isinstance(err_obj, dict):
+            msg = err_obj.get("message") or err_obj.get("detail") or err_obj.get("status")
+            if msg:
+                return str(msg).strip()[:limit]
+        elif isinstance(err_obj, str) and err_obj.strip():
+            return err_obj.strip()[:limit]
+        for key in ("message", "detail"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:limit]
+    text = (resp.text or "").strip()
+    return text[:limit] if text else ""
+
+
+def _parse_embedding_vectors(
+    payload: Any,
+    *,
+    expected_count: int,
+) -> tuple[list[np.ndarray] | None, int | None, str | None]:
+    """Parse & L2-normalize vectors from OpenAI `/embeddings` or Gemini `:batchEmbedContents`."""
+    raw_vecs: list[Any] = []
+    if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+        ordered = sorted(
+            enumerate(payload["data"]),
+            key=lambda pair: int(pair[1].get("index", pair[0])) if isinstance(pair[1], dict) else pair[0],
+        )
+        for _, item in ordered:
+            if isinstance(item, dict) and isinstance(item.get("embedding"), list):
+                raw_vecs.append(item["embedding"])
+    elif isinstance(payload, dict) and isinstance(payload.get("embeddings"), list):
+        for item in payload["embeddings"]:
+            if isinstance(item, dict) and isinstance(item.get("values"), list):
+                raw_vecs.append(item["values"])
+
+    if len(raw_vecs) != expected_count:
+        return (
+            None,
+            None,
+            f"返回向量条数不匹配（期望 {expected_count}，实际 {len(raw_vecs)}）",
+        )
+
+    vectors: list[np.ndarray] = []
+    dim_ref: int | None = None
+    for raw in raw_vecs:
+        vec = normalize_vector(raw)
+        if vec is None:
+            return None, None, "返回包含无效或全零向量"
+        if dim_ref is None:
+            dim_ref = int(vec.shape[0])
+        elif int(vec.shape[0]) != dim_ref:
+            return None, None, "返回向量维度不一致"
+        vectors.append(vec)
+    return vectors, dim_ref, None
+
+
+def _parse_rerank_scores(payload: Any, *, doc_count: int) -> dict[int, float] | None:
+    """Parse `/rerank` response (`results` or `data`) into `{doc_index: clamped_score}`."""
+    items = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return None
+
+    scores: dict[int, float] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("index")
+        raw_score = item.get("relevance_score", item.get("score"))
+        if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < doc_count and raw_score is not None:
+            try:
+                val = float(raw_score)
+                if np.isfinite(val):
+                    scores[idx] = max(0.0, min(1.0, val))
+            except (TypeError, ValueError):
+                continue
+    return scores or None
+
+
 class EmbeddingClient:
     """Explicit-route HTTP client for `/embeddings` and optional `/rerank`.
 
     Never falls back to chat `utility_default`, never raises into recall: any
     missing config, timeout, HTTP 503, or invalid payload logs a warning and returns None.
     """
+
+    _EMBEDDING_TEST_TEXT = "tide town embedding connectivity check"
+    _RERANK_TEST_QUERY = "咖啡馆下午茶"
+    _RERANK_TEST_DOCS = ("街角咖啡馆的拿铁与黄油吐司", "深夜雨声与书架")
 
     def __init__(
         self,
@@ -611,40 +754,89 @@ class EmbeddingClient:
         self.wire_inspector = wire_inspector or getattr(llm_client, "wire_inspector", None)
         self._http_client = http_client or getattr(llm_client, "_http_client", None)
 
-    async def _resolve_exact_route(
-        self, purpose: str
-    ) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
-        """Resolve an explicit `embedding` or `rerank` route (never falls back to chat models)."""
+    async def _resolve_provider_for_purpose_detailed(
+        self,
+        purpose: str,
+        *,
+        provider_id: str | None = None,
+        provider_key_id: str | None = None,
+        model_id: str | None = None,
+    ) -> tuple[tuple[dict[str, Any], str, dict[str, Any]] | None, str | None, dict[str, Any]]:
+        """Resolve provider credentials & params for `purpose`, with optional draft overrides.
+
+        Returns `(resolved_tuple_or_none, error_reason_or_none, meta_dict)`.
+        """
+        override_pid = str(provider_id).strip() if provider_id is not None and str(provider_id).strip() else None
+        override_pkid = (
+            str(provider_key_id).strip()
+            if provider_key_id is not None and str(provider_key_id).strip()
+            else None
+        )
+        override_mid = str(model_id).strip() if model_id is not None and str(model_id).strip() else None
+        has_override = any(v is not None for v in (override_pid, override_pkid, override_mid))
+
         route_row = await self.db.fetchone(
             "SELECT provider_id, provider_key_id, model_id, params_json FROM model_routes WHERE purpose = ?",
             (purpose,),
         )
-        if route_row is None:
-            return None
-        provider_id = route_row["provider_id"]
-        provider_key_id = route_row["provider_key_id"]
-        model_id = route_row["model_id"]
-        if not provider_id or not model_id:
-            return None
-
-        prov_row = await self.db.fetchone(
-            "SELECT * FROM providers WHERE id = ? AND enabled = 1",
-            (provider_id,),
+        saved_pid = (
+            str(route_row["provider_id"]).strip()
+            if route_row is not None and route_row["provider_id"]
+            else None
         )
+        saved_pkid = (
+            str(route_row["provider_key_id"]).strip()
+            if route_row is not None and route_row["provider_key_id"]
+            else None
+        )
+        saved_mid = (
+            str(route_row["model_id"]).strip()
+            if route_row is not None and route_row["model_id"]
+            else None
+        )
+        route_params = _parse_json_dict(route_row["params_json"]) if route_row is not None else {}
+
+        if not has_override:
+            eff_pid, eff_pkid, eff_mid = saved_pid, saved_pkid, saved_mid
+        else:
+            eff_pid = override_pid if override_pid is not None else saved_pid
+            if override_pid is not None and override_pid != saved_pid:
+                eff_pkid = override_pkid
+                eff_mid = override_mid
+            else:
+                eff_pkid = (
+                    override_pkid
+                    if (override_pid is not None or override_pkid is not None)
+                    else saved_pkid
+                )
+                eff_mid = override_mid if override_mid is not None else saved_mid
+
+        meta = {"provider_id": eff_pid, "model_id": eff_mid}
+        purpose_label = "向量嵌入" if purpose == "embedding" else "记忆重排" if purpose == "rerank" else purpose
+        if not eff_pid or not eff_mid:
+            return None, f"尚未配置{purpose_label}模型路由，请先选择供应商与模型", meta
+
+        prov_row = await self.db.fetchone("SELECT * FROM providers WHERE id = ?", (eff_pid,))
         if prov_row is None:
-            return None
+            return None, f"供应商 '{eff_pid}' 不存在", meta
+        if not prov_row["enabled"]:
+            return None, f"供应商 '{prov_row['name']}' 已禁用，请先启用后再试", meta
 
         resolved_key = await resolve_provider_key(
             self.db,
             self.secrets,
             prov_row,
             purpose=purpose,
-            model_id=str(model_id),
-            requested_key_id=provider_key_id,
+            model_id=eff_mid,
+            requested_key_id=eff_pkid,
             strict=False,
         )
         if resolved_key is None:
-            return None
+            return None, f"供应商 '{prov_row['name']}' 的 API Key 解密失败或密钥不可用", meta
+
+        raw_proxy = _extract_row_optional_str(prov_row, "proxy_url")
+        if not raw_proxy and isinstance(route_params.get("proxy_url"), str):
+            raw_proxy = str(route_params["proxy_url"]).strip()
 
         provider = {
             "id": str(prov_row["id"]),
@@ -655,8 +847,103 @@ class EmbeddingClient:
             "provider_key_id": resolved_key.provider_key_id,
             "provider_key_name": resolved_key.provider_key_name,
             "extra_headers": _parse_json_dict(prov_row["extra_headers_json"]),
+            "proxy_url": _normalize_optional_proxy_url(raw_proxy),
         }
-        return provider, str(model_id), _parse_json_dict(route_row["params_json"])
+        return (provider, eff_mid, route_params), None, meta
+
+    async def _resolve_provider_for_purpose(
+        self,
+        purpose: str,
+        *,
+        provider_id: str | None = None,
+        provider_key_id: str | None = None,
+        model_id: str | None = None,
+    ) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
+        """Resolve provider credentials, model_id, and route params for `purpose`."""
+        resolved, _, _ = await self._resolve_provider_for_purpose_detailed(
+            purpose,
+            provider_id=provider_id,
+            provider_key_id=provider_key_id,
+            model_id=model_id,
+        )
+        return resolved
+
+    async def _resolve_exact_route(
+        self, purpose: str
+    ) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
+        """Resolve an explicit `embedding` or `rerank` route (never falls back to chat models)."""
+        return await self._resolve_provider_for_purpose(purpose)
+
+    def _acquire_http_client(
+        self,
+        *,
+        timeout: httpx.Timeout,
+        proxy_url: str | None,
+    ) -> tuple[httpx.AsyncClient, httpx.AsyncClient | None]:
+        """Return `(client, owned_client)`; always creates a proxied owned client when proxy_url is set."""
+        effective_proxy = _normalize_optional_proxy_url(proxy_url)
+        shared = self._http_client
+        use_shared = (
+            shared is not None
+            and not getattr(shared, "is_closed", False)
+            and (
+                not effective_proxy
+                or isinstance(getattr(shared, "_transport", None), httpx.MockTransport)
+            )
+        )
+        if use_shared:
+            assert shared is not None
+            return shared, None
+
+        client_kwargs: dict[str, Any] = {"timeout": timeout}
+        if effective_proxy:
+            client_kwargs["proxy"] = effective_proxy
+        owned = httpx.AsyncClient(**client_kwargs)
+        return owned, owned
+
+    def _build_embedding_request(
+        self,
+        provider: dict[str, Any],
+        model_id: str,
+        clean_texts: list[str],
+        route_params: dict[str, Any],
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        headers = self._build_auth_headers(provider)
+        if provider["protocol"] == "gemini_native":
+            clean_model = model_id[len("models/") :] if model_id.startswith("models/") else model_id
+            url = _join_endpoint_url(provider["base_url"], f"/models/{clean_model}:batchEmbedContents")
+            body: dict[str, Any] = {
+                "requests": [
+                    {"model": f"models/{clean_model}", "content": {"parts": [{"text": t}]}}
+                    for t in clean_texts
+                ]
+            }
+        else:
+            url = _join_endpoint_url(provider["base_url"], "/embeddings")
+            body = {"model": model_id, "input": clean_texts}
+            if route_params.get("dimensions"):
+                body["dimensions"] = int(route_params["dimensions"])
+        return url, headers, body
+
+    def _build_rerank_request(
+        self,
+        provider: dict[str, Any],
+        model_id: str,
+        query: str,
+        documents: Sequence[str],
+        *,
+        top_n: int | None = None,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        headers = self._build_auth_headers(provider)
+        url = _join_endpoint_url(provider["base_url"], "/rerank")
+        docs_list = list(documents)
+        body: dict[str, Any] = {
+            "model": model_id,
+            "query": query,
+            "documents": docs_list,
+            "top_n": min(int(top_n or len(docs_list)), len(docs_list)),
+        }
+        return url, headers, body
 
     async def _record_trace_safe(
         self,
@@ -720,22 +1007,7 @@ class EmbeddingClient:
 
         provider, model_id, route_params = resolved
         eff_timeout = float(route_params.get("timeout_s", timeout_s))
-        headers = self._build_auth_headers(provider)
-
-        if provider["protocol"] == "gemini_native":
-            clean_model = model_id[len("models/") :] if model_id.startswith("models/") else model_id
-            url = f"{provider['base_url']}/models/{clean_model}:batchEmbedContents"
-            body: dict[str, Any] = {
-                "requests": [
-                    {"model": f"models/{clean_model}", "content": {"parts": [{"text": t}]}}
-                    for t in clean_texts
-                ]
-            }
-        else:
-            url = f"{provider['base_url']}/embeddings"
-            body = {"model": model_id, "input": clean_texts}
-            if route_params.get("dimensions"):
-                body["dimensions"] = int(route_params["dimensions"])
+        url, headers, body = self._build_embedding_request(provider, model_id, clean_texts, route_params)
 
         wire_req = {
             "url": redact_url_secrets(url),
@@ -744,11 +1016,10 @@ class EmbeddingClient:
             "body": {"model": model_id, "input_count": len(clean_texts)},
         }
         start = time.monotonic()
-        owned_client: httpx.AsyncClient | None = None
-        client = self._http_client
-        if client is None:
-            owned_client = httpx.AsyncClient(timeout=httpx.Timeout(eff_timeout, connect=min(5.0, eff_timeout)))
-            client = owned_client
+        client, owned_client = self._acquire_http_client(
+            timeout=httpx.Timeout(eff_timeout, connect=min(5.0, eff_timeout)),
+            proxy_url=provider.get("proxy_url"),
+        )
 
         try:
             resp = await client.post(url, headers=headers, json=body)
@@ -773,41 +1044,12 @@ class EmbeddingClient:
                 return None
 
             payload = resp.json()
-            raw_vecs: list[Any] = []
-            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
-                ordered = sorted(
-                    enumerate(payload["data"]),
-                    key=lambda pair: int(pair[1].get("index", pair[0])) if isinstance(pair[1], dict) else pair[0],
-                )
-                for _, item in ordered:
-                    if isinstance(item, dict) and isinstance(item.get("embedding"), list):
-                        raw_vecs.append(item["embedding"])
-            elif isinstance(payload, dict) and isinstance(payload.get("embeddings"), list):
-                for item in payload["embeddings"]:
-                    if isinstance(item, dict) and isinstance(item.get("values"), list):
-                        raw_vecs.append(item["values"])
-
-            if len(raw_vecs) != len(clean_texts):
-                logger.warning(
-                    "Embedding response count mismatch (expected=%d, got=%d); degrading to FTS5",
-                    len(clean_texts),
-                    len(raw_vecs),
-                )
+            vectors, dim_ref, parse_err = _parse_embedding_vectors(
+                payload, expected_count=len(clean_texts)
+            )
+            if vectors is None or dim_ref is None:
+                logger.warning("Embedding response invalid (%s); degrading to FTS5", parse_err)
                 return None
-
-            vectors: list[np.ndarray] = []
-            dim_ref: int | None = None
-            for raw in raw_vecs:
-                vec = normalize_vector(raw)
-                if vec is None:
-                    logger.warning("Embedding response contained invalid/zero vector; degrading to FTS5")
-                    return None
-                if dim_ref is None:
-                    dim_ref = int(vec.shape[0])
-                elif int(vec.shape[0]) != dim_ref:
-                    logger.warning("Embedding response contained inconsistent vector dims; degrading to FTS5")
-                    return None
-                vectors.append(vec)
 
             await self._record_trace_safe(
                 purpose="embedding",
@@ -874,14 +1116,9 @@ class EmbeddingClient:
 
         provider, model_id, route_params = resolved
         eff_timeout = float(route_params.get("timeout_s", timeout_s))
-        headers = self._build_auth_headers(provider)
-        url = f"{provider['base_url']}/rerank"
-        body: dict[str, Any] = {
-            "model": model_id,
-            "query": query,
-            "documents": documents,
-            "top_n": min(int(top_n or len(documents)), len(documents)),
-        }
+        url, headers, body = self._build_rerank_request(
+            provider, model_id, query, documents, top_n=top_n
+        )
         wire_req = {
             "url": redact_url_secrets(url),
             "method": "POST",
@@ -889,11 +1126,10 @@ class EmbeddingClient:
             "body": {"model": model_id, "document_count": len(documents)},
         }
         start = time.monotonic()
-        owned_client: httpx.AsyncClient | None = None
-        client = self._http_client
-        if client is None:
-            owned_client = httpx.AsyncClient(timeout=httpx.Timeout(eff_timeout, connect=min(3.0, eff_timeout)))
-            client = owned_client
+        client, owned_client = self._acquire_http_client(
+            timeout=httpx.Timeout(eff_timeout, connect=min(3.0, eff_timeout)),
+            proxy_url=provider.get("proxy_url"),
+        )
 
         try:
             resp = await client.post(url, headers=headers, json=body)
@@ -913,24 +1149,9 @@ class EmbeddingClient:
                 return None
 
             payload = resp.json()
-            items = payload.get("results") if isinstance(payload, dict) else None
-            if not isinstance(items, list):
-                items = payload.get("data") if isinstance(payload, dict) else None
-            if not isinstance(items, list):
+            scores = _parse_rerank_scores(payload, doc_count=len(documents))
+            if not scores:
                 return None
-
-            scores: dict[int, float] = {}
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                idx = item.get("index")
-                raw_score = item.get("relevance_score", item.get("score"))
-                if isinstance(idx, int) and 0 <= idx < len(documents) and raw_score is not None:
-                    try:
-                        val = float(raw_score)
-                        scores[idx] = max(0.0, min(1.0, val))
-                    except (TypeError, ValueError):
-                        continue
 
             await self._record_trace_safe(
                 purpose="rerank",
@@ -942,10 +1163,269 @@ class EmbeddingClient:
                 response_meta={"status_code": 200, "latency_ms": latency_ms},
                 status="ok",
             )
-            return scores or None
+            return scores
         except Exception as exc:
             logger.warning("Rerank call failed (%s: %s); skipping rerank", type(exc).__name__, exc)
             return None
+        finally:
+            if owned_client is not None:
+                await owned_client.aclose()
+
+    async def test_embedding(
+        self,
+        *,
+        provider_id: str | None = None,
+        provider_key_id: str | None = None,
+        model_id: str | None = None,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Pure connectivity check for the `embedding` route (zero DB/memory mutation; never raises)."""
+        resolved, err_reason, meta = await self._resolve_provider_for_purpose_detailed(
+            "embedding",
+            provider_id=provider_id,
+            provider_key_id=provider_key_id,
+            model_id=model_id,
+        )
+        if resolved is None:
+            return {
+                "ok": False,
+                "purpose": "embedding",
+                "provider_id": meta.get("provider_id"),
+                "model_id": meta.get("model_id"),
+                "endpoint_url": None,
+                "dimensions": None,
+                "latency_ms": 0,
+                "status_code": None,
+                "message": None,
+                "error": err_reason or "尚未配置向量嵌入模型路由",
+            }
+
+        provider, eff_model_id, route_params = resolved
+        eff_timeout = max(1.0, float(timeout_s))
+        url, headers, body = self._build_embedding_request(
+            provider, eff_model_id, [self._EMBEDDING_TEST_TEXT], route_params
+        )
+        safe_url = redact_url_secrets(url)
+        start = time.monotonic()
+        owned_client: httpx.AsyncClient | None = None
+        try:
+            client, owned_client = self._acquire_http_client(
+                timeout=httpx.Timeout(eff_timeout, connect=min(5.0, eff_timeout)),
+                proxy_url=provider.get("proxy_url"),
+            )
+            resp = await client.post(url, headers=headers, json=body)
+            latency_ms = int((time.monotonic() - start) * 1000)
+            if resp.status_code != 200:
+                detail = _extract_upstream_error_detail(resp)
+                err_text = (
+                    f"上游返回 HTTP {resp.status_code}: {detail}"
+                    if detail
+                    else f"上游返回 HTTP {resp.status_code}"
+                )
+                return {
+                    "ok": False,
+                    "purpose": "embedding",
+                    "provider_id": provider["id"],
+                    "model_id": eff_model_id,
+                    "endpoint_url": safe_url,
+                    "dimensions": None,
+                    "latency_ms": latency_ms,
+                    "status_code": resp.status_code,
+                    "message": None,
+                    "error": err_text,
+                }
+
+            try:
+                payload = resp.json()
+            except Exception:
+                return {
+                    "ok": False,
+                    "purpose": "embedding",
+                    "provider_id": provider["id"],
+                    "model_id": eff_model_id,
+                    "endpoint_url": safe_url,
+                    "dimensions": None,
+                    "latency_ms": latency_ms,
+                    "status_code": 200,
+                    "message": None,
+                    "error": "上游返回 200 但响应不是合法 JSON",
+                }
+
+            vectors, dim_ref, parse_err = _parse_embedding_vectors(payload, expected_count=1)
+            if vectors is None or dim_ref is None:
+                return {
+                    "ok": False,
+                    "purpose": "embedding",
+                    "provider_id": provider["id"],
+                    "model_id": eff_model_id,
+                    "endpoint_url": safe_url,
+                    "dimensions": None,
+                    "latency_ms": latency_ms,
+                    "status_code": 200,
+                    "message": None,
+                    "error": f"上游返回 200 但向量解析失败：{parse_err}",
+                }
+
+            return {
+                "ok": True,
+                "purpose": "embedding",
+                "provider_id": provider["id"],
+                "model_id": eff_model_id,
+                "endpoint_url": safe_url,
+                "dimensions": dim_ref,
+                "latency_ms": latency_ms,
+                "status_code": 200,
+                "message": f"已连通 · {dim_ref} 维",
+                "error": None,
+            }
+        except Exception as exc:
+            latency_ms = int((time.monotonic() - start) * 1000)
+            return {
+                "ok": False,
+                "purpose": "embedding",
+                "provider_id": provider["id"],
+                "model_id": eff_model_id,
+                "endpoint_url": safe_url,
+                "dimensions": None,
+                "latency_ms": latency_ms,
+                "status_code": None,
+                "message": None,
+                "error": f"请求失败（{type(exc).__name__}）: {_sanitize_error_text(str(exc))}",
+            }
+        finally:
+            if owned_client is not None:
+                await owned_client.aclose()
+
+    async def test_rerank(
+        self,
+        *,
+        provider_id: str | None = None,
+        provider_key_id: str | None = None,
+        model_id: str | None = None,
+        timeout_s: float = 8.0,
+    ) -> dict[str, Any]:
+        """Pure connectivity check for the `rerank` route (zero DB/memory mutation; never raises)."""
+        resolved, err_reason, meta = await self._resolve_provider_for_purpose_detailed(
+            "rerank",
+            provider_id=provider_id,
+            provider_key_id=provider_key_id,
+            model_id=model_id,
+        )
+        if resolved is None:
+            return {
+                "ok": False,
+                "purpose": "rerank",
+                "provider_id": meta.get("provider_id"),
+                "model_id": meta.get("model_id"),
+                "endpoint_url": None,
+                "top_score": None,
+                "scored_count": None,
+                "latency_ms": 0,
+                "status_code": None,
+                "message": None,
+                "error": err_reason or "尚未配置记忆重排模型路由",
+            }
+
+        provider, eff_model_id, _route_params = resolved
+        eff_timeout = max(1.0, float(timeout_s))
+        docs = list(self._RERANK_TEST_DOCS)
+        url, headers, body = self._build_rerank_request(
+            provider, eff_model_id, self._RERANK_TEST_QUERY, docs, top_n=len(docs)
+        )
+        safe_url = redact_url_secrets(url)
+        start = time.monotonic()
+        owned_client: httpx.AsyncClient | None = None
+        try:
+            client, owned_client = self._acquire_http_client(
+                timeout=httpx.Timeout(eff_timeout, connect=min(3.0, eff_timeout)),
+                proxy_url=provider.get("proxy_url"),
+            )
+            resp = await client.post(url, headers=headers, json=body)
+            latency_ms = int((time.monotonic() - start) * 1000)
+            if resp.status_code != 200:
+                detail = _extract_upstream_error_detail(resp)
+                err_text = (
+                    f"上游返回 HTTP {resp.status_code}: {detail}"
+                    if detail
+                    else f"上游返回 HTTP {resp.status_code}"
+                )
+                return {
+                    "ok": False,
+                    "purpose": "rerank",
+                    "provider_id": provider["id"],
+                    "model_id": eff_model_id,
+                    "endpoint_url": safe_url,
+                    "top_score": None,
+                    "scored_count": None,
+                    "latency_ms": latency_ms,
+                    "status_code": resp.status_code,
+                    "message": None,
+                    "error": err_text,
+                }
+
+            try:
+                payload = resp.json()
+            except Exception:
+                return {
+                    "ok": False,
+                    "purpose": "rerank",
+                    "provider_id": provider["id"],
+                    "model_id": eff_model_id,
+                    "endpoint_url": safe_url,
+                    "top_score": None,
+                    "scored_count": None,
+                    "latency_ms": latency_ms,
+                    "status_code": 200,
+                    "message": None,
+                    "error": "上游返回 200 但响应不是合法 JSON",
+                }
+
+            scores = _parse_rerank_scores(payload, doc_count=len(docs))
+            if not scores:
+                return {
+                    "ok": False,
+                    "purpose": "rerank",
+                    "provider_id": provider["id"],
+                    "model_id": eff_model_id,
+                    "endpoint_url": safe_url,
+                    "top_score": None,
+                    "scored_count": 0,
+                    "latency_ms": latency_ms,
+                    "status_code": 200,
+                    "message": None,
+                    "error": "上游返回 200 但未包含有效重排分数（请检查供应商是否支持 /rerank 与模型 ID）",
+                }
+
+            top_score = round(max(scores.values()), 4)
+            scored_count = len(scores)
+            return {
+                "ok": True,
+                "purpose": "rerank",
+                "provider_id": provider["id"],
+                "model_id": eff_model_id,
+                "endpoint_url": safe_url,
+                "top_score": top_score,
+                "scored_count": scored_count,
+                "latency_ms": latency_ms,
+                "status_code": 200,
+                "message": f"已连通 · 重排首项 {top_score:.2f}（{scored_count} 条）",
+                "error": None,
+            }
+        except Exception as exc:
+            latency_ms = int((time.monotonic() - start) * 1000)
+            return {
+                "ok": False,
+                "purpose": "rerank",
+                "provider_id": provider["id"],
+                "model_id": eff_model_id,
+                "endpoint_url": safe_url,
+                "top_score": None,
+                "scored_count": None,
+                "latency_ms": latency_ms,
+                "status_code": None,
+                "message": None,
+                "error": f"请求失败（{type(exc).__name__}）: {_sanitize_error_text(str(exc))}",
+            }
         finally:
             if owned_client is not None:
                 await owned_client.aclose()

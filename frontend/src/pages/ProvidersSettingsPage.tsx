@@ -47,13 +47,14 @@ import {
   RotateCcw,
   ArrowRight,
 } from 'lucide-react';
-import { api, buildApiUrl } from '../lib/api';
+import { ApiError, api, buildApiUrl } from '../lib/api';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
 import type {
   AirFollowupMode,
   ImportantDateItem,
   ModelPurpose,
   ModelRoute,
+  ModelRouteTestResult,
   MultiCharReplyMode,
   Provider,
   ProviderKeyGroup,
@@ -87,8 +88,45 @@ const WorldSettingsPanel = lazy(() =>
 );
 
 type RouteSlotTarget = 'primary' | 'fallback';
+type TestableRoutePurpose = 'embedding' | 'rerank';
 
 const FALLBACK_DISALLOWED_PURPOSES = new Set<ModelPurpose>(['embedding', 'rerank']);
+
+function isTestableRoutePurpose(purpose: ModelPurpose): purpose is TestableRoutePurpose {
+  return purpose === 'embedding' || purpose === 'rerank';
+}
+
+function formatRouteTestSummary(result: ModelRouteTestResult): string {
+  if (!result.ok) {
+    return result.error?.trim() || result.message?.trim() || '连通测试失败';
+  }
+  const parts: string[] = ['已连通'];
+  if (result.purpose === 'embedding') {
+    if (typeof result.dimensions === 'number' && result.dimensions > 0) {
+      parts.push(`${result.dimensions} 维`);
+    } else if (result.message?.trim()) {
+      const cleaned = result.message.trim().replace(/^已连通\s*[·:：-]?\s*/, '');
+      if (cleaned) parts.push(cleaned);
+    }
+  } else {
+    if (typeof result.top_score === 'number' && Number.isFinite(result.top_score)) {
+      const scoreText =
+        Math.abs(result.top_score) > 0 && Math.abs(result.top_score) < 0.01
+          ? result.top_score.toFixed(4)
+          : result.top_score.toFixed(2);
+      parts.push(`重排首项 ${scoreText}`);
+    } else if (typeof result.scored_count === 'number' && result.scored_count > 0) {
+      parts.push(`返回 ${result.scored_count} 条得分`);
+    } else if (result.message?.trim()) {
+      const cleaned = result.message.trim().replace(/^已连通\s*[·:：-]?\s*/, '');
+      if (cleaned) parts.push(cleaned);
+    }
+  }
+  if (typeof result.latency_ms === 'number' && Number.isFinite(result.latency_ms)) {
+    parts.push(`${Math.round(result.latency_ms)}ms`);
+  }
+  return parts.join(' · ');
+}
 
 function createEmptyModelRoute(purpose: ModelPurpose): ModelRoute {
   return {
@@ -320,9 +358,21 @@ function parseSettingsTab(raw: string | null): SettingsTab | null {
 }
 
 const PROTOCOL_OPTIONS: Array<{ value: ProviderProtocol; label: string; hint: string }> = [
-  { value: 'openai_chat', label: 'OpenAI Chat Completions', hint: '/chat/completions' },
-  { value: 'openai_responses', label: 'OpenAI Responses API', hint: '/responses' },
-  { value: 'gemini_native', label: 'Gemini Native', hint: 'v1beta generateContent' },
+  {
+    value: 'openai_chat',
+    label: 'OpenAI Chat Completions',
+    hint: '/chat/completions · 自动拼接 /embeddings、/rerank',
+  },
+  {
+    value: 'openai_responses',
+    label: 'OpenAI Responses API',
+    hint: '/responses · 自动拼接 /embeddings、/rerank',
+  },
+  {
+    value: 'gemini_native',
+    label: 'Gemini Native',
+    hint: 'v1beta generateContent · 自动拼接 :batchEmbedContents',
+  },
 ];
 
 const UTILITY_SUBTASKS: Array<{
@@ -354,8 +404,18 @@ const UTILITY_SUBTASKS: Array<{
     desc: '留空自动回落 utility_default / chat_main',
     isTextUtility: true,
   },
-  { purpose: 'embedding', label: '记忆向量化 (Embedding)', desc: 'M3 语义召回向量计算（专用嵌入模型）', isTextUtility: false },
-  { purpose: 'rerank', label: '召回重排 (Rerank)', desc: 'M3 混合召回结果精排（专用重排模型）', isTextUtility: false },
+  {
+    purpose: 'embedding',
+    label: '记忆向量化 (Embedding)',
+    desc: 'M3 语义召回向量计算（选 OpenAI 兼容供应商自动拼接 /embeddings，Gemini 自动走 :batchEmbedContents）',
+    isTextUtility: false,
+  },
+  {
+    purpose: 'rerank',
+    label: '召回重排 (Rerank)',
+    desc: 'M3 混合召回结果精排（选 OpenAI 兼容供应商自动拼接 /rerank，如 SiliconFlow / Jina / OneAPI）',
+    isTextUtility: false,
+  },
 ];
 
 const TEXT_UTILITY_COUNT = UTILITY_SUBTASKS.filter((t) => t.isTextUtility).length;
@@ -602,8 +662,46 @@ export function ProvidersSettingsPage() {
   const [expandedKeyModels, setExpandedKeyModels] = useState<Record<string, boolean>>({});
   const [savingRoutes, setSavingRoutes] = useState(false);
   const [applyingUtility, setApplyingUtility] = useState(false);
+  const [testingRoutePurposes, setTestingRoutePurposes] = useState<
+    Partial<Record<TestableRoutePurpose, boolean>>
+  >({});
+  const [routeTestResults, setRouteTestResults] = useState<
+    Partial<Record<TestableRoutePurpose, ModelRouteTestResult>>
+  >({});
+  const routeTestSeqRef = useRef<Record<TestableRoutePurpose, number>>({
+    embedding: 0,
+    rerank: 0,
+  });
   const [subtasksExpanded, setSubtasksExpanded] = useState(true);
   const [deleteConfirm, setDeleteConfirm] = useState<ProviderDeleteConfirmState | null>(null);
+
+  const clearRouteTestResult = useCallback((purpose: ModelPurpose) => {
+    if (!isTestableRoutePurpose(purpose)) return;
+    routeTestSeqRef.current[purpose] += 1;
+    setRouteTestResults((prev) => {
+      if (!(purpose in prev)) return prev;
+      const next = { ...prev };
+      delete next[purpose];
+      return next;
+    });
+    setTestingRoutePurposes((prev) => {
+      if (!prev[purpose]) return prev;
+      const next = { ...prev };
+      delete next[purpose];
+      return next;
+    });
+  }, []);
+
+  const clearRouteTestResultsForProvider = useCallback(
+    (providerId: string) => {
+      (['embedding', 'rerank'] as const).forEach((purpose) => {
+        if (routesMap[purpose]?.provider_id === providerId) {
+          clearRouteTestResult(purpose);
+        }
+      });
+    },
+    [clearRouteTestResult, routesMap],
+  );
 
   const applyRoutesListToState = useCallback((list: ModelRoute[]) => {
     const next = createInitialRoutesMap();
@@ -746,6 +844,7 @@ export function ProvidersSettingsPage() {
         };
         setRoutesMap(syncProviderName);
         setSavedRoutesMap(syncProviderName);
+        clearRouteTestResultsForProvider(updated.id);
         pushToast({ type: 'success', message: `供应商「${updated.name}」已更新` });
       } else {
         const payload: ProviderUpsertPayload = {
@@ -828,6 +927,7 @@ export function ProvidersSettingsPage() {
       };
       setRoutesMap(cleanupDeletedProvider);
       setSavedRoutesMap(cleanupDeletedProvider);
+      clearRouteTestResultsForProvider(p.id);
       pushToast({ type: 'success', message: `已删除供应商「${p.name}」` });
     } catch (err) {
       pushApiError(err, '删除供应商失败');
@@ -1035,6 +1135,7 @@ export function ProvidersSettingsPage() {
         };
         setRoutesMap(syncRenamedKeyGroup);
         setSavedRoutesMap(syncRenamedKeyGroup);
+        clearRouteTestResultsForProvider(res.provider.id);
         pushToast({ type: 'success', message: `Key 分组「${res.key_group.name}」已更新` });
       } else {
         const payload: ProviderKeyGroupCreatePayload = {
@@ -1094,6 +1195,7 @@ export function ProvidersSettingsPage() {
       };
       setRoutesMap(cleanupDeletedKeyGroup);
       setSavedRoutesMap(cleanupDeletedKeyGroup);
+      clearRouteTestResultsForProvider(p.id);
       pushToast({ type: 'success', message: `已删除 Key 分组「${g.name}」` });
     } catch (err) {
       pushApiError(err, `删除 Key 分组「${g.name}」失败`);
@@ -1223,6 +1325,9 @@ export function ProvidersSettingsPage() {
     value: string,
     target: RouteSlotTarget = 'primary',
   ) => {
+    if (target === 'primary' && (value || null) !== (routesMap[purpose]?.provider_id ?? null)) {
+      clearRouteTestResult(purpose);
+    }
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1324,6 +1429,9 @@ export function ProvidersSettingsPage() {
     value: string,
     target: RouteSlotTarget = 'primary',
   ) => {
+    if (target === 'primary' && (value || null) !== (routesMap[purpose]?.model_id ?? null)) {
+      clearRouteTestResult(purpose);
+    }
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1396,6 +1504,9 @@ export function ProvidersSettingsPage() {
     groupId: string | null,
     target: RouteSlotTarget = 'primary',
   ) => {
+    if (target === 'primary') {
+      clearRouteTestResult(purpose);
+    }
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1418,6 +1529,12 @@ export function ProvidersSettingsPage() {
     nextKeyId: string,
     target: RouteSlotTarget = 'primary',
   ) => {
+    if (
+      target === 'primary' &&
+      (nextKeyId || null) !== (routesMap[purpose]?.provider_key_id ?? null)
+    ) {
+      clearRouteTestResult(purpose);
+    }
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1563,6 +1680,56 @@ export function ProvidersSettingsPage() {
       pushApiError(err, '一键套用默认便宜小模型失败');
     } finally {
       setApplyingUtility(false);
+    }
+  };
+
+  const handleTestModelRoute = async (purpose: TestableRoutePurpose) => {
+    const r = routesMap[purpose];
+    const pid = r?.provider_id?.trim() || null;
+    const mid = r?.model_id?.trim() || null;
+    if (!pid || !mid) return;
+
+    const prov = providerById.get(pid);
+    const hasKeyGroupsMeta = Array.isArray(prov?.key_groups);
+    const validKeyId = !r?.provider_key_id
+      ? null
+      : !hasKeyGroupsMeta || prov!.key_groups!.some((g) => g.id === r.provider_key_id)
+        ? r.provider_key_id
+        : null;
+
+    const reqSeq = routeTestSeqRef.current[purpose] + 1;
+    routeTestSeqRef.current[purpose] = reqSeq;
+    setTestingRoutePurposes((prev) => ({ ...prev, [purpose]: true }));
+    try {
+      const res = await api.testModelRoute(purpose, {
+        provider_id: pid,
+        provider_key_id: validKeyId,
+        model_id: mid,
+      });
+      if (routeTestSeqRef.current[purpose] !== reqSeq) return;
+      setRouteTestResults((prev) => ({ ...prev, [purpose]: res }));
+    } catch (err) {
+      if (routeTestSeqRef.current[purpose] !== reqSeq) return;
+      const statusCode = err instanceof ApiError && err.status > 0 ? err.status : null;
+      const errorMsg =
+        err instanceof Error && err.message
+          ? err.message
+          : '连通测试请求失败，请检查网络连接或服务端状态';
+      setRouteTestResults((prev) => ({
+        ...prev,
+        [purpose]: {
+          ok: false,
+          purpose,
+          provider_id: pid,
+          model_id: mid,
+          status_code: statusCode,
+          error: errorMsg,
+        },
+      }));
+    } finally {
+      if (routeTestSeqRef.current[purpose] === reqSeq) {
+        setTestingRoutePurposes((prev) => ({ ...prev, [purpose]: false }));
+      }
     }
   };
 
@@ -2078,7 +2245,11 @@ export function ProvidersSettingsPage() {
             emptyPlaceholder={
               target === 'fallback'
                 ? '选择供应商后指定回退模型 ID'
-                : '输入模型 ID（如 gemini-2.5-pro）'
+                : purpose === 'embedding'
+                  ? '输入嵌入模型 ID（如 BAAI/bge-m3、text-embedding-3-small）'
+                  : purpose === 'rerank'
+                    ? '输入重排模型 ID（如 BAAI/bge-reranker-v2-m3、jina-reranker-v2）'
+                    : '输入模型 ID（如 gemini-2.5-pro）'
             }
             ariaLabel={`${slotLabelPrefix} 模型 ID`}
           />
@@ -2308,7 +2479,7 @@ export function ProvidersSettingsPage() {
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div>
+                  <div className="min-w-0">
                     <label className="block text-xs font-medium text-[#6E6259] mb-1">
                       供应商名称 *
                     </label>
@@ -2323,10 +2494,11 @@ export function ProvidersSettingsPage() {
                     />
                   </div>
 
-                  <div>
+                  <div className="min-w-0">
                     <label className="block text-xs font-medium text-[#6E6259] mb-1">协议 *</label>
                     <select
                       data-testid="provider-input-protocol"
+                      aria-describedby={`${routeFieldIdPrefix}-protocol-hint`}
                       value={providerForm.protocol}
                       onChange={(e) =>
                         setProviderForm((f) => ({
@@ -2342,6 +2514,13 @@ export function ProvidersSettingsPage() {
                         </option>
                       ))}
                     </select>
+                    <p
+                      id={`${routeFieldIdPrefix}-protocol-hint`}
+                      data-testid="provider-protocol-endpoint-hint"
+                      className="mt-1.5 text-[11px] leading-relaxed text-[#6E6259]"
+                    >
+                      Base URL 填到 /v1 即可，无需单建嵌入/重排协议；分配给 Embedding / Rerank 时系统会自动拼接 /embeddings 与 /rerank（Gemini 自动拼接 :batchEmbedContents）。
+                    </p>
                   </div>
 
                   <div className="sm:col-span-2">
@@ -3606,31 +3785,153 @@ export function ProvidersSettingsPage() {
 
                       {subtasksExpanded && (
                         <div className="space-y-3">
-                          {UTILITY_SUBTASKS.map((task) => (
-                            <div
-                              key={task.purpose}
-                              data-testid={`route-row-${task.purpose}`}
-                              className="p-3 rounded-2xl bg-white border border-[#EFE8DC] space-y-2"
-                            >
-                              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span className="text-xs font-semibold text-[#2C2520]">
-                                    {task.label}
-                                  </span>
-                                  <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#6E6259] text-[10px] font-mono">
-                                    {task.purpose}
-                                  </span>
-                                  {!task.isTextUtility && (
-                                    <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[#4C627A] text-[10px]">
-                                      专用模型
-                                    </span>
-                                  )}
-                                </div>
-                                <span className="text-[11px] text-[#8C7F74]">{task.desc}</span>
+                          {UTILITY_SUBTASKS.map((task) => {
+                            const testablePurpose = isTestableRoutePurpose(task.purpose)
+                              ? task.purpose
+                              : null;
+                            const taskRoute = routesMap[task.purpose];
+                            const canTestRoute = Boolean(
+                              taskRoute?.provider_id?.trim() && taskRoute?.model_id?.trim(),
+                            );
+                            const isTestingRoute = testablePurpose
+                              ? Boolean(testingRoutePurposes[testablePurpose])
+                              : false;
+                            const routeTestResult = testablePurpose
+                              ? routeTestResults[testablePurpose]
+                              : undefined;
+
+                            return (
+                              <div
+                                key={task.purpose}
+                                data-testid={`route-row-${task.purpose}`}
+                                className="p-3 rounded-2xl bg-white border border-[#EFE8DC] space-y-2 min-w-0"
+                              >
+                                {testablePurpose ? (
+                                  <div className="space-y-1">
+                                    <div className="flex items-start sm:items-center justify-between gap-2 min-w-0">
+                                      <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
+                                        <span className="text-xs font-semibold text-[#2C2520]">
+                                          {task.label}
+                                        </span>
+                                        <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#6E6259] text-[10px] font-mono">
+                                          {task.purpose}
+                                        </span>
+                                        <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[#4C627A] text-[10px]">
+                                          专用模型
+                                        </span>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        data-testid={`route-test-${testablePurpose}`}
+                                        disabled={
+                                          !canTestRoute || isTestingRoute || loadingProviders
+                                        }
+                                        aria-busy={isTestingRoute || undefined}
+                                        title={
+                                          !canTestRoute
+                                            ? '请先选择供应商与模型 ID 后再测试连通'
+                                            : isTestingRoute
+                                              ? '正在测试连通性…'
+                                              : '使用当前所选供应商与模型测试连通性（无需先保存）'
+                                        }
+                                        onClick={() => void handleTestModelRoute(testablePurpose)}
+                                        className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#ECF4EE] hover:bg-[#DFEDE3] border border-[#C9E0CF] text-[#355A44] text-[11px] font-medium disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#456B54] cursor-pointer"
+                                      >
+                                        {isTestingRoute ? (
+                                          <Loader2
+                                            className="w-3 h-3 motion-safe:animate-spin shrink-0"
+                                            aria-hidden="true"
+                                          />
+                                        ) : (
+                                          <Radar
+                                            className="w-3 h-3 shrink-0"
+                                            aria-hidden="true"
+                                          />
+                                        )}
+                                        <span>{isTestingRoute ? '测试中…' : '测试连通'}</span>
+                                      </button>
+                                    </div>
+                                    <p className="text-[11px] text-[#6E6259] leading-relaxed">
+                                      {task.desc}
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="text-xs font-semibold text-[#2C2520]">
+                                        {task.label}
+                                      </span>
+                                      <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#6E6259] text-[10px] font-mono">
+                                        {task.purpose}
+                                      </span>
+                                    </div>
+                                    <span className="text-[11px] text-[#8C7F74]">{task.desc}</span>
+                                  </div>
+                                )}
+
+                                {renderRouteSelectors(task.purpose)}
+
+                                {testablePurpose && routeTestResult && (
+                                  <div
+                                    role="status"
+                                    aria-live="polite"
+                                    data-testid={`route-test-result-${testablePurpose}`}
+                                    className={`rounded-xl border px-2.5 py-1.5 text-[11px] leading-relaxed min-w-0 ${
+                                      routeTestResult.ok
+                                        ? 'bg-[#ECF4EE] border-[#C9E0CF] text-[#2F543E]'
+                                        : 'bg-[#FDF0EF] border-[#F3C4C1] text-[#9E2F2A]'
+                                    }`}
+                                  >
+                                    <div className="flex items-start gap-1.5 min-w-0">
+                                      {routeTestResult.ok ? (
+                                        <Check
+                                          className="w-3.5 h-3.5 text-[#355A44] shrink-0 mt-0.5"
+                                          aria-hidden="true"
+                                        />
+                                      ) : (
+                                        <AlertCircle
+                                          className="w-3.5 h-3.5 text-[#A63530] shrink-0 mt-0.5"
+                                          aria-hidden="true"
+                                        />
+                                      )}
+                                      <div className="min-w-0 flex-1 space-y-0.5">
+                                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
+                                          {!routeTestResult.ok &&
+                                            typeof routeTestResult.status_code === 'number' &&
+                                            routeTestResult.status_code > 0 && (
+                                              <span className="px-1.5 py-0.5 rounded bg-[#F9DDD9] text-[#8E2520] text-[10px] font-mono font-semibold shrink-0">
+                                                HTTP {routeTestResult.status_code}
+                                              </span>
+                                            )}
+                                          <span className="font-medium tabular-nums break-words">
+                                            {formatRouteTestSummary(routeTestResult)}
+                                          </span>
+                                          {!routeTestResult.ok &&
+                                            typeof routeTestResult.latency_ms === 'number' &&
+                                            Number.isFinite(routeTestResult.latency_ms) && (
+                                              <span className="text-[10px] text-[#B35A56] tabular-nums shrink-0">
+                                                ({Math.round(routeTestResult.latency_ms)}ms)
+                                              </span>
+                                            )}
+                                        </div>
+                                        {routeTestResult.endpoint_url && (
+                                          <div
+                                            className={`text-[10px] font-mono break-all ${
+                                              routeTestResult.ok
+                                                ? 'text-[#4E6E5B]'
+                                                : 'text-[#A6534F]'
+                                            }`}
+                                          >
+                                            {routeTestResult.endpoint_url}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
-                              {renderRouteSelectors(task.purpose)}
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>

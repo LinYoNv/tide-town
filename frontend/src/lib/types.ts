@@ -254,6 +254,27 @@ export interface ModelRoute {
   updated_at?: string;
 }
 
+export interface ModelRouteTestPayload {
+  provider_id?: string | null;
+  provider_key_id?: string | null;
+  model_id?: string | null;
+}
+
+export interface ModelRouteTestResult {
+  ok: boolean;
+  purpose: 'embedding' | 'rerank';
+  provider_id?: string | null;
+  model_id?: string | null;
+  endpoint_url?: string | null;
+  dimensions?: number | null;
+  top_score?: number | null;
+  scored_count?: number | null;
+  latency_ms?: number | null;
+  status_code?: number | null;
+  message?: string | null;
+  error?: string | null;
+}
+
 export interface CharacterDefaultRoutine {
   bedroom_room_id?: string | null;
   wake_hour?: number | null;
