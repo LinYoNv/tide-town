@@ -2575,9 +2575,12 @@ export function WorldSettingsPanel({
                                 </div>
 
                                 <div>
-                                  <label className="block text-[11px] text-[#6E6259] mb-1">
-                                    房间背景英文生图提示词（bg_prompt）
+                                  <label className="block text-[11px] text-[#6E6259] mb-0.5">
+                                    房间固定场景英文提示词 (bg_prompt)
                                   </label>
+                                  <p className="text-[11px] text-[#7C7066] leading-relaxed mb-1.5">
+                                    用于生成房间底图，并自动作为聊天「场景画 / 自拍」的固定装潢场景锚点（聊天生图时会自动忽略 no humans 等空镜词）
+                                  </p>
                                   <input
                                     type="text"
                                     spellCheck={false}

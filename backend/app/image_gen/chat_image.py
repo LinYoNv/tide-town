@@ -265,6 +265,154 @@ _NAI_REDUNDANT_STYLE_TAGS = frozenset(
 )
 _NAI_ARTIST_TAG_RE = re.compile(r"^(?:artist\s*:.*|by\s+[a-z0-9_ .-]+)$", re.IGNORECASE)
 
+_SCENE_ANCHOR_MAX_CHARS = 400
+
+# Empty-room / anti-human tags strictly stripped from room bg_prompt and chat image prompts
+_SCENE_ANCHOR_ANTI_HUMAN_TAGS: frozenset[str] = frozenset(
+    {
+        "no humans",
+        "no human",
+        "nobody",
+        "empty",
+        "empty room",
+        "empty interior",
+        "empty space",
+        "empty house",
+        "empty cafe",
+        "empty bedroom",
+        "empty kitchen",
+        "empty bathroom",
+        "empty living room",
+        "empty hall",
+        "empty scene",
+        "empty place",
+        "empty street",
+        "empty shop",
+        "no people",
+        "no person",
+        "no persons",
+        "no character",
+        "no characters",
+        "no one",
+        "without people",
+        "without humans",
+        "without human",
+        "without characters",
+        "without character",
+        "without person",
+        "without persons",
+        "without anyone",
+        "uninhabited",
+        "deserted",
+        "scenery only",
+    }
+)
+_SCENE_ANCHOR_ANTI_HUMAN_RE = re.compile(
+    r"\b(?:"
+    r"no\s+(?:humans?|people|characters?|persons?|one|figures?|subjects?)"
+    r"|nobody"
+    r"|without\s+(?:people|humans?|characters?|persons?|anyone)"
+    r"|empty\s+(?:room|interior|space|house|cafe|bedroom|kitchen|bathroom|living\s+room|hall|scene|place|street|shop|bookstore|park|building)"
+    r"|uninhabited|deserted"
+    r"|devoid\s+of\s+(?:people|humans?|life)"
+    r"|(?:zero|0)\s*(?:humans?|people|girls?|boys?|characters?)"
+    r"|(?:people|human)[-\s]+free"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Quality, medium, map-perspective, and UI-meta tags that conflict with chat portrait/artist slots
+_SCENE_ANCHOR_CONFLICT_EXACT_TAGS: frozenset[str] = frozenset(
+    {
+        *_NAI_BOILERPLATE_TAGS,
+        *_NAI_REDUNDANT_STYLE_TAGS,
+        "aesthetic",
+        "high resolution",
+        "watercolor",
+        "watercolor (medium)",
+        "watercolor medium",
+        "watercolor painting",
+        "watercolor illustration",
+        "watercolor paper texture",
+        "delicate watercolor paper texture",
+        "paper texture",
+        "colored pencil",
+        "colored pencil (medium)",
+        "colored pencil illustration",
+        "storybook illustration",
+        "storybook style",
+        "warm storybook style",
+        "ghibli-inspired",
+        "hand-painted",
+        "hand painted",
+        "hand-painted anime background art",
+        "hand-painted watercolor",
+        "hand-painted storybook illustration",
+        "anime background",
+        "anime background art",
+        "background art",
+        "scenery",
+        "painterly illustration",
+        "oil painting",
+        "ink wash",
+        "chinese ink wash painting",
+        "2d top-down",
+        "2d top down",
+        "top-down",
+        "top down",
+        "bird's-eye view",
+        "birds-eye view",
+        "bird's eye view",
+        "birds eye view",
+        "overhead view",
+        "aerial view",
+        "isometric",
+        "architectural cutaway",
+        "cutaway",
+        "cutaway floorplan",
+        "floorplan",
+        "floor plan",
+        "diorama",
+        "map",
+        "town map",
+        "village diorama",
+        "no text",
+        "no letters",
+        "no watermark",
+        "no ui",
+        "no ui overlay",
+        "no hud",
+        "no logo",
+        "no signature",
+        "no label",
+        "no labels",
+        "no caption",
+        "no captions",
+        "border",
+        "frame",
+        "white border",
+        "black border",
+        "ui frame",
+        "watermark",
+        "signature",
+        "logo",
+        "ui",
+        "hud",
+        "speech bubble",
+    }
+)
+_SCENE_ANCHOR_CONFLICT_PATTERN_RE = re.compile(
+    r"\b(?:"
+    r"watercolor|colored\s+pencil|storybook|background\s+art|anime\s+background"
+    r"|hand[-\s]+painted|painterly|paper\s+texture"
+    r"|(?:2d\s+)?top[-\s]+down|bird'?s?[-\s]+eye(?:\s+view)?|overhead\s+view|aerial\s+view"
+    r"|architectural\s+cutaway|cutaway|floor\s*plans?|dioramas?"
+    r"|town\s+map|village\s+map|world\s+map|map\s+legend|compass\s+rose|grid\s+lines?"
+    r"|no\s+(?:text|letters|watermark|ui(?:\s+overlay)?|hud|logo|signature|labels?|captions?|words?|signage)"
+    r")\b",
+    re.IGNORECASE,
+)
+
 # Selfie/camera tags forbidden in scene mode; solo tags additionally forbidden in interactive scenes
 _SCENE_FORBIDDEN_SELFIE_TAGS = frozenset(
     {
@@ -682,6 +830,7 @@ __all__ = [
     "CHAT_IMAGE_PROMPT_ROUTE_CHAIN",
     "ComposedImagePrompt",
     "detect_chat_image_intent",
+    "extract_scene_anchor_from_bg_prompt",
     "resolve_chat_image_target",
     "resolve_chat_image_prompt_purpose",
     "compose_image_prompt_with_chat_main",
@@ -1286,7 +1435,9 @@ def _build_image_system_prompt(
                 "并搭配合适景别（`upper body` 或 `close-up` 或 `portrait`）。\n"
                 "- 细致描绘贴合角色性格与本条消息语气的自然神态与自拍小动作"
                 "（如轻笑、歪头、比耶、撩发、托腮、端着饮品、靠枕头等）。\n"
-                "- 真实呈现角色此刻所在房间的背景陈设、随身小物件，以及符合当前时段与天气的光影氛围。\n\n"
+                "- 真实呈现角色此刻所在房间的背景陈设、随身小物件，以及符合当前时段与天气的光影氛围；"
+                "若提供了「固定场景视觉锚点 (Room Fixed Decor)」，须优先保持该房间固定的建筑装潢、家具、材质与标志性摆设以保证场景一致性，"
+                "但须结合当前对话时间/氛围自然调整光线与镜头，并严禁省略人物或引入 `no humans` / 水彩绘本等破坏角色画风的词。\n\n"
                 + selfie_format_rules
             )
 
@@ -1349,7 +1500,10 @@ def _build_image_system_prompt(
             "与通用风格词（`anime style`, `digital art`），生图引擎会自动拼入激活的画风槽位。\n"
             "5. 角色外貌忠实于 `appearance_tags`（但剥离其中可能残留的 `anime style`、旧默认衣物词以及当前景别不可见的部位标签）与角色人设；"
             "【最高服装铁律】`<Role_Profile>` 中提及的默认穿着一律忽略，人物服装**必须严格以「今日穿搭」及其英文 `visual_tags` 为准**，"
-            "且把核心服装标签放在角色描述（及 `char_captions` 对应角色槽位）靠前位置，不得偷懒删减关键颜色、材质与款式（仅当目标消息明确描写换装或脱衣变动时以正文为准）。"
+            "且把核心服装标签放在角色描述（及 `char_captions` 对应角色槽位）靠前位置，不得偷懒删减关键颜色、材质与款式（仅当目标消息明确描写换装或脱衣变动时以正文为准）。\n"
+            "6. 【房间场景一致性】若当前场景环境提供了「固定场景视觉锚点 (Room Fixed Decor)」，"
+            "请优先保持该房间固定的建筑装潢、家具、材质与标志性摆设以保证场景一致性，同时结合当前对话时间/天气/氛围自然调整光线与镜头，"
+            "并严禁省略人物或引入 `no humans` / 水彩绘本/俯视平面图等破坏角色画风的词。"
         )
 
     # Natural-language English prompt for gpt_image
@@ -1381,7 +1535,11 @@ def _build_image_system_prompt(
             "3. Stay faithful to the character's permanent physical traits (prioritize appearance_tags if provided). "
             "IGNORE any default clothing mentioned in `<Role_Profile>`: the character's clothing MUST strictly follow "
             "today's outfit and its English `visual_tags` (keeping exact colors, fabrics, and silhouette prominently near "
-            "the start of the character description, unless the target reply explicitly describes changing clothes)."
+            "the start of the character description, unless the target reply explicitly describes changing clothes).\n"
+            "4. When 'Room Fixed Decor' is provided in the scene environment, prioritize preserving the room's fixed "
+            "architecture, furniture, materials, and signature props for scene consistency while naturally adapting "
+            "lighting and camera framing to the current time of day and dialogue mood; NEVER omit the character or "
+            "introduce `no humans` / empty-room / watercolor storybook or top-down map terms that clash with character art."
         )
         return (
             f"You are a visual prompt writer for {gpt_world_setting}. "
@@ -1412,7 +1570,11 @@ def _build_image_system_prompt(
         "always `false` for `solo_scene`, `pov_hands`, or NPC-companion-only scenes.\n"
         "- STRICT OUTFIT AUTHORITY: IGNORE any default clothing mentioned in `<Role_Profile>`. Every character's clothing "
         "MUST strictly follow their 'today's outfit' section and English `visual_tags` (preserving key colors, materials, "
-        "and silhouette prominently near the front of each character description, unless the reply explicitly describes changing clothes).\n\n"
+        "and silhouette prominently near the front of each character description, unless the reply explicitly describes changing clothes).\n"
+        "- ROOM SCENE CONSISTENCY: When 'Room Fixed Decor' is provided in the scene environment, prioritize keeping that room's "
+        "fixed architecture, furniture, materials, and signature props for visual continuity, while naturally adapting lighting "
+        "and camera framing to the current dialogue time, weather, and mood; NEVER omit characters or introduce `no humans` / "
+        "empty-room / watercolor storybook or top-down map styles that conflict with character art.\n\n"
         "Output ONLY one compact JSON object without markdown fences or extra text:\n"
         '{"framing_mode": "pov_hands|two_person|solo_scene", "includes_protagonist": false, "prompt": "80-160 word vivid English scene description", "char_captions": []}'
     )
@@ -1597,6 +1759,115 @@ def _canonical_tag_key(tag: str) -> str:
     return t
 
 
+def _unwrap_scene_anchor_tokens(token: str, *, _depth: int = 0) -> list[str]:
+    """Recursively unwrap NAI weight/bracket wrappers (``1.1::...::``, ``(tag:1.2)``, ``{tag}``)
+    and flatten inner comma-separated tags into clean plain phrases."""
+    cleaned = (token or "").strip().strip("\"'`").strip()
+    if not cleaned:
+        return []
+    if _depth >= _MAX_TAG_FILTER_DEPTH:
+        return [cleaned]
+
+    dc_match = _WEIGHT_DOUBLE_COLON_RE.fullmatch(cleaned)
+    if dc_match:
+        inner = dc_match.group(2).strip()
+        if not inner:
+            return []
+        out: list[str] = []
+        for part in _split_top_level_tags(inner):
+            out.extend(_unwrap_scene_anchor_tokens(part, _depth=_depth + 1))
+        return out
+
+    if _has_enclosing_bracket_pair(cleaned):
+        open_ch = cleaned[0]
+        inner = cleaned[1:-1].strip()
+        if open_ch == "(":
+            inner = _TRAILING_COLON_WEIGHT_RE.sub("", inner).strip()
+        if not inner:
+            return []
+        out = []
+        for part in _split_top_level_tags(inner):
+            out.extend(_unwrap_scene_anchor_tokens(part, _depth=_depth + 1))
+        return out
+
+    return [cleaned]
+
+
+def extract_scene_anchor_from_bg_prompt(
+    bg_prompt: str,
+    *,
+    max_chars: int = _SCENE_ANCHOR_MAX_CHARS,
+) -> str:
+    """Extract character-safe fixed room decor tags from ``rooms.bg_prompt``.
+
+    Unwraps NAI weight/bracket syntax (e.g. ``1.1::watercolor (medium)::`` or
+    ``1.2::warm oak table::``), strictly strips empty-room/anti-human phrases
+    (``no humans``, ``nobody``, ``empty room``, ``no people``, ``without humans``,
+    ``uninhabited``, ``deserted``, etc.) and conflicting quality/medium/map-view/UI
+    prefixes, preserves concrete architecture/furniture/materials/props, deduplicates
+    case-insensitively, and safely bounds output length to ``max_chars`` (default 400).
+    """
+    if not isinstance(bg_prompt, str) or not bg_prompt.strip():
+        return ""
+
+    text = bg_prompt.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("，", ", ").replace("、", ", ").replace("；", ", ").replace("。", ", ")
+    text = text.replace("\n", ", ").replace(";", ", ")
+    # Split sentence-ending periods (e.g. GPT_IMAGE_NO_PEOPLE_SUFFIX) without breaking decimal weights like 1.1::...::
+    text = re.sub(r"\.+(?=\s|$)", ", ", text)
+    normalized = normalize_prompt(text)
+    if not normalized:
+        return ""
+
+    raw_tokens = _split_top_level_tags(normalized)
+    kept: list[str] = []
+    seen_keys: set[str] = set()
+    cur_len = 0
+    limit = max(0, int(max_chars))
+
+    for raw_tok in raw_tokens:
+        for plain in _unwrap_scene_anchor_tokens(raw_tok):
+            clean_tok = re.sub(r"\s+", " ", plain).strip().strip(".,;").strip()
+            if not clean_tok:
+                continue
+            key = _canonical_tag_key(clean_tok)
+            if not key:
+                continue
+
+            if key in _SCENE_ANCHOR_ANTI_HUMAN_TAGS or _SCENE_ANCHOR_ANTI_HUMAN_RE.search(key):
+                continue
+
+            if (
+                key in _SCENE_ANCHOR_CONFLICT_EXACT_TAGS
+                or _NAI_ARTIST_TAG_RE.match(key)
+                or _SCENE_ANCHOR_CONFLICT_PATTERN_RE.search(key)
+            ):
+                continue
+
+            if key in seen_keys:
+                continue
+
+            if limit > 0:
+                sep_len = 2 if kept else 0
+                if cur_len + sep_len + len(clean_tok) > limit:
+                    if not kept:
+                        truncated = clean_tok[:limit]
+                        if len(clean_tok) > limit and " " in truncated:
+                            candidate = truncated.rsplit(" ", 1)[0].rstrip(" ,;.")
+                            if candidate:
+                                truncated = candidate
+                        truncated = truncated.rstrip(" ,;.")
+                        if truncated:
+                            kept.append(truncated)
+                    break
+                cur_len += sep_len + len(clean_tok)
+
+            seen_keys.add(key)
+            kept.append(clean_tok)
+
+    return ", ".join(kept)
+
+
 def _collect_canonical_tag_keys(tokens: list[str], *, _depth: int = 0) -> set[str]:
     """Collect canonical lowercase keys for every leaf tag, including inside weight/bracket blocks."""
     keys: set[str] = set()
@@ -1702,7 +1973,7 @@ def _sanitize_nai_tags(
         return ""
 
     raw_tokens = _split_top_level_tags(normalized)
-    hard_forbidden: set[str] = set()
+    hard_forbidden: set[str] = set(_SCENE_ANCHOR_ANTI_HUMAN_TAGS)
     if mode == "scene":
         hard_forbidden.update(_SCENE_FORBIDDEN_SELFIE_TAGS)
         if framing_mode in ("pov_hands", "two_person"):
@@ -3162,6 +3433,29 @@ async def compose_image_prompt_with_chat_main(
     place_desc = str(room.get("place_description") or "").strip()
     room_desc = str(room.get("room_description") or room.get("description") or "").strip()
 
+    if "room_bg_prompt" in room or "bg_prompt" in room:
+        room_bg_prompt = str(room.get("room_bg_prompt") or room.get("bg_prompt") or "").strip()
+    else:
+        room_bg_prompt = ""
+        lookup_room_id = str(
+            room.get("room_id") or room.get("id") or target_msg.get("room_id") or ""
+        ).strip()
+        if lookup_room_id:
+            try:
+                bg_row = await db.fetchone(
+                    "SELECT bg_prompt FROM rooms WHERE id = ?",
+                    (lookup_room_id,),
+                )
+                if bg_row is not None and bg_row["bg_prompt"]:
+                    room_bg_prompt = str(bg_row["bg_prompt"]).strip()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Chat image prompt room bg_prompt lookup failed for room_id=%s: %s",
+                    lookup_room_id,
+                    exc,
+                )
+    room_scene_anchor = extract_scene_anchor_from_bg_prompt(room_bg_prompt)
+
     if place_name and room_name:
         location_label = f"{place_name} · {room_name}"
     else:
@@ -3178,6 +3472,8 @@ async def compose_image_prompt_with_chat_main(
         env_lines.append(f"- 地点环境：{place_desc}")
     if room_desc:
         env_lines.append(f"- 房间陈设：{room_desc}")
+    if room_scene_anchor:
+        env_lines.append(f"- 固定场景视觉锚点 (Room Fixed Decor)：{room_scene_anchor}")
 
     user_speaker_label = f"主角（{user_name}）" if user_name and user_name != "你" else "主角（你）"
     recent_list = list(recent_messages or [])[-6:]
@@ -3495,6 +3791,7 @@ async def _load_room_info(db: Database, room_id: str | None, char_id: str) -> di
         SELECT r.id AS room_id,
                r.name AS room_name,
                r.description AS room_description,
+               r.bg_prompt AS room_bg_prompt,
                tp.id AS place_id,
                tp.name AS place_name,
                tp.description AS place_description

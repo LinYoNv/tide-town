@@ -33,13 +33,20 @@ from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import (
     BUILTIN_TIDE_TOWN_WORLD_ID,
+    DEFAULT_FLOORPLAN_PROMPTS,
+    DEFAULT_ROOM_BG_PROMPTS,
     DEFAULT_ROOM_ROLES,
+    DEFAULT_TIDE_TOWN_DAY_PROMPT,
+    DEFAULT_TIDE_TOWN_MAP_NEGATIVE_PROMPT,
+    DEFAULT_TIDE_TOWN_NIGHT_PROMPT,
     SCHEMA_VERSION,
     run_migrations,
 )
 from app.image_gen.chat_image import (
     _build_image_system_prompt,
+    _load_room_info,
     compose_image_prompt_with_chat_main,
+    extract_scene_anchor_from_bg_prompt,
 )
 from app.llm.client import LLMResult
 from app.main import create_app
@@ -413,7 +420,9 @@ def _build_legacy_v9_db_sync(db_path: Path, *, now: str, custom_world_prompt: st
             );
 
             DELETE FROM schema_migrations WHERE version >= 10;
-            DELETE FROM system_config WHERE key IN ('active_world_id', 'builtin_tide_town_seeded');
+            DELETE FROM system_config WHERE key IN (
+              'active_world_id', 'builtin_tide_town_seeded', 'builtin_tide_town_prompts_seeded'
+            );
             """
         )
 
@@ -3059,3 +3068,493 @@ async def test_regression_inactive_world_clear_town_bg_gc_and_tide_town_restore_
         active_after = (await client.get("/api/map/town", headers=headers)).json()
         assert active_after["world"]["id"] == "cyber_active"
         assert active_after["map_config"]["bg_mode"] == "custom"
+
+
+# ===========================================================================
+# Group 7: 内置潮汐小镇固定场景提示词回填 & 聊天生图场景一致性闭环
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_cold_start_tide_town_default_prompts_and_empty_visual_style(tmp_path: Path) -> None:
+    """Cold start populates all 12 Tide Town room bg_prompts, 5 floorplan_prompts, overview prompts,
+    map_negative_prompt, and builtin_tide_town_prompts_seeded='1' while keeping visual_style_prompt=''."""
+    assert SCHEMA_VERSION == 10
+    db = Database(tmp_path / "cold_prompts.db")
+    await db.connect()
+    try:
+        await run_migrations(db)
+        await run_migrations(db)  # strictly idempotent
+
+        assert await db.get_config("builtin_tide_town_prompts_seeded") == "1"
+
+        world = await db.fetchone("SELECT * FROM worlds WHERE id = ?", (BUILTIN_TIDE_TOWN_WORLD_ID,))
+        assert world is not None
+        assert world["visual_style_prompt"] == ""
+        assert world["map_negative_prompt"] == DEFAULT_TIDE_TOWN_MAP_NEGATIVE_PROMPT
+        assert len(world["map_negative_prompt"]) > 50
+
+        world_mc = json.loads(str(world["map_config_json"]))
+        assert world_mc["day_prompt"] == DEFAULT_TIDE_TOWN_DAY_PROMPT
+        assert world_mc["night_prompt"] == DEFAULT_TIDE_TOWN_NIGHT_PROMPT
+
+        sys_mc = await db.get_config("town_map_config")
+        assert isinstance(sys_mc, dict)
+        assert sys_mc["day_prompt"] == DEFAULT_TIDE_TOWN_DAY_PROMPT
+        assert sys_mc["night_prompt"] == DEFAULT_TIDE_TOWN_NIGHT_PROMPT
+
+        # All 12 built-in rooms have non-empty exact default bg_prompts
+        room_rows = await db.fetchall("SELECT id, bg_prompt FROM rooms")
+        actual_room_prompts = {str(r["id"]): str(r["bg_prompt"] or "") for r in room_rows}
+        assert set(actual_room_prompts.keys()) == set(DEFAULT_ROOM_BG_PROMPTS.keys())
+        assert all(val.strip() for val in actual_room_prompts.values())
+        assert actual_room_prompts == DEFAULT_ROOM_BG_PROMPTS
+        assert "wooden countertop" in actual_room_prompts["home_kitchen"]
+
+        # All 5 built-in floors include floorplan_prompt with top-down cutaway & no humans, no text
+        place_rows = await db.fetchall(
+            "SELECT id, floors_json FROM town_places WHERE world_id = ?",
+            (BUILTIN_TIDE_TOWN_WORLD_ID,),
+        )
+        found_floor_prompts: dict[tuple[str, str], str] = {}
+        for prow in place_rows:
+            pid = str(prow["id"])
+            for fl in json.loads(str(prow["floors_json"])):
+                fid = str(fl["id"])
+                found_floor_prompts[(pid, fid)] = str(fl.get("floorplan_prompt") or "")
+
+        assert set(found_floor_prompts.keys()) == set(DEFAULT_FLOORPLAN_PROMPTS.keys())
+        for key, prompt_val in found_floor_prompts.items():
+            assert prompt_val == DEFAULT_FLOORPLAN_PROMPTS[key]
+            assert "2D top-down architectural cutaway floorplan" in prompt_val
+            assert "no humans, no text" in prompt_val
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_existing_v10_db_backfills_empty_prompts_preserves_custom_and_never_resurrects(
+    tmp_path: Path,
+) -> None:
+    """Upgrading an existing v10 DB backfills only empty prompts, preserves user overrides,
+    and NEVER resurrects prompts explicitly cleared by the user after seeding."""
+    now = utc_now_iso()
+    db = Database(tmp_path / "existing_v10_backfill.db")
+    await db.connect()
+    try:
+        await run_migrations(db)
+
+        # Simulate a pre-existing v10 production DB before builtin_tide_town_prompts_seeded existed
+        home_floors_legacy = json.dumps(
+            [
+                {"id": "1f", "name": "一楼 · 公共区", "sort_order": 1, "bg_cleared": False},
+                {
+                    "id": "2f",
+                    "name": "二楼 · 卧室区",
+                    "sort_order": 2,
+                    "bg_cleared": False,
+                    "floorplan_prompt": "custom 2f floorplan prompt",
+                },
+            ],
+            ensure_ascii=False,
+        )
+        legacy_mc = json.dumps(
+            {
+                "time_of_day_override": "dusk",
+                "bg_cleared": False,
+                "day_prompt": "custom user day prompt",
+                "night_prompt": "",
+            },
+            ensure_ascii=False,
+        )
+        async with db.write_transaction() as conn:
+            await conn.execute(
+                "DELETE FROM system_config WHERE key = 'builtin_tide_town_prompts_seeded'"
+            )
+            await conn.execute(
+                "UPDATE rooms SET bg_prompt = '' WHERE id = 'home_kitchen'"
+            )
+            await conn.execute(
+                "UPDATE rooms SET bg_prompt = 'custom user sofa' WHERE id = 'home_living'"
+            )
+            await conn.execute(
+                "UPDATE town_places SET floors_json = ? WHERE id = 'home'",
+                (home_floors_legacy,),
+            )
+            await conn.execute(
+                """
+                UPDATE worlds
+                SET map_negative_prompt = '', map_config_json = ?, visual_style_prompt = ''
+                WHERE id = ?
+                """,
+                (legacy_mc, BUILTIN_TIDE_TOWN_WORLD_ID),
+            )
+            await conn.execute(
+                """
+                INSERT INTO system_config (key, value_json, updated_at)
+                VALUES ('town_map_config', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (legacy_mc, now),
+            )
+
+        # First run_migrations() performs one-time non-destructive backfill
+        await run_migrations(db)
+
+        assert await db.get_config("builtin_tide_town_prompts_seeded") == "1"
+
+        kitchen = await db.fetchone("SELECT bg_prompt FROM rooms WHERE id = 'home_kitchen'")
+        living = await db.fetchone("SELECT bg_prompt FROM rooms WHERE id = 'home_living'")
+        assert kitchen is not None and kitchen["bg_prompt"] == DEFAULT_ROOM_BG_PROMPTS["home_kitchen"]
+        assert "wooden countertop" in kitchen["bg_prompt"]
+        assert living is not None and living["bg_prompt"] == "custom user sofa"
+
+        world = await db.fetchone(
+            "SELECT visual_style_prompt, map_negative_prompt, map_config_json FROM worlds WHERE id = ?",
+            (BUILTIN_TIDE_TOWN_WORLD_ID,),
+        )
+        assert world is not None
+        assert world["visual_style_prompt"] == ""
+        assert world["map_negative_prompt"] == DEFAULT_TIDE_TOWN_MAP_NEGATIVE_PROMPT
+        world_mc = json.loads(str(world["map_config_json"]))
+        assert world_mc["time_of_day_override"] == "dusk"
+        assert world_mc["day_prompt"] == "custom user day prompt"
+        assert world_mc["night_prompt"] == DEFAULT_TIDE_TOWN_NIGHT_PROMPT
+
+        sys_mc = await db.get_config("town_map_config")
+        assert isinstance(sys_mc, dict)
+        assert sys_mc["time_of_day_override"] == "dusk"
+        assert sys_mc["day_prompt"] == "custom user day prompt"
+        assert sys_mc["night_prompt"] == DEFAULT_TIDE_TOWN_NIGHT_PROMPT
+
+        home_row = await db.fetchone("SELECT floors_json FROM town_places WHERE id = 'home'")
+        assert home_row is not None
+        home_floors = {fl["id"]: fl for fl in json.loads(str(home_row["floors_json"]))}
+        assert home_floors["1f"]["floorplan_prompt"] == DEFAULT_FLOORPLAN_PROMPTS[("home", "1f")]
+        assert home_floors["2f"]["floorplan_prompt"] == "custom 2f floorplan prompt"
+
+        # User explicitly clears home_kitchen.bg_prompt & map_negative_prompt -> subsequent restarts NEVER resurrect!
+        await db.execute_write("UPDATE rooms SET bg_prompt = '' WHERE id = 'home_kitchen'")
+        await db.execute_write(
+            "UPDATE worlds SET map_negative_prompt = '' WHERE id = ?",
+            (BUILTIN_TIDE_TOWN_WORLD_ID,),
+        )
+        await run_migrations(db)
+        await run_migrations(db)
+
+        kitchen_after = await db.fetchone("SELECT bg_prompt FROM rooms WHERE id = 'home_kitchen'")
+        world_after = await db.fetchone(
+            "SELECT map_negative_prompt FROM worlds WHERE id = ?",
+            (BUILTIN_TIDE_TOWN_WORLD_ID,),
+        )
+        assert kitchen_after is not None and kitchen_after["bg_prompt"] == ""
+        assert world_after is not None and world_after["map_negative_prompt"] == ""
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_existing_v10_backfill_when_other_world_active_does_not_overwrite_active_town_map_config(
+    tmp_path: Path,
+) -> None:
+    """When a custom world is active during backfill, tide_town worlds/rooms backfill without touching active world's config."""
+    settings = Settings(data_dir=tmp_path / "data", admin_password=TEST_PASSWORD)
+    settings.ensure_data_dirs()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        await run_migrations(db)
+        world_svc = WorldService(db=db, settings=settings)
+        await world_svc.import_world_pack(_make_cyber_world_pack(with_assets=False), activate=True)
+
+        cyber_sys_mc_before = await db.get_config("town_map_config")
+        assert isinstance(cyber_sys_mc_before, dict)
+        assert "cyberpunk" in str(cyber_sys_mc_before.get("day_prompt") or "")
+
+        # Reset tide_town prompts + flag while cyber_neon_city remains active
+        async with db.write_transaction() as conn:
+            await conn.execute(
+                "DELETE FROM system_config WHERE key = 'builtin_tide_town_prompts_seeded'"
+            )
+            await conn.execute("UPDATE rooms SET bg_prompt = '' WHERE id = 'home_kitchen'")
+            await conn.execute(
+                "UPDATE worlds SET map_config_json = '{}', map_negative_prompt = '' WHERE id = ?",
+                (BUILTIN_TIDE_TOWN_WORLD_ID,),
+            )
+
+        await run_migrations(db)
+
+        # tide_town backfilled cleanly
+        tt_world = await db.fetchone(
+            "SELECT map_config_json, map_negative_prompt FROM worlds WHERE id = ?",
+            (BUILTIN_TIDE_TOWN_WORLD_ID,),
+        )
+        assert tt_world is not None
+        assert tt_world["map_negative_prompt"] == DEFAULT_TIDE_TOWN_MAP_NEGATIVE_PROMPT
+        tt_mc = json.loads(str(tt_world["map_config_json"]))
+        assert tt_mc["day_prompt"] == DEFAULT_TIDE_TOWN_DAY_PROMPT
+        assert tt_mc["night_prompt"] == DEFAULT_TIDE_TOWN_NIGHT_PROMPT
+
+        # Active cyber_neon_city's system_config.town_map_config remained completely untouched
+        cyber_sys_mc_after = await db.get_config("town_map_config")
+        assert cyber_sys_mc_after == cyber_sys_mc_before
+    finally:
+        await db.close()
+
+
+def test_extract_scene_anchor_from_bg_prompt_strips_forbidden_and_preserves_decor() -> None:
+    """extract_scene_anchor_from_bg_prompt removes anti-human, quality, watercolor/storybook,
+    and map-view prefixes while preserving clean unwrapped furniture/architecture tags."""
+    # 1. Real built-in home_kitchen prompt
+    kitchen_anchor = extract_scene_anchor_from_bg_prompt(DEFAULT_ROOM_BG_PROMPTS["home_kitchen"])
+    assert len(kitchen_anchor) <= 400
+    for expected in (
+        "cozy tidy Japanese open kitchen interior",
+        "clean wooden countertop",
+        "kettle",
+        "ceramic mugs",
+        "glass spice jars",
+        "lace curtain",
+        "warm cream tiles",
+        "fresh herbs in small pot",
+    ):
+        assert expected in kitchen_anchor
+    lowered_kitchen = kitchen_anchor.lower()
+    for forbidden in (
+        "no humans",
+        "masterpiece",
+        "best quality",
+        "very aesthetic",
+        "watercolor",
+        "hand-painted",
+        "background art",
+    ):
+        assert forbidden not in lowered_kitchen
+
+    # 2. Adversarial mixed prompt with weights, casing, anti-human variants, map/UI tags, and duplicates
+    mixed_prompt = (
+        "NO HUMANS, Nobody, Empty Room, empty interior, no people, no characters, no person, "
+        "without people, without humans, uninhabited, deserted, "
+        "masterpiece, best quality, very aesthetic, absurdres, highres, "
+        "1.1::watercolor (medium)::, colored pencil, storybook illustration, "
+        "hand-painted anime background art, anime background, background art, "
+        "2D top-down, top-down, bird's-eye view, architectural cutaway, floorplan, "
+        "top-down floorplan, diorama, no text, no watermark, no UI, no UI overlay, "
+        "no logo, no signature, border, frame, "
+        "1.2::warm oak table::, (ceramic mugs:1.15), Warm Oak Table, brass reading lamp. "
+        "No people, no characters, no text, no watermark, no UI overlay."
+    )
+    cleaned = extract_scene_anchor_from_bg_prompt(mixed_prompt)
+    assert cleaned == "warm oak table, ceramic mugs, brass reading lamp"
+    assert "1.2::" not in cleaned
+    assert ":1.15" not in cleaned
+
+    # 3. Sweep all 12 built-in room prompts: every anchor non-empty, <= 400 chars, zero forbidden leakage
+    for rid, raw_prompt in DEFAULT_ROOM_BG_PROMPTS.items():
+        anchor = extract_scene_anchor_from_bg_prompt(raw_prompt)
+        assert anchor, f"Empty scene anchor for {rid}"
+        assert len(anchor) <= 400, f"Scene anchor exceeded 400 chars for {rid}: {len(anchor)}"
+        low = anchor.lower()
+        assert "no humans" not in low
+        assert "nobody" not in low
+        assert "watercolor" not in low
+        assert "masterpiece" not in low
+        assert "background art" not in low
+
+
+def test_extract_scene_anchor_from_bg_prompt_empty_and_length_cap_safety() -> None:
+    """Empty, whitespace-only, forbidden-only, and over-long inputs are handled safely within 400 chars."""
+    assert extract_scene_anchor_from_bg_prompt("") == ""
+    assert extract_scene_anchor_from_bg_prompt("   \n\t  ") == ""
+    assert (
+        extract_scene_anchor_from_bg_prompt(
+            "no humans, nobody, 1.1::watercolor (medium)::, masterpiece, 2D top-down floorplan, no text"
+        )
+        == ""
+    )
+
+    # Many valid decor tags > 800 chars -> bounded <= 400 chars without mid-tag truncation
+    many_tags = ", ".join(f"vintage oak shelf item {idx}" for idx in range(1, 50))
+    bounded = extract_scene_anchor_from_bg_prompt(many_tags)
+    assert 0 < len(bounded) <= 400
+    assert not bounded.endswith(",")
+    assert bounded.startswith("vintage oak shelf item 1")
+
+    # Single comma-less paragraph > 500 chars -> safely bounded <= 400 chars
+    long_prose = " ".join(["warm sunlit oak cabinetry"] * 30)
+    bounded_prose = extract_scene_anchor_from_bg_prompt(long_prose)
+    assert 0 < len(bounded_prose) <= 400
+
+
+@pytest.mark.asyncio
+async def test_chat_image_scene_and_selfie_inject_cleaned_room_scene_anchor(tmp_path: Path) -> None:
+    """Both scene and selfie chat image prompt planning receive cleaned fixed room decor from rooms.bg_prompt
+    without 'no humans' or 'watercolor', and _sanitize_nai_tags strips any echoed 'no humans'."""
+    settings = Settings(data_dir=tmp_path / "data", admin_password=TEST_PASSWORD)
+    settings.ensure_data_dirs()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        await run_migrations(db)
+        await _seed_character(
+            db,
+            char_id="char_a",
+            name="林汐",
+            room_id="home_kitchen",
+            bedroom_room_id="home_char_a_bedroom",
+        )
+
+        # Verify SQL loader includes rooms.bg_prompt
+        room_info = await _load_room_info(db, "home_kitchen", "char_a")
+        assert room_info is not None
+        assert room_info["room_bg_prompt"] == DEFAULT_ROOM_BG_PROMPTS["home_kitchen"]
+
+        # [STUB: LLM] Return scene JSON (with deliberate echoed 'no humans' to verify defense-in-depth) + selfie tags
+        stub_llm = _StubLLM(
+            [
+                {
+                    "framing_mode": "solo_scene",
+                    "includes_protagonist": False,
+                    "prompt": (
+                        "1girl, solo, silver hair, brewing tea, no humans, "
+                        "cozy tidy Japanese open kitchen interior, clean wooden countertop, kettle, ceramic mugs"
+                    ),
+                    "char_captions": [],
+                },
+                (
+                    "1girl, solo, selfie, looking at viewer, silver hair, holding ceramic mug, "
+                    "cozy tidy Japanese open kitchen interior, clean wooden countertop, kettle"
+                ),
+            ]
+        )
+        primary_char = {
+            "id": "char_a",
+            "name": "林汐",
+            "appearance_tags": "silver hair, violet eyes",
+            "persona_text": "你是林汐，银发紫眸，温和细心。",
+        }
+        target_msg = {
+            "id": 101,
+            "sender_id": "char_a",
+            "sender_name": "林汐",
+            "room_id": "home_kitchen",
+            "content": "刚烧好水，在厨房给你泡杯热茶呀。",
+        }
+
+        scene_res = await compose_image_prompt_with_chat_main(
+            db,
+            stub_llm,
+            mode="scene",
+            backend_type="nai_native",
+            target_msg=target_msg,
+            primary_char=primary_char,
+            room_info=room_info,
+            local_hour=21,
+        )
+        selfie_res = await compose_image_prompt_with_chat_main(
+            db,
+            stub_llm,
+            mode="selfie",
+            backend_type="nai_native",
+            target_msg=target_msg,
+            primary_char=primary_char,
+            room_info=room_info,
+            local_hour=21,
+        )
+
+        assert len(stub_llm.calls) == 2
+        for call in stub_llm.calls:
+            user_ctx = call["messages"][0]["content"]
+            sys_prompt = call["system_prompt"]
+            assert "固定场景视觉锚点 (Room Fixed Decor)" in user_ctx
+            assert "cozy tidy Japanese open kitchen interior" in user_ctx
+            assert "clean wooden countertop" in user_ctx
+            assert "kettle" in user_ctx
+            assert "ceramic mugs" in user_ctx
+            assert "no humans" not in user_ctx.lower()
+            assert "watercolor" not in user_ctx.lower()
+            assert "hand-painted anime background art" not in user_ctx.lower()
+            assert "固定场景视觉锚点 (Room Fixed Decor)" in sys_prompt
+
+        # Defense-in-depth: even if LLM echoed 'no humans', sanitizer strips it from final prompt
+        assert "no humans" not in scene_res.prompt.lower()
+        assert "clean wooden countertop" in scene_res.prompt
+        assert "no humans" not in selfie_res.prompt.lower()
+        assert "clean wooden countertop" in selfie_res.prompt
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_image_empty_room_bg_prompt_has_zero_regression(tmp_path: Path) -> None:
+    """When a room's bg_prompt is empty, chat image planning omits the Room Fixed Decor line cleanly."""
+    settings = Settings(data_dir=tmp_path / "data", admin_password=TEST_PASSWORD)
+    settings.ensure_data_dirs()
+    db = Database(settings.db_path)
+    await db.connect()
+    try:
+        await run_migrations(db)
+        await db.execute_write("UPDATE rooms SET bg_prompt = '' WHERE id = 'home_kitchen'")
+        await _seed_character(
+            db,
+            char_id="char_a",
+            name="林汐",
+            room_id="home_kitchen",
+            bedroom_room_id="home_char_a_bedroom",
+        )
+
+        room_info = await _load_room_info(db, "home_kitchen", "char_a")
+        assert room_info is not None
+        assert room_info["room_bg_prompt"] == ""
+
+        stub_llm = _StubLLM(
+            [
+                {
+                    "framing_mode": "solo_scene",
+                    "includes_protagonist": False,
+                    "prompt": "1girl, solo, silver hair, standing in kitchen, warm lighting",
+                    "char_captions": [],
+                },
+                "1girl, solo, selfie, looking at viewer, silver hair, warm kitchen lighting",
+            ]
+        )
+        primary_char = {
+            "id": "char_a",
+            "name": "林汐",
+            "appearance_tags": "silver hair, violet eyes",
+            "persona_text": "你是林汐。",
+        }
+        target_msg = {
+            "id": 102,
+            "sender_id": "char_a",
+            "sender_name": "林汐",
+            "room_id": "home_kitchen",
+            "content": "来看看晚饭吃什么吧。",
+        }
+
+        scene_res = await compose_image_prompt_with_chat_main(
+            db,
+            stub_llm,
+            mode="scene",
+            backend_type="nai_native",
+            target_msg=target_msg,
+            primary_char=primary_char,
+            room_info=room_info,
+        )
+        selfie_res = await compose_image_prompt_with_chat_main(
+            db,
+            stub_llm,
+            mode="selfie",
+            backend_type="nai_native",
+            target_msg=target_msg,
+            primary_char=primary_char,
+            room_info=room_info,
+        )
+
+        assert len(stub_llm.calls) == 2
+        for call in stub_llm.calls:
+            assert "固定场景视觉锚点" not in call["messages"][0]["content"]
+        assert "1girl" in scene_res.prompt
+        assert "selfie" in selfie_res.prompt
+    finally:
+        await db.close()

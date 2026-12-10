@@ -2268,13 +2268,16 @@ export function WorldWizardDialog({
                                     }
                                     className={`text-[11px] font-medium text-[#6E6259] hover:text-[#2C2520] inline-flex items-center gap-1 cursor-pointer rounded ${FOCUS_RING}`}
                                   >
-                                    <span>英文生图 Prompt（bg_prompt）</span>
+                                    <span>房间固定场景英文提示词 (bg_prompt)</span>
                                     {showPrompt ? (
                                       <ChevronUp className="w-3 h-3" aria-hidden="true" />
                                     ) : (
                                       <ChevronDown className="w-3 h-3" aria-hidden="true" />
                                     )}
                                   </button>
+                                  <p className="text-[11px] text-[#7C7066] leading-relaxed mt-0.5">
+                                    用于生成房间底图，并自动作为聊天「场景画 / 自拍」的固定装潢场景锚点（聊天生图时会自动忽略 no humans 等空镜词）
+                                  </p>
                                   {showPrompt && (
                                     <textarea
                                       rows={2}

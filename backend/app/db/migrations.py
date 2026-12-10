@@ -578,6 +578,159 @@ CREATE TABLE IF NOT EXISTS character_world_profiles (
 CREATE INDEX IF NOT EXISTS idx_char_world_profiles_world ON character_world_profiles(world_id);
 """
 
+DEFAULT_TIDE_TOWN_DAY_PROMPT: str = (
+    "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+    "1.1::storybook illustration::, cozy Japanese countryside town map, gentle bird's-eye view, "
+    "slightly tilted top-down diorama landscape, hand-painted watercolor and colored pencil "
+    "illustration, soft sunlit afternoon, pastel cream and sage green palette, clean open "
+    "composition with generous grassy breathing room around each building, a gentle light-blue "
+    "winding river flowing horizontally across the middle with a small wooden footbridge, cream "
+    "cobblestone paths connecting four distinct landmarks: a cozy two-story cream house with "
+    "terracotta red roof and small garden in the upper left, a charming corner cafe with "
+    "slate-blue roof and warm orange awning in the upper right, a quiet wooden-roof bookstore "
+    "with a tiny second-floor terrace in the lower left, and a peaceful park with a clear round "
+    "pond, wooden bench, and lush green trees in the lower right, fluffy rounded trees, soft warm "
+    "shadows, delicate watercolor paper texture, peaceful healing atmosphere"
+)
+
+DEFAULT_TIDE_TOWN_NIGHT_PROMPT: str = (
+    "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+    "cozy Japanese countryside town map at quiet starry night, crescent moon and tiny warm "
+    "stars in deep indigo-navy sky, gentle bird's-eye view top-down diorama, hand-painted "
+    "storybook illustration, warm golden glowing windows on a red-roof two-story house in "
+    "the upper left, warm amber lights inside a corner cafe in the upper right, soft lamp "
+    "glow from a wooden bookstore in the lower left, and a peaceful moonlight park pond with "
+    "one warm glowing street lamp in the lower right, winding dark-blue river with small "
+    "wooden footbridge, cozy serene night atmosphere"
+)
+
+DEFAULT_TIDE_TOWN_MAP_NEGATIVE_PROMPT: str = (
+    "humans, girl, boy, character, people, person, crowd, animal person, text, letters, kanji, "
+    "english text, watermark, signature, logo, label, signpost text, map legend, compass rose, "
+    "grid lines, ui, hud, frame, border, dark, gloomy, horror, realistic photo, photorealistic, "
+    "3d render, cg, cluttered, noisy, lowres, bad quality, worst quality, blurry, deformed "
+    "buildings, modern skyscrapers, cars, traffic, neon lights"
+)
+
+DEFAULT_FLOORPLAN_PROMPTS: dict[tuple[str, str], str] = {
+    ("home", "1f"): (
+        "no humans, no text, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "2D top-down architectural cutaway floorplan of a cozy Japanese house first floor, "
+        "living room with soft beige fabric sofa and natural oak coffee table on the left, "
+        "tidy open kitchen with wooden countertop on the upper right, clean Japanese bathroom "
+        "with warm cream tiles on the lower right, warm wooden floorboards, soft sunlit pastel "
+        "tones, hand-painted storybook illustration, clean crisp walls, no watermark, no labels"
+    ),
+    ("home", "2f"): (
+        "no humans, no text, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "2D top-down architectural cutaway floorplan of a cozy Japanese house second floor with "
+        "three sunlit bedrooms connected by a warm wooden hallway, minimalist sage-green bedroom "
+        "on the upper left, dusty-rose cozy bedroom on the upper right, garden-facing honey-ochre "
+        "reading bedroom on the lower right, pastel watercolor and colored pencil storybook "
+        "illustration, clean crisp walls, no watermark, no labels"
+    ),
+    ("cafe", "1f"): (
+        "no humans, no text, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "2D top-down architectural cutaway floorplan of a cozy Japanese corner cafe first floor, "
+        "wooden espresso bar counter with high bar stools on the left, sunlit street-facing oak "
+        "window booths on the right, warm wooden floor, potted indoor plants, soft afternoon "
+        "sunlight, hand-painted storybook illustration, clean crisp walls, no watermark, no labels"
+    ),
+    ("park", "1f"): (
+        "no humans, no text, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "2D top-down architectural cutaway floorplan and scenic bird's-eye layout of a peaceful "
+        "Japanese town park, shaded cobblestone walkway lined with lush green sycamore trees on "
+        "the left, sparkling clear round lake with wooden lakeside bench on the right, soft grass "
+        "lawns, dappled afternoon sunlight, hand-painted storybook illustration, no watermark, no labels"
+    ),
+    ("bookstore", "1f"): (
+        "no humans, no text, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "2D top-down architectural cutaway floorplan of a quiet independent Japanese wooden "
+        "bookstore, cozy reading corner with warm oak bookshelves and cushioned armchair on the "
+        "left, open wooden balcony terrace with two rattan chairs, round tea table, and potted "
+        "ivy on the right, warm sunlit afternoon tones, hand-painted storybook illustration, "
+        "clean crisp walls, no watermark, no labels"
+    ),
+}
+
+DEFAULT_ROOM_BG_PROMPTS: dict[str, str] = {
+    "home_living": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "cozy sunlit Japanese living room interior, warm afternoon sunlight streaming through "
+        "floor-to-ceiling window overlooking green trees, soft beige fabric sofa, natural oak "
+        "coffee table with ceramic teapot and open book, potted indoor plants, warm wooden floor, "
+        "hand-painted anime background art, soft pastel tones, peaceful healing atmosphere"
+    ),
+    "home_kitchen": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "cozy tidy Japanese open kitchen interior, clean wooden countertop, kettle, ceramic mugs, "
+        "glass spice jars, soft sunlit window with lace curtain, warm cream tiles, fresh herbs in "
+        "small pot, hand-painted anime background art, pastel warm tones, serene homey mood"
+    ),
+    "home_bath": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "clean peaceful Japanese bathroom interior, warm cream tiles, wooden bath stool and "
+        "hinoki bucket, soft diffused light through frosted window, folded pastel towels, light "
+        "steam atmosphere, small eucalyptus sprig in glass vase, hand-painted anime background art, "
+        "calm healing mood"
+    ),
+    "home_my_bedroom": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "cozy minimalist Japanese bedroom interior, neat single bed with soft sage-green linen "
+        "bedding, wooden study desk beside sunlit window overlooking town trees, warm desk lamp, "
+        "small bookshelf, hand-painted anime background art, calm comfortable atmosphere"
+    ),
+    "home_char_a_bedroom": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "warm gentle young woman's Japanese bedroom interior, soft dusty-rose and cream bedding, "
+        "lace window curtain glowing in afternoon sun, wooden vanity desk with dried flowers and "
+        "notebooks, cozy rug, hand-painted anime background art, delicate tender atmosphere"
+    ),
+    "home_char_b_bedroom": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "serene tidy Japanese bedroom interior facing a small garden, warm honey-ochre and cream "
+        "linen bedding, wooden bookshelf stacked with novels, small potted succulents on sunlit "
+        "windowsill, cozy reading chair, hand-painted anime background art, quiet refined atmosphere"
+    ),
+    "cafe_bar": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "cozy small town cafe counter interior, polished espresso machine, pour-over coffee "
+        "drippers, high wooden bar stools, glass jars of roasted coffee beans, warm pendant lights, "
+        "soft afternoon glow, hand-painted anime background art, aromatic healing mood"
+    ),
+    "cafe_window": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "cozy corner cafe interior beside large street-facing window, warm oak booth table with "
+        "latte cup and butter toast on ceramic plate, slanted golden afternoon sunlight, hanging "
+        "warm lamps, peaceful quiet town street outside window, hand-painted anime background art"
+    ),
+    "park_lake": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "peaceful small town park lakeside wooden bench under dappled sycamore tree shade, "
+        "sparkling gentle lake water with soft ripples, light breeze, distant soft green hills, "
+        "warm sunlit afternoon sky, hand-painted anime background art, serene healing atmosphere"
+    ),
+    "park_path": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "tranquil small town park cobblestone walkway lined with lush green sycamore trees, "
+        "dappled sunlight filtering through leaves, wooden railings and soft grass borders, warm "
+        "peaceful afternoon, hand-painted anime background art, gentle strolling mood"
+    ),
+    "bookstore_reading": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "quiet independent small town wooden bookstore reading corner, tall warm oak bookshelves "
+        "filled with colorful books, cozy cushioned reading chair, warm brass reading lamp, soft "
+        "afternoon sunbeams through window, hand-painted anime background art, nostalgic peaceful mood"
+    ),
+    "bookstore_terrace": (
+        "no humans, masterpiece, best quality, very aesthetic, 1.1::watercolor (medium)::, "
+        "charming second-floor open wooden terrace of a small town bookstore, two rattan chairs "
+        "and a small round table with tea cups and open book, potted ivy along railing, "
+        "overlooking peaceful Japanese countryside town rooftops and trees under warm afternoon "
+        "sky, hand-painted anime background art"
+    ),
+}
+
 DEFAULT_PLACES: list[tuple[str, str, str, str, float, float, str, int]] = [
     ("home", "主角的家", "温暖明亮的两层小镇住宅，窗外能看见树影与斜阳。", "residential", 10.5, 22.0, "home", 1),
     ("cafe", "街角咖啡馆", "转角处的木质门面咖啡馆，空气里飘着烘焙豆与黄油吐司香。", "commercial", 89.5, 21.0, "coffee", 2),
@@ -587,17 +740,47 @@ DEFAULT_PLACES: list[tuple[str, str, str, str, float, float, str, int]] = [
 
 DEFAULT_PLACE_FLOORS: dict[str, list[dict[str, Any]]] = {
     "home": [
-        {"id": "1f", "name": "一楼 · 公共区", "sort_order": 1, "bg_cleared": False},
-        {"id": "2f", "name": "二楼 · 卧室区", "sort_order": 2, "bg_cleared": False},
+        {
+            "id": "1f",
+            "name": "一楼 · 公共区",
+            "sort_order": 1,
+            "bg_cleared": False,
+            "floorplan_prompt": DEFAULT_FLOORPLAN_PROMPTS[("home", "1f")],
+        },
+        {
+            "id": "2f",
+            "name": "二楼 · 卧室区",
+            "sort_order": 2,
+            "bg_cleared": False,
+            "floorplan_prompt": DEFAULT_FLOORPLAN_PROMPTS[("home", "2f")],
+        },
     ],
     "cafe": [
-        {"id": "1f", "name": "一楼 · 咖啡馆", "sort_order": 1, "bg_cleared": False},
+        {
+            "id": "1f",
+            "name": "一楼 · 咖啡馆",
+            "sort_order": 1,
+            "bg_cleared": False,
+            "floorplan_prompt": DEFAULT_FLOORPLAN_PROMPTS[("cafe", "1f")],
+        },
     ],
     "park": [
-        {"id": "1f", "name": "公园全景", "sort_order": 1, "bg_cleared": False},
+        {
+            "id": "1f",
+            "name": "公园全景",
+            "sort_order": 1,
+            "bg_cleared": False,
+            "floorplan_prompt": DEFAULT_FLOORPLAN_PROMPTS[("park", "1f")],
+        },
     ],
     "bookstore": [
-        {"id": "1f", "name": "书店平面图", "sort_order": 1, "bg_cleared": False},
+        {
+            "id": "1f",
+            "name": "书店平面图",
+            "sort_order": 1,
+            "bg_cleared": False,
+            "floorplan_prompt": DEFAULT_FLOORPLAN_PROMPTS[("bookstore", "1f")],
+        },
     ],
 }
 
@@ -1505,6 +1688,180 @@ async def _migrate_v9_to_v10(conn: Any, now: str, *, v10_applied: bool = False) 
         )
 
 
+async def _backfill_builtin_tide_town_prompts(conn: Any, now: str) -> None:
+    """One-time non-destructive backfill of built-in Tide Town map/floorplan/room English prompts.
+
+    Guarded by ``system_config.builtin_tide_town_prompts_seeded == '1'`` so user edits or explicit
+    clears NEVER resurrect across restarts, and ``tide_town.visual_style_prompt`` is NEVER touched.
+    """
+    async with conn.execute(
+        "SELECT value_json FROM system_config WHERE key = 'builtin_tide_town_prompts_seeded'"
+    ) as cur:
+        flag_row = await cur.fetchone()
+    if flag_row is not None and _is_seeded_flag(flag_row["value_json"]):
+        return
+
+    # Resolve currently active world_id so town_map_config is synced ONLY when tide_town is active
+    active_wid = BUILTIN_TIDE_TOWN_WORLD_ID
+    async with conn.execute(
+        "SELECT value_json FROM system_config WHERE key = 'active_world_id'"
+    ) as cur:
+        aw_row = await cur.fetchone()
+    if aw_row is not None and aw_row["value_json"]:
+        try:
+            parsed_aw = json.loads(aw_row["value_json"])
+            if isinstance(parsed_aw, str) and parsed_aw.strip():
+                active_wid = parsed_aw.strip()
+        except (TypeError, ValueError):
+            logger.warning("tide_town prompts backfill: malformed active_world_id; assuming tide_town")
+
+    # 1. Backfill empty map_negative_prompt and map_config_json.{day_prompt, night_prompt} on tide_town
+    async with conn.execute(
+        "SELECT map_negative_prompt, map_config_json FROM worlds WHERE id = ?",
+        (BUILTIN_TIDE_TOWN_WORLD_ID,),
+    ) as cur:
+        wrow = await cur.fetchone()
+
+    if wrow is not None:
+        cur_neg = str(wrow["map_negative_prompt"] or "")
+        new_neg = cur_neg if cur_neg.strip() else DEFAULT_TIDE_TOWN_MAP_NEGATIVE_PROMPT
+
+        world_mc: dict[str, Any] = {}
+        raw_world_mc = wrow["map_config_json"]
+        if isinstance(raw_world_mc, str) and raw_world_mc.strip():
+            try:
+                parsed_wmc = json.loads(raw_world_mc)
+                if isinstance(parsed_wmc, dict):
+                    world_mc = dict(parsed_wmc)
+            except (TypeError, ValueError):
+                logger.warning("tide_town prompts backfill: malformed worlds.map_config_json; defaulting to '{}'")
+
+        sys_mc: dict[str, Any] = {}
+        is_tide_active = active_wid == BUILTIN_TIDE_TOWN_WORLD_ID
+        if is_tide_active:
+            async with conn.execute(
+                "SELECT value_json FROM system_config WHERE key = 'town_map_config'"
+            ) as cur:
+                smc_row = await cur.fetchone()
+            if smc_row is not None and smc_row["value_json"]:
+                try:
+                    parsed_smc = json.loads(smc_row["value_json"])
+                    if isinstance(parsed_smc, dict):
+                        sys_mc = dict(parsed_smc)
+                except (TypeError, ValueError):
+                    logger.warning("tide_town prompts backfill: malformed system_config.town_map_config")
+
+        raw_w_day = world_mc.get("day_prompt") if isinstance(world_mc.get("day_prompt"), str) else ""
+        raw_s_day = sys_mc.get("day_prompt") if (is_tide_active and isinstance(sys_mc.get("day_prompt"), str)) else ""
+        effective_day = (
+            raw_w_day
+            if raw_w_day.strip()
+            else (raw_s_day if raw_s_day.strip() else DEFAULT_TIDE_TOWN_DAY_PROMPT)
+        )
+
+        raw_w_night = world_mc.get("night_prompt") if isinstance(world_mc.get("night_prompt"), str) else ""
+        raw_s_night = (
+            sys_mc.get("night_prompt") if (is_tide_active and isinstance(sys_mc.get("night_prompt"), str)) else ""
+        )
+        effective_night = (
+            raw_w_night
+            if raw_w_night.strip()
+            else (raw_s_night if raw_s_night.strip() else DEFAULT_TIDE_TOWN_NIGHT_PROMPT)
+        )
+
+        world_mc["day_prompt"] = effective_day
+        world_mc["night_prompt"] = effective_night
+        new_world_mc_json = json.dumps(world_mc, ensure_ascii=False)
+
+        if new_neg != cur_neg or new_world_mc_json != str(raw_world_mc or ""):
+            await conn.execute(
+                """
+                UPDATE worlds
+                SET map_negative_prompt = ?, map_config_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_neg, new_world_mc_json, now, BUILTIN_TIDE_TOWN_WORLD_ID),
+            )
+
+        if is_tide_active:
+            merged_sys_mc = {
+                **world_mc,
+                **sys_mc,
+                "day_prompt": effective_day,
+                "night_prompt": effective_night,
+            }
+            await conn.execute(
+                """
+                INSERT INTO system_config (key, value_json, updated_at)
+                VALUES ('town_map_config', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (json.dumps(merged_sys_mc, ensure_ascii=False), now),
+            )
+
+    # 2. Backfill missing/blank floorplan_prompt on tide_town built-in floors (never overwrite custom prompts)
+    async with conn.execute(
+        "SELECT id, floors_json FROM town_places WHERE world_id = ?",
+        (BUILTIN_TIDE_TOWN_WORLD_ID,),
+    ) as cur:
+        place_rows = await cur.fetchall()
+
+    for prow in place_rows:
+        pid = str(prow["id"])
+        raw_floors = prow["floors_json"]
+        if not isinstance(raw_floors, str) or not raw_floors.strip():
+            continue
+        try:
+            floors = json.loads(raw_floors)
+        except (TypeError, ValueError):
+            logger.warning("tide_town prompts backfill: malformed floors_json for place=%s", pid)
+            continue
+        if not isinstance(floors, list):
+            continue
+
+        floors_changed = False
+        for fl in floors:
+            if not isinstance(fl, dict):
+                continue
+            fid = str(fl.get("id") or "").strip()
+            default_fp = DEFAULT_FLOORPLAN_PROMPTS.get((pid, fid))
+            if not default_fp:
+                continue
+            existing_fp = fl.get("floorplan_prompt")
+            if not (isinstance(existing_fp, str) and existing_fp.strip()):
+                fl["floorplan_prompt"] = default_fp
+                floors_changed = True
+
+        if floors_changed:
+            await conn.execute(
+                "UPDATE town_places SET floors_json = ? WHERE id = ? AND world_id = ?",
+                (json.dumps(floors, ensure_ascii=False), pid, BUILTIN_TIDE_TOWN_WORLD_ID),
+            )
+
+    # 3. Backfill blank rooms.bg_prompt ONLY for the 12 built-in room IDs belonging to tide_town
+    for rid, default_bg_prompt in DEFAULT_ROOM_BG_PROMPTS.items():
+        await conn.execute(
+            """
+            UPDATE rooms
+            SET bg_prompt = ?
+            WHERE id = ?
+              AND (bg_prompt IS NULL OR TRIM(bg_prompt) = '')
+              AND place_id IN (SELECT id FROM town_places WHERE world_id = ?)
+            """,
+            (default_bg_prompt, rid, BUILTIN_TIDE_TOWN_WORLD_ID),
+        )
+
+    # 4. Mark one-time prompt seeding completed so explicit user clears never resurrect
+    await conn.execute(
+        """
+        INSERT INTO system_config (key, value_json, updated_at)
+        VALUES ('builtin_tide_town_prompts_seeded', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+        """,
+        (json.dumps("1"), now),
+    )
+
+
 async def run_migrations(db: Database) -> None:
     """Idempotently initialize all business tables + FTS5 + triggers + v2..v10 upgrades + defaults."""
     now = utc_now_iso()
@@ -1674,11 +2031,12 @@ async def run_migrations(db: Database) -> None:
                     layout = DEFAULT_ROOM_FLOORPLAN_LAYOUT.get(rid)
                     default_floor_id = layout[1] if layout is not None else "1f"
                     role, excluded = DEFAULT_ROOM_ROLES.get(rid, ("general", 0))
+                    default_bg_prompt = DEFAULT_ROOM_BG_PROMPTS.get(rid, "")
                     await conn.execute(
                         """
                         INSERT OR IGNORE INTO rooms
                           (id, place_id, name, description, room_x, room_y, icon, sort_order, enabled, created_at, floor_id, room_role, auto_schedule_excluded, bg_prompt)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, '')
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                         """,
                         (
                             rid,
@@ -1693,6 +2051,7 @@ async def run_migrations(db: Database) -> None:
                             default_floor_id,
                             role,
                             excluded,
+                            default_bg_prompt,
                         ),
                     )
 
@@ -1704,6 +2063,9 @@ async def run_migrations(db: Database) -> None:
                 """,
                 (json.dumps("1"), now),
             )
+
+        # One-time non-destructive backfill of built-in Tide Town prompts (cold start + existing v10/legacy DBs)
+        await _backfill_builtin_tide_town_prompts(conn, now)
 
         for sid, skey, dname, section, sorder, enabled, tpl, max_chars in DEFAULT_PROMPT_SLOTS:
             await conn.execute(
