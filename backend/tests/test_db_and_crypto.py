@@ -18,7 +18,7 @@ from app.db.crypto import (
     verify_password,
 )
 from app.db.database import Database, utc_now_iso
-from app.db.migrations import run_migrations
+from app.db.migrations import SCHEMA_VERSION, run_migrations
 
 EXPECTED_BUSINESS_TABLES = {
     "system_config",
@@ -75,10 +75,20 @@ async def test_migrations_idempotent_and_defaults(tmp_path: Path) -> None:
             "home_char_b_bedroom",
         }
 
+        assert SCHEMA_VERSION == 8
+        versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
+        assert versions == set(range(1, SCHEMA_VERSION + 1))
+
         routes = await db.fetchall("SELECT purpose FROM model_routes")
         assert len(routes) == 12
         route_purposes = {r["purpose"] for r in routes}
         assert {"chat_main", "chat_image_prompt"}.issubset(route_purposes)
+        route_cols = {str(r["name"]) for r in await db.fetchall("PRAGMA table_info(model_routes)")}
+        assert {
+            "fallback_provider_id",
+            "fallback_provider_key_id",
+            "fallback_model_id",
+        }.issubset(route_cols)
 
         slots = await db.fetchall("SELECT slot_key FROM prompt_slots ORDER BY sort_order")
         assert [r["slot_key"] for r in slots] == [
@@ -176,8 +186,9 @@ def test_crypto_aes_gcm_roundtrip_and_tokens(tmp_path: Path) -> None:
     secret_path = tmp_path / "app.secret"
     sm = SecretManager(secret_path)
     assert secret_path.exists()
-    mode = stat.S_IMODE(os.stat(secret_path).st_mode)
-    assert mode == 0o600
+    if os.name == "posix":
+        mode = stat.S_IMODE(os.stat(secret_path).st_mode)
+        assert mode == 0o600
 
     plaintext = "sk-test-secret-9988"
     c1 = sm.encrypt(plaintext)

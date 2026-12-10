@@ -4,6 +4,8 @@ import {
   DEFAULT_AIR_MAX_BOT_CHAIN,
   StreamDraftRegistry,
   applyActiveSnapshotToTimeline,
+  extractStreamFallbackMeta,
+  formatModelFallbackToast,
   markPreSnapshotClosedDrafts,
   normalizeAirRelayConfig,
   prepareTimelineForInterruptSend,
@@ -729,4 +731,282 @@ test('legacy events without draft_id fall back cleanly to character_id without b
   assert.equal(consumed.matched?.tempId, -10);
   assert.equal(consumed.replaceTempId, -10);
   assert.equal(registry.hasActiveDrafts(), false);
+});
+
+test('1B mid-stream fallback rotation evicts replaced_draft_id half-bubble, resets delta_seq, and preserves concurrent drafts', () => {
+  let nextTempId = -2;
+  const allocateTempId = () => nextTempId--;
+  const registry = new StreamDraftRegistry();
+
+  // 1. Character A starts primary draft and streams thought + half-finished content up to delta_seq=5
+  const primaryStart = registry.startDraft('char_linxi', 'draft_primary', allocateTempId);
+  assert.equal(primaryStart.status, 'created');
+  assert.equal(primaryStart.draft.tempId, -2);
+
+  // Character B streams concurrently in parallel mode
+  const peerStart = registry.startDraft('char_baitao', 'draft_peer', allocateTempId);
+  assert.equal(peerStart.status, 'created');
+  assert.equal(peerStart.draft.tempId, -3);
+
+  assert.equal(
+    registry.applyDelta({
+      rawCid: 'char_linxi',
+      rawDraftId: 'draft_primary',
+      kind: 'thought',
+      delta: '主模型思路',
+      deltaSeq: 1,
+      allocateTempId,
+    }).status,
+    'applied',
+  );
+  assert.equal(
+    registry.applyDelta({
+      rawCid: 'char_linxi',
+      rawDraftId: 'draft_primary',
+      kind: 'content',
+      delta: '你好，我正准备',
+      deltaSeq: 4,
+      allocateTempId,
+    }).status,
+    'applied',
+  );
+  let drained = registry.drainPendingDeltasByTempId();
+  assert.deepEqual(drained.get(-2), { thought: '主模型思路', content: '你好，我正准备' });
+
+  let timeline: TimelineMessage[] = [
+    makeMsg({ id: 200, seq: 200, sender_type: 'user', sender_id: 'user', content: '晚上吃什么？' }),
+    makeMsg({
+      id: -2,
+      seq: 0,
+      sender_id: 'char_linxi',
+      content: '你好，我正准备',
+      thought_content: '主模型思路',
+      _streaming: true,
+      _draft_id: 'draft_primary',
+    }),
+    makeMsg({
+      id: -3,
+      seq: 0,
+      sender_id: 'char_baitao',
+      content: '',
+      _streaming: true,
+      _draft_id: 'draft_peer',
+    }),
+  ];
+
+  // Queue unflushed deltas for BOTH primary (doomed) and peer (must survive!)
+  assert.equal(
+    registry.applyDelta({
+      rawCid: 'char_linxi',
+      rawDraftId: 'draft_primary',
+      kind: 'content',
+      delta: '被丢弃的残片',
+      deltaSeq: 5,
+      allocateTempId,
+    }).status,
+    'applied',
+  );
+  assert.equal(
+    registry.applyDelta({
+      rawCid: 'char_baitao',
+      rawDraftId: 'draft_peer',
+      kind: 'content',
+      delta: '我想吃火锅！',
+      deltaSeq: 1,
+      allocateTempId,
+    }).status,
+    'applied',
+  );
+
+  // 2. Primary stream drops mid-generation -> backend emits character_start with replaced_draft_id
+  const rotatedStart = registry.startDraft(
+    'char_linxi',
+    'draft_fallback',
+    allocateTempId,
+    0,
+    'draft_primary',
+  );
+  assert.equal(rotatedStart.status, 'created');
+  assert.deepEqual(rotatedStart.evictedTempIds, [-2]);
+  assert.equal(rotatedStart.draft.draftId, 'draft_fallback');
+  assert.equal(rotatedStart.draft.tempId, -4);
+  assert.equal(rotatedStart.draft.deltaSeq, 0);
+  assert.equal(registry.isClosed('draft_primary'), true);
+  assert.equal(registry.getByDraftId('draft_primary'), undefined);
+
+  // Evicted draft's unflushed delta is dropped, while peer's pending delta survives intact
+  drained = registry.drainPendingDeltasByTempId();
+  assert.equal(drained.has(-2), false);
+  assert.deepEqual(drained.get(-3), { thought: '', content: '我想吃火锅！' });
+
+  // Apply eviction & mount clean fallback stub
+  const evictedSet = new Set(rotatedStart.evictedTempIds);
+  timeline = [
+    ...timeline
+      .filter((m) => !evictedSet.has(m.id))
+      .map((m) => (m.id === -3 ? { ...m, content: m.content + '我想吃火锅！' } : m)),
+    makeMsg({
+      id: rotatedStart.draft.tempId,
+      seq: 0,
+      sender_id: 'char_linxi',
+      content: '',
+      thought_content: '',
+      _streaming: true,
+      _draft_id: 'draft_fallback',
+    }),
+  ];
+
+  // Late/out-of-order delta for replaced draft_primary must be ignored strictly
+  assert.equal(
+    registry.applyDelta({
+      rawCid: 'char_linxi',
+      rawDraftId: 'draft_primary',
+      kind: 'content',
+      delta: '迟到残片绝不能串写',
+      deltaSeq: 99,
+      allocateTempId,
+    }).status,
+    'ignored_stale',
+  );
+
+  // New fallback stream starts cleanly from delta_seq=1 (< old primary delta_seq=5!)
+  const fbDelta1 = registry.applyDelta({
+    rawCid: 'char_linxi',
+    rawDraftId: 'draft_fallback',
+    kind: 'content',
+    delta: '我们去吃海边烧烤吧！',
+    deltaSeq: 1,
+    allocateTempId,
+  });
+  assert.equal(fbDelta1.status, 'applied');
+  assert.equal(registry.getByDraftId('draft_fallback')?.deltaSeq, 1);
+
+  const fbDrained = registry.drainPendingDeltasByTempId();
+  assert.deepEqual(fbDrained.get(-4), { thought: '', content: '我们去吃海边烧烤吧！' });
+  timeline = timeline.map((m) =>
+    m.id === -4 ? { ...m, content: m.content + '我们去吃海边烧烤吧！' } : m,
+  );
+
+  // Complete fallback draft cleanly -> promotes -4 to persisted message id=201
+  const consumed = registry.consumeForCompletion({
+    cid: 'char_linxi',
+    rawDraftId: 'draft_fallback',
+    alreadyPersisted: false,
+  });
+  assert.equal(consumed.replaceTempId, -4);
+  timeline = upsertPersistedMessage(
+    timeline,
+    makeParsed(
+      makeMsg({
+        id: 201,
+        seq: 201,
+        sender_id: 'char_linxi',
+        content: '我们去吃海边烧烤吧！',
+      }),
+    ),
+    consumed.replaceTempId,
+  );
+
+  assert.deepEqual(
+    timeline.map((m) => ({ id: m.id, sender: m.sender_id, content: m.content, streaming: m._streaming })),
+    [
+      { id: 200, sender: 'user', content: '晚上吃什么？', streaming: false },
+      { id: -3, sender: 'char_baitao', content: '我想吃火锅！', streaming: true },
+      { id: 201, sender: 'char_linxi', content: '我们去吃海边烧烤吧！', streaming: false },
+    ],
+  );
+});
+
+test('1B replaced_draft_id edge cases: hydration pre-close, legacy bubble eviction, and fallback meta extraction', () => {
+  let nextTempId = -20;
+  const allocateTempId = () => nextTempId--;
+  const registry = new StreamDraftRegistry();
+
+  // Buffered WS events during hydration include a 1B rotation start frame
+  markPreSnapshotClosedDrafts(
+    registry,
+    [
+      {
+        type: 'chat.character_start',
+        run_id: 'run_fb',
+        character_id: 'char_linxi',
+        draft_id: 'draft_new',
+        replaced_draft_id: 'draft_old',
+        fallback_used: true,
+        fallback_from_model: 'model-a',
+        fallback_to_model: 'model-b',
+      },
+    ],
+    new Set(),
+    {
+      active: true,
+      room_key: 'room:living_room',
+      run_id: 'run_fb',
+      drafts: [
+        {
+          draft_id: 'draft_new',
+          character_id: 'char_linxi',
+          content: '新回复',
+          thought_content: '',
+          status: 'streaming',
+          delta_seq: 1,
+        },
+      ],
+    },
+  );
+  assert.equal(registry.isClosed('draft_old'), true);
+  assert.equal(registry.isClosed('draft_new'), false);
+
+  // Explicit replaced_draft_id must evict an existing legacy (null draftId) bubble instead of upgrading it
+  const regLegacy = new StreamDraftRegistry();
+  const legacyStart = regLegacy.startDraft('char_linxi', null, allocateTempId);
+  assert.equal(legacyStart.status, 'created');
+  const replaced = regLegacy.startDraft(
+    'char_linxi',
+    'draft_fb_2',
+    allocateTempId,
+    0,
+    'draft_legacy_old',
+  );
+  assert.equal(replaced.status, 'created');
+  assert.deepEqual(replaced.evictedTempIds, [legacyStart.draft.tempId]);
+  assert.notEqual(replaced.draft.tempId, legacyStart.draft.tempId);
+  assert.equal(regLegacy.isClosed('draft_legacy_old'), true);
+
+  // Extract metadata cleanly from both flat SSE and nested WS payload shapes
+  const sseMeta = extractStreamFallbackMeta({
+    draft_id: 'draft_2',
+    replaced_draft_id: 'draft_1',
+    fallback_used: true,
+    fallback_from_model: 'primary-x',
+    fallback_to_model: 'backup-y',
+  });
+  assert.deepEqual(sseMeta, {
+    replacedDraftId: 'draft_1',
+    fallbackUsed: true,
+    fallbackFromModel: 'primary-x',
+    fallbackToModel: 'backup-y',
+  });
+
+  const wsMeta = extractStreamFallbackMeta({
+    type: 'chat.character_start',
+    payload: {
+      replaced_draft_id: 'draft_3',
+      fallback_used: true,
+      fallback_from_model: 'primary-a',
+      fallback_to_model: 'backup-b',
+    },
+  });
+  assert.deepEqual(wsMeta, {
+    replacedDraftId: 'draft_3',
+    fallbackUsed: true,
+    fallbackFromModel: 'primary-a',
+    fallbackToModel: 'backup-b',
+  });
+
+  assert.equal(
+    formatModelFallbackToast('backup-y'),
+    '主模型异常，已自动切换回退模型（backup-y）重新生成',
+  );
+  assert.equal(formatModelFallbackToast(null), '主模型异常，已自动切换回退模型重新生成');
 });

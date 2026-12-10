@@ -11,7 +11,8 @@ export type ModelPurpose =
   | 'embedding'
   | 'rerank'
   | 'persona_judge'
-  | 'backstage';
+  | 'backstage'
+  | 'chat_image_prompt';
 
 export type ChatChannel = 'in_person' | 'phone' | 'backstage';
 
@@ -236,6 +237,11 @@ export interface ModelRoute {
   provider_key_id?: string | null;
   provider_key_name?: string | null;
   model_id: string | null;
+  fallback_provider_id?: string | null;
+  fallback_provider_key_id?: string | null;
+  fallback_model_id?: string | null;
+  fallback_provider_name?: string | null;
+  fallback_provider_key_label?: string | null;
   params?: Record<string, unknown>;
   updated_at?: string;
 }

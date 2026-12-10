@@ -1443,6 +1443,12 @@ function normalizeModelRoute(raw: Record<string, unknown>): ModelRoute {
     raw.params ?? raw.params_json,
     {},
   );
+  const fallbackKeyLabel =
+    typeof raw.fallback_provider_key_label === 'string' && raw.fallback_provider_key_label.trim()
+      ? raw.fallback_provider_key_label.trim()
+      : typeof raw.fallback_provider_key_name === 'string' && raw.fallback_provider_key_name.trim()
+        ? raw.fallback_provider_key_name.trim()
+        : null;
   return {
     purpose: String(raw.purpose ?? 'chat_main') as ModelRoute['purpose'],
     provider_id:
@@ -1456,6 +1462,23 @@ function normalizeModelRoute(raw: Record<string, unknown>): ModelRoute {
         ? raw.provider_key_name
         : null,
     model_id: typeof raw.model_id === 'string' && raw.model_id ? raw.model_id : null,
+    fallback_provider_id:
+      typeof raw.fallback_provider_id === 'string' && raw.fallback_provider_id.trim()
+        ? raw.fallback_provider_id.trim()
+        : null,
+    fallback_provider_key_id:
+      typeof raw.fallback_provider_key_id === 'string' && raw.fallback_provider_key_id.trim()
+        ? raw.fallback_provider_key_id.trim()
+        : null,
+    fallback_model_id:
+      typeof raw.fallback_model_id === 'string' && raw.fallback_model_id.trim()
+        ? raw.fallback_model_id.trim()
+        : null,
+    fallback_provider_name:
+      typeof raw.fallback_provider_name === 'string' && raw.fallback_provider_name.trim()
+        ? raw.fallback_provider_name.trim()
+        : null,
+    fallback_provider_key_label: fallbackKeyLabel,
     params: params && typeof params === 'object' && !Array.isArray(params) ? params : {},
     updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
   };
@@ -3331,13 +3354,39 @@ export const api = {
   },
 
   updateModelRoutes: async (routes: ModelRoute[]): Promise<ModelRoute[]> => {
-    const sanitized = routes.map((r) => ({
-      purpose: r.purpose,
-      provider_id: r.provider_id ?? null,
-      provider_key_id: r.provider_id ? (r.provider_key_id ?? null) : null,
-      model_id: r.model_id ?? null,
-      params: r.params ?? {},
-    }));
+    const sanitized = routes.map((r) => {
+      const fallbackProviderId =
+        typeof r.fallback_provider_id === 'string' && r.fallback_provider_id.trim()
+          ? r.fallback_provider_id.trim()
+          : null;
+      const fallbackKeyId =
+        fallbackProviderId &&
+        typeof r.fallback_provider_key_id === 'string' &&
+        r.fallback_provider_key_id.trim()
+          ? r.fallback_provider_key_id.trim()
+          : null;
+      const fallbackModelId =
+        typeof r.fallback_model_id === 'string' && r.fallback_model_id.trim()
+          ? r.fallback_model_id.trim()
+          : null;
+      const item: Record<string, unknown> = {
+        purpose: r.purpose,
+        provider_id: r.provider_id ?? null,
+        provider_key_id: r.provider_id ? (r.provider_key_id ?? null) : null,
+        model_id: r.model_id ?? null,
+        params: r.params ?? {},
+      };
+      if (
+        'fallback_provider_id' in r ||
+        'fallback_provider_key_id' in r ||
+        'fallback_model_id' in r
+      ) {
+        item.fallback_provider_id = fallbackProviderId;
+        item.fallback_provider_key_id = fallbackKeyId;
+        item.fallback_model_id = fallbackModelId;
+      }
+      return item;
+    });
     const raw = await apiRequest<unknown>('/api/model-routes', {
       method: 'PUT',
       body: JSON.stringify({ routes: sanitized }),

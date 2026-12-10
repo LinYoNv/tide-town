@@ -17,6 +17,7 @@ Design guarantees:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -1387,17 +1388,26 @@ class MemoryRetriever:
         if self.llm_client is None or not hasattr(self.llm_client, "complete"):
             return None
         try:
-            res = await asyncio.wait_for(
-                self.llm_client.complete(
-                    purpose="utility_default",
-                    system_prompt=(
-                        "你是记忆检索关键词提取器。请从用户问句提取 2~5 个核心中文检索关键词，用空格分隔，不要解释。"
-                    ),
-                    messages=[{"role": "user", "content": query_text}],
-                    manifest={"source": "strong_recall_query_rewrite", "character_id": character_id},
-                    character_id=character_id,
-                    params={"temperature": 0.0, "max_tokens": 48, "timeout_s": 2.8},
+            complete_kwargs: dict[str, Any] = {
+                "purpose": "utility_default",
+                "system_prompt": (
+                    "你是记忆检索关键词提取器。请从用户问句提取 2~5 个核心中文检索关键词，用空格分隔，不要解释。"
                 ),
+                "messages": [{"role": "user", "content": query_text}],
+                "manifest": {"source": "strong_recall_query_rewrite", "character_id": character_id},
+                "character_id": character_id,
+                "params": {"temperature": 0.0, "max_tokens": 48, "timeout_s": 2.8},
+            }
+            try:
+                sig = inspect.signature(self.llm_client.complete)
+                if "allow_fallback" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    complete_kwargs["allow_fallback"] = False
+            except (TypeError, ValueError):
+                pass
+            res = await asyncio.wait_for(
+                self.llm_client.complete(**complete_kwargs),
                 timeout=3.0,
             )
             rewritten = str(getattr(res, "content", "") or "").strip()

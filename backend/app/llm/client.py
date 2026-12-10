@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import time
 import uuid
 from contextlib import AsyncExitStack
@@ -18,6 +19,7 @@ from app.db.crypto import SecretManager, redact_headers
 from app.db.database import Database
 from app.llm.tunnel_compat import (
     IncrementalUTF8Decoder,
+    could_be_pseudo_success_prefix,
     detect_pseudo_success_error,
     is_bare_429,
     split_english_cot,
@@ -31,6 +33,20 @@ _DATA_URI_EXTRACT_RE = re.compile(
     re.DOTALL,
 )
 _INTERNAL_PARAM_KEYS = frozenset({"timeout_s", "connect_timeout_s", "stream", "disable_thinking"})
+_CROSS_PROTOCOL_COMMON_PARAM_KEYS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "stop",
+        "timeout_s",
+        "connect_timeout_s",
+        "disable_thinking",
+        "stream",
+    }
+)
+_FALLBACK_FORBIDDEN_PURPOSES = frozenset({"embedding", "rerank"})
+DEFAULT_PRIMARY_RETRY_BACKOFF_S: float = 0.6
 _OPEN_THOUGHT_TAGS: tuple[tuple[str, str], ...] = (
     ("<thought>", "</thought>"),
     ("<think>", "</think>"),
@@ -49,6 +65,9 @@ class LLMResult:
     latency_ms: int = 0
     provider_key_id: str | None = None
     provider_key_name: str | None = None
+    fallback_used: bool = False
+    primary_model_id: str | None = None
+    fallback_from_trace_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -88,9 +107,171 @@ class ResolvedRoute:
 
 @dataclass(slots=True)
 class LLMStreamChunk:
-    kind: Literal["thought", "content", "done"]
+    kind: Literal["thought", "content", "reset", "done"]
     delta: str = ""
     result: LLMResult | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _AttemptState:
+    """Mutable per-attempt diagnostics passed between stream_chat and _stream_single_attempt."""
+
+    wire_request: dict[str, Any] = field(default_factory=dict)
+    retries_done: int = 0
+    thinking_fallback_used: bool = False
+    emitted_any: bool = False
+    error_meta: dict[str, Any] | None = None
+    aborted_recorded: bool = False
+
+
+class _PseudoErrorPrefixBuffer:
+    """Micro-buffers suspicious ASCII/{/</[ prefixes (<96 chars, single line) before first visible content delta.
+
+    Normal Chinese replies bypass with 0ms latency; HTTP 200 pseudo-success error payloads are caught
+    before any error text delta leaks downstream.
+    """
+
+    def __init__(self, *, max_chars: int = 96) -> None:
+        self._max_chars = max_chars
+        self._buf: str = ""
+        self._flushed: bool = False
+
+    @property
+    def buffered_text(self) -> str:
+        return self._buf
+
+    def feed(self, delta: str) -> tuple[list[str], str | None]:
+        if not delta:
+            return [], None
+        if self._flushed:
+            return [delta], None
+
+        self._buf += delta
+        err = detect_pseudo_success_error(self._buf)
+        if err is not None:
+            return [], err
+
+        if could_be_pseudo_success_prefix(self._buf, max_chars=self._max_chars):
+            return [], None
+
+        emitted = self._buf
+        self._buf = ""
+        self._flushed = True
+        return [emitted], None
+
+    def flush(self) -> tuple[list[str], str | None]:
+        if not self._buf:
+            self._flushed = True
+            return [], None
+        err = detect_pseudo_success_error(self._buf)
+        if err is not None:
+            return [], err
+        emitted = self._buf
+        self._buf = ""
+        self._flushed = True
+        return [emitted], None
+
+
+def _route_extracted_events(
+    extracted: list[tuple[Literal["thought", "content"], str]],
+    *,
+    inline_splitter: _InlineThoughtSplitter,
+    thought_filter: _ThoughtStreamFilter,
+    prefix_buffer: _PseudoErrorPrefixBuffer,
+    raw_thought_parts: list[str],
+    content_parts: list[str],
+) -> tuple[list[LLMStreamChunk], str | None]:
+    """Process extracted (thought/content) pairs through inline-tag, CoT, and pseudo-error prefix filters."""
+    chunks: list[LLMStreamChunk] = []
+    for kind, text in extracted:
+        if kind == "thought":
+            raw_thought_parts.append(text)
+            for filtered_delta in thought_filter.feed(text):
+                chunks.append(LLMStreamChunk(kind="thought", delta=filtered_delta))
+            continue
+
+        for split_kind, split_text in inline_splitter.feed(text):
+            if split_kind == "thought":
+                raw_thought_parts.append(split_text)
+                for filtered_delta in thought_filter.feed(split_text):
+                    chunks.append(LLMStreamChunk(kind="thought", delta=filtered_delta))
+                continue
+
+            emitted_list, pseudo_err = prefix_buffer.feed(split_text)
+            if pseudo_err is not None:
+                return chunks, pseudo_err
+            if emitted_list:
+                for flushed_t in thought_filter.flush():
+                    chunks.append(LLMStreamChunk(kind="thought", delta=flushed_t))
+                for emitted in emitted_list:
+                    content_parts.append(emitted)
+                    chunks.append(LLMStreamChunk(kind="content", delta=emitted))
+    return chunks, None
+
+
+async def _sleep_cancellable(seconds: float, cancel_event: asyncio.Event | None) -> bool:
+    """Sleep up to `seconds`; return True immediately if `cancel_event` fires."""
+    if seconds <= 0:
+        return bool(cancel_event is not None and cancel_event.is_set())
+    if cancel_event is None:
+        await asyncio.sleep(seconds)
+        return False
+    if cancel_event.is_set():
+        return True
+    try:
+        await asyncio.wait_for(cancel_event.wait(), timeout=seconds)
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+def _isolate_fallback_params(
+    params: dict[str, Any],
+    *,
+    primary_protocol: str,
+    fallback_protocol: str,
+) -> dict[str, Any]:
+    """Strip protocol-private keys when primary and fallback providers use different protocols."""
+    if primary_protocol == fallback_protocol:
+        return dict(params)
+    return {k: v for k, v in params.items() if k in _CROSS_PROTOCOL_COMMON_PARAM_KEYS}
+
+
+def _extract_error_status(exc: AppError) -> int | None:
+    """Extract canonical upstream HTTP status for fallback trace linkage."""
+    if exc.code == "ERR_UPSTREAM_RATE_LIMITED":
+        return 429
+    if exc.code == "ERR_PSEUDO_SUCCESS_ERROR":
+        return 200
+    if exc.code == "ERR_UPSTREAM_NETWORK":
+        return None
+    if exc.code == "ERR_UPSTREAM_HTTP":
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        raw_status = detail.get("upstream_status")
+        try:
+            return int(raw_status) if raw_status is not None else exc.status_code
+        except (TypeError, ValueError):
+            return exc.status_code
+    return exc.status_code
+
+
+def _is_primary_transient_retryable(exc: AppError) -> bool:
+    """Return True iff primary error qualifies for 1 short-backoff same-route retry before fallback.
+
+    HTTP 429 and 401/403/404 strictly return False (0 same-endpoint retries -> immediate fallback).
+    Timeouts, network/stream disconnects, HTTP 408/5xx, and HTTP 200 pseudo-success errors return True.
+    """
+    if exc.code == "ERR_UPSTREAM_RATE_LIMITED" or exc.status_code == 429:
+        return False
+    if exc.code in ("ERR_UPSTREAM_NETWORK", "ERR_PSEUDO_SUCCESS_ERROR"):
+        return True
+    if exc.code == "ERR_UPSTREAM_HTTP":
+        status = _extract_error_status(exc)
+        if status is None:
+            return False
+        return status == 408 or status >= 500
+    return False
 
 
 class _InlineThoughtSplitter:
@@ -544,6 +725,7 @@ class LLMClient:
         http_client: httpx.AsyncClient | None = None,
         *,
         owns_http_client: bool = False,
+        primary_retry_backoff_s: float = DEFAULT_PRIMARY_RETRY_BACKOFF_S,
     ) -> None:
         self.db = db
         self.secrets = secrets
@@ -551,6 +733,7 @@ class LLMClient:
         self.settings = settings
         self._http_client = http_client
         self._owns_http_client = bool(owns_http_client)
+        self.primary_retry_backoff_s = max(0.0, float(primary_retry_backoff_s))
         self._thinking_param_unsupported: set[tuple[str, str, str, str]] = set()
 
     async def aclose(self) -> None:
@@ -647,6 +830,150 @@ class LLMClient:
             provider=provider_dict,
             model_id=str(model_id),
             params=route_params,
+            provider_key_id=resolved_key.provider_key_id,
+            provider_key_name=resolved_key.provider_key_name,
+        )
+
+    async def resolve_fallback_route(
+        self,
+        purpose: str,
+        primary_route: ResolvedRoute | None = None,
+    ) -> ResolvedRoute | None:
+        """Resolve an optional validated fallback route for `purpose`, with inheritance & loop guard.
+
+        Rules:
+        - `embedding` and `rerank` NEVER fall back to text models (always returns None).
+        - Checks current route's `fallback_provider_id / fallback_provider_key_id / fallback_model_id`;
+          for purposes other than `chat_main` and `utility_default`, inherits `utility_default`'s
+          `fallback_*` when the route itself has no fallback configured.
+        - Validates fallback provider `enabled = 1` and non-empty `fallback_model_id`.
+        - Deduplicates resolved `(provider_id, resolved_key_id, model_id)` against `primary_route`
+          to strictly prevent self-looping requests to the identical endpoint.
+        """
+        if purpose in _FALLBACK_FORBIDDEN_PURPOSES:
+            return None
+
+        if primary_route is None:
+            primary_route = await self.resolve_route(purpose)
+
+        async def _fetch_fallback_columns(target_purpose: str) -> tuple[str | None, str | None, str | None] | None:
+            try:
+                row = await self.db.fetchone(
+                    """
+                    SELECT fallback_provider_id, fallback_provider_key_id, fallback_model_id
+                    FROM model_routes
+                    WHERE purpose = ?
+                    """,
+                    (target_purpose,),
+                )
+            except sqlite3.OperationalError as exc:
+                if "no such column" in str(exc).lower():
+                    logger.warning(
+                        "model_routes lacks fallback columns (pre-v8 schema); skipping fallback for purpose='%s'",
+                        purpose,
+                    )
+                    return None
+                raise
+            if row is None:
+                return (None, None, None)
+            pid = str(row["fallback_provider_id"] or "").strip() or None
+            kid = str(row["fallback_provider_key_id"] or "").strip() or None
+            mid = str(row["fallback_model_id"] or "").strip() or None
+            return (pid, kid, mid)
+
+        own_cols = await _fetch_fallback_columns(purpose)
+        if own_cols is None:
+            return None
+        fb_provider_id, fb_provider_key_id, fb_model_id = own_cols
+
+        if bool(fb_provider_id) != bool(fb_model_id):
+            logger.info(
+                "Ignoring incomplete fallback config on purpose='%s' (provider_id=%r, model_id=%r)",
+                purpose,
+                fb_provider_id,
+                fb_model_id,
+            )
+            fb_provider_id, fb_provider_key_id, fb_model_id = None, None, None
+
+        if (not fb_provider_id or not fb_model_id) and purpose not in ("chat_main", "utility_default"):
+            util_cols = await _fetch_fallback_columns("utility_default")
+            if util_cols is None:
+                return None
+            u_pid, u_kid, u_mid = util_cols
+            if bool(u_pid) != bool(u_mid):
+                logger.info(
+                    "Ignoring incomplete inherited utility_default fallback for purpose='%s' "
+                    "(provider_id=%r, model_id=%r)",
+                    purpose,
+                    u_pid,
+                    u_mid,
+                )
+                return None
+            fb_provider_id, fb_provider_key_id, fb_model_id = u_pid, u_kid, u_mid
+
+        if not fb_provider_id or not fb_model_id:
+            return None
+
+        prov_row = await self.db.fetchone("SELECT * FROM providers WHERE id = ?", (fb_provider_id,))
+        if prov_row is None or not prov_row["enabled"]:
+            logger.info(
+                "Skipping fallback route for purpose='%s': fallback provider '%s' missing or disabled",
+                purpose,
+                fb_provider_id,
+            )
+            return None
+
+        resolved_key = await resolve_provider_key(
+            self.db,
+            self.secrets,
+            prov_row,
+            purpose=f"{purpose}:fallback",
+            model_id=fb_model_id,
+            requested_key_id=fb_provider_key_id,
+            strict=False,
+        )
+        if resolved_key is None:
+            logger.info(
+                "Skipping fallback route for purpose='%s': failed to resolve API key for provider '%s'",
+                purpose,
+                fb_provider_id,
+            )
+            return None
+
+        primary_triple = (
+            str(primary_route.provider.get("id") or ""),
+            primary_route.provider_key_id,
+            str(primary_route.model_id),
+        )
+        fallback_triple = (
+            str(prov_row["id"]),
+            resolved_key.provider_key_id,
+            fb_model_id,
+        )
+        if primary_triple == fallback_triple:
+            logger.info(
+                "Skipping fallback route for purpose='%s': resolved target %s matches primary route",
+                purpose,
+                fallback_triple,
+            )
+            return None
+
+        provider_dict: dict[str, Any] = {
+            "id": prov_row["id"],
+            "name": prov_row["name"],
+            "protocol": prov_row["protocol"],
+            "base_url": prov_row["base_url"],
+            "api_key": resolved_key.api_key,
+            "provider_key_id": resolved_key.provider_key_id,
+            "provider_key_name": resolved_key.provider_key_name,
+            "is_aether_tunnel": bool(prov_row["is_aether_tunnel"]),
+            "extra_headers": _parse_json_dict(prov_row["extra_headers_json"]),
+            "enabled": bool(prov_row["enabled"]),
+        }
+        return ResolvedRoute(
+            provider=provider_dict,
+            model_id=fb_model_id,
+            params=dict(primary_route.params),
             provider_key_id=resolved_key.provider_key_id,
             provider_key_name=resolved_key.provider_key_name,
         )
@@ -948,34 +1275,39 @@ class LLMClient:
 
         return events, None
 
-    async def stream_chat(
+    async def _stream_single_attempt(
         self,
         *,
         purpose: str,
+        resolved_route: ResolvedRoute,
         system_prompt: str,
         messages: list[dict[str, Any]],
         manifest: dict[str, Any] | Any,
-        character_id: str | None = None,
-        params: dict[str, Any] | None = None,
-        cancel_event: asyncio.Event | None = None,
-        disable_thinking: bool | None = None,
+        character_id: str | None,
+        effective_params: dict[str, Any],
+        cancel_event: asyncio.Event | None,
+        disable_thinking: bool | None,
+        trace_id: str,
+        state: _AttemptState,
+        prior_retries: int = 0,
+        extra_trace_meta: dict[str, Any] | None = None,
+        record_trace_on_error: bool = True,
+        fallback_used: bool = False,
+        primary_model_id: str | None = None,
+        fallback_from_trace_id: str | None = None,
+        start_mono: float | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
-        resolved_route = await self.resolve_route(purpose)
-        provider, model_id, route_params = resolved_route
-        merged_params = dict(route_params)
-        if params:
-            merged_params.update(params)
-
-        stream_flag = bool(merged_params.get("stream", True))
-        timeout_s = float(merged_params.get("timeout_s", 120.0))
-        connect_timeout_s = float(merged_params.get("connect_timeout_s", 15.0))
+        provider, model_id, _route_params = resolved_route
+        stream_flag = bool(effective_params.get("stream", True))
+        timeout_s = float(effective_params.get("timeout_s", 120.0))
+        connect_timeout_s = float(effective_params.get("connect_timeout_s", 15.0))
 
         url, headers, body, injected_disable_thinking = self._build_request_with_meta(
             provider=provider,
             model_id=model_id,
             system_prompt=system_prompt,
             messages=messages,
-            params=merged_params,
+            params=effective_params,
             stream=stream_flag,
             disable_thinking=disable_thinking,
         )
@@ -987,36 +1319,17 @@ class LLMClient:
             "headers": redact_headers(headers),
             "body": body,
         }
+        state.wire_request = wire_request
 
         filter_english_cot = False
         if provider["is_aether_tunnel"]:
             cfg_flag = await self.db.get_config("aether_filter_english_cot", True)
             filter_english_cot = bool(cfg_flag)
 
-        trace_id = f"tr_{uuid.uuid4().hex[:16]}"
-        start_mono = time.monotonic()
+        attempt_start = start_mono if start_mono is not None else time.monotonic()
         protocol = provider["protocol"]
         provider_id = provider["id"]
 
-        if cancel_event is not None and cancel_event.is_set():
-            await self.wire_inspector.record_trace(
-                trace_id=trace_id,
-                purpose=purpose,
-                character_id=character_id,
-                provider_id=provider_id,
-                model_id=model_id,
-                manifest=manifest,
-                wire_request=wire_request,
-                response_meta={"aborted": True, "latency_ms": 0},
-                status="aborted",
-            )
-            raise asyncio.CancelledError("LLM call cancelled before dispatch")
-
-        content_parts: list[str] = []
-        raw_thought_parts: list[str] = []
-        usage: dict[str, Any] = {}
-        inline_splitter = _InlineThoughtSplitter()
-        thought_filter = _ThoughtStreamFilter(enabled=filter_english_cot)
         trace_recorded = False
         retries_done = 0
         thinking_fallback_used = False
@@ -1026,8 +1339,12 @@ class LLMClient:
             if trace_recorded:
                 return
             trace_recorded = True
-            if thinking_fallback_used and "thinking_param_fallback" not in meta:
-                meta = {**meta, "thinking_param_fallback": True}
+            merged_meta = dict(meta)
+            if thinking_fallback_used and "thinking_param_fallback" not in merged_meta:
+                merged_meta["thinking_param_fallback"] = True
+            if extra_trace_meta:
+                for mk, mv in extra_trace_meta.items():
+                    merged_meta.setdefault(mk, mv)
             await self.wire_inspector.record_trace(
                 trace_id=trace_id,
                 purpose=purpose,
@@ -1036,9 +1353,21 @@ class LLMClient:
                 model_id=model_id,
                 manifest=manifest,
                 wire_request=wire_request,
-                response_meta=meta,
+                response_meta=merged_meta,
                 status=status,
             )
+
+        if cancel_event is not None and cancel_event.is_set():
+            await _record("aborted", {"aborted": True, "latency_ms": 0})
+            state.aborted_recorded = True
+            raise asyncio.CancelledError("LLM call cancelled before dispatch")
+
+        content_parts: list[str] = []
+        raw_thought_parts: list[str] = []
+        usage: dict[str, Any] = {}
+        inline_splitter = _InlineThoughtSplitter()
+        thought_filter = _ThoughtStreamFilter(enabled=filter_english_cot)
+        prefix_buffer = _PseudoErrorPrefixBuffer()
 
         req_timeout = httpx.Timeout(timeout_s, connect=connect_timeout_s)
         owned_client: httpx.AsyncClient | None = None
@@ -1061,6 +1390,7 @@ class LLMClient:
                         "headers": redact_headers(headers),
                         "body": attempt_body,
                     }
+                    state.wire_request = wire_request
                     attempt_stack = AsyncExitStack()
                     resp = await attempt_stack.enter_async_context(
                         client.stream(
@@ -1088,18 +1418,21 @@ class LLMClient:
                         attempt_body = self._strip_auto_disable_thinking(protocol, attempt_body)
                         attempt_injected = False
                         retries_done = 1
+                        state.retries_done = retries_done
                         thinking_fallback_used = True
+                        state.thinking_fallback_used = True
                         if cancel_event is not None and cancel_event.is_set():
-                            latency_ms = int((time.monotonic() - start_mono) * 1000)
+                            latency_ms = int((time.monotonic() - attempt_start) * 1000)
                             await _record(
                                 "aborted",
                                 {
                                     "status_code": resp.status_code,
                                     "latency_ms": latency_ms,
                                     "aborted": True,
-                                    "retries": retries_done,
+                                    "retries": prior_retries + retries_done,
                                 },
                             )
+                            state.aborted_recorded = True
                             raise asyncio.CancelledError(
                                 "LLM call cancelled before disable_thinking fallback retry"
                             )
@@ -1110,8 +1443,9 @@ class LLMClient:
                     break
 
                 assert response is not None
-                elapsed_s = time.monotonic() - start_mono
+                elapsed_s = time.monotonic() - attempt_start
                 status_code = response.status_code
+                total_retries = prior_retries + retries_done
 
                 if pending_thinking_cache_key is not None:
                     if status_code == 200:
@@ -1139,20 +1473,20 @@ class LLMClient:
                     raw_err = await response.aread()
                     err_decoder = IncrementalUTF8Decoder()
                     err_body = err_decoder.decode(raw_err, final=True)
-                    latency_ms = int((time.monotonic() - start_mono) * 1000)
+                    latency_ms = int((time.monotonic() - attempt_start) * 1000)
 
                     if status_code == 429:
                         bare = is_bare_429(status_code, response.headers, elapsed_s, err_body)
-                        await _record(
-                            "error",
-                            {
-                                "status_code": 429,
-                                "latency_ms": latency_ms,
-                                "retries": retries_done,
-                                "is_bare_429": bare,
-                                "error": err_body[:1000],
-                            },
-                        )
+                        err_meta: dict[str, Any] = {
+                            "status_code": 429,
+                            "latency_ms": latency_ms,
+                            "retries": total_retries,
+                            "is_bare_429": bare,
+                            "error": err_body[:1000],
+                        }
+                        state.error_meta = err_meta
+                        if record_trace_on_error:
+                            await _record("error", err_meta)
                         raise AppError(
                             "ERR_UPSTREAM_RATE_LIMITED",
                             "上游返回 429 限流/内容指纹保护，已严格 0 重试中止",
@@ -1164,15 +1498,15 @@ class LLMClient:
                             },
                         )
 
-                    await _record(
-                        "error",
-                        {
-                            "status_code": status_code,
-                            "latency_ms": latency_ms,
-                            "retries": retries_done,
-                            "error": err_body[:1000],
-                        },
-                    )
+                    err_meta = {
+                        "status_code": status_code,
+                        "latency_ms": latency_ms,
+                        "retries": total_retries,
+                        "error": err_body[:1000],
+                    }
+                    state.error_meta = err_meta
+                    if record_trace_on_error:
+                        await _record("error", err_meta)
                     raise AppError(
                         "ERR_UPSTREAM_HTTP",
                         f"上游模型返回 HTTP {status_code}",
@@ -1193,10 +1527,11 @@ class LLMClient:
                 raw_non_sse_parts: list[str] = []
                 saw_sse_data = False
                 stream_error: str | None = None
+                pseudo_preview: str = ""
 
                 async for raw_chunk in response.aiter_bytes():
                     if cancel_event is not None and cancel_event.is_set():
-                        latency_ms = int((time.monotonic() - start_mono) * 1000)
+                        latency_ms = int((time.monotonic() - attempt_start) * 1000)
                         await _record(
                             "aborted",
                             {
@@ -1206,6 +1541,7 @@ class LLMClient:
                                 "partial_content_chars": sum(len(p) for p in content_parts),
                             },
                         )
+                        state.aborted_recorded = True
                         raise asyncio.CancelledError("LLM stream cancelled by cancel_event")
 
                     decoded = decoder.decode(raw_chunk, final=False)
@@ -1248,22 +1584,21 @@ class LLMClient:
                                 stream_error = err_msg
                                 break
 
-                            for kind, text in extracted:
-                                if kind == "thought":
-                                    raw_thought_parts.append(text)
-                                    for filtered_delta in thought_filter.feed(text):
-                                        yield LLMStreamChunk(kind="thought", delta=filtered_delta)
-                                else:
-                                    for split_kind, split_text in inline_splitter.feed(text):
-                                        if split_kind == "thought":
-                                            raw_thought_parts.append(split_text)
-                                            for filtered_delta in thought_filter.feed(split_text):
-                                                yield LLMStreamChunk(kind="thought", delta=filtered_delta)
-                                        else:
-                                            for flushed_t in thought_filter.flush():
-                                                yield LLMStreamChunk(kind="thought", delta=flushed_t)
-                                            content_parts.append(split_text)
-                                            yield LLMStreamChunk(kind="content", delta=split_text)
+                            out_chunks, pseudo_err = _route_extracted_events(
+                                extracted,
+                                inline_splitter=inline_splitter,
+                                thought_filter=thought_filter,
+                                prefix_buffer=prefix_buffer,
+                                raw_thought_parts=raw_thought_parts,
+                                content_parts=content_parts,
+                            )
+                            for ch in out_chunks:
+                                state.emitted_any = True
+                                yield ch
+                            if pseudo_err is not None:
+                                stream_error = pseudo_err
+                                pseudo_preview = prefix_buffer.buffered_text[:500]
+                                break
                         else:
                             raw_non_sse_parts.append(line)
 
@@ -1294,22 +1629,20 @@ class LLMClient:
                                     if err_msg is not None:
                                         stream_error = err_msg
                                     else:
-                                        for kind, text in extracted:
-                                            if kind == "thought":
-                                                raw_thought_parts.append(text)
-                                                for filtered_delta in thought_filter.feed(text):
-                                                    yield LLMStreamChunk(kind="thought", delta=filtered_delta)
-                                            else:
-                                                for split_kind, split_text in inline_splitter.feed(text):
-                                                    if split_kind == "thought":
-                                                        raw_thought_parts.append(split_text)
-                                                        for filtered_delta in thought_filter.feed(split_text):
-                                                            yield LLMStreamChunk(kind="thought", delta=filtered_delta)
-                                                    else:
-                                                        for flushed_t in thought_filter.flush():
-                                                            yield LLMStreamChunk(kind="thought", delta=flushed_t)
-                                                        content_parts.append(split_text)
-                                                        yield LLMStreamChunk(kind="content", delta=split_text)
+                                        out_chunks, pseudo_err = _route_extracted_events(
+                                            extracted,
+                                            inline_splitter=inline_splitter,
+                                            thought_filter=thought_filter,
+                                            prefix_buffer=prefix_buffer,
+                                            raw_thought_parts=raw_thought_parts,
+                                            content_parts=content_parts,
+                                        )
+                                        for ch in out_chunks:
+                                            state.emitted_any = True
+                                            yield ch
+                                        if pseudo_err is not None:
+                                            stream_error = pseudo_err
+                                            pseudo_preview = prefix_buffer.buffered_text[:500]
                             except json.JSONDecodeError:
                                 raw_non_sse_parts.append(final_line)
                     else:
@@ -1329,22 +1662,20 @@ class LLMClient:
                         if err_msg is not None:
                             stream_error = err_msg
                         elif extracted:
-                            for kind, text in extracted:
-                                if kind == "thought":
-                                    raw_thought_parts.append(text)
-                                    for filtered_delta in thought_filter.feed(text):
-                                        yield LLMStreamChunk(kind="thought", delta=filtered_delta)
-                                else:
-                                    for split_kind, split_text in inline_splitter.feed(text):
-                                        if split_kind == "thought":
-                                            raw_thought_parts.append(split_text)
-                                            for filtered_delta in thought_filter.feed(split_text):
-                                                yield LLMStreamChunk(kind="thought", delta=filtered_delta)
-                                        else:
-                                            for flushed_t in thought_filter.flush():
-                                                yield LLMStreamChunk(kind="thought", delta=flushed_t)
-                                            content_parts.append(split_text)
-                                            yield LLMStreamChunk(kind="content", delta=split_text)
+                            out_chunks, pseudo_err = _route_extracted_events(
+                                extracted,
+                                inline_splitter=inline_splitter,
+                                thought_filter=thought_filter,
+                                prefix_buffer=prefix_buffer,
+                                raw_thought_parts=raw_thought_parts,
+                                content_parts=content_parts,
+                            )
+                            for ch in out_chunks:
+                                state.emitted_any = True
+                                yield ch
+                            if pseudo_err is not None:
+                                stream_error = pseudo_err
+                                pseudo_preview = prefix_buffer.buffered_text[:500]
                         else:
                             content_parts.append(raw_body_text)
                     elif isinstance(parsed_fallback, list):
@@ -1355,46 +1686,80 @@ class LLMClient:
                             if err_msg is not None:
                                 stream_error = err_msg
                                 break
-                            for kind, text in extracted:
-                                if kind == "thought":
-                                    raw_thought_parts.append(text)
-                                else:
-                                    for split_kind, split_text in inline_splitter.feed(text):
-                                        if split_kind == "thought":
-                                            raw_thought_parts.append(split_text)
-                                        else:
-                                            content_parts.append(split_text)
-                                            yield LLMStreamChunk(kind="content", delta=split_text)
+                            out_chunks, pseudo_err = _route_extracted_events(
+                                extracted,
+                                inline_splitter=inline_splitter,
+                                thought_filter=thought_filter,
+                                prefix_buffer=prefix_buffer,
+                                raw_thought_parts=raw_thought_parts,
+                                content_parts=content_parts,
+                            )
+                            for ch in out_chunks:
+                                state.emitted_any = True
+                                yield ch
+                            if pseudo_err is not None:
+                                stream_error = pseudo_err
+                                pseudo_preview = prefix_buffer.buffered_text[:500]
+                                break
                     else:
                         content_parts.append(raw_body_text)
 
-                # Flush inline splitter and thought filter buffers
-                for split_kind, split_text in inline_splitter.flush():
-                    if split_kind == "thought":
-                        raw_thought_parts.append(split_text)
-                        for filtered_delta in thought_filter.feed(split_text):
-                            yield LLMStreamChunk(kind="thought", delta=filtered_delta)
-                    else:
+                # Flush inline splitter, pseudo-error prefix micro-buffer, and thought filter
+                if stream_error is None:
+                    for split_kind, split_text in inline_splitter.flush():
+                        if split_kind == "thought":
+                            raw_thought_parts.append(split_text)
+                            for filtered_delta in thought_filter.feed(split_text):
+                                state.emitted_any = True
+                                yield LLMStreamChunk(kind="thought", delta=filtered_delta)
+                        else:
+                            emitted_list, pseudo_err = prefix_buffer.feed(split_text)
+                            if pseudo_err is not None:
+                                stream_error = pseudo_err
+                                pseudo_preview = prefix_buffer.buffered_text[:500]
+                                break
+                            if emitted_list:
+                                for flushed_t in thought_filter.flush():
+                                    state.emitted_any = True
+                                    yield LLMStreamChunk(kind="thought", delta=flushed_t)
+                                for emitted in emitted_list:
+                                    content_parts.append(emitted)
+                                    state.emitted_any = True
+                                    yield LLMStreamChunk(kind="content", delta=emitted)
+
+                if stream_error is None:
+                    emitted_list, pseudo_err = prefix_buffer.flush()
+                    if pseudo_err is not None:
+                        stream_error = pseudo_err
+                        pseudo_preview = prefix_buffer.buffered_text[:500]
+                    elif emitted_list:
                         for flushed_t in thought_filter.flush():
+                            state.emitted_any = True
                             yield LLMStreamChunk(kind="thought", delta=flushed_t)
-                        content_parts.append(split_text)
-                        yield LLMStreamChunk(kind="content", delta=split_text)
+                        for emitted in emitted_list:
+                            content_parts.append(emitted)
+                            state.emitted_any = True
+                            yield LLMStreamChunk(kind="content", delta=emitted)
 
-                for flushed_t in thought_filter.flush():
-                    yield LLMStreamChunk(kind="thought", delta=flushed_t)
+                if stream_error is None:
+                    for flushed_t in thought_filter.flush():
+                        state.emitted_any = True
+                        yield LLMStreamChunk(kind="thought", delta=flushed_t)
 
-                latency_ms = int((time.monotonic() - start_mono) * 1000)
+                latency_ms = int((time.monotonic() - attempt_start) * 1000)
 
                 if stream_error is not None:
-                    await _record(
-                        "error",
-                        {
-                            "status_code": 200,
-                            "latency_ms": latency_ms,
-                            "retries": retries_done,
-                            "pseudo_success_error": stream_error,
-                        },
-                    )
+                    err_meta = {
+                        "status_code": 200,
+                        "latency_ms": latency_ms,
+                        "retries": total_retries,
+                        "pseudo_success_error": stream_error,
+                    }
+                    if pseudo_preview:
+                        err_meta["raw_content_preview"] = pseudo_preview
+                    state.error_meta = err_meta
+                    if record_trace_on_error:
+                        await _record("error", err_meta)
                     raise AppError(
                         "ERR_PSEUDO_SUCCESS_ERROR",
                         stream_error,
@@ -1405,16 +1770,16 @@ class LLMClient:
                 full_content = "".join(content_parts)
                 pseudo_reason = detect_pseudo_success_error(full_content)
                 if pseudo_reason is not None:
-                    await _record(
-                        "error",
-                        {
-                            "status_code": 200,
-                            "latency_ms": latency_ms,
-                            "retries": retries_done,
-                            "pseudo_success_error": pseudo_reason,
-                            "raw_content_preview": full_content[:500],
-                        },
-                    )
+                    err_meta = {
+                        "status_code": 200,
+                        "latency_ms": latency_ms,
+                        "retries": total_retries,
+                        "pseudo_success_error": pseudo_reason,
+                        "raw_content_preview": full_content[:500],
+                    }
+                    state.error_meta = err_meta
+                    if record_trace_on_error:
+                        await _record("error", err_meta)
                     raise AppError(
                         "ERR_PSEUDO_SUCCESS_ERROR",
                         pseudo_reason,
@@ -1438,6 +1803,9 @@ class LLMClient:
                     latency_ms=latency_ms,
                     provider_key_id=resolved_route.provider_key_id,
                     provider_key_name=resolved_route.provider_key_name,
+                    fallback_used=fallback_used,
+                    primary_model_id=primary_model_id,
+                    fallback_from_trace_id=fallback_from_trace_id,
                 )
 
                 await _record(
@@ -1445,7 +1813,7 @@ class LLMClient:
                     {
                         "status_code": 200,
                         "latency_ms": latency_ms,
-                        "retries": retries_done,
+                        "retries": total_retries,
                         "usage": usage,
                         "content_chars": len(full_content),
                         "thought_chars": len(display_thought),
@@ -1456,7 +1824,7 @@ class LLMClient:
 
         except asyncio.CancelledError:
             if not trace_recorded:
-                latency_ms = int((time.monotonic() - start_mono) * 1000)
+                latency_ms = int((time.monotonic() - attempt_start) * 1000)
                 try:
                     await asyncio.shield(
                         _record(
@@ -1468,21 +1836,25 @@ class LLMClient:
                             },
                         )
                     )
+                    state.aborted_recorded = True
                 except Exception:
                     pass
             raise
         except AppError:
             raise
         except httpx.HTTPError as exc:
-            latency_ms = int((time.monotonic() - start_mono) * 1000)
-            await _record(
-                "error",
-                {
-                    "latency_ms": latency_ms,
-                    "retries": retries_done,
-                    "error": f"{type(exc).__name__}: {exc}",
-                },
-            )
+            latency_ms = int((time.monotonic() - attempt_start) * 1000)
+            total_retries = prior_retries + retries_done
+            err_meta = {
+                "latency_ms": latency_ms,
+                "retries": total_retries,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            if content_parts:
+                err_meta["partial_content_chars"] = sum(len(p) for p in content_parts)
+            state.error_meta = err_meta
+            if record_trace_on_error:
+                await _record("error", err_meta)
             raise AppError(
                 "ERR_UPSTREAM_NETWORK",
                 f"上游模型网络请求失败: {exc}",
@@ -1492,6 +1864,309 @@ class LLMClient:
         finally:
             if owned_client is not None:
                 await owned_client.aclose()
+
+    async def stream_chat(
+        self,
+        *,
+        purpose: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        manifest: dict[str, Any] | Any,
+        character_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        cancel_event: asyncio.Event | None = None,
+        disable_thinking: bool | None = None,
+        allow_fallback: bool = True,
+    ) -> AsyncIterator[LLMStreamChunk]:
+        primary_route = await self.resolve_route(purpose)
+        merged_params = dict(primary_route.params)
+        if params:
+            merged_params.update(params)
+
+        fallback_route = (
+            await self.resolve_fallback_route(purpose, primary_route)
+            if allow_fallback
+            else None
+        )
+
+        primary_trace_id = f"tr_{uuid.uuid4().hex[:16]}"
+        primary_start_mono = time.monotonic()
+
+        # When no valid fallback target is configured, preserve exact legacy 0-retry behavior.
+        if fallback_route is None:
+            single_state = _AttemptState()
+            async for chunk in self._stream_single_attempt(
+                purpose=purpose,
+                resolved_route=primary_route,
+                system_prompt=system_prompt,
+                messages=messages,
+                manifest=manifest,
+                character_id=character_id,
+                effective_params=merged_params,
+                cancel_event=cancel_event,
+                disable_thinking=disable_thinking,
+                trace_id=primary_trace_id,
+                state=single_state,
+                record_trace_on_error=True,
+                start_mono=primary_start_mono,
+            ):
+                yield chunk
+            return
+
+        # Fallback target is active:
+        # - Primary transient error (timeout/network/5xx/408/HTTP 200 pseudo-error): 0.6s backoff + 1 same-route retry
+        # - Primary HTTP 429 or 401/403/404 (non-transient): strictly 0 same-route retry -> immediate fallback
+        # - CancelledError / cancel_event: strictly never retry or fallback
+        primary_provider = primary_route.provider
+        fallback_provider = fallback_route.provider
+        last_primary_err: AppError | None = None
+        last_primary_state = _AttemptState()
+        primary_retries_used = 0
+        primary_emitted_any = False
+
+        for attempt_idx in range(2):
+            state = _AttemptState()
+            try:
+                async for chunk in self._stream_single_attempt(
+                    purpose=purpose,
+                    resolved_route=primary_route,
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    manifest=manifest,
+                    character_id=character_id,
+                    effective_params=merged_params,
+                    cancel_event=cancel_event,
+                    disable_thinking=disable_thinking,
+                    trace_id=primary_trace_id,
+                    state=state,
+                    prior_retries=attempt_idx,
+                    record_trace_on_error=False,
+                    start_mono=primary_start_mono,
+                ):
+                    if chunk.kind in ("thought", "content"):
+                        primary_emitted_any = True
+                    yield chunk
+                return
+            except asyncio.CancelledError:
+                raise
+            except AppError as exc:
+                last_primary_err = exc
+                last_primary_state = state
+                primary_retries_used = attempt_idx + state.retries_done
+
+                if cancel_event is not None and cancel_event.is_set():
+                    await self.wire_inspector.record_trace(
+                        trace_id=primary_trace_id,
+                        purpose=purpose,
+                        character_id=character_id,
+                        provider_id=primary_provider["id"],
+                        model_id=primary_route.model_id,
+                        manifest=manifest,
+                        wire_request=last_primary_state.wire_request,
+                        response_meta={
+                            "aborted": True,
+                            "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
+                            "retries": primary_retries_used,
+                        },
+                        status="aborted",
+                    )
+                    raise asyncio.CancelledError("LLM call cancelled after primary failure")
+
+                if attempt_idx == 0 and _is_primary_transient_retryable(exc):
+                    logger.warning(
+                        "Primary LLM route failed transiently (purpose=%s, provider=%s, model=%s, code=%s, msg=%s); "
+                        "retrying primary once after %.2fs backoff before fallback",
+                        purpose,
+                        primary_provider["id"],
+                        primary_route.model_id,
+                        exc.code,
+                        exc.message,
+                        self.primary_retry_backoff_s,
+                    )
+                    try:
+                        cancelled_sleep = await _sleep_cancellable(
+                            self.primary_retry_backoff_s, cancel_event
+                        )
+                    except asyncio.CancelledError:
+                        try:
+                            await asyncio.shield(
+                                self.wire_inspector.record_trace(
+                                    trace_id=primary_trace_id,
+                                    purpose=purpose,
+                                    character_id=character_id,
+                                    provider_id=primary_provider["id"],
+                                    model_id=primary_route.model_id,
+                                    manifest=manifest,
+                                    wire_request=last_primary_state.wire_request,
+                                    response_meta={
+                                        "aborted": True,
+                                        "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
+                                        "retries": primary_retries_used,
+                                    },
+                                    status="aborted",
+                                )
+                            )
+                        except Exception:
+                            pass
+                        raise
+                    if cancelled_sleep:
+                        await self.wire_inspector.record_trace(
+                            trace_id=primary_trace_id,
+                            purpose=purpose,
+                            character_id=character_id,
+                            provider_id=primary_provider["id"],
+                            model_id=primary_route.model_id,
+                            manifest=manifest,
+                            wire_request=last_primary_state.wire_request,
+                            response_meta={
+                                "aborted": True,
+                                "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
+                                "retries": primary_retries_used,
+                            },
+                            status="aborted",
+                        )
+                        raise asyncio.CancelledError("LLM call cancelled during primary retry backoff")
+
+                    if primary_emitted_any:
+                        yield LLMStreamChunk(
+                            kind="reset",
+                            meta={
+                                "reason": exc.message,
+                                "fallback_used": False,
+                                "from_model": primary_route.model_id,
+                                "to_model": primary_route.model_id,
+                                "from_provider_name": primary_provider["name"],
+                                "to_provider_name": primary_provider["name"],
+                                "primary_error_code": exc.code,
+                            },
+                        )
+                        primary_emitted_any = False
+                    continue
+                break
+
+        assert last_primary_err is not None
+        if cancel_event is not None and cancel_event.is_set():
+            await self.wire_inspector.record_trace(
+                trace_id=primary_trace_id,
+                purpose=purpose,
+                character_id=character_id,
+                provider_id=primary_provider["id"],
+                model_id=primary_route.model_id,
+                manifest=manifest,
+                wire_request=last_primary_state.wire_request,
+                response_meta={
+                    "aborted": True,
+                    "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
+                    "retries": primary_retries_used,
+                },
+                status="aborted",
+            )
+            raise asyncio.CancelledError("LLM call cancelled before fallback dispatch")
+
+        primary_error_code = last_primary_err.code
+        primary_error_status = _extract_error_status(last_primary_err)
+        primary_trace_meta: dict[str, Any] = {
+            **(last_primary_state.error_meta or {}),
+            "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
+            "retries": primary_retries_used,
+            "attempt_role": "primary",
+            "fallback_triggered": True,
+            "fallback_target": {
+                "provider_id": fallback_provider["id"],
+                "provider_name": fallback_provider["name"],
+                "provider_key_id": fallback_route.provider_key_id,
+                "model_id": fallback_route.model_id,
+            },
+        }
+        if last_primary_state.thinking_fallback_used:
+            primary_trace_meta.setdefault("thinking_param_fallback", True)
+
+        await self.wire_inspector.record_trace(
+            trace_id=primary_trace_id,
+            purpose=purpose,
+            character_id=character_id,
+            provider_id=primary_provider["id"],
+            model_id=primary_route.model_id,
+            manifest=manifest,
+            wire_request=last_primary_state.wire_request,
+            response_meta=primary_trace_meta,
+            status="error",
+        )
+
+        logger.warning(
+            "Switching purpose='%s' to fallback model: primary=(%s, %s, code=%s, status=%s, retries=%d) -> "
+            "fallback=(%s, %s)",
+            purpose,
+            primary_provider["id"],
+            primary_route.model_id,
+            primary_error_code,
+            primary_error_status,
+            primary_retries_used,
+            fallback_provider["id"],
+            fallback_route.model_id,
+        )
+
+        yield LLMStreamChunk(
+            kind="reset",
+            meta={
+                "reason": last_primary_err.message,
+                "fallback_used": True,
+                "from_model": primary_route.model_id,
+                "to_model": fallback_route.model_id,
+                "from_provider_name": primary_provider["name"],
+                "to_provider_name": fallback_provider["name"],
+                "primary_error_code": primary_error_code,
+                "primary_error_status": primary_error_status,
+                "primary_trace_id": primary_trace_id,
+            },
+        )
+
+        fallback_params = _isolate_fallback_params(
+            merged_params,
+            primary_protocol=str(primary_provider["protocol"]),
+            fallback_protocol=str(fallback_provider["protocol"]),
+        )
+        fallback_trace_id = f"tr_{uuid.uuid4().hex[:16]}"
+        fallback_extra_meta: dict[str, Any] = {
+            "attempt_role": "fallback",
+            "fallback_used": True,
+            "fallback_from_trace_id": primary_trace_id,
+            "primary_provider_id": primary_provider["id"],
+            "primary_provider_name": primary_provider["name"],
+            "primary_model_id": primary_route.model_id,
+            "primary_error_code": primary_error_code,
+            "primary_error_status": primary_error_status,
+        }
+        fallback_state = _AttemptState()
+
+        try:
+            async for chunk in self._stream_single_attempt(
+                purpose=purpose,
+                resolved_route=fallback_route,
+                system_prompt=system_prompt,
+                messages=messages,
+                manifest=manifest,
+                character_id=character_id,
+                effective_params=fallback_params,
+                cancel_event=cancel_event,
+                disable_thinking=disable_thinking,
+                trace_id=fallback_trace_id,
+                state=fallback_state,
+                extra_trace_meta=fallback_extra_meta,
+                record_trace_on_error=True,
+                fallback_used=True,
+                primary_model_id=primary_route.model_id,
+                fallback_from_trace_id=primary_trace_id,
+            ):
+                yield chunk
+        except AppError as fb_exc:
+            detail = dict(fb_exc.detail) if isinstance(fb_exc.detail, dict) else {}
+            detail.setdefault("fallback_used", True)
+            detail.setdefault("fallback_from_trace_id", primary_trace_id)
+            detail.setdefault("primary_error_code", primary_error_code)
+            detail.setdefault("primary_error_status", primary_error_status)
+            fb_exc.detail = detail
+            raise
 
     async def complete(
         self,
@@ -1504,6 +2179,7 @@ class LLMClient:
         params: dict[str, Any] | None = None,
         cancel_event: asyncio.Event | None = None,
         disable_thinking: bool | None = None,
+        allow_fallback: bool = True,
     ) -> LLMResult:
         final_result: LLMResult | None = None
         async for chunk in self.stream_chat(
@@ -1515,6 +2191,7 @@ class LLMClient:
             params=params,
             cancel_event=cancel_event,
             disable_thinking=disable_thinking,
+            allow_fallback=allow_fallback,
         ):
             if chunk.kind == "done" and chunk.result is not None:
                 final_result = chunk.result

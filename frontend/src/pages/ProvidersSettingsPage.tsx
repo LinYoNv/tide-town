@@ -44,6 +44,7 @@ import {
   Upload,
   Tag,
   Info,
+  RotateCcw,
 } from 'lucide-react';
 import { api, buildApiUrl } from '../lib/api';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
@@ -79,10 +80,132 @@ const ImageGenSettingsPanel = lazy(() =>
   })),
 );
 
-type SettingsModelPurpose = ModelPurpose | 'chat_image_prompt';
-type SettingsModelRoute = Omit<ModelRoute, 'purpose'> & {
-  purpose: SettingsModelPurpose;
-};
+type RouteSlotTarget = 'primary' | 'fallback';
+
+const FALLBACK_DISALLOWED_PURPOSES = new Set<ModelPurpose>(['embedding', 'rerank']);
+
+function createEmptyModelRoute(purpose: ModelPurpose): ModelRoute {
+  return {
+    purpose,
+    provider_id: null,
+    provider_key_id: null,
+    provider_key_name: null,
+    model_id: null,
+    fallback_provider_id: null,
+    fallback_provider_key_id: null,
+    fallback_model_id: null,
+    fallback_provider_name: null,
+    fallback_provider_key_label: null,
+    params: {},
+  };
+}
+
+function readRouteSlot(
+  route: ModelRoute,
+  target: RouteSlotTarget,
+): {
+  providerId: string | null;
+  keyId: string | null;
+  keyLabel: string | null;
+  modelId: string | null;
+} {
+  if (target === 'fallback') {
+    return {
+      providerId: route.fallback_provider_id ?? null,
+      keyId: route.fallback_provider_key_id ?? null,
+      keyLabel: route.fallback_provider_key_label ?? null,
+      modelId: route.fallback_model_id ?? null,
+    };
+  }
+  return {
+    providerId: route.provider_id ?? null,
+    keyId: route.provider_key_id ?? null,
+    keyLabel: route.provider_key_name ?? null,
+    modelId: route.model_id ?? null,
+  };
+}
+
+function patchRouteSlot(
+  route: ModelRoute,
+  target: RouteSlotTarget,
+  patch: {
+    providerId?: string | null;
+    providerName?: string | null;
+    keyId?: string | null;
+    keyLabel?: string | null;
+    modelId?: string | null;
+  },
+): ModelRoute {
+  if (target === 'fallback') {
+    return {
+      ...route,
+      ...(patch.providerId !== undefined ? { fallback_provider_id: patch.providerId } : {}),
+      ...(patch.providerName !== undefined ? { fallback_provider_name: patch.providerName } : {}),
+      ...(patch.keyId !== undefined ? { fallback_provider_key_id: patch.keyId } : {}),
+      ...(patch.keyLabel !== undefined ? { fallback_provider_key_label: patch.keyLabel } : {}),
+      ...(patch.modelId !== undefined ? { fallback_model_id: patch.modelId } : {}),
+    };
+  }
+  return {
+    ...route,
+    ...(patch.providerId !== undefined ? { provider_id: patch.providerId } : {}),
+    ...(patch.keyId !== undefined ? { provider_key_id: patch.keyId } : {}),
+    ...(patch.keyLabel !== undefined ? { provider_key_name: patch.keyLabel } : {}),
+    ...(patch.modelId !== undefined ? { model_id: patch.modelId } : {}),
+  };
+}
+
+function resolveEffectiveKeyId(
+  provider: Provider | undefined,
+  explicitKeyId: string | null | undefined,
+  modelId?: string | null,
+): string | null {
+  const enabledGroups = getEnabledKeyGroups(provider);
+  const reqKeyId = explicitKeyId?.trim() || '';
+  if (reqKeyId) {
+    // Mirror backend resolve_provider_key: only honor enabled explicit key; disabled/missing falls back to enabledGroups[0].
+    const matched = enabledGroups.find((g) => g.id === reqKeyId);
+    if (matched) return matched.id;
+    return enabledGroups[0]?.id ?? null;
+  }
+  const trimmedModelId = modelId?.trim() || '';
+  if (trimmedModelId) {
+    const modelMatched = enabledGroups.find(
+      (g) => Array.isArray(g.models) && g.models.includes(trimmedModelId),
+    );
+    if (modelMatched) return modelMatched.id;
+  }
+  return enabledGroups[0]?.id ?? null;
+}
+
+function isRouteFallbackSameAsPrimary(
+  route: ModelRoute | undefined,
+  providerById: Map<string, Provider>,
+): boolean {
+  if (!route) return false;
+  const pPid = route.provider_id?.trim() || '';
+  const pMid = route.model_id?.trim() || '';
+  const fPid = route.fallback_provider_id?.trim() || '';
+  const fMid = route.fallback_model_id?.trim() || '';
+  if (!pPid || !pMid || !fPid || !fMid) return false;
+  if (pPid !== fPid || pMid !== fMid) return false;
+  const prov = providerById.get(pPid);
+  const pKey = resolveEffectiveKeyId(prov, route.provider_key_id, pMid);
+  const fKey = resolveEffectiveKeyId(prov, route.fallback_provider_key_id, fMid);
+  return pKey === fKey;
+}
+
+function normalizeRouteForDirtyCheck(route: ModelRoute | undefined): string {
+  if (!route) return '';
+  return JSON.stringify([
+    route.provider_id?.trim() || null,
+    route.provider_key_id?.trim() || null,
+    route.model_id?.trim() || null,
+    route.fallback_provider_id?.trim() || null,
+    route.fallback_provider_key_id?.trim() || null,
+    route.fallback_model_id?.trim() || null,
+  ]);
+}
 
 const MAX_IMPORTANT_DATES = 100;
 const USER_REF_MAX_BYTES = 10 * 1024 * 1024;
@@ -193,7 +316,7 @@ const PROTOCOL_OPTIONS: Array<{ value: ProviderProtocol; label: string; hint: st
 ];
 
 const UTILITY_SUBTASKS: Array<{
-  purpose: SettingsModelPurpose;
+  purpose: ModelPurpose;
   label: string;
   desc: string;
   isTextUtility: boolean;
@@ -227,11 +350,19 @@ const UTILITY_SUBTASKS: Array<{
 
 const TEXT_UTILITY_COUNT = UTILITY_SUBTASKS.filter((t) => t.isTextUtility).length;
 
-const ALL_PURPOSES: SettingsModelPurpose[] = [
+const ALL_PURPOSES: ModelPurpose[] = [
   'chat_main',
   'utility_default',
   ...UTILITY_SUBTASKS.map((t) => t.purpose),
 ];
+
+function createInitialRoutesMap(): Record<ModelPurpose, ModelRoute> {
+  const init = {} as Record<ModelPurpose, ModelRoute>;
+  for (const p of ALL_PURPOSES) {
+    init[p] = createEmptyModelRoute(p);
+  }
+  return init;
+}
 
 const AIR_MAX_BOT_CHAIN_BASE_OPTIONS: ReadonlyArray<{
   value: number;
@@ -429,21 +560,12 @@ export function ProvidersSettingsPage() {
   };
 
   // --- TAB 1: PROVIDERS & MODEL ROUTES ---
+  const routeFieldIdPrefix = useId();
   const [providers, setProviders] = useState<Provider[]>([]);
-  const [routesMap, setRoutesMap] = useState<Record<SettingsModelPurpose, SettingsModelRoute>>(() => {
-    const init = {} as Record<SettingsModelPurpose, SettingsModelRoute>;
-    for (const p of ALL_PURPOSES) {
-      init[p] = {
-        purpose: p,
-        provider_id: null,
-        provider_key_id: null,
-        provider_key_name: null,
-        model_id: null,
-        params: {},
-      };
-    }
-    return init;
-  });
+  const [routesMap, setRoutesMap] = useState<Record<ModelPurpose, ModelRoute>>(createInitialRoutesMap);
+  const [savedRoutesMap, setSavedRoutesMap] = useState<Record<ModelPurpose, ModelRoute>>(
+    createInitialRoutesMap,
+  );
   const [loadingProviders, setLoadingProviders] = useState(() => initialTab === 'providers');
   const providersLoadedRef = useRef(false);
   const providersFetchingRef = useRef(false);
@@ -465,19 +587,9 @@ export function ProvidersSettingsPage() {
   const [deleteConfirm, setDeleteConfirm] = useState<ProviderDeleteConfirmState | null>(null);
 
   const applyRoutesListToState = useCallback((list: ModelRoute[]) => {
-    const next = {} as Record<SettingsModelPurpose, SettingsModelRoute>;
-    for (const p of ALL_PURPOSES) {
-      next[p] = {
-        purpose: p,
-        provider_id: null,
-        provider_key_id: null,
-        provider_key_name: null,
-        model_id: null,
-        params: {},
-      };
-    }
+    const next = createInitialRoutesMap();
     for (const item of list) {
-      const purpose = item.purpose as SettingsModelPurpose;
+      const purpose = item.purpose;
       if (ALL_PURPOSES.includes(purpose)) {
         next[purpose] = {
           purpose,
@@ -485,13 +597,27 @@ export function ProvidersSettingsPage() {
           provider_key_id: item.provider_key_id ?? null,
           provider_key_name: item.provider_key_name ?? null,
           model_id: item.model_id ?? null,
+          fallback_provider_id: item.fallback_provider_id ?? null,
+          fallback_provider_key_id: item.fallback_provider_key_id ?? null,
+          fallback_model_id: item.fallback_model_id ?? null,
+          fallback_provider_name: item.fallback_provider_name ?? null,
+          fallback_provider_key_label: item.fallback_provider_key_label ?? null,
           params: item.params ?? {},
           updated_at: item.updated_at,
         };
       }
     }
     setRoutesMap(next);
+    setSavedRoutesMap(next);
   }, []);
+
+  const routesDirty = useMemo(
+    () =>
+      ALL_PURPOSES.some(
+        (p) => normalizeRouteForDirtyCheck(routesMap[p]) !== normalizeRouteForDirtyCheck(savedRoutesMap[p]),
+      ),
+    [routesMap, savedRoutesMap],
+  );
 
   const loadProvidersAndRoutes = useCallback(async () => {
     if (providersFetchingRef.current) return;
@@ -587,6 +713,20 @@ export function ProvidersSettingsPage() {
         }
         const updated = await api.updateProvider(providerForm.editingId, payload);
         setProviders((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        const syncProviderName = (prev: Record<ModelPurpose, ModelRoute>) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const purpose of ALL_PURPOSES) {
+            const r = next[purpose];
+            if (r && r.fallback_provider_id === updated.id && r.fallback_provider_name !== updated.name) {
+              changed = true;
+              next[purpose] = { ...r, fallback_provider_name: updated.name };
+            }
+          }
+          return changed ? next : prev;
+        };
+        setRoutesMap(syncProviderName);
+        setSavedRoutesMap(syncProviderName);
         pushToast({ type: 'success', message: `供应商「${updated.name}」已更新` });
       } else {
         const payload: ProviderUpsertPayload = {
@@ -634,23 +774,41 @@ export function ProvidersSettingsPage() {
         });
       }
       setKeyGroupForm((prev) => (prev?.providerId === p.id ? null : prev));
-      setRoutesMap((prev) => {
+      const cleanupDeletedProvider = (prev: Record<ModelPurpose, ModelRoute>) => {
         let changed = false;
         const next = { ...prev };
         for (const purpose of ALL_PURPOSES) {
           const r = next[purpose];
-          if (r && r.provider_id === p.id) {
+          if (!r) continue;
+          const matchesPrimary = r.provider_id === p.id;
+          const matchesFallback = r.fallback_provider_id === p.id;
+          if (matchesPrimary || matchesFallback) {
             changed = true;
             next[purpose] = {
               ...r,
-              provider_id: null,
-              provider_key_id: null,
-              provider_key_name: null,
+              ...(matchesPrimary
+                ? {
+                    provider_id: null,
+                    provider_key_id: null,
+                    provider_key_name: null,
+                  }
+                : {}),
+              ...(matchesFallback
+                ? {
+                    fallback_provider_id: null,
+                    fallback_provider_key_id: null,
+                    fallback_provider_key_label: null,
+                    fallback_provider_name: null,
+                    fallback_model_id: null,
+                  }
+                : {}),
             };
           }
         }
         return changed ? next : prev;
-      });
+      };
+      setRoutesMap(cleanupDeletedProvider);
+      setSavedRoutesMap(cleanupDeletedProvider);
       pushToast({ type: 'success', message: `已删除供应商「${p.name}」` });
     } catch (err) {
       pushApiError(err, '删除供应商失败');
@@ -837,18 +995,27 @@ export function ProvidersSettingsPage() {
           payload,
         );
         setProviders((prev) => prev.map((item) => (item.id === res.provider.id ? res.provider : item)));
-        setRoutesMap((prev) => {
+        const syncRenamedKeyGroup = (prev: Record<ModelPurpose, ModelRoute>) => {
           let changed = false;
           const next = { ...prev };
           for (const purpose of ALL_PURPOSES) {
             const r = next[purpose];
-            if (r && r.provider_key_id === res.key_group.id) {
+            if (!r) continue;
+            const matchesPrimary = r.provider_key_id === res.key_group.id;
+            const matchesFallback = r.fallback_provider_key_id === res.key_group.id;
+            if (matchesPrimary || matchesFallback) {
               changed = true;
-              next[purpose] = { ...r, provider_key_name: res.key_group.name };
+              next[purpose] = {
+                ...r,
+                ...(matchesPrimary ? { provider_key_name: res.key_group.name } : {}),
+                ...(matchesFallback ? { fallback_provider_key_label: res.key_group.name } : {}),
+              };
             }
           }
           return changed ? next : prev;
-        });
+        };
+        setRoutesMap(syncRenamedKeyGroup);
+        setSavedRoutesMap(syncRenamedKeyGroup);
         pushToast({ type: 'success', message: `Key 分组「${res.key_group.name}」已更新` });
       } else {
         const payload: ProviderKeyGroupCreatePayload = {
@@ -885,18 +1052,29 @@ export function ProvidersSettingsPage() {
         return next;
       });
       setKeyGroupForm((prev) => (prev?.editingKeyId === g.id ? null : prev));
-      setRoutesMap((prev) => {
+      const cleanupDeletedKeyGroup = (prev: Record<ModelPurpose, ModelRoute>) => {
         let changed = false;
         const next = { ...prev };
         for (const purpose of ALL_PURPOSES) {
           const r = next[purpose];
-          if (r && r.provider_key_id === g.id) {
+          if (!r) continue;
+          const matchesPrimary = r.provider_key_id === g.id;
+          const matchesFallback = r.fallback_provider_key_id === g.id;
+          if (matchesPrimary || matchesFallback) {
             changed = true;
-            next[purpose] = { ...r, provider_key_id: null, provider_key_name: null };
+            next[purpose] = {
+              ...r,
+              ...(matchesPrimary ? { provider_key_id: null, provider_key_name: null } : {}),
+              ...(matchesFallback
+                ? { fallback_provider_key_id: null, fallback_provider_key_label: null }
+                : {}),
+            };
           }
         }
         return changed ? next : prev;
-      });
+      };
+      setRoutesMap(cleanupDeletedKeyGroup);
+      setSavedRoutesMap(cleanupDeletedKeyGroup);
       pushToast({ type: 'success', message: `已删除 Key 分组「${g.name}」` });
     } catch (err) {
       pushApiError(err, `删除 Key 分组「${g.name}」失败`);
@@ -1020,132 +1198,128 @@ export function ProvidersSettingsPage() {
     }
   };
 
-  // Model Routes Handlers (4A multi-key aware)
-  const updateRouteProvider = (purpose: SettingsModelPurpose, value: string) => {
+  // Model Routes Handlers (4A multi-key aware + 1B primary/fallback unified)
+  const updateRouteProvider = (
+    purpose: ModelPurpose,
+    value: string,
+    target: RouteSlotTarget = 'primary',
+  ) => {
     setRoutesMap((prev) => {
-      const curr = prev[purpose] ?? {
-        purpose,
-        provider_id: null,
-        provider_key_id: null,
-        provider_key_name: null,
-        model_id: null,
-        params: {},
-      };
+      const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
+      const slot = readRouteSlot(curr, target);
       const nextPid = value || null;
-      if (nextPid === curr.provider_id) {
+      if (nextPid === slot.providerId) {
         return prev;
       }
       if (!nextPid) {
         return {
           ...prev,
-          [purpose]: {
-            ...curr,
-            provider_id: null,
-            provider_key_id: null,
-            provider_key_name: null,
-            model_id: null,
-          },
+          [purpose]: patchRouteSlot(curr, target, {
+            providerId: null,
+            providerName: null,
+            keyId: null,
+            keyLabel: null,
+            modelId: null,
+          }),
         };
       }
 
       const prov = providerById.get(nextPid);
+      const provName = prov?.name ?? null;
       const enabledGroups = getEnabledKeyGroups(prov);
 
       if (enabledGroups.length >= 2) {
-        const currModel = curr.model_id?.trim() || '';
+        const currModel = slot.modelId?.trim() || '';
         const matchingGroups = currModel
           ? enabledGroups.filter((g) => g.models.includes(currModel))
           : [];
         if (matchingGroups.length === 1) {
           return {
             ...prev,
-            [purpose]: {
-              ...curr,
-              provider_id: nextPid,
-              provider_key_id: matchingGroups[0].id,
-              provider_key_name: matchingGroups[0].name,
-              model_id: currModel,
-            },
+            [purpose]: patchRouteSlot(curr, target, {
+              providerId: nextPid,
+              providerName: provName,
+              keyId: matchingGroups[0].id,
+              keyLabel: matchingGroups[0].name,
+              modelId: currModel,
+            }),
           };
         }
         if (matchingGroups.length >= 2) {
           return {
             ...prev,
-            [purpose]: {
-              ...curr,
-              provider_id: nextPid,
-              provider_key_id: null,
-              provider_key_name: null,
-              model_id: currModel,
-            },
+            [purpose]: patchRouteSlot(curr, target, {
+              providerId: nextPid,
+              providerName: provName,
+              keyId: null,
+              keyLabel: null,
+              modelId: currModel,
+            }),
           };
         }
         const firstGroupWithModels = enabledGroups.find((g) => g.models.length > 0);
         if (firstGroupWithModels) {
           return {
             ...prev,
-            [purpose]: {
-              ...curr,
-              provider_id: nextPid,
-              provider_key_id: firstGroupWithModels.id,
-              provider_key_name: firstGroupWithModels.name,
-              model_id: firstGroupWithModels.models[0],
-            },
+            [purpose]: patchRouteSlot(curr, target, {
+              providerId: nextPid,
+              providerName: provName,
+              keyId: firstGroupWithModels.id,
+              keyLabel: firstGroupWithModels.name,
+              modelId: firstGroupWithModels.models[0],
+            }),
           };
         }
         return {
           ...prev,
-          [purpose]: {
-            ...curr,
-            provider_id: nextPid,
-            provider_key_id: null,
-            provider_key_name: null,
-            model_id: prov?.models[0] ?? curr.model_id ?? null,
-          },
+          [purpose]: patchRouteSlot(curr, target, {
+            providerId: nextPid,
+            providerName: provName,
+            keyId: null,
+            keyLabel: null,
+            modelId: prov?.models[0] ?? slot.modelId ?? null,
+          }),
         };
       }
 
-      // Single-group / legacy provider: always clear stale provider_key_id from previous provider
+      // Single-group / legacy provider: always clear stale keyId from previous provider
       const nextModel =
-        curr.model_id && prov?.models.includes(curr.model_id)
-          ? curr.model_id
-          : prov?.models[0] ?? curr.model_id ?? null;
+        slot.modelId && prov?.models.includes(slot.modelId)
+          ? slot.modelId
+          : prov?.models[0] ?? slot.modelId ?? null;
       return {
         ...prev,
-        [purpose]: {
-          ...curr,
-          provider_id: nextPid,
-          provider_key_id: null,
-          provider_key_name: null,
-          model_id: nextModel,
-        },
+        [purpose]: patchRouteSlot(curr, target, {
+          providerId: nextPid,
+          providerName: provName,
+          keyId: null,
+          keyLabel: null,
+          modelId: nextModel,
+        }),
       };
     });
   };
 
-  const updateRouteModelInput = (purpose: SettingsModelPurpose, value: string) => {
+  const updateRouteModelInput = (
+    purpose: ModelPurpose,
+    value: string,
+    target: RouteSlotTarget = 'primary',
+  ) => {
     setRoutesMap((prev) => {
-      const curr = prev[purpose] ?? {
-        purpose,
-        provider_id: null,
-        provider_key_id: null,
-        provider_key_name: null,
-        model_id: null,
-        params: {},
-      };
+      const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
+      const slot = readRouteSlot(curr, target);
       const nextModel = value || null;
-      const prov = curr.provider_id ? providerById.get(curr.provider_id) : undefined;
+      const prov = slot.providerId ? providerById.get(slot.providerId) : undefined;
       const enabledGroups = getEnabledKeyGroups(prov);
 
       if (enabledGroups.length < 2) {
         return {
           ...prev,
-          [purpose]: {
-            ...curr,
-            model_id: nextModel,
-            provider_key_id: null,
-            provider_key_name: null,
-          },
+          [purpose]: patchRouteSlot(curr, target, {
+            modelId: nextModel,
+            keyId: null,
+            keyLabel: null,
+          }),
         };
       }
 
@@ -1153,12 +1327,11 @@ export function ProvidersSettingsPage() {
       if (!trimmed) {
         return {
           ...prev,
-          [purpose]: {
-            ...curr,
-            model_id: null,
-            provider_key_id: null,
-            provider_key_name: null,
-          },
+          [purpose]: patchRouteSlot(curr, target, {
+            modelId: null,
+            keyId: null,
+            keyLabel: null,
+          }),
         };
       }
 
@@ -1166,94 +1339,124 @@ export function ProvidersSettingsPage() {
       if (matchingGroups.length === 1) {
         return {
           ...prev,
-          [purpose]: {
-            ...curr,
-            model_id: nextModel,
-            provider_key_id: matchingGroups[0].id,
-            provider_key_name: matchingGroups[0].name,
-          },
+          [purpose]: patchRouteSlot(curr, target, {
+            modelId: nextModel,
+            keyId: matchingGroups[0].id,
+            keyLabel: matchingGroups[0].name,
+          }),
         };
       }
       if (matchingGroups.length >= 2) {
-        const keepCurrent = matchingGroups.find((g) => g.id === curr.provider_key_id);
+        const keepCurrent = matchingGroups.find((g) => g.id === slot.keyId);
         return {
           ...prev,
-          [purpose]: {
-            ...curr,
-            model_id: nextModel,
-            provider_key_id: keepCurrent ? keepCurrent.id : null,
-            provider_key_name: keepCurrent ? keepCurrent.name : null,
-          },
+          [purpose]: patchRouteSlot(curr, target, {
+            modelId: nextModel,
+            keyId: keepCurrent ? keepCurrent.id : null,
+            keyLabel: keepCurrent ? keepCurrent.name : null,
+          }),
         };
       }
 
       // Custom hand-typed model not saved in any enabled group: preserve current enabled group if valid
-      const currentEnabled = enabledGroups.find((g) => g.id === curr.provider_key_id);
+      const currentEnabled = enabledGroups.find((g) => g.id === slot.keyId);
       return {
         ...prev,
-        [purpose]: {
-          ...curr,
-          model_id: nextModel,
-          provider_key_id: currentEnabled ? currentEnabled.id : null,
-          provider_key_name: currentEnabled ? currentEnabled.name : null,
-        },
+        [purpose]: patchRouteSlot(curr, target, {
+          modelId: nextModel,
+          keyId: currentEnabled ? currentEnabled.id : null,
+          keyLabel: currentEnabled ? currentEnabled.name : null,
+        }),
       };
     });
   };
 
   const handleSelectRouteModelOption = (
-    purpose: SettingsModelPurpose,
+    purpose: ModelPurpose,
     modelId: string,
     groupId: string | null,
+    target: RouteSlotTarget = 'primary',
   ) => {
     setRoutesMap((prev) => {
-      const curr = prev[purpose] ?? {
-        purpose,
-        provider_id: null,
-        provider_key_id: null,
-        provider_key_name: null,
-        model_id: null,
-        params: {},
-      };
-      const prov = curr.provider_id ? providerById.get(curr.provider_id) : undefined;
+      const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
+      const slot = readRouteSlot(curr, target);
+      const prov = slot.providerId ? providerById.get(slot.providerId) : undefined;
       const enabledGroups = getEnabledKeyGroups(prov);
       const matched = groupId ? enabledGroups.find((g) => g.id === groupId) : undefined;
       return {
         ...prev,
-        [purpose]: {
-          ...curr,
-          model_id: modelId || null,
-          provider_key_id: matched ? matched.id : groupId ?? null,
-          provider_key_name: matched ? matched.name : null,
-        },
+        [purpose]: patchRouteSlot(curr, target, {
+          modelId: modelId || null,
+          keyId: matched ? matched.id : groupId ?? null,
+          keyLabel: matched ? matched.name : null,
+        }),
       };
     });
   };
 
-  const updateRouteKeyGroup = (purpose: SettingsModelPurpose, nextKeyId: string) => {
+  const updateRouteKeyGroup = (
+    purpose: ModelPurpose,
+    nextKeyId: string,
+    target: RouteSlotTarget = 'primary',
+  ) => {
     setRoutesMap((prev) => {
-      const curr = prev[purpose] ?? {
-        purpose,
-        provider_id: null,
-        provider_key_id: null,
-        provider_key_name: null,
-        model_id: null,
-        params: {},
-      };
+      const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
+      const slot = readRouteSlot(curr, target);
       const cleanedId = nextKeyId || null;
-      const prov = curr.provider_id ? providerById.get(curr.provider_id) : undefined;
+      const prov = slot.providerId ? providerById.get(slot.providerId) : undefined;
       const matched = cleanedId
         ? (prov?.key_groups ?? []).find((g) => g.id === cleanedId)
         : undefined;
       return {
         ...prev,
-        [purpose]: {
-          ...curr,
-          provider_key_id: cleanedId,
-          provider_key_name: matched ? matched.name : null,
-        },
+        [purpose]: patchRouteSlot(curr, target, {
+          keyId: cleanedId,
+          keyLabel: matched ? matched.name : null,
+        }),
       };
     });
+  };
+
+  const clearRouteFallback = (purpose: ModelPurpose) => {
+    setRoutesMap((prev) => {
+      const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
+      if (
+        !curr.fallback_provider_id &&
+        !curr.fallback_provider_key_id &&
+        !curr.fallback_model_id
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        [purpose]: patchRouteSlot(curr, 'fallback', {
+          providerId: null,
+          providerName: null,
+          keyId: null,
+          keyLabel: null,
+          modelId: null,
+        }),
+      };
+    });
+  };
+
+  const validateFallbackRoutes = (): string | null => {
+    for (const p of ALL_PURPOSES) {
+      if (FALLBACK_DISALLOWED_PURPOSES.has(p)) continue;
+      const r = routesMap[p];
+      const fbPid = r?.fallback_provider_id?.trim() || '';
+      const fbMid = r?.fallback_model_id?.trim() || '';
+      if ((fbPid && !fbMid) || (!fbPid && fbMid)) {
+        const label =
+          p === 'chat_main'
+            ? '主对话回退模型'
+            : p === 'utility_default'
+              ? '小功能回退模型'
+              : `${p} 回退模型`;
+        return `「${label}」需同时选择供应商和模型 ID，或点击「清空」取消配置`;
+      }
+    }
+    return null;
   };
 
   const buildRoutesPayload = (): ModelRoute[] =>
@@ -1268,16 +1471,38 @@ export function ProvidersSettingsPage() {
           : !hasKeyGroupsMeta || prov!.key_groups!.some((g) => g.id === r.provider_key_id)
             ? r.provider_key_id
             : null;
+
+      const allowFallback = !FALLBACK_DISALLOWED_PURPOSES.has(p);
+      const fbPid = allowFallback ? (r?.fallback_provider_id?.trim() || null) : null;
+      const fbMid = allowFallback ? (r?.fallback_model_id?.trim() || null) : null;
+      const fbProv = fbPid ? providerById.get(fbPid) : undefined;
+      const fbHasKeyGroupsMeta = Array.isArray(fbProv?.key_groups);
+      const validFbKeyId =
+        !fbPid || !r?.fallback_provider_key_id
+          ? null
+          : !fbHasKeyGroupsMeta ||
+              fbProv!.key_groups!.some((g) => g.id === r.fallback_provider_key_id)
+            ? r.fallback_provider_key_id
+            : null;
+
       return {
-        purpose: p as ModelPurpose,
+        purpose: p,
         provider_id: pid,
         provider_key_id: validKeyId,
         model_id: r?.model_id || null,
+        fallback_provider_id: fbPid,
+        fallback_provider_key_id: validFbKeyId,
+        fallback_model_id: fbMid,
         params: r?.params ?? {},
       };
     });
 
   const handleSaveRoutes = async () => {
+    const validationErr = validateFallbackRoutes();
+    if (validationErr) {
+      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: validationErr });
+      return;
+    }
     setSavingRoutes(true);
     try {
       const updated = await api.updateModelRoutes(buildRoutesPayload());
@@ -1300,9 +1525,14 @@ export function ProvidersSettingsPage() {
       });
       return;
     }
+    const validationErr = validateFallbackRoutes();
+    if (validationErr) {
+      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: validationErr });
+      return;
+    }
     setApplyingUtility(true);
     try {
-      // Save current config first so utility_default (including provider_key_id) is persisted before apply-utility-default
+      // Save current config first so utility_default (including provider_key_id & fallback_*) is persisted before apply-utility-default
       await api.updateModelRoutes(buildRoutesPayload());
       const applied = await api.applyUtilityDefault();
       applyRoutesListToState(applied);
@@ -1729,16 +1959,20 @@ export function ProvidersSettingsPage() {
     }
   };
 
-  // Helper to render provider + model selector row for any SettingsModelPurpose (4A compact two-column)
-  const renderRouteSelectors = (purpose: SettingsModelPurpose, stacked = false) => {
-    const route = routesMap[purpose] ?? {
-      purpose,
-      provider_id: null,
-      provider_key_id: null,
-      provider_key_name: null,
-      model_id: null,
-    };
-    const selectedProv = route.provider_id ? providerById.get(route.provider_id) : undefined;
+  // Helper to render provider + model selector row for any ModelPurpose (4A multi-key + 1B fallback)
+  const renderRouteSelectors = (
+    purpose: ModelPurpose,
+    stacked = false,
+    target: RouteSlotTarget = 'primary',
+  ) => {
+    const route = routesMap[purpose] ?? createEmptyModelRoute(purpose);
+    const slot = readRouteSlot(route, target);
+    const testIdPrefix = target === 'fallback' ? 'route-fallback' : 'route';
+    const slotLabelPrefix = target === 'fallback' ? `${purpose} 回退` : purpose;
+    const providerSelectId = `${routeFieldIdPrefix}-${testIdPrefix}-provider-${purpose}`;
+    const keyGroupSelectId = `${routeFieldIdPrefix}-${testIdPrefix}-key-group-${purpose}`;
+
+    const selectedProv = slot.providerId ? providerById.get(slot.providerId) : undefined;
     const savedModels = selectedProv?.models ?? [];
     const enabledKeyGroups = getEnabledKeyGroups(selectedProv);
     const isMultiKeyProvider = enabledKeyGroups.length >= 2;
@@ -1750,58 +1984,58 @@ export function ProvidersSettingsPage() {
         }))
       : undefined;
 
-    const trimmedModel = (route.model_id ?? '').trim();
+    const trimmedModel = (slot.modelId ?? '').trim();
     const matchingEnabledGroups = trimmedModel
       ? enabledKeyGroups.filter((g) => g.models.includes(trimmedModel))
       : [];
-    const selectedEnabledGroup = route.provider_key_id
-      ? enabledKeyGroups.find((g) => g.id === route.provider_key_id)
+    const selectedEnabledGroup = slot.keyId
+      ? enabledKeyGroups.find((g) => g.id === slot.keyId)
       : undefined;
-    const selectedAnyGroup = route.provider_key_id
-      ? (selectedProv?.key_groups ?? []).find((g) => g.id === route.provider_key_id)
+    const selectedAnyGroup = slot.keyId
+      ? (selectedProv?.key_groups ?? []).find((g) => g.id === slot.keyId)
       : undefined;
     const isCustomUnsavedModel = trimmedModel.length > 0 && matchingEnabledGroups.length === 0;
     const isAmbiguousUnassignedModel =
       trimmedModel.length > 0 && matchingEnabledGroups.length >= 2 && !selectedEnabledGroup;
-    const isBoundToDisabledGroup = Boolean(route.provider_key_id && !selectedEnabledGroup);
+    const isBoundToDisabledGroup = Boolean(slot.keyId && !selectedEnabledGroup);
     const showInlineKeyGroupPicker =
       isMultiKeyProvider &&
       (isCustomUnsavedModel || isAmbiguousUnassignedModel || isBoundToDisabledGroup);
 
     const effectiveGroupBadge = !isMultiKeyProvider ? null : selectedEnabledGroup ? (
       <span
-        data-testid={`route-key-badge-${purpose}`}
+        data-testid={`${testIdPrefix}-key-badge-${purpose}`}
         title={`当前生效 Key 分组：${selectedEnabledGroup.name}`}
         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#FCEEE8] border border-[#F2D9CC] text-[#B35B3D] text-[10px] font-medium max-w-[140px] shrink-0"
       >
-        <KeyRound className="w-2.5 h-2.5 shrink-0" />
+        <KeyRound className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
         <span className="truncate">{selectedEnabledGroup.name}</span>
       </span>
     ) : selectedAnyGroup ? (
       <span
-        data-testid={`route-key-badge-${purpose}`}
+        data-testid={`${testIdPrefix}-key-badge-${purpose}`}
         title={`所绑 Key 分组「${selectedAnyGroup.name}」已停用，请重新指定`}
         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#FEF3E6] border border-[#F3D1A7] text-[#A85D16] text-[10px] font-medium max-w-[150px] shrink-0"
       >
-        <KeyRound className="w-2.5 h-2.5 shrink-0" />
+        <KeyRound className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
         <span className="truncate">{selectedAnyGroup.name} (已停用)</span>
       </span>
     ) : isAmbiguousUnassignedModel ? (
       <span
-        data-testid={`route-key-badge-${purpose}`}
+        data-testid={`${testIdPrefix}-key-badge-${purpose}`}
         title="该模型存在于多个分组，请在下方指定使用的 Key 分组"
         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#FEF3E6] border border-[#F3D1A7] text-[#A85D16] text-[10px] font-medium shrink-0"
       >
-        <KeyRound className="w-2.5 h-2.5 shrink-0" />
+        <KeyRound className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
         <span>请选分组</span>
       </span>
     ) : trimmedModel && enabledKeyGroups[0] ? (
       <span
-        data-testid={`route-key-badge-${purpose}`}
+        data-testid={`${testIdPrefix}-key-badge-${purpose}`}
         title={`未显式指定分组，默认走首组：${enabledKeyGroups[0].name}`}
         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F2ECE3] border border-[#E5DBC9] text-[#6E6259] text-[10px] font-medium max-w-[150px] shrink-0"
       >
-        <KeyRound className="w-2.5 h-2.5 shrink-0" />
+        <KeyRound className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
         <span className="truncate">默认 · {enabledKeyGroups[0].name}</span>
       </span>
     ) : null;
@@ -1809,14 +2043,20 @@ export function ProvidersSettingsPage() {
     return (
       <div className={`grid grid-cols-1 ${stacked ? 'gap-3' : 'sm:grid-cols-2 gap-2.5'}`}>
         <div className="min-w-0">
-          <label className="block text-[11px] text-[#6E6259] mb-1">供应商</label>
+          <label
+            htmlFor={providerSelectId}
+            className="block text-[11px] text-[#6E6259] mb-1"
+          >
+            供应商
+          </label>
           <select
-            data-testid={`route-provider-${purpose}`}
-            value={route.provider_id ?? ''}
-            onChange={(e) => updateRouteProvider(purpose, e.target.value)}
+            id={providerSelectId}
+            data-testid={`${testIdPrefix}-provider-${purpose}`}
+            value={slot.providerId ?? ''}
+            onChange={(e) => updateRouteProvider(purpose, e.target.value, target)}
             className="w-full px-3 py-2 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
           >
-            <option value="">（未分配）</option>
+            <option value="">{target === 'fallback' ? '（不启用回退）' : '（未分配）'}</option>
             {providers.map((p) => {
               const pEnabledGroups = getEnabledKeyGroups(p);
               return (
@@ -1833,38 +2073,47 @@ export function ProvidersSettingsPage() {
 
         <div className="min-w-0">
           <div className="flex items-center justify-between gap-1.5 mb-1 min-w-0">
-            <label className="text-[11px] text-[#6E6259] truncate">
+            <span className="text-[11px] text-[#6E6259] truncate">
               模型 ID {savedModels.length > 0 ? `(已存 ${savedModels.length} 个)` : ''}
-            </label>
+            </span>
             {effectiveGroupBadge}
           </div>
           <ModelCombobox
-            value={route.model_id ?? ''}
-            onChange={(nextVal) => updateRouteModelInput(purpose, nextVal)}
+            value={slot.modelId ?? ''}
+            onChange={(nextVal) => updateRouteModelInput(purpose, nextVal, target)}
             options={savedModels}
             groupedOptions={groupedOptions}
-            selectedGroupId={isMultiKeyProvider ? (route.provider_key_id ?? null) : undefined}
+            selectedGroupId={isMultiKeyProvider ? (slot.keyId ?? null) : undefined}
             onSelectOption={
               isMultiKeyProvider
-                ? (modelId, groupId) => handleSelectRouteModelOption(purpose, modelId, groupId)
+                ? (modelId, groupId) =>
+                    handleSelectRouteModelOption(purpose, modelId, groupId, target)
                 : undefined
             }
-            testId={`route-model-${purpose}`}
+            testId={`${testIdPrefix}-model-${purpose}`}
             placeholder="下拉选择或手输模型 ID"
-            emptyPlaceholder="输入模型 ID（如 gemini-2.5-pro）"
-            ariaLabel={`${purpose} 模型 ID`}
+            emptyPlaceholder={
+              target === 'fallback'
+                ? '选择供应商后指定回退模型 ID'
+                : '输入模型 ID（如 gemini-2.5-pro）'
+            }
+            ariaLabel={`${slotLabelPrefix} 模型 ID`}
           />
           {showInlineKeyGroupPicker && (
             <div className="mt-1.5 flex items-center gap-1.5 min-w-0">
-              <span className="inline-flex items-center gap-1 text-[10px] text-[#8C7F74] shrink-0">
-                <KeyRound className="w-3 h-3 text-[#C86D4E]" />
+              <label
+                htmlFor={keyGroupSelectId}
+                className="inline-flex items-center gap-1 text-[10px] text-[#8C7F74] shrink-0"
+              >
+                <KeyRound className="w-3 h-3 text-[#C86D4E]" aria-hidden="true" />
                 <span>{isAmbiguousUnassignedModel ? '指定分组' : 'Key 分组'}</span>
-              </span>
+              </label>
               <select
-                data-testid={`route-key-group-${purpose}`}
-                aria-label={`${purpose} Key 分组`}
-                value={route.provider_key_id ?? ''}
-                onChange={(e) => updateRouteKeyGroup(purpose, e.target.value)}
+                id={keyGroupSelectId}
+                data-testid={`${testIdPrefix}-key-group-${purpose}`}
+                aria-label={`${slotLabelPrefix} Key 分组`}
+                value={slot.keyId ?? ''}
+                onChange={(e) => updateRouteKeyGroup(purpose, e.target.value, target)}
                 className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-[#FAF7F2] border border-[#E5DBC9] text-[11px] text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
               >
                 <option value="">
@@ -3120,13 +3369,24 @@ export function ProvidersSettingsPage() {
           {/* LOWER SECTION: MODEL ROUTES (TWO CLEAR COLUMNS) */}
           <section className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-5 shadow-[0_2px_14px_rgba(44,37,32,0.04)]">
             <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#F2ECE3]">
-              <div>
-                <h2 className="text-base font-semibold text-[#2C2520] flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-[#C86D4E]" />
-                  <span>模型分配（主力与小功能分离）</span>
-                </h2>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-semibold text-[#2C2520] flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                    <span>模型分配（主力与小功能分离）</span>
+                  </h2>
+                  {routesDirty && (
+                    <span
+                      role="status"
+                      data-testid="model-routes-dirty-badge"
+                      className="px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#E8BFA9] text-[10px] font-medium text-[#B35B3D]"
+                    >
+                      有未保存变更
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-[#6E6259] mt-0.5">
-                  主对话统一走全局唯一的 chat_main，小功能可指向便宜快速的轻量模型
+                  主对话统一走全局唯一的 chat_main，小功能可指向便宜快速的轻量模型；支持配置主对话与小功能回退模型
                 </p>
               </div>
 
@@ -3135,118 +3395,246 @@ export function ProvidersSettingsPage() {
                 data-testid="save-model-routes"
                 disabled={savingRoutes || loadingProviders}
                 onClick={() => void handleSaveRoutes()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
               >
                 {savingRoutes ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
                 ) : (
-                  <Save className="w-3.5 h-3.5" />
+                  <Save className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
                 <span>保存模型分配</span>
               </button>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              {/* PRIMARY COLUMN: chat_main */}
-              <div
-                data-testid="route-section-chat-main"
-                className="lg:col-span-5 rounded-2xl bg-[#FFFDFB] border-2 border-[#EED3C5] p-4 sm:p-5 space-y-4 self-start"
-              >
-                <div className="space-y-1.5">
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#FCEEE8] text-[#B35B3D] text-[11px] font-semibold">
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                    <span>全局唯一主力 · chat_main</span>
-                  </div>
-                  <h3 className="text-sm font-semibold text-[#2C2520]">对话主力模型</h3>
-                  <p className="text-xs text-[#6E6259] leading-relaxed">
-                    所有角色的当面聊天与手机对话统一使用此处指定的唯一模型（不设单角色模型覆盖），保证体验与配置简洁统一。
-                  </p>
-                </div>
+            {(() => {
+              const chatMainRoute = routesMap.chat_main;
+              const hasChatMainFallback = Boolean(
+                chatMainRoute?.fallback_provider_id || chatMainRoute?.fallback_model_id,
+              );
+              const chatMainFallbackSameAsPrimary = isRouteFallbackSameAsPrimary(
+                chatMainRoute,
+                providerById,
+              );
+              const utilityRoute = routesMap.utility_default;
+              const hasUtilityFallback = Boolean(
+                utilityRoute?.fallback_provider_id || utilityRoute?.fallback_model_id,
+              );
+              const utilityFallbackSameAsPrimary = isRouteFallbackSameAsPrimary(
+                utilityRoute,
+                providerById,
+              );
 
-                {renderRouteSelectors('chat_main', true)}
-              </div>
-
-              {/* SECONDARY COLUMN: utility_default + 9 sub-tasks */}
-              <div
-                data-testid="route-section-utilities"
-                className="lg:col-span-7 rounded-2xl bg-[#FCFBF8] border border-[#E8E0D5] p-4 sm:p-5 space-y-4"
-              >
-                <div className="space-y-3 pb-4 border-b border-[#EFE8DC]">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div>
-                      <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#ECF4EE] text-[#355A44] text-[11px] font-semibold mb-1">
-                        <span>小功能便宜模型 · utility_default</span>
+              return (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  {/* PRIMARY COLUMN: chat_main + chat_main fallback */}
+                  <div className="lg:col-span-5 space-y-4 self-start min-w-0">
+                    <div
+                      data-testid="route-section-chat-main"
+                      className="rounded-2xl bg-[#FFFDFB] border-2 border-[#EED3C5] p-4 sm:p-5 space-y-4"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#FCEEE8] text-[#B35B3D] text-[11px] font-semibold">
+                          <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>全局唯一主力 · chat_main</span>
+                        </div>
+                        <h3 className="text-sm font-semibold text-[#2C2520]">对话主力模型</h3>
+                        <p className="text-xs text-[#6E6259] leading-relaxed">
+                          所有角色的当面聊天与手机对话统一使用此处指定的唯一模型（不设单角色模型覆盖），保证体验与配置简洁统一。
+                        </p>
                       </div>
-                      <h3 className="text-sm font-semibold text-[#2C2520]">默认便宜小模型</h3>
+
+                      {renderRouteSelectors('chat_main', true)}
                     </div>
 
-                    <button
-                      type="button"
-                      data-testid="apply-utility-default"
-                      disabled={applyingUtility || savingRoutes}
-                      onClick={() => void handleApplyUtilityDefault()}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#5E836D] hover:bg-[#4D6E5A] disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                    {/* Chat Main Optional Fallback Slot */}
+                    <div
+                      data-testid="route-fallback-chat_main"
+                      className="rounded-2xl bg-[#FCF9F4] border border-[#E7D4C5] p-4 sm:p-5 space-y-3.5"
                     >
-                      {applyingUtility ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Wand2 className="w-3.5 h-3.5" />
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <h3 className="text-xs sm:text-sm font-semibold text-[#2C2520] inline-flex items-center gap-1.5">
+                              <RotateCcw
+                                className="w-3.5 h-3.5 text-[#C86D4E] shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span>主对话回退模型（可选）</span>
+                            </h3>
+                            {hasChatMainFallback && (
+                              <span className="px-2 py-0.5 rounded-full bg-[#FEF3E6] border border-[#F3D1A7] text-[#A85D16] text-[10px] font-medium">
+                                已配置
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#6E6259] leading-relaxed">
+                            主模型报错重试后仍失败时，自动切换此备用模型重新生成（流式中途断流也会自动清空半截气泡重来）
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          data-testid="route-fallback-clear-chat_main"
+                          aria-label="清空主对话回退模型"
+                          disabled={!hasChatMainFallback || savingRoutes}
+                          onClick={() => clearRouteFallback('chat_main')}
+                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#F5EFE6] border border-[#E4D8C8] text-[11px] font-medium text-[#6E6259] hover:text-[#2C2520] disabled:opacity-40 disabled:cursor-not-allowed motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+                        >
+                          <X className="w-3 h-3" aria-hidden="true" />
+                          <span>清空</span>
+                        </button>
+                      </div>
+
+                      {renderRouteSelectors('chat_main', true, 'fallback')}
+
+                      {chatMainFallbackSameAsPrimary && (
+                        <p
+                          role="status"
+                          className="text-[11px] text-[#A85D16] bg-[#FEF3E6] border border-[#F3D1A7] rounded-xl px-3 py-2 leading-relaxed"
+                        >
+                          当前回退模型与主模型指向相同端点，运行时将自动跳过回退，建议更换其他供应商、Key 分组或模型。
+                        </p>
                       )}
-                      <span>一键套用到全部文本小功能</span>
-                    </button>
+                    </div>
                   </div>
 
-                  {renderRouteSelectors('utility_default')}
-                </div>
-
-                {/* 10 Subtasks (total 12 model routes including chat_main & utility_default) */}
-                <div className="space-y-3">
-                  <button
-                    type="button"
-                    aria-expanded={subtasksExpanded}
-                    onClick={() => setSubtasksExpanded((v) => !v)}
-                    className="w-full flex items-center justify-between text-xs font-semibold text-[#6E6259] hover:text-[#2C2520] rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+                  {/* SECONDARY COLUMN: utility_default (+ compact fallback) + 10 sub-tasks */}
+                  <div
+                    data-testid="route-section-utilities"
+                    className="lg:col-span-7 rounded-2xl bg-[#FCFBF8] border border-[#E8E0D5] p-4 sm:p-5 space-y-4 min-w-0"
                   >
-                    <span>{UTILITY_SUBTASKS.length} 项小功能子任务按需微调</span>
-                    {subtasksExpanded ? (
-                      <ChevronUp className="w-4 h-4" />
-                    ) : (
-                      <ChevronDown className="w-4 h-4" />
-                    )}
-                  </button>
+                    <div className="space-y-3 pb-4 border-b border-[#EFE8DC]">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#ECF4EE] text-[#355A44] text-[11px] font-semibold mb-1">
+                            <span>小功能便宜模型 · utility_default</span>
+                          </div>
+                          <h3 className="text-sm font-semibold text-[#2C2520]">默认便宜小模型</h3>
+                        </div>
 
-                  {subtasksExpanded && (
-                    <div className="space-y-3">
-                      {UTILITY_SUBTASKS.map((task) => (
-                        <div
-                          key={task.purpose}
-                          data-testid={`route-row-${task.purpose}`}
-                          className="p-3 rounded-2xl bg-white border border-[#EFE8DC] space-y-2"
+                        <button
+                          type="button"
+                          data-testid="apply-utility-default"
+                          disabled={applyingUtility || savingRoutes}
+                          onClick={() => void handleApplyUtilityDefault()}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#5E836D] hover:bg-[#4D6E5A] disabled:opacity-50 text-white text-xs font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#456B54] cursor-pointer"
                         >
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-xs font-semibold text-[#2C2520]">
-                                {task.label}
-                              </span>
-                              <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#6E6259] text-[10px] font-mono">
-                                {task.purpose}
-                              </span>
-                              {!task.isTextUtility && (
-                                <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[#4C627A] text-[10px]">
-                                  专用模型
+                          {applyingUtility ? (
+                            <Loader2
+                              className="w-3.5 h-3.5 motion-safe:animate-spin"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>一键套用到全部文本小功能</span>
+                        </button>
+                      </div>
+
+                      {renderRouteSelectors('utility_default')}
+
+                      {/* Utility Default Optional Fallback Slot (Compact) */}
+                      <div
+                        data-testid="route-fallback-utility_default"
+                        className="rounded-xl bg-[#F6FAF7] border border-[#DCE8E0] p-3 sm:p-3.5 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="space-y-0.5 min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <h4 className="text-xs font-semibold text-[#2C2520] inline-flex items-center gap-1.5">
+                                <RotateCcw
+                                  className="w-3.5 h-3.5 text-[#5E836D] shrink-0"
+                                  aria-hidden="true"
+                                />
+                                <span>小功能回退模型（可选）</span>
+                              </h4>
+                              {hasUtilityFallback && (
+                                <span className="px-1.5 py-0.5 rounded-full bg-[#ECF4EE] border border-[#C9E0CF] text-[#355A44] text-[10px] font-medium">
+                                  已配置
                                 </span>
                               )}
                             </div>
-                            <span className="text-[11px] text-[#8C7F74]">{task.desc}</span>
+                            <p className="text-[11px] text-[#6E6259] leading-relaxed">
+                              统一兜底 {TEXT_UTILITY_COUNT} 项文本小功能；向量化（Embedding）与重排（Rerank）不参与
+                            </p>
                           </div>
-                          {renderRouteSelectors(task.purpose)}
+
+                          <button
+                            type="button"
+                            data-testid="route-fallback-clear-utility_default"
+                            aria-label="清空小功能回退模型"
+                            disabled={!hasUtilityFallback || savingRoutes}
+                            onClick={() => clearRouteFallback('utility_default')}
+                            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-[#EEF4F0] border border-[#D4E2D9] text-[11px] font-medium text-[#556B5E] hover:text-[#2C2520] disabled:opacity-40 disabled:cursor-not-allowed motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#456B54] cursor-pointer"
+                          >
+                            <X className="w-3 h-3" aria-hidden="true" />
+                            <span>清空</span>
+                          </button>
                         </div>
-                      ))}
+
+                        {renderRouteSelectors('utility_default', false, 'fallback')}
+
+                        {utilityFallbackSameAsPrimary && (
+                          <p
+                            role="status"
+                            className="text-[11px] text-[#A85D16] bg-[#FEF3E6] border border-[#F3D1A7] rounded-lg px-2.5 py-1.5 leading-relaxed"
+                          >
+                            当前回退模型与默认小模型指向相同端点，运行时将自动跳过回退，建议更换其他供应商或模型。
+                          </p>
+                        )}
+                      </div>
                     </div>
-                  )}
+
+                    {/* 10 Subtasks (total 12 model routes including chat_main & utility_default) */}
+                    <div className="space-y-3">
+                      <button
+                        type="button"
+                        aria-expanded={subtasksExpanded}
+                        onClick={() => setSubtasksExpanded((v) => !v)}
+                        className="w-full flex items-center justify-between text-xs font-semibold text-[#6E6259] hover:text-[#2C2520] rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+                      >
+                        <span>{UTILITY_SUBTASKS.length} 项小功能子任务按需微调</span>
+                        {subtasksExpanded ? (
+                          <ChevronUp className="w-4 h-4" aria-hidden="true" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                        )}
+                      </button>
+
+                      {subtasksExpanded && (
+                        <div className="space-y-3">
+                          {UTILITY_SUBTASKS.map((task) => (
+                            <div
+                              key={task.purpose}
+                              data-testid={`route-row-${task.purpose}`}
+                              className="p-3 rounded-2xl bg-white border border-[#EFE8DC] space-y-2"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="text-xs font-semibold text-[#2C2520]">
+                                    {task.label}
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#6E6259] text-[10px] font-mono">
+                                    {task.purpose}
+                                  </span>
+                                  {!task.isTextUtility && (
+                                    <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[#4C627A] text-[10px]">
+                                      专用模型
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="text-[11px] text-[#8C7F74]">{task.desc}</span>
+                              </div>
+                              {renderRouteSelectors(task.purpose)}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
+              );
+            })()}
           </section>
         </div>
       )}

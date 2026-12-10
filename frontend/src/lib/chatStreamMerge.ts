@@ -57,6 +57,42 @@ export function normalizeAirRelayConfig(
   };
 }
 
+export interface StreamFallbackMeta {
+  replacedDraftId: string | null;
+  fallbackUsed: boolean;
+  fallbackFromModel: string | null;
+  fallbackToModel: string | null;
+}
+
+export function extractStreamFallbackMeta(
+  raw: Record<string, unknown> | null | undefined,
+  inner?: Record<string, unknown> | null,
+): StreamFallbackMeta {
+  const src = raw ?? {};
+  const nested =
+    inner !== undefined
+      ? inner
+      : src.payload && typeof src.payload === 'object' && !Array.isArray(src.payload)
+        ? (src.payload as Record<string, unknown>)
+        : null;
+  const pick = (key: string): unknown =>
+    src[key] !== undefined ? src[key] : nested ? nested[key] : undefined;
+
+  return {
+    replacedDraftId: normalizeDraftId(pick('replaced_draft_id')),
+    fallbackUsed: pick('fallback_used') === true,
+    fallbackFromModel: readTrimmedField(pick('fallback_from_model')) ?? null,
+    fallbackToModel: readTrimmedField(pick('fallback_to_model')) ?? null,
+  };
+}
+
+export function formatModelFallbackToast(fallbackToModel?: string | null): string {
+  const targetModel = fallbackToModel?.trim();
+  return targetModel
+    ? `主模型异常，已自动切换回退模型（${targetModel}）重新生成`
+    : '主模型异常，已自动切换回退模型重新生成';
+}
+
 export function normalizeDraftId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -267,35 +303,60 @@ export class StreamDraftRegistry {
     rawDraftId: unknown,
     allocateTempId: () => number,
     initialDeltaSeq = 0,
+    rawReplacedDraftId?: unknown,
   ): StartDraftResult {
     const cid = rawCid.trim();
     if (!cid) return { status: 'ignored_stale', evictedTempIds: [] };
 
     const did = normalizeDraftId(rawDraftId);
+    const replacedDid = normalizeDraftId(rawReplacedDraftId);
     if (did && this.closedDraftIds.has(did)) {
       return { status: 'ignored_stale', evictedTempIds: [] };
+    }
+
+    const evictedTempIds: number[] = [];
+    const evictedSet = new Set<number>();
+    const evictRecord = (rec: StreamDraftRecord) => {
+      if (!evictedSet.has(rec.tempId)) {
+        evictedSet.add(rec.tempId);
+        evictedTempIds.push(rec.tempId);
+      }
+      this.removeRecord(rec, true);
+    };
+
+    if (replacedDid && replacedDid !== did) {
+      this.markClosed(replacedDid);
+      const replacedRec = this.byDraftId.get(replacedDid);
+      if (replacedRec) {
+        evictRecord(replacedRec);
+      }
     }
 
     if (did) {
       const existingById = this.byDraftId.get(did);
       if (existingById) {
-        return { status: 'existing', draft: existingById, evictedTempIds: [] };
+        return { status: 'existing', draft: existingById, evictedTempIds };
       }
     }
 
-    const evictedTempIds: number[] = [];
     const prevForChar = this.getActiveByChar(cid);
     if (prevForChar) {
       if (!did) {
-        return { status: 'existing', draft: prevForChar, evictedTempIds: [] };
-      }
-      if (prevForChar.draftId === null) {
-        this.upgradeLegacyRecordDraftId(prevForChar, did);
-        return { status: 'existing', draft: prevForChar, evictedTempIds: [] };
-      }
-      if (prevForChar.draftId !== did) {
-        evictedTempIds.push(prevForChar.tempId);
-        this.removeRecord(prevForChar, true);
+        if (replacedDid) {
+          evictRecord(prevForChar);
+        } else {
+          return { status: 'existing', draft: prevForChar, evictedTempIds };
+        }
+      } else if (prevForChar.draftId === null) {
+        if (replacedDid) {
+          // Explicit 1B replacement must drop any half-streamed legacy bubble instead of upgrading it in-place.
+          evictRecord(prevForChar);
+        } else {
+          this.upgradeLegacyRecordDraftId(prevForChar, did);
+          return { status: 'existing', draft: prevForChar, evictedTempIds };
+        }
+      } else if (prevForChar.draftId !== did) {
+        evictRecord(prevForChar);
       }
     }
 
@@ -644,8 +705,13 @@ export function markPreSnapshotClosedDrafts(
         : evt;
     const evtType = typeof evt.type === 'string' ? evt.type : '';
     const did = normalizeDraftId(evt.draft_id ?? inner.draft_id);
+    const replacedDid = normalizeDraftId(evt.replaced_draft_id ?? inner.replaced_draft_id);
     const cid = readTrimmedField(evt.character_id ?? inner.character_id);
     const evtRunId = readTrimmedField(evt.run_id ?? inner.run_id);
+
+    if (replacedDid && !activeDraftIds.has(replacedDid)) {
+      registry.markClosed(replacedDid);
+    }
 
     const rawNestedMsg = evt.message ?? inner.message;
     const msgObj =

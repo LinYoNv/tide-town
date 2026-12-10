@@ -227,6 +227,10 @@ function formatPurposeLabel(purpose: string): string {
       return '人设审核';
     case 'backstage':
       return '幕后剧场';
+    case 'chat_image_prompt':
+      return '生图提示词';
+    case 'utility_default':
+      return '默认小模型';
     default:
       return purpose;
   }
@@ -1474,69 +1478,132 @@ export function PromptInspectorPage() {
           ) : (
             <>
               {/* Trace Metadata Summary Bar */}
-              <div
-                data-testid="trace-summary"
-                className="bg-white border border-[#E8E0D5] rounded-3xl p-4 sm:p-5 shadow-[0_2px_14px_rgba(44,37,32,0.03)]"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#F2ECE3]">
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <span className="px-2.5 py-1 rounded-lg bg-[#FCEEE8] text-[#B35B3D] text-xs font-semibold">
-                      {formatPurposeLabel(activeTrace.purpose)}
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-lg text-[11px] font-mono font-medium ${
-                        activeTrace.status === 'ok'
-                          ? 'bg-[#ECF4EE] text-[#355A44]'
-                          : 'bg-[#FDF0EF] text-[#9E2F2A]'
-                      }`}
-                    >
-                      {activeTrace.status}
-                    </span>
-                    {activeTrace.character_id && (
-                      <span className="text-xs text-[#2C2520] font-medium">
-                        角色：{charNameMap.get(activeTrace.character_id) || activeTrace.character_id}
-                      </span>
-                    )}
-                    {activeTrace.manifest?.channel && (
-                      <span className="text-xs text-[#6E6259]">
-                        通道：{activeTrace.manifest.channel === 'phone' ? '手机' : '当面'}
-                      </span>
-                    )}
-                  </div>
-                  <span className="text-[11px] text-[#9C8F84] font-mono">
-                    {formatTraceTime(activeTrace.created_at)}
-                  </span>
-                </div>
+              {(() => {
+                const rawMeta = activeTrace.wire_response_meta;
+                const fallbackUsed = rawMeta?.fallback_used === true;
+                const primaryModelId =
+                  typeof rawMeta?.primary_model_id === 'string' && rawMeta.primary_model_id.trim()
+                    ? rawMeta.primary_model_id.trim()
+                    : typeof rawMeta?.fallback_from_model === 'string' &&
+                        rawMeta.fallback_from_model.trim()
+                      ? rawMeta.fallback_from_model.trim()
+                      : '主模型';
+                const fallbackModelId = activeTrace.model_id?.trim() || '回退模型';
+                const fallbackFromTraceId =
+                  typeof rawMeta?.fallback_from_trace_id === 'string' &&
+                  rawMeta.fallback_from_trace_id.trim()
+                    ? rawMeta.fallback_from_trace_id.trim()
+                    : null;
+                const primaryErrorCode =
+                  typeof rawMeta?.primary_error_code === 'string' &&
+                  rawMeta.primary_error_code.trim()
+                    ? rawMeta.primary_error_code.trim()
+                    : null;
+                const fallbackTriggered = !fallbackUsed && rawMeta?.fallback_triggered === true;
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 text-xs">
-                  <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0">
-                    <div className="text-[11px] text-[#9C8F84]">模型</div>
-                    <div className="font-mono font-medium text-[#2C2520] truncate mt-0.5">
-                      {activeTrace.model_id || '—'}
+                return (
+                  <div
+                    data-testid="trace-summary"
+                    className="bg-white border border-[#E8E0D5] rounded-3xl p-4 sm:p-5 shadow-[0_2px_14px_rgba(44,37,32,0.03)]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#F2ECE3]">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className="px-2.5 py-1 rounded-lg bg-[#FCEEE8] text-[#B35B3D] text-xs font-semibold">
+                          {formatPurposeLabel(activeTrace.purpose)}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-lg text-[11px] font-mono font-medium ${
+                            activeTrace.status === 'ok'
+                              ? 'bg-[#ECF4EE] text-[#355A44]'
+                              : 'bg-[#FDF0EF] text-[#9E2F2A]'
+                          }`}
+                        >
+                          {activeTrace.status}
+                        </span>
+                        {fallbackTriggered && (
+                          <span className="px-2 py-0.5 rounded-lg bg-[#FEF3E6] border border-[#F3D1A7] text-[#9A5517] text-[11px] font-medium">
+                            主请求失败 · 已触发回退
+                          </span>
+                        )}
+                        {activeTrace.character_id && (
+                          <span className="text-xs text-[#2C2520] font-medium">
+                            角色：{charNameMap.get(activeTrace.character_id) || activeTrace.character_id}
+                          </span>
+                        )}
+                        {activeTrace.manifest?.channel && (
+                          <span className="text-xs text-[#6E6259]">
+                            通道：{activeTrace.manifest.channel === 'phone' ? '手机' : '当面'}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11px] text-[#9C8F84] font-mono">
+                        {formatTraceTime(activeTrace.created_at)}
+                      </span>
+                    </div>
+
+                    {fallbackUsed && (
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#FEF7EC] border border-[#F2D4A6] px-3.5 py-2.5">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span
+                            data-testid="trace-fallback-badge"
+                            className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#FCEBD2] border border-[#EBC48A] text-[#9A5517] text-xs font-semibold break-all"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>
+                              已切回退模型（{primaryModelId} → {fallbackModelId}）
+                            </span>
+                          </span>
+                          {primaryErrorCode && (
+                            <span className="text-[11px] font-mono text-[#8A5A2B] break-all">
+                              主错误：{primaryErrorCode}
+                            </span>
+                          )}
+                        </div>
+                        {fallbackFromTraceId && (
+                          <button
+                            type="button"
+                            data-testid="trace-view-primary-error"
+                            onClick={() => handleSelectTrace(fallbackFromTraceId)}
+                            className={`shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-[#FFFDF9] border border-[#E8C592] text-xs font-medium text-[#9A5517] motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                          >
+                            <Eye className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>查看主模型失败抓包</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 text-xs">
+                      <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0">
+                        <div className="text-[11px] text-[#9C8F84]">模型</div>
+                        <div className="font-mono font-medium text-[#2C2520] truncate mt-0.5">
+                          {activeTrace.model_id || '—'}
+                        </div>
+                      </div>
+                      <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0]">
+                        <div className="text-[11px] text-[#9C8F84]">总字符数</div>
+                        <div className="font-mono font-semibold text-[#2C2520] mt-0.5">
+                          {totalChars.toLocaleString()} chars
+                        </div>
+                      </div>
+                      <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0]">
+                        <div className="text-[11px] text-[#9C8F84]">估算 Token</div>
+                        <div className="font-mono font-semibold text-[#2C2520] mt-0.5">
+                          {activeTrace.manifest?.estimated_tokens !== undefined
+                            ? `~${Number(activeTrace.manifest.estimated_tokens).toLocaleString()}`
+                            : `~${Math.ceil(totalChars / 2.2).toLocaleString()}`}
+                        </div>
+                      </div>
+                      <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0">
+                        <div className="text-[11px] text-[#9C8F84]">Trace ID</div>
+                        <div className="font-mono text-[11px] text-[#6E6259] truncate mt-0.5">
+                          {activeTrace.id}
+                        </div>
+                      </div>
                     </div>
                   </div>
-                  <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0]">
-                    <div className="text-[11px] text-[#9C8F84]">总字符数</div>
-                    <div className="font-mono font-semibold text-[#2C2520] mt-0.5">
-                      {totalChars.toLocaleString()} chars
-                    </div>
-                  </div>
-                  <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0]">
-                    <div className="text-[11px] text-[#9C8F84]">估算 Token</div>
-                    <div className="font-mono font-semibold text-[#2C2520] mt-0.5">
-                      {activeTrace.manifest?.estimated_tokens !== undefined
-                        ? `~${Number(activeTrace.manifest.estimated_tokens).toLocaleString()}`
-                        : `~${Math.ceil(totalChars / 2.2).toLocaleString()}`}
-                    </div>
-                  </div>
-                  <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0">
-                    <div className="text-[11px] text-[#9C8F84]">Trace ID</div>
-                    <div className="font-mono text-[11px] text-[#6E6259] truncate mt-0.5">
-                      {activeTrace.id}
-                    </div>
-                  </div>
-                </div>
-              </div>
+                );
+              })()}
 
               {/* BLOCKS VIEW */}
               {viewMode === 'blocks' ? (

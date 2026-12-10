@@ -592,7 +592,18 @@ class TurnOrchestrator:
             cname = str(evt.get("character_name") or "")
             is_followup = bool(evt.get("is_followup", False))
             followup_style = str(evt.get("followup_style") or "").strip() or None
+            replaced_draft_id = str(evt.get("replaced_draft_id") or "").strip() or None
             if cid:
+                if replaced_draft_id and replaced_draft_id in run.drafts:
+                    prev_replaced = run.drafts[replaced_draft_id]
+                    if prev_replaced.status == "streaming":
+                        prev_replaced.status = "stopped"
+                prev_active_did = run.active_draft_by_char.get(cid)
+                if prev_active_did and prev_active_did in run.drafts:
+                    prev_active = run.drafts[prev_active_did]
+                    if prev_active.status == "streaming":
+                        prev_active.status = "stopped"
+
                 draft_id = str(evt.get("draft_id") or "").strip() or f"draft_{uuid.uuid4().hex[:10]}"
                 draft = _CharacterDraft(
                     draft_id=draft_id,
@@ -615,6 +626,18 @@ class TurnOrchestrator:
                 }
                 if followup_style:
                     ws_start_payload["followup_style"] = followup_style
+                if replaced_draft_id:
+                    ws_start_payload["replaced_draft_id"] = replaced_draft_id
+                if "fallback_used" in evt:
+                    ws_start_payload["fallback_used"] = bool(evt.get("fallback_used", False))
+                if evt.get("fallback_from_model"):
+                    ws_start_payload["fallback_from_model"] = str(evt["fallback_from_model"])
+                if evt.get("fallback_to_model"):
+                    ws_start_payload["fallback_to_model"] = str(evt["fallback_to_model"])
+                if evt.get("fallback_from_provider_name"):
+                    ws_start_payload["fallback_from_provider_name"] = str(evt["fallback_from_provider_name"])
+                if evt.get("fallback_to_provider_name"):
+                    ws_start_payload["fallback_to_provider_name"] = str(evt["fallback_to_provider_name"])
                 await self._broadcast_ws("chat.character_start", ws_start_payload)
         elif evt_type == "thought_delta":
             cid = str(evt.get("character_id") or "")
@@ -700,6 +723,12 @@ class TurnOrchestrator:
             }
             if followup_style:
                 ws_done_payload["followup_style"] = followup_style
+            if "fallback_used" in evt:
+                ws_done_payload["fallback_used"] = bool(evt.get("fallback_used", False))
+            if evt.get("fallback_from_model"):
+                ws_done_payload["fallback_from_model"] = str(evt["fallback_from_model"])
+            if evt.get("fallback_to_model"):
+                ws_done_payload["fallback_to_model"] = str(evt["fallback_to_model"])
             await self._broadcast_ws("chat.character_done", ws_done_payload)
             if not silent and evt.get("message") is not None:
                 await self._broadcast_ws(
@@ -4493,6 +4522,9 @@ class TurnOrchestrator:
         final_thought_override: str | None = None
         final_raw_reasoning_override: str | None = None
         trace_id: str | None = None
+        fallback_used: bool = False
+        fallback_from_model: str | None = None
+        fallback_to_model: str | None = None
         stream_obj: Any = None
 
         try:
@@ -4563,6 +4595,73 @@ class TurnOrchestrator:
                                     "character_id": char_id,
                                     "delta": visible_delta,
                                 }
+                elif evt_type == "reset":
+                    reset_meta = evt.get("meta") if isinstance(evt.get("meta"), dict) else evt
+                    old_draft_id = draft_id
+                    draft_id = f"draft_{uuid.uuid4().hex[:10]}"
+                    outcome["draft_id"] = draft_id
+
+                    content_parts.clear()
+                    thought_parts.clear()
+                    raw_reasoning_parts.clear()
+                    silent_buffer.clear()
+                    silent_buffering = True
+                    voice_splitter = StreamingVoiceTagSplitter()
+                    final_content_override = None
+                    final_thought_override = None
+                    final_raw_reasoning_override = None
+                    trace_id = None
+
+                    reset_fallback_used = bool(reset_meta.get("fallback_used", False))
+                    from_model = str(reset_meta.get("from_model") or "").strip() or None
+                    to_model = str(reset_meta.get("to_model") or "").strip() or None
+                    from_provider_name = str(reset_meta.get("from_provider_name") or "").strip() or None
+                    to_provider_name = str(reset_meta.get("to_provider_name") or "").strip() or None
+                    reset_reason = str(reset_meta.get("reason") or "").strip() or None
+
+                    if reset_fallback_used:
+                        fallback_used = True
+                        if from_model:
+                            fallback_from_model = from_model
+                        if to_model:
+                            fallback_to_model = to_model
+
+                    logger.info(
+                        "Rotating streaming draft_id on LLM reset: char=%s room_key=%s "
+                        "old_draft_id=%s new_draft_id=%s fallback_used=%s from_model=%s to_model=%s reason=%s",
+                        char_id,
+                        room_key,
+                        old_draft_id,
+                        draft_id,
+                        reset_fallback_used,
+                        from_model,
+                        to_model,
+                        reset_reason,
+                    )
+
+                    rotated_start_evt: dict[str, Any] = {
+                        "type": "character_start",
+                        "draft_id": draft_id,
+                        "replaced_draft_id": old_draft_id,
+                        "character_id": char_id,
+                        "character_name": char_name,
+                        "fallback_used": reset_fallback_used,
+                    }
+                    if from_model:
+                        rotated_start_evt["fallback_from_model"] = from_model
+                    if to_model:
+                        rotated_start_evt["fallback_to_model"] = to_model
+                    if from_provider_name:
+                        rotated_start_evt["fallback_from_provider_name"] = from_provider_name
+                    if to_provider_name:
+                        rotated_start_evt["fallback_to_provider_name"] = to_provider_name
+                    if reset_reason:
+                        rotated_start_evt["reset_reason"] = reset_reason
+                    if is_followup:
+                        rotated_start_evt["is_followup"] = True
+                        if followup_style:
+                            rotated_start_evt["followup_style"] = followup_style
+                    yield rotated_start_evt
                 elif evt_type == "done":
                     if evt.get("content") is not None:
                         final_content_override = str(evt["content"])
@@ -4570,6 +4669,12 @@ class TurnOrchestrator:
                         final_thought_override = str(evt["thought_content"])
                     if evt.get("raw_reasoning") is not None:
                         final_raw_reasoning_override = str(evt["raw_reasoning"])
+                    if evt.get("fallback_used"):
+                        fallback_used = True
+                        if evt.get("primary_model_id") and not fallback_from_model:
+                            fallback_from_model = str(evt["primary_model_id"])
+                        if evt.get("model_id") and not fallback_to_model:
+                            fallback_to_model = str(evt["model_id"])
                 elif evt_type == "error":
                     # Never persist dirty/error responses into timeline_messages!
                     err_code = str(evt.get("code") or "ERR_LLM_UPSTREAM")
@@ -4708,6 +4813,9 @@ class TurnOrchestrator:
             outcome["silent"] = True
             outcome["content"] = raw_full_content
             outcome["trace_id"] = trace_id
+            outcome["fallback_used"] = fallback_used
+            outcome["fallback_from_model"] = fallback_from_model
+            outcome["fallback_to_model"] = fallback_to_model
             done_evt: dict[str, Any] = {
                 "type": "character_done",
                 "draft_id": draft_id,
@@ -4715,7 +4823,12 @@ class TurnOrchestrator:
                 "silent": True,
                 "message_id": None,
                 "trace_id": trace_id,
+                "fallback_used": fallback_used,
             }
+            if fallback_from_model:
+                done_evt["fallback_from_model"] = fallback_from_model
+            if fallback_to_model:
+                done_evt["fallback_to_model"] = fallback_to_model
             if is_followup:
                 done_evt["is_followup"] = True
                 if followup_style:
@@ -4882,6 +4995,9 @@ class TurnOrchestrator:
         outcome["content"] = saved_msg["content"]
         outcome["saved_msg"] = saved_msg
         outcome["trace_id"] = trace_id
+        outcome["fallback_used"] = fallback_used
+        outcome["fallback_from_model"] = fallback_from_model
+        outcome["fallback_to_model"] = fallback_to_model
 
         done_evt = {
             "type": "character_done",
@@ -4893,7 +5009,12 @@ class TurnOrchestrator:
             "thought_content": saved_msg["thought_content"],
             "message": saved_msg,
             "trace_id": trace_id,
+            "fallback_used": fallback_used,
         }
+        if fallback_from_model:
+            done_evt["fallback_from_model"] = fallback_from_model
+        if fallback_to_model:
+            done_evt["fallback_to_model"] = fallback_to_model
         if is_followup:
             done_evt["is_followup"] = True
             if followup_style:
@@ -4996,16 +5117,28 @@ def _normalize_llm_event(chunk: Any) -> dict[str, Any]:
     if isinstance(chunk, dict):
         return chunk
 
-    # Native support for app.llm.client.LLMStreamChunk(kind='thought'|'content'|'done', delta, result)
+    # Native support for app.llm.client.LLMStreamChunk(kind='thought'|'content'|'reset'|'done', delta, result, meta)
     kind = getattr(chunk, "kind", None)
     if kind is not None:
         result_dict: dict[str, Any] = {"type": str(kind)}
         delta = getattr(chunk, "delta", None)
         if delta is not None:
             result_dict["delta"] = delta
+        meta = getattr(chunk, "meta", None)
+        if isinstance(meta, dict) and meta:
+            result_dict["meta"] = dict(meta)
         llm_result = getattr(chunk, "result", None)
         if llm_result is not None:
-            for attr in ("content", "thought_content", "raw_reasoning", "trace_id"):
+            for attr in (
+                "content",
+                "thought_content",
+                "raw_reasoning",
+                "trace_id",
+                "model_id",
+                "fallback_used",
+                "primary_model_id",
+                "fallback_from_trace_id",
+            ):
                 val = getattr(llm_result, attr, None)
                 if val is not None:
                     result_dict[attr] = val
@@ -5022,6 +5155,11 @@ def _normalize_llm_event(chunk: Any) -> dict[str, Any]:
             "thought_content",
             "raw_reasoning",
             "trace_id",
+            "model_id",
+            "fallback_used",
+            "primary_model_id",
+            "fallback_from_trace_id",
+            "meta",
             "code",
             "message",
             "detail",

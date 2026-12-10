@@ -10,9 +10,27 @@ from typing import Any, AsyncIterator
 
 import httpx
 import pytest
-import respx
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+
+try:
+    import respx
+
+    _HAS_RESPX = True
+except ImportError:  # pragma: no cover - allows non-respx local runs
+    respx = None  # type: ignore[assignment]
+    _HAS_RESPX = False
+
+try:
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+
+    _HAS_FASTAPI = True
+except ImportError:  # pragma: no cover - allows non-fastapi local runs
+    FastAPI = Any  # type: ignore[misc, assignment]
+    JSONResponse = Any  # type: ignore[misc, assignment]
+    _HAS_FASTAPI = False
+
+_SKIP_WITHOUT_RESPX = pytest.mark.skipif(not _HAS_RESPX, reason="respx not installed in local environment")
+_SKIP_WITHOUT_FASTAPI = pytest.mark.skipif(not _HAS_FASTAPI, reason="fastapi not installed in local environment")
 
 from app.config import AppError, Settings
 from app.db.crypto import ENC_PREFIX, SecretManager
@@ -211,6 +229,7 @@ def test_sanitize_wire_payload_omits_base64_and_redacts_headers_without_mutating
 # ---------------------------------------------------------------------------
 
 
+@_SKIP_WITHOUT_RESPX
 @pytest.mark.asyncio
 async def test_bare_429_zero_retries_and_error_trace(tmp_path: Path) -> None:
     settings, db, secrets, inspector, client = await _setup_env(tmp_path)
@@ -249,6 +268,7 @@ async def test_bare_429_zero_retries_and_error_trace(tmp_path: Path) -> None:
         await db.close()
 
 
+@_SKIP_WITHOUT_RESPX
 @pytest.mark.asyncio
 async def test_http_200_pseudo_success_error_intercepted(tmp_path: Path) -> None:
     settings, db, secrets, inspector, client = await _setup_env(tmp_path)
@@ -310,6 +330,7 @@ async def test_http_200_pseudo_success_error_intercepted(tmp_path: Path) -> None
         await db.close()
 
 
+@_SKIP_WITHOUT_RESPX
 @pytest.mark.asyncio
 async def test_cross_chunk_single_byte_utf8_sse_zero_replacement_char(tmp_path: Path) -> None:
     settings, db, secrets, inspector, client = await _setup_env(tmp_path)
@@ -357,6 +378,7 @@ async def test_cross_chunk_single_byte_utf8_sse_zero_replacement_char(tmp_path: 
         await db.close()
 
 
+@_SKIP_WITHOUT_RESPX
 @pytest.mark.asyncio
 async def test_aether_tunnel_english_cot_separation_and_inline_thought_tags(tmp_path: Path) -> None:
     settings, db, secrets, inspector, client = await _setup_env(tmp_path)
@@ -450,6 +472,7 @@ async def test_aether_tunnel_english_cot_separation_and_inline_thought_tags(tmp_
         await db.close()
 
 
+@_SKIP_WITHOUT_RESPX
 @pytest.mark.asyncio
 async def test_multimodal_wire_sanitization_and_rolling_eviction(tmp_path: Path) -> None:
     settings, db, secrets, inspector, client = await _setup_env(tmp_path)
@@ -533,6 +556,7 @@ async def test_multimodal_wire_sanitization_and_rolling_eviction(tmp_path: Path)
         await db.close()
 
 
+@_SKIP_WITHOUT_RESPX
 @pytest.mark.asyncio
 async def test_openai_responses_and_gemini_native_and_cancel_event(tmp_path: Path) -> None:
     settings, db, secrets, inspector, client = await _setup_env(tmp_path)
@@ -717,6 +741,8 @@ def _build_providers_test_app(container: AppContainer, *, bypass_auth: bool = Tr
     return app, injected_stub
 
 
+@_SKIP_WITHOUT_FASTAPI
+@_SKIP_WITHOUT_RESPX
 @pytest.mark.asyncio
 async def test_providers_api_secret_isolation_probe_readonly_and_routes(tmp_path: Path) -> None:
     settings, db, secrets, inspector, llm_client = await _setup_env(tmp_path)
@@ -927,6 +953,7 @@ async def test_providers_api_secret_isolation_probe_readonly_and_routes(tmp_path
         await db.close()
 
 
+@_SKIP_WITHOUT_FASTAPI
 @pytest.mark.asyncio
 async def test_providers_api_requires_auth_when_unauthenticated(tmp_path: Path) -> None:
     from app.auth.service import AuthService

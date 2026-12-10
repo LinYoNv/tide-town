@@ -9,7 +9,7 @@ from app.db.database import Database, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 SCHEMA_SQL = """
 -- 0. 迁移版本表
@@ -56,19 +56,22 @@ CREATE INDEX IF NOT EXISTS idx_provider_keys_provider ON provider_keys(provider_
 
 -- 3. 分用途模型路由
 CREATE TABLE IF NOT EXISTS model_routes (
-  purpose             TEXT PRIMARY KEY CHECK (purpose IN (
-                        'chat_main', 'utility_default',
-                        'air_judge_a', 'air_judge_b',
-                        'schedule_planner', 'schedule_revisor',
-                        'memory_summarizer', 'embedding', 'rerank',
-                        'persona_judge', 'backstage',
-                        'chat_image_prompt'
-                      )),
-  provider_id         TEXT REFERENCES providers(id) ON DELETE SET NULL,
-  provider_key_id     TEXT REFERENCES provider_keys(id) ON DELETE SET NULL,
-  model_id            TEXT,
-  params_json         TEXT NOT NULL DEFAULT '{}',
-  updated_at          TEXT NOT NULL
+  purpose                   TEXT PRIMARY KEY CHECK (purpose IN (
+                              'chat_main', 'utility_default',
+                              'air_judge_a', 'air_judge_b',
+                              'schedule_planner', 'schedule_revisor',
+                              'memory_summarizer', 'embedding', 'rerank',
+                              'persona_judge', 'backstage',
+                              'chat_image_prompt'
+                            )),
+  provider_id               TEXT REFERENCES providers(id) ON DELETE SET NULL,
+  provider_key_id           TEXT REFERENCES provider_keys(id) ON DELETE SET NULL,
+  model_id                  TEXT,
+  params_json               TEXT NOT NULL DEFAULT '{}',
+  updated_at                TEXT NOT NULL,
+  fallback_provider_id      TEXT REFERENCES providers(id) ON DELETE SET NULL,
+  fallback_provider_key_id  TEXT REFERENCES provider_keys(id) ON DELETE SET NULL,
+  fallback_model_id         TEXT
 );
 
 -- 4. 角色表
@@ -1102,8 +1105,30 @@ async def _upgrade_v7(conn: Any, *, v7_applied: bool = False) -> None:
             )
 
 
+async def _migrate_v7_to_v8(conn: Any) -> None:
+    """Idempotent v7 -> v8 upgrade: add optional fallback model columns to model_routes without table rebuild."""
+    async with conn.execute("PRAGMA table_info(model_routes)") as cur:
+        mr_cols = {str(r["name"]) for r in await cur.fetchall()}
+
+    if "fallback_provider_id" not in mr_cols:
+        logger.info("v8 migration: adding model_routes.fallback_provider_id column")
+        await conn.execute(
+            "ALTER TABLE model_routes ADD COLUMN fallback_provider_id TEXT REFERENCES providers(id) ON DELETE SET NULL"
+        )
+    if "fallback_provider_key_id" not in mr_cols:
+        logger.info("v8 migration: adding model_routes.fallback_provider_key_id column")
+        await conn.execute(
+            "ALTER TABLE model_routes ADD COLUMN fallback_provider_key_id TEXT REFERENCES provider_keys(id) ON DELETE SET NULL"
+        )
+    if "fallback_model_id" not in mr_cols:
+        logger.info("v8 migration: adding model_routes.fallback_model_id column")
+        await conn.execute(
+            "ALTER TABLE model_routes ADD COLUMN fallback_model_id TEXT"
+        )
+
+
 async def run_migrations(db: Database) -> None:
-    """Idempotently initialize all business tables + FTS5 + triggers + v2..v7 upgrades + defaults."""
+    """Idempotently initialize all business tables + FTS5 + triggers + v2..v8 upgrades + defaults."""
     now = utc_now_iso()
     async with db._write_lock:
         await db.conn.executescript(SCHEMA_SQL)
@@ -1194,6 +1219,9 @@ async def run_migrations(db: Database) -> None:
 
         # Idempotent v6 -> v7 upgrade: multi-floor top-down floorplans (town_places.floors_json & rooms.floor_id)
         await _upgrade_v7(conn, v7_applied=v7_applied)
+
+        # Idempotent v7 -> v8 upgrade: optional fallback model columns on model_routes
+        await _migrate_v7_to_v8(conn)
 
         for version in range(1, SCHEMA_VERSION + 1):
             await conn.execute(

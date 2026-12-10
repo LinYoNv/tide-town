@@ -44,6 +44,12 @@ UTILITY_TEXT_PURPOSES: tuple[str, ...] = (
     "chat_image_prompt",
 )
 
+NON_FALLBACK_PURPOSES: frozenset[str] = frozenset({"embedding", "rerank"})
+
+_FALLBACK_REQUEST_FIELDS: frozenset[str] = frozenset(
+    {"fallback_provider_id", "fallback_provider_key_id", "fallback_model_id"}
+)
+
 MODEL_ROUTE_PURPOSE_META: dict[str, dict[str, str]] = {
     "chat_main": {
         "label": "主对话模型",
@@ -363,6 +369,9 @@ class ModelRouteItemUpdate(BaseModel):
     provider_id: str | None = None
     provider_key_id: str | None = None
     model_id: str | None = None
+    fallback_provider_id: str | None = None
+    fallback_provider_key_id: str | None = None
+    fallback_model_id: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -370,15 +379,99 @@ class ModelRoutesBatchUpdate(BaseModel):
     routes: list[ModelRouteItemUpdate] = Field(..., min_length=1)
 
 
+def _validate_and_normalize_route_items(
+    items: list[ModelRouteItemUpdate],
+) -> list[dict[str, Any]]:
+    valid_purpose_set = set(MODEL_ROUTE_PURPOSES)
+    normalized: list[dict[str, Any]] = []
+    for item in items:
+        if item.purpose not in valid_purpose_set:
+            raise AppError(
+                "ERR_INVALID_ROUTE_PURPOSE",
+                f"非法的模型路由用途: '{item.purpose}'",
+                status_code=400,
+                detail={"purpose": item.purpose, "allowed": list(MODEL_ROUTE_PURPOSES)},
+            )
+
+        pid = _normalize_optional_str(item.provider_id)
+        pkid = _normalize_optional_str(item.provider_key_id)
+        mid = _normalize_optional_str(item.model_id)
+        if pkid is not None and pid is None:
+            raise AppError(
+                "ERR_INVALID_PROVIDER_KEY",
+                f"模型路由 '{item.purpose}' 指定了 provider_key_id，但未指定对应的 provider_id",
+                status_code=400,
+                detail={"purpose": item.purpose, "provider_key_id": pkid},
+            )
+
+        has_fallback_fields = bool(item.model_fields_set & _FALLBACK_REQUEST_FIELDS)
+        fb_pid = _normalize_optional_str(item.fallback_provider_id) if has_fallback_fields else None
+        fb_pkid = _normalize_optional_str(item.fallback_provider_key_id) if has_fallback_fields else None
+        fb_mid = _normalize_optional_str(item.fallback_model_id) if has_fallback_fields else None
+
+        if has_fallback_fields:
+            if item.purpose in NON_FALLBACK_PURPOSES and (
+                fb_pid is not None or fb_mid is not None or fb_pkid is not None
+            ):
+                raise AppError(
+                    "ERR_FALLBACK_NOT_SUPPORTED",
+                    "向量化与重排路由不支持配置文本回退模型",
+                    status_code=400,
+                    detail={"purpose": item.purpose},
+                )
+            if fb_pkid is not None and fb_pid is None:
+                raise AppError(
+                    "ERR_INVALID_PROVIDER_KEY",
+                    f"模型路由 '{item.purpose}' 指定了 fallback_provider_key_id，但未指定对应的 fallback_provider_id",
+                    status_code=400,
+                    detail={"purpose": item.purpose, "fallback_provider_key_id": fb_pkid},
+                )
+            if (fb_pid is None) != (fb_mid is None):
+                raise AppError(
+                    "ERR_INVALID_FALLBACK_ROUTE",
+                    f"模型路由 '{item.purpose}' 配置回退模型时必须同时指定 fallback_provider_id 与 fallback_model_id",
+                    status_code=400,
+                    detail={
+                        "purpose": item.purpose,
+                        "fallback_provider_id": fb_pid,
+                        "fallback_model_id": fb_mid,
+                    },
+                )
+
+        normalized.append(
+            {
+                "purpose": item.purpose,
+                "provider_id": pid,
+                "provider_key_id": pkid,
+                "model_id": mid,
+                "update_fallback": has_fallback_fields,
+                "fallback_provider_id": fb_pid,
+                "fallback_provider_key_id": fb_pkid,
+                "fallback_model_id": fb_mid,
+                "params": item.params or {},
+            }
+        )
+    return normalized
+
+
 async def _fetch_ordered_routes(container: AppContainer) -> list[dict[str, Any]]:
     rows = await container.db.fetchall(
         """
         SELECT mr.purpose, mr.provider_id, mr.provider_key_id,
                pk.name AS provider_key_name,
-               mr.model_id, mr.params_json, mr.updated_at
+               mr.model_id,
+               mr.fallback_provider_id, mr.fallback_provider_key_id,
+               fp.name AS fallback_provider_name,
+               fpk.name AS fallback_provider_key_label,
+               mr.fallback_model_id,
+               mr.params_json, mr.updated_at
         FROM model_routes mr
         LEFT JOIN provider_keys pk
           ON pk.id = mr.provider_key_id AND pk.provider_id = mr.provider_id
+        LEFT JOIN providers fp
+          ON fp.id = mr.fallback_provider_id
+        LEFT JOIN provider_keys fpk
+          ON fpk.id = mr.fallback_provider_key_id AND fpk.provider_id = mr.fallback_provider_id
         """
     )
     by_purpose = {r["purpose"]: r for r in rows}
@@ -396,6 +489,12 @@ async def _fetch_ordered_routes(container: AppContainer) -> list[dict[str, Any]]
                     "provider_key_id": row["provider_key_id"],
                     "provider_key_name": row["provider_key_name"],
                     "model_id": row["model_id"],
+                    "fallback_provider_id": row["fallback_provider_id"],
+                    "fallback_provider_key_id": row["fallback_provider_key_id"],
+                    "fallback_model_id": row["fallback_model_id"],
+                    "fallback_provider_name": row["fallback_provider_name"],
+                    "fallback_provider_key_label": row["fallback_provider_key_label"],
+                    "fallback_provider_key_name": row["fallback_provider_key_label"],
                     "params": _parse_json_or(row["params_json"], {}),
                     "updated_at": row["updated_at"],
                 }
@@ -410,6 +509,12 @@ async def _fetch_ordered_routes(container: AppContainer) -> list[dict[str, Any]]
                     "provider_key_id": None,
                     "provider_key_name": None,
                     "model_id": None,
+                    "fallback_provider_id": None,
+                    "fallback_provider_key_id": None,
+                    "fallback_model_id": None,
+                    "fallback_provider_name": None,
+                    "fallback_provider_key_label": None,
+                    "fallback_provider_key_name": None,
                     "params": {},
                     "updated_at": None,
                 }
@@ -711,7 +816,20 @@ async def delete_provider(
     if existing is None:
         raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
 
-    await container.db.execute_write("DELETE FROM providers WHERE id = ?", (provider_id,))
+    now = utc_now_iso()
+    async with container.db.write_transaction() as conn:
+        await conn.execute(
+            """
+            UPDATE model_routes
+            SET fallback_provider_id = NULL,
+                fallback_provider_key_id = NULL,
+                fallback_model_id = NULL,
+                updated_at = ?
+            WHERE fallback_provider_id = ?
+            """,
+            (now, provider_id),
+        )
+        await conn.execute("DELETE FROM providers WHERE id = ?", (provider_id,))
     return {"ok": True, "deleted_id": provider_id}
 
 
@@ -916,6 +1034,10 @@ async def delete_provider_key(
             (now, key_id),
         )
         await conn.execute(
+            "UPDATE model_routes SET fallback_provider_key_id = NULL, updated_at = ? WHERE fallback_provider_key_id = ?",
+            (now, key_id),
+        )
+        await conn.execute(
             "DELETE FROM provider_keys WHERE id = ? AND provider_id = ?",
             (key_id, provider_id),
         )
@@ -959,22 +1081,14 @@ async def update_model_routes(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     items = payload.routes if isinstance(payload, ModelRoutesBatchUpdate) else [payload]
+    normalized_items = _validate_and_normalize_route_items(items)
 
-    valid_purpose_set = set(MODEL_ROUTE_PURPOSES)
-    for item in items:
-        if item.purpose not in valid_purpose_set:
-            raise AppError(
-                "ERR_INVALID_ROUTE_PURPOSE",
-                f"非法的模型路由用途: '{item.purpose}'",
-                status_code=400,
-                detail={"purpose": item.purpose, "allowed": list(MODEL_ROUTE_PURPOSES)},
-            )
-
-    # Validate referenced providers exist before writing
+    # Validate all referenced providers (both primary & fallback) exist before writing
     referenced_pids = {
-        _normalize_optional_str(item.provider_id)
-        for item in items
-        if _normalize_optional_str(item.provider_id) is not None
+        pid
+        for entry in normalized_items
+        for pid in (entry["provider_id"], entry["fallback_provider_id"])
+        if pid is not None
     }
     if referenced_pids:
         placeholders = ",".join("?" for _ in referenced_pids)
@@ -992,21 +1106,13 @@ async def update_model_routes(
                 detail={"missing_provider_ids": missing},
             )
 
-    # Validate referenced provider_key_ids exist and strictly belong to each item's provider_id
-    referenced_kids: set[str] = set()
-    for item in items:
-        pid = _normalize_optional_str(item.provider_id)
-        pkid = _normalize_optional_str(item.provider_key_id)
-        if pkid is not None:
-            if pid is None:
-                raise AppError(
-                    "ERR_INVALID_PROVIDER_KEY",
-                    f"模型路由 '{item.purpose}' 指定了 provider_key_id，但未指定对应的 provider_id",
-                    status_code=400,
-                    detail={"purpose": item.purpose, "provider_key_id": pkid},
-                )
-            referenced_kids.add(pkid)
-
+    # Validate all referenced provider_key_ids (primary & fallback) exist and belong to their provider_id
+    referenced_kids = {
+        pkid
+        for entry in normalized_items
+        for pkid in (entry["provider_key_id"], entry["fallback_provider_key_id"])
+        if pkid is not None
+    }
     if referenced_kids:
         placeholders = ",".join("?" for _ in referenced_kids)
         krows = await container.db.fetchall(
@@ -1014,52 +1120,93 @@ async def update_model_routes(
             tuple(referenced_kids),
         )
         key_owner_map = {str(r["id"]): str(r["provider_id"]) for r in krows}
-        for item in items:
-            pid = _normalize_optional_str(item.provider_id)
-            pkid = _normalize_optional_str(item.provider_key_id)
-            if pkid is None:
-                continue
-            owner_pid = key_owner_map.get(pkid)
-            if owner_pid is None:
-                raise AppError(
-                    "ERR_PROVIDER_KEY_NOT_FOUND",
-                    f"模型路由 '{item.purpose}' 引用的 Key 分组不存在: '{pkid}'",
-                    status_code=400,
-                    detail={"purpose": item.purpose, "provider_id": pid, "provider_key_id": pkid},
-                )
-            if owner_pid != pid:
-                raise AppError(
-                    "ERR_PROVIDER_KEY_MISMATCH",
-                    f"Key 分组 '{pkid}' 不属于供应商 '{pid}'",
-                    status_code=400,
-                    detail={
-                        "purpose": item.purpose,
-                        "provider_id": pid,
-                        "provider_key_id": pkid,
-                        "actual_provider_id": owner_pid,
-                    },
-                )
+        for entry in normalized_items:
+            purpose = entry["purpose"]
+            for pid_field, pkid_field in (
+                ("provider_id", "provider_key_id"),
+                ("fallback_provider_id", "fallback_provider_key_id"),
+            ):
+                pid = entry[pid_field]
+                pkid = entry[pkid_field]
+                if pkid is None:
+                    continue
+                owner_pid = key_owner_map.get(pkid)
+                if owner_pid is None:
+                    raise AppError(
+                        "ERR_PROVIDER_KEY_NOT_FOUND",
+                        f"模型路由 '{purpose}' 引用的 Key 分组不存在: '{pkid}'",
+                        status_code=400,
+                        detail={"purpose": purpose, pid_field: pid, pkid_field: pkid},
+                    )
+                if owner_pid != pid:
+                    raise AppError(
+                        "ERR_PROVIDER_KEY_MISMATCH",
+                        f"Key 分组 '{pkid}' 不属于供应商 '{pid}'",
+                        status_code=400,
+                        detail={
+                            "purpose": purpose,
+                            pid_field: pid,
+                            pkid_field: pkid,
+                            "actual_provider_id": owner_pid,
+                        },
+                    )
 
     now = utc_now_iso()
     async with container.db.write_transaction() as conn:
-        for item in items:
-            pid = _normalize_optional_str(item.provider_id)
-            pkid = _normalize_optional_str(item.provider_key_id)
-            mid = _normalize_optional_str(item.model_id)
-            params_json = json.dumps(item.params or {}, ensure_ascii=False)
-            await conn.execute(
-                """
-                INSERT INTO model_routes (purpose, provider_id, provider_key_id, model_id, params_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(purpose) DO UPDATE SET
-                  provider_id = excluded.provider_id,
-                  provider_key_id = excluded.provider_key_id,
-                  model_id = excluded.model_id,
-                  params_json = excluded.params_json,
-                  updated_at = excluded.updated_at
-                """,
-                (item.purpose, pid, pkid, mid, params_json, now),
-            )
+        for entry in normalized_items:
+            params_json = json.dumps(entry["params"], ensure_ascii=False)
+            if entry["update_fallback"]:
+                await conn.execute(
+                    """
+                    INSERT INTO model_routes (
+                      purpose, provider_id, provider_key_id, model_id,
+                      fallback_provider_id, fallback_provider_key_id, fallback_model_id,
+                      params_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(purpose) DO UPDATE SET
+                      provider_id = excluded.provider_id,
+                      provider_key_id = excluded.provider_key_id,
+                      model_id = excluded.model_id,
+                      fallback_provider_id = excluded.fallback_provider_id,
+                      fallback_provider_key_id = excluded.fallback_provider_key_id,
+                      fallback_model_id = excluded.fallback_model_id,
+                      params_json = excluded.params_json,
+                      updated_at = excluded.updated_at
+                    """,
+                    (
+                        entry["purpose"],
+                        entry["provider_id"],
+                        entry["provider_key_id"],
+                        entry["model_id"],
+                        entry["fallback_provider_id"],
+                        entry["fallback_provider_key_id"],
+                        entry["fallback_model_id"],
+                        params_json,
+                        now,
+                    ),
+                )
+            else:
+                await conn.execute(
+                    """
+                    INSERT INTO model_routes (purpose, provider_id, provider_key_id, model_id, params_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(purpose) DO UPDATE SET
+                      provider_id = excluded.provider_id,
+                      provider_key_id = excluded.provider_key_id,
+                      model_id = excluded.model_id,
+                      params_json = excluded.params_json,
+                      updated_at = excluded.updated_at
+                    """,
+                    (
+                        entry["purpose"],
+                        entry["provider_id"],
+                        entry["provider_key_id"],
+                        entry["model_id"],
+                        params_json,
+                        now,
+                    ),
+                )
 
     return {"routes": await _fetch_ordered_routes(container)}
 

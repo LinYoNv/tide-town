@@ -3314,11 +3314,44 @@ class ScheduleService:
                 initial_is_refusal = True
 
         # Stage 1b: Transient timeout / upstream 5xx / response.failed self-healing
-        # (1 short-backoff retry on schedule_planner -> 1 fallback attempt on utility_default fast model)
+        # (1 short-backoff retry on schedule_planner -> 1 fallback attempt on utility_default fast model).
+        # When LLMClient already resolved and executed a configured fallback route for schedule_planner,
+        # skip Stage 1b so we never stack up to 6-9 redundant requests.
         transient_failure_notes: list[str] = []
+        client_fallback_configured = False
+        if initial_error is not None and self.llm_client is not None:
+            if (
+                isinstance(initial_error, AppError)
+                and isinstance(initial_error.detail, dict)
+                and bool(initial_error.detail.get("fallback_used"))
+            ):
+                client_fallback_configured = True
+            else:
+                resolve_route_fn = getattr(self.llm_client, "resolve_route", None)
+                resolve_fallback_fn = getattr(self.llm_client, "resolve_fallback_route", None)
+                if callable(resolve_route_fn) and callable(resolve_fallback_fn):
+                    try:
+                        primary_route = await resolve_route_fn("schedule_planner")
+                        fb_route = await resolve_fallback_fn("schedule_planner", primary_route)
+                        client_fallback_configured = fb_route is not None
+                    except Exception:
+                        client_fallback_configured = False
+
+        if client_fallback_configured and initial_error is not None:
+            transient_failure_notes.append(
+                f"configured_fallback_exhausted={type(initial_error).__name__}: {initial_error}"
+            )
+            logger.info(
+                "schedule_planner already executed configured model fallback for char=%s date=%s; "
+                "skipping stacked Stage-1b retry and hardcoded utility_default fallback",
+                character_id,
+                target_date,
+            )
+
         if (
             initial_error is not None
             and self.llm_client is not None
+            and not client_fallback_configured
             and not initial_is_refusal
             and not initial_got_response
             and _is_transient_planner_error(initial_error)

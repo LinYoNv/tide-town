@@ -45,6 +45,12 @@ _BARE_429_BODY_MARKERS = (
     "quota",
 )
 
+_PSEUDO_PREFIX_START_CHARS = frozenset({"{", "<", "["})
+_LONG_PREFIX_ERROR_START_RE = re.compile(
+    r'^(?:\{\s*"error"(?:\s*:|\s*$)|<!doctype\s+html\b|<html\b)',
+    re.IGNORECASE,
+)
+
 _PSEUDO_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "ProviderAPIError",
@@ -272,3 +278,37 @@ def detect_pseudo_success_error(content: str) -> str | None:
             return f"检测到上游伪成功错误响应 ({label}): {preview}"
 
     return None
+
+
+def could_be_pseudo_success_prefix(text: str, *, max_chars: int = 96) -> bool:
+    """Return True if leading streamed content should be briefly micro-buffered to catch HTTP 200 pseudo-errors.
+
+    Normal Chinese replies (starting with CJK characters or CJK punctuation) return False immediately
+    for 0ms latency. Suspicious ASCII/{/</[ single-line prefixes under `max_chars` are held briefly
+    until non-error text arrives or the stream finishes.
+    """
+    if not text:
+        return True
+    stripped = text.lstrip()
+    if not stripped:
+        return len(text) < max_chars
+
+    if _LONG_PREFIX_ERROR_START_RE.match(stripped):
+        return len(stripped) < 512
+
+    if stripped.startswith("{") and len(stripped) < min(32, max_chars):
+        after_brace = stripped[1:].lstrip()
+        if not after_brace or '"error"'.startswith(after_brace.lower()):
+            return True
+
+    if "\n" in stripped or "\r" in stripped or len(stripped) >= max_chars:
+        return False
+
+    first = stripped[0]
+    if first in _PSEUDO_PREFIX_START_CHARS:
+        return True
+    if ("A" <= first <= "Z") or ("a" <= first <= "z") or ("0" <= first <= "9"):
+        if _CJK_RE.search(stripped):
+            return False
+        return True
+    return False

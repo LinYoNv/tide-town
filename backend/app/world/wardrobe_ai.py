@@ -545,6 +545,17 @@ def prepare_vision_data_uri(
 # ---------------------------------------------------------------------------
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return True if ``fn`` accepts keyword argument ``name`` or ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 async def _peek_route_identity(llm_client: Any, purpose: str) -> tuple[str, str] | None:
     resolve_fn = getattr(llm_client, "resolve_route", None)
     if not callable(resolve_fn):
@@ -606,15 +617,21 @@ async def _complete_with_vision_fallback(
         call_manifest["purpose"] = purpose
         call_manifest["vision_fallback_attempt"] = idx + 1
 
+        complete_kwargs: dict[str, Any] = {
+            "purpose": purpose,
+            "system_prompt": system_prompt,
+            "messages": messages,
+            "manifest": call_manifest,
+            "character_id": character_id,
+            "params": params,
+        }
+        if _accepts_kwarg(llm_client.complete, "allow_fallback"):
+            # Hop 1 (schedule_revisor): disable utility text fallback to avoid hitting a non-vision model;
+            # Hop 2 (chat_main): allow configured main-chat fallback model.
+            complete_kwargs["allow_fallback"] = idx > 0
+
         try:
-            llm_res = await llm_client.complete(
-                purpose=purpose,
-                system_prompt=system_prompt,
-                messages=messages,
-                manifest=call_manifest,
-                character_id=character_id,
-                params=params,
-            )
+            llm_res = await llm_client.complete(**complete_kwargs)
         except AppError as exc:
             if exc.code != "ERR_MODEL_ROUTE_UNCONFIGURED":
                 all_unconfigured = False

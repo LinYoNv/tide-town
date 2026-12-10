@@ -68,6 +68,8 @@ import {
 import {
   StreamDraftRegistry,
   applyActiveSnapshotToTimeline,
+  extractStreamFallbackMeta,
+  formatModelFallbackToast,
   markPreSnapshotClosedDrafts,
   normalizeDraftId,
   parseStreamTimestampMs,
@@ -1599,7 +1601,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [uploadError, setUploadError] = useState<{ code: string; message: string } | null>(null);
-  const [streamError, setStreamError] = useState<{ code: string; message: string } | null>(null);
+  const [streamError, setStreamError] = useState<{
+    code: string;
+    message: string;
+    cid?: string | null;
+  } | null>(null);
   const [sending, setSending] = useState(false);
   const [submittingSend, setSubmittingSend] = useState(false);
   const [airStatus, setAirStatus] = useState<string | null>(null);
@@ -1713,6 +1719,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const streamDraftsRef = useRef<StreamDraftRegistry>(new StreamDraftRegistry());
   const finalizedMsgIdByCharRef = useRef<Map<string, number>>(new Map());
   const persistedCharMsgIdsRef = useRef<Set<number>>(new Set());
+  const fallbackNotifiedKeysRef = useRef<Set<string>>(new Set());
   const deltaRafIdRef = useRef<number | null>(null);
   const activeWsRunIdRef = useRef<string | null>(null);
   const hasActiveSseRef = useRef<boolean>(false);
@@ -1835,6 +1842,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       clearPendingDeltas();
       if (opts?.resetClosedDrafts) {
         streamDraftsRef.current.reset();
+        fallbackNotifiedKeysRef.current.clear();
       } else {
         streamDraftsRef.current.clearActiveAndMarkClosed();
       }
@@ -1842,6 +1850,44 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       activeWsRunIdRef.current = null;
     },
     [clearPendingDeltas],
+  );
+
+  const notifyModelFallbackOnce = useCallback(
+    (params: {
+      draftId?: string | null;
+      runId?: string | null;
+      cid?: string | null;
+      fallbackUsed: boolean;
+      fallbackToModel?: string | null;
+    }) => {
+      if (!params.fallbackUsed) return;
+      const dedupKey =
+        normalizeDraftId(params.draftId) ??
+        `${params.runId?.trim() || 'live'}:${params.cid?.trim() || 'assistant'}:${params.fallbackToModel?.trim() || ''}`;
+      if (fallbackNotifiedKeysRef.current.has(dedupKey)) return;
+      fallbackNotifiedKeysRef.current.add(dedupKey);
+      if (fallbackNotifiedKeysRef.current.size > 128) {
+        const oldest = fallbackNotifiedKeysRef.current.values().next().value;
+        if (oldest !== undefined) {
+          fallbackNotifiedKeysRef.current.delete(oldest);
+        }
+      }
+      const fallbackCid = params.cid?.trim() || null;
+      setStreamError((prev) => {
+        if (!prev) return null;
+        // Preserve an inline error banner belonging to a different concurrent character
+        // (e.g. parallel multi-char room where Character A failed while Character B fell back).
+        if (prev.cid && prev.cid !== fallbackCid) {
+          return prev;
+        }
+        return null;
+      });
+      pushToast({
+        type: 'info',
+        message: formatModelFallbackToast(params.fallbackToModel),
+      });
+    },
+    [pushToast],
   );
 
   const syncTypingAirStatus = useCallback(() => {
@@ -1934,6 +1980,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       cid: string,
       opts?: {
         draftId?: string | null;
+        replacedDraftId?: string | null;
         content?: string;
         thought_content?: string;
         created_at?: string | null;
@@ -1945,6 +1992,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         opts?.draftId,
         () => tempIdCounter.current--,
         opts?.initialDeltaSeq ?? 0,
+        opts?.replacedDraftId,
       );
       if (res.status === 'ignored_stale') {
         return { status: 'ignored_stale', tempId: null };
@@ -2181,6 +2229,19 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         }
       }
 
+      if (!alreadyPersisted && !skipCleanup) {
+        const fbMeta = extractStreamFallbackMeta(raw);
+        if (fbMeta.fallbackUsed) {
+          notifyModelFallbackOnce({
+            draftId,
+            runId: extractEventRunId(raw),
+            cid: resolvedCharId,
+            fallbackUsed: true,
+            fallbackToModel: fbMeta.fallbackToModel,
+          });
+        }
+      }
+
       setMessages((prev) => upsertPersistedMessage(prev, parsed, replaceTempId));
 
       if (
@@ -2212,7 +2273,13 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       }
       return realId > 0 ? realId : null;
     },
-    [enqueueAutoPlayMessage, flushPendingDeltas, syncPhoneReadReceipt, syncTypingAirStatus],
+    [
+      enqueueAutoPlayMessage,
+      flushPendingDeltas,
+      notifyModelFallbackOnce,
+      syncPhoneReadReceipt,
+      syncTypingAirStatus,
+    ],
   );
 
   const applyPersistedMessageNew = useCallback(
@@ -2345,7 +2412,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         setAirStatus(null);
       }
 
-      setStreamError({ code: params.code, message: params.message });
+      setStreamError({ code: params.code, message: params.message, cid: cid || null });
       pushToast({ type: 'error', code: params.code, message: params.message });
     },
     [clearPendingDeltas, pushToast, syncTypingAirStatus],
@@ -2408,6 +2475,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           if (evtDraftId && streamDraftsRef.current.isClosed(evtDraftId)) {
             return;
           }
+          const fbMeta = extractStreamFallbackMeta(evt, inner);
           const isNewRun = Boolean(
             evtRunId && activeWsRunIdRef.current && evtRunId !== activeWsRunIdRef.current,
           );
@@ -2418,7 +2486,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             if (staleTempIds.size > 0) {
               setMessages((prev) => prev.filter((m) => !staleTempIds.has(m.id)));
             }
-          } else {
+          } else if (!fbMeta.replacedDraftId) {
             flushPendingDeltas();
           }
           if (evtRunId) {
@@ -2427,10 +2495,23 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           const startedAt = readTrimmedString(evt.started_at ?? inner.started_at) ?? null;
           const startRes = ensureStreamingBubble(cid, {
             draftId: evtDraftId,
+            replacedDraftId: fbMeta.replacedDraftId,
             created_at: startedAt,
           });
+          if (fbMeta.replacedDraftId && !isNewRun) {
+            flushPendingDeltas();
+          }
           if (startRes.status === 'ignored_stale') {
             return;
+          }
+          if (fbMeta.fallbackUsed) {
+            notifyModelFallbackOnce({
+              draftId: evtDraftId,
+              runId: evtRunId,
+              cid,
+              fallbackUsed: true,
+              fallbackToModel: fbMeta.fallbackToModel,
+            });
           }
           setSending(true);
           syncTypingAirStatus();
@@ -2523,6 +2604,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       clearPendingDeltas,
       ensureStreamingBubble,
       flushPendingDeltas,
+      notifyModelFallbackOnce,
       syncPhoneReadReceipt,
       syncTypingAirStatus,
     ],
@@ -4534,13 +4616,29 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             readTrimmedString(d.character_id) ?? visibleCharIdsRef.current[0] ?? 'assistant';
           const draftId = readTrimmedString(d.draft_id);
           const startedAt = readTrimmedString(d.started_at) ?? null;
-          flushPendingDeltas();
+          const fbMeta = extractStreamFallbackMeta(d);
+          if (!fbMeta.replacedDraftId) {
+            flushPendingDeltas();
+          }
           const startRes = ensureStreamingBubble(cid, {
             draftId,
+            replacedDraftId: fbMeta.replacedDraftId,
             created_at: startedAt,
           });
+          if (fbMeta.replacedDraftId) {
+            flushPendingDeltas();
+          }
           if (startRes.status === 'ignored_stale') {
             break;
+          }
+          if (fbMeta.fallbackUsed) {
+            notifyModelFallbackOnce({
+              draftId,
+              runId: readTrimmedString(d.run_id),
+              cid,
+              fallbackUsed: true,
+              fallbackToModel: fbMeta.fallbackToModel,
+            });
           }
           syncTypingAirStatus();
           break;
@@ -4952,7 +5050,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             : err instanceof Error
               ? err.message
               : '重新生成失败';
-        setStreamError({ code, message });
+        setStreamError({ code, message, cid: msg.sender_id || null });
         pushToast({ type: 'error', code, message });
       } finally {
         if (activeSseSessionRef.current === session) {
