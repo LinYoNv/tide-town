@@ -39,6 +39,7 @@ class WardrobeItemCreateRequest(BaseModel):
     weather_tags: list[str] = Field(default_factory=list)
     image_asset_id: str | None = None
     image_etag: str | None = None
+    image_style: str = ""
     source: str = "user"
     source_message_id: int | None = None
     is_favorite: bool = False
@@ -55,6 +56,7 @@ class WardrobeBatchItemInput(BaseModel):
     weather_tags: list[str] = Field(default_factory=list)
     image_asset_id: str | None = None
     image_etag: str | None = None
+    image_style: str = ""
     source: str | None = None
     is_favorite: bool = False
 
@@ -78,6 +80,7 @@ class WardrobeItemUpdateRequest(BaseModel):
     weather_tags: list[str] | None = None
     image_asset_id: str | None = None
     image_etag: str | None = None
+    image_style: str | None = None
     is_favorite: bool | None = None
     archived: bool | None = None
 
@@ -104,6 +107,7 @@ class WearOutfitRequest(BaseModel):
     state_note: str = ""
     image_asset_id: str | None = None
     image_etag: str | None = None
+    image_style: str | None = None
     locked_by_user: bool | None = None
     source: str = "manual"
 
@@ -136,7 +140,21 @@ class GenerateItemRefImageRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     backend_override: str | None = None
-    style: str = "item_display"
+    style: str | None = None
+
+
+class GenerateTryonRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    character_id: str
+    source_image_asset_id: str | None = None
+    item_id: str | None = None
+    name: str = ""
+    description: str = ""
+    visual_tags: str = ""
+    category: str | None = None
+    auto_recognize: bool = True
+    backend_override: str | None = None
 
 
 class GenerateOutfitPreviewRequest(BaseModel):
@@ -201,6 +219,22 @@ def _form_str(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _parse_bool_flag(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "y", "on"):
+            return True
+        if low in ("false", "0", "no", "n", "off"):
+            return False
+    return default
+
+
 # ---------------------------------------------------------------------------
 # Wardrobe Items CRUD + Gift Undo
 # ---------------------------------------------------------------------------
@@ -244,6 +278,7 @@ async def create_wardrobe_item_endpoint(
         weather_tags=body.weather_tags,
         image_asset_id=body.image_asset_id,
         image_etag=body.image_etag,
+        image_style=body.image_style,
         source=body.source,
         source_message_id=body.source_message_id,
         is_favorite=body.is_favorite,
@@ -314,6 +349,90 @@ async def generate_wardrobe_item_reference_image_endpoint(
         item_id,
         backend_override=req_body.backend_override,
         style=req_body.style,
+        image_gen_service=img_svc,
+    )
+
+
+@router.post("/generate-tryon")
+async def generate_wardrobe_tryon_endpoint(
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Generate a white-background full-body try-on portrait (supports JSON or multipart/form-data)."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    character_id = ""
+    source_image_asset_id: str | None = None
+    source_image_bytes: bytes | None = None
+    source_image_mime: str | None = None
+    item_id: str | None = None
+    name = ""
+    description = ""
+    visual_tags = ""
+    category: str | None = None
+    auto_recognize = True
+    backend_override: str | None = None
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        upload = form.get("file")
+        if upload is not None and hasattr(upload, "read"):
+            source_image_bytes = await upload.read(WARDROBE_ASSET_MAX_BYTES + 1)
+            source_image_mime = getattr(upload, "content_type", None)
+        character_id = _form_str(form.get("character_id"))
+        source_image_asset_id = _form_str(form.get("source_image_asset_id")) or _form_str(form.get("asset_id")) or None
+        item_id = _form_str(form.get("item_id")) or None
+        name = _form_str(form.get("name"))
+        description = _form_str(form.get("description"))
+        visual_tags = _form_str(form.get("visual_tags"))
+        category = _form_str(form.get("category")) or None
+        auto_recognize = _parse_bool_flag(form.get("auto_recognize"), default=True)
+        backend_override = _form_str(form.get("backend_override")) or None
+    else:
+        try:
+            raw_body = await request.json()
+        except Exception as exc:
+            raise AppError(
+                "ERR_INVALID_JSON",
+                "生成上身图请求体必须为合法 JSON 或 multipart/form-data 表单",
+                status_code=400,
+            ) from exc
+        if not isinstance(raw_body, dict):
+            raise AppError("ERR_INVALID_JSON", "生成上身图请求体必须为 JSON 对象", status_code=400)
+        try:
+            parsed = GenerateTryonRequest.model_validate(raw_body)
+        except Exception as exc:
+            raise AppError("ERR_INVALID_INPUT", f"生成上身图参数无效：{exc}", status_code=400) from exc
+        character_id = parsed.character_id.strip()
+        source_image_asset_id = (
+            parsed.source_image_asset_id.strip()
+            if isinstance(parsed.source_image_asset_id, str) and parsed.source_image_asset_id.strip()
+            else None
+        )
+        item_id = parsed.item_id.strip() if isinstance(parsed.item_id, str) and parsed.item_id.strip() else None
+        name = parsed.name
+        description = parsed.description
+        visual_tags = parsed.visual_tags
+        category = parsed.category.strip() if isinstance(parsed.category, str) and parsed.category.strip() else None
+        auto_recognize = bool(parsed.auto_recognize)
+        backend_override = parsed.backend_override
+
+    if not character_id:
+        raise AppError("ERR_INVALID_INPUT", "character_id 不能为空", status_code=400)
+
+    svc = _get_wardrobe_service(request)
+    img_svc = _get_image_gen_service(request)
+    return await svc.generate_tryon(
+        character_id,
+        source_image_asset_id=source_image_asset_id,
+        source_image_bytes=source_image_bytes,
+        source_image_mime=source_image_mime,
+        item_id=item_id,
+        name=name,
+        description=description,
+        visual_tags=visual_tags,
+        category=category,
+        auto_recognize=auto_recognize,
+        backend_override=backend_override,
         image_gen_service=img_svc,
     )
 
@@ -466,6 +585,7 @@ async def wear_outfit_endpoint(
         state_note=body.state_note,
         image_asset_id=body.image_asset_id,
         image_etag=body.image_etag,
+        image_style=body.image_style,
         locked_by_user=body.locked_by_user,
         source=body.source,
         local_date=target_date,

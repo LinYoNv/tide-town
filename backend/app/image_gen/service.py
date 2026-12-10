@@ -24,7 +24,7 @@ from app.db.crypto import SecretManager, mask_secret_tail
 from app.db.database import Database, utc_now_iso
 from app.image_gen.base import ImageGenError, ImageGenProvider
 from app.image_gen.gpt_image import GptImageProvider
-from app.image_gen.nai_native import NaiNativeProvider
+from app.image_gen.nai_native import NaiNativeProvider, clear_v5_caption_capability_cache
 from app.image_gen.sta1n import Sta1nProvider
 from app.image_gen.types import (
     ARTIST_PRESET_MAP,
@@ -56,6 +56,7 @@ from app.image_gen.types import (
     STA1N_MODELS,
     STA1N_SIZE_TIERS,
     ImageGenRequest,
+    ReferenceImageSpec,
     build_default_artist_slots,
     extract_image_dimensions,
     normalize_artist_slots,
@@ -116,6 +117,9 @@ _CHAR_REF_META_KEYS: tuple[str, ...] = (
     "char_reference_degrade_reason",
     "char_reference_padded_size",
     "char_reference_strength",
+    "char_ref_roles",
+    "char_ref_sources",
+    "v5_caption_degraded",
     "char_captions_count",
     "user_reference_included",
     "user_reference_dropped_on_400",
@@ -172,6 +176,25 @@ def _extract_char_ref_status(meta: Any) -> dict[str, Any]:
         bool(raw_user_ref_dropped) if isinstance(raw_user_ref_dropped, bool) else False
     )
 
+    raw_ref_roles = src.get("char_ref_roles")
+    char_ref_roles: list[str] = (
+        [str(role) for role in raw_ref_roles if isinstance(role, str)]
+        if isinstance(raw_ref_roles, list)
+        else []
+    )
+
+    raw_ref_sources = src.get("char_ref_sources")
+    char_ref_sources: list[str] = (
+        [str(source) for source in raw_ref_sources if isinstance(source, str)]
+        if isinstance(raw_ref_sources, list)
+        else []
+    )
+
+    raw_v5_caption_degraded = src.get("v5_caption_degraded")
+    v5_caption_degraded = (
+        bool(raw_v5_caption_degraded) if isinstance(raw_v5_caption_degraded, bool) else False
+    )
+
     return {
         "char_reference_used": char_ref_used,
         "char_reference_count": char_ref_count,
@@ -179,6 +202,9 @@ def _extract_char_ref_status(meta: Any) -> dict[str, Any]:
         "char_reference_mode": char_ref_mode,
         "char_reference_degrade_reason": char_ref_degrade_reason,
         "char_reference_padded_size": char_ref_padded_size,
+        "char_ref_roles": char_ref_roles,
+        "char_ref_sources": char_ref_sources,
+        "v5_caption_degraded": v5_caption_degraded,
         "user_reference_included": user_ref_included,
         "user_reference_dropped_on_400": user_ref_dropped_on_400,
     }
@@ -1166,6 +1192,7 @@ class ImageGenService:
                 sec.pop(forbidden, None)
 
         await self.db.set_config(IMAGE_GEN_CONFIG_KEY, next_cfg)
+        clear_v5_caption_capability_cache()
 
         if cache_limit_updated:
             await self.enforce_lru_limit()
@@ -1476,6 +1503,7 @@ class ImageGenService:
         message_id: int | None = None,
         kind: str | None = None,
         reference_images: list[tuple[bytes, str]] | None = None,
+        reference_specs: list[ReferenceImageSpec] | None = None,
         char_captions: list[dict[str, Any]] | None = None,
         char_reference_strength_override: float | None = None,
         includes_protagonist: bool | None = None,
@@ -1570,6 +1598,21 @@ class ImageGenService:
             resolved_ref_images = list(req_obj.reference_images)
         else:
             resolved_ref_images = []
+
+        resolved_ref_specs: list[ReferenceImageSpec] | None
+        if reference_specs is not None:
+            if isinstance(reference_specs, (list, tuple)):
+                resolved_ref_specs = list(reference_specs)
+            else:
+                logger.warning(
+                    "Ignoring non-list reference_specs (%s) in ImageGenService.generate_image",
+                    type(reference_specs).__name__,
+                )
+                resolved_ref_specs = None
+        elif req_obj is not None and req_obj.reference_specs is not None:
+            resolved_ref_specs = list(req_obj.reference_specs)
+        else:
+            resolved_ref_specs = None
 
         if char_captions is not None:
             if isinstance(char_captions, (list, tuple)):
@@ -1730,6 +1773,7 @@ class ImageGenService:
                 kind=resolved_kind,
                 backend_override=explicit_backend,
                 reference_images=resolved_ref_images,
+                reference_specs=resolved_ref_specs,
                 char_captions=resolved_char_captions,
                 char_reference_strength_override=resolved_strength_override,
                 includes_protagonist=resolved_includes_protagonist,
@@ -1768,6 +1812,7 @@ class ImageGenService:
                 kind=resolved_kind,
                 backend_override=explicit_backend,
                 reference_images=resolved_ref_images,
+                reference_specs=resolved_ref_specs,
                 char_captions=resolved_char_captions,
                 char_reference_strength_override=resolved_strength_override,
                 includes_protagonist=resolved_includes_protagonist,
@@ -1804,6 +1849,7 @@ class ImageGenService:
                 kind=resolved_kind,
                 backend_override=explicit_backend,
                 reference_images=resolved_ref_images,
+                reference_specs=resolved_ref_specs,
                 char_captions=resolved_char_captions,
                 char_reference_strength_override=resolved_strength_override,
                 includes_protagonist=resolved_includes_protagonist,

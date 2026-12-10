@@ -8,7 +8,7 @@ import os
 import re
 import struct
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +225,14 @@ NAI_CHAR_REF_DEFAULT_FIDELITY = 0.6
 NAI_MAX_CHAR_CAPTIONS = 6
 MAX_DIRECTOR_REFERENCE_IMAGES = 4
 
+ReferenceImageRole = Literal["character", "character_mainoutfit", "costume", "style"]
+REFERENCE_IMAGE_ROLES: tuple[str, ...] = (
+    "character",
+    "character_mainoutfit",
+    "costume",
+    "style",
+)
+
 IMAGE_GEN_KINDS: tuple[str, ...] = (
     "unknown",
     "chat_scene",
@@ -342,6 +350,29 @@ class GeneratedImageBytes:
 
 
 @dataclass(slots=True)
+class ReferenceImageSpec:
+    """Typed specification for a single NovelAI director reference image.
+
+    Attributes:
+        image_bytes: Raw image payload bytes (PNG/JPEG/WebP/GIF).
+        role: Reference caption role (``"character"``, ``"character_mainoutfit"``,
+            ``"costume"``, or ``"style"``).
+        strength: Optional per-image strength override (``None`` uses request/config default).
+        fidelity: Optional per-image fidelity override for V4/V4.5 (``None`` uses config default).
+        source_tag: Local-only audit/logging tag (e.g. ``"outfit_tryon"``, ``"character_default"``,
+            ``"uploaded_costume"``, ``"user_persona"``). Never transmitted upstream.
+        mime: Optional declared MIME hint; actual format is always verified by magic bytes.
+    """
+
+    image_bytes: bytes
+    role: ReferenceImageRole = "character"
+    strength: float | None = None
+    fidelity: float | None = None
+    source_tag: str = ""
+    mime: str = ""
+
+
+@dataclass(slots=True)
 class ImageGenRequest:
     """Unified generation request passed to any ``ImageGenProvider``."""
 
@@ -371,6 +402,7 @@ class ImageGenRequest:
     kind: str = "unknown"
     backend_override: str | None = None
     reference_images: list[tuple[bytes, str]] = field(default_factory=list)
+    reference_specs: list[ReferenceImageSpec] | None = None
     char_captions: list[dict[str, Any]] = field(default_factory=list)
     char_reference_strength_override: float | None = None
     includes_protagonist: bool = False

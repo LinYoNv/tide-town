@@ -11,9 +11,15 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.chat.timeline_service import detect_image_magic
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
-from app.image_gen.types import DEFAULT_NEGATIVE_PROMPT, IMAGE_GEN_BACKENDS, normalize_prompt
+from app.image_gen.types import (
+    DEFAULT_NEGATIVE_PROMPT,
+    IMAGE_GEN_BACKENDS,
+    ReferenceImageSpec,
+    normalize_prompt,
+)
 from app.world.character_assets import resolve_character_asset
 from app.world.wardrobe_ai import (
     _broadcast_ws,
@@ -24,6 +30,8 @@ from app.world.wardrobe_ai import (
 )
 from app.world.wardrobe_store import (
     WARDROBE_ASSET_MAX_BYTES,
+    WARDROBE_CATEGORIES,
+    WARDROBE_IMAGE_STYLES,
     batch_create_wardrobe_items,
     build_compact_wardrobe_catalog,
     build_planner_wardrobe_brief,
@@ -41,6 +49,7 @@ from app.world.wardrobe_store import (
     list_outfit_logs,
     list_pending_gifts,
     list_wardrobe_items,
+    match_wardrobe_item_by_text,
     needs_wardrobe_prompt_context,
     normalize_etag,
     parse_current_outfit_json,
@@ -62,6 +71,150 @@ _ITEM_DISPLAY_PREFIX = (
 )
 _ITEM_DISPLAY_NEGATIVE_EXTRA = (
     "1girl, 1boy, person, human, face, mannequin head, hands, feet, text, watermark"
+)
+_CHARACTER_TRYON_PREFIX_TEMPLATE = (
+    "{subject}, solo, standing, full body, facing viewer, arms at sides, neutral expression, "
+    "simple background, white background, clean studio background, soft even lighting"
+)
+_CHARACTER_TRYON_NEGATIVE_EXTRA = (
+    "multiple views, character sheet, reference sheet, split screen, cluttered background, "
+    "detailed background, scenery, sitting, kneeling, lying, crouching, dynamic pose, "
+    "back view, from behind, profile, dramatic lighting, harsh shadows, cropped, cut off, "
+    "upper body, portrait, close-up, holding object, prop"
+)
+_PERSONA_FEMALE_CUE_RE = re.compile(
+    r"女孩|少女|女生|女性|女子|御姐|(?<![a-z0-9])(?:1girl|female|woman|girl)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_PERSONA_MALE_CUE_RE = re.compile(
+    r"男孩|少年|男生|男性|男子|大叔|青年男|(?<![a-z0-9])(?:1boy|male|man|boy)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_TRYON_SUBJECT_BOILERPLATE_TAGS: frozenset[str] = frozenset(
+    {
+        "1girl",
+        "1boy",
+        "solo",
+        "standing",
+        "full body",
+        "facing viewer",
+        "looking at viewer",
+        "simple background",
+        "white background",
+    }
+)
+_CLOTHING_TOKEN_RE = re.compile(
+    r"\b(?:"
+    r"dress|sundress|gown|lolita|maid|skirt|miniskirt|blouse|shirt|t-shirt|tee|hoodie|"
+    r"sweater|cardigan|jacket|coat|trench|blazer|vest|suit|uniform|sailor|pajamas?|"
+    r"nightgown|loungewear|hanfu|cheongsam|kimono|swimsuit|bikini|apron|pants|trousers|"
+    r"jeans|shorts|leggings|tights|pantyhose|stockings|socks|shoes|boots|heels|loafers|"
+    r"sneakers|slippers|sandals|scarf|cape|cloak|outfit|clothing|attire|costume|garment|"
+    r"necktie|bowtie|gloves|corset|bodysuit|romper|overalls|tracksuit|camisole|pullover|"
+    r"knitwear|sleeves?|collar|frills?|lace|ribbon|choker|hat|beret|cap|bag|handbag|backpack"
+    r")\b",
+    re.IGNORECASE,
+)
+_CLOTHING_OVERLAP_NOUNS: tuple[str, ...] = (
+    "dress",
+    "sundress",
+    "gown",
+    "lolita",
+    "maid",
+    "skirt",
+    "blouse",
+    "shirt",
+    "hoodie",
+    "sweater",
+    "cardigan",
+    "jacket",
+    "coat",
+    "trench",
+    "blazer",
+    "vest",
+    "suit",
+    "uniform",
+    "sailor",
+    "pajamas",
+    "nightgown",
+    "hanfu",
+    "cheongsam",
+    "kimono",
+    "swimsuit",
+    "bikini",
+    "apron",
+    "pants",
+    "trousers",
+    "jeans",
+    "shorts",
+    "leggings",
+    "tights",
+    "pantyhose",
+    "stockings",
+    "socks",
+    "shoes",
+    "boots",
+    "heels",
+    "loafers",
+    "sneakers",
+    "slippers",
+    "scarf",
+    "cape",
+    "cloak",
+    "gloves",
+    "hat",
+    "beret",
+    "lace",
+    "frills",
+    "ribbon",
+)
+_PERSONA_DEFAULT_CLOTHING_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("哥特洛丽塔", ("gothic lolita dress", "lolita dress")),
+    ("洛丽塔", ("lolita dress",)),
+    ("女仆装", ("maid outfit", "maid apron")),
+    ("女仆裙", ("maid dress", "maid apron")),
+    ("水手服", ("sailor uniform",)),
+    ("校服", ("school uniform",)),
+    ("制服", ("school uniform",)),
+    ("连帽卫衣", ("hoodie",)),
+    ("卫衣", ("hoodie",)),
+    ("毛衣", ("sweater",)),
+    ("针织开衫", ("cardigan",)),
+    ("开衫", ("cardigan",)),
+    ("风衣", ("trench coat",)),
+    ("大衣", ("coat",)),
+    ("外套", ("jacket",)),
+    ("西装", ("blazer", "suit")),
+    ("连衣裙", ("dress",)),
+    ("晚礼服", ("evening gown", "dress")),
+    ("礼服", ("formal dress",)),
+    ("百褶裙", ("pleated skirt",)),
+    ("半身裙", ("skirt",)),
+    ("短裙", ("mini skirt",)),
+    ("长裙", ("long skirt",)),
+    ("衬衫", ("collared shirt",)),
+    ("衬衣", ("blouse",)),
+    ("牛仔裤", ("denim jeans",)),
+    ("长裤", ("trousers",)),
+    ("短裤", ("shorts",)),
+    ("睡衣", ("pajamas",)),
+    ("睡裙", ("nightgown",)),
+    ("家居服", ("loungewear",)),
+    ("汉服", ("hanfu",)),
+    ("旗袍", ("cheongsam",)),
+    ("和服", ("kimono",)),
+    ("黑丝", ("black pantyhose", "tights")),
+    ("白丝", ("white tights", "pantyhose")),
+    ("丝袜", ("pantyhose", "tights")),
+    ("过膝袜", ("thigh-high socks",)),
+    ("靴子", ("boots",)),
+    ("短靴", ("ankle boots",)),
+    ("乐福鞋", ("loafers",)),
+    ("运动鞋", ("sneakers",)),
+    ("高跟鞋", ("high heels",)),
+    ("围巾", ("scarf",)),
+    ("披风", ("cape",)),
+    ("斗篷", ("cloak",)),
 )
 _BACKEND_UNCONFIGURED_MSG: dict[str, str] = {
     "gpt_image": "GPT Image 渠道尚未配置 API Key，请先在「模型与设置 → 生图引擎」配置后再试",
@@ -223,6 +376,215 @@ def _fallback_clothing_tags_from_zh(name: str, description: str, category: str, 
     return cat_tag
 
 
+def translate_outfit_to_visual_tags(
+    *,
+    name: str = "",
+    description: str = "",
+    category: str = "outdoor",
+    accessories_text: str = "",
+) -> str:
+    """Fast 0ms Chinese-to-English clothing visual tag helper (returns empty string if no garment cue matches)."""
+    combined = f"{name} {description} {accessories_text}".strip()
+    if not combined:
+        return ""
+    matched: list[str] = []
+    seen: set[str] = set()
+    for zh, en in _ZH_CLOTHING_HINTS:
+        if zh in combined and en not in seen:
+            seen.add(en)
+            matched.append(en)
+        if len(matched) >= 12:
+            break
+    return ", ".join(matched)
+
+
+def _infer_character_subject_tag(persona_text: str, appearance_tags: str) -> str:
+    """Infer ``1boy`` vs ``1girl`` from appearance tags and persona text (defaults to ``1girl``)."""
+    app_low = (appearance_tags or "").lower()
+    if re.search(r"(?<![a-z0-9])1boy(?![a-z0-9])", app_low):
+        return "1boy"
+    if re.search(r"(?<![a-z0-9])1girl(?![a-z0-9])", app_low):
+        return "1girl"
+    combined = f"{appearance_tags or ''}\n{persona_text or ''}"
+    has_female = bool(_PERSONA_FEMALE_CUE_RE.search(combined))
+    has_male = bool(_PERSONA_MALE_CUE_RE.search(combined))
+    if has_male and not has_female:
+        return "1boy"
+    return "1girl"
+
+
+def _strip_clothing_from_appearance_tags(appearance_tags: str) -> tuple[str, list[str]]:
+    """Split ``appearance_tags`` into ``(clean_permanent_body_tags, stripped_clothing_tags)``."""
+    raw = (appearance_tags or "").replace("，", ", ").replace("、", ", ")
+    if not raw.strip():
+        return "", []
+    body_tags: list[str] = []
+    clothing_tags: list[str] = []
+    seen_body: set[str] = set()
+    seen_cloth: set[str] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low in _TRYON_SUBJECT_BOILERPLATE_TAGS:
+            continue
+        if _CLOTHING_TOKEN_RE.search(tok):
+            if low not in seen_cloth:
+                seen_cloth.add(low)
+                clothing_tags.append(tok)
+        else:
+            if low not in seen_body:
+                seen_body.add(low)
+                body_tags.append(tok)
+    return normalize_prompt(", ".join(body_tags)), clothing_tags
+
+
+def _extract_default_clothing_negative_tags(
+    persona_text: str,
+    appearance_tags: str,
+    new_garment_tags: str,
+    *,
+    stripped_appearance_clothing: list[str] | None = None,
+) -> list[str]:
+    """Collect default outfit suppression tags while safely excluding anything overlapping ``new_garment_tags``."""
+    candidates: list[str] = []
+    if stripped_appearance_clothing:
+        candidates.extend(stripped_appearance_clothing)
+    else:
+        _, stripped = _strip_clothing_from_appearance_tags(appearance_tags)
+        candidates.extend(stripped)
+
+    persona_src = persona_text or ""
+    for zh_cue, en_tags in _PERSONA_DEFAULT_CLOTHING_HINTS:
+        if zh_cue in persona_src:
+            candidates.extend(en_tags)
+
+    new_low = (new_garment_tags or "").lower()
+    protected_nouns: set[str] = {
+        noun for noun in _CLOTHING_OVERLAP_NOUNS if re.search(rf"\b{re.escape(noun)}s?\b", new_low)
+    }
+    new_token_set: set[str] = {
+        tok.strip().lower() for tok in new_low.split(",") if tok.strip()
+    }
+
+    safe_neg: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        cleaned = cand.strip()
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low in seen or low in new_token_set or low in new_low:
+            continue
+        if any(
+            re.search(rf"\b{re.escape(noun)}s?\b", low)
+            for noun in protected_nouns
+        ):
+            continue
+        seen.add(low)
+        safe_neg.append(cleaned)
+        if len(safe_neg) >= 12:
+            break
+    return safe_neg
+
+
+def _build_tryon_prompts(
+    char_row: Any,
+    garment_tags: str,
+    base_negative: str | None,
+) -> tuple[str, str]:
+    """Compose clean white-background full-body standing try-on positive & negative prompts."""
+    row_keys = set(char_row.keys()) if (char_row is not None and hasattr(char_row, "keys")) else set()
+    appearance_tags = str(char_row["appearance_tags"] or "").strip() if "appearance_tags" in row_keys else ""
+    persona_text = str(char_row["persona_text"] or "") if "persona_text" in row_keys else ""
+
+    subject_tag = _infer_character_subject_tag(persona_text, appearance_tags)
+    clean_body_tags, stripped_clothing = _strip_clothing_from_appearance_tags(appearance_tags)
+    default_cloth_neg = _extract_default_clothing_negative_tags(
+        persona_text,
+        appearance_tags,
+        garment_tags,
+        stripped_appearance_clothing=stripped_clothing,
+    )
+
+    parts: list[str] = [_CHARACTER_TRYON_PREFIX_TEMPLATE.format(subject=subject_tag)]
+    if clean_body_tags:
+        parts.append(clean_body_tags)
+    if garment_tags:
+        parts.append(garment_tags)
+    prompt_text = normalize_prompt(", ".join(parts))
+
+    extra_neg_parts = [_CHARACTER_TRYON_NEGATIVE_EXTRA]
+    if default_cloth_neg:
+        extra_neg_parts.extend(default_cloth_neg)
+    negative_prompt = _merge_negative_prompt(base_negative, ", ".join(extra_neg_parts))
+    return prompt_text, negative_prompt
+
+
+def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _is_effective_nai_v5(effective_backend: str, raw_cfg: dict[str, Any] | None) -> bool:
+    """Return True when the effective image generation target is NovelAI native V5."""
+    if effective_backend != "nai_native" or not isinstance(raw_cfg, dict):
+        return False
+    nai_sec = raw_cfg.get("nai_native")
+    model_name = str(nai_sec.get("model") or "").strip() if isinstance(nai_sec, dict) else ""
+    if bool(raw_cfg.get("enable_artist_slots", False)):
+        active_slot_id = str(raw_cfg.get("active_artist_slot") or "").strip()
+        slots = raw_cfg.get("artist_slots")
+        if isinstance(slots, list) and active_slot_id:
+            for slot in slots:
+                if isinstance(slot, dict) and str(slot.get("id") or "").strip() == active_slot_id:
+                    slot_model = str(slot.get("model") or "").strip()
+                    if slot_model:
+                        model_name = slot_model
+                    break
+    return "nai-diffusion-5" in model_name.lower()
+
+
+def _extract_tryon_ref_meta(
+    gen_res: Any,
+    *,
+    used_costume_reference: bool,
+    requested_specs: list[ReferenceImageSpec],
+) -> dict[str, Any]:
+    src = gen_res if isinstance(gen_res, dict) else {}
+    nested_meta = src.get("meta") if isinstance(src.get("meta"), dict) else {}
+
+    def _pick(key: str, default: Any = None) -> Any:
+        if key in src and src[key] is not None:
+            return src[key]
+        if key in nested_meta and nested_meta[key] is not None:
+            return nested_meta[key]
+        if hasattr(gen_res, key):
+            val = getattr(gen_res, key)
+            if val is not None:
+                return val
+        return default
+
+    return {
+        "used_costume_reference": bool(used_costume_reference),
+        "requested_roles": [spec.role for spec in requested_specs],
+        "requested_sources": [spec.source_tag for spec in requested_specs if spec.source_tag],
+        "char_reference_used": _pick("char_reference_used"),
+        "char_reference_mode": _pick("char_reference_mode"),
+        "char_reference_degraded": bool(_pick("char_reference_degraded", False)),
+        "char_reference_degrade_reason": _pick("char_reference_degrade_reason"),
+        "char_ref_roles": _pick("char_ref_roles", []),
+        "char_ref_sources": _pick("char_ref_sources", []),
+        "v5_caption_degraded": bool(_pick("v5_caption_degraded", False)),
+    }
+
+
 def _extract_gen_result(
     gen_res: Any,
     *,
@@ -378,6 +740,7 @@ class WardrobeService:
         weather_tags: list[str] | None = None,
         image_asset_id: str | None = None,
         image_etag: str | None = None,
+        image_style: str = "",
         source: str = "user",
         source_message_id: int | None = None,
         is_favorite: bool = False,
@@ -393,6 +756,7 @@ class WardrobeService:
             weather_tags=weather_tags,
             image_asset_id=image_asset_id,
             image_etag=image_etag,
+            image_style=image_style,
             source=source,
             source_message_id=source_message_id,
             is_favorite=is_favorite,
@@ -700,11 +1064,24 @@ class WardrobeService:
         item_id: str,
         *,
         backend_override: str | None = None,
-        style: str = "item_display",
+        style: str | None = None,
         image_gen_service: Any = None,
     ) -> dict[str, Any]:
-        """Generate a reference image for a wardrobe item (default 5A pure item display) and save to wardrobe-assets/."""
-        clean_style = (style or "item_display").strip() or "item_display"
+        """Generate a reference image for a wardrobe item and save to wardrobe-assets/.
+
+        Defaults to ``character_tryon`` (clean white-background full-body standing portrait)
+        for all non-accessory outfits, and ``item_display`` for ``accessory`` items.
+        """
+        clean_backend = _validate_backend_override(backend_override)
+        item = await get_wardrobe_item(self.db, item_id)
+        if item is None:
+            raise AppError("ERR_WARDROBE_ITEM_NOT_FOUND", f"衣橱服饰不存在：{item_id}", status_code=404)
+
+        item_category = str(item.get("category") or "outdoor")
+        if style is None or not str(style).strip():
+            clean_style = "item_display" if item_category == "accessory" else "character_tryon"
+        else:
+            clean_style = str(style).strip()
         if clean_style not in WARDROBE_REF_STYLES:
             raise AppError(
                 "ERR_INVALID_INPUT",
@@ -713,11 +1090,6 @@ class WardrobeService:
                 detail={"style": clean_style, "allowed": list(WARDROBE_REF_STYLES)},
             )
 
-        clean_backend = _validate_backend_override(backend_override)
-        item = await get_wardrobe_item(self.db, item_id)
-        if item is None:
-            raise AppError("ERR_WARDROBE_ITEM_NOT_FOUND", f"衣橱服饰不存在：{item_id}", status_code=404)
-
         img_svc = image_gen_service or self.image_gen_service
         effective_backend, raw_cfg = await _resolve_and_check_backend(img_svc, clean_backend)
 
@@ -725,13 +1097,15 @@ class WardrobeService:
         garment_tags = await self._resolve_clothing_english_tags(
             name=str(item.get("name") or ""),
             description=str(item.get("description") or ""),
-            category=str(item.get("category") or "outdoor"),
+            category=item_category,
             visual_tags=str(item.get("visual_tags") or ""),
             character_id=char_id,
         )
 
         reference_images: list[tuple[bytes, str]] | None = None
+        reference_specs: list[ReferenceImageSpec] | None = None
         negative_prompt: str | None = None
+        base_neg = str(raw_cfg.get("negative_prompt") or "") if isinstance(raw_cfg, dict) else None
 
         if clean_style == "item_display":
             if effective_backend == "gpt_image":
@@ -741,37 +1115,44 @@ class WardrobeService:
                 )
             else:
                 prompt_text = normalize_prompt(f"{_ITEM_DISPLAY_PREFIX}, {garment_tags}")
-            base_neg = str(raw_cfg.get("negative_prompt") or "") if isinstance(raw_cfg, dict) else None
             negative_prompt = _merge_negative_prompt(base_neg, _ITEM_DISPLAY_NEGATIVE_EXTRA)
         else:
             char_row = await self.db.fetchone("SELECT * FROM characters WHERE id = ?", (char_id,))
-            row_keys = char_row.keys() if (char_row is not None and hasattr(char_row, "keys")) else ()
-            appearance_tags = str(char_row["appearance_tags"] or "").strip() if "appearance_tags" in row_keys else ""
+            row_keys = set(char_row.keys()) if (char_row is not None and hasattr(char_row, "keys")) else set()
             ref_aid = str(char_row["ref_image_asset_id"] or "").strip() if "ref_image_asset_id" in row_keys else ""
             if ref_aid:
                 resolved_ref = resolve_character_asset(self.settings, ref_aid)
                 if resolved_ref is not None:
                     try:
-                        reference_images = [(resolved_ref[0].read_bytes(), resolved_ref[1])]
+                        ref_bytes = resolved_ref[0].read_bytes()
+                        ref_mime = resolved_ref[1]
+                        reference_images = [(ref_bytes, ref_mime)]
+                        reference_specs = [
+                            ReferenceImageSpec(
+                                image_bytes=ref_bytes,
+                                role="character",
+                                strength=0.80,
+                                fidelity=0.58,
+                                source_tag="character_default",
+                                mime=ref_mime,
+                            )
+                        ]
                     except OSError as exc:
                         logger.warning("Failed reading character reference %s for tryon: %s", ref_aid, exc)
-            parts = [
-                "1girl, solo, standing, full body outfit showcase, clean neutral studio background, soft natural lighting, looking at viewer",
-            ]
-            if appearance_tags:
-                parts.append(appearance_tags)
-            parts.append(garment_tags)
-            prompt_text = normalize_prompt(", ".join(parts))
+            prompt_text, negative_prompt = _build_tryon_prompts(char_row, garment_tags, base_neg)
 
-        gen_res = await img_svc.generate_image(
-            prompt_text,
-            backend_override=clean_backend,
-            negative_prompt=negative_prompt,
-            character_id=char_id,
-            kind="wardrobe_ref",
-            reference_images=reference_images,
-            allow_when_disabled=True,
-        )
+        gen_kwargs: dict[str, Any] = {
+            "backend_override": clean_backend,
+            "negative_prompt": negative_prompt,
+            "character_id": char_id,
+            "kind": "wardrobe_ref",
+            "reference_images": reference_images,
+            "allow_when_disabled": True,
+        }
+        if reference_specs is not None and _accepts_kwarg(img_svc.generate_image, "reference_specs"):
+            gen_kwargs["reference_specs"] = reference_specs
+
+        gen_res = await img_svc.generate_image(prompt_text, **gen_kwargs)
         generated_image_id, backend_used, prompt_used, inline_bytes, inline_mime = _extract_gen_result(
             gen_res,
             fallback_prompt=prompt_text,
@@ -789,7 +1170,11 @@ class WardrobeService:
         try:
             updated_item = await self.update_item(
                 item_id,
-                {"image_asset_id": saved["asset_id"], "image_etag": saved["etag"]},
+                {
+                    "image_asset_id": saved["asset_id"],
+                    "image_etag": saved["etag"],
+                    "image_style": clean_style,
+                },
             )
         except Exception:
             await gc_wardrobe_asset_if_unreferenced(self.db, self.settings, saved["asset_id"])
@@ -797,9 +1182,372 @@ class WardrobeService:
 
         return {
             "item": updated_item,
+            "image_style": clean_style,
             "generated_image_id": generated_image_id,
             "backend_used": backend_used,
             "prompt_used": prompt_used,
+        }
+
+    async def generate_tryon(
+        self,
+        character_id: str,
+        *,
+        source_image_asset_id: str | None = None,
+        source_image_bytes: bytes | None = None,
+        source_image_mime: str | None = None,
+        item_id: str | None = None,
+        name: str = "",
+        description: str = "",
+        visual_tags: str = "",
+        category: str | None = None,
+        auto_recognize: bool = True,
+        backend_override: str | None = None,
+        image_gen_service: Any = None,
+    ) -> dict[str, Any]:
+        """Generate a clean white-background full-body standing try-on portrait (``character_tryon``).
+
+        Supports both modal preview mode (``item_id is None``) and direct item update mode
+        (``item_id`` provided). When an uploaded garment reference image is supplied, optionally
+        auto-recognizes empty form metadata and uses NAI V5 ``[character, costume]`` dual specs.
+        """
+        char_id = (character_id or "").strip()
+        if not char_id:
+            raise AppError("ERR_INVALID_INPUT", "character_id 不能为空", status_code=400)
+
+        char_row = await self.db.fetchone("SELECT * FROM characters WHERE id = ?", (char_id,))
+        if char_row is None:
+            raise AppError("ERR_CHARACTER_NOT_FOUND", f"角色不存在：{char_id}", status_code=404)
+
+        clean_item_id = item_id.strip() if isinstance(item_id, str) and item_id.strip() else None
+        existing_item: dict[str, Any] | None = None
+        if clean_item_id:
+            existing_item = await get_wardrobe_item(self.db, clean_item_id)
+            if existing_item is None:
+                raise AppError("ERR_WARDROBE_ITEM_NOT_FOUND", f"衣橱服饰不存在：{clean_item_id}", status_code=404)
+            if str(existing_item.get("character_id") or "") != char_id:
+                raise AppError(
+                    "ERR_WARDROBE_ITEM_FORBIDDEN",
+                    "禁止跨角色为其他角色的服饰生成上身定妆照",
+                    status_code=400,
+                    detail={"item_id": clean_item_id, "character_id": char_id},
+                )
+
+        explicit_category = category.strip() if isinstance(category, str) and category.strip() else None
+        eff_category = explicit_category or (
+            str(existing_item.get("category") or "outdoor") if existing_item is not None else "outdoor"
+        )
+        if eff_category not in WARDROBE_CATEGORIES:
+            raise AppError(
+                "ERR_INVALID_CATEGORY",
+                f"非法服饰分类：{eff_category!r}",
+                status_code=400,
+                detail={"category": eff_category, "allowed": list(WARDROBE_CATEGORIES)},
+            )
+        if eff_category == "accessory":
+            raise AppError(
+                "ERR_INVALID_INPUT",
+                "配饰分类不支持生成角色上身定妆照，请改用单品参考图生成",
+                status_code=400,
+                detail={"category": eff_category},
+            )
+
+        # Require character main reference image BEFORE spending any vision/image-gen tokens
+        row_keys = set(char_row.keys()) if hasattr(char_row, "keys") else set()
+        ref_aid = str(char_row["ref_image_asset_id"] or "").strip() if "ref_image_asset_id" in row_keys else ""
+        resolved_char_ref = resolve_character_asset(self.settings, ref_aid) if ref_aid else None
+        if resolved_char_ref is None:
+            raise AppError(
+                "ERR_CHARACTER_REF_REQUIRED",
+                "请先在角色页上传或生成角色主立绘参考图",
+                status_code=400,
+                detail={"character_id": char_id},
+            )
+        try:
+            char_ref_bytes = resolved_char_ref[0].read_bytes()
+            char_ref_mime = resolved_char_ref[1]
+        except OSError as exc:
+            logger.error("Failed reading character reference %s for tryon: %s", ref_aid, exc)
+            raise AppError(
+                "ERR_IMAGE_READ_FAILED",
+                "读取角色主立绘参考图失败，请重新上传角色参考图后再试",
+                status_code=500,
+            ) from exc
+
+        clean_backend = _validate_backend_override(backend_override)
+        img_svc = image_gen_service or self.image_gen_service
+        effective_backend, raw_cfg = await _resolve_and_check_backend(img_svc, clean_backend)
+
+        # Resolve optional uploaded garment reference image bytes
+        clean_source_asset_id = (
+            source_image_asset_id.strip()
+            if isinstance(source_image_asset_id, str) and source_image_asset_id.strip()
+            else None
+        )
+        source_bytes: bytes | None = None
+        source_mime = "image/png"
+        effective_source_asset_id: str | None = None
+        if source_image_bytes is not None:
+            if not source_image_bytes:
+                raise AppError("ERR_INVALID_IMAGE", "上传的服饰参考图为空", status_code=400)
+            if len(source_image_bytes) > WARDROBE_ASSET_MAX_BYTES:
+                raise AppError(
+                    "ERR_INVALID_IMAGE",
+                    f"图片体积超过上限（最大 {WARDROBE_ASSET_MAX_BYTES // (1024 * 1024)} MB）",
+                    status_code=400,
+                )
+            detected = detect_image_magic(source_image_bytes)
+            if detected is None:
+                raise AppError(
+                    "ERR_INVALID_IMAGE",
+                    "不支持的图片格式或文件已损坏（仅支持 PNG/JPEG/WEBP/GIF）",
+                    status_code=400,
+                )
+            source_bytes = bytes(source_image_bytes)
+            # Always trust magic-byte MIME truth over client-declared Content-Type
+            # (e.g. generic application/octet-stream or spoofed headers).
+            source_mime = detected[0]
+            if source_image_mime and source_image_mime.strip().lower() != source_mime:
+                logger.debug(
+                    "Overrode client-declared tryon source MIME %r with magic-detected %r",
+                    source_image_mime,
+                    source_mime,
+                )
+        elif clean_source_asset_id:
+            owner_rows = await self.db.fetchall(
+                "SELECT DISTINCT character_id FROM wardrobe_items WHERE image_asset_id = ?",
+                (clean_source_asset_id,),
+            )
+            owner_char_ids = {
+                str(r["character_id"]).strip()
+                for r in owner_rows
+                if r["character_id"] is not None and str(r["character_id"]).strip()
+            }
+            if owner_char_ids and char_id not in owner_char_ids:
+                logger.warning(
+                    "Blocked cross-character wardrobe source_image_asset_id=%s access by char=%s (owners=%s)",
+                    clean_source_asset_id,
+                    char_id,
+                    sorted(owner_char_ids),
+                )
+                raise AppError(
+                    code="ERR_WARDROBE_ITEM_FORBIDDEN",
+                    message="无权引用其他角色的衣橱素材",
+                    status_code=403,
+                    detail={"source_image_asset_id": clean_source_asset_id, "character_id": char_id},
+                )
+            resolved_src = resolve_wardrobe_asset(self.settings, clean_source_asset_id)
+            if resolved_src is None:
+                raise AppError(
+                    "ERR_ASSET_NOT_FOUND",
+                    f"上传的服饰参考图资产不存在：{clean_source_asset_id}",
+                    status_code=404,
+                    detail={"source_image_asset_id": clean_source_asset_id},
+                )
+            try:
+                source_bytes = resolved_src[0].read_bytes()
+                detected_src = detect_image_magic(source_bytes)
+                source_mime = detected_src[0] if detected_src is not None else resolved_src[1]
+            except OSError as exc:
+                logger.error("Failed reading source wardrobe asset %s: %s", clean_source_asset_id, exc)
+                raise AppError("ERR_IMAGE_READ_FAILED", "读取上传的服饰参考图失败", status_code=500) from exc
+            effective_source_asset_id = clean_source_asset_id
+
+        eff_name = (name or "").strip() or (
+            str(existing_item.get("name") or "").strip() if existing_item is not None else ""
+        )
+        eff_desc = (description or "").strip() or (
+            str(existing_item.get("description") or "").strip() if existing_item is not None else ""
+        )
+        eff_vtags = (visual_tags or "").strip() or (
+            str(existing_item.get("visual_tags") or "").strip() if existing_item is not None else ""
+        )
+
+        # Auto-recognize uploaded garment photo when metadata fields are missing
+        recognized: dict[str, Any] | None = None
+        needs_auto_rec = bool(
+            source_bytes is not None
+            and auto_recognize
+            and (not eff_vtags or not eff_name or not eff_desc)
+        )
+        if needs_auto_rec:
+            has_user_text = bool(eff_name or eff_desc or eff_vtags)
+            try:
+                rec = await self.recognize_image(
+                    raw_bytes=source_bytes,
+                    mime=source_mime,
+                    asset_id=effective_source_asset_id,
+                    hint_text=eff_name or eff_desc,
+                    character_id=char_id,
+                    character_name=str(char_row["name"] or ""),
+                )
+                recognized = {
+                    "is_clothing": bool(rec.get("is_clothing", True)),
+                    "name": str(rec.get("name") or ""),
+                    "category": str(rec.get("category") or "outdoor"),
+                    "description": str(rec.get("description") or ""),
+                    "visual_tags": str(rec.get("visual_tags") or ""),
+                    "seasons": list(rec.get("seasons") or []),
+                    "weather_tags": list(rec.get("weather_tags") or []),
+                }
+                if recognized["is_clothing"]:
+                    if not eff_name and recognized["name"]:
+                        eff_name = recognized["name"]
+                    if not eff_desc and recognized["description"]:
+                        eff_desc = recognized["description"]
+                    if not eff_vtags and recognized["visual_tags"]:
+                        eff_vtags = recognized["visual_tags"]
+                    if (
+                        explicit_category is None
+                        and existing_item is None
+                        and recognized["category"] in WARDROBE_CATEGORIES
+                        and recognized["category"] != "accessory"
+                    ):
+                        eff_category = recognized["category"]
+                elif not has_user_text:
+                    raise AppError(
+                        "ERR_NOT_CLOTHING_IMAGE",
+                        "识图判断上传图片似乎不是服饰，请补充服饰描述或更换服饰参考图后再试",
+                        status_code=400,
+                        detail={"recognized": recognized},
+                    )
+            except AppError:
+                if not has_user_text:
+                    raise
+                logger.warning(
+                    "generate_tryon auto_recognize failed for char=%s; continuing with user-supplied outfit text",
+                    char_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if not has_user_text:
+                    raise AppError(
+                        "ERR_VISION_FAILED",
+                        f"服饰参考图自动识别失败：{exc}",
+                        status_code=502,
+                    ) from exc
+                logger.warning(
+                    "generate_tryon auto_recognize raised %s for char=%s; continuing with user-supplied outfit text",
+                    exc,
+                    char_id,
+                )
+
+        if source_bytes is None and not (eff_name or eff_desc or eff_vtags):
+            raise AppError(
+                "ERR_INVALID_INPUT",
+                "请先上传服饰参考图，或填写服饰名称、中文描述或英文标签后再生成上身图",
+                status_code=400,
+            )
+
+        garment_tags = await self._resolve_clothing_english_tags(
+            name=eff_name,
+            description=eff_desc,
+            category=eff_category,
+            visual_tags=eff_vtags,
+            character_id=char_id,
+        )
+        base_neg = str(raw_cfg.get("negative_prompt") or "") if isinstance(raw_cfg, dict) else None
+        prompt_text, negative_prompt = _build_tryon_prompts(char_row, garment_tags, base_neg)
+
+        # Build model-aware ReferenceImageSpec list:
+        # - NAI V5 + uploaded garment image -> [character(0.88), costume(0.55)] (auto-degrades on 400/422)
+        # - Otherwise (no uploaded image or V4.5/other backends) -> [character(0.80, fidelity=0.58)]
+        use_v5_costume_pair = bool(source_bytes is not None and _is_effective_nai_v5(effective_backend, raw_cfg))
+        if use_v5_costume_pair and source_bytes is not None:
+            reference_specs = [
+                ReferenceImageSpec(
+                    image_bytes=char_ref_bytes,
+                    role="character",
+                    strength=0.88,
+                    fidelity=0.58,
+                    source_tag="character_default",
+                    mime=char_ref_mime,
+                ),
+                ReferenceImageSpec(
+                    image_bytes=source_bytes,
+                    role="costume",
+                    strength=0.55,
+                    fidelity=None,
+                    source_tag="uploaded_costume",
+                    mime=source_mime,
+                ),
+            ]
+            reference_images = [(char_ref_bytes, char_ref_mime), (source_bytes, source_mime)]
+        else:
+            reference_specs = [
+                ReferenceImageSpec(
+                    image_bytes=char_ref_bytes,
+                    role="character",
+                    strength=0.80,
+                    fidelity=0.58,
+                    source_tag="character_default",
+                    mime=char_ref_mime,
+                )
+            ]
+            reference_images = [(char_ref_bytes, char_ref_mime)]
+
+        gen_kwargs: dict[str, Any] = {
+            "backend_override": clean_backend,
+            "negative_prompt": negative_prompt,
+            "character_id": char_id,
+            "kind": "wardrobe_ref",
+            "reference_images": reference_images,
+            "allow_when_disabled": True,
+        }
+        if _accepts_kwarg(img_svc.generate_image, "reference_specs"):
+            gen_kwargs["reference_specs"] = reference_specs
+
+        gen_res = await img_svc.generate_image(prompt_text, **gen_kwargs)
+        generated_image_id, backend_used, prompt_used, inline_bytes, inline_mime = _extract_gen_result(
+            gen_res,
+            fallback_prompt=prompt_text,
+            fallback_backend=effective_backend,
+        )
+
+        if inline_bytes:
+            out_bytes, out_mime = inline_bytes, (inline_mime or "image/png")
+        else:
+            out_bytes, out_mime = await _read_generated_image_bytes(img_svc, self.settings, generated_image_id)
+
+        ext = "jpg" if "jpeg" in out_mime else ("webp" if "webp" in out_mime else "png")
+        saved = save_wardrobe_asset(
+            self.settings,
+            out_bytes,
+            filename=f"{generated_image_id or clean_item_id or char_id}_tryon.{ext}",
+        )
+        new_asset_id = str(saved["asset_id"])
+        new_etag = str(saved["etag"])
+        new_url = str(saved.get("url") or build_wardrobe_asset_url(new_asset_id, new_etag) or "")
+        ref_meta = _extract_tryon_ref_meta(
+            gen_res,
+            used_costume_reference=use_v5_costume_pair,
+            requested_specs=reference_specs,
+        )
+
+        updated_item: dict[str, Any] | None = None
+        if clean_item_id:
+            try:
+                updated_item = await self.update_item(
+                    clean_item_id,
+                    {
+                        "image_asset_id": new_asset_id,
+                        "image_etag": new_etag,
+                        "image_style": "character_tryon",
+                    },
+                )
+            except Exception:
+                await gc_wardrobe_asset_if_unreferenced(self.db, self.settings, new_asset_id)
+                raise
+
+        return {
+            "item": updated_item,
+            "image_asset_id": new_asset_id,
+            "image_etag": new_etag,
+            "image_url": new_url,
+            "image_style": "character_tryon",
+            "generated_image_id": generated_image_id,
+            "backend_used": backend_used,
+            "prompt_used": prompt_used,
+            "recognized": recognized,
+            "ref_meta": ref_meta,
         }
 
     async def generate_outfit_preview(
@@ -920,6 +1668,7 @@ class WardrobeService:
                     "state_note": str(base_outfit.get("state_note") or ""),
                     "image_asset_id": new_asset_id,
                     "image_etag": new_etag,
+                    "image_style": "",
                     "image_url": build_wardrobe_asset_url(new_asset_id, new_etag),
                     "source": str(base_outfit.get("source") or "daily_gen"),
                     "locked_by_user": bool(base_outfit.get("locked_by_user", False)),
@@ -1024,6 +1773,7 @@ class WardrobeService:
         state_note: str = "",
         image_asset_id: str | None = None,
         image_etag: str | None = None,
+        image_style: str | None = None,
         source: str = "manual",
         locked_by_user: bool | None = None,
         trigger_message_id: int | None = None,
@@ -1043,6 +1793,7 @@ class WardrobeService:
             state_note=state_note,
             image_asset_id=image_asset_id,
             image_etag=image_etag,
+            image_style=image_style,
             source=source,
             locked_by_user=locked_by_user,
             trigger_message_id=trigger_message_id,
@@ -1249,7 +2000,24 @@ class WardrobeService:
         return await build_planner_wardrobe_brief(self.db, character_id, resolved_date, limit=limit)
 
 
+    async def match_wardrobe_item_by_text(
+        self,
+        character_id: str,
+        outfit_text: str,
+        current_outfit: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        return await match_wardrobe_item_by_text(
+            self.db,
+            character_id,
+            outfit_text,
+            current_outfit=current_outfit,
+        )
+
+
 __all__ = [
     "WARDROBE_ASSET_MAX_BYTES",
+    "WARDROBE_IMAGE_STYLES",
+    "WARDROBE_REF_STYLES",
     "WardrobeService",
+    "translate_outfit_to_visual_tags",
 ]

@@ -1154,6 +1154,8 @@ export type WardrobeSeason = 'spring' | 'summer' | 'autumn' | 'winter';
 
 export type WardrobeItemSource = 'preset' | 'user' | 'gift' | 'ai';
 
+export type WardrobeImageStyle = 'character_tryon' | 'item_display' | '';
+
 export type OutfitLogSource =
   | 'daily_gen'
   | 'manual'
@@ -1173,6 +1175,7 @@ export interface CurrentOutfit {
   image_asset_id: string | null;
   image_etag: string | null;
   image_url: string | null;
+  image_style?: WardrobeImageStyle;
   source: OutfitLogSource | string;
   locked_by_user: boolean;
   updated_at: string;
@@ -1190,6 +1193,7 @@ export interface WardrobeItem {
   image_asset_id: string | null;
   image_etag: string | null;
   image_url: string | null;
+  image_style?: WardrobeImageStyle;
   source: WardrobeItemSource | string;
   source_message_id: number | null;
   is_favorite: boolean;

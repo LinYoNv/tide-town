@@ -1,9 +1,17 @@
-import { ApiError, apiRequest, buildApiUrl, normalizeCurrentOutfit } from './api';
+import {
+  ApiError,
+  LONG_REQUEST_TIMEOUT_MS,
+  apiRequest,
+  buildApiUrl,
+  normalizeCurrentOutfit,
+  normalizeWardrobeImageStyle,
+} from './api';
 import type {
   CurrentOutfit,
   OutfitLog,
   OutfitLogSource,
   WardrobeCategory,
+  WardrobeImageStyle,
   WardrobeItem,
   WardrobeItemSource,
   WardrobePendingGift,
@@ -186,6 +194,7 @@ export interface WardrobeItemCreatePayload {
   weather_tags?: string[];
   image_asset_id?: string | null;
   image_etag?: string | null;
+  image_style?: WardrobeImageStyle;
   source?: WardrobeItemSource | string;
   source_message_id?: number | null;
   is_favorite?: boolean;
@@ -200,6 +209,7 @@ export interface WardrobeItemUpdatePayload {
   weather_tags?: string[];
   image_asset_id?: string | null;
   image_etag?: string | null;
+  image_style?: WardrobeImageStyle;
   is_favorite?: boolean;
   archived?: boolean;
 }
@@ -258,6 +268,7 @@ export interface WearOutfitPayload {
   state_note?: string;
   image_asset_id?: string | null;
   image_etag?: string | null;
+  image_style?: WardrobeImageStyle;
   locked_by_user?: boolean;
   source?: OutfitLogSource | string;
 }
@@ -296,9 +307,58 @@ export interface GenerateWardrobeItemRefImagePayload {
 
 export interface GenerateWardrobeItemRefImageResponse {
   item: WardrobeItem;
+  image_style: WardrobeImageStyle;
   generated_image_id: string;
   backend_used: string;
   prompt_used: string;
+}
+
+export interface GenerateWardrobeTryonPayload {
+  source_image_asset_id?: string | null;
+  file?: File;
+  item_id?: string | null;
+  name?: string;
+  description?: string;
+  visual_tags?: string;
+  category?: WardrobeCategory | string | null;
+  auto_recognize?: boolean;
+  backend_override?: 'nai_native' | 'sta1n' | 'gpt_image' | null;
+}
+
+export interface WardrobeTryonRecognized {
+  is_clothing: boolean;
+  name: string;
+  category: WardrobeCategory | string;
+  description: string;
+  visual_tags: string;
+  seasons: string[];
+  weather_tags: string[];
+}
+
+export interface WardrobeTryonRefMeta {
+  used_costume_reference?: boolean;
+  requested_roles?: string[];
+  requested_sources?: string[];
+  char_reference_used?: boolean | null;
+  char_reference_mode?: string | null;
+  char_reference_degraded?: boolean;
+  char_reference_degrade_reason?: string | null;
+  char_ref_roles?: string[];
+  char_ref_sources?: string[];
+  v5_caption_degraded?: boolean;
+}
+
+export interface GenerateWardrobeTryonResponse {
+  item: WardrobeItem | null;
+  image_asset_id: string;
+  image_etag: string | null;
+  image_url: string;
+  image_style: WardrobeImageStyle;
+  generated_image_id: string;
+  backend_used: string;
+  prompt_used: string;
+  recognized: WardrobeTryonRecognized | null;
+  ref_meta: WardrobeTryonRefMeta;
 }
 
 export interface GenerateDailyOutfitPreviewPayload {
@@ -401,6 +461,7 @@ export function normalizeWardrobeItem(rawInput: unknown): WardrobeItem {
     image_asset_id: imageAssetId,
     image_etag: imageEtag,
     image_url: imageUrl,
+    image_style: normalizeWardrobeImageStyle(raw.image_style),
     source: asString(raw.source, 'user'),
     source_message_id: asNullableNumber(raw.source_message_id),
     is_favorite: Boolean(raw.is_favorite),
@@ -894,14 +955,146 @@ export async function generateWardrobeItemReferenceImage(
       {
         method: 'POST',
         body: JSON.stringify(body ?? {}),
+        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
       },
     ),
   );
+  const item = normalizeWardrobeItem(raw.item ?? raw);
   return {
-    item: normalizeWardrobeItem(raw.item ?? raw),
+    item,
+    image_style: normalizeWardrobeImageStyle(raw.image_style ?? item.image_style),
     generated_image_id: asString(raw.generated_image_id),
     backend_used: asString(raw.backend_used),
     prompt_used: asString(raw.prompt_used),
+  };
+}
+
+export async function generateWardrobeTryon(
+  characterId: string,
+  payload: GenerateWardrobeTryonPayload = {},
+): Promise<GenerateWardrobeTryonResponse> {
+  let rawResp: unknown;
+  if (payload.file) {
+    const form = new FormData();
+    form.append('character_id', characterId);
+    form.append('file', payload.file);
+    if (payload.source_image_asset_id) {
+      form.append('source_image_asset_id', payload.source_image_asset_id);
+    }
+    if (payload.item_id) form.append('item_id', payload.item_id);
+    if (payload.name) form.append('name', payload.name);
+    if (payload.description) form.append('description', payload.description);
+    if (payload.visual_tags) form.append('visual_tags', payload.visual_tags);
+    if (payload.category) form.append('category', payload.category);
+    if (payload.auto_recognize !== undefined) {
+      form.append('auto_recognize', payload.auto_recognize ? 'true' : 'false');
+    }
+    if (payload.backend_override) {
+      form.append('backend_override', payload.backend_override);
+    }
+    rawResp = await apiRequest<unknown>('/api/wardrobe/generate-tryon', {
+      method: 'POST',
+      body: form,
+      isFormData: true,
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    });
+  } else {
+    const body: Record<string, unknown> = {
+      character_id: characterId,
+      auto_recognize: payload.auto_recognize ?? true,
+    };
+    if (payload.source_image_asset_id) {
+      body.source_image_asset_id = payload.source_image_asset_id;
+    }
+    if (payload.item_id) body.item_id = payload.item_id;
+    if (payload.name !== undefined) body.name = payload.name;
+    if (payload.description !== undefined) body.description = payload.description;
+    if (payload.visual_tags !== undefined) body.visual_tags = payload.visual_tags;
+    if (payload.category) body.category = payload.category;
+    if (payload.backend_override) body.backend_override = payload.backend_override;
+
+    rawResp = await apiRequest<unknown>('/api/wardrobe/generate-tryon', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    });
+  }
+
+  const raw = asRecord(rawResp);
+  const item =
+    raw.item && typeof raw.item === 'object' && !Array.isArray(raw.item)
+      ? normalizeWardrobeItem(raw.item)
+      : null;
+  const imageAssetId = asString(raw.image_asset_id ?? item?.image_asset_id);
+  const imageEtag = asNullableString(raw.image_etag ?? raw.etag ?? item?.image_etag);
+  const rawUrl = asNullableString(raw.image_url ?? raw.url ?? item?.image_url);
+  const imageUrl = rawUrl
+    ? appendCacheVersion(buildApiUrl(rawUrl), imageEtag)
+    : getWardrobeAssetUrl(imageAssetId, imageEtag);
+  const imageStyle =
+    normalizeWardrobeImageStyle(raw.image_style ?? item?.image_style) || 'character_tryon';
+
+  let recognized: WardrobeTryonRecognized | null = null;
+  if (raw.recognized && typeof raw.recognized === 'object' && !Array.isArray(raw.recognized)) {
+    const rec = asRecord(raw.recognized);
+    recognized = {
+      is_clothing: rec.is_clothing === undefined ? true : Boolean(rec.is_clothing),
+      name: asString(rec.name),
+      category: normalizeCategory(rec.category),
+      description: asString(rec.description),
+      visual_tags: asString(rec.visual_tags),
+      seasons: asStringArray(rec.seasons ?? rec.seasons_json),
+      weather_tags: asStringArray(rec.weather_tags ?? rec.weather_tags_json),
+    };
+  }
+
+  const refMetaRaw = asRecord(raw.ref_meta);
+  const ref_meta: WardrobeTryonRefMeta = {
+    used_costume_reference:
+      refMetaRaw.used_costume_reference !== undefined
+        ? Boolean(refMetaRaw.used_costume_reference)
+        : undefined,
+    requested_roles: Array.isArray(refMetaRaw.requested_roles)
+      ? asStringArray(refMetaRaw.requested_roles)
+      : undefined,
+    requested_sources: Array.isArray(refMetaRaw.requested_sources)
+      ? asStringArray(refMetaRaw.requested_sources)
+      : undefined,
+    char_reference_used:
+      refMetaRaw.char_reference_used === null
+        ? null
+        : refMetaRaw.char_reference_used !== undefined
+          ? Boolean(refMetaRaw.char_reference_used)
+          : undefined,
+    char_reference_mode: asNullableString(refMetaRaw.char_reference_mode),
+    char_reference_degraded:
+      refMetaRaw.char_reference_degraded !== undefined
+        ? Boolean(refMetaRaw.char_reference_degraded)
+        : undefined,
+    char_reference_degrade_reason: asNullableString(refMetaRaw.char_reference_degrade_reason),
+    char_ref_roles: Array.isArray(refMetaRaw.char_ref_roles)
+      ? asStringArray(refMetaRaw.char_ref_roles)
+      : undefined,
+    char_ref_sources: Array.isArray(refMetaRaw.char_ref_sources)
+      ? asStringArray(refMetaRaw.char_ref_sources)
+      : undefined,
+    v5_caption_degraded:
+      refMetaRaw.v5_caption_degraded !== undefined
+        ? Boolean(refMetaRaw.v5_caption_degraded)
+        : undefined,
+  };
+
+  return {
+    item,
+    image_asset_id: imageAssetId,
+    image_etag: imageEtag,
+    image_url: imageUrl,
+    image_style: imageStyle,
+    generated_image_id: asString(raw.generated_image_id),
+    backend_used: asString(raw.backend_used),
+    prompt_used: asString(raw.prompt_used),
+    recognized,
+    ref_meta,
   };
 }
 
@@ -912,6 +1105,7 @@ export async function generateDailyOutfitPreview(
     await apiRequest<unknown>('/api/wardrobe/outfit/generate-preview', {
       method: 'POST',
       body: JSON.stringify(body),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
   );
   const currentOutfit = hydrateOutfitImage(
@@ -936,6 +1130,7 @@ export const wardrobeApi = {
   deleteWardrobeItem,
   undoGiftItem,
   generateWardrobeItemReferenceImage,
+  generateWardrobeTryon,
   uploadWardrobeAsset,
   recognizeOutfitImage,
   generateStarterWardrobe,

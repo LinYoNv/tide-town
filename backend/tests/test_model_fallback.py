@@ -384,7 +384,7 @@ async def _close_orchestrator_env(env: dict[str, Any]) -> None:
 
 @pytest.mark.asyncio
 async def test_db_v7_to_v8_idempotent_migration_and_fk_set_null(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 8
+    assert SCHEMA_VERSION >= 8
 
     # A. Fresh v8 DB initialization + strict double-run idempotency
     fresh_db = Database(tmp_path / "fresh_v8.db")

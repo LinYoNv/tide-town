@@ -35,8 +35,12 @@ from app.chat.timeline_service import detect_image_magic
 from app.config import AppError
 from app.db.database import Database
 from app.image_gen.types import (
+    DEFAULT_NEGATIVE_PROMPT,
     MAX_DIRECTOR_REFERENCE_IMAGES,
+    NAI_CHAR_REF_DEFAULT_FIDELITY,
+    NAI_CHAR_REF_DEFAULT_STRENGTH,
     ImageGenRequest,
+    ReferenceImageSpec,
     normalize_prompt,
     supports_nai_char_reference,
 )
@@ -47,6 +51,10 @@ logger = logging.getLogger(__name__)
 CHAT_IMAGE_MODES: tuple[str, ...] = ("auto", "scene", "selfie")
 SCENE_FRAMING_MODES: tuple[str, ...] = ("pov_hands", "two_person", "solo_scene")
 TWO_PERSON_CHAR_REF_STRENGTH_OVERRIDE: float = 0.60
+TRYON_SINGLE_CHAR_REF_STRENGTH_MIN: float = 0.75
+TRYON_SINGLE_CHAR_REF_STRENGTH_MAX: float = 0.90
+NON_TRYON_OUTFIT_SINGLE_STRENGTH_MAX: float = 0.82
+NON_TRYON_OUTFIT_V45_FIDELITY: float = 0.60
 
 _SCENE_FRAMING_MODE_SET = frozenset(SCENE_FRAMING_MODES)
 _FRAMING_MODE_ALIASES: dict[str, str] = {
@@ -177,6 +185,7 @@ _AUTO_SELFIE_CONTENT_RE = re.compile(
 )
 
 _SAFE_CHAR_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_SAFE_WARDROBE_ASSET_ID_RE = re.compile(r"^wa_[A-Za-z0-9_-]{8,48}$")
 _CHAR_ASSET_EXTS: tuple[str, ...] = ("png", "jpg", "jpeg", "webp", "gif")
 
 # Non-image "生成" phrases masked out before scene intent matching
@@ -388,6 +397,259 @@ _DISTINCT_TRAIT_TAG_RE = re.compile(
 )
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 
+# ---------------------------------------------------------------------------
+# Deterministic Outfit Guard & Default-Clothing Negative Exclusion Vocabulary
+# ---------------------------------------------------------------------------
+
+_UPPER_ONLY_FRAMING_MODES: frozenset[str] = frozenset(
+    {"selfie", "upper_body", "upper body", "close_up", "close-up", "portrait", "headshot", "bust"}
+)
+_PROMPT_UPPER_CROP_TAG_KEYS: frozenset[str] = frozenset(
+    {
+        "selfie",
+        "mirror selfie",
+        "upper body",
+        "close-up",
+        "close up",
+        "portrait",
+        "headshot",
+        "face focus",
+        "cowboy shot",
+        "bust",
+    }
+)
+_FOOTWEAR_LEGWEAR_TAG_RE = re.compile(
+    r"\b(?:"
+    r"shoes?|boots?|ankle\s+boots?|knee\s+boots?|thigh\s+boots?|rain\s+boots?"
+    r"|heels?|high\s+heels?|stilettos?|pumps|loafers?|sneakers?|trainers?"
+    r"|sandals?|slippers?|flats?|ballet\s+flats?|mary\s+janes?|oxfords?|clogs?|footwear"
+    r"|socks?|ankle\s+socks?|knee\s+socks?|crew\s+socks?|loose\s+socks?|thigh-?high\s+socks?"
+    r"|thighhighs?|thigh-?highs?|stockings?|tights|pantyhose|legwear|garter\s+belt|garter\s+straps?"
+    r"|barefoot|anklet"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Permanent body / framing / non-garment tags that must NEVER be mistaken for clothing.
+_NON_GARMENT_TRAIT_RE = re.compile(
+    r"\b(?:"
+    r"hair|ponytail|twintails|braid|braids|ahoge|bangs|eyes?|eyelashes|eyebrows|pupils"
+    r"|ears?|tail|wings?|horns?|halo|fangs?|freckles|mole|beauty\s+mark|skin|blush"
+    r"|glasses|eyewear|sunglasses|hairpin|hairclip|hairband|headband|hair\s+ribbon|hair\s+bow"
+    r"|necklace|choker|earrings?|bracelet|ring|handbag|backpack|purse|umbrella|parasol"
+    r"|background|lighting|window|room|sofa|bed|chair|table|book|teacup|coffee|phone|camera"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_GARMENT_FAMILY_PATTERNS: dict[str, re.Pattern[str]] = {
+    "lolita": re.compile(
+        r"\b(?:gothic\s+lolita|sweet\s+lolita|classic\s+lolita|lolita(?:\s+dress|\s+fashion)?)\b",
+        re.IGNORECASE,
+    ),
+    "gown": re.compile(
+        r"\b(?:evening\s+gown|ball\s*gown|wedding\s+dress|formal\s+gown|gown)\b",
+        re.IGNORECASE,
+    ),
+    "maid": re.compile(
+        r"\b(?:maid(?:\s+outfit|\s+dress|\s+uniform|\s+apron|\s+headdress)?)\b",
+        re.IGNORECASE,
+    ),
+    "uniform": re.compile(
+        r"\b(?:school\s+uniform|sailor\s+uniform|serafuku|sailor\s+dress|jk\s+uniform|seifuku)\b",
+        re.IGNORECASE,
+    ),
+    "traditional": re.compile(
+        r"\b(?:kimono|yukata|hanfu|cheongsam|qipao|china\s+dress)\b",
+        re.IGNORECASE,
+    ),
+    "dress": re.compile(
+        r"\b(?:dress|sundress|minidress|maxi\s+dress|one-?piece\s+dress|pinafore(?:\s+dress)?)\b",
+        re.IGNORECASE,
+    ),
+    "hoodie": re.compile(r"\b(?:hoodie|sweatshirt)\b", re.IGNORECASE),
+    "sweater": re.compile(r"\b(?:sweater|pullover|knitwear|turtleneck)\b", re.IGNORECASE),
+    "cardigan": re.compile(r"\b(?:cardigan)\b", re.IGNORECASE),
+    "shirt": re.compile(
+        r"\b(?:shirt|blouse|t-?shirt|tee|camisole|tank\s+top|crop\s+top|polo\s+shirt)\b",
+        re.IGNORECASE,
+    ),
+    "outerwear": re.compile(
+        r"\b(?:jacket|coat|trench\s+coat|wool\s+coat|down\s+jacket|parka|windbreaker|blazer|suit|waistcoat|vest|cape|cloak|poncho)\b",
+        re.IGNORECASE,
+    ),
+    "skirt": re.compile(
+        r"\b(?:skirt|miniskirt|mini\s+skirt|pleated\s+skirt|long\s+skirt|plaid\s+skirt|pencil\s+skirt)\b",
+        re.IGNORECASE,
+    ),
+    "pants": re.compile(
+        r"\b(?:jeans|denim\s+jeans|pants|trousers|slacks|sweatpants|cargo\s+pants|jogger\s+pants|shorts|denim\s+shorts|hotpants|leggings)\b",
+        re.IGNORECASE,
+    ),
+    "tracksuit": re.compile(
+        r"\b(?:tracksuit|sportswear|gym\s+uniform|athletic\s+wear|jersey)\b",
+        re.IGNORECASE,
+    ),
+    "sleepwear": re.compile(
+        r"\b(?:pajamas?|pyjamas?|nightgown|nightdress|sleepwear|bathrobe|loungewear)\b",
+        re.IGNORECASE,
+    ),
+    "swimwear": re.compile(
+        r"\b(?:swimsuit|bikini|school\s+swimsuit|one-?piece\s+swimsuit|swimwear)\b",
+        re.IGNORECASE,
+    ),
+    "apron": re.compile(r"\b(?:apron)\b", re.IGNORECASE),
+    "jumpsuit": re.compile(r"\b(?:overalls|jumpsuit|romper|bodysuit|leotard)\b", re.IGNORECASE),
+}
+
+# Mutually exclusive cross-category garment conflicts (always minus active outfit families so
+# valid layering like hoodie+skirt or cardigan+dress is never stripped).
+_GARMENT_CONFLICT_FAMILIES: dict[str, frozenset[str]] = {
+    "lolita": frozenset({"hoodie", "pants", "tracksuit", "sleepwear", "swimwear", "uniform", "traditional", "maid"}),
+    "gown": frozenset({"hoodie", "sweater", "cardigan", "pants", "skirt", "tracksuit", "sleepwear", "swimwear", "uniform", "traditional", "maid"}),
+    "maid": frozenset({"hoodie", "pants", "tracksuit", "sleepwear", "swimwear", "uniform", "traditional", "lolita", "gown"}),
+    "uniform": frozenset({"hoodie", "pants", "tracksuit", "sleepwear", "swimwear", "lolita", "gown", "maid", "traditional", "dress"}),
+    "traditional": frozenset({"hoodie", "pants", "tracksuit", "sleepwear", "swimwear", "lolita", "gown", "maid", "uniform", "dress"}),
+    "dress": frozenset({"hoodie", "pants", "tracksuit", "sleepwear", "swimwear", "uniform", "traditional"}),
+    "skirt": frozenset({"pants", "tracksuit", "sleepwear", "swimwear", "traditional", "lolita", "gown", "maid"}),
+    "hoodie": frozenset({"dress", "gown", "lolita", "maid", "uniform", "traditional", "sleepwear", "swimwear"}),
+    "sweater": frozenset({"hoodie", "gown", "lolita", "maid", "uniform", "traditional", "sleepwear", "swimwear"}),
+    "cardigan": frozenset({"hoodie", "gown", "lolita", "maid", "traditional", "sleepwear", "swimwear", "tracksuit"}),
+    "pants": frozenset({"dress", "gown", "skirt", "lolita", "maid", "uniform", "traditional", "sleepwear", "swimwear"}),
+    "tracksuit": frozenset({"dress", "gown", "skirt", "lolita", "maid", "uniform", "traditional", "sleepwear", "swimwear", "cardigan"}),
+    "sleepwear": frozenset({"dress", "gown", "lolita", "maid", "uniform", "traditional", "pants", "skirt", "tracksuit", "swimwear", "outerwear"}),
+    "swimwear": frozenset({"dress", "gown", "lolita", "maid", "uniform", "traditional", "hoodie", "sweater", "cardigan", "outerwear", "skirt", "pants", "tracksuit", "sleepwear"}),
+}
+_UPPER_GARMENT_FAMILIES: frozenset[str] = frozenset({"sweater", "cardigan", "shirt", "hoodie"})
+
+# English garment phrase extractor for persona_text (captures optional style/color modifiers + garment).
+_EN_PERSONA_GARMENT_PHRASE_RE = re.compile(
+    r"(?<![a-z0-9_-])"
+    r"(?:(?:gothic|sweet|classic|black|white|red|crimson|burgundy|blue|navy|pink|pastel|green|yellow|cream|ivory|beige|grey|gray|purple|lavender|brown|plaid|striped|floral|frilled|lace|knitted|knit|oversized|cropped|long|short|sleeveless|pleated|denim|leather|wool|school|sailor|maid|evening|wedding|summer|winter|casual|formal|sport|sports|gym|off-shoulder|silk|velvet|cat-?ear|cat\s+ear|bunny-?ear|rabbit-?ear|bear-?ear)\s+){0,3}"
+    r"(?:gothic\s+lolita\s+dress|sweet\s+lolita\s+dress|lolita\s+dress|gothic\s+lolita"
+    r"|maid\s+(?:outfit|dress|uniform|apron)|school\s+uniform|sailor\s+uniform|serafuku"
+    r"|evening\s+gown|wedding\s+dress|ball\s*gown|trench\s+coat|wool\s+coat|down\s+jacket"
+    r"|pleated\s+skirt|mini\s+skirt|long\s+skirt|plaid\s+skirt|denim\s+jeans|denim\s+shorts"
+    r"|sundress|minidress|dress|gown|hoodie|sweatshirt|sweater|pullover|cardigan"
+    r"|jacket|coat|blazer|suit|kimono|yukata|hanfu|cheongsam|qipao|pajamas?|nightgown|bathrobe"
+    r"|swimsuit|bikini|tracksuit|sportswear|overalls|jumpsuit|blouse|t-?shirt|shirt|camisole"
+    r"|skirt|miniskirt|jeans|trousers|pants|shorts|apron|cape|cloak|turtleneck|vest)"
+    r"(?![a-z0-9_-])",
+    re.IGNORECASE,
+)
+
+# Ordered Chinese garment patterns (specific color/style variants before generic fallbacks)
+# used both to extract default persona clothing and to detect overlap with Chinese-only current outfits.
+_ZH_GARMENT_EXTRACTION_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (re.compile(r"哥特(?:风|式)?洛丽塔(?:连衣裙|洋装|裙)?|哥特(?:连衣)?裙"), "gothic lolita dress", "lolita"),
+    (re.compile(r"甜美洛丽塔(?:连衣裙|洋装|裙)?|洛丽塔(?:连衣裙|洋装|裙)|lolita裙", re.IGNORECASE), "lolita dress", "lolita"),
+    (re.compile(r"女仆装|女仆裙|女仆服"), "maid outfit", "maid"),
+    (re.compile(r"水手服"), "sailor uniform", "uniform"),
+    (re.compile(r"校服|学院制服|学生制服|jk制服", re.IGNORECASE), "school uniform", "uniform"),
+    (re.compile(r"汉服"), "hanfu", "traditional"),
+    (re.compile(r"旗袍"), "cheongsam", "traditional"),
+    (re.compile(r"和服|浴衣"), "kimono", "traditional"),
+    (re.compile(r"晚礼服|礼服裙|礼服"), "evening gown", "gown"),
+    (re.compile(r"黑色?西装"), "black suit", "outerwear"),
+    (re.compile(r"西装|小西装"), "suit", "outerwear"),
+    (re.compile(r"白色?.{0,3}卫衣"), "white hoodie", "hoodie"),
+    (re.compile(r"黑色?.{0,3}卫衣"), "black hoodie", "hoodie"),
+    (re.compile(r"粉色?.{0,3}卫衣"), "pink hoodie", "hoodie"),
+    (re.compile(r"灰色?.{0,3}卫衣"), "grey hoodie", "hoodie"),
+    (re.compile(r"(?:连帽)?卫衣"), "hoodie", "hoodie"),
+    (re.compile(r"风衣"), "trench coat", "outerwear"),
+    (re.compile(r"大衣"), "coat", "outerwear"),
+    (re.compile(r"夹克|外套"), "jacket", "outerwear"),
+    (re.compile(r"针织开衫|开衫"), "cardigan", "cardigan"),
+    (re.compile(r"毛衣|针织衫"), "sweater", "sweater"),
+    (re.compile(r"白(?:色)?衬[衫衣]"), "white shirt", "shirt"),
+    (re.compile(r"黑(?:色)?衬[衫衣]"), "black shirt", "shirt"),
+    (re.compile(r"衬[衫衣]"), "shirt", "shirt"),
+    (re.compile(r"t恤", re.IGNORECASE), "t-shirt", "shirt"),
+    (re.compile(r"黑色?.{0,3}连衣裙|黑裙子?"), "black dress", "dress"),
+    (re.compile(r"白色?.{0,3}连衣裙|白裙子?"), "white dress", "dress"),
+    (re.compile(r"碎花(?:连衣)?裙"), "floral dress", "dress"),
+    (re.compile(r"连衣裙|洋装"), "dress", "dress"),
+    (re.compile(r"百褶裙"), "pleated skirt", "skirt"),
+    (re.compile(r"短裙|半身裙|长裙|格纹裙|格子裙"), "skirt", "skirt"),
+    (re.compile(r"牛仔短裤"), "denim shorts", "pants"),
+    (re.compile(r"牛仔裤"), "jeans", "pants"),
+    (re.compile(r"运动裤|休闲裤|阔腿裤|长裤"), "pants", "pants"),
+    (re.compile(r"短裤|热裤"), "shorts", "pants"),
+    (re.compile(r"运动服|运动装"), "tracksuit", "tracksuit"),
+    (re.compile(r"睡裙"), "nightgown", "sleepwear"),
+    (re.compile(r"睡衣|家居服"), "pajamas", "sleepwear"),
+    (re.compile(r"浴袍"), "bathrobe", "sleepwear"),
+    (re.compile(r"围裙"), "apron", "apron"),
+    (re.compile(r"比基尼"), "bikini", "swimwear"),
+    (re.compile(r"泳衣|泳装"), "swimsuit", "swimwear"),
+    (re.compile(r"斗篷|披风"), "cloak", "outerwear"),
+)
+
+# Leading tokens skipped when choosing front insertion slot for reinforced outfit tags.
+_LEADING_HEADER_TAG_KEYS: frozenset[str] = frozenset(
+    {
+        "1girl",
+        "1boy",
+        "1other",
+        "2girls",
+        "2boys",
+        "3girls",
+        "multiple girls",
+        "multiple boys",
+        "couple",
+        "solo",
+        "solo focus",
+        "selfie",
+        "mirror selfie",
+        "front camera pov",
+        "holding phone",
+        "looking at viewer",
+        "looking at another",
+        "eye contact",
+        "pov",
+        "pov hands",
+        "pov hand",
+        "headpat",
+        "head pat",
+        "hand on another's head",
+        "hand on head",
+        "hand on cheek",
+        "pinching cheek",
+        "holding hands",
+        "petting",
+        "feeding",
+        "kissing",
+        "kiss",
+        "french kiss",
+        "hugging",
+        "hug",
+        "embrace",
+        "embracing",
+        "cuddling",
+        "upper body",
+        "close-up",
+        "close up",
+        "portrait",
+        "headshot",
+        "cowboy shot",
+        "full body",
+        "wide shot",
+        "from above",
+        "from below",
+        "from side",
+        "from behind",
+        "profile",
+        "standing",
+        "sitting",
+    }
+)
+_LEADING_PHYSICAL_TRAIT_RE = re.compile(
+    r"\b(?:hair|ponytail|twintails|braids?|bangs|ahoge|eyes?|ears?|tail|horns?|wings?|halo|glasses|eyewear)\b",
+    re.IGNORECASE,
+)
+_TAG_STOPWORDS: frozenset[str] = frozenset({"a", "an", "the", "with", "and", "of", "in", "on", "to"})
+
 
 @dataclass(slots=True)
 class ComposedImagePrompt:
@@ -412,6 +674,10 @@ __all__ = [
     "CHAT_IMAGE_MODES",
     "SCENE_FRAMING_MODES",
     "TWO_PERSON_CHAR_REF_STRENGTH_OVERRIDE",
+    "TRYON_SINGLE_CHAR_REF_STRENGTH_MIN",
+    "TRYON_SINGLE_CHAR_REF_STRENGTH_MAX",
+    "NON_TRYON_OUTFIT_SINGLE_STRENGTH_MAX",
+    "NON_TRYON_OUTFIT_V45_FIDELITY",
     "CHAT_IMAGE_PROMPT_ROUTE_CHAIN",
     "ComposedImagePrompt",
     "detect_chat_image_intent",
@@ -863,7 +1129,9 @@ def _format_outfit_section(outfit: dict[str, Any] | None) -> str:
     parts: list[str] = []
     visual_tags = str(outfit.get("visual_tags") or "").strip()
     if visual_tags:
-        parts.append(f"优先服装 visual_tags：{visual_tags}")
+        parts.append(
+            f"必用服装 visual_tags（最高服装权威，覆盖 <Role_Profile> 默认穿着，务必完整保留关键颜色、材质与款式）：{visual_tags}"
+        )
     name = str(outfit.get("name") or outfit.get("outfit_name") or "").strip()
     desc = str(outfit.get("description") or outfit.get("outfit_description") or "").strip()
     if name and desc and name not in desc:
@@ -982,7 +1250,8 @@ def _build_image_system_prompt(
                 "与通用风格词（如 anime style），生图引擎会自动拼入用户激活的画风槽位。\n"
                 "3. 严禁输出中文、解释文字、Markdown 代码块（```）、列表符号或 Prompt: 前缀。\n"
                 "4. 外貌特征必须忠实于角色永久外貌基准（如提供了 appearance_tags，务必优先完整保留发色、发型、瞳色、物种特征与体型气质）及角色人设；"
-                "服装优先采用今日穿搭的 visual_tags，若目标消息正文明确描写了换装、披衣或脱衣等即时变动，则以正文为准。"
+                "【最高服装铁律】`<Role_Profile>` 中提及的默认穿着一律忽略，人物服装**必须严格以「今日穿搭」及其英文 `visual_tags` 为准**，"
+                "且把核心服装标签放在角色描述靠前位置，不得偷懒删减关键颜色、材质与款式（自拍半身/近景镜头可略去不可见的鞋袜，若目标消息正文明确描写即时换装、披衣或脱衣变动则以正文为准）。"
             )
             return (
                 "你是专业的动漫/二次元自拍画面视觉提示词提炼师。"
@@ -1049,8 +1318,9 @@ def _build_image_system_prompt(
             "3. `prompt` 为干净的英文逗号分隔 Danbooru/NovelAI 标签串（约 25~55 个标签），核心互动动作必须放最前。\n"
             "4. 严禁输出任何画师名（`artist:xxx` / `by xxx`）、画质词（`best quality`, `masterpiece`, `amazing quality`, `very aesthetic`, `absurdres`, `year 2024`）"
             "与通用风格词（`anime style`, `digital art`），生图引擎会自动拼入激活的画风槽位。\n"
-            "5. 角色外貌忠实于 `appearance_tags`（但剥离其中可能残留的 `anime style` 以及当前景别不可见的部位标签）与角色人设；"
-            "服装优先采用今日穿搭的 `visual_tags`，若目标消息明确描写换装或脱衣则以正文为准。"
+            "5. 角色外貌忠实于 `appearance_tags`（但剥离其中可能残留的 `anime style`、旧默认衣物词以及当前景别不可见的部位标签）与角色人设；"
+            "【最高服装铁律】`<Role_Profile>` 中提及的默认穿着一律忽略，人物服装**必须严格以「今日穿搭」及其英文 `visual_tags` 为准**，"
+            "且把核心服装标签放在角色描述（及 `char_captions` 对应角色槽位）靠前位置，不得偷懒删减关键颜色、材质与款式（仅当目标消息明确描写换装或脱衣变动时以正文为准）。"
         )
 
     # Natural-language English prompt for gpt_image
@@ -1059,8 +1329,10 @@ def _build_image_system_prompt(
             "Output Rules (strict):\n"
             "1. Output ONLY one concise, vivid English visual description paragraph (80-160 words).\n"
             "2. Do NOT output markdown code fences, labels like 'Prompt:', bullet points, or Chinese text.\n"
-            "3. Stay faithful to the character's permanent physical traits (prioritize appearance_tags if provided) "
-            "and today's outfit details unless the target reply explicitly describes changing clothes."
+            "3. Stay faithful to the character's permanent physical traits (prioritize appearance_tags if provided). "
+            "IGNORE any default clothing mentioned in `<Role_Profile>`: the character's clothing MUST strictly follow "
+            "today's outfit and its English `visual_tags` (keeping exact colors, fabrics, and silhouette prominently near "
+            "the start of the character description, unless the target reply explicitly describes changing clothes)."
         )
         return (
             "You are a visual prompt writer for an anime/slice-of-life roleplay town. "
@@ -1086,7 +1358,10 @@ def _build_image_system_prompt(
         "- `solo_scene`: ONLY when there is zero physical interaction with the protagonist and no companion sharing the frame. "
         "Use a cinematic third-person narrative angle (no selfie, no phone camera).\n"
         "- Set `includes_protagonist` to `true` ONLY when `framing_mode` is `two_person` and the protagonist's body/face/profile appears in frame; "
-        "always `false` for `solo_scene`, `pov_hands`, or NPC-companion-only scenes.\n\n"
+        "always `false` for `solo_scene`, `pov_hands`, or NPC-companion-only scenes.\n"
+        "- STRICT OUTFIT AUTHORITY: IGNORE any default clothing mentioned in `<Role_Profile>`. Every character's clothing "
+        "MUST strictly follow their 'today's outfit' section and English `visual_tags` (preserving key colors, materials, "
+        "and silhouette prominently near the front of each character description, unless the reply explicitly describes changing clothes).\n\n"
         "Output ONLY one compact JSON object without markdown fences or extra text:\n"
         '{"framing_mode": "pov_hands|two_person|solo_scene", "includes_protagonist": false, "prompt": "80-160 word vivid English scene description", "char_captions": []}'
     )
@@ -1525,6 +1800,682 @@ def _normalize_char_captions(
         )
 
     return normalized
+
+
+# ---------------------------------------------------------------------------
+# 3b. Deterministic Outfit Tag Enforcement & Default-Clothing Negative Exclusion
+# ---------------------------------------------------------------------------
+
+
+def _has_explicit_non_default_outfit(outfit: dict[str, Any] | None) -> bool:
+    """Return True when ``outfit`` describes an explicit non-accessory outfit."""
+    if not isinstance(outfit, dict):
+        return False
+    category = str(outfit.get("category") or "").strip().lower()
+    if category == "accessory":
+        return False
+    for key in ("visual_tags", "description", "outfit_description", "name", "outfit_name"):
+        val = outfit.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+
+async def _resolve_primary_outfit_with_item(
+    db: Database,
+    char_id: str,
+    *,
+    preloaded_outfit: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Load character's ``current_outfit`` and hydrate latest metadata from its linked ``wardrobe_item``."""
+    outfit: dict[str, Any] | None = dict(preloaded_outfit) if isinstance(preloaded_outfit, dict) else None
+    if outfit is None and char_id:
+        try:
+            loaded = await wardrobe_store.get_current_outfit(db, char_id)
+            if isinstance(loaded, dict):
+                outfit = dict(loaded)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Chat image outfit lookup failed for char=%s: %s", char_id, exc)
+            return None, None
+
+    if not outfit:
+        return None, None
+
+    wardrobe_item: dict[str, Any] | None = None
+    wardrobe_item_id = str(outfit.get("wardrobe_item_id") or "").strip()
+    if wardrobe_item_id and char_id:
+        try:
+            item = await wardrobe_store.get_wardrobe_item(db, wardrobe_item_id, character_id=char_id)
+            if isinstance(item, dict):
+                wardrobe_item = dict(item)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Chat image wardrobe_item lookup failed for char=%s item_id=%s: %s",
+                char_id,
+                wardrobe_item_id,
+                exc,
+            )
+
+    if wardrobe_item is not None:
+        outfit_aid = str(outfit.get("image_asset_id") or "").strip()
+        outfit_style = str(outfit.get("image_style") or "").strip()
+        item_aid = str(wardrobe_item.get("image_asset_id") or "").strip()
+        item_style = str(wardrobe_item.get("image_style") or "").strip()
+        item_cat = str(wardrobe_item.get("category") or "").strip()
+        item_vtags = str(wardrobe_item.get("visual_tags") or "").strip()
+
+        if item_aid and (not outfit_aid or (item_style == "character_tryon" and outfit_style != "character_tryon")):
+            outfit["image_asset_id"] = item_aid
+            outfit_aid = item_aid
+        if item_style and (not outfit_style or outfit_aid == item_aid):
+            outfit["image_style"] = item_style
+        if item_cat:
+            outfit["category"] = item_cat
+        if item_vtags and not str(outfit.get("visual_tags") or "").strip():
+            outfit["visual_tags"] = item_vtags
+
+    return outfit, wardrobe_item
+
+
+def _detect_garment_families(canonical_text: str) -> set[str]:
+    """Return matching garment family IDs from ``_GARMENT_FAMILY_PATTERNS`` for a canonical lowercase string."""
+    text = (canonical_text or "").strip().lower()
+    if not text:
+        return set()
+    matched: set[str] = set()
+    for fam, pat in _GARMENT_FAMILY_PATTERNS.items():
+        if pat.search(text):
+            matched.add(fam)
+    return matched
+
+
+def _extract_outfit_garment_families_and_keys(
+    outfit: dict[str, Any] | None,
+) -> tuple[set[str], set[str]]:
+    """Collect active garment families and canonical keys from an outfit's English tags and Chinese description."""
+    if not isinstance(outfit, dict):
+        return set(), set()
+
+    families: set[str] = set()
+    keys: set[str] = set()
+
+    vtags = str(outfit.get("visual_tags") or "").strip()
+    if vtags:
+        for tok in _split_top_level_tags(normalize_prompt(vtags)):
+            key = _canonical_tag_key(tok)
+            if not key:
+                continue
+            keys.add(key)
+            families.update(_detect_garment_families(key))
+
+    text_blobs = " ".join(
+        str(outfit.get(k) or "").strip()
+        for k in ("name", "outfit_name", "description", "outfit_description")
+        if str(outfit.get(k) or "").strip()
+    )
+    if text_blobs:
+        for match in _EN_PERSONA_GARMENT_PHRASE_RE.finditer(text_blobs):
+            phrase = _canonical_tag_key(match.group(0))
+            if phrase:
+                keys.add(phrase)
+                families.update(_detect_garment_families(phrase))
+        for pat, en_tag, fam in _ZH_GARMENT_EXTRACTION_PATTERNS:
+            if pat.search(text_blobs):
+                keys.add(en_tag)
+                families.add(fam)
+                families.update(_detect_garment_families(en_tag))
+
+    return families, keys
+
+
+def _extract_default_outfit_negative_tags(
+    primary_char: dict[str, Any],
+    current_outfit: dict[str, Any] | None,
+    *,
+    max_tags: int = 8,
+) -> list[str]:
+    """Extract default portrait clothing tags from ``appearance_tags`` and ``persona_text`` to suppress
+    in Case B (non-tryon fallback), strictly excluding anything overlapping with ``current_outfit``."""
+    if not isinstance(primary_char, dict) or not _has_explicit_non_default_outfit(current_outfit):
+        return []
+
+    current_families, current_keys = _extract_outfit_garment_families_and_keys(current_outfit)
+    candidates: list[str] = []
+    seen_candidates: set[str] = set()
+    covered_zh_families: set[str] = set()
+
+    def _queue_candidate(raw_tag: str, *, from_zh: bool = False, zh_family: str = "") -> None:
+        key = _canonical_tag_key(raw_tag)
+        if not key or not key.isascii() or len(key) > 48:
+            return
+        if _NON_GARMENT_TRAIT_RE.search(key) and not _detect_garment_families(key):
+            return
+        cand_families = _detect_garment_families(key)
+        if not cand_families:
+            return
+        if key in seen_candidates or any(key in existing for existing in candidates):
+            return
+        if from_zh and zh_family and zh_family in covered_zh_families and " " not in key:
+            return
+        seen_candidates.add(key)
+        candidates.append(key)
+        covered_zh_families.update(cand_families)
+        if zh_family:
+            covered_zh_families.add(zh_family)
+
+    # 1. English garment tags in character.appearance_tags
+    raw_app = str(primary_char.get("appearance_tags") or "").strip()
+    if raw_app:
+        for tok in _split_top_level_tags(normalize_prompt(raw_app)):
+            key = _canonical_tag_key(tok)
+            if key and _detect_garment_families(key):
+                _queue_candidate(key)
+
+    # 2. English garment phrases & Chinese garment cues in character.persona_text
+    raw_persona = str(primary_char.get("persona_text") or "").strip()
+    if raw_persona:
+        for match in _EN_PERSONA_GARMENT_PHRASE_RE.finditer(raw_persona):
+            phrase = _canonical_tag_key(match.group(0))
+            if phrase and _detect_garment_families(phrase):
+                _queue_candidate(phrase)
+        for pat, en_tag, fam in _ZH_GARMENT_EXTRACTION_PATTERNS:
+            if pat.search(raw_persona):
+                _queue_candidate(en_tag, from_zh=True, zh_family=fam)
+
+    # 3. Filter out any candidate that conflicts/overlaps with what the character is currently wearing.
+    # Require garment-family roots on current_keys before substring matching so standalone color
+    # modifiers (e.g. 'black' in 'black, hoodie, trousers') never wipe 'black gothic lolita dress'.
+    current_garment_keys = {ck for ck in current_keys if _detect_garment_families(ck)}
+    result: list[str] = []
+    for cand in candidates:
+        if cand in current_garment_keys or any(
+            cand in ck or ck in cand for ck in current_garment_keys
+        ):
+            continue
+        cand_families = _detect_garment_families(cand)
+        if cand_families & current_families:
+            continue
+        result.append(cand)
+        if len(result) >= max_tags:
+            break
+
+    return result
+
+
+def _append_negative_prompt_tags(
+    base_negative: str,
+    extra_tags: list[str],
+    *,
+    max_chars: int = 7900,
+) -> str:
+    """Safely append deduplicated comma-separated exclusion tags onto ``base_negative``."""
+    clean_extra = [normalize_prompt(t) for t in (extra_tags or []) if isinstance(t, str) and t.strip()]
+    clean_extra = [t for t in clean_extra if t]
+    if not clean_extra:
+        return base_negative
+
+    base_clean = (base_negative or "").strip().rstrip(",").strip()
+    existing_keys = (
+        _collect_canonical_tag_keys(_split_top_level_tags(normalize_prompt(base_clean)))
+        if base_clean
+        else set()
+    )
+    appended: list[str] = []
+    current_len = len(base_clean)
+    for tag in clean_extra:
+        key = _canonical_tag_key(tag)
+        if not key or key in existing_keys:
+            continue
+        addition = f", {tag}" if (base_clean or appended) else tag
+        if current_len + len(addition) > max_chars:
+            logger.warning(
+                "Skipped appending negative outfit tag %r: would exceed %d-char negative_prompt ceiling",
+                tag,
+                max_chars,
+            )
+            break
+        existing_keys.add(key)
+        appended.append(tag)
+        current_len += len(addition)
+
+    if not appended:
+        return base_negative
+    if not base_clean:
+        return ", ".join(appended)
+    return f"{base_clean}, {', '.join(appended)}"
+
+
+def _parse_clean_outfit_visual_tags(outfit_visual_tags: str) -> list[str]:
+    """Parse and deduplicate clean ASCII English Danbooru tags from ``outfit_visual_tags``."""
+    raw = str(outfit_visual_tags or "").strip()
+    if not raw:
+        return []
+    cleaned = _sanitize_nai_tags(
+        raw,
+        mode="selfie",
+        framing_mode="selfie",
+        ensure_pov_tags=False,
+    )
+    if not cleaned:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in _split_top_level_tags(cleaned):
+        if not tok.isascii() or not _ASCII_LETTER_RE.search(tok):
+            continue
+        key = _canonical_tag_key(tok)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(tok)
+    return out
+
+
+def _should_skip_footwear_legwear(
+    framing_mode: str,
+    prompt_keys: set[str],
+    extra_keys: set[str] | None = None,
+) -> bool:
+    """Return True when framing is selfie/upper-body/close-up and footwear/legwear should be skipped."""
+    norm_framing = re.sub(r"[\s-]+", "_", str(framing_mode or "").strip().lower())
+    if norm_framing in _UPPER_ONLY_FRAMING_MODES:
+        return True
+    all_keys = set(prompt_keys)
+    if extra_keys:
+        all_keys.update(extra_keys)
+    if "full body" in all_keys:
+        return False
+    if norm_framing == "pov_hands":
+        return True
+    return bool(all_keys & _PROMPT_UPPER_CROP_TAG_KEYS)
+
+
+def _compute_conflict_garment_families(outfit_tags: list[str]) -> tuple[set[str], set[str]]:
+    """Compute active and mutually-exclusive garment families for ``outfit_tags``."""
+    active_families: set[str] = set()
+    for tok in outfit_tags:
+        active_families.update(_detect_garment_families(_canonical_tag_key(tok)))
+
+    conflict_families: set[str] = set()
+    for fam in active_families:
+        conflict_families.update(_GARMENT_CONFLICT_FAMILIES.get(fam, frozenset()))
+
+    # Complete top + skirt combo (e.g. cardigan/blouse + pleated skirt) also conflicts with one-piece dress/hoodie
+    if "skirt" in active_families and (active_families & _UPPER_GARMENT_FAMILIES):
+        conflict_families.add("dress")
+        conflict_families.add("hoodie")
+
+    # Never mark any family actually worn in the current outfit as conflicting (preserves valid layering!)
+    conflict_families -= active_families
+    return active_families, conflict_families
+
+
+def _filter_conflicting_outfit_token(
+    token: str,
+    conflict_families: set[str],
+    protected_keys: set[str],
+    stripped_out: list[str],
+    *,
+    _depth: int = 0,
+) -> str:
+    """Recursively strip stale cross-category garment tags while preserving NAI weight wrappers."""
+    cleaned = (token or "").strip()
+    if not cleaned or not conflict_families:
+        return cleaned
+
+    if _depth < _MAX_TAG_FILTER_DEPTH:
+        dc_match = _WEIGHT_DOUBLE_COLON_RE.fullmatch(cleaned)
+        if dc_match:
+            weight_prefix, inner = dc_match.group(1), dc_match.group(2)
+            inner_parts = _split_top_level_tags(inner.strip())
+            kept_parts = [
+                fp
+                for part in inner_parts
+                if (
+                    fp := _filter_conflicting_outfit_token(
+                        part,
+                        conflict_families,
+                        protected_keys,
+                        stripped_out,
+                        _depth=_depth + 1,
+                    )
+                )
+            ]
+            if not kept_parts:
+                return ""
+            return f"{weight_prefix}::{', '.join(kept_parts)}::"
+
+        if _has_enclosing_bracket_pair(cleaned):
+            open_ch, close_ch = cleaned[0], cleaned[-1]
+            inner = cleaned[1:-1].strip()
+            weight_suffix = ""
+            if open_ch == "(":
+                w_match = _TRAILING_COLON_WEIGHT_RE.search(inner)
+                if w_match:
+                    weight_suffix = w_match.group(0).strip()
+                    inner = inner[: w_match.start()].strip()
+            inner_parts = _split_top_level_tags(inner)
+            if len(inner_parts) > 1 or (len(inner_parts) == 1 and inner_parts[0] != cleaned):
+                kept_parts = [
+                    fp
+                    for part in inner_parts
+                    if (
+                        fp := _filter_conflicting_outfit_token(
+                            part,
+                            conflict_families,
+                            protected_keys,
+                            stripped_out,
+                            _depth=_depth + 1,
+                        )
+                    )
+                ]
+                if not kept_parts:
+                    return ""
+                return f"{open_ch}{', '.join(kept_parts)}{weight_suffix}{close_ch}"
+
+    key = _canonical_tag_key(cleaned)
+    if not key or key in protected_keys:
+        return cleaned
+    if _NON_GARMENT_TRAIT_RE.search(key) and not _detect_garment_families(key):
+        return cleaned
+    tok_families = _detect_garment_families(key)
+    if tok_families and (tok_families & conflict_families):
+        stripped_out.append(cleaned)
+        return ""
+    return cleaned
+
+
+def _significant_tag_words(canonical_key: str) -> list[str]:
+    words = re.findall(r"[a-z0-9]+", canonical_key.lower())
+    return [w for w in words if w not in _TAG_STOPWORDS]
+
+
+def _is_outfit_tag_covered(outfit_tag: str, existing_keys: set[str]) -> bool:
+    """Return True if ``outfit_tag`` (including key color/material modifiers) is covered by ``existing_keys``."""
+    okey = _canonical_tag_key(outfit_tag)
+    if not okey:
+        return True
+    if okey in existing_keys:
+        return True
+    if any(okey in ek for ek in existing_keys):
+        return True
+
+    target_words = _significant_tag_words(okey)
+    if not target_words:
+        return True
+
+    for ek in existing_keys:
+        ek_words = _significant_tag_words(ek)
+        if not ek_words:
+            continue
+        if all(
+            any(
+                ew == tw or (len(tw) >= 4 and len(ew) >= 4 and (ew.startswith(tw) or tw.startswith(ew)))
+                for ew in ek_words
+            )
+            for tw in target_words
+        ):
+            return True
+    return False
+
+
+def _find_outfit_insertion_index(tokens: list[str]) -> int:
+    """Find front-loaded character-description insertion index right after subject/framing/physical headers."""
+    max_scan = min(len(tokens), 8)
+    idx = 0
+    while idx < max_scan:
+        key = _canonical_tag_key(tokens[idx])
+        if not key:
+            idx += 1
+            continue
+        if key in _LEADING_HEADER_TAG_KEYS:
+            idx += 1
+            continue
+        if _LEADING_PHYSICAL_TRAIT_RE.search(key) and not _detect_garment_families(key):
+            idx += 1
+            continue
+        break
+    return idx
+
+
+def _enforce_outfit_visual_tags(
+    prompt_text: str,
+    outfit_visual_tags: str,
+    framing_mode: str = "solo_scene",
+    *,
+    _extra_framing_keys: set[str] | None = None,
+) -> str:
+    """Deterministic post-LLM outfit guard (pure Python, zero extra LLM calls):
+
+    1. Strips unmistakably conflicting cross-category stale garment tags (e.g. ``hoodie``/``jeans``
+       when wearing a ``dress``/``maid``/``lolita``, or ``gothic lolita``/``evening gown`` when
+       wearing a ``hoodie``/``sweater``/``jeans``) while preserving valid layering and accessories.
+    2. Filters out footwear/legwear tags in ``selfie`` / ``upper_body`` / ``close-up`` shots so
+       forced ``boots``/``shoes`` never break close-up framing.
+    3. When the LLM omits >50% of applicable outfit tags OR drops any core primary garment tag,
+       deterministically prepends the missing outfit tags near the front of the character description.
+    """
+    norm_prompt = normalize_prompt(str(prompt_text or ""))
+    if not norm_prompt:
+        return ""
+
+    outfit_tags = _parse_clean_outfit_visual_tags(outfit_visual_tags)
+    if not outfit_tags:
+        return norm_prompt
+
+    prompt_tokens = _split_top_level_tags(norm_prompt)
+    if not prompt_tokens:
+        return norm_prompt
+
+    protected_keys = {_canonical_tag_key(t) for t in outfit_tags if _canonical_tag_key(t)}
+    _active_families, conflict_families = _compute_conflict_garment_families(outfit_tags)
+
+    stripped_conflicts: list[str] = []
+    cleaned_tokens: list[str] = []
+    for tok in prompt_tokens:
+        filtered = _filter_conflicting_outfit_token(
+            tok,
+            conflict_families,
+            protected_keys,
+            stripped_conflicts,
+        )
+        if filtered:
+            cleaned_tokens.append(filtered)
+
+    if stripped_conflicts:
+        logger.info(
+            "Stripped %d conflicting stale garment tag(s) from prompt (framing=%s): %s",
+            len(stripped_conflicts),
+            framing_mode,
+            stripped_conflicts,
+        )
+
+    existing_keys = _collect_canonical_tag_keys(cleaned_tokens)
+    skip_footwear = _should_skip_footwear_legwear(framing_mode, existing_keys, _extra_framing_keys)
+
+    applicable_tags: list[str] = []
+    skipped_footwear_tags: list[str] = []
+    for tag in outfit_tags:
+        key = _canonical_tag_key(tag)
+        if skip_footwear and _FOOTWEAR_LEGWEAR_TAG_RE.search(key):
+            skipped_footwear_tags.append(tag)
+            continue
+        applicable_tags.append(tag)
+
+    if skipped_footwear_tags:
+        logger.debug(
+            "Skipped %d footwear/legwear outfit tag(s) for framing=%s: %s",
+            len(skipped_footwear_tags),
+            framing_mode,
+            skipped_footwear_tags,
+        )
+
+    if not applicable_tags:
+        return normalize_prompt(", ".join(cleaned_tokens))
+
+    missing_tags = [t for t in applicable_tags if not _is_outfit_tag_covered(t, existing_keys)]
+    missing_primary = [
+        t for t in missing_tags if bool(_detect_garment_families(_canonical_tag_key(t)))
+    ]
+
+    if missing_tags and (len(missing_tags) > (len(applicable_tags) / 2.0) or bool(missing_primary)):
+        insert_idx = _find_outfit_insertion_index(cleaned_tokens)
+        cleaned_tokens[insert_idx:insert_idx] = missing_tags
+        logger.info(
+            "Reinforced %d missing outfit visual_tags at index=%d (framing=%s missing_primary=%d): %s",
+            len(missing_tags),
+            insert_idx,
+            framing_mode,
+            len(missing_primary),
+            missing_tags,
+        )
+
+    return normalize_prompt(", ".join(cleaned_tokens))
+
+
+def _extract_distinct_appearance_traits(appearance_tags: str) -> set[str]:
+    """Extract canonical distinct appearance traits (hair/eyes/ears/glasses) from ``appearance_tags``."""
+    if not (appearance_tags or "").strip():
+        return set()
+    traits: set[str] = set()
+    for token in _split_top_level_tags(normalize_prompt(appearance_tags)):
+        key = _canonical_tag_key(token)
+        if key and _DISTINCT_TRAIT_TAG_RE.search(key):
+            traits.add(key)
+    return traits
+
+
+def _find_primary_char_caption_index(
+    char_captions: list[dict[str, Any]],
+    primary_appearance_tags: str,
+) -> int:
+    """Identify which ``char_captions`` slot belongs to the primary character (defaults to 0)."""
+    if len(char_captions) <= 1 or not (primary_appearance_tags or "").strip():
+        return 0
+    primary_traits = _extract_distinct_appearance_traits(primary_appearance_tags)
+    if not primary_traits:
+        return 0
+
+    best_idx = 0
+    best_score = -1
+    for idx, slot in enumerate(char_captions):
+        cap_keys = _collect_canonical_tag_keys(
+            _split_top_level_tags(normalize_prompt(str(slot.get("char_caption") or "")))
+        )
+        score = sum(1 for tr in primary_traits if tr in cap_keys or any(tr in ck for ck in cap_keys))
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx if best_score > 0 else 0
+
+
+def _match_companion_for_caption_slot(
+    slot_caption: str,
+    companion_chars: list[dict[str, Any]],
+    *,
+    target_text: str,
+    recent_messages: list[dict[str, Any]] | None,
+    allow_single_fallback: bool = True,
+) -> dict[str, Any] | None:
+    """Match a non-primary ``char_captions`` slot to its corresponding same-room companion.
+
+    Matches by distinct appearance traits in ``slot_caption`` first (breaking ties via recent
+    dialogue mention), then by unambiguous dialogue mention (same logic as
+    ``_synthesize_fallback_char_captions``). In multi-companion rooms, returns ``None`` rather
+    than guessing ``companion_chars[0]`` so outfits are never misassigned across companions.
+    """
+    if not companion_chars:
+        return None
+
+    combined_dialogue = f"{target_text or ''} " + " ".join(
+        str(_as_dict(m).get("content") or "") for m in list(recent_messages or [])[-3:]
+    )
+    mentioned_ids = _find_mentioned_char_ids(combined_dialogue, companion_chars)
+    mentioned_set = set(mentioned_ids)
+
+    cap_keys = _collect_canonical_tag_keys(
+        _split_top_level_tags(normalize_prompt(str(slot_caption or "")))
+    )
+    if cap_keys:
+        best_score = 0
+        top_matches: list[dict[str, Any]] = []
+        for comp in companion_chars:
+            comp_traits = _extract_distinct_appearance_traits(str(comp.get("appearance_tags") or ""))
+            if not comp_traits:
+                continue
+            score = sum(
+                1 for tr in comp_traits if tr in cap_keys or any(tr in ck for ck in cap_keys)
+            )
+            if score > best_score:
+                best_score = score
+                top_matches = [comp]
+            elif score > 0 and score == best_score:
+                top_matches.append(comp)
+        if len(top_matches) == 1:
+            return top_matches[0]
+        if len(top_matches) > 1:
+            mentioned_top = [
+                c for c in top_matches if str(c.get("id") or "").strip() in mentioned_set
+            ]
+            if len(mentioned_top) == 1:
+                return mentioned_top[0]
+            logger.info(
+                "Skipped companion char_captions outfit reinforcement: ambiguous appearance tie (%d companions)",
+                len(top_matches),
+            )
+            return None
+
+    if len(mentioned_ids) == 1:
+        return next(
+            (c for c in companion_chars if str(c.get("id") or "").strip() == mentioned_ids[0]),
+            None,
+        )
+
+    if allow_single_fallback and len(companion_chars) == 1:
+        return companion_chars[0]
+
+    logger.info(
+        "Skipped companion char_captions outfit reinforcement in multi-companion room "
+        "(companions=%d, mentioned=%s): no unambiguous companion match for slot",
+        len(companion_chars),
+        mentioned_ids,
+    )
+    return None
+
+
+def _enforce_outfit_visual_tags_on_char_captions(
+    char_captions: list[dict[str, Any]],
+    *,
+    primary_outfit_visual_tags: str,
+    framing_mode: str = "two_person",
+    base_prompt_text: str = "",
+    primary_slot_index: int = 0,
+    companion_slot_visual_tags: dict[int, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Apply deterministic outfit tag reinforcement directly onto character-specific ``v4_prompt.char_captions`` slots."""
+    if not char_captions:
+        return []
+
+    base_keys = _collect_canonical_tag_keys(
+        _split_top_level_tags(normalize_prompt(str(base_prompt_text or "")))
+    )
+    extra_map = dict(companion_slot_visual_tags or {})
+    if 0 <= primary_slot_index < len(char_captions) and (primary_outfit_visual_tags or "").strip():
+        extra_map[primary_slot_index] = primary_outfit_visual_tags
+
+    updated: list[dict[str, Any]] = []
+    for idx, slot in enumerate(char_captions):
+        slot_copy = dict(slot)
+        vtags = extra_map.get(idx, "")
+        if vtags and str(slot_copy.get("char_caption") or "").strip():
+            slot_copy["char_caption"] = _enforce_outfit_visual_tags(
+                str(slot_copy["char_caption"]),
+                vtags,
+                framing_mode,
+                _extra_framing_keys=base_keys,
+            )
+        updated.append(slot_copy)
+    return updated
 
 
 def _infer_framing_mode_from_text(
@@ -1967,6 +2918,55 @@ def _parse_scene_prompt_response(
                     )
                 char_captions = []
 
+    if is_tag_backend:
+        primary_outfit_vtags = (
+            str((primary_outfit or {}).get("visual_tags") or "").strip()
+            if _has_explicit_non_default_outfit(primary_outfit)
+            else ""
+        )
+        if framing_mode == "two_person" and char_captions:
+            primary_slot_idx = _find_primary_char_caption_index(char_captions, primary_appearance_tags)
+            companion_slot_vtags: dict[int, str] = {}
+            if not includes_protagonist and companion_chars and len(char_captions) >= 2:
+                allow_single = len(companion_chars) == 1
+                remaining_companions = list(companion_chars)
+                for comp_slot_idx, slot in enumerate(char_captions):
+                    if comp_slot_idx == primary_slot_idx or not remaining_companions:
+                        continue
+                    matched_comp = _match_companion_for_caption_slot(
+                        str(slot.get("char_caption") or ""),
+                        remaining_companions,
+                        target_text=target_text,
+                        recent_messages=recent_messages,
+                        allow_single_fallback=allow_single,
+                    )
+                    if matched_comp is None:
+                        continue
+                    comp_id = str(matched_comp.get("id") or "").strip()
+                    remaining_companions = [
+                        c for c in remaining_companions if str(c.get("id") or "").strip() != comp_id
+                    ]
+                    comp_outfit = companion_outfits.get(comp_id)
+                    if _has_explicit_non_default_outfit(comp_outfit):
+                        comp_vtags = str((comp_outfit or {}).get("visual_tags") or "").strip()
+                        if comp_vtags:
+                            companion_slot_vtags[comp_slot_idx] = comp_vtags
+            if primary_outfit_vtags or companion_slot_vtags:
+                char_captions = _enforce_outfit_visual_tags_on_char_captions(
+                    char_captions,
+                    primary_outfit_visual_tags=primary_outfit_vtags,
+                    framing_mode=framing_mode,
+                    base_prompt_text=cleaned_prompt,
+                    primary_slot_index=primary_slot_idx,
+                    companion_slot_visual_tags=companion_slot_vtags,
+                )
+        elif primary_outfit_vtags:
+            cleaned_prompt = _enforce_outfit_visual_tags(
+                cleaned_prompt,
+                primary_outfit_vtags,
+                framing_mode,
+            )
+
     strength_override = (
         TWO_PERSON_CHAR_REF_STRENGTH_OVERRIDE if framing_mode == "two_person" else None
     )
@@ -2037,12 +3037,10 @@ async def compose_image_prompt_with_chat_main(
     if not primary_profile:
         primary_profile = str(primary.get("short_bio") or "").strip()
 
-    primary_outfit: dict[str, Any] | None = None
-    if primary_id:
-        try:
-            primary_outfit = await wardrobe_store.get_current_outfit(db, primary_id)
-        except Exception as exc:
-            logger.warning("Chat image prompt outfit lookup failed for %s: %s", primary_id, exc)
+    primary_outfit, _primary_wardrobe_item = await _resolve_primary_outfit_with_item(
+        db,
+        primary_id,
+    )
 
     norm_companions: list[dict[str, Any]] = []
     if normalized_mode == "scene" and companion_chars:
@@ -2239,6 +3237,14 @@ async def compose_image_prompt_with_chat_main(
             mode="selfie",
             framing_mode="selfie",
         )
+        if normalized_backend in ("sta1n", "nai_native") and _has_explicit_non_default_outfit(primary_outfit):
+            primary_outfit_vtags = str((primary_outfit or {}).get("visual_tags") or "").strip()
+            if primary_outfit_vtags:
+                cleaned_prompt = _enforce_outfit_visual_tags(
+                    cleaned_prompt,
+                    primary_outfit_vtags,
+                    "selfie",
+                )
         composed = ComposedImagePrompt(
             prompt=cleaned_prompt,
             framing_mode="selfie",
@@ -2593,6 +3599,263 @@ def _load_character_reference_images(
     return []
 
 
+def _load_wardrobe_tryon_image(
+    settings: Any,
+    asset_id: str,
+    *,
+    char_id: Any = None,
+) -> tuple[bytes, str] | None:
+    """Safely load a wardrobe try-on asset (``wa_*``) from ``wardrobe-assets`` on disk."""
+    clean_aid = str(asset_id or "").strip()
+    if not clean_aid:
+        return None
+    if not _SAFE_WARDROBE_ASSET_ID_RE.fullmatch(clean_aid):
+        logger.warning(
+            "Ignored invalid wardrobe try-on image_asset_id=%r for char=%s",
+            clean_aid,
+            char_id,
+        )
+        return None
+    if settings is None:
+        logger.warning(
+            "Unable to load wardrobe try-on asset %s for char=%s: settings unavailable",
+            clean_aid,
+            char_id,
+        )
+        return None
+
+    candidate_path: Path | None = None
+    if getattr(settings, "wardrobe_assets_dir", None) is not None:
+        try:
+            resolved = wardrobe_store.resolve_wardrobe_asset(settings, clean_aid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed resolving wardrobe try-on asset %s for char=%s: %s",
+                clean_aid,
+                char_id,
+                exc,
+            )
+            resolved = None
+        if resolved is not None:
+            candidate_path = resolved[0]
+    else:
+        data_dir = getattr(settings, "data_dir", None)
+        if data_dir is not None:
+            root = (Path(data_dir) / "wardrobe-assets").resolve()
+            if root.is_dir():
+                for ext in _CHAR_ASSET_EXTS:
+                    cand = (root / f"{clean_aid}.{ext}").resolve()
+                    if cand.parent == root and cand.is_file() and not cand.is_symlink():
+                        candidate_path = cand
+                        break
+
+    if candidate_path is None or not candidate_path.is_file() or candidate_path.is_symlink():
+        logger.warning(
+            "Wardrobe try-on asset file not found on disk: asset_id=%s char=%s",
+            clean_aid,
+            char_id,
+        )
+        return None
+
+    try:
+        raw = candidate_path.read_bytes()
+    except OSError as exc:
+        logger.warning(
+            "Failed reading wardrobe try-on asset %s for char=%s: %s",
+            clean_aid,
+            char_id,
+            exc,
+        )
+        return None
+
+    detected = detect_image_magic(raw)
+    if detected is None:
+        logger.warning(
+            "Invalid image magic in wardrobe try-on asset %s for char=%s",
+            candidate_path.name,
+            char_id,
+        )
+        return None
+
+    mime, _det_ext = detected
+    return raw, mime
+
+
+@dataclass(slots=True)
+class _PrimaryReferencePlan:
+    """Resolved primary character reference image(s), typed ReferenceImageSpec list, and Case B negative prompt."""
+
+    reference_images: list[tuple[bytes, str]] = field(default_factory=list)
+    reference_specs: list[ReferenceImageSpec] = field(default_factory=list)
+    used_tryon: bool = False
+    negative_prompt: str = ""
+    excluded_default_outfit_tags: list[str] = field(default_factory=list)
+
+
+def _resolve_nai_char_ref_defaults(raw_cfg: dict[str, Any]) -> tuple[float, float]:
+    """Read configured NAI ``char_reference_strength`` and ``char_reference_fidelity`` safely."""
+    nai_cfg = raw_cfg.get("nai_native") if isinstance(raw_cfg.get("nai_native"), dict) else {}
+
+    raw_strength = nai_cfg.get("char_reference_strength", NAI_CHAR_REF_DEFAULT_STRENGTH)
+    if isinstance(raw_strength, bool):
+        cfg_strength = NAI_CHAR_REF_DEFAULT_STRENGTH
+    else:
+        try:
+            cfg_strength = float(raw_strength)
+            if not math.isfinite(cfg_strength):
+                cfg_strength = NAI_CHAR_REF_DEFAULT_STRENGTH
+        except (TypeError, ValueError):
+            cfg_strength = NAI_CHAR_REF_DEFAULT_STRENGTH
+
+    raw_fidelity = nai_cfg.get("char_reference_fidelity", NAI_CHAR_REF_DEFAULT_FIDELITY)
+    if isinstance(raw_fidelity, bool):
+        cfg_fidelity = NAI_CHAR_REF_DEFAULT_FIDELITY
+    else:
+        try:
+            cfg_fidelity = float(raw_fidelity)
+            if not math.isfinite(cfg_fidelity):
+                cfg_fidelity = NAI_CHAR_REF_DEFAULT_FIDELITY
+        except (TypeError, ValueError):
+            cfg_fidelity = NAI_CHAR_REF_DEFAULT_FIDELITY
+
+    return cfg_strength, cfg_fidelity
+
+
+def _build_primary_reference_plan(
+    *,
+    settings: Any,
+    primary_char: dict[str, Any],
+    primary_outfit: dict[str, Any] | None,
+    raw_cfg: dict[str, Any],
+    effective_mode: str,
+    framing_mode: str,
+) -> _PrimaryReferencePlan:
+    """Resolve Case A (try-on single-image replacement) vs Case B (default portrait + outfit-change guard).
+
+    - Case A: ``image_style == "character_tryon"`` and ``category != "accessory"`` and asset exists on disk ->
+      uses try-on full-body reference directly with ``role="character_mainoutfit"``, ``source_tag="outfit_tryon"``,
+      ``strength = 0.60`` in ``two_person`` or clamped ``[0.75, 0.90]`` in solo/selfie/pov_hands, and NO
+      default-clothing negative prompt exclusion.
+    - Case B: falls back to character's default portrait (``role="character"``, ``source_tag="character_default"``);
+      when wearing an explicit non-default outfit, softens V4.5 ``fidelity = min(cfg_fidelity, 0.60)``, softens
+      solo ``strength = min(cfg_strength, 0.82)``, and appends non-overlapping default-outfit exclusion tags to
+      ``negative_prompt``.
+    """
+    is_two_person = effective_mode == "scene" and framing_mode == "two_person"
+    cfg_strength, cfg_fidelity = _resolve_nai_char_ref_defaults(raw_cfg)
+    char_id = primary_char.get("id")
+
+    outfit_asset_id = str((primary_outfit or {}).get("image_asset_id") or "").strip()
+    outfit_style = str((primary_outfit or {}).get("image_style") or "").strip()
+    outfit_category = str((primary_outfit or {}).get("category") or "").strip().lower()
+
+    # Case A: Full-body try-on reference image replaces default character portrait
+    if outfit_style == "character_tryon" and outfit_category != "accessory" and outfit_asset_id:
+        tryon_loaded = _load_wardrobe_tryon_image(settings, outfit_asset_id, char_id=char_id)
+        if tryon_loaded is not None:
+            tryon_bytes, tryon_mime = tryon_loaded
+            if is_two_person:
+                tryon_strength = TWO_PERSON_CHAR_REF_STRENGTH_OVERRIDE
+            else:
+                tryon_strength = round(
+                    min(
+                        max(cfg_strength, TRYON_SINGLE_CHAR_REF_STRENGTH_MIN),
+                        TRYON_SINGLE_CHAR_REF_STRENGTH_MAX,
+                    ),
+                    3,
+                )
+            spec = ReferenceImageSpec(
+                image_bytes=tryon_bytes,
+                role="character_mainoutfit",
+                strength=tryon_strength,
+                fidelity=None,
+                source_tag="outfit_tryon",
+                mime=tryon_mime,
+            )
+            logger.info(
+                "Using wardrobe try-on reference image for chat image (char=%s asset_id=%s mode=%s "
+                "framing=%s role=character_mainoutfit strength=%s)",
+                char_id,
+                outfit_asset_id,
+                effective_mode,
+                framing_mode,
+                tryon_strength,
+            )
+            return _PrimaryReferencePlan(
+                reference_images=[(tryon_bytes, tryon_mime)],
+                reference_specs=[spec],
+                used_tryon=True,
+                negative_prompt="",
+                excluded_default_outfit_tags=[],
+            )
+        logger.warning(
+            "Wardrobe try-on asset %s unavailable on disk for char=%s; falling back to Case B default portrait",
+            outfit_asset_id,
+            char_id,
+        )
+
+    # Case B: Fallback to character default portrait + outfit-change-friendly params & default-outfit UC
+    default_refs = _load_character_reference_images(settings, primary_char)
+    has_explicit_outfit = _has_explicit_non_default_outfit(primary_outfit)
+    specs: list[ReferenceImageSpec] = []
+    for raw_bytes, mime in default_refs:
+        if has_explicit_outfit:
+            spec_strength: float | None = (
+                TWO_PERSON_CHAR_REF_STRENGTH_OVERRIDE
+                if is_two_person
+                else round(min(cfg_strength, NON_TRYON_OUTFIT_SINGLE_STRENGTH_MAX), 3)
+            )
+            spec_fidelity: float | None = round(min(cfg_fidelity, NON_TRYON_OUTFIT_V45_FIDELITY), 3)
+        else:
+            spec_strength = TWO_PERSON_CHAR_REF_STRENGTH_OVERRIDE if is_two_person else None
+            spec_fidelity = None
+        specs.append(
+            ReferenceImageSpec(
+                image_bytes=raw_bytes,
+                role="character",
+                strength=spec_strength,
+                fidelity=spec_fidelity,
+                source_tag="character_default",
+                mime=mime,
+            )
+        )
+
+    excluded_tags: list[str] = []
+    merged_negative = ""
+    if has_explicit_outfit:
+        excluded_tags = _extract_default_outfit_negative_tags(primary_char, primary_outfit)
+        if excluded_tags:
+            raw_base_neg = raw_cfg.get("negative_prompt")
+            base_neg = raw_base_neg if isinstance(raw_base_neg, str) else DEFAULT_NEGATIVE_PROMPT
+            merged_negative = _append_negative_prompt_tags(base_neg, excluded_tags)
+            logger.info(
+                "Case B outfit-change fallback active (char=%s mode=%s framing=%s has_default_ref=%s "
+                "excluded_default_outfit_tags=%s)",
+                char_id,
+                effective_mode,
+                framing_mode,
+                bool(default_refs),
+                excluded_tags,
+            )
+        elif default_refs:
+            logger.info(
+                "Case B outfit-change fallback active (char=%s mode=%s framing=%s strength=%s fidelity=%s)",
+                char_id,
+                effective_mode,
+                framing_mode,
+                specs[0].strength if specs else None,
+                specs[0].fidelity if specs else None,
+            )
+
+    return _PrimaryReferencePlan(
+        reference_images=default_refs,
+        reference_specs=specs,
+        used_tryon=False,
+        negative_prompt=merged_negative,
+        excluded_default_outfit_tags=excluded_tags,
+    )
+
+
 async def _load_same_room_companion_chars(
     db: Database,
     *,
@@ -2836,13 +4099,16 @@ def _build_image_gen_request(
     prompt: str,
     kind: str,
     reference_images: list[tuple[bytes, str]],
+    reference_specs: list[ReferenceImageSpec] | None = None,
+    negative_prompt: str = "",
     framing_mode: str | None = None,
     char_captions: list[dict[str, Any]] | None = None,
     char_reference_strength_override: float | None = None,
     includes_protagonist: bool = False,
     user_reference_included: bool = False,
 ) -> ImageGenRequest:
-    """Construct ``ImageGenRequest`` with optional scene framing, NAI ``char_captions``, and strength override."""
+    """Construct ``ImageGenRequest`` with optional scene framing, typed ``reference_specs``,
+    customized ``negative_prompt``, NAI ``char_captions``, and strength override."""
     extra: dict[str, Any] = {}
     if framing_mode in _SCENE_FRAMING_MODE_SET:
         extra["scene_framing_mode"] = framing_mode
@@ -2854,6 +4120,10 @@ def _build_image_gen_request(
         "extra": extra,
     }
     req_field_names = {f.name for f in dataclass_fields(ImageGenRequest)}
+    if "negative_prompt" in req_field_names and isinstance(negative_prompt, str) and negative_prompt.strip():
+        req_kwargs["negative_prompt"] = negative_prompt
+    if "reference_specs" in req_field_names and reference_specs:
+        req_kwargs["reference_specs"] = list(reference_specs)
     if "char_captions" in req_field_names and char_captions:
         req_kwargs["char_captions"] = list(char_captions)
     if (
@@ -2866,6 +4136,23 @@ def _build_image_gen_request(
     if "user_reference_included" in req_field_names:
         req_kwargs["user_reference_included"] = bool(user_reference_included)
     return ImageGenRequest(**req_kwargs)
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    """Check whether callable ``fn`` accepts keyword argument ``name`` (or ``**kwargs``)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 async def generate_image_for_message(
@@ -3098,7 +4385,16 @@ async def generate_image_for_message(
         effective_settings = getattr(image_gen_service, "settings", None) or getattr(
             timeline_service, "settings", None
         )
-        primary_ref_images = _load_character_reference_images(effective_settings, primary_char)
+        primary_outfit, _primary_wardrobe_item = await _resolve_primary_outfit_with_item(db, char_id)
+        effective_framing_mode = composed.framing_mode if effective_mode == "scene" else "selfie"
+        primary_ref_plan = _build_primary_reference_plan(
+            settings=effective_settings,
+            primary_char=primary_char,
+            primary_outfit=primary_outfit,
+            raw_cfg=raw_cfg,
+            effective_mode=effective_mode,
+            framing_mode=effective_framing_mode,
+        )
         ref_images, user_ref_appended = await _apply_user_reference_gate(
             db,
             settings=effective_settings,
@@ -3106,18 +4402,34 @@ async def generate_image_for_message(
             backend_type=backend_type,
             effective_mode=effective_mode,
             composed=composed,
-            primary_ref_images=primary_ref_images,
+            primary_ref_images=primary_ref_plan.reference_images,
             message_id=int(message_id),
         )
+        ref_specs: list[ReferenceImageSpec] = list(primary_ref_plan.reference_specs)
+        if user_ref_appended and len(ref_images) > len(primary_ref_plan.reference_images):
+            user_bytes, user_mime = ref_images[-1]
+            ref_specs.append(
+                ReferenceImageSpec(
+                    image_bytes=user_bytes,
+                    role="character",
+                    strength=TWO_PERSON_CHAR_REF_STRENGTH_OVERRIDE,
+                    fidelity=None,
+                    source_tag="user_persona",
+                    mime=user_mime,
+                )
+            )
 
         scene_framing_mode = composed.framing_mode if effective_mode == "scene" else None
         effective_includes_protagonist = bool(
             effective_mode == "scene" and composed.includes_protagonist
         )
+        custom_negative_prompt = primary_ref_plan.negative_prompt
         img_req = _build_image_gen_request(
             prompt=prompt_text,
             kind=image_kind,
             reference_images=ref_images,
+            reference_specs=ref_specs or None,
+            negative_prompt=custom_negative_prompt,
             framing_mode=scene_framing_mode,
             char_captions=composed.char_captions,
             char_reference_strength_override=composed.char_reference_strength_override,
@@ -3125,14 +4437,21 @@ async def generate_image_for_message(
             user_reference_included=user_ref_appended,
         )
 
-        gen_result = await image_gen_service.generate_image(
-            prompt=img_req,
-            character_id=char_id,
-            message_id=int(message_id),
-            kind=image_kind,
-            reference_images=ref_images,
-            pinned=False,
-        )
+        gen_call_kwargs: dict[str, Any] = {
+            "prompt": img_req,
+            "character_id": char_id,
+            "message_id": int(message_id),
+            "kind": image_kind,
+            "reference_images": ref_images,
+            "pinned": False,
+        }
+        gen_fn = image_gen_service.generate_image
+        if ref_specs and _supports_kwarg(gen_fn, "reference_specs"):
+            gen_call_kwargs["reference_specs"] = ref_specs
+        if custom_negative_prompt and _supports_kwarg(gen_fn, "negative_prompt"):
+            gen_call_kwargs["negative_prompt"] = custom_negative_prompt
+
+        gen_result = await gen_fn(**gen_call_kwargs)
         images = gen_result.get("images") if isinstance(gen_result, dict) else None
         if not isinstance(images, list) or not images or not isinstance(images[0], dict):
             raise AppError(
@@ -3194,6 +4513,22 @@ async def generate_image_for_message(
         effective_user_ref_included = (
             bool(raw_user_ref_included) if isinstance(raw_user_ref_included, bool) else False
         )
+        raw_char_ref_roles = gen_result.get("char_ref_roles")
+        char_ref_roles: list[str] = (
+            [str(r) for r in raw_char_ref_roles if isinstance(r, str) and r.strip()]
+            if isinstance(raw_char_ref_roles, list)
+            else []
+        )
+        raw_char_ref_sources = gen_result.get("char_ref_sources")
+        char_ref_sources: list[str] = (
+            [str(s) for s in raw_char_ref_sources if isinstance(s, str) and s.strip()]
+            if isinstance(raw_char_ref_sources, list)
+            else []
+        )
+        raw_v5_caption_degraded = gen_result.get("v5_caption_degraded")
+        v5_caption_degraded = (
+            bool(raw_v5_caption_degraded) if isinstance(raw_v5_caption_degraded, bool) else False
+        )
         char_ref_fields: dict[str, Any] = {
             "char_reference_used": char_ref_used,
             "char_reference_count": char_ref_count,
@@ -3201,6 +4536,9 @@ async def generate_image_for_message(
             "char_reference_mode": char_ref_mode,
             "char_reference_degrade_reason": char_ref_degrade_reason,
             "user_reference_included": effective_user_ref_included,
+            "char_ref_roles": char_ref_roles,
+            "char_ref_sources": char_ref_sources,
+            "v5_caption_degraded": v5_caption_degraded,
         }
 
         attachment: dict[str, Any] = {

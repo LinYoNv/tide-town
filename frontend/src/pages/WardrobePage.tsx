@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
+  AlertCircle,
   Check,
   ChevronDown,
   ChevronUp,
@@ -35,11 +36,13 @@ import {
 } from 'lucide-react';
 import { ImageLightbox } from '../components/ImageLightbox';
 import { StorybookAvatar } from '../components/TownMapSvg';
+import { ApiError } from '../lib/api';
 import { imageGenApi, type ConfiguredImageGenBackends } from '../lib/imageGenApi';
 import type {
   CurrentOutfit,
   OutfitLog,
   WardrobeCategory,
+  WardrobeImageStyle,
   WardrobeItem,
   WardrobeStarterCandidate,
 } from '../lib/types';
@@ -49,10 +52,12 @@ import {
   WARDROBE_CATEGORY_META,
   WARDROBE_ITEM_SOURCE_META,
   WARDROBE_SEASON_OPTIONS,
+  type WardrobeRefImageStyle,
   batchCreateWardrobeItems,
   createWardrobeItem,
   deleteWardrobeItem,
   generateStarterWardrobe,
+  generateWardrobeTryon,
   getCurrentOutfit,
   getWardrobeCategoryMeta,
   listWardrobeItems,
@@ -99,6 +104,7 @@ interface ItemFormState {
   image_asset_id: string | null;
   image_etag: string | null;
   image_url: string | null;
+  image_style: WardrobeImageStyle;
 }
 
 interface CustomOutfitFormState {
@@ -117,6 +123,100 @@ const SEASON_SHORT_MAP: Record<string, string> = {
   autumn: '秋',
   winter: '冬',
 };
+
+const ALLOWED_REF_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+function getDefaultRefImageStyle(category: string | null | undefined): WardrobeRefImageStyle {
+  return category === 'accessory' ? 'item_display' : 'character_tryon';
+}
+
+function isEditableTextElement(el: Element | null): boolean {
+  if (!el || !(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  if (el instanceof HTMLTextAreaElement) return !el.readOnly && !el.disabled;
+  if (el instanceof HTMLInputElement) {
+    if (el.readOnly || el.disabled) return false;
+    const nonTextTypes = new Set([
+      'button',
+      'checkbox',
+      'color',
+      'file',
+      'hidden',
+      'image',
+      'radio',
+      'range',
+      'reset',
+      'submit',
+    ]);
+    return !nonTextTypes.has((el.type || 'text').toLowerCase());
+  }
+  return false;
+}
+
+function extractClipboardImageFile(clipboardData: DataTransfer | null): File | null {
+  if (!clipboardData) return null;
+  let found: File | null = null;
+  if (clipboardData.items) {
+    for (let i = 0; i < clipboardData.items.length; i += 1) {
+      const item = clipboardData.items[i];
+      if (item && item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          found = file;
+          break;
+        }
+      }
+    }
+  }
+  if (!found && clipboardData.files) {
+    for (let i = 0; i < clipboardData.files.length; i += 1) {
+      const file = clipboardData.files[i];
+      if (file && file.type.startsWith('image/')) {
+        found = file;
+        break;
+      }
+    }
+  }
+  if (!found) return null;
+  if (found.name && found.name.trim()) return found;
+  const ext = MIME_TO_EXT[found.type.toLowerCase()] ?? 'png';
+  return new File([found], `pasted-reference.${ext}`, { type: found.type || 'image/png' });
+}
+
+function formatTryonErrorMessage(err: unknown, charName?: string): string {
+  if (err instanceof ApiError) {
+    if (err.code === 'ERR_CHARACTER_REF_REQUIRED') {
+      return (
+        err.message ||
+        `请先在角色设定中为「${charName || '该角色'}」上传或生成主立绘参考图，再生成上身定妆照。`
+      );
+    }
+    if (
+      err.code === 'ERR_IMAGE_GEN_NOT_CONFIGURED' ||
+      err.code === 'ERR_IMAGE_GEN_UNSUPPORTED_BACKEND'
+    ) {
+      return (
+        err.message ||
+        '尚未配置可用的生图引擎，请先前往「设置 → 绘像生图」填写 NAI 或 GPT Image 密钥。'
+      );
+    }
+    if (err.message) return err.message;
+  }
+  if (err instanceof Error && err.message) return err.message;
+  return '生成上身定妆照失败，请稍后重试';
+}
 
 function toValidCategory(cat: string | null | undefined): WardrobeCategory {
   if (cat && (WARDROBE_CATEGORIES as readonly string[]).includes(cat)) {
@@ -170,6 +270,7 @@ function createEmptyItemForm(): ItemFormState {
     image_asset_id: null,
     image_etag: null,
     image_url: null,
+    image_style: '',
   };
 }
 
@@ -186,6 +287,7 @@ function createItemFormFromItem(item: WardrobeItem): ItemFormState {
     image_asset_id: item.image_asset_id,
     image_etag: item.image_etag,
     image_url: resolveWardrobeImageUrl(item),
+    image_style: item.image_style ?? '',
   };
 }
 
@@ -275,9 +377,15 @@ export function WardrobePage({
   const [itemForm, setItemForm] = useState<ItemFormState>(() => createEmptyItemForm());
   const [uploadingImage, setUploadingImage] = useState<boolean>(false);
   const [recognizingImage, setRecognizingImage] = useState<boolean>(false);
+  const [generatingTryon, setGeneratingTryon] = useState<boolean>(false);
+  const [tryonSourceAssetId, setTryonSourceAssetId] = useState<string | null>(null);
+  const [itemFormError, setItemFormError] = useState<string | null>(null);
   const [savingItem, setSavingItem] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const itemFormSectionRef = useRef<HTMLDivElement | null>(null);
+  const formSessionRef = useRef<number>(0);
+  const itemFormEditingIdRef = useRef<string | null>(null);
+  itemFormEditingIdRef.current = itemForm.editingId;
 
   // Filter & search states
   const [activeCategory, setActiveCategory] = useState<'all' | WardrobeCategory>('all');
@@ -404,9 +512,16 @@ export function WardrobePage({
   // Load when selected character changes and clear character-scoped transient panels
   useEffect(() => {
     if (!selectedCharId) return;
+    formSessionRef.current += 1;
     setShowItemForm(false);
     setItemForm(createEmptyItemForm());
+    setUploadingImage(false);
+    setRecognizingImage(false);
+    setGeneratingTryon(false);
+    setTryonSourceAssetId(null);
+    setItemFormError(null);
     setGeneratingFormRefBackend(null);
+    setSavingItem(false);
     setStarterDrafts(null);
     setShowCustomOutfitForm(false);
     setShowFullOutfitDesc(false);
@@ -537,6 +652,7 @@ export function WardrobePage({
         visual_tags: customOutfitForm.visual_tags,
         image_asset_id: isSameBaseOutfit ? (currentOutfit?.image_asset_id ?? null) : null,
         image_etag: isSameBaseOutfit ? (currentOutfit?.image_etag ?? null) : null,
+        image_style: isSameBaseOutfit ? (currentOutfit?.image_style ?? '') : '',
         locked_by_user: customOutfitForm.locked_by_user,
         source: 'manual',
       });
@@ -648,53 +764,143 @@ export function WardrobePage({
     }
   };
 
-  const handleOpenAddForm = () => {
+  const closeItemForm = () => {
+    formSessionRef.current += 1;
+    setShowItemForm(false);
     setItemForm(createEmptyItemForm());
+    setUploadingImage(false);
+    setRecognizingImage(false);
+    setGeneratingTryon(false);
+    setGeneratingFormRefBackend(null);
+    setSavingItem(false);
+    setTryonSourceAssetId(null);
+    setItemFormError(null);
+  };
+
+  const handleOpenAddForm = () => {
+    formSessionRef.current += 1;
+    setItemForm(createEmptyItemForm());
+    setUploadingImage(false);
+    setRecognizingImage(false);
+    setGeneratingTryon(false);
+    setGeneratingFormRefBackend(null);
+    setSavingItem(false);
+    setTryonSourceAssetId(null);
+    setItemFormError(null);
     setShowItemForm(true);
     scrollToItemForm();
   };
 
   const handleOpenEditForm = (item: WardrobeItem) => {
+    formSessionRef.current += 1;
     setItemForm(createItemFormFromItem(item));
+    setUploadingImage(false);
+    setRecognizingImage(false);
+    setGeneratingTryon(false);
+    setGeneratingFormRefBackend(null);
+    setSavingItem(false);
+    setTryonSourceAssetId(
+      item.image_asset_id && item.image_style !== 'character_tryon' ? item.image_asset_id : null,
+    );
+    setItemFormError(null);
     setShowItemForm(true);
     setConfirmDeleteId(null);
     scrollToItemForm();
   };
 
-  const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file || uploadingImage) return;
+  const isFormImageBusy =
+    uploadingImage ||
+    recognizingImage ||
+    generatingTryon ||
+    Boolean(generatingFormRefBackend) ||
+    savingItem;
+
+  const uploadReferenceImageFile = async (file: File, fromPaste = false) => {
+    if (!file || isFormImageBusy) return;
+    if (file.type && !ALLOWED_REF_IMAGE_MIMES.has(file.type.toLowerCase())) {
+      pushToast({ type: 'error', message: '仅支持 PNG / JPG / WEBP / GIF 格式参考图' });
+      return;
+    }
     if (file.size > 10 * 1024 * 1024) {
       pushToast({ type: 'error', message: '参考图不能超过 10MB' });
       return;
     }
     const charId = selectedCharId;
+    const formSession = formSessionRef.current;
+    setItemFormError(null);
     setUploadingImage(true);
     try {
       const uploaded = await uploadWardrobeAsset(file);
-      if (selectedCharIdRef.current !== charId) return;
+      if (selectedCharIdRef.current !== charId || formSessionRef.current !== formSession) return;
       setItemForm((prev) => ({
         ...prev,
         image_asset_id: uploaded.asset_id,
         image_etag: uploaded.etag,
         image_url: uploaded.image_url,
+        image_style: '',
       }));
+      setTryonSourceAssetId(uploaded.asset_id);
       pushToast({
         type: 'success',
-        message: '参考图上传成功，可点击「识图自动填写」提取穿搭信息',
+        message: fromPaste
+          ? '已粘贴参考图，可点击「识图自动填写」或「生成上身图」'
+          : '参考图上传成功，可点击「识图自动填写」提取穿搭信息',
       });
     } catch (err) {
-      if (selectedCharIdRef.current !== charId) return;
+      if (selectedCharIdRef.current !== charId || formSessionRef.current !== formSession) return;
       pushApiError(err, '上传服饰参考图失败');
     } finally {
-      setUploadingImage(false);
+      if (formSessionRef.current === formSession) {
+        setUploadingImage(false);
+      }
     }
   };
 
+  const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    await uploadReferenceImageFile(file, false);
+  };
+
+  const uploadRefFileRef = useRef<(file: File, fromPaste?: boolean) => Promise<void>>(
+    async () => {},
+  );
+  uploadRefFileRef.current = uploadReferenceImageFile;
+  const isFormImageBusyRef = useRef<boolean>(false);
+  isFormImageBusyRef.current = isFormImageBusy;
+
+  // Silently support Ctrl+V image pasting while the Add/Edit form is open
+  useEffect(() => {
+    if (!showItemForm) return;
+    const handleWindowPaste = (event: ClipboardEvent) => {
+      if (lightbox !== null || document.querySelector('dialog[open]')) return;
+      const clipboardData = event.clipboardData;
+      const imageFile = extractClipboardImageFile(clipboardData);
+      if (!imageFile) return;
+
+      const activeEl = document.activeElement;
+      const plainText = clipboardData?.getData('text/plain') ?? '';
+      if (isEditableTextElement(activeEl) && plainText.trim().length > 0) {
+        return;
+      }
+
+      event.preventDefault();
+      if (isFormImageBusyRef.current) return;
+      void uploadRefFileRef.current(imageFile, true);
+    };
+
+    window.addEventListener('paste', handleWindowPaste);
+    return () => {
+      window.removeEventListener('paste', handleWindowPaste);
+    };
+  }, [showItemForm, lightbox]);
+
   const handleRecognizeImage = async () => {
-    if (!itemForm.image_asset_id || recognizingImage || uploadingImage) return;
+    if (!itemForm.image_asset_id || isFormImageBusy) return;
     const charId = selectedCharId;
+    const formSession = formSessionRef.current;
+    setItemFormError(null);
     setRecognizingImage(true);
     try {
       const res = await recognizeOutfitImage({
@@ -702,7 +908,7 @@ export function WardrobePage({
         character_id: charId || undefined,
         hint_text: itemForm.name.trim() || undefined,
       });
-      if (selectedCharIdRef.current !== charId) return;
+      if (selectedCharIdRef.current !== charId || formSessionRef.current !== formSession) return;
       if (!res.is_clothing) {
         pushToast({
           type: 'info',
@@ -725,10 +931,113 @@ export function WardrobePage({
       }));
       pushToast({ type: 'success', message: '识图完成，已自动填充服饰信息，可按需微调后保存' });
     } catch (err) {
-      if (selectedCharIdRef.current !== charId) return;
+      if (selectedCharIdRef.current !== charId || formSessionRef.current !== formSession) return;
       pushApiError(err, '识图自动填写失败');
     } finally {
-      setRecognizingImage(false);
+      if (formSessionRef.current === formSession) {
+        setRecognizingImage(false);
+      }
+    }
+  };
+
+  const isAccessoryInForm = itemForm.category === 'accessory';
+  const hasModalTryonInput = Boolean(
+    itemForm.image_asset_id ||
+      itemForm.name.trim() ||
+      itemForm.description.trim() ||
+      itemForm.visual_tags.trim(),
+  );
+  const canTriggerModalTryon =
+    Boolean(selectedCharId) && !isAccessoryInForm && !isFormImageBusy && hasModalTryonInput;
+
+  const handleGenerateModalTryon = async () => {
+    if (!selectedCharId || isAccessoryInForm || isFormImageBusy) return;
+    if (!hasModalTryonInput) {
+      setItemFormError(
+        '请先上传参考图，或填写服饰名称、中文穿搭描写、英文视觉标签中的任意一项后再生成上身图。',
+      );
+      return;
+    }
+    const charId = selectedCharId;
+    const charName = selectedChar?.name;
+    const backend = refGenBackend;
+    const formSession = formSessionRef.current;
+    const sourceAssetId =
+      tryonSourceAssetId ??
+      (itemForm.image_asset_id && itemForm.image_style !== 'character_tryon'
+        ? itemForm.image_asset_id
+        : null);
+
+    setItemFormError(null);
+    setGeneratingTryon(true);
+    try {
+      const res = await generateWardrobeTryon(charId, {
+        source_image_asset_id: sourceAssetId,
+        name: itemForm.name.trim() || undefined,
+        description: itemForm.description.trim() || undefined,
+        visual_tags: itemForm.visual_tags.trim() || undefined,
+        category: itemForm.category,
+        auto_recognize: true,
+        backend_override: backend,
+      });
+      if (selectedCharIdRef.current !== charId || formSessionRef.current !== formSession) return;
+
+      const rec = res.recognized;
+      const resolvedStyle: WardrobeImageStyle = res.image_style || 'character_tryon';
+      setItemForm((prev) => {
+        const wasTextBlank = !prev.name.trim() && !prev.description.trim();
+        const recCategory =
+          rec?.is_clothing && rec.category ? toValidCategory(rec.category) : null;
+        return {
+          ...prev,
+          image_asset_id: res.image_asset_id || prev.image_asset_id,
+          image_etag: res.image_etag ?? null,
+          image_url: res.image_url || prev.image_url,
+          image_style: resolvedStyle,
+          name: prev.name.trim() ? prev.name : rec?.is_clothing && rec.name ? rec.name : prev.name,
+          category:
+            wasTextBlank && recCategory && recCategory !== 'accessory'
+              ? recCategory
+              : prev.category,
+          description: prev.description.trim()
+            ? prev.description
+            : rec?.is_clothing && rec.description
+              ? rec.description
+              : prev.description,
+          visual_tags: prev.visual_tags.trim()
+            ? prev.visual_tags
+            : rec?.is_clothing && rec.visual_tags
+              ? rec.visual_tags
+              : prev.visual_tags,
+          seasons:
+            prev.seasons.length > 0
+              ? prev.seasons
+              : rec?.is_clothing && rec.seasons.length > 0
+                ? rec.seasons
+                : prev.seasons,
+          weatherTagsText: prev.weatherTagsText.trim()
+            ? prev.weatherTagsText
+            : rec?.is_clothing && rec.weather_tags.length > 0
+              ? rec.weather_tags.join('，')
+              : prev.weatherTagsText,
+        };
+      });
+
+      const usedLabel = formatBackendDisplayName(res.backend_used, backend);
+      pushToast({
+        type: 'success',
+        message: rec?.is_clothing
+          ? `已生成白底全身定妆照（${usedLabel}），并已补全服饰信息，点击保存即可入库`
+          : `已生成白底全身定妆照（${usedLabel}），点击保存即可入库`,
+      });
+    } catch (err) {
+      if (selectedCharIdRef.current === charId && formSessionRef.current === formSession) {
+        setItemFormError(formatTryonErrorMessage(err, charName));
+      }
+    } finally {
+      if (selectedCharIdRef.current === charId && formSessionRef.current === formSession) {
+        setGeneratingTryon(false);
+      }
     }
   };
 
@@ -746,13 +1055,7 @@ export function WardrobePage({
 
   const handleSubmitItemForm = async (event: FormEvent) => {
     event.preventDefault();
-    if (
-      !selectedCharId ||
-      savingItem ||
-      uploadingImage ||
-      recognizingImage ||
-      Boolean(generatingFormRefBackend)
-    ) {
+    if (!selectedCharId || isFormImageBusy) {
       return;
     }
     if (!itemForm.name.trim()) {
@@ -764,11 +1067,15 @@ export function WardrobePage({
       return;
     }
     const charId = selectedCharId;
+    const formSession = formSessionRef.current;
+    const editingId = itemForm.editingId;
+    const trimmedName = itemForm.name.trim();
     const weatherTags = parseWeatherTags(itemForm.weatherTagsText);
+    setItemFormError(null);
     setSavingItem(true);
     try {
-      if (itemForm.editingId) {
-        await updateWardrobeItem(itemForm.editingId, {
+      if (editingId) {
+        await updateWardrobeItem(editingId, {
           name: itemForm.name,
           category: itemForm.category,
           description: itemForm.description,
@@ -777,10 +1084,11 @@ export function WardrobePage({
           weather_tags: weatherTags,
           image_asset_id: itemForm.image_asset_id,
           image_etag: itemForm.image_etag,
+          image_style: itemForm.image_style,
           is_favorite: itemForm.is_favorite,
         });
         if (selectedCharIdRef.current !== charId) return;
-        pushToast({ type: 'success', message: `已保存「${itemForm.name.trim()}」的修改` });
+        pushToast({ type: 'success', message: `已保存「${trimmedName}」的修改` });
       } else {
         await createWardrobeItem({
           character_id: charId,
@@ -792,19 +1100,31 @@ export function WardrobePage({
           weather_tags: weatherTags,
           image_asset_id: itemForm.image_asset_id,
           image_etag: itemForm.image_etag,
+          image_style: itemForm.image_style,
           source: 'user',
           is_favorite: itemForm.is_favorite,
         });
         if (selectedCharIdRef.current !== charId) return;
-        pushToast({ type: 'success', message: `已将「${itemForm.name.trim()}」收入衣橱` });
+        pushToast({ type: 'success', message: `已将「${trimmedName}」收入衣橱` });
       }
-      setShowItemForm(false);
-      setItemForm(createEmptyItemForm());
+      const editedWornItem =
+        Boolean(editingId) &&
+        currentOutfitRef.current?.wardrobe_item_id === editingId;
+      if (formSessionRef.current === formSession) {
+        closeItemForm();
+      }
       await loadWardrobeData(charId, true);
+      if (editedWornItem) {
+        void refreshWorld();
+      }
     } catch (err) {
-      pushApiError(err, itemForm.editingId ? '更新服饰失败' : '新增服饰失败');
+      if (selectedCharIdRef.current === charId && formSessionRef.current === formSession) {
+        pushApiError(err, editingId ? '更新服饰失败' : '新增服饰失败');
+      }
     } finally {
-      setSavingItem(false);
+      if (formSessionRef.current === formSession) {
+        setSavingItem(false);
+      }
     }
   };
 
@@ -833,35 +1153,44 @@ export function WardrobePage({
   ) => {
     if (!selectedCharId || generatingRefItemIds[item.id]) return;
     const charId = selectedCharId;
+    const targetStyle = getDefaultRefImageStyle(item.category);
     setGeneratingRefItemIds((prev) => ({ ...prev, [item.id]: true }));
     try {
       const res = await wardrobeApi.generateWardrobeItemReferenceImage(item.id, {
         backend_override: backendOverride,
-        style: 'item_display',
+        style: targetStyle,
       });
       if (selectedCharIdRef.current !== charId) {
         void refreshWorld();
         return;
       }
-      setItems((prev) => prev.map((it) => (it.id === item.id ? res.item : it)));
+      const resolvedStyle: WardrobeImageStyle =
+        res.image_style || res.item.image_style || targetStyle;
+      const updatedItem: WardrobeItem = { ...res.item, image_style: resolvedStyle };
+      setItems((prev) => prev.map((it) => (it.id === item.id ? updatedItem : it)));
       setItemForm((prev) =>
         prev.editingId === item.id
           ? {
               ...prev,
-              image_asset_id: res.item.image_asset_id,
-              image_etag: res.item.image_etag,
-              image_url: resolveWardrobeImageUrl(res.item),
+              image_asset_id: updatedItem.image_asset_id,
+              image_etag: updatedItem.image_etag,
+              image_url: resolveWardrobeImageUrl(updatedItem),
+              image_style: resolvedStyle,
             }
           : prev,
       );
+      if (itemFormEditingIdRef.current === item.id) {
+        setTryonSourceAssetId(null);
+      }
       if (currentOutfitRef.current?.wardrobe_item_id === item.id) {
         setCurrentOutfit((prev) =>
           prev && prev.wardrobe_item_id === item.id
             ? {
                 ...prev,
-                image_asset_id: res.item.image_asset_id,
-                image_etag: res.item.image_etag,
-                image_url: resolveWardrobeImageUrl(res.item),
+                image_asset_id: updatedItem.image_asset_id,
+                image_etag: updatedItem.image_etag,
+                image_url: resolveWardrobeImageUrl(updatedItem),
+                image_style: resolvedStyle,
               }
             : prev,
         );
@@ -871,7 +1200,10 @@ export function WardrobePage({
       const usedLabel = formatBackendDisplayName(res.backend_used, backendOverride);
       pushToast({
         type: 'success',
-        message: `已为「${item.name}」生成服饰参考图（${usedLabel}）`,
+        message:
+          resolvedStyle === 'character_tryon'
+            ? `已为「${item.name}」生成白底全身定妆照（${usedLabel}）`
+            : `已为「${item.name}」生成服饰参考图（${usedLabel}）`,
       });
     } catch (err) {
       if (selectedCharIdRef.current === charId) {
@@ -889,42 +1221,53 @@ export function WardrobePage({
 
   const handleGenerateFormItemRefImage = async (backend: WardrobeRefGenBackend) => {
     const editingId = itemForm.editingId;
-    if (!selectedCharId || !editingId || generatingFormRefBackend || uploadingImage || recognizingImage) {
+    if (!selectedCharId || !editingId || isFormImageBusy) {
       return;
     }
     const charId = selectedCharId;
+    const formSession = formSessionRef.current;
     const itemName = itemForm.name.trim() || '当前服饰';
+    const targetStyle = getDefaultRefImageStyle(itemForm.category);
+    setItemFormError(null);
     setGeneratingFormRefBackend(backend);
     setGeneratingRefItemIds((prev) => ({ ...prev, [editingId]: true }));
     try {
       const res = await wardrobeApi.generateWardrobeItemReferenceImage(editingId, {
         backend_override: backend,
-        style: 'item_display',
+        style: targetStyle,
       });
       if (selectedCharIdRef.current !== charId) {
         void refreshWorld();
         return;
       }
-      const nextUrl = resolveWardrobeImageUrl(res.item);
+      const resolvedStyle: WardrobeImageStyle =
+        res.image_style || res.item.image_style || targetStyle;
+      const updatedItem: WardrobeItem = { ...res.item, image_style: resolvedStyle };
+      const nextUrl = resolveWardrobeImageUrl(updatedItem);
       setItemForm((prev) =>
         prev.editingId === editingId
           ? {
               ...prev,
-              image_asset_id: res.item.image_asset_id,
-              image_etag: res.item.image_etag,
+              image_asset_id: updatedItem.image_asset_id,
+              image_etag: updatedItem.image_etag,
               image_url: nextUrl,
+              image_style: resolvedStyle,
             }
           : prev,
       );
-      setItems((prev) => prev.map((it) => (it.id === editingId ? res.item : it)));
+      if (itemFormEditingIdRef.current === editingId) {
+        setTryonSourceAssetId(null);
+      }
+      setItems((prev) => prev.map((it) => (it.id === editingId ? updatedItem : it)));
       if (currentOutfitRef.current?.wardrobe_item_id === editingId) {
         setCurrentOutfit((prev) =>
           prev && prev.wardrobe_item_id === editingId
             ? {
                 ...prev,
-                image_asset_id: res.item.image_asset_id,
-                image_etag: res.item.image_etag,
+                image_asset_id: updatedItem.image_asset_id,
+                image_etag: updatedItem.image_etag,
                 image_url: nextUrl,
+                image_style: resolvedStyle,
               }
             : prev,
         );
@@ -934,14 +1277,17 @@ export function WardrobePage({
       const usedLabel = formatBackendDisplayName(res.backend_used, backend);
       pushToast({
         type: 'success',
-        message: `已为「${itemName}」生成服饰参考图（${usedLabel}）`,
+        message:
+          resolvedStyle === 'character_tryon'
+            ? `已为「${itemName}」生成白底全身定妆照（${usedLabel}）`
+            : `已为「${itemName}」生成服饰参考图（${usedLabel}）`,
       });
     } catch (err) {
       if (selectedCharIdRef.current === charId) {
         pushApiError(err, '生成服饰参考图失败');
       }
     } finally {
-      if (selectedCharIdRef.current === charId) {
+      if (selectedCharIdRef.current === charId && formSessionRef.current === formSession) {
         setGeneratingFormRefBackend(null);
       }
       setGeneratingRefItemIds((prev) => {
@@ -1041,8 +1387,7 @@ export function WardrobePage({
       if (selectedCharIdRef.current !== charId) return;
       setConfirmDeleteId(null);
       if (showItemForm && itemForm.editingId === item.id) {
-        setShowItemForm(false);
-        setItemForm(createEmptyItemForm());
+        closeItemForm();
       }
       pushToast({ type: 'success', message: `已从衣橱移除「${item.name}」` });
       await loadWardrobeData(charId, true);
@@ -1163,7 +1508,7 @@ export function WardrobePage({
       </div>
 
       <p className="text-[11px] text-[#8C7F74]">
-        服饰参考图将生成纯单品静物展示图，当前使用所选渠道
+        服饰参考图默认生成白底全身定妆照（配饰为单品展示图），当前使用所选渠道
       </p>
     </div>
   ) : null;
@@ -1649,7 +1994,9 @@ export function WardrobePage({
                   })
                 }
                 aria-label="点击查看大图"
-                className={`relative group overflow-hidden border border-[#E8E0D5] bg-[#F5EFE6] shrink-0 cursor-zoom-in shadow-xs ${FOCUS_RING_CLS} ${
+                className={`relative group overflow-hidden border border-[#E8E0D5] shrink-0 cursor-zoom-in shadow-xs ${FOCUS_RING_CLS} ${
+                  currentOutfit.image_style === 'character_tryon' ? 'bg-white' : 'bg-[#F5EFE6]'
+                } ${
                   embedded
                     ? 'w-[78px] h-[78px] sm:w-24 sm:h-24 rounded-xl sm:rounded-2xl'
                     : 'w-28 h-28 sm:w-32 sm:h-32 rounded-2xl'
@@ -1659,7 +2006,11 @@ export function WardrobePage({
                   src={currentOutfitImageUrl}
                   alt={currentOutfit.name || '当前穿搭'}
                   decoding="async"
-                  className="w-full h-full object-cover motion-safe:group-hover:scale-105 motion-safe:transition-transform duration-200"
+                  className={`w-full h-full motion-safe:group-hover:scale-105 motion-safe:transition-transform duration-200 ${
+                    currentOutfit.image_style === 'character_tryon'
+                      ? 'object-contain'
+                      : 'object-cover'
+                  }`}
                 />
                 <span
                   aria-hidden="true"
@@ -2262,174 +2613,245 @@ export function WardrobePage({
 
             <button
               type="button"
-              onClick={() => {
-                setShowItemForm(false);
-                setItemForm(createEmptyItemForm());
-              }}
+              disabled={savingItem}
+              onClick={closeItemForm}
               aria-label="关闭服饰表单"
-              className={`min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-xl text-[#8C7F74] hover:text-[#2C2520] hover:bg-[#FAF7F2] cursor-pointer ${FOCUS_RING_CLS}`}
+              className={`min-w-8 min-h-8 inline-flex items-center justify-center p-1.5 rounded-xl text-[#8C7F74] hover:text-[#2C2520] hover:bg-[#FAF7F2] disabled:opacity-45 disabled:cursor-not-allowed motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
             >
               <X className="w-4 h-4" aria-hidden="true" />
             </button>
           </div>
 
           <form onSubmit={(e) => void handleSubmitItemForm(e)} className="space-y-4">
-            {/* Reference Image Upload & AI Recognize Bar */}
-            <div className="rounded-2xl bg-[#FAF7F2] border border-[#E8E0D5] p-3.5 flex flex-col sm:flex-row items-start sm:items-center gap-3.5">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
-                data-testid="wardrobe-upload-input"
-                onChange={(e) => void handleFileChange(e)}
-                className="hidden"
-              />
+            {/* Reference Image Upload, AI Recognize & Try-on Bar */}
+            <div className="rounded-2xl bg-[#FAF7F2] border border-[#E8E0D5] p-3.5 space-y-3">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3.5">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  data-testid="wardrobe-upload-input"
+                  onChange={(e) => void handleFileChange(e)}
+                  className="hidden"
+                />
 
-              {itemForm.image_url ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setLightbox({
-                      src: itemForm.image_url!,
-                      alt: itemForm.name || '参考图预览',
-                      caption: itemForm.description || itemForm.name || undefined,
-                    })
-                  }
-                  aria-label="点击查看参考图大图"
-                  className={`relative group w-24 h-24 rounded-2xl overflow-hidden border border-[#E8E0D5] bg-white shrink-0 cursor-zoom-in ${FOCUS_RING_CLS}`}
-                >
-                  <img
-                    src={itemForm.image_url}
-                    alt="参考图预览"
-                    decoding="async"
-                    className="w-full h-full object-cover motion-safe:group-hover:scale-105 motion-safe:transition-transform"
-                  />
-                  <span className="absolute inset-x-0 bottom-0 py-0.5 bg-black/50 text-white text-[10px] text-center">
-                    点击查看大图
-                  </span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={uploadingImage}
-                  onClick={() => fileInputRef.current?.click()}
-                  className={`w-24 h-24 rounded-2xl border-2 border-dashed border-[#DFD2C0] hover:border-[#C86D4E] bg-[#FFFDFA] text-[#8C7F74] hover:text-[#C86D4E] flex flex-col items-center justify-center gap-1 shrink-0 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
-                >
-                  {uploadingImage ? (
-                    <Loader2 className="w-5 h-5 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
-                  ) : (
-                    <ImagePlus className="w-5 h-5" aria-hidden="true" />
-                  )}
-                  <span className="text-[11px] font-medium">
-                    {uploadingImage ? '上传中…' : '上传参考图'}
-                  </span>
-                </button>
-              )}
-
-              <div className="flex-1 min-w-0 space-y-2">
-                <div className="text-xs font-semibold text-[#2C2520]">服饰参考图（可选）</div>
-                <p className="text-[11px] text-[#8C7F74] leading-relaxed">
-                  支持 PNG / JPG / WEBP / GIF（10MB 以内）。上传后可点「识图自动填写」，AI 会自动忽略截图黑边、水印与模特脸并提取服饰细节。
-                </p>
-                <div className="flex flex-wrap items-center gap-2">
+                {itemForm.image_url ? (
                   <button
                     type="button"
-                    disabled={uploadingImage || recognizingImage || Boolean(generatingFormRefBackend)}
-                    onClick={() => fileInputRef.current?.click()}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-xs font-medium text-[#534A43] disabled:opacity-55 cursor-pointer ${FOCUS_RING_CLS}`}
+                    disabled={generatingTryon}
+                    onClick={() =>
+                      setLightbox({
+                        src: itemForm.image_url!,
+                        alt: itemForm.name || '参考图预览',
+                        caption: itemForm.description || itemForm.name || undefined,
+                      })
+                    }
+                    aria-label="点击查看参考图大图"
+                    className={`relative group w-24 h-24 rounded-2xl overflow-hidden border border-[#E8E0D5] bg-white shrink-0 cursor-zoom-in disabled:cursor-wait ${FOCUS_RING_CLS}`}
                   >
-                    {uploadingImage ? (
-                      <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
-                    ) : (
-                      <ImagePlus className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />
+                    <img
+                      src={itemForm.image_url}
+                      alt="参考图预览"
+                      decoding="async"
+                      className={`w-full h-full motion-safe:group-hover:scale-105 motion-safe:transition-transform ${
+                        itemForm.image_style === 'character_tryon'
+                          ? 'object-contain'
+                          : 'object-cover'
+                      }`}
+                    />
+                    {itemForm.image_style === 'character_tryon' && !generatingTryon && (
+                      <span
+                        data-testid="wardrobe-form-badge-tryon"
+                        className="absolute top-1 left-1 px-1.5 py-0.5 rounded-full bg-[#EEF4F0]/92 border border-[#CFE3D6] text-[9px] font-semibold text-[#3F6B51] shadow-2xs pointer-events-none"
+                      >
+                        上身定妆
+                      </span>
                     )}
-                    <span>{itemForm.image_url ? '替换图片' : '选择图片'}</span>
+                    {generatingTryon ? (
+                      <span className="absolute inset-0 bg-[#FFFDFA]/82 flex flex-col items-center justify-center gap-1 text-[#B35B3D] text-[10px] font-semibold">
+                        <Loader2
+                          className="w-4 h-4 motion-safe:animate-spin shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>生成中…</span>
+                      </span>
+                    ) : (
+                      <span className="absolute inset-x-0 bottom-0 py-0.5 bg-black/50 text-white text-[10px] text-center">
+                        点击查看大图
+                      </span>
+                    )}
                   </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isFormImageBusy}
+                    onClick={() => fileInputRef.current?.click()}
+                    className={`w-24 h-24 rounded-2xl border-2 border-dashed border-[#DFD2C0] hover:border-[#C86D4E] bg-[#FFFDFA] text-[#8C7F74] hover:text-[#C86D4E] disabled:opacity-60 flex flex-col items-center justify-center gap-1 shrink-0 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                  >
+                    {uploadingImage || generatingTryon ? (
+                      <Loader2 className="w-5 h-5 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
+                    ) : (
+                      <ImagePlus className="w-5 h-5" aria-hidden="true" />
+                    )}
+                    <span className="text-[11px] font-medium">
+                      {uploadingImage ? '上传中…' : generatingTryon ? '生成中…' : '上传参考图'}
+                    </span>
+                  </button>
+                )}
 
-                  {itemForm.image_url && (
+                <div className="flex-1 min-w-0 space-y-2">
+                  <div className="text-xs font-semibold text-[#2C2520]">服饰参考图（可选）</div>
+                  <p className="text-[11px] text-[#8C7F74] leading-relaxed">
+                    支持 PNG / JPG / WEBP / GIF（10MB 以内）。上传后可点「识图自动填写」，AI 会自动忽略截图黑边、水印与模特脸并提取服饰细节。
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      disabled={uploadingImage || recognizingImage || Boolean(generatingFormRefBackend)}
-                      onClick={() =>
-                        setItemForm((prev) => ({
-                          ...prev,
-                          image_asset_id: null,
-                          image_etag: null,
-                          image_url: null,
-                        }))
-                      }
-                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#FDF0EF] border border-[#E8E0D5] hover:border-[#F0C8C5] text-xs font-medium text-[#8C7F74] hover:text-[#A63530] disabled:opacity-55 cursor-pointer ${FOCUS_RING_CLS}`}
+                      disabled={isFormImageBusy}
+                      onClick={() => fileInputRef.current?.click()}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-xs font-medium text-[#534A43] disabled:opacity-55 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
                     >
-                      <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>移除图片</span>
+                      {uploadingImage ? (
+                        <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
+                      ) : (
+                        <ImagePlus className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />
+                      )}
+                      <span>{itemForm.image_url ? '替换图片' : '选择图片'}</span>
                     </button>
-                  )}
 
-                  <button
-                    type="button"
-                    data-testid="wardrobe-recognize-btn"
-                    disabled={!itemForm.image_asset_id || uploadingImage || recognizingImage || Boolean(generatingFormRefBackend)}
-                    onClick={() => void handleRecognizeImage()}
-                    title={
-                      itemForm.image_asset_id
-                        ? '使用视觉模型识别参考图并自动回填表单'
-                        : '请先上传服饰参考图'
-                    }
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#5E836D] hover:bg-[#4C6E5A] disabled:opacity-45 text-white text-xs font-semibold shadow-xs motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
-                  >
-                    {recognizingImage ? (
-                      <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    {itemForm.image_url && (
+                      <button
+                        type="button"
+                        disabled={isFormImageBusy}
+                        onClick={() => {
+                          setItemForm((prev) => ({
+                            ...prev,
+                            image_asset_id: null,
+                            image_etag: null,
+                            image_url: null,
+                            image_style: '',
+                          }));
+                          setTryonSourceAssetId(null);
+                          setItemFormError(null);
+                        }}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#FDF0EF] border border-[#E8E0D5] hover:border-[#F0C8C5] text-xs font-medium text-[#8C7F74] hover:text-[#A63530] disabled:opacity-55 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>移除图片</span>
+                      </button>
                     )}
-                    <span>{recognizingImage ? '识图提取中…' : '识图自动填写'}</span>
-                  </button>
 
-                  {itemForm.editingId && (
-                    <>
-                      <button
-                        type="button"
-                        data-testid="wardrobe-form-gen-ref-nai"
-                        disabled={uploadingImage || recognizingImage || savingItem || Boolean(generatingFormRefBackend)}
-                        aria-busy={generatingFormRefBackend === 'nai_native' || undefined}
-                        onClick={() => void handleGenerateFormItemRefImage('nai_native')}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#FCEEE8] hover:bg-[#F7DDD0] border border-[#E7BFA9] text-[#B35B3D] text-xs font-semibold disabled:opacity-50 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
-                      >
-                        {generatingFormRefBackend === 'nai_native' ? (
-                          <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
-                        ) : (
-                          <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        )}
-                        <span>
-                          {generatingFormRefBackend === 'nai_native'
-                            ? 'NAI 生成中…'
-                            : 'NAI 生成参考图'}
-                        </span>
-                      </button>
+                    <button
+                      type="button"
+                      data-testid="wardrobe-recognize-btn"
+                      disabled={!itemForm.image_asset_id || isFormImageBusy}
+                      onClick={() => void handleRecognizeImage()}
+                      title={
+                        itemForm.image_asset_id
+                          ? '使用视觉模型识别参考图并自动回填表单'
+                          : '请先上传服饰参考图'
+                      }
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#5E836D] hover:bg-[#4C6E5A] disabled:opacity-45 text-white text-xs font-semibold shadow-xs motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                    >
+                      {recognizingImage ? (
+                        <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>{recognizingImage ? '识图提取中…' : '识图自动填写'}</span>
+                    </button>
 
-                      <button
-                        type="button"
-                        data-testid="wardrobe-form-gen-ref-gpt"
-                        disabled={uploadingImage || recognizingImage || savingItem || Boolean(generatingFormRefBackend)}
-                        aria-busy={generatingFormRefBackend === 'gpt_image' || undefined}
-                        onClick={() => void handleGenerateFormItemRefImage('gpt_image')}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#EEF4F0] hover:bg-[#E1ECE5] border border-[#C8DEC9] text-[#2F5B43] text-xs font-semibold disabled:opacity-50 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
-                      >
-                        {generatingFormRefBackend === 'gpt_image' ? (
-                          <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
-                        ) : (
-                          <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        )}
-                        <span>
-                          {generatingFormRefBackend === 'gpt_image'
-                            ? 'GPT 生成中…'
-                            : 'GPT Image 生成参考图'}
-                        </span>
-                      </button>
-                    </>
-                  )}
+                    <button
+                      type="button"
+                      data-testid="wardrobe-modal-generate-tryon"
+                      disabled={!canTriggerModalTryon}
+                      aria-busy={generatingTryon || undefined}
+                      onClick={() => void handleGenerateModalTryon()}
+                      title={
+                        isAccessoryInForm
+                          ? '配饰类暂不支持生成全身定妆照，可保存后点卡片生成单品参考图'
+                          : hasModalTryonInput
+                            ? `使用 ${refGenBackend === 'gpt_image' ? 'GPT Image' : 'NAI'} 生成白底全身站姿定妆照`
+                            : '请先上传参考图，或填写服饰名称、中文描写、英文标签任意一项'
+                      }
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-45 text-white text-xs font-semibold shadow-xs motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                    >
+                      {generatingTryon ? (
+                        <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{generatingTryon ? '生成上身图中…' : '生成上身图'}</span>
+                    </button>
+
+                    {itemForm.editingId && (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="wardrobe-form-gen-ref-nai"
+                          disabled={isFormImageBusy}
+                          aria-busy={generatingFormRefBackend === 'nai_native' || undefined}
+                          onClick={() => void handleGenerateFormItemRefImage('nai_native')}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#FCEEE8] hover:bg-[#F7DDD0] border border-[#E7BFA9] text-[#B35B3D] text-xs font-semibold disabled:opacity-50 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                        >
+                          {generatingFormRefBackend === 'nai_native' ? (
+                            <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>
+                            {generatingFormRefBackend === 'nai_native'
+                              ? 'NAI 生成中…'
+                              : 'NAI 生成参考图'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="wardrobe-form-gen-ref-gpt"
+                          disabled={isFormImageBusy}
+                          aria-busy={generatingFormRefBackend === 'gpt_image' || undefined}
+                          onClick={() => void handleGenerateFormItemRefImage('gpt_image')}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#EEF4F0] hover:bg-[#E1ECE5] border border-[#C8DEC9] text-[#2F5B43] text-xs font-semibold disabled:opacity-50 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                        >
+                          {generatingFormRefBackend === 'gpt_image' ? (
+                            <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>
+                            {generatingFormRefBackend === 'gpt_image'
+                              ? 'GPT 生成中…'
+                              : 'GPT Image 生成参考图'}
+                          </span>
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
+
+              {itemFormError && (
+                <div
+                  role="alert"
+                  data-testid="wardrobe-modal-tryon-error"
+                  className="rounded-xl bg-[#FDF0EF] border border-[#F3C4C1] px-3 py-2 flex items-start gap-2 text-xs text-[#9E2F2A] leading-snug"
+                >
+                  <AlertCircle
+                    className="w-4 h-4 shrink-0 mt-0.5 text-[#A63530]"
+                    aria-hidden="true"
+                  />
+                  <p className="min-w-0 flex-1 break-words">{itemFormError}</p>
+                  <button
+                    type="button"
+                    onClick={() => setItemFormError(null)}
+                    aria-label="关闭错误提示"
+                    className={`min-w-7 min-h-7 -my-1 -mr-1 inline-flex items-center justify-center rounded-lg text-[#9E2F2A] hover:bg-white/70 shrink-0 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Name & Category */}
@@ -2580,19 +3002,16 @@ export function WardrobePage({
                 <button
                   type="button"
                   disabled={savingItem}
-                  onClick={() => {
-                    setShowItemForm(false);
-                    setItemForm(createEmptyItemForm());
-                  }}
-                  className={`px-3.5 py-2 rounded-xl border border-[#E8E0D5] bg-white hover:bg-[#FAF7F2] text-xs font-medium text-[#6E6259] cursor-pointer ${FOCUS_RING_CLS}`}
+                  onClick={closeItemForm}
+                  className={`px-3.5 py-2 rounded-xl border border-[#E8E0D5] bg-white hover:bg-[#FAF7F2] text-xs font-medium text-[#6E6259] motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
                 >
                   取消
                 </button>
                 <button
                   type="submit"
                   data-testid="wardrobe-save-btn"
-                  disabled={savingItem || uploadingImage || recognizingImage || Boolean(generatingFormRefBackend)}
-                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-55 text-white text-xs font-semibold shadow-xs cursor-pointer ${FOCUS_RING_CLS}`}
+                  disabled={isFormImageBusy}
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-55 text-white text-xs font-semibold shadow-xs motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
                 >
                   {savingItem ? (
                     <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
@@ -2797,7 +3216,9 @@ export function WardrobePage({
                   {/* Reference Image Top Area (if present) */}
                   {itemImgUrl ? (
                     <div
-                      className={`relative w-full bg-[#F5EFE6] overflow-hidden group ${
+                      className={`relative w-full overflow-hidden group ${
+                        item.image_style === 'character_tryon' ? 'bg-white' : 'bg-[#F5EFE6]'
+                      } ${
                         embedded ? 'h-40 sm:h-44' : 'h-44 sm:h-48'
                       }`}
                     >
@@ -2818,7 +3239,11 @@ export function WardrobePage({
                           alt={item.name}
                           loading="lazy"
                           decoding="async"
-                          className="w-full h-full object-cover motion-safe:group-hover:scale-105 motion-safe:transition-transform duration-300"
+                          className={`w-full h-full motion-safe:group-hover:scale-105 motion-safe:transition-transform duration-300 ${
+                            item.image_style === 'character_tryon'
+                              ? 'object-contain'
+                              : 'object-cover'
+                          }`}
                         />
                       </button>
 
@@ -2834,6 +3259,16 @@ export function WardrobePage({
                           </span>
                         )}
                       </div>
+
+                      {item.image_style === 'character_tryon' && (
+                        <span
+                          data-testid="wardrobe-badge-tryon"
+                          className="absolute bottom-2 left-2.5 pointer-events-none inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EEF4F0]/92 backdrop-blur-xs border border-[#CFE3D6] text-[10px] font-semibold text-[#3F6B51] shadow-xs"
+                        >
+                          <Sparkles className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                          <span>上身定妆</span>
+                        </span>
+                      )}
 
                       <button
                         type="button"
@@ -3018,7 +3453,7 @@ export function WardrobePage({
                               disabled={isGeneratingRefBusy}
                               aria-busy={isGeneratingRefBusy || undefined}
                               onClick={() => void handleGenerateItemRefImage(item)}
-                              title={`使用 ${refGenBackend === 'gpt_image' ? 'GPT Image' : 'NAI'} ${itemImgUrl ? '重新生成' : '生成'}「${item.name}」的单品参考图`}
+                              title={`使用 ${refGenBackend === 'gpt_image' ? 'GPT Image' : 'NAI'} ${itemImgUrl ? '重新生成' : '生成'}「${item.name}」的${item.category === 'accessory' ? '单品参考图' : '白底全身定妆照'}`}
                               className={`inline-flex items-center gap-1 px-2.5 py-1.5 min-h-8 rounded-xl bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#E5D7C6] hover:border-[#C86D4E] text-[11px] font-semibold text-[#534A43] hover:text-[#B35B3D] disabled:opacity-55 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
                             >
                               {isGeneratingRefBusy ? (

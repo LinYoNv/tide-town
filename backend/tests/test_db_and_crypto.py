@@ -75,9 +75,16 @@ async def test_migrations_idempotent_and_defaults(tmp_path: Path) -> None:
             "home_char_b_bedroom",
         }
 
-        assert SCHEMA_VERSION == 8
+        assert SCHEMA_VERSION == 9
         versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
         assert versions == set(range(1, SCHEMA_VERSION + 1))
+
+        wardrobe_cols = {
+            str(r["name"]): r["dflt_value"]
+            for r in await db.fetchall("PRAGMA table_info(wardrobe_items)")
+        }
+        assert "image_style" in wardrobe_cols
+        assert wardrobe_cols["image_style"] == "''"
 
         routes = await db.fetchall("SELECT purpose FROM model_routes")
         assert len(routes) == 12

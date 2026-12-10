@@ -102,6 +102,7 @@ import type {
   UserRefImageDeleteResponse,
   UserRefImageMutationResponse,
   UserRefImageUploadOptions,
+  WardrobeImageStyle,
   WardrobeItem,
   WorldbookDroppedItem,
   WorldbookEntry,
@@ -346,7 +347,7 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_SSE_IDLE_TIMEOUT_MS = 180_000;
 const UPLOAD_REQUEST_TIMEOUT_MS = 90_000;
-const LONG_REQUEST_TIMEOUT_MS = 180_000;
+export const LONG_REQUEST_TIMEOUT_MS = 180_000;
 
 export interface RequestOptions extends RequestInit {
   skipAuthCallback?: boolean;
@@ -980,6 +981,13 @@ function normalizeCharacterDefaultRoutine(raw: unknown): CharacterDefaultRoutine
   return out;
 }
 
+export function normalizeWardrobeImageStyle(raw: unknown): WardrobeImageStyle {
+  if (raw === 'character_tryon' || raw === 'item_display') {
+    return raw;
+  }
+  return '';
+}
+
 export function normalizeCurrentOutfit(raw: unknown): CurrentOutfit | null {
   const parsed = safeParseJson<unknown>(raw, null);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -1021,6 +1029,7 @@ export function normalizeCurrentOutfit(raw: unknown): CurrentOutfit | null {
     image_asset_id: imageAssetId,
     image_etag: typeof obj.image_etag === 'string' && obj.image_etag ? obj.image_etag : null,
     image_url: imageUrl,
+    image_style: normalizeWardrobeImageStyle(obj.image_style),
     source: typeof obj.source === 'string' && obj.source ? obj.source : 'daily_gen',
     locked_by_user: Boolean(obj.locked_by_user),
     updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : '',

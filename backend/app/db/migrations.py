@@ -9,7 +9,7 @@ from app.db.database import Database, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA_SQL = """
 -- 0. 迁移版本表
@@ -428,6 +428,7 @@ CREATE TABLE IF NOT EXISTS wardrobe_items (
   weather_tags_json  TEXT NOT NULL DEFAULT '[]',
   image_asset_id     TEXT,
   image_etag         TEXT,
+  image_style        TEXT NOT NULL DEFAULT '',
   source             TEXT NOT NULL DEFAULT 'user' CHECK (source IN ('preset','user','gift','ai')),
   source_message_id  INTEGER,
   is_favorite        INTEGER NOT NULL DEFAULT 0,
@@ -1127,8 +1128,20 @@ async def _migrate_v7_to_v8(conn: Any) -> None:
         )
 
 
+async def _migrate_v8_to_v9(conn: Any) -> None:
+    """Idempotent v8 -> v9 upgrade: add wardrobe_items.image_style without table rebuild."""
+    async with conn.execute("PRAGMA table_info(wardrobe_items)") as cur:
+        wi_cols = {str(r["name"]) for r in await cur.fetchall()}
+
+    if "image_style" not in wi_cols:
+        logger.info("v9 migration: adding wardrobe_items.image_style column")
+        await conn.execute(
+            "ALTER TABLE wardrobe_items ADD COLUMN image_style TEXT NOT NULL DEFAULT ''"
+        )
+
+
 async def run_migrations(db: Database) -> None:
-    """Idempotently initialize all business tables + FTS5 + triggers + v2..v8 upgrades + defaults."""
+    """Idempotently initialize all business tables + FTS5 + triggers + v2..v9 upgrades + defaults."""
     now = utc_now_iso()
     async with db._write_lock:
         await db.conn.executescript(SCHEMA_SQL)
@@ -1222,6 +1235,9 @@ async def run_migrations(db: Database) -> None:
 
         # Idempotent v7 -> v8 upgrade: optional fallback model columns on model_routes
         await _migrate_v7_to_v8(conn)
+
+        # Idempotent v8 -> v9 upgrade: wardrobe_items.image_style column
+        await _migrate_v8_to_v9(conn)
 
         for version in range(1, SCHEMA_VERSION + 1):
             await conn.execute(

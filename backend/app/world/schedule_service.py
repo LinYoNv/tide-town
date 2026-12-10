@@ -3191,7 +3191,7 @@ class ScheduleService:
             "你是潮汐小镇的每日日程规划器。请严格只输出一个合法 JSON 对象，不要附加任何解释或多余文字。\n"
             "输出格式要求：\n"
             "1. 输出字段：town_weather（<=10字今日小镇虚拟天气）、daily_outfit（<=80字该角色今日穿搭）、"
-            "outfit_item_id（可选字符串或null；若角色衣橱清单中有适合今日天气与季节的服饰，按近3天不重样优先从中挑选并填写其精确id；无合适条目或衣橱为空时填null）、"
+            "outfit_item_id（可选字符串或null；若角色衣橱清单中有适合今日天气与季节的主体服饰，按近3天不重样优先从中挑选并填写其精确id；严禁把配饰选为全天唯一主穿搭；无合适条目或衣橱为空时填null）、"
             "slots（数组，必须精确包含 hour 0 到 23 共 24 条）。\n"
             "2. 每条 slot 必须包含：hour（整数0-23）、room_id（必须严格取自下方合法房间列表）、"
             "activity（简洁自然的中文活动描述）、detail_note（可选细节）、companion_with（字符串数组，通常为[]）。\n"
@@ -3779,9 +3779,18 @@ class ScheduleService:
                 isinstance(cand_item, dict)
                 and str(cand_item.get("character_id") or "") == character_id
                 and not cand_item.get("archived")
+                and str(cand_item.get("category") or "") != "accessory"
             ):
                 matched_item = cand_item
                 matched_item_id = str(cand_item["id"])
+            elif isinstance(cand_item, dict) and str(cand_item.get("category") or "") == "accessory":
+                logger.warning(
+                    "schedule_planner rejected accessory outfit_item_id=%r (%r) as main daily outfit for char=%s date=%s",
+                    outfit_item_id,
+                    cand_item.get("name"),
+                    character_id,
+                    target_date,
+                )
             else:
                 logger.warning(
                     "schedule_planner returned invalid/foreign outfit_item_id=%r for char=%s date=%s; ignoring item link",
@@ -4346,7 +4355,7 @@ class ScheduleService:
         system_prompt = (
             "你是潮汐小镇的互动日程实时改写器。请根据最近对话判断是否需要改写当前目标角色的当前或后续日程（或今日穿搭）。\n"
             "严格只输出一个 JSON 对象，格式如下：\n"
-            '{"should_revise": true/false, "daily_outfit": "可选，仅当换衣服时填写<=80字", '
+            '{"should_revise": true/false, "daily_outfit": "可选，仅当角色确实换上了另一套不同衣服时填写<=80字；仅提及当前已穿衣服时务必留空或省略", '
             '"revisions": [{"local_date": "YYYY-MM-DD", "hour": 14, "timing": "now或scheduled", '
             '"start_minute": 0, "duration_minutes": 60, "room_id": "合法room_id", '
             '"activity": "改写后的活动", "companion_with": ["user"], "reason": "改写原因"}]}\n'
@@ -4462,6 +4471,7 @@ class ScheduleService:
         moved_event: dict[str, Any] | None = None
         woke_up_triggered = False
         outfit_updated: str | None = None
+        pending_outfit_text: str | None = None
         walk_enabled = self._is_walk_enabled()
         now_iso = utc_now_iso()
 
@@ -5034,38 +5044,175 @@ class ScheduleService:
                     )
 
             if new_outfit:
-                outfit_cfg = await self._read_config_dict_in_conn(conn, "daily_outfit_by_char_date")
-                outfit_cfg[f"{character_id}:{today_str}"] = new_outfit
-                await self._write_config_dict_in_conn(
-                    conn, "daily_outfit_by_char_date", outfit_cfg, now_iso, max_entries=60
-                )
-                outfit_updated = new_outfit
+                pending_outfit_text = new_outfit
 
-        # Gate 4: Sync outfit to wardrobe_store + real-time WebSocket push (outside DB transaction)
+        # Gate 4: Smart wardrobe match & sync to wardrobe_store (prevents wiping wardrobe metadata on outfit mentions)
         revised_outfit_obj: dict[str, Any] | None = None
-        if outfit_updated:
+        if pending_outfit_text:
             try:
-                wear_res = await wardrobe_store.wear_outfit(
+                existing_outfit = await wardrobe_store.get_current_outfit(
                     self.db,
                     character_id,
-                    name="",
-                    description=outfit_updated,
-                    source="chat_change",
-                    trigger_message_id=trigger_message_id,
                     local_date=today_str,
-                    hour=current_hour,
                 )
-                if isinstance(wear_res, dict) and "current_outfit" in wear_res:
-                    raw_cur = wear_res.get("current_outfit")
-                    revised_outfit_obj = raw_cur if isinstance(raw_cur, dict) else None
-                elif isinstance(wear_res, dict):
-                    revised_outfit_obj = wear_res
+                if existing_outfit is None:
+                    existing_outfit = await wardrobe_store.get_current_outfit(self.db, character_id)
+
+                matched_wardrobe_item = await wardrobe_store.match_wardrobe_item_by_text(
+                    self.db,
+                    character_id,
+                    pending_outfit_text,
+                    current_outfit=existing_outfit,
+                )
+                existing_item_id = (
+                    str(existing_outfit.get("wardrobe_item_id") or "").strip()
+                    if isinstance(existing_outfit, dict)
+                    else ""
+                )
+
+                if matched_wardrobe_item is not None and existing_item_id and matched_wardrobe_item["id"] == existing_item_id:
+                    # Mentioned the already-worn wardrobe item -> preserve all wardrobe metadata verbatim!
+                    logger.info(
+                        "schedule_revisor matched currently worn wardrobe item %s (%r) for char=%s; "
+                        "preserving wardrobe_item_id/name/visual_tags/image_asset_id/image_style",
+                        matched_wardrobe_item["id"],
+                        matched_wardrobe_item["name"],
+                        character_id,
+                    )
+                    if isinstance(existing_outfit, dict) and str(existing_outfit.get("local_date") or "") != today_str:
+                        wear_res = await wardrobe_store.wear_outfit(
+                            self.db,
+                            character_id,
+                            wardrobe_item_id=matched_wardrobe_item["id"],
+                            name=str(matched_wardrobe_item.get("name") or ""),
+                            description=str(matched_wardrobe_item.get("description") or ""),
+                            category=str(matched_wardrobe_item.get("category") or "outdoor"),
+                            visual_tags=str(matched_wardrobe_item.get("visual_tags") or ""),
+                            accessories_text=str(existing_outfit.get("accessories_text") or ""),
+                            state_note=str(existing_outfit.get("state_note") or ""),
+                            image_asset_id=matched_wardrobe_item.get("image_asset_id"),
+                            image_etag=matched_wardrobe_item.get("image_etag"),
+                            image_style=str(matched_wardrobe_item.get("image_style") or ""),
+                            source="chat_change",
+                            trigger_message_id=trigger_message_id,
+                            local_date=today_str,
+                            hour=current_hour,
+                        )
+                        if isinstance(wear_res, dict) and "current_outfit" in wear_res:
+                            raw_cur = wear_res.get("current_outfit")
+                            revised_outfit_obj = raw_cur if isinstance(raw_cur, dict) else None
+                        elif isinstance(wear_res, dict):
+                            revised_outfit_obj = wear_res
+                        outfit_updated = (
+                            wardrobe_store.format_outfit_one_line(
+                                revised_outfit_obj, max_chars=_OUTFIT_MAX_CHARS
+                            )
+                            or str(matched_wardrobe_item.get("name") or pending_outfit_text)
+                        )
+                    else:
+                        # Already wearing this exact wardrobe item today; keep current_outfit untouched.
+                        outfit_updated = None
+                elif matched_wardrobe_item is not None:
+                    # Matched another wardrobe item -> switch with full wardrobe metadata!
+                    logger.info(
+                        "schedule_revisor matched wardrobe item %s (%r) for char=%s; "
+                        "switching outfit with full wardrobe metadata",
+                        matched_wardrobe_item["id"],
+                        matched_wardrobe_item["name"],
+                        character_id,
+                    )
+                    wear_res = await wardrobe_store.wear_outfit(
+                        self.db,
+                        character_id,
+                        wardrobe_item_id=matched_wardrobe_item["id"],
+                        name=str(matched_wardrobe_item.get("name") or ""),
+                        description=str(matched_wardrobe_item.get("description") or pending_outfit_text),
+                        category=str(matched_wardrobe_item.get("category") or "outdoor"),
+                        visual_tags=str(matched_wardrobe_item.get("visual_tags") or ""),
+                        image_asset_id=matched_wardrobe_item.get("image_asset_id"),
+                        image_etag=matched_wardrobe_item.get("image_etag"),
+                        image_style=str(matched_wardrobe_item.get("image_style") or ""),
+                        source="chat_change",
+                        trigger_message_id=trigger_message_id,
+                        local_date=today_str,
+                        hour=current_hour,
+                    )
+                    if isinstance(wear_res, dict) and "current_outfit" in wear_res:
+                        raw_cur = wear_res.get("current_outfit")
+                        revised_outfit_obj = raw_cur if isinstance(raw_cur, dict) else None
+                    elif isinstance(wear_res, dict):
+                        revised_outfit_obj = wear_res
+                    outfit_updated = (
+                        wardrobe_store.format_outfit_one_line(
+                            revised_outfit_obj, max_chars=_OUTFIT_MAX_CHARS
+                        )
+                        or pending_outfit_text
+                    )
+                else:
+                    # Genuinely custom non-wardrobe temporary outfit -> populate English visual_tags & log!
+                    custom_visual_tags = ""
+                    try:
+                        from app.world.wardrobe_service import translate_outfit_to_visual_tags
+
+                        custom_visual_tags = translate_outfit_to_visual_tags(
+                            description=pending_outfit_text,
+                            category="outdoor",
+                        )
+                    except Exception as tag_exc:
+                        logger.debug(
+                            "Lightweight outfit visual_tags translation failed for char=%s: %s",
+                            character_id,
+                            tag_exc,
+                        )
+                    logger.info(
+                        "schedule_revisor applying custom non-wardrobe outfit for char=%s: desc=%r visual_tags=%r",
+                        character_id,
+                        pending_outfit_text,
+                        custom_visual_tags,
+                    )
+                    wear_res = await wardrobe_store.wear_outfit(
+                        self.db,
+                        character_id,
+                        name="",
+                        description=pending_outfit_text,
+                        visual_tags=custom_visual_tags,
+                        source="chat_change",
+                        trigger_message_id=trigger_message_id,
+                        local_date=today_str,
+                        hour=current_hour,
+                    )
+                    if isinstance(wear_res, dict) and "current_outfit" in wear_res:
+                        raw_cur = wear_res.get("current_outfit")
+                        revised_outfit_obj = raw_cur if isinstance(raw_cur, dict) else None
+                    elif isinstance(wear_res, dict):
+                        revised_outfit_obj = wear_res
+                    outfit_updated = pending_outfit_text
             except Exception as exc:
                 logger.warning(
                     "schedule_revisor failed syncing revised outfit to wardrobe_store for char=%s: %s",
                     character_id,
                     exc,
                 )
+                try:
+                    async with self.db.write_transaction() as fallback_conn:
+                        outfit_cfg = await self._read_config_dict_in_conn(
+                            fallback_conn, "daily_outfit_by_char_date"
+                        )
+                        outfit_cfg[f"{character_id}:{today_str}"] = pending_outfit_text
+                        await self._write_config_dict_in_conn(
+                            fallback_conn,
+                            "daily_outfit_by_char_date",
+                            outfit_cfg,
+                            now_iso,
+                            max_entries=60,
+                        )
+                    outfit_updated = pending_outfit_text
+                except Exception as fb_exc:
+                    logger.warning(
+                        "schedule_revisor fallback daily_outfit_by_char_date write failed for char=%s: %s",
+                        character_id,
+                        fb_exc,
+                    )
 
         revised = bool(applied or outfit_updated)
         if revised:

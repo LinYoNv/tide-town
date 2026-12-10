@@ -390,8 +390,12 @@ def test_wardrobe_service_item_ref_daily_preview_and_real_unconfigured_400(tmp_p
             await update_town_weather(db, "晴朗微风 22°C")
             ws_hub.events.clear()
 
-            # 1) Generate item_display via gpt_image
-            res_gpt = await svc.generate_item_reference_image(item["id"], backend_override="gpt_image")
+            # 1) Generate item_display via gpt_image (explicit style="item_display"; non-accessory defaults to character_tryon)
+            res_gpt = await svc.generate_item_reference_image(
+                item["id"],
+                backend_override="gpt_image",
+                style="item_display",
+            )
             assert res_gpt["backend_used"] == "gpt_image"
             assert "no humans" in res_gpt["prompt_used"].lower()
             assert "flat lay clothing photography" in res_gpt["prompt_used"].lower()
@@ -798,7 +802,7 @@ def test_wardrobe_item_generate_ref_image_gpt_and_nai_syncs_current_outfit(tmp_p
         r_gpt = client.post(
             f"/api/wardrobe/items/{item_id}/generate-reference-image",
             headers=headers,
-            json={"backend_override": "gpt_image"},
+            json={"backend_override": "gpt_image", "style": "item_display"},
         )
         assert r_gpt.status_code == 200, r_gpt.text
         d_gpt = r_gpt.json()

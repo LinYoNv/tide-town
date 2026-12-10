@@ -50,8 +50,190 @@ OUTFIT_EXTRA_TEXT_MAX_CHARS = 200
 TOWN_WEATHER_RETENTION_DAYS = 30
 DAILY_OUTFIT_CONFIG_MAX_ENTRIES = 60
 
+WARDROBE_IMAGE_STYLES: tuple[str, ...] = ("", "character_tryon", "item_display")
+
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WS_RE = re.compile(r"\s+")
+_OUTFIT_MATCH_PUNCT_RE = re.compile(
+    r"[\s，。、；：！？,.;:!?（）()【】\[\]「」『』《》\"'“”‘’·\-+/_~～]+"
+)
+_OUTFIT_MATCH_LEAD_FILLER_RE = re.compile(
+    r"^(?:今天穿着?|今日穿着?|目前穿着?|现在穿着?|身上穿着?|换上了?|换成了?|改穿了?|穿上了?|穿着|身穿|一身|一套|一件|一条)+"
+)
+_OUTFIT_MATCH_TAIL_SUFFIXES: tuple[str, ...] = (
+    "穿搭",
+    "套装",
+    "服饰",
+    "装扮",
+    "搭配",
+    "造型",
+    "组合",
+)
+_OUTFIT_MATCH_FILLER_BIGRAMS: frozenset[str] = frozenset(
+    {
+        "套装",
+        "穿搭",
+        "服饰",
+        "衣服",
+        "装扮",
+        "搭配",
+        "造型",
+        "款式",
+        "风格",
+        "日常",
+        "外出",
+        "居家",
+        "今天",
+        "今日",
+        "穿着",
+        "换上",
+        "换成",
+        "一件",
+        "一套",
+        "一条",
+        "一身",
+        "配着",
+        "搭配",
+    }
+)
+_OUTFIT_MATCH_PURE_COLOR_BIGRAMS: frozenset[str] = frozenset(
+    {
+        "米白",
+        "奶白",
+        "纯白",
+        "雪白",
+        "白色",
+        "黑色",
+        "纯黑",
+        "墨黑",
+        "粉色",
+        "浅粉",
+        "樱粉",
+        "淡粉",
+        "蓝色",
+        "浅蓝",
+        "深蓝",
+        "天蓝",
+        "藏青",
+        "雾蓝",
+        "红色",
+        "酒红",
+        "深红",
+        "绯红",
+        "米色",
+        "米杏",
+        "卡其",
+        "燕麦",
+        "灰色",
+        "浅灰",
+        "深灰",
+        "绿色",
+        "浅绿",
+        "墨绿",
+        "紫色",
+        "浅紫",
+        "淡紫",
+        "黄色",
+        "鹅黄",
+        "淡黄",
+        "棕色",
+        "浅棕",
+        "深棕",
+        "焦糖",
+        "驼色",
+        "杏色",
+        "银色",
+        "金色",
+    }
+)
+
+# Explicit color family grouping used to hard-block contradictory color fuzzy matches
+# (e.g. 白色连帽卫衣 vs 黑色连帽卫衣) while still allowing same-family aliases (奶白 vs 米白).
+_OUTFIT_COLOR_FAMILY_TERMS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("white", ("象牙白", "米白", "奶白", "乳白", "雪白", "纯白", "月白", "白色", "白")),
+    ("black", ("墨黑", "炭黑", "深黑", "纯黑", "漆黑", "黑色", "黑")),
+    ("gray", ("浅灰", "深灰", "银灰", "烟灰", "雾灰", "炭灰", "灰色", "灰")),
+    ("red", ("酒红", "猩红", "绯红", "深红", "正红", "暗红", "砖红", "枣红", "朱红", "大红", "红色", "红")),
+    ("pink", ("蜜桃粉", "樱粉", "浅粉", "桃粉", "玫红", "淡粉", "粉红", "嫩粉", "藕粉", "裸粉", "粉色", "粉")),
+    (
+        "blue",
+        (
+            "牛仔蓝",
+            "浅蓝",
+            "深蓝",
+            "藏青",
+            "天蓝",
+            "宝蓝",
+            "雾蓝",
+            "海蓝",
+            "湖蓝",
+            "冰蓝",
+            "靛蓝",
+            "蔚蓝",
+            "淡青",
+            "水青",
+            "青色",
+            "蓝色",
+            "蓝",
+            "青",
+        ),
+    ),
+    ("green", ("牛油果绿", "薄荷绿", "墨绿", "浅绿", "军绿", "翠绿", "嫩绿", "草绿", "橄榄绿", "绿色", "绿")),
+    ("yellow", ("柠檬黄", "米黄", "鹅黄", "姜黄", "淡黄", "明黄", "暖黄", "金色", "黄色", "黄", "金")),
+    ("purple", ("薰衣草紫", "香芋紫", "浅紫", "深紫", "淡紫", "丁香紫", "葡萄紫", "紫色", "紫")),
+    (
+        "brown",
+        (
+            "咖啡色",
+            "焦糖色",
+            "奶茶色",
+            "卡其色",
+            "巧克力",
+            "驼色",
+            "浅棕",
+            "深棕",
+            "棕色",
+            "浅咖",
+            "深咖",
+            "咖色",
+            "咖啡",
+            "焦糖",
+            "奶茶",
+            "卡其",
+            "栗色",
+            "可可",
+            "棕",
+            "咖",
+            "驼",
+        ),
+    ),
+    ("orange", ("珊瑚橘", "橘红", "橙红", "橘色", "橙色", "焦橘", "橘", "橙")),
+)
+_OUTFIT_COLOR_TERM_TO_FAMILY: dict[str, str] = {
+    term: family
+    for family, terms in _OUTFIT_COLOR_FAMILY_TERMS
+    for term in terms
+}
+_OUTFIT_COLOR_TERM_RE = re.compile(
+    "|".join(
+        re.escape(term)
+        for term in sorted(_OUTFIT_COLOR_TERM_TO_FAMILY, key=len, reverse=True)
+    )
+)
+# Mask common non-garment compounds (drinks, places, body/hair/eye traits) so they never
+# trigger spurious clothing color contradictions (e.g. "咖啡馆喝红茶", "银发", "黑瞳").
+_NON_CLOTHING_COLOR_CONTEXT_RE = re.compile(
+    r"咖啡(?:馆|厅|店|屋|机|杯|豆|桌|香)|(?:喝|买|泡|端|点)咖啡|"
+    r"(?:喝|买|端|点)奶茶|奶茶(?:店|杯|铺)|"
+    r"红茶|红酒|红豆|红包|红灯|红唇|红润|口红|腮红|脸红|泛红|微红|涨红|耳红|"
+    r"白桃|白天|白开水|空白|明白|表白|告白|独白|留白|白皙|"
+    r"黑夜|天黑|擦黑|黑板|黑咖啡|冰咖啡|"
+    r"青春|青年|青梅|青草|沥青|"
+    r"绿茶|绿植|绿灯|绿豆|黄昏|昏黄|蛋黄|"
+    r"粉丝|面粉|淀粉|花粉|粉尘|米粉|紫外线|紫菜|灰尘|积灰|心灰|"
+    r"金属|五金|现金|奖金|租金|押金|棕榈|骆驼|驼背|橙汁|橘子|"
+    r"(?:黑|白|银|金|棕|蓝|红|粉|紫|绿|灰)(?:发|瞳|眼|眸|眉)"
+)
 
 _CATEGORY_ZH: dict[str, str] = {
     "outdoor": "外出",
@@ -92,6 +274,7 @@ __all__ = [
     "needs_outfit_processing",
     "needs_photo_lookback",
     # Store helpers & DB operations
+    "WARDROBE_IMAGE_STYLES",
     "parse_current_outfit_json",
     "list_wardrobe_items",
     "get_wardrobe_item",
@@ -99,6 +282,7 @@ __all__ = [
     "batch_create_wardrobe_items",
     "update_wardrobe_item",
     "delete_wardrobe_item",
+    "match_wardrobe_item_by_text",
     "get_current_outfit",
     "wear_outfit",
     "set_outfit_lock",
@@ -325,6 +509,29 @@ def _clean_optional_asset(
     return aid, etag
 
 
+def _validate_image_style(image_style: Any) -> str:
+    if image_style is None:
+        return ""
+    if not isinstance(image_style, str):
+        raise AppError("ERR_INVALID_INPUT", "image_style 必须为字符串", status_code=400)
+    cleaned = image_style.strip()
+    if cleaned not in WARDROBE_IMAGE_STYLES:
+        raise AppError(
+            "ERR_INVALID_IMAGE_STYLE",
+            f"非法服饰参考图风格：{image_style!r}",
+            status_code=400,
+            detail={"image_style": image_style, "allowed": list(WARDROBE_IMAGE_STYLES)},
+        )
+    return cleaned
+
+
+def _normalize_image_style_safe(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    return cleaned if cleaned in WARDROBE_IMAGE_STYLES else ""
+
+
 async def _ensure_character_exists(db: Database, character_id: str) -> None:
     row = await db.fetchone("SELECT id FROM characters WHERE id = ?", (character_id,))
     if row is None:
@@ -411,8 +618,10 @@ async def _upsert_character_outfit_in_conn(
 
 
 def _row_to_wardrobe_item(row: aiosqlite.Row) -> dict[str, Any]:
+    keys = set(row.keys())
     asset_id = row["image_asset_id"] or None
     etag = normalize_etag(row["image_etag"]) or None if asset_id else None
+    image_style = _normalize_image_style_safe(row["image_style"]) if "image_style" in keys else ""
     return {
         "id": str(row["id"]),
         "character_id": str(row["character_id"]),
@@ -424,6 +633,7 @@ def _row_to_wardrobe_item(row: aiosqlite.Row) -> dict[str, Any]:
         "weather_tags": [str(t) for t in _parse_json_list(row["weather_tags_json"]) if isinstance(t, str)],
         "image_asset_id": asset_id,
         "image_etag": etag,
+        "image_style": image_style,
         "image_url": build_wardrobe_asset_url(asset_id, etag),
         "source": str(row["source"]),
         "source_message_id": int(row["source_message_id"]) if row["source_message_id"] is not None else None,
@@ -474,11 +684,13 @@ def _build_current_outfit_dict(
     state_note: str,
     image_asset_id: str | None,
     image_etag: str | None,
+    image_style: str = "",
     source: str,
     locked_by_user: bool,
     updated_at: str,
 ) -> dict[str, Any]:
     clean_aid, clean_etag = _clean_optional_asset(image_asset_id, image_etag)
+    clean_style = _normalize_image_style_safe(image_style) if clean_aid else ""
     return {
         "local_date": local_date,
         "wardrobe_item_id": wardrobe_item_id or None,
@@ -490,6 +702,7 @@ def _build_current_outfit_dict(
         "state_note": state_note,
         "image_asset_id": clean_aid,
         "image_etag": clean_etag,
+        "image_style": clean_style,
         "image_url": build_wardrobe_asset_url(clean_aid, clean_etag),
         "source": source or "fallback",
         "locked_by_user": bool(locked_by_user),
@@ -517,6 +730,7 @@ def parse_current_outfit_json(raw: Any) -> dict[str, Any] | None:
         state_note=str(data.get("state_note") or ""),
         image_asset_id=str(data["image_asset_id"]) if data.get("image_asset_id") else None,
         image_etag=str(data["image_etag"]) if data.get("image_etag") else None,
+        image_style=str(data.get("image_style") or ""),
         source=str(data.get("source") or "fallback"),
         locked_by_user=bool(data.get("locked_by_user", False)),
         updated_at=str(data.get("updated_at") or ""),
@@ -528,6 +742,13 @@ def _outfit_from_log_row(row: aiosqlite.Row, *, updated_at: str | None = None) -
     asset_id = str(row["image_asset_id"]) if row["image_asset_id"] else None
     joined_etag = row["joined_image_etag"] if "joined_image_etag" in keys else None
     joined_cat = row["joined_category"] if "joined_category" in keys else None
+    joined_style = row["joined_image_style"] if "joined_image_style" in keys else ""
+    joined_aid = row["joined_image_asset_id"] if "joined_image_asset_id" in keys else None
+    effective_style = (
+        str(joined_style or "")
+        if asset_id and (not joined_aid or str(joined_aid) == asset_id)
+        else ""
+    )
     return _build_current_outfit_dict(
         local_date=str(row["local_date"]),
         wardrobe_item_id=str(row["wardrobe_item_id"]) if row["wardrobe_item_id"] else None,
@@ -539,6 +760,7 @@ def _outfit_from_log_row(row: aiosqlite.Row, *, updated_at: str | None = None) -
         state_note=str(row["state_note"] or ""),
         image_asset_id=asset_id,
         image_etag=str(joined_etag) if joined_etag else None,
+        image_style=effective_style,
         source=str(row["source"] or "fallback"),
         locked_by_user=bool(row["locked_by_user"]),
         updated_at=updated_at or str(row["created_at"]),
@@ -661,6 +883,7 @@ async def create_wardrobe_item(
     weather_tags: list[str] | None = None,
     image_asset_id: str | None = None,
     image_etag: str | None = None,
+    image_style: str = "",
     source: str = "user",
     source_message_id: int | None = None,
     is_favorite: bool = False,
@@ -676,6 +899,7 @@ async def create_wardrobe_item(
     clean_seasons = _validate_seasons(seasons)
     clean_weather_tags = _validate_weather_tags(weather_tags)
     clean_aid, clean_etag = _clean_optional_asset(image_asset_id, image_etag)
+    clean_image_style = _validate_image_style(image_style)
 
     item_id = _new_id("wi")
     now_iso = utc_now_iso()
@@ -686,11 +910,11 @@ async def create_wardrobe_item(
             """
             INSERT INTO wardrobe_items (
                 id, character_id, name, category, description, visual_tags,
-                seasons_json, weather_tags_json, image_asset_id, image_etag,
+                seasons_json, weather_tags_json, image_asset_id, image_etag, image_style,
                 source, source_message_id, is_favorite, wear_count,
                 last_worn_date, archived, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?)
             """,
             (
                 item_id,
@@ -703,6 +927,7 @@ async def create_wardrobe_item(
                 json.dumps(clean_weather_tags, ensure_ascii=False),
                 clean_aid,
                 clean_etag,
+                clean_image_style,
                 clean_source,
                 msg_id,
                 1 if is_favorite else 0,
@@ -757,6 +982,7 @@ async def batch_create_wardrobe_items(
                     "weather_tags": _validate_weather_tags(entry.get("weather_tags")),
                     "image_asset_id": clean_aid,
                     "image_etag": clean_etag,
+                    "image_style": _validate_image_style(entry.get("image_style", "")),
                     "source": _validate_item_source(entry.get("source") or default_source),
                     "source_message_id": int(msg_raw) if msg_raw is not None else None,
                     "is_favorite": bool(entry.get("is_favorite", False)),
@@ -772,11 +998,11 @@ async def batch_create_wardrobe_items(
                 """
                 INSERT INTO wardrobe_items (
                     id, character_id, name, category, description, visual_tags,
-                    seasons_json, weather_tags_json, image_asset_id, image_etag,
+                    seasons_json, weather_tags_json, image_asset_id, image_etag, image_style,
                     source, source_message_id, is_favorite, wear_count,
                     last_worn_date, archived, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?)
                 """,
                 (
                     item_id,
@@ -789,6 +1015,7 @@ async def batch_create_wardrobe_items(
                     json.dumps(data["weather_tags"], ensure_ascii=False),
                     data["image_asset_id"],
                     data["image_etag"],
+                    data["image_style"],
                     data["source"],
                     data["source_message_id"],
                     1 if data["is_favorite"] else 0,
@@ -880,6 +1107,19 @@ async def update_wardrobe_item(
         else:
             new_etag = str(existing_row["image_etag"]) if existing_row["image_etag"] else None
 
+    existing_keys = set(existing_row.keys())
+    old_image_style = (
+        _normalize_image_style_safe(existing_row["image_style"])
+        if "image_style" in existing_keys
+        else ""
+    )
+    if "image_style" in updates:
+        new_image_style = _validate_image_style(updates.get("image_style"))
+    elif "image_asset_id" in updates and new_asset_id != old_asset_id:
+        new_image_style = ""
+    else:
+        new_image_style = old_image_style
+
     now_iso = utc_now_iso()
     async with db.write_transaction() as conn:
         await conn.execute(
@@ -887,7 +1127,7 @@ async def update_wardrobe_item(
             UPDATE wardrobe_items
             SET name = ?, category = ?, description = ?, visual_tags = ?,
                 seasons_json = ?, weather_tags_json = ?, image_asset_id = ?, image_etag = ?,
-                is_favorite = ?, archived = ?, updated_at = ?
+                image_style = ?, is_favorite = ?, archived = ?, updated_at = ?
             WHERE id = ?
             """,
             (
@@ -899,6 +1139,7 @@ async def update_wardrobe_item(
                 new_weather_tags_json,
                 new_asset_id,
                 new_etag,
+                new_image_style,
                 new_is_favorite,
                 new_archived,
                 now_iso,
@@ -925,6 +1166,7 @@ async def update_wardrobe_item(
                 state_note=cur_outfit["state_note"],
                 image_asset_id=new_asset_id,
                 image_etag=new_etag,
+                image_style=new_image_style,
                 source=cur_outfit["source"],
                 locked_by_user=cur_outfit["locked_by_user"],
                 updated_at=now_iso,
@@ -995,6 +1237,7 @@ async def delete_wardrobe_item(
                 state_note=cur_outfit["state_note"],
                 image_asset_id=None if clear_img else cur_outfit["image_asset_id"],
                 image_etag=None if clear_img else cur_outfit["image_etag"],
+                image_style="" if clear_img else str(cur_outfit.get("image_style") or ""),
                 source=cur_outfit["source"],
                 locked_by_user=cur_outfit["locked_by_user"],
                 updated_at=now_iso,
@@ -1062,7 +1305,8 @@ async def get_current_outfit(
 
     log_row = await db.fetchone(
         """
-        SELECT l.*, w.image_etag AS joined_image_etag, w.category AS joined_category
+        SELECT l.*, w.image_etag AS joined_image_etag, w.category AS joined_category,
+               w.image_style AS joined_image_style, w.image_asset_id AS joined_image_asset_id
         FROM character_outfit_logs l
         LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
         WHERE l.character_id = ? AND l.local_date = ?
@@ -1108,6 +1352,7 @@ async def wear_outfit(
     state_note: str = "",
     image_asset_id: str | None = None,
     image_etag: str | None = None,
+    image_style: str | None = None,
     source: str = "manual",
     locked_by_user: bool | None = None,
     trigger_message_id: int | None = None,
@@ -1172,12 +1417,29 @@ async def wear_outfit(
             resolved_desc = str(item_row["description"])
         resolved_category = str(item_row["category"])
         resolved_vtags = raw_visual_tags_input if raw_visual_tags_input.strip() else str(item_row["visual_tags"] or "")
+        item_row_keys = set(item_row.keys())
+        item_row_style = (
+            _normalize_image_style_safe(item_row["image_style"])
+            if "image_style" in item_row_keys
+            else ""
+        )
         if image_asset_id and image_asset_id.strip():
             resolved_aid, resolved_etag = _clean_optional_asset(image_asset_id, image_etag)
+            if image_style is not None:
+                resolved_image_style = _validate_image_style(image_style)
+            elif resolved_aid and resolved_aid == (item_row["image_asset_id"] or None):
+                resolved_image_style = item_row_style
+            else:
+                resolved_image_style = ""
         else:
             resolved_aid, resolved_etag = _clean_optional_asset(
                 item_row["image_asset_id"],
                 item_row["image_etag"],
+            )
+            resolved_image_style = (
+                _validate_image_style(image_style)
+                if image_style is not None
+                else item_row_style
             )
     else:
         resolved_name = name.strip() if isinstance(name, str) else ""
@@ -1196,6 +1458,7 @@ async def wear_outfit(
         resolved_category = category
         resolved_vtags = raw_visual_tags_input
         resolved_aid, resolved_etag = _clean_optional_asset(image_asset_id, image_etag)
+        resolved_image_style = _validate_image_style(image_style) if image_style is not None else ""
 
     now_iso = utc_now_iso()
     log_id = _new_id("ol")
@@ -1275,6 +1538,7 @@ async def wear_outfit(
             state_note=state_note,
             image_asset_id=resolved_aid,
             image_etag=resolved_etag,
+            image_style=resolved_image_style,
             source=clean_source,
             locked_by_user=effective_locked,
             updated_at=now_iso,
@@ -1672,11 +1936,11 @@ async def claim_pending_gift(
                     """
                     INSERT INTO wardrobe_items (
                         id, character_id, name, category, description, visual_tags,
-                        seasons_json, weather_tags_json, image_asset_id, image_etag,
+                        seasons_json, weather_tags_json, image_asset_id, image_etag, image_style,
                         source, source_message_id, is_favorite, wear_count,
                         last_worn_date, archived, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'gift', ?, 0, 0, NULL, 0, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'gift', ?, 0, 0, NULL, 0, ?, ?)
                     """,
                     (
                         new_item_id,
@@ -1689,6 +1953,7 @@ async def claim_pending_gift(
                         json.dumps(item_weather_tags, ensure_ascii=False),
                         aid,
                         etag,
+                        _normalize_image_style_safe(item_data.get("image_style", "")),
                         trigger_msg_id,
                         now_iso,
                         now_iso,
@@ -1843,7 +2108,8 @@ async def undo_gift_item(
             cur_date = (cur_outfit.get("local_date") if cur_outfit else "") or today_str
             async with conn.execute(
                 """
-                SELECT l.*, w.image_etag AS joined_image_etag, w.category AS joined_category
+                SELECT l.*, w.image_etag AS joined_image_etag, w.category AS joined_category,
+                       w.image_style AS joined_image_style, w.image_asset_id AS joined_image_asset_id
                 FROM character_outfit_logs l
                 LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
                 WHERE l.character_id = ?
@@ -1895,8 +2161,253 @@ async def undo_gift_item(
 
 
 # ---------------------------------------------------------------------------
-# 5. Prompt & Schedule Planner Wardrobe Builders
+# 5. Outfit Text Matching & Schedule Planner Wardrobe Builders
 # ---------------------------------------------------------------------------
+
+
+def _normalize_outfit_match_text(text: str) -> str:
+    cleaned = _OUTFIT_MATCH_PUNCT_RE.sub("", (text or "").strip().lower())
+    cleaned = _OUTFIT_MATCH_LEAD_FILLER_RE.sub("", cleaned)
+    return cleaned
+
+
+def _strip_outfit_name_suffix(norm_name: str) -> str:
+    core = norm_name
+    for suffix in _OUTFIT_MATCH_TAIL_SUFFIXES:
+        if core.endswith(suffix) and len(core) - len(suffix) >= 2:
+            core = core[: -len(suffix)]
+            break
+    return core
+
+
+def _extract_meaningful_bigrams(norm_text: str) -> tuple[set[str], set[str]]:
+    """Return ``(all_non_filler_bigrams, distinguishing_non_color_bigrams)``."""
+    all_bg: set[str] = set()
+    dist_bg: set[str] = set()
+    n = len(norm_text)
+    if n < 2:
+        return all_bg, dist_bg
+    for i in range(n - 1):
+        bg = norm_text[i : i + 2]
+        if bg in _OUTFIT_MATCH_FILLER_BIGRAMS:
+            continue
+        all_bg.add(bg)
+        if bg not in _OUTFIT_MATCH_PURE_COLOR_BIGRAMS:
+            dist_bg.add(bg)
+    return all_bg, dist_bg
+
+
+def _lcs_length(a: str, b: str) -> int:
+    """Compute longest common subsequence length between two bounded short strings."""
+    if not a or not b:
+        return 0
+    if len(a) > 64:
+        a = a[:64]
+    if len(b) > 120:
+        b = b[:120]
+    prev = [0] * (len(b) + 1)
+    for ca in a:
+        curr = [0] * (len(b) + 1)
+        for j, cb in enumerate(b, start=1):
+            if ca == cb:
+                curr[j] = prev[j - 1] + 1
+            else:
+                left = curr[j - 1]
+                up = prev[j]
+                curr[j] = left if left >= up else up
+        prev = curr
+    return prev[-1]
+
+
+def _extract_explicit_color_families(norm_text: str) -> frozenset[str]:
+    """Extract normalized clothing color family IDs from normalized Chinese outfit text."""
+    if not norm_text:
+        return frozenset()
+    scrubbed = _NON_CLOTHING_COLOR_CONTEXT_RE.sub("|", norm_text)
+    families: set[str] = set()
+    for match in _OUTFIT_COLOR_TERM_RE.finditer(scrubbed):
+        fam = _OUTFIT_COLOR_TERM_TO_FAMILY.get(match.group(0))
+        if fam:
+            families.add(fam)
+    return frozenset(families)
+
+
+def _score_wardrobe_item_match(
+    norm_text: str,
+    text_all_bg: set[str],
+    text_dist_bg: set[str],
+    item: dict[str, Any],
+    *,
+    text_colors: frozenset[str] | None = None,
+) -> tuple[float, int]:
+    """Return ``(similarity_score, specificity_tiebreak)`` in ``[0.0, 1.0]``."""
+    raw_name = str(item.get("name") or "")
+    norm_name = _normalize_outfit_match_text(raw_name)
+    core_name = _strip_outfit_name_suffix(norm_name)
+
+    best_score = 0.0
+    specificity = len(core_name)
+
+    # 1. Exact name match
+    if norm_name and norm_text == norm_name:
+        return 1.0, len(norm_name)
+    if core_name and norm_text == core_name:
+        return 0.98, len(core_name)
+
+    # Hard guard: when both query text and item core name declare explicit clothing color
+    # families with an EMPTY intersection (e.g. 白色连帽卫衣 vs 黑色连帽卫衣, 红裙 vs 粉红裙),
+    # reject immediately so contradictory colors never trigger containment/fuzzy/description matches.
+    resolved_text_colors = (
+        _extract_explicit_color_families(norm_text) if text_colors is None else text_colors
+    )
+    name_colors = _extract_explicit_color_families(core_name or norm_name)
+    if resolved_text_colors and name_colors and not (resolved_text_colors & name_colors):
+        return 0.0, 0
+
+    # 1b. Direct containment match on item name / core name
+    if len(norm_name) >= 2 and norm_name in norm_text:
+        return 0.95, len(norm_name)
+    if len(core_name) >= 2 and core_name in norm_text:
+        return 0.92, len(core_name)
+    if (
+        len(norm_text) >= 3
+        and norm_name
+        and norm_text in norm_name
+        and (len(norm_text) / len(norm_name)) >= 0.55
+    ):
+        _, sub_dist = _extract_meaningful_bigrams(norm_text)
+        if sub_dist:
+            return 0.88, len(norm_text)
+
+    # 2. Abbreviated / ordered subsequence + bigram overlap against core item name
+    if len(core_name) >= 3:
+        name_all_bg, name_dist_bg = _extract_meaningful_bigrams(core_name)
+        common_dist = name_dist_bg & text_dist_bg
+        common_all = name_all_bg & text_all_bg
+        if common_dist:
+            lcs_len = _lcs_length(core_name, norm_text)
+            if lcs_len >= 3:
+                lcs_cov_name = lcs_len / len(core_name)
+                lcs_cov_text = lcs_len / max(len(norm_text), 1)
+                bg_cov_name = len(common_all) / max(len(name_all_bg), 1)
+                bg_cov_text = len(common_all) / max(len(text_all_bg), 1)
+                # Require meaningful distinguishing overlap (prevents pure-color-only false positives)
+                if len(common_dist) >= 2 or (len(name_dist_bg) <= 2 and lcs_cov_name >= 0.65):
+                    name_sim = 0.5 * max(lcs_cov_name, 0.85 * lcs_cov_text) + 0.5 * max(
+                        bg_cov_name, 0.85 * bg_cov_text
+                    )
+                    if name_sim > best_score:
+                        best_score = min(0.86, name_sim)
+                        specificity = len(common_dist) * 10 + lcs_len
+
+    # 3. Secondary description overlap (useful when item name is poetic/abstract)
+    norm_desc = _normalize_outfit_match_text(str(item.get("description") or ""))
+    if len(norm_desc) >= 6:
+        desc_colors = _extract_explicit_color_families(norm_desc)
+        desc_color_conflict = bool(
+            resolved_text_colors and desc_colors and not (resolved_text_colors & desc_colors)
+        )
+        if not desc_color_conflict:
+            if len(norm_text) >= 6 and (norm_text in norm_desc or norm_desc in norm_text):
+                desc_score = 0.78
+                if desc_score > best_score:
+                    best_score = desc_score
+                    specificity = min(len(norm_text), len(norm_desc))
+            else:
+                desc_all_bg, desc_dist_bg = _extract_meaningful_bigrams(norm_desc)
+                common_desc_dist = desc_dist_bg & text_dist_bg
+                if len(common_desc_dist) >= 4:
+                    cov_desc = len(common_desc_dist) / max(len(desc_dist_bg), 1)
+                    cov_text = len(common_desc_dist) / max(len(text_dist_bg), 1)
+                    max_cov = max(cov_desc, cov_text)
+                    if max_cov >= 0.45:
+                        desc_score = min(0.72, 0.36 + 0.55 * max_cov)
+                        if desc_score > best_score:
+                            best_score = desc_score
+                            specificity = len(common_desc_dist) * 8
+
+    return best_score, specificity
+
+
+async def match_wardrobe_item_by_text(
+    db: Database,
+    character_id: str,
+    outfit_text: str,
+    current_outfit: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Match a revised Chinese outfit description against the character's non-accessory wardrobe items.
+
+    Prioritizes ``current_outfit["wardrobe_item_id"]`` when the revised text refers to the
+    already-worn outfit (e.g. abbreviated name or core keywords) so chat revisions never
+    clobber an active wardrobe link. Strictly excludes ``category == "accessory"`` items.
+    """
+    char_id = _validate_character_id(character_id)
+    if not isinstance(outfit_text, str) or not outfit_text.strip():
+        return None
+
+    norm_text = _normalize_outfit_match_text(outfit_text)
+    if len(norm_text) < 2:
+        return None
+
+    rows = await db.fetchall(
+        """
+        SELECT * FROM wardrobe_items
+        WHERE character_id = ? AND archived = 0 AND category != 'accessory'
+        ORDER BY is_favorite DESC, updated_at DESC, created_at DESC
+        """,
+        (char_id,),
+    )
+    candidates = [_row_to_wardrobe_item(r) for r in rows]
+
+    current_item_id = (
+        str(current_outfit.get("wardrobe_item_id") or "").strip()
+        if isinstance(current_outfit, dict)
+        else ""
+    )
+    if current_item_id and not any(it["id"] == current_item_id for it in candidates):
+        cur_row = await db.fetchone(
+            "SELECT * FROM wardrobe_items WHERE id = ? AND character_id = ? AND category != 'accessory'",
+            (current_item_id, char_id),
+        )
+        if cur_row is not None:
+            candidates.insert(0, _row_to_wardrobe_item(cur_row))
+
+    if not candidates:
+        return None
+
+    text_all_bg, text_dist_bg = _extract_meaningful_bigrams(norm_text)
+    text_colors = _extract_explicit_color_families(norm_text)
+
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    current_entry: tuple[float, int, dict[str, Any]] | None = None
+
+    for item in candidates:
+        score, spec = _score_wardrobe_item_match(
+            norm_text,
+            text_all_bg,
+            text_dist_bg,
+            item,
+            text_colors=text_colors,
+        )
+        entry = (score, spec, item)
+        scored.append(entry)
+        if current_item_id and item["id"] == current_item_id:
+            current_entry = entry
+
+    scored.sort(key=lambda e: (e[0], e[1]), reverse=True)
+    best_score, _best_spec, best_item = scored[0]
+
+    # Prioritize the currently worn item when the text clearly refers to it and no other item
+    # decisively outscores it (prevents schedule_revisor abbreviations from wiping metadata).
+    if current_entry is not None:
+        cur_score, _cur_spec, cur_item = current_entry
+        if cur_score >= 0.48:
+            if best_item["id"] == cur_item["id"] or best_score < cur_score + 0.12:
+                return cur_item
+
+    if best_score >= 0.58:
+        return best_item
+    return None
 
 
 def _format_seasons_zh(seasons: list[str]) -> str:
@@ -1947,10 +2458,11 @@ async def build_planner_wardrobe_brief(
     resolved_date = await _resolve_local_date(db, local_date)
     safe_limit = max(1, min(int(limit), 50))
 
+    # Main daily outfit pool strictly excludes accessories so a bag/parasol is never selected as a full outfit.
     rows = await db.fetchall(
         """
         SELECT * FROM wardrobe_items
-        WHERE character_id = ? AND archived = 0
+        WHERE character_id = ? AND archived = 0 AND category != 'accessory'
         ORDER BY is_favorite DESC, updated_at DESC, created_at DESC
         LIMIT ?
         """,
@@ -1960,6 +2472,17 @@ async def build_planner_wardrobe_brief(
         return "", []
 
     items = [_row_to_wardrobe_item(r) for r in rows]
+    accessory_rows = await db.fetchall(
+        """
+        SELECT * FROM wardrobe_items
+        WHERE character_id = ? AND archived = 0 AND category = 'accessory'
+        ORDER BY is_favorite DESC, updated_at DESC, created_at DESC
+        LIMIT 6
+        """,
+        (char_id,),
+    )
+    accessory_items = [_row_to_wardrobe_item(r) for r in accessory_rows]
+
     target_dt = date.fromisoformat(resolved_date)
     window_start = (target_dt - timedelta(days=3)).isoformat()
 
@@ -2004,5 +2527,11 @@ async def build_planner_wardrobe_brief(
         lines.append(
             f"- id={item['id']} | {item['name']}（{'，'.join(meta_parts)}）：{short_desc}{recent_tag}"
         )
+
+    if accessory_items:
+        lines.append("可选搭配配饰（仅作点缀参考，禁止填入 outfit_item_id，不可单独作为全天主穿搭）：")
+        for acc in accessory_items:
+            short_acc = _collapse_ws(acc["description"], 50)
+            lines.append(f"- {acc['name']}：{short_acc}")
 
     return "\n".join(lines), items
