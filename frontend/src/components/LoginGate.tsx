@@ -18,6 +18,7 @@ import {
   isCapacitorNative,
   setApiBase,
 } from '../lib/api';
+import { syncNativePushCredentials } from '../lib/nativePush';
 import { SERVER_PRESETS, normalizeHttpUrl } from '../lib/serverPresets';
 import { useAppStore } from '../stores/appStore';
 
@@ -109,12 +110,19 @@ export function LoginGate() {
     }
     try {
       const activeBase = getApiBase();
-      await api.login({
+      const loginRes = await api.login({
         password,
         device_name: nativeApp ? 'Android APK' : 'Web Browser',
         device_type: nativeApp ? 'android_apk' : 'web',
         issue_token: nativeApp || Boolean(activeBase),
       });
+      if (nativeApp && loginRes.token?.trim()) {
+        void syncNativePushCredentials({
+          serverUrl: activeBase,
+          token: loginRes.token.trim(),
+          onlyIfRunningOrError: true,
+        });
+      }
       setPassword('');
       await setAuthenticated();
     } catch (err) {

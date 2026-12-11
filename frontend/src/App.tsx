@@ -10,7 +10,11 @@ import {
 import { Layout } from './components/Layout';
 import { LoginGate } from './components/LoginGate';
 import { normalizeCharacterTransit } from './lib/api';
-import { registerDeepLinkListener } from './lib/nativePush';
+import {
+  isNativeCapacitor,
+  registerDeepLinkListener,
+  syncNativePushCredentials,
+} from './lib/nativePush';
 import { installGlobalProactivePushBridge } from './lib/proactiveBridge';
 import { townWs } from './lib/ws';
 import { useAppStore } from './stores/appStore';
@@ -306,6 +310,13 @@ function AppShell() {
       navigate(path);
     });
   }, [authStatus, navigate]);
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated' || !isNativeCapacitor()) {
+      return;
+    }
+    void syncNativePushCredentials({ onlyIfRunningOrError: true });
+  }, [authStatus]);
 
   // Fail-closed gate: never mount protected routes until authenticated
   if (authStatus !== 'authenticated') {

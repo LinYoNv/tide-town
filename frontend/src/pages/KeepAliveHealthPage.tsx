@@ -24,6 +24,7 @@ import {
   getApiBase,
   getKeepAliveStatus,
   getStoredToken,
+  isNativeAuthError,
   isNativeCapacitor,
   isValidBase64UrlToken,
   issueAndroidDeviceToken,
@@ -40,6 +41,7 @@ import {
   setStoredToken,
   startService,
   stopService,
+  syncNativePushCredentials,
   type KeepAliveStatus,
   type NativeActionResult,
   type ServerHealthResult,
@@ -297,7 +299,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
     }
   };
 
-  const handleApplyServerPreset = (presetUrl: string, label: string) => {
+  const handleApplyServerPreset = async (presetUrl: string, label: string) => {
     setServerUrlInput(presetUrl);
     setApiBase(presetUrl);
     setProbeResult(null);
@@ -309,6 +311,29 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
       pushToast({ type: 'info', message: '已切换为同源默认地址' });
       return;
     }
+
+    if (isNativeEnv() && getStoredToken()?.trim()) {
+      const syncRes = await syncNativePushCredentials({
+        serverUrl: presetUrl,
+        onlyIfRunningOrError: true,
+      });
+      if (!mountedRef.current) return;
+      if (!syncRes.skipped) {
+        await refreshStatus(false);
+        if (!mountedRef.current) return;
+        if (syncRes.ok) {
+          const msg = `已切换至「${label}」（${presetUrl}）并同步热切原生保活服务。`;
+          setActionFeedback({ tone: 'ok', message: msg });
+          pushToast({ type: 'success', message: `已切换至${label}并同步原生服务` });
+        } else {
+          const msg = `已切换至「${label}」（${presetUrl}），但热切原生保活服务失败：${syncRes.message || '请点击「启动原生保活服务」手动重启'}`;
+          setActionFeedback({ tone: 'error', code: syncRes.code, message: msg });
+          pushToast({ type: 'error', code: syncRes.code, message: msg });
+        }
+        return;
+      }
+    }
+
     setActionFeedback({
       tone: 'ok',
       message: `已一键切换并保存为「${label}」（${presetUrl}），可点击「测试连通」实时验证。`,
@@ -316,7 +341,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
     pushToast({ type: 'success', message: `已切换至${label}` });
   };
 
-  const handleSaveServerUrl = () => {
+  const handleSaveServerUrl = async () => {
     const trimmed = serverUrlInput.trim();
     if (!trimmed) {
       setApiBase('');
@@ -336,6 +361,29 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
     }
     setApiBase(check.url);
     setServerUrlInput(check.url);
+
+    if (isNativeEnv() && getStoredToken()?.trim()) {
+      const syncRes = await syncNativePushCredentials({
+        serverUrl: check.url,
+        onlyIfRunningOrError: true,
+      });
+      if (!mountedRef.current) return;
+      await refreshStatus(false);
+      if (!mountedRef.current) return;
+      if (!syncRes.skipped) {
+        if (syncRes.ok) {
+          const msg = `已保存服务端地址并同步热切原生保活服务：${check.url}`;
+          setActionFeedback({ tone: 'ok', message: msg });
+          pushToast({ type: 'success', message: '服务端地址已保存并同步原生服务' });
+        } else {
+          const msg = `已保存服务端地址（${check.url}），但原生保活服务热切失败：${syncRes.message || '请点击「启动原生保活服务」手动重启'}`;
+          setActionFeedback({ tone: 'error', code: syncRes.code, message: msg });
+          pushToast({ type: 'error', code: syncRes.code, message: msg });
+        }
+        return;
+      }
+    }
+
     setActionFeedback({ tone: 'ok', message: `已保存服务端地址：${check.url}` });
     pushToast({ type: 'success', message: '服务端地址已保存' });
   };
@@ -392,9 +440,33 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
       setTokenPassword('');
       if (res.ok) {
         setStoredTokenMask(res.tokenHint);
-        const msg = `已签发 Android 设备令牌（尾号 ${res.tokenHint}）`;
-        setTokenFeedback({ tone: 'ok', message: msg });
-        pushToast({ type: 'success', message: msg });
+        if (isNativeEnv()) {
+          const targetUrl = serverUrlInput.trim() || getApiBase();
+          const syncRes = await syncNativePushCredentials({
+            serverUrl: targetUrl,
+            token: res.token,
+            force: true,
+          });
+          if (!mountedRef.current) return;
+          await refreshStatus(true);
+          if (!mountedRef.current) return;
+          if (syncRes.ok) {
+            const msg = `已签发并同步至原生保活服务（尾号 ${res.tokenHint}），正在重连 WS`;
+            setTokenFeedback({ tone: 'ok', message: msg });
+            setActionFeedback({ tone: 'ok', message: msg });
+            pushToast({ type: 'success', message: msg });
+          } else {
+            const failReason = syncRes.message || '同步至原生保活服务失败';
+            const msg = `已签发设备令牌（尾号 ${res.tokenHint}），但自动同步至原生保活服务失败：${failReason}；请点击「启动原生保活服务」重试。`;
+            setTokenFeedback({ tone: 'error', code: syncRes.code, message: msg });
+            setActionFeedback({ tone: 'error', code: syncRes.code, message: msg });
+            pushToast({ type: 'error', code: syncRes.code, message: msg });
+          }
+        } else {
+          const msg = `已签发 Android 设备令牌（尾号 ${res.tokenHint}）`;
+          setTokenFeedback({ tone: 'ok', message: msg });
+          pushToast({ type: 'success', message: msg });
+        }
       } else {
         setTokenFeedback({ tone: 'error', code: res.code, message: res.message });
         pushToast({ type: 'error', code: res.code, message: res.message });
@@ -404,7 +476,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
     }
   };
 
-  const handleSaveManualToken = () => {
+  const handleSaveManualToken = async () => {
     const trimmed = manualTokenInput.trim();
     if (!trimmed) {
       setTokenFeedback({
@@ -427,6 +499,44 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
     setStoredTokenMask(hint);
     setManualTokenInput('');
     setShowManualToken(false);
+
+    if (isNativeEnv()) {
+      const candidateUrl = serverUrlInput.trim() || getApiBase();
+      const urlCheck = candidateUrl ? normalizeServerUrl(candidateUrl) : null;
+      if (urlCheck?.ok) {
+        setBusyAction('sync_manual_token');
+        try {
+          const syncRes = await syncNativePushCredentials({
+            serverUrl: urlCheck.url,
+            token: trimmed,
+            force: true,
+          });
+          if (!mountedRef.current) return;
+          await refreshStatus(true);
+          if (!mountedRef.current) return;
+          if (syncRes.ok) {
+            const msg = `已保存并同步至原生保活服务（尾号 ${hint}），正在重连 WS`;
+            setTokenFeedback({ tone: 'ok', message: msg });
+            setActionFeedback({ tone: 'ok', message: msg });
+            pushToast({ type: 'success', message: msg });
+          } else {
+            const failReason = syncRes.message || '同步至原生保活服务失败';
+            const msg = `已保存设备令牌（尾号 ${hint}），但同步至原生保活服务失败：${failReason}；请点击「启动原生保活服务」重试。`;
+            setTokenFeedback({ tone: 'error', code: syncRes.code, message: msg });
+            setActionFeedback({ tone: 'error', code: syncRes.code, message: msg });
+            pushToast({ type: 'error', code: syncRes.code, message: msg });
+          }
+        } finally {
+          if (mountedRef.current) setBusyAction(null);
+        }
+        return;
+      }
+      const msg = `已保存设备令牌（尾号 ${hint}），请填写并保存有效服务端地址后再同步启动原生保活服务。`;
+      setTokenFeedback({ tone: 'info', message: msg });
+      pushToast({ type: 'info', message: '设备令牌已保存，待配置服务端地址' });
+      return;
+    }
+
     setTokenFeedback({ tone: 'ok', message: `已保存设备令牌（尾号 ${hint}）` });
     pushToast({ type: 'success', message: '设备令牌已保存' });
   };
@@ -644,10 +754,33 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
         {status?.lastError && (
           <div
             data-testid="keepalive-last-error"
-            className="mt-3 flex items-start gap-2 rounded-xl bg-[#FDF0EF] border border-[#F3C4C1] px-3 py-2 text-xs text-[#A63530]"
+            className="mt-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 rounded-xl bg-[#FDF0EF] border border-[#F3C4C1] px-3 py-2.5 text-xs text-[#A63530]"
           >
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span className="break-all">原生上报异常：{status.lastError}</span>
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                原生上报异常：{status.lastError}
+              </span>
+            </div>
+            {isNativeAuthError(status.lastError) && storedTokenMask && (
+              <button
+                type="button"
+                data-testid="keepalive-resync-token-btn"
+                disabled={busyAction !== null}
+                onClick={() => void handleStartNativeService()}
+                className="inline-flex items-center justify-center gap-1.5 self-start sm:self-center max-w-full px-3 py-1.5 rounded-lg bg-[#A63530] hover:bg-[#8E2B27] text-white text-xs font-medium disabled:opacity-60 motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#8E2B27] cursor-pointer shrink-0"
+              >
+                {busyAction === 'start_service' ? (
+                  <Loader2
+                    className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span className="whitespace-normal text-left">同步当前令牌并重连</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -965,7 +1098,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
                       data-testid={`keepalive-preset-${preset.id}`}
                       aria-pressed={isActive}
                       title={preset.desc}
-                      onClick={() => handleApplyServerPreset(preset.url, preset.label)}
+                      onClick={() => void handleApplyServerPreset(preset.url, preset.label)}
                       className={`inline-flex flex-wrap items-center gap-1.5 max-w-full px-3 py-1.5 rounded-xl border text-xs motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] ${
                         isActive
                           ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#B35B3D] font-semibold'
@@ -988,7 +1121,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
               type="button"
               data-testid="keepalive-preset-same-origin"
               aria-pressed={serverUrlInput.trim() === ''}
-              onClick={() => handleApplyServerPreset('', 'Web 同源默认')}
+              onClick={() => void handleApplyServerPreset('', 'Web 同源默认')}
               className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] ${
                 serverUrlInput.trim() === ''
                   ? 'bg-[#EEF5F0] border-[#5E836D] text-[#2F6A44] font-semibold'
@@ -1043,7 +1176,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
               <button
                 type="button"
                 data-testid="keepalive-save-url-btn"
-                onClick={handleSaveServerUrl}
+                onClick={() => void handleSaveServerUrl()}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[#C86D4E] text-white text-xs font-medium hover:bg-[#B35B3D] motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
               >
                 <span>保存地址</span>
@@ -1158,8 +1291,9 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
                 <button
                   type="button"
                   data-testid="keepalive-save-manual-token-btn"
-                  onClick={handleSaveManualToken}
-                  className="px-3.5 py-2 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-medium text-[#2C2520] hover:border-[#C86D4E] cursor-pointer shrink-0"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleSaveManualToken()}
+                  className="px-3.5 py-2 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-medium text-[#2C2520] hover:border-[#C86D4E] disabled:opacity-60 motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer shrink-0"
                 >
                   保存令牌
                 </button>

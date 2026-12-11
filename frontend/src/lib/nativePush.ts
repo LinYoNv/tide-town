@@ -1,4 +1,15 @@
-import { getApiBase, getStoredToken, setApiBase, setStoredToken } from './api';
+import {
+  getApiBase,
+  getStoredToken,
+  setApiBase,
+  setStoredToken as setStoredTokenRaw,
+} from './api';
+import {
+  buildNativeCredentialFingerprint,
+  isNativeAuthError,
+  isValidPushToken,
+  shouldAutoSyncNativePush,
+} from './nativePushSync';
 
 /**
  * Capacitor 8 Android 16 native bridge for `CompanionPush` foreground service
@@ -86,6 +97,18 @@ export interface NativeActionResult {
   granted?: boolean;
 }
 
+export interface SyncNativePushOptions {
+  serverUrl?: string;
+  token?: string;
+  onlyIfRunningOrError?: boolean;
+  force?: boolean;
+}
+
+export interface SyncNativePushResult extends NativeActionResult {
+  skipped?: boolean;
+  reason?: string;
+}
+
 export interface DeepLinkTarget {
   path: string;
   charId: string | null;
@@ -149,8 +172,15 @@ declare global {
   }
 }
 
-const PURE_HEX_RE = /^[0-9a-fA-F]{32,}$/;
-const BASE64URL_RE = /^[A-Za-z0-9_-]{16,}$/;
+let lastAutoSyncedFingerprint: string | null = null;
+let inflightAutoSync: { fingerprint: string; promise: Promise<SyncNativePushResult> } | null = null;
+
+export function setStoredToken(token: string | null): void {
+  setStoredTokenRaw(token);
+  if (!token || !token.trim()) {
+    lastAutoSyncedFingerprint = null;
+  }
+}
 
 function getCapacitorGlobal(): CapacitorGlobal | null {
   if (typeof window === 'undefined') return null;
@@ -423,9 +453,7 @@ export function maskTokenTail(token: string | null | undefined): string | null {
 }
 
 export function isValidBase64UrlToken(token: string): boolean {
-  const trimmed = token.trim();
-  if (!trimmed || PURE_HEX_RE.test(trimmed)) return false;
-  return BASE64URL_RE.test(trimmed);
+  return isValidPushToken(token);
 }
 
 interface NativeActionCopy {
@@ -501,7 +529,7 @@ export async function startService(
       message: '缺少设备认证令牌（base64url Token），请先签发或填入设备令牌。',
     };
   }
-  return runNativeAction(
+  const res = await runNativeAction(
     'startService',
     { serverUrl: urlCheck.url, token: trimmedToken },
     {
@@ -512,10 +540,18 @@ export async function startService(
       failureCode: 'NATIVE_START_FAILED',
     },
   );
+  if (res.ok) {
+    const fp = buildNativeCredentialFingerprint(urlCheck.url, trimmedToken);
+    if (fp) {
+      lastAutoSyncedFingerprint = fp;
+    }
+  }
+  return res;
 }
 
 /** Stop Android 16 `CompanionPushService`. */
 export async function stopService(): Promise<NativeActionResult> {
+  lastAutoSyncedFingerprint = null;
   return runNativeAction('stopService', undefined, {
     webFallback: '当前为 Web 浏览器环境，无正在运行的 Android 原生前台服务。',
     pluginMissing: '原生 CompanionPush 插件未安装。',
@@ -523,6 +559,155 @@ export async function stopService(): Promise<NativeActionResult> {
     defaultFailure: '停止原生保活服务失败',
     failureCode: 'NATIVE_STOP_FAILED',
   });
+}
+
+/**
+ * Synchronize WebView `(serverUrl, token)` into Android native `CompanionPushService`
+ * (`PushConfigStore`) so OkHttp WebSocket never stays stuck on a stale/revoked token.
+ *
+ * - Never throws uncaught exceptions.
+ * - Never logs or returns plaintext tokens.
+ * - When `force: true` or `onlyIfRunningOrError: false`, always pushes via `startService`.
+ * - When `onlyIfRunningOrError: true` (default), inspects `getKeepAliveStatus()` via
+ *   `shouldAutoSyncNativePush` to self-heal auth errors (401/403/4401) and hot-switch
+ *   running services without re-enabling explicitly stopped services or looping.
+ */
+export async function syncNativePushCredentials(
+  opts?: SyncNativePushOptions,
+): Promise<SyncNativePushResult> {
+  try {
+    if (!isNativeCapacitor()) {
+      return {
+        ok: false,
+        isNative: false,
+        skipped: true,
+        code: 'WEB_FALLBACK',
+        reason: 'not_native',
+        message: '当前为 Web 浏览器环境，无需同步 Android 原生保活凭据。',
+      };
+    }
+    if (!hasCompanionPushPlugin()) {
+      return {
+        ok: false,
+        isNative: true,
+        skipped: true,
+        code: 'PLUGIN_NOT_INSTALLED',
+        reason: 'plugin_unavailable',
+        message: '原生 CompanionPush 插件未安装，无法同步后台保活凭据。',
+      };
+    }
+
+    const rawUrl = opts?.serverUrl !== undefined ? opts.serverUrl.trim() : getApiBase().trim();
+    if (!rawUrl) {
+      return {
+        ok: false,
+        isNative: true,
+        skipped: true,
+        code: 'MISSING_SERVER_URL',
+        reason: 'invalid_server_url',
+        message: '缺少服务端地址，未同步至原生保活服务。',
+      };
+    }
+    const urlCheck = normalizeServerUrl(rawUrl);
+    if (!urlCheck.ok) {
+      return {
+        ok: false,
+        isNative: true,
+        skipped: true,
+        code: 'INVALID_SERVER_URL',
+        reason: 'invalid_server_url',
+        message: urlCheck.error,
+      };
+    }
+
+    const rawToken = (opts?.token !== undefined ? opts.token : getStoredToken() ?? '').trim();
+    if (!rawToken) {
+      return {
+        ok: false,
+        isNative: true,
+        skipped: true,
+        code: 'MISSING_TOKEN',
+        reason: 'invalid_token',
+        message: '缺少设备认证令牌，未同步至原生保活服务。',
+      };
+    }
+    if (!isValidBase64UrlToken(rawToken)) {
+      return {
+        ok: false,
+        isNative: true,
+        skipped: true,
+        code: 'INVALID_TOKEN_SHAPE',
+        reason: 'invalid_token',
+        message: '设备令牌格式不符合 base64url 规范，未同步至原生保活服务。',
+      };
+    }
+
+    const fingerprint = buildNativeCredentialFingerprint(urlCheck.url, rawToken);
+    const force = opts?.force === true;
+    const onlyIfRunningOrError = !force && opts?.onlyIfRunningOrError !== false;
+
+    if (!onlyIfRunningOrError) {
+      const res = await startService(urlCheck.url, rawToken);
+      if (res.ok && fingerprint) {
+        lastAutoSyncedFingerprint = fingerprint;
+      }
+      return {
+        ...res,
+        skipped: false,
+        reason: force ? 'forced' : 'explicit_sync',
+      };
+    }
+
+    if (fingerprint && inflightAutoSync && inflightAutoSync.fingerprint === fingerprint) {
+      return await inflightAutoSync.promise;
+    }
+
+    const runAutoSync = async (): Promise<SyncNativePushResult> => {
+      const status = await getKeepAliveStatus();
+      const decision = shouldAutoSyncNativePush(status, {
+        serverUrl: urlCheck.url,
+        token: rawToken,
+        lastSyncedFingerprint: lastAutoSyncedFingerprint,
+      });
+      if (!decision.shouldSync) {
+        return {
+          ok: true,
+          isNative: true,
+          skipped: true,
+          reason: decision.reason,
+          message: '原生保活服务当前无需重复同步凭据',
+        };
+      }
+      const res = await startService(urlCheck.url, rawToken);
+      if (res.ok && decision.fingerprint) {
+        lastAutoSyncedFingerprint = decision.fingerprint;
+      }
+      return {
+        ...res,
+        skipped: false,
+        reason: decision.reason,
+      };
+    };
+
+    const promise = runAutoSync().finally(() => {
+      if (inflightAutoSync?.promise === promise) {
+        inflightAutoSync = null;
+      }
+    });
+    if (fingerprint) {
+      inflightAutoSync = { fingerprint, promise };
+    }
+    return await promise;
+  } catch (err) {
+    return {
+      ok: false,
+      isNative: isNativeCapacitor(),
+      skipped: false,
+      code: 'NATIVE_SYNC_ERROR',
+      reason: 'unexpected_error',
+      message: err instanceof Error ? err.message : '同步原生保活凭据失败',
+    };
+  }
 }
 
 /** Prompt runtime `POST_NOTIFICATIONS` permission on Android 13–16 (API 33–36). */
@@ -1364,4 +1549,11 @@ export async function issueAndroidDeviceToken(
   }
 }
 
-export { getApiBase, setApiBase, getStoredToken, setStoredToken };
+export {
+  getApiBase,
+  setApiBase,
+  getStoredToken,
+  isNativeAuthError,
+  buildNativeCredentialFingerprint,
+  shouldAutoSyncNativePush,
+};
