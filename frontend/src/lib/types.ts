@@ -1,4 +1,9 @@
-export type ProviderProtocol = 'openai_chat' | 'openai_responses' | 'gemini_native';
+export type ProviderProtocol =
+  | 'openai_chat'
+  | 'openai_responses'
+  | 'gemini_native'
+  | 'openai_embeddings'
+  | 'openai_rerank';
 
 export type ModelPurpose =
   | 'chat_main'
@@ -273,6 +278,33 @@ export interface ModelRouteTestResult {
   status_code?: number | null;
   message?: string | null;
   error?: string | null;
+}
+
+export type ProviderModelTestMode = 'auto' | 'chat' | 'embedding' | 'rerank';
+
+/** Body of `POST /api/providers/{id}/test-model`. */
+export interface ProviderModelTestPayload {
+  model_id: string;
+  key_id?: string | null;
+  test_mode?: ProviderModelTestMode;
+}
+
+/** Structured, never-throwing result of `POST /api/providers/{id}/test-model`. */
+export interface ProviderModelTestResult {
+  ok: boolean;
+  mode: 'chat' | 'embedding' | 'rerank';
+  provider_id: string | null;
+  key_id: string | null;
+  model_id: string | null;
+  endpoint_url: string | null;
+  latency_ms: number | null;
+  status_code: number | null;
+  dimensions: number | null;
+  top_score: number | null;
+  scored_count: number | null;
+  reply_preview: string | null;
+  message: string | null;
+  error: string | null;
 }
 
 export interface CharacterDefaultRoutine {

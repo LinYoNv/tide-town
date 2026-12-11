@@ -77,7 +77,7 @@ async def test_migrations_idempotent_and_defaults(tmp_path: Path) -> None:
             "home_char_b_bedroom",
         }
 
-        assert SCHEMA_VERSION == 10
+        assert SCHEMA_VERSION == 11
         versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
         assert versions == set(range(1, SCHEMA_VERSION + 1))
 

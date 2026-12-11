@@ -16,7 +16,15 @@ from app.runtime import AppContainer
 
 logger = logging.getLogger(__name__)
 
-VALID_PROTOCOLS = frozenset({"openai_chat", "openai_responses", "gemini_native"})
+VALID_PROTOCOLS = frozenset(
+    {"openai_chat", "openai_responses", "gemini_native", "openai_embeddings", "openai_rerank"}
+)
+ProviderProtocol = Literal["openai_chat", "openai_responses", "gemini_native", "openai_embeddings", "openai_rerank"]
+
+# Protocol capabilities: which provider protocols may serve each kind of model route.
+CHAT_PROTOCOLS = frozenset({"openai_chat", "openai_responses", "gemini_native"})
+EMBEDDING_PROTOCOLS = frozenset({"openai_embeddings", "gemini_native", "openai_chat", "openai_responses"})
+RERANK_PROTOCOLS = frozenset({"openai_rerank", "openai_chat", "openai_responses"})
 
 MODEL_ROUTE_PURPOSES: tuple[str, ...] = (
     "chat_main",
@@ -324,7 +332,7 @@ class ProviderKeyGroupUpdate(BaseModel):
 class ProviderCreate(BaseModel):
     id: str | None = None
     name: str = Field(..., min_length=1, max_length=120)
-    protocol: Literal["openai_chat", "openai_responses", "gemini_native"]
+    protocol: ProviderProtocol
     base_url: str = Field(..., min_length=1, max_length=1000)
     api_key: str | None = None
     is_aether_tunnel: bool = False
@@ -344,7 +352,7 @@ class ProviderCreate(BaseModel):
 
 class ProviderUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
-    protocol: Literal["openai_chat", "openai_responses", "gemini_native"] | None = None
+    protocol: ProviderProtocol | None = None
     base_url: str | None = Field(default=None, min_length=1, max_length=1000)
     api_key: str | None = None
     clear_api_key: bool = False
@@ -383,6 +391,81 @@ class ModelRouteTestRequest(BaseModel):
     provider_id: str | None = None
     provider_key_id: str | None = None
     model_id: str | None = None
+
+
+class ProviderTestModelRequest(BaseModel):
+    model_id: str
+    key_id: str | None = None
+    test_mode: Literal["auto", "chat", "embedding", "rerank"] = "auto"
+
+
+# Uniform result shape of `POST /api/providers/{provider_id}/test-model` across all modes.
+_MODEL_TEST_RESULT_DEFAULTS: dict[str, Any] = {
+    "ok": False,
+    "mode": None,
+    "provider_id": None,
+    "key_id": None,
+    "model_id": None,
+    "endpoint_url": None,
+    "latency_ms": 0,
+    "status_code": None,
+    "dimensions": None,
+    "top_score": None,
+    "scored_count": None,
+    "reply_preview": None,
+    "message": None,
+    "error": None,
+}
+
+# protocol -> {test_mode -> effective mode}; a missing test_mode means the protocol cannot serve it.
+_TEST_MODE_DISPATCH: dict[str, dict[str, str]] = {
+    "openai_embeddings": {"auto": "embedding", "embedding": "embedding"},
+    "openai_rerank": {"auto": "rerank", "rerank": "rerank"},
+    "openai_chat": {"auto": "chat", "chat": "chat", "embedding": "embedding", "rerank": "rerank"},
+    "openai_responses": {"auto": "chat", "chat": "chat", "embedding": "embedding", "rerank": "rerank"},
+    "gemini_native": {"auto": "chat", "chat": "chat", "embedding": "embedding"},
+}
+
+
+def _allowed_protocols_for_purpose(purpose: str) -> frozenset[str]:
+    if purpose == "embedding":
+        return EMBEDDING_PROTOCOLS
+    if purpose == "rerank":
+        return RERANK_PROTOCOLS
+    return CHAT_PROTOCOLS
+
+
+def _validate_route_protocols(
+    normalized_items: list[dict[str, Any]],
+    protocol_by_pid: dict[str, str],
+    name_by_pid: dict[str, str],
+) -> None:
+    """Reject routes whose primary/fallback provider protocol cannot serve the route purpose."""
+    for entry in normalized_items:
+        purpose = entry["purpose"]
+        checks = (
+            ("provider_id", _allowed_protocols_for_purpose(purpose)),
+            ("fallback_provider_id", CHAT_PROTOCOLS),
+        )
+        for pid_field, allowed in checks:
+            pid = entry[pid_field]
+            if pid is None:
+                continue
+            protocol = protocol_by_pid.get(pid)
+            if protocol not in allowed:
+                prov_name = name_by_pid.get(pid)
+                prov_label = f"「{prov_name}」({pid})" if prov_name else f"'{pid}'"
+                raise AppError(
+                    "ERR_PROTOCOL_PURPOSE_MISMATCH",
+                    f"供应商 {prov_label} 的协议 '{protocol}' 不能用于模型路由 '{purpose}'",
+                    status_code=400,
+                    detail={
+                        "purpose": purpose,
+                        pid_field: pid,
+                        "protocol": protocol,
+                        "allowed_protocols": sorted(allowed),
+                    },
+                )
 
 
 def _validate_and_normalize_route_items(
@@ -709,6 +792,27 @@ async def update_provider(
     new_protocol = payload.protocol if payload.protocol is not None else existing["protocol"]
     if new_protocol not in VALID_PROTOCOLS:
         raise AppError("ERR_INVALID_PROTOCOL", f"不支持的协议: {new_protocol}", status_code=400)
+    if new_protocol != existing["protocol"]:
+        # Keep saved routes consistent: a protocol switch must not strand routes that use this provider.
+        route_rows = await container.db.fetchall(
+            """
+            SELECT purpose, provider_id, fallback_provider_id FROM model_routes
+            WHERE provider_id = ? OR fallback_provider_id = ?
+            """,
+            (provider_id, provider_id),
+        )
+        _validate_route_protocols(
+            [
+                {
+                    "purpose": r["purpose"],
+                    "provider_id": provider_id if r["provider_id"] == provider_id else None,
+                    "fallback_provider_id": provider_id if r["fallback_provider_id"] == provider_id else None,
+                }
+                for r in route_rows
+            ],
+            {provider_id: new_protocol},
+            {provider_id: new_name},
+        )
 
     new_base_url = payload.base_url if payload.base_url is not None else existing["base_url"]
     new_is_aether = (
@@ -847,6 +951,89 @@ async def probe_provider(
     if container.llm_client is None:
         raise AppError("ERR_LLM_CLIENT_UNAVAILABLE", "LLMClient 未初始化", status_code=503)
     return await container.llm_client.probe_provider(provider_id)
+
+
+def _get_embedding_client(container: AppContainer) -> Any:
+    """Return the runtime EmbeddingClient, or a transient one sharing the same DB/secrets/HTTP stack."""
+    emb_client = getattr(container.memory_retriever, "embedding_client", None)
+    if emb_client is not None:
+        return emb_client
+    from app.memory.retriever import EmbeddingClient
+
+    return EmbeddingClient(
+        db=container.db,
+        settings=container.settings,
+        llm_client=container.llm_client,
+        secrets=container.secrets,
+        wire_inspector=container.wire_inspector,
+    )
+
+
+def _unify_model_test_result(raw: dict[str, Any], *, mode: str, key_id: str | None) -> dict[str, Any]:
+    unified = {key: raw.get(key, default) for key, default in _MODEL_TEST_RESULT_DEFAULTS.items()}
+    unified.update(mode=mode, key_id=key_id, reply_preview=None)
+    return unified
+
+
+@router.post("/providers/{provider_id}/test-model")
+async def test_provider_model(
+    provider_id: str,
+    payload: ProviderTestModelRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Single-model connectivity test dispatched by provider protocol + requested test mode."""
+    prov = await container.db.fetchone("SELECT id, protocol FROM providers WHERE id = ?", (provider_id,))
+    if prov is None:
+        raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
+    model_id = payload.model_id.strip()
+    if not model_id:
+        raise AppError("ERR_INVALID_PAYLOAD", "模型 ID 不能为空", status_code=400)
+
+    key_id = _normalize_optional_str(payload.key_id)
+    if key_id is not None:
+        key_row = await container.db.fetchone(
+            "SELECT id, name, enabled FROM provider_keys WHERE id = ? AND provider_id = ?",
+            (key_id, provider_id),
+        )
+        if key_row is None:
+            raise AppError(
+                "ERR_PROVIDER_KEY_NOT_FOUND",
+                f"供应商 '{provider_id}' 下不存在 Key 分组 '{key_id}'",
+                status_code=404,
+                detail={"provider_id": provider_id, "key_id": key_id},
+            )
+        if not key_row["enabled"]:
+            # Disabled groups would be silently replaced by another key during resolution: refuse instead.
+            raise AppError(
+                "ERR_PROVIDER_KEY_DISABLED",
+                f"Key 分组 '{key_row['name']}' 已禁用，请先启用后再测试",
+                status_code=400,
+                detail={"provider_id": provider_id, "key_id": key_id},
+            )
+
+    protocol = str(prov["protocol"])
+    mode = _TEST_MODE_DISPATCH.get(protocol, {}).get(payload.test_mode)
+    if mode is None:
+        raise AppError(
+            "ERR_PROTOCOL_PURPOSE_MISMATCH",
+            f"协议 '{protocol}' 不支持 '{payload.test_mode}' 测试",
+            status_code=400,
+            detail={
+                "protocol": protocol,
+                "test_mode": payload.test_mode,
+                "allowed_test_modes": sorted(_TEST_MODE_DISPATCH.get(protocol, {})),
+            },
+        )
+
+    if mode == "chat":
+        if container.llm_client is None:
+            raise AppError("ERR_LLM_CLIENT_UNAVAILABLE", "LLMClient 未初始化", status_code=503)
+        return await container.llm_client.test_model(provider_id, model_id, key_id=key_id)
+
+    emb_client = _get_embedding_client(container)
+    test_fn = emb_client.test_embedding if mode == "embedding" else emb_client.test_rerank
+    raw = await test_fn(provider_id=provider_id, provider_key_id=key_id, model_id=model_id)
+    return _unify_model_test_result(raw, mode=mode, key_id=key_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1099,11 +1286,12 @@ async def update_model_routes(
     if referenced_pids:
         placeholders = ",".join("?" for _ in referenced_pids)
         rows = await container.db.fetchall(
-            f"SELECT id FROM providers WHERE id IN ({placeholders})",
+            f"SELECT id, name, protocol FROM providers WHERE id IN ({placeholders})",
             tuple(referenced_pids),
         )
-        found_pids = {r["id"] for r in rows}
-        missing = sorted(referenced_pids - found_pids)
+        protocol_by_pid = {str(r["id"]): str(r["protocol"]) for r in rows}
+        name_by_pid = {str(r["id"]): str(r["name"]) for r in rows}
+        missing = sorted(referenced_pids - set(protocol_by_pid))
         if missing:
             raise AppError(
                 "ERR_PROVIDER_NOT_FOUND",
@@ -1111,6 +1299,7 @@ async def update_model_routes(
                 status_code=400,
                 detail={"missing_provider_ids": missing},
             )
+        _validate_route_protocols(normalized_items, protocol_by_pid, name_by_pid)
 
     # Validate all referenced provider_key_ids (primary & fallback) exist and belong to their provider_id
     referenced_kids = {
@@ -1275,18 +1464,7 @@ async def test_model_route(
             detail={"purpose": purpose, "allowed": ["embedding", "rerank"]},
         )
 
-    emb_client = getattr(container.memory_retriever, "embedding_client", None)
-    if emb_client is None:
-        from app.memory.retriever import EmbeddingClient
-
-        emb_client = EmbeddingClient(
-            db=container.db,
-            settings=container.settings,
-            llm_client=container.llm_client,
-            secrets=container.secrets,
-            wire_inspector=container.wire_inspector,
-        )
-
+    emb_client = _get_embedding_client(container)
     req = payload or ModelRouteTestRequest()
     provider_id = _normalize_optional_str(req.provider_id)
     provider_key_id = _normalize_optional_str(req.provider_key_id)

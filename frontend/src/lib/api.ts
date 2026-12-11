@@ -1,5 +1,6 @@
 import { normalizeAirRelayConfig } from './chatStreamMerge';
 import { DEFAULT_NATIVE_API_BASE } from './serverPresets';
+import { isProviderProtocol } from './providerProtocolHelpers';
 import type {
   ActiveChatDraft,
   ActiveChatGenerationsResponse,
@@ -55,6 +56,9 @@ import type {
   ModelRoute,
   ModelRouteTestPayload,
   ModelRouteTestResult,
+  ProviderModelTestPayload,
+  ProviderModelTestResult,
+  ProviderProtocol,
   MultiCharReplyMode,
   PhoneChannelSummary,
   PhoneReadResponse,
@@ -1416,6 +1420,26 @@ function normalizeProviderKeyGroup(
   };
 }
 
+function normalizeProviderProtocol(raw: unknown, providerId: string): ProviderProtocol {
+  if (isProviderProtocol(raw)) return raw;
+  if (raw !== undefined && raw !== null && raw !== '') {
+    console.warn(
+      `[providers] unknown protocol ${JSON.stringify(raw)} on provider ${providerId}; displaying as openai_chat`,
+    );
+  }
+  return 'openai_chat';
+}
+
+/** Extracts a readable error string from `string | {message}` error payloads. */
+function readErrorText(errRaw: unknown): string | null {
+  if (typeof errRaw === 'string') return errRaw.trim() || null;
+  if (errRaw && typeof errRaw === 'object') {
+    const message = (errRaw as { message?: unknown }).message;
+    if (typeof message === 'string') return message.trim() || null;
+  }
+  return null;
+}
+
 function normalizeProvider(raw: Record<string, unknown>): Provider {
   const id = String(raw.id ?? '');
   const models = safeParseJson<string[]>(raw.models ?? raw.models_json, []);
@@ -1439,7 +1463,7 @@ function normalizeProvider(raw: Record<string, unknown>): Provider {
   return {
     id,
     name: String(raw.name ?? ''),
-    protocol: (raw.protocol as Provider['protocol']) ?? 'openai_chat',
+    protocol: normalizeProviderProtocol(raw.protocol, id),
     base_url: String(raw.base_url ?? ''),
     is_aether_tunnel: Boolean(raw.is_aether_tunnel),
     extra_headers: extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {},
@@ -3576,15 +3600,7 @@ export const api = {
     const obj = raw && typeof raw === 'object' ? raw : {};
     const resolvedPurpose: 'embedding' | 'rerank' =
       obj.purpose === 'rerank' ? 'rerank' : obj.purpose === 'embedding' ? 'embedding' : purpose;
-    const errRaw = obj.error;
-    const errorText =
-      typeof errRaw === 'string'
-        ? errRaw.trim() || null
-        : errRaw &&
-            typeof errRaw === 'object' &&
-            typeof (errRaw as { message?: unknown }).message === 'string'
-          ? (errRaw as { message: string }).message.trim() || null
-          : null;
+    const errorText = readErrorText(obj.error);
     return {
       ok: Boolean(obj.ok),
       purpose: resolvedPurpose,
@@ -3598,6 +3614,49 @@ export const api = {
       status_code: asOptionalNumber(obj.status_code) ?? null,
       message: asOptionalNullableString(obj.message) ?? null,
       error: errorText,
+    };
+  },
+
+  /** Live single-model connectivity test; never persists anything server-side. */
+  testProviderModel: async (
+    providerId: string,
+    payload: ProviderModelTestPayload,
+  ): Promise<ProviderModelTestResult> => {
+    const body: ProviderModelTestPayload = {
+      model_id: payload.model_id.trim(),
+      key_id: payload.key_id?.trim() || null,
+      test_mode: payload.test_mode ?? 'auto',
+    };
+    const raw = await apiRequest<Record<string, unknown>>(
+      `/api/providers/${encodeURIComponent(providerId)}/test-model`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+        timeoutMs: 45_000,
+      },
+    );
+    const obj = raw && typeof raw === 'object' ? raw : {};
+    const mode: ProviderModelTestResult['mode'] =
+      obj.mode === 'embedding' || obj.mode === 'rerank' || obj.mode === 'chat'
+        ? obj.mode
+        : body.test_mode === 'embedding' || body.test_mode === 'rerank'
+          ? body.test_mode
+          : 'chat';
+    return {
+      ok: Boolean(obj.ok),
+      mode,
+      provider_id: asOptionalNullableString(obj.provider_id) ?? providerId,
+      key_id: asOptionalNullableString(obj.key_id) ?? body.key_id ?? null,
+      model_id: asOptionalNullableString(obj.model_id) ?? body.model_id,
+      endpoint_url: asOptionalNullableString(obj.endpoint_url) ?? null,
+      latency_ms: asOptionalNumber(obj.latency_ms) ?? null,
+      status_code: asOptionalNumber(obj.status_code) ?? null,
+      dimensions: asOptionalNumber(obj.dimensions) ?? null,
+      top_score: asOptionalNumber(obj.top_score) ?? null,
+      scored_count: asOptionalNumber(obj.scored_count) ?? null,
+      reply_preview: asOptionalNullableString(obj.reply_preview) ?? null,
+      message: asOptionalNullableString(obj.message) ?? null,
+      error: readErrorText(obj.error),
     };
   },
 

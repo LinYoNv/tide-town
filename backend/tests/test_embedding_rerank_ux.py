@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from app.auth.deps import require_auth
 from app.config import AppError, Settings
 from app.db.crypto import SecretManager
 from app.db.database import Database, utc_now_iso
-from app.db.migrations import run_migrations
+from app.db.migrations import SCHEMA_VERSION, run_migrations
 from app.llm.client import LLMClient
 from app.llm.wire_inspector import WireInspector
 from app.memory.retriever import EmbeddingClient, MemoryRetriever
@@ -28,6 +29,7 @@ async def _setup_stack(
     tmp_path: Path,
     *,
     attach_memory_retriever: bool = True,
+    http_client: httpx.AsyncClient | None = None,
 ) -> tuple[FastAPI, AppContainer, Database, SecretManager]:
     cfg = Settings(data_dir=tmp_path / "data")
     cfg.ensure_data_dirs()
@@ -36,7 +38,7 @@ async def _setup_stack(
     await run_migrations(db)
     secrets = SecretManager(cfg.secret_path)
     wire = WireInspector(db=db, settings=cfg)
-    llm_client = LLMClient(db=db, secrets=secrets, wire_inspector=wire, settings=cfg)
+    llm_client = LLMClient(db=db, secrets=secrets, wire_inspector=wire, settings=cfg, http_client=http_client)
     retriever = (
         MemoryRetriever(db=db, settings=cfg, llm_client=llm_client)
         if attach_memory_retriever
@@ -816,4 +818,571 @@ async def test_api_model_route_test_rejects_non_embedding_rerank_purposes(tmp_pa
                 err = resp.json()["error"]
                 assert err["code"] == "ERR_INVALID_PAYLOAD"
     finally:
+        await db.close()
+
+
+
+# ---------------------------------------------------------------------------
+# 5. Schema v10 -> v11: lossless `providers` rebuild widening the protocol CHECK
+# ---------------------------------------------------------------------------
+
+# Verbatim v10 `providers` body (3-protocol CHECK). v11 only rebuilds `providers`, so a v10 DB is
+# reproduced faithfully by swapping this table back in and dropping the v11 migration marker.
+_LEGACY_V10_PROVIDERS_DDL = """
+CREATE TABLE providers__v10_legacy (
+  id                  TEXT PRIMARY KEY,
+  name                TEXT NOT NULL,
+  protocol            TEXT NOT NULL CHECK (protocol IN ('openai_chat', 'openai_responses', 'gemini_native')),
+  base_url            TEXT NOT NULL,
+  api_key_enc         TEXT,
+  is_aether_tunnel    INTEGER NOT NULL DEFAULT 0,
+  extra_headers_json  TEXT NOT NULL DEFAULT '{}',
+  models_json         TEXT NOT NULL DEFAULT '[]',
+  enabled             INTEGER NOT NULL DEFAULT 1,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+)
+"""
+
+_V10_PROVIDERS: tuple[tuple[str, str], ...] = (
+    ("p_v10_chat", "openai_chat"),
+    ("p_v10_resp", "openai_responses"),
+    ("p_v10_gem", "gemini_native"),
+)
+
+
+async def _table_rows(db: Database, table: str) -> set[tuple[Any, ...]]:
+    return {tuple(r) for r in await db.fetchall(f"SELECT * FROM {table}")}
+
+
+async def _providers_ddl(db: Database) -> str:
+    row = await db.fetchone("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'providers'")
+    assert row is not None
+    return str(row["sql"])
+
+
+async def _insert_raw_provider(db: Database, provider_id: str, protocol: str) -> None:
+    now = utc_now_iso()
+    await db.execute_write(
+        "INSERT INTO providers (id, name, protocol, base_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (provider_id, provider_id, protocol, f"https://{provider_id}.example.test/v1", now, now),
+    )
+
+
+async def _build_legacy_v10_db(db_path: Path, secrets: SecretManager) -> None:
+    """Create a real v10 DB: legacy 3-protocol providers table + 3 providers, 6 key groups, full routes."""
+    db = Database(db_path)
+    await db.connect()
+    try:
+        await run_migrations(db)
+        await db.conn.execute("PRAGMA foreign_keys = OFF")
+        async with db.write_transaction() as conn:
+            await conn.execute(_LEGACY_V10_PROVIDERS_DDL)
+            await conn.execute("INSERT INTO providers__v10_legacy SELECT * FROM providers")
+            await conn.execute("DROP TABLE providers")
+            await conn.execute("ALTER TABLE providers__v10_legacy RENAME TO providers")
+            await conn.execute("DELETE FROM schema_migrations WHERE version >= 11")
+        await db.conn.execute("PRAGMA foreign_keys = ON")
+
+        now = utc_now_iso()
+        for pid, protocol in _V10_PROVIDERS:
+            await _insert_provider(db, secrets, provider_id=pid, protocol=protocol, api_key=f"sk-{pid}-top")
+            for idx, (suffix, enabled) in enumerate((("main", 1), ("spare", 0))):
+                await db.execute_write(
+                    """
+                    INSERT INTO provider_keys
+                      (id, provider_id, name, api_key_enc, models_json, sort_order, enabled, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"pkey_{pid}_{suffix}",
+                        pid,
+                        f"{pid} {suffix}",
+                        secrets.encrypt(f"sk-{pid}-{suffix}"),
+                        json.dumps([f"{pid}-model-{suffix}"]),
+                        idx,
+                        enabled,
+                        now,
+                        now,
+                    ),
+                )
+
+        await _set_route(
+            db,
+            purpose="chat_main",
+            provider_id="p_v10_chat",
+            provider_key_id="pkey_p_v10_chat_main",
+            model_id="gpt-4o",
+            params={"temperature": 0.8},
+        )
+        await db.execute_write(
+            """
+            UPDATE model_routes
+            SET fallback_provider_id = ?, fallback_provider_key_id = ?, fallback_model_id = ?
+            WHERE purpose = 'chat_main'
+            """,
+            ("p_v10_resp", "pkey_p_v10_resp_spare", "gpt-4.1-mini"),
+        )
+        await _set_route(db, purpose="utility_default", provider_id="p_v10_resp", model_id="gpt-4.1-mini")
+        await _set_route(
+            db,
+            purpose="embedding",
+            provider_id="p_v10_gem",
+            provider_key_id="pkey_p_v10_gem_main",
+            model_id="models/text-embedding-004",
+            params={"dimensions": 768},
+        )
+        await _set_route(
+            db,
+            purpose="rerank",
+            provider_id="p_v10_chat",
+            provider_key_id="pkey_p_v10_chat_spare",
+            model_id="BAAI/bge-reranker-v2-m3",
+        )
+
+        # Preconditions: this really is the legacy v10 shape (otherwise the migration test proves nothing).
+        assert "'openai_embeddings'" not in await _providers_ddl(db)
+        max_row = await db.fetchone("SELECT MAX(version) AS v FROM schema_migrations")
+        assert max_row is not None and int(max_row["v"]) == 10
+        with pytest.raises(sqlite3.IntegrityError):
+            await _insert_raw_provider(db, "p_v10_reject_emb", "openai_embeddings")
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_schema_v10_to_v11_providers_rebuild_is_lossless_and_idempotent(tmp_path: Path) -> None:
+    assert SCHEMA_VERSION == 11
+    cfg = Settings(data_dir=tmp_path / "data")
+    cfg.ensure_data_dirs()
+    secrets = SecretManager(cfg.secret_path)
+    await _build_legacy_v10_db(cfg.db_path, secrets)
+
+    db = Database(cfg.db_path)  # fresh connection == process restart on an existing v10 DB
+    await db.connect()
+    try:
+        before = {t: await _table_rows(db, t) for t in ("providers", "provider_keys", "model_routes")}
+        assert len(before["providers"]) == 3
+        assert len(before["provider_keys"]) == 6
+        routed = {r[0]: r for r in before["model_routes"] if r[1] is not None}
+        assert set(routed) == {"chat_main", "utility_default", "embedding", "rerank"}
+
+        await run_migrations(db)
+
+        for table, rows in before.items():
+            after = await _table_rows(db, table)
+            assert after == rows, f"{table}: lost={rows - after} extra={after - rows}"
+
+        ddl = await _providers_ddl(db)
+        assert "'openai_embeddings'" in ddl and "'openai_rerank'" in ddl
+        versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
+        assert versions == set(range(1, SCHEMA_VERSION + 1))
+        assert await db.fetchall("PRAGMA foreign_key_check") == []
+        fk_row = await db.fetchone("PRAGMA foreign_keys")
+        assert fk_row is not None and int(fk_row[0]) == 1
+        leftovers = await db.fetchall(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'providers\\_\\_%' ESCAPE '\\'"
+        )
+        assert leftovers == []
+        for child in ("provider_keys", "model_routes"):
+            targets = {str(r["table"]) for r in await db.fetchall(f"PRAGMA foreign_key_list({child})")}
+            assert "providers" in targets and not any(t.startswith("providers__") for t in targets)
+
+        # Widened CHECK accepts the 2 new protocols and still rejects unknown ones.
+        await _insert_raw_provider(db, "p_v11_emb", "openai_embeddings")
+        await _insert_raw_provider(db, "p_v11_rr", "openai_rerank")
+        with pytest.raises(sqlite3.IntegrityError):
+            await _insert_raw_provider(db, "p_v11_bad", "anthropic_messages")
+
+        # Re-running migrations is a strict no-op.
+        snapshot = {t: await _table_rows(db, t) for t in ("providers", "provider_keys", "model_routes")}
+        await run_migrations(db)
+        assert await _providers_ddl(db) == ddl
+        for table, rows in snapshot.items():
+            assert await _table_rows(db, table) == rows, table
+
+        # FK actions survive the rebuild: CASCADE on keys, SET NULL on primary + fallback route refs.
+        await db.execute_write("DELETE FROM providers WHERE id = 'p_v10_resp'")
+        key_cnt = await db.fetchone("SELECT COUNT(*) AS cnt FROM provider_keys WHERE provider_id = 'p_v10_resp'")
+        assert key_cnt is not None and int(key_cnt["cnt"]) == 0
+        util = await db.fetchone("SELECT provider_id, model_id FROM model_routes WHERE purpose = 'utility_default'")
+        assert util is not None and util["provider_id"] is None and util["model_id"] == "gpt-4.1-mini"
+        main = await db.fetchone(
+            "SELECT provider_id, provider_key_id, fallback_provider_id, fallback_provider_key_id "
+            "FROM model_routes WHERE purpose = 'chat_main'"
+        )
+        assert main is not None
+        assert (main["provider_id"], main["provider_key_id"]) == ("p_v10_chat", "pkey_p_v10_chat_main")
+        assert main["fallback_provider_id"] is None and main["fallback_provider_key_id"] is None
+        remaining_keys = {r["id"] for r in await db.fetchall("SELECT id FROM provider_keys")}
+        assert remaining_keys == {
+            "pkey_p_v10_chat_main",
+            "pkey_p_v10_chat_spare",
+            "pkey_p_v10_gem_main",
+            "pkey_p_v10_gem_spare",
+        }
+        assert await db.fetchall("PRAGMA foreign_key_check") == []
+    finally:
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Five-protocol provider CRUD & protocol/purpose route validation
+# ---------------------------------------------------------------------------
+
+_FIVE_PROVIDERS: tuple[tuple[str, str, str], ...] = (
+    ("p_chat", "openai_chat", "https://chat.example.test/v1"),
+    ("p_resp", "openai_responses", "https://resp.example.test/v1"),
+    ("p_gem", "gemini_native", "https://gem.example.test/v1beta"),
+    ("p_emb", "openai_embeddings", "https://emb.example.test/v1"),
+    ("p_rr", "openai_rerank", "https://rr.example.test/v1"),
+)
+
+
+async def _create_five_providers(api: httpx.AsyncClient) -> None:
+    """Create one provider per protocol through the real API, each with an enabled + a disabled key group."""
+    for pid, protocol, base_url in _FIVE_PROVIDERS:
+        resp = await api.post(
+            "/api/providers",
+            json={
+                "id": pid,
+                "name": f"{protocol} provider",
+                "protocol": protocol,
+                "base_url": base_url,
+                "key_groups": [
+                    {"id": f"{pid}_k_main", "name": "main", "api_key": f"sk-{pid}-main"},
+                    {"id": f"{pid}_k_alt", "name": "alt", "api_key": f"sk-{pid}-alt"},
+                    {"id": f"{pid}_k_off", "name": "off", "api_key": f"sk-{pid}-off", "enabled": False},
+                ],
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["protocol"] == protocol
+
+
+async def _route_row(db: Database, purpose: str) -> tuple[Any, ...]:
+    row = await db.fetchone(
+        "SELECT provider_id, model_id, fallback_provider_id, fallback_model_id FROM model_routes WHERE purpose = ?",
+        (purpose,),
+    )
+    return tuple(row) if row is not None else ()
+
+
+@pytest.mark.asyncio
+async def test_five_protocol_provider_crud_and_route_protocol_validation(tmp_path: Path) -> None:
+    app, _, db, _ = await _setup_stack(tmp_path)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+            await _create_five_providers(api)
+            listed = {p["id"]: p["protocol"] for p in (await api.get("/api/providers")).json()["providers"]}
+            assert listed == {pid: protocol for pid, protocol, _ in _FIVE_PROVIDERS}
+
+            # Update keeps the new protocols; unbound providers may switch into/out of them freely.
+            r_upd = await api.put("/api/providers/p_emb", json={"name": "SiliconFlow Embeddings"})
+            assert r_upd.status_code == 200 and r_upd.json()["protocol"] == "openai_embeddings"
+            for new_protocol in ("openai_rerank", "openai_embeddings"):
+                r_sw = await api.put("/api/providers/p_emb", json={"protocol": new_protocol})
+                assert r_sw.status_code == 200 and r_sw.json()["protocol"] == new_protocol
+            r_bad = await api.put("/api/providers/p_emb", json={"protocol": "anthropic_messages"})
+            assert r_bad.status_code == 422
+
+            async def put_route(purpose: str, pid: str, **extra: Any) -> httpx.Response:
+                return await api.put(
+                    "/api/model-routes", json={"purpose": purpose, "provider_id": pid, "model_id": "m-1", **extra}
+                )
+
+            def assert_mismatch(
+                resp: httpx.Response, purpose: str, field: str, pid: str, protocol: str | None = None
+            ) -> None:
+                assert resp.status_code == 400, resp.text
+                err = resp.json()["error"]
+                assert err["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+                assert err["detail"]["purpose"] == purpose
+                assert err["detail"][field] == pid
+                assert err["detail"]["protocol"] == (protocol or listed[pid])
+
+            matrix = {
+                "chat_main": {"accept": ("p_chat", "p_resp", "p_gem"), "reject": ("p_emb", "p_rr")},
+                "utility_default": {"accept": ("p_chat", "p_resp", "p_gem"), "reject": ("p_emb", "p_rr")},
+                "embedding": {"accept": ("p_emb", "p_gem", "p_chat", "p_resp"), "reject": ("p_rr",)},
+                "rerank": {"accept": ("p_rr", "p_chat", "p_resp"), "reject": ("p_emb", "p_gem")},
+            }
+            for purpose, spec in matrix.items():
+                for pid in spec["accept"]:
+                    resp = await put_route(purpose, pid)
+                    assert resp.status_code == 200, (purpose, pid, resp.text)
+                    assert (await _route_row(db, purpose))[0] == pid
+                saved = await _route_row(db, purpose)
+                for pid in spec["reject"]:
+                    assert_mismatch(await put_route(purpose, pid), purpose, "provider_id", pid)
+                    assert await _route_row(db, purpose) == saved, (purpose, pid)
+
+            # Fallback routes are chat-only.
+            await put_route("chat_main", "p_chat", fallback_provider_id="p_resp", fallback_model_id="fb-1")
+            saved_main = await _route_row(db, "chat_main")
+            assert saved_main == ("p_chat", "m-1", "p_resp", "fb-1")
+            for pid in ("p_emb", "p_rr"):
+                resp = await put_route("chat_main", "p_chat", fallback_provider_id=pid, fallback_model_id="fb-x")
+                assert_mismatch(resp, "chat_main", "fallback_provider_id", pid)
+                assert await _route_row(db, "chat_main") == saved_main
+
+            # A batch with one mismatched item is rejected atomically.
+            saved_emb = await _route_row(db, "embedding")
+            r_batch = await api.put(
+                "/api/model-routes",
+                json={
+                    "routes": [
+                        {"purpose": "embedding", "provider_id": "p_emb", "model_id": "bge-m3"},
+                        {"purpose": "utility_default", "provider_id": "p_rr", "model_id": "m-2"},
+                    ]
+                },
+            )
+            assert_mismatch(r_batch, "utility_default", "provider_id", "p_rr")
+            assert await _route_row(db, "embedding") == saved_emb
+
+            # Switching a bound provider's protocol must not strand its routes (primary or fallback).
+            r_main = await api.put("/api/providers/p_chat", json={"protocol": "openai_rerank"})
+            assert_mismatch(r_main, "chat_main", "provider_id", "p_chat", "openai_rerank")
+            r_fb = await api.put("/api/providers/p_resp", json={"protocol": "openai_embeddings"})
+            assert_mismatch(r_fb, "chat_main", "fallback_provider_id", "p_resp", "openai_embeddings")
+            stored = {
+                r["id"]: r["protocol"] for r in await db.fetchall("SELECT id, protocol FROM providers")
+            }
+            assert stored["p_chat"] == "openai_chat" and stored["p_resp"] == "openai_responses"
+
+            # ...while a switch every bound route still accepts goes through.
+            assert (await put_route("rerank", "p_rr")).status_code == 200
+            r_ok = await api.put("/api/providers/p_rr", json={"protocol": "openai_chat"})
+            assert r_ok.status_code == 200 and r_ok.json()["protocol"] == "openai_chat"
+    finally:
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. POST /api/providers/{id}/test-model across all 5 protocols
+# ---------------------------------------------------------------------------
+
+_TEST_MODEL_RESULT_KEYS = frozenset(
+    {
+        "ok",
+        "mode",
+        "provider_id",
+        "key_id",
+        "model_id",
+        "endpoint_url",
+        "latency_ms",
+        "status_code",
+        "dimensions",
+        "top_score",
+        "scored_count",
+        "reply_preview",
+        "message",
+        "error",
+    }
+)
+
+# Canonical upstream success bodies keyed by URL path suffix.
+_UPSTREAM_OK_REPLIES: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("/chat/completions", {"choices": [{"message": {"role": "assistant", "content": "OK"}}]}),
+    ("/responses", {"output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}]}),
+    (":generateContent", {"candidates": [{"content": {"parts": [{"text": "OK"}]}}]}),
+    (":batchEmbedContents", {"embeddings": [{"values": [0.5, 0.5]}]}),
+    ("/embeddings", {"data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}]}),
+    ("/rerank", {"results": [{"index": 0, "relevance_score": 0.91234}, {"index": 1, "relevance_score": 0.1}]}),
+)
+
+
+class _UpstreamStub:
+    """httpx.MockTransport handler (桩：外部模型 HTTP 无法在测试环境构造，非实测).
+
+    Records every request; replies from `queue` first, else with the canonical body for the URL path.
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[httpx.Request] = []
+        self.queue: list[httpx.Response] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.queue:
+            return self.queue.pop(0)
+        for suffix, payload in _UPSTREAM_OK_REPLIES:
+            if request.url.path.endswith(suffix):
+                return httpx.Response(200, json=payload)
+        return httpx.Response(404, json={"error": {"message": f"unexpected path {request.url.path}"}})
+
+    def bodies(self) -> list[dict[str, Any]]:
+        return [json.loads(r.content.decode("utf-8")) for r in self.requests]
+
+
+async def _setup_test_model_stack(
+    tmp_path: Path,
+) -> tuple[httpx.AsyncClient, httpx.AsyncClient, Database, _UpstreamStub]:
+    stub = _UpstreamStub()
+    upstream = httpx.AsyncClient(transport=httpx.MockTransport(stub))
+    app, _, db, _ = await _setup_stack(tmp_path, http_client=upstream)
+    api = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
+    await _create_five_providers(api)
+    return api, upstream, db, stub
+
+
+async def _trace_count(db: Database) -> int:
+    row = await db.fetchone("SELECT COUNT(*) AS cnt FROM llm_call_traces")
+    assert row is not None
+    return int(row["cnt"])
+
+
+@pytest.mark.asyncio
+async def test_api_test_model_dispatches_every_protocol_to_its_real_endpoint(tmp_path: Path) -> None:
+    api, upstream, db, stub = await _setup_test_model_stack(tmp_path)
+    try:
+        # (provider, model, test_mode, mode, path suffix, auth header, expected per-mode fields)
+        cases: tuple[tuple[str, str, str, str, str, str, dict[str, Any]], ...] = (
+            ("p_chat", "gpt-4o-mini", "auto", "chat", "/chat/completions", "authorization", {"reply_preview": "OK"}),
+            ("p_resp", "gpt-4.1-mini", "auto", "chat", "/responses", "authorization", {"reply_preview": "OK"}),
+            ("p_gem", "gemini-2.5-flash", "auto", "chat", ":generateContent", "x-goog-api-key", {"reply_preview": "OK"}),
+            ("p_emb", "BAAI/bge-m3", "auto", "embedding", "/embeddings", "authorization", {"dimensions": 3}),
+            ("p_rr", "bge-reranker-v2-m3", "auto", "rerank", "/rerank", "authorization", {"top_score": 0.9123, "scored_count": 2}),
+            # Explicit cross-mode dispatch on multi-capability protocols.
+            ("p_chat", "text-embedding-3-small", "embedding", "embedding", "/embeddings", "authorization", {"dimensions": 3}),
+            ("p_resp", "jina-reranker-v2", "rerank", "rerank", "/rerank", "authorization", {"top_score": 0.9123, "scored_count": 2}),
+            ("p_gem", "text-embedding-004", "embedding", "embedding", ":batchEmbedContents", "x-goog-api-key", {"dimensions": 2}),
+        )
+        for pid, model, test_mode, mode, suffix, auth_header, expected in cases:
+            stub.requests.clear()
+            resp = await api.post(
+                f"/api/providers/{pid}/test-model",
+                json={"model_id": f"  {model}  ", "key_id": f"{pid}_k_alt", "test_mode": test_mode},
+            )
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert set(body) == _TEST_MODEL_RESULT_KEYS, set(body) ^ _TEST_MODEL_RESULT_KEYS
+            assert body["ok"] is True, (pid, test_mode, body)
+            assert (body["mode"], body["provider_id"], body["key_id"]) == (mode, pid, f"{pid}_k_alt")
+            assert body["model_id"].endswith(model.split("/")[-1])
+            assert body["status_code"] == 200 and body["error"] is None and body["message"]
+            assert body["endpoint_url"].endswith(suffix)
+            for field, value in expected.items():
+                assert body[field] == (pytest.approx(value) if isinstance(value, float) else value), field
+            for field in {"dimensions", "top_score", "scored_count", "reply_preview"} - set(expected):
+                assert body[field] is None, (pid, field)
+
+            assert len(stub.requests) == 1, [str(r.url) for r in stub.requests]
+            sent = stub.requests[0]
+            assert sent.url.path.endswith(suffix)
+            expected_auth = f"sk-{pid}-alt" if auth_header == "x-goog-api-key" else f"Bearer sk-{pid}-alt"
+            assert sent.headers.get(auth_header) == expected_auth
+            assert model in f"{sent.url.path} {sent.content.decode('utf-8')}"  # Gemini carries it in the path
+
+        assert await _trace_count(db) == 0
+    finally:
+        await api.aclose()
+        await upstream.aclose()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_api_test_model_chat_retries_once_without_sampling_params(tmp_path: Path) -> None:
+    api, upstream, db, stub = await _setup_test_model_stack(tmp_path)
+    try:
+        sampling_keys = {"max_tokens", "max_output_tokens", "temperature", "generationConfig"}
+        for pid, status, model in (("p_chat", 400, "o3-mini"), ("p_resp", 422, "o4-mini"), ("p_gem", 400, "gemini-2.5-pro")):
+            stub.requests.clear()
+            stub.queue = [httpx.Response(status, json={"error": {"message": "Unsupported parameter: max_tokens"}})]
+            resp = await api.post(f"/api/providers/{pid}/test-model", json={"model_id": model})
+            body = resp.json()
+            assert resp.status_code == 200 and body["ok"] is True, body
+            assert "已按默认参数重试" in body["message"]
+            first, second = stub.bodies()
+            assert sampling_keys & set(first), first
+            assert not sampling_keys & set(second), second
+
+        # Retry happens at most once, and never for non-parameter errors.
+        stub.requests.clear()
+        stub.queue = [httpx.Response(400, json={"error": {"message": "bad"}})] * 2
+        body = (await api.post("/api/providers/p_chat/test-model", json={"model_id": "o3-mini"})).json()
+        assert (body["ok"], body["status_code"], len(stub.requests)) == (False, 400, 2)
+
+        stub.requests.clear()
+        stub.queue = [httpx.Response(401, json={"error": {"message": "invalid key"}})]
+        body = (await api.post("/api/providers/p_chat/test-model", json={"model_id": "o3-mini"})).json()
+        assert (body["ok"], body["status_code"], len(stub.requests)) == (False, 401, 1)
+        assert "invalid key" in body["error"]
+
+        assert await _trace_count(db) == 0
+    finally:
+        await api.aclose()
+        await upstream.aclose()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_api_test_model_http_200_error_body_is_failure_for_every_protocol(tmp_path: Path) -> None:
+    api, upstream, db, stub = await _setup_test_model_stack(tmp_path)
+    try:
+        for pid, _protocol, _ in _FIVE_PROVIDERS:
+            stub.requests.clear()
+            stub.queue = [httpx.Response(200, json={"error": {"message": "quota exceeded for today"}})]
+            resp = await api.post(f"/api/providers/{pid}/test-model", json={"model_id": "any-model"})
+            body = resp.json()
+            assert resp.status_code == 200 and set(body) == _TEST_MODEL_RESULT_KEYS
+            assert body["ok"] is False and body["status_code"] == 200 and body["error"], (pid, body)
+            assert body["message"] is None and len(stub.requests) == 1
+        chat_body = (await api.post("/api/providers/p_chat/test-model", json={"model_id": "m"})).json()
+        assert chat_body["ok"] is True  # control: same provider succeeds once upstream is healthy
+        assert await _trace_count(db) == 0
+    finally:
+        await api.aclose()
+        await upstream.aclose()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_api_test_model_rejections_and_secret_redaction(tmp_path: Path) -> None:
+    api, upstream, db, stub = await _setup_test_model_stack(tmp_path)
+    try:
+        async def expect_error(pid: str, payload: dict[str, Any], status: int, code: str | None) -> None:
+            resp = await api.post(f"/api/providers/{pid}/test-model", json=payload)
+            assert resp.status_code == status, (pid, payload, resp.text)
+            if code is not None:
+                assert resp.json()["error"]["code"] == code
+
+        for pid, test_mode in (("p_emb", "chat"), ("p_emb", "rerank"), ("p_rr", "embedding"), ("p_gem", "rerank")):
+            await expect_error(pid, {"model_id": "m", "test_mode": test_mode}, 400, "ERR_PROTOCOL_PURPOSE_MISMATCH")
+        await expect_error("p_chat", {"model_id": "m", "test_mode": "image"}, 422, None)
+        await expect_error("p_chat", {"model_id": "m", "key_id": "no_such_key"}, 404, "ERR_PROVIDER_KEY_NOT_FOUND")
+        await expect_error("p_chat", {"model_id": "m", "key_id": "p_resp_k_main"}, 404, "ERR_PROVIDER_KEY_NOT_FOUND")
+        for pid in ("p_chat", "p_emb", "p_rr"):
+            await expect_error(pid, {"model_id": "m", "key_id": f"{pid}_k_off"}, 400, "ERR_PROVIDER_KEY_DISABLED")
+        await expect_error("p_chat", {"model_id": "   "}, 400, "ERR_INVALID_PAYLOAD")
+        await expect_error("p_missing", {"model_id": "m"}, 404, "ERR_PROVIDER_NOT_FOUND")
+        assert stub.requests == []  # every rejection happens before any upstream call
+
+        # Query-string secrets reach the upstream but never the response.
+        query_secret = "q-secret-31337"
+        for pid in ("p_emb", "p_rr"):
+            r_put = await api.put(
+                f"/api/providers/{pid}", json={"base_url": f"https://{pid}.example.test/v1?api_key={query_secret}"}
+            )
+            assert r_put.status_code == 200
+            stub.requests.clear()
+            resp = await api.post(f"/api/providers/{pid}/test-model", json={"model_id": "m"})
+            body = resp.json()
+            assert body["ok"] is True, body
+            assert "api_key=[REDACTED]" in body["endpoint_url"]
+            assert query_secret not in resp.text and f"sk-{pid}-main" not in resp.text
+            assert stub.requests[0].url.params["api_key"] == query_secret
+
+        leaked = "leaked-token-4242"
+        stub.queue = [
+            httpx.Response(401, json={"error": {"message": f"denied for https://up.example.test/v1?key={leaked}"}})
+        ]
+        resp = await api.post("/api/providers/p_chat/test-model", json={"model_id": "m"})
+        assert resp.json()["ok"] is False and leaked not in resp.text and "sk-p_chat-main" not in resp.text
+
+        assert await _trace_count(db) == 0
+    finally:
+        await api.aclose()
+        await upstream.aclose()
         await db.close()

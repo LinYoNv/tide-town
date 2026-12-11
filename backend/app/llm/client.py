@@ -713,6 +713,106 @@ async def resolve_provider_key(
     )
 
 
+# ---------------------------------------------------------------------------
+# Single-model connectivity test helpers (non-streaming, trace-free)
+# ---------------------------------------------------------------------------
+
+CHAT_TEST_PROTOCOLS = frozenset({"openai_chat", "openai_responses", "gemini_native"})
+_MODEL_TEST_MESSAGES: tuple[dict[str, str], ...] = ({"role": "user", "content": "Reply with OK"},)
+_MODEL_TEST_PARAMS: dict[str, Any] = {"max_tokens": 16, "temperature": 0}
+_MODEL_TEST_PREVIEW_MAX_CHARS = 60
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>]+")
+_URL_USERINFO_RE = re.compile(r"://[^/\s@]+@")
+
+
+class _ModelTestError(Exception):
+    """Pre-flight failure of `LLMClient.test_model`, converted into a structured `ok=False` result."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _redact_diagnostic_text(raw: Any, limit: int = 240) -> str:
+    """Redact URL query secrets and embedded URL credentials from free-form diagnostic text."""
+    text = _URL_IN_TEXT_RE.sub(lambda m: redact_url_secrets(m.group(0)), str(raw or ""))
+    text = _URL_USERINFO_RE.sub("://***@", text)
+    return text.strip()[:limit]
+
+
+def _extract_http_error_detail(resp: httpx.Response) -> str:
+    """Extract a concise, redacted error snippet from an upstream HTTP response."""
+    try:
+        data: Any = resp.json()
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("detail") or err.get("status") or err.get("type")
+            if msg:
+                return _redact_diagnostic_text(msg)
+        elif isinstance(err, str) and err.strip():
+            return _redact_diagnostic_text(err)
+        for key in ("message", "detail"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return _redact_diagnostic_text(val)
+    return _redact_diagnostic_text(resp.text)
+
+
+def _join_text_parts(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            str(part.get("text"))
+            for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    return ""
+
+
+def _extract_nonstream_reply(protocol: str, payload: Any) -> str | None:
+    """Return reply text of a non-streaming chat response, or None when the shape is unrecognized.
+
+    A recognized shape with no text (e.g. output truncated by `max_tokens`) yields "".
+    """
+    if not isinstance(payload, dict):
+        return None
+    if protocol == "openai_chat":
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return None
+        message = choices[0].get("message")
+        return _join_text_parts(message.get("content")) if isinstance(message, dict) else None
+    if protocol == "openai_responses":
+        if isinstance(payload.get("output_text"), str):
+            return str(payload["output_text"])
+        output = payload.get("output")
+        if not isinstance(output, list):
+            return None
+        return "".join(
+            _join_text_parts(item.get("content"))
+            for item in output
+            if isinstance(item, dict) and item.get("type", "message") == "message"
+        )
+    if protocol == "gemini_native":
+        candidates = payload.get("candidates")
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            return None
+        content = candidates[0].get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            return ""
+        return "".join(
+            str(part["text"])
+            for part in parts
+            if isinstance(part, dict) and not part.get("thought") and isinstance(part.get("text"), str)
+        )
+    return None
+
+
 class LLMClient:
     """Unified explicit HTTP LLM client (OpenAI Chat / OpenAI Responses / Gemini Native)."""
 
@@ -2353,3 +2453,196 @@ class LLMClient:
             probe_result["key_id"] = resolved_key_id
             probe_result["key_name"] = resolved_key_name
         return probe_result
+
+    async def _resolve_test_model_provider(
+        self,
+        provider_id: str,
+        model_id: str,
+        key_id: str | None,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Resolve `(provider_dict, effective_key_id)` for `test_model`; raises `_ModelTestError`.
+
+        An explicit `key_id` is used strictly (must exist, belong to the provider and be enabled);
+        it never silently falls back to another key group.
+        """
+        prov_row = await self.db.fetchone("SELECT * FROM providers WHERE id = ?", (provider_id,))
+        if prov_row is None:
+            raise _ModelTestError("供应商不存在", status_code=404)
+        protocol = str(prov_row["protocol"])
+        if protocol not in CHAT_TEST_PROTOCOLS:
+            raise _ModelTestError(f"协议 '{protocol}' 不支持对话连通测试")
+        if not model_id:
+            raise _ModelTestError("模型 ID 不能为空")
+
+        if key_id is not None:
+            key_row = await self.db.fetchone(
+                "SELECT id, name, api_key_enc, enabled FROM provider_keys WHERE id = ? AND provider_id = ?",
+                (key_id, provider_id),
+            )
+            if key_row is None:
+                raise _ModelTestError(f"供应商下不存在 Key 分组 '{key_id}'", status_code=404)
+            if not key_row["enabled"]:
+                raise _ModelTestError(f"Key 分组 '{key_row['name']}' 已禁用，请先启用后再测试")
+            api_key: str | None = None
+            if key_row["api_key_enc"]:
+                try:
+                    api_key = self.secrets.decrypt(key_row["api_key_enc"])
+                except Exception as exc:
+                    raise _ModelTestError(f"Key 分组 '{key_row['name']}' 的 API Key 解密失败") from exc
+            effective_key_id: str | None = key_id
+        else:
+            resolved = await resolve_provider_key(
+                self.db,
+                self.secrets,
+                prov_row,
+                purpose="model_test",
+                model_id=model_id,
+                strict=False,
+            )
+            if resolved is None:
+                raise _ModelTestError("供应商 API Key 解密失败或密钥不可用")
+            api_key = resolved.api_key
+            effective_key_id = resolved.provider_key_id
+
+        provider = {
+            "id": str(prov_row["id"]),
+            "name": str(prov_row["name"]),
+            "protocol": protocol,
+            "base_url": str(prov_row["base_url"]),
+            "api_key": api_key,
+            "extra_headers": _parse_json_dict(prov_row["extra_headers_json"]),
+        }
+        return provider, effective_key_id
+
+    async def test_model(
+        self,
+        provider_id: str,
+        model_id: str,
+        *,
+        key_id: str | None = None,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        """Pure non-streaming single-model connectivity check for chat protocols.
+
+        Sends a minimal "Reply with OK" request through the real protocol URL/headers/body builder.
+        Never raises, never records wire traces, never touches conversation state; every failure
+        (pre-flight, timeout, non-200, HTTP 200 error body, malformed body) returns `ok=False`.
+        """
+        clean_model_id = str(model_id or "").strip()
+        clean_key_id = key_id.strip() if isinstance(key_id, str) and key_id.strip() else None
+        result: dict[str, Any] = {
+            "ok": False,
+            "mode": "chat",
+            "provider_id": provider_id,
+            "key_id": clean_key_id,
+            "model_id": clean_model_id,
+            "endpoint_url": None,
+            "latency_ms": 0,
+            "status_code": None,
+            "dimensions": None,
+            "top_score": None,
+            "scored_count": None,
+            "reply_preview": None,
+            "message": None,
+            "error": None,
+        }
+
+        try:
+            provider, effective_key_id = await self._resolve_test_model_provider(
+                provider_id, clean_model_id, clean_key_id
+            )
+        except _ModelTestError as exc:
+            result.update(error=str(exc), status_code=exc.status_code)
+            return result
+        result["key_id"] = effective_key_id
+        protocol = provider["protocol"]
+
+        eff_timeout = max(1.0, float(timeout_s))
+        req_timeout = httpx.Timeout(eff_timeout, connect=min(5.0, eff_timeout))
+        owned_client: httpx.AsyncClient | None = None
+        client = self._http_client
+        if client is None or client.is_closed:
+            owned_client = httpx.AsyncClient(timeout=req_timeout)
+            client = owned_client
+
+        start = time.monotonic()
+        retried_without_params = False
+        try:
+            # Some models reject `max_tokens` / `temperature=0` (e.g. reasoning models): retry once bare.
+            for attempt_params in (_MODEL_TEST_PARAMS, {}):
+                url, headers, body, _ = self._build_request_with_meta(
+                    provider=provider,
+                    model_id=clean_model_id,
+                    system_prompt="",
+                    messages=[dict(m) for m in _MODEL_TEST_MESSAGES],
+                    params=dict(attempt_params),
+                    stream=False,
+                    disable_thinking=False,
+                )
+                result["endpoint_url"] = redact_url_secrets(url)
+                resp = await client.post(url, headers=headers, json=body, timeout=req_timeout)
+                if resp.status_code in (400, 422) and attempt_params:
+                    logger.info(
+                        "test_model: provider=%s model=%s rejected minimal params with HTTP %d; retrying bare",
+                        provider["id"],
+                        clean_model_id,
+                        resp.status_code,
+                    )
+                    retried_without_params = True
+                    continue
+                break
+        except httpx.TimeoutException as exc:
+            result.update(
+                latency_ms=int((time.monotonic() - start) * 1000),
+                error=f"请求超时（{eff_timeout:g}s，{type(exc).__name__}）",
+            )
+            return result
+        except Exception as exc:
+            result.update(
+                latency_ms=int((time.monotonic() - start) * 1000),
+                error=f"请求失败（{type(exc).__name__}）: {_redact_diagnostic_text(exc)}",
+            )
+            return result
+        finally:
+            if owned_client is not None:
+                await owned_client.aclose()
+
+        latency_ms = int((time.monotonic() - start) * 1000)
+        result.update(latency_ms=latency_ms, status_code=resp.status_code)
+        if resp.status_code != 200:
+            detail = _extract_http_error_detail(resp)
+            result["error"] = (
+                f"上游返回 HTTP {resp.status_code}: {detail}" if detail else f"上游返回 HTTP {resp.status_code}"
+            )
+            return result
+
+        try:
+            payload: Any = resp.json()
+        except Exception:
+            result["error"] = "上游返回 200 但响应不是合法 JSON"
+            return result
+        if isinstance(payload, dict) and payload.get("error"):
+            result["error"] = f"上游返回 200 但响应体为错误: {_extract_http_error_detail(resp)}"
+            return result
+
+        reply = _extract_nonstream_reply(protocol, payload)
+        if reply is None:
+            result["error"] = "上游返回 200 但响应结构无法识别（请检查协议类型与 Base URL）"
+            return result
+        pseudo_error = detect_pseudo_success_error(reply)
+        if pseudo_error is not None:
+            result["error"] = pseudo_error
+            return result
+
+        preview = reply.strip()[:_MODEL_TEST_PREVIEW_MAX_CHARS]
+        notes: list[str] = []
+        if not preview:
+            notes.append("模型未返回文本，可能被 max_tokens 截断")
+        if retried_without_params:
+            notes.append("上游不接受 max_tokens/temperature，已按默认参数重试")
+        result.update(
+            ok=True,
+            reply_preview=preview or None,
+            message=f"已连通 · {latency_ms} ms" + (f"（{'；'.join(notes)}）" if notes else ""),
+        )
+        return result

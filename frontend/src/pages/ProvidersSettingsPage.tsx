@@ -21,10 +21,8 @@ import {
   Zap,
   Edit3,
   Trash2,
-  Radar,
   Save,
   KeyRound,
-  Check,
   X,
   Loader2,
   Sparkles,
@@ -32,7 +30,6 @@ import {
   MapPin,
   ChevronDown,
   ChevronUp,
-  Search,
   AlertCircle,
   ShieldCheck,
   Wand2,
@@ -47,14 +44,13 @@ import {
   RotateCcw,
   ArrowRight,
 } from 'lucide-react';
-import { ApiError, api, buildApiUrl } from '../lib/api';
+import { api, buildApiUrl } from '../lib/api';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
 import type {
   AirFollowupMode,
   ImportantDateItem,
   ModelPurpose,
   ModelRoute,
-  ModelRouteTestResult,
   MultiCharReplyMode,
   Provider,
   ProviderKeyGroup,
@@ -70,6 +66,16 @@ import { AppUpdateCard } from '../components/AppUpdateCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ImageLightbox } from '../components/ImageLightbox';
 import { ModelCombobox, type ModelComboboxGroup } from '../components/ModelCombobox';
+import { ProviderModelList } from '../components/settings/ProviderModelList';
+import {
+  PROTOCOL_OPTIONS,
+  formatProtocolBadge,
+  getProtocolOption,
+  parseModelIds,
+  partitionProvidersForPurpose,
+  resolveSingleOwnerWriteTarget,
+  type ModelCapability,
+} from '../lib/providerProtocolHelpers';
 
 const TtsProactiveSettingsPanel = lazy(() =>
   import('../components/TtsProactiveSettingsPanel').then((m) => ({
@@ -88,45 +94,8 @@ const WorldSettingsPanel = lazy(() =>
 );
 
 type RouteSlotTarget = 'primary' | 'fallback';
-type TestableRoutePurpose = 'embedding' | 'rerank';
 
 const FALLBACK_DISALLOWED_PURPOSES = new Set<ModelPurpose>(['embedding', 'rerank']);
-
-function isTestableRoutePurpose(purpose: ModelPurpose): purpose is TestableRoutePurpose {
-  return purpose === 'embedding' || purpose === 'rerank';
-}
-
-function formatRouteTestSummary(result: ModelRouteTestResult): string {
-  if (!result.ok) {
-    return result.error?.trim() || result.message?.trim() || '连通测试失败';
-  }
-  const parts: string[] = ['已连通'];
-  if (result.purpose === 'embedding') {
-    if (typeof result.dimensions === 'number' && result.dimensions > 0) {
-      parts.push(`${result.dimensions} 维`);
-    } else if (result.message?.trim()) {
-      const cleaned = result.message.trim().replace(/^已连通\s*[·:：-]?\s*/, '');
-      if (cleaned) parts.push(cleaned);
-    }
-  } else {
-    if (typeof result.top_score === 'number' && Number.isFinite(result.top_score)) {
-      const scoreText =
-        Math.abs(result.top_score) > 0 && Math.abs(result.top_score) < 0.01
-          ? result.top_score.toFixed(4)
-          : result.top_score.toFixed(2);
-      parts.push(`重排首项 ${scoreText}`);
-    } else if (typeof result.scored_count === 'number' && result.scored_count > 0) {
-      parts.push(`返回 ${result.scored_count} 条得分`);
-    } else if (result.message?.trim()) {
-      const cleaned = result.message.trim().replace(/^已连通\s*[·:：-]?\s*/, '');
-      if (cleaned) parts.push(cleaned);
-    }
-  }
-  if (typeof result.latency_ms === 'number' && Number.isFinite(result.latency_ms)) {
-    parts.push(`${Math.round(result.latency_ms)}ms`);
-  }
-  return parts.join(' · ');
-}
 
 function createEmptyModelRoute(purpose: ModelPurpose): ModelRoute {
   return {
@@ -321,7 +290,7 @@ function SettingsPanelFallback({ label }: { label: string }) {
       className="bg-white border border-[#E8E0D5] rounded-3xl p-6 space-y-4 shadow-[0_2px_14px_rgba(44,37,32,0.04)]"
     >
       <div className="flex items-center gap-2 text-xs text-[#6E6259]">
-        <Loader2 className="w-4 h-4 animate-spin text-[#C86D4E]" aria-hidden="true" />
+        <Loader2 className="w-4 h-4 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
         <span>{label}</span>
       </div>
       <div className="h-24 w-full rounded-2xl bg-[#FAF7F2] motion-safe:animate-pulse" />
@@ -357,24 +326,6 @@ function parseSettingsTab(raw: string | null): SettingsTab | null {
   return null;
 }
 
-const PROTOCOL_OPTIONS: Array<{ value: ProviderProtocol; label: string; hint: string }> = [
-  {
-    value: 'openai_chat',
-    label: 'OpenAI Chat Completions',
-    hint: '/chat/completions · 自动拼接 /embeddings、/rerank',
-  },
-  {
-    value: 'openai_responses',
-    label: 'OpenAI Responses API',
-    hint: '/responses · 自动拼接 /embeddings、/rerank',
-  },
-  {
-    value: 'gemini_native',
-    label: 'Gemini Native',
-    hint: 'v1beta generateContent · 自动拼接 :batchEmbedContents',
-  },
-];
-
 const UTILITY_SUBTASKS: Array<{
   purpose: ModelPurpose;
   label: string;
@@ -407,13 +358,13 @@ const UTILITY_SUBTASKS: Array<{
   {
     purpose: 'embedding',
     label: '记忆向量化 (Embedding)',
-    desc: 'M3 语义召回向量计算（选 OpenAI 兼容供应商自动拼接 /embeddings，Gemini 自动走 :batchEmbedContents）',
+    desc: 'M3 语义召回向量计算 · 推荐在上方添加「向量嵌入 · OpenAI Embeddings」供应商，也兼容通用 OpenAI / Gemini 供应商',
     isTextUtility: false,
   },
   {
     purpose: 'rerank',
     label: '召回重排 (Rerank)',
-    desc: 'M3 混合召回结果精排（选 OpenAI 兼容供应商自动拼接 /rerank，如 SiliconFlow / Jina / OneAPI）',
+    desc: 'M3 混合召回结果精排 · 推荐在上方添加「召回重排 · Rerank」供应商，也兼容通用 OpenAI 供应商',
     isTextUtility: false,
   },
 ];
@@ -463,6 +414,8 @@ interface ProviderFormState {
   is_aether_tunnel: boolean;
   enabled: boolean;
   modelsText: string;
+  /** `modelsText` as loaded when the form opened; only a real edit against it writes models. */
+  initialModelsText: string;
   has_key: boolean;
   key_hint: string | null;
 }
@@ -477,18 +430,10 @@ const EMPTY_PROVIDER_FORM: ProviderFormState = {
   is_aether_tunnel: false,
   enabled: true,
   modelsText: '',
+  initialModelsText: '',
   has_key: false,
   key_hint: null,
 };
-
-interface ProbeCandidateState {
-  models: string[];
-  selected: Set<string>;
-  search: string;
-  saving: boolean;
-  error: string | null;
-  healthNote: string | null;
-}
 
 interface KeyGroupFormState {
   providerId: string;
@@ -507,35 +452,25 @@ type ProviderDeleteConfirmState =
   | { kind: 'key_group'; provider: Provider; group: ProviderKeyGroup }
   | { kind: 'user_ref_image' };
 
-function parseModelsText(raw: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of raw.split(/[\n,]+/)) {
-    const trimmed = part.trim();
-    if (trimmed && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      out.push(trimmed);
-    }
-  }
-  return out;
-}
-
-function formatProtocolBadge(protocol: ProviderProtocol): string {
-  switch (protocol) {
-    case 'openai_chat':
-      return 'OpenAI Chat';
-    case 'openai_responses':
-      return 'OpenAI Responses';
-    case 'gemini_native':
-      return 'Gemini Native';
-    default:
-      return protocol;
-  }
+/** Models shown/edited as "the provider's list" in the provider form (owner-exact for 0/1 groups). */
+function getFormModels(provider: Provider): string[] {
+  const owner = resolveSingleOwnerWriteTarget(provider);
+  return owner.kind === 'multi' ? provider.models : owner.models;
 }
 
 function getEnabledKeyGroups(provider?: Provider): ProviderKeyGroup[] {
   if (!provider?.key_groups || provider.key_groups.length === 0) return [];
   return provider.key_groups.filter((g) => g.enabled);
+}
+
+function formatProviderOptionLabel(p: Provider): string {
+  const enabledGroups = getEnabledKeyGroups(p).length;
+  return [
+    p.name,
+    p.is_aether_tunnel ? ' [中转隧道]' : '',
+    enabledGroups >= 2 ? ` (${enabledGroups}分组)` : '',
+    !p.enabled ? ' (已停用)' : '',
+  ].join('');
 }
 
 const HAS_NATIVE_FOCUSGROUP =
@@ -652,56 +587,13 @@ export function ProvidersSettingsPage() {
   const [providerForm, setProviderForm] = useState<ProviderFormState>(EMPTY_PROVIDER_FORM);
   const [savingProvider, setSavingProvider] = useState(false);
   const [deletingProviderId, setDeletingProviderId] = useState<string | null>(null);
-  const [probingProviderId, setProbingProviderId] = useState<string | null>(null);
-  const [probeStates, setProbeStates] = useState<Record<string, ProbeCandidateState>>({});
   const [keyGroupForm, setKeyGroupForm] = useState<KeyGroupFormState | null>(null);
   const [savingKeyGroup, setSavingKeyGroup] = useState(false);
   const [deletingKeyGroupId, setDeletingKeyGroupId] = useState<string | null>(null);
-  const [probingKeyGroupId, setProbingKeyGroupId] = useState<string | null>(null);
-  const [keyProbeStates, setKeyProbeStates] = useState<Record<string, ProbeCandidateState>>({});
-  const [expandedKeyModels, setExpandedKeyModels] = useState<Record<string, boolean>>({});
   const [savingRoutes, setSavingRoutes] = useState(false);
   const [applyingUtility, setApplyingUtility] = useState(false);
-  const [testingRoutePurposes, setTestingRoutePurposes] = useState<
-    Partial<Record<TestableRoutePurpose, boolean>>
-  >({});
-  const [routeTestResults, setRouteTestResults] = useState<
-    Partial<Record<TestableRoutePurpose, ModelRouteTestResult>>
-  >({});
-  const routeTestSeqRef = useRef<Record<TestableRoutePurpose, number>>({
-    embedding: 0,
-    rerank: 0,
-  });
   const [subtasksExpanded, setSubtasksExpanded] = useState(true);
   const [deleteConfirm, setDeleteConfirm] = useState<ProviderDeleteConfirmState | null>(null);
-
-  const clearRouteTestResult = useCallback((purpose: ModelPurpose) => {
-    if (!isTestableRoutePurpose(purpose)) return;
-    routeTestSeqRef.current[purpose] += 1;
-    setRouteTestResults((prev) => {
-      if (!(purpose in prev)) return prev;
-      const next = { ...prev };
-      delete next[purpose];
-      return next;
-    });
-    setTestingRoutePurposes((prev) => {
-      if (!prev[purpose]) return prev;
-      const next = { ...prev };
-      delete next[purpose];
-      return next;
-    });
-  }, []);
-
-  const clearRouteTestResultsForProvider = useCallback(
-    (providerId: string) => {
-      (['embedding', 'rerank'] as const).forEach((purpose) => {
-        if (routesMap[purpose]?.provider_id === providerId) {
-          clearRouteTestResult(purpose);
-        }
-      });
-    },
-    [clearRouteTestResult, routesMap],
-  );
 
   const applyRoutesListToState = useCallback((list: ModelRoute[]) => {
     const next = createInitialRoutesMap();
@@ -773,6 +665,7 @@ export function ProvidersSettingsPage() {
   };
 
   const openEditProviderForm = (p: Provider) => {
+    const modelsText = getFormModels(p).join('\n');
     setProviderForm({
       editingId: p.id,
       name: p.name,
@@ -782,7 +675,8 @@ export function ProvidersSettingsPage() {
       clear_api_key: false,
       is_aether_tunnel: p.is_aether_tunnel,
       enabled: p.enabled,
-      modelsText: p.models.join('\n'),
+      modelsText,
+      initialModelsText: modelsText,
       has_key: p.has_key,
       key_hint: p.key_hint,
     });
@@ -806,13 +700,26 @@ export function ProvidersSettingsPage() {
       return;
     }
 
-    const models = parseModelsText(providerForm.modelsText);
+    const models = parseModelIds(providerForm.modelsText);
     setSavingProvider(true);
     try {
       if (providerForm.editingId) {
-        const existingProv = providerById.get(providerForm.editingId);
-        const isEditingMultiKey = (existingProv?.key_groups?.length ?? 0) >= 2;
-        const initialModelsText = existingProv ? existingProv.models.join('\n') : '';
+        const editingId = providerForm.editingId;
+        const existingProv = providerById.get(editingId);
+        const owner = existingProv ? resolveSingleOwnerWriteTarget(existingProv) : null;
+        // Multi-key providers keep key/models per group (edited on the card); the form never
+        // sends them, so nothing can leak into the backend's "first enabled group" fallback.
+        const ownerPatch: ProviderKeyGroupUpdatePayload = {};
+        if (owner?.kind !== 'multi') {
+          if (providerForm.modelsText !== providerForm.initialModelsText) {
+            ownerPatch.models = models;
+          }
+          if (providerForm.clear_api_key) {
+            ownerPatch.clear_api_key = true;
+          } else if (providerForm.api_key.trim()) {
+            ownerPatch.api_key = providerForm.api_key.trim();
+          }
+        }
         const payload: Partial<ProviderUpsertPayload> = {
           name,
           protocol: providerForm.protocol,
@@ -820,16 +727,18 @@ export function ProvidersSettingsPage() {
           is_aether_tunnel: providerForm.is_aether_tunnel,
           enabled: providerForm.enabled,
         };
-        if (!isEditingMultiKey || providerForm.modelsText !== initialModelsText) {
-          payload.models = models;
+        const writesSoleGroup = owner?.kind === 'key_group' && Object.keys(ownerPatch).length > 0;
+        if (owner?.kind === 'provider') Object.assign(payload, ownerPatch);
+        const replaceProvider = (next: Provider) =>
+          setProviders((prev) => prev.map((p) => (p.id === next.id ? next : p)));
+        // Provider PUT first: if it is rejected (e.g. protocol/route mismatch), key/models stay untouched.
+        let updated = await api.updateProvider(editingId, payload);
+        replaceProvider(updated);
+        if (writesSoleGroup && owner?.kind === 'key_group') {
+          // Sole key group: write key/models to that exact group, never the "first enabled group" heuristic.
+          updated = (await api.updateProviderKey(editingId, owner.keyId, ownerPatch)).provider;
+          replaceProvider(updated);
         }
-        if (providerForm.clear_api_key) {
-          payload.clear_api_key = true;
-        } else if (providerForm.api_key.trim()) {
-          payload.api_key = providerForm.api_key.trim();
-        }
-        const updated = await api.updateProvider(providerForm.editingId, payload);
-        setProviders((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
         const syncProviderName = (prev: Record<ModelPurpose, ModelRoute>) => {
           let changed = false;
           const next = { ...prev };
@@ -844,7 +753,6 @@ export function ProvidersSettingsPage() {
         };
         setRoutesMap(syncProviderName);
         setSavedRoutesMap(syncProviderName);
-        clearRouteTestResultsForProvider(updated.id);
         pushToast({ type: 'success', message: `供应商「${updated.name}」已更新` });
       } else {
         const payload: ProviderUpsertPayload = {
@@ -876,21 +784,6 @@ export function ProvidersSettingsPage() {
     try {
       await api.deleteProvider(p.id);
       setProviders((prev) => prev.filter((item) => item.id !== p.id));
-      setProbeStates((prev) => {
-        const next = { ...prev };
-        delete next[p.id];
-        return next;
-      });
-      const removedGroupIds = new Set((p.key_groups ?? []).map((g) => g.id));
-      if (removedGroupIds.size > 0) {
-        setKeyProbeStates((prev) => {
-          const next = { ...prev };
-          for (const gid of removedGroupIds) {
-            delete next[gid];
-          }
-          return next;
-        });
-      }
       setKeyGroupForm((prev) => (prev?.providerId === p.id ? null : prev));
       const cleanupDeletedProvider = (prev: Record<ModelPurpose, ModelRoute>) => {
         let changed = false;
@@ -927,7 +820,6 @@ export function ProvidersSettingsPage() {
       };
       setRoutesMap(cleanupDeletedProvider);
       setSavedRoutesMap(cleanupDeletedProvider);
-      clearRouteTestResultsForProvider(p.id);
       pushToast({ type: 'success', message: `已删除供应商「${p.name}」` });
     } catch (err) {
       pushApiError(err, '删除供应商失败');
@@ -941,117 +833,34 @@ export function ProvidersSettingsPage() {
     setDeleteConfirm({ kind: 'provider', provider: p });
   };
 
-  // STRICT M1-04: Probe NEVER auto-writes to database! Only displays candidate checkboxes.
-  const handleProbeProvider = async (p: Provider) => {
-    setProbingProviderId(p.id);
+  /** Writes one owner's full model list: a key group when `keyId` is set, else provider-level. */
+  const persistOwnerModels = async (
+    provider: Provider,
+    keyId: string | null,
+    models: string[],
+    summary: string,
+  ): Promise<boolean> => {
     try {
-      const res = await api.probeProvider(p.id);
-      if (!res.ok) {
-        const errCode =
-          typeof res.error === 'object' && res.error?.code ? res.error.code : 'PROBE_FAILED';
-        const errMsg =
-          typeof res.error === 'object' && res.error?.message
-            ? res.error.message
-            : typeof res.error === 'string' && res.error
-              ? res.error
-              : '探测供应商模型列表失败';
-        pushToast({ type: 'error', code: errCode, message: errMsg });
-        setProbeStates((prev) => ({
-          ...prev,
-          [p.id]: {
-            models: [],
-            selected: new Set(p.models),
-            search: '',
-            saving: false,
-            error: `[${errCode}] ${errMsg}`,
-            healthNote: null,
-          },
-        }));
-        return;
-      }
-
-      const discovered = Array.isArray(res.models) ? res.models : [];
-      const mergedCandidates = Array.from(new Set([...p.models, ...discovered]));
-      const healthNote =
-        res.health && typeof res.health === 'object'
-          ? `探测成功：发现 ${discovered.length} 个上游模型`
-          : `探测成功：发现 ${discovered.length} 个候选模型`;
-
-      setProbeStates((prev) => ({
-        ...prev,
-        [p.id]: {
-          models: mergedCandidates,
-          // Pre-check only currently saved models so user explicitly chooses what to add
-          selected: new Set(p.models),
-          search: '',
-          saving: false,
-          error: null,
-          healthNote,
-        },
-      }));
-      pushToast({
-        type: 'info',
-        message: `${p.name} 探测到 ${discovered.length} 个候选模型（未自动保存，请勾选后点击「保存模型列表」）`,
-      });
-    } catch (err) {
-      pushApiError(err, `探测供应商「${p.name}」失败`);
-    } finally {
-      setProbingProviderId(null);
-    }
-  };
-
-  const toggleProbeCandidate = (providerId: string, modelId: string) => {
-    setProbeStates((prev) => {
-      const st = prev[providerId];
-      if (!st) return prev;
-      const nextSet = new Set(st.selected);
-      if (nextSet.has(modelId)) {
-        nextSet.delete(modelId);
-      } else {
-        nextSet.add(modelId);
-      }
-      return { ...prev, [providerId]: { ...st, selected: nextSet } };
-    });
-  };
-
-  const setProbeSelectionBulk = (providerId: string, modelIds: string[]) => {
-    setProbeStates((prev) => {
-      const st = prev[providerId];
-      if (!st) return prev;
-      return { ...prev, [providerId]: { ...st, selected: new Set(modelIds) } };
-    });
-  };
-
-  const handleSaveProbedModels = async (p: Provider) => {
-    const st = probeStates[p.id];
-    if (!st) return;
-    const selectedList = Array.from(st.selected);
-    setProbeStates((prev) => ({
-      ...prev,
-      [p.id]: { ...prev[p.id], saving: true },
-    }));
-    try {
-      const updated = await api.updateProvider(p.id, { models: selectedList });
+      const updated = keyId
+        ? (await api.updateProviderKey(provider.id, keyId, { models })).provider
+        : await api.updateProvider(provider.id, { models });
       setProviders((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-      setProbeStates((prev) => {
-        const next = { ...prev };
-        delete next[p.id];
-        return next;
-      });
-      pushToast({
-        type: 'success',
-        message: `已为「${updated.name}」保存 ${updated.models.length} 个模型`,
-      });
+      pushToast({ type: 'success', message: `「${updated.name}」${summary}` });
+      return true;
     } catch (err) {
-      setProbeStates((prev) => ({
-        ...prev,
-        [p.id]: { ...prev[p.id], saving: false },
-      }));
-      pushApiError(err, '保存模型列表失败');
+      pushApiError(err, `保存「${provider.name}」模型列表失败`);
+      return false;
     }
   };
 
-  // --- Provider Key Group CRUD & Probe Handlers (4A) ---
+  const testProviderModel = (
+    providerId: string,
+    keyId: string | null,
+    modelId: string,
+    mode: ModelCapability,
+  ) => api.testProviderModel(providerId, { model_id: modelId, key_id: keyId, test_mode: mode });
+
+  // --- Provider Key Group CRUD Handlers (4A) ---
   const openNewKeyGroupForm = (providerId: string) => {
     setKeyGroupForm((prev) => {
       if (prev && prev.providerId === providerId && prev.editingKeyId === null) {
@@ -1094,7 +903,7 @@ export function ProvidersSettingsPage() {
       return;
     }
 
-    const models = parseModelsText(keyGroupForm.modelsText);
+    const models = parseModelIds(keyGroupForm.modelsText);
     setSavingKeyGroup(true);
     try {
       if (keyGroupForm.editingKeyId) {
@@ -1135,7 +944,6 @@ export function ProvidersSettingsPage() {
         };
         setRoutesMap(syncRenamedKeyGroup);
         setSavedRoutesMap(syncRenamedKeyGroup);
-        clearRouteTestResultsForProvider(res.provider.id);
         pushToast({ type: 'success', message: `Key 分组「${res.key_group.name}」已更新` });
       } else {
         const payload: ProviderKeyGroupCreatePayload = {
@@ -1166,11 +974,6 @@ export function ProvidersSettingsPage() {
     try {
       const res = await api.deleteProviderKey(p.id, g.id);
       setProviders((prev) => prev.map((item) => (item.id === res.provider.id ? res.provider : item)));
-      setKeyProbeStates((prev) => {
-        const next = { ...prev };
-        delete next[g.id];
-        return next;
-      });
       setKeyGroupForm((prev) => (prev?.editingKeyId === g.id ? null : prev));
       const cleanupDeletedKeyGroup = (prev: Record<ModelPurpose, ModelRoute>) => {
         let changed = false;
@@ -1195,7 +998,6 @@ export function ProvidersSettingsPage() {
       };
       setRoutesMap(cleanupDeletedKeyGroup);
       setSavedRoutesMap(cleanupDeletedKeyGroup);
-      clearRouteTestResultsForProvider(p.id);
       pushToast({ type: 'success', message: `已删除 Key 分组「${g.name}」` });
     } catch (err) {
       pushApiError(err, `删除 Key 分组「${g.name}」失败`);
@@ -1209,125 +1011,12 @@ export function ProvidersSettingsPage() {
     setDeleteConfirm({ kind: 'key_group', provider: p, group: g });
   };
 
-  // STRICT: Key-group probe NEVER auto-writes to database! Only shows candidate checkboxes.
-  const handleProbeKeyGroup = async (p: Provider, g: ProviderKeyGroup) => {
-    setProbingKeyGroupId(g.id);
-    try {
-      const res = await api.probeProviderKey(p.id, g.id);
-      if (!res.ok) {
-        const errCode =
-          typeof res.error === 'object' && res.error?.code ? res.error.code : 'PROBE_FAILED';
-        const errMsg =
-          typeof res.error === 'object' && res.error?.message
-            ? res.error.message
-            : typeof res.error === 'string' && res.error
-              ? res.error
-              : '探测该分组模型列表失败';
-        pushToast({ type: 'error', code: errCode, message: errMsg });
-        setKeyProbeStates((prev) => ({
-          ...prev,
-          [g.id]: {
-            models: [],
-            selected: new Set(g.models),
-            search: '',
-            saving: false,
-            error: `[${errCode}] ${errMsg}`,
-            healthNote: null,
-          },
-        }));
-        return;
-      }
-
-      const discovered = Array.isArray(res.models) ? res.models : [];
-      const mergedCandidates = Array.from(new Set([...g.models, ...discovered]));
-      const healthNote =
-        res.health && typeof res.health === 'object'
-          ? `探测成功：发现 ${discovered.length} 个上游模型`
-          : `探测成功：发现 ${discovered.length} 个候选模型`;
-
-      setKeyProbeStates((prev) => ({
-        ...prev,
-        [g.id]: {
-          models: mergedCandidates,
-          selected: new Set(g.models),
-          search: '',
-          saving: false,
-          error: null,
-          healthNote,
-        },
-      }));
-      pushToast({
-        type: 'info',
-        message: `${p.name} · ${g.name} 探测到 ${discovered.length} 个候选模型（未自动保存，请勾选后点击「保存该分组模型」）`,
-      });
-    } catch (err) {
-      pushApiError(err, `探测分组「${g.name}」模型失败`);
-    } finally {
-      setProbingKeyGroupId(null);
-    }
-  };
-
-  const toggleKeyProbeCandidate = (groupId: string, modelId: string) => {
-    setKeyProbeStates((prev) => {
-      const st = prev[groupId];
-      if (!st) return prev;
-      const nextSet = new Set(st.selected);
-      if (nextSet.has(modelId)) {
-        nextSet.delete(modelId);
-      } else {
-        nextSet.add(modelId);
-      }
-      return { ...prev, [groupId]: { ...st, selected: nextSet } };
-    });
-  };
-
-  const setKeyProbeSelectionBulk = (groupId: string, modelIds: string[], merge = false) => {
-    setKeyProbeStates((prev) => {
-      const st = prev[groupId];
-      if (!st) return prev;
-      const nextSet = merge ? new Set([...st.selected, ...modelIds]) : new Set(modelIds);
-      return { ...prev, [groupId]: { ...st, selected: nextSet } };
-    });
-  };
-
-  const handleSaveProbedKeyGroupModels = async (p: Provider, g: ProviderKeyGroup) => {
-    const st = keyProbeStates[g.id];
-    if (!st) return;
-    const selectedList = Array.from(st.selected);
-    setKeyProbeStates((prev) => ({
-      ...prev,
-      [g.id]: { ...prev[g.id], saving: true },
-    }));
-    try {
-      const res = await api.updateProviderKey(p.id, g.id, { models: selectedList });
-      setProviders((prev) => prev.map((item) => (item.id === res.provider.id ? res.provider : item)));
-      setKeyProbeStates((prev) => {
-        const next = { ...prev };
-        delete next[g.id];
-        return next;
-      });
-      pushToast({
-        type: 'success',
-        message: `已为分组「${res.key_group.name}」保存 ${res.key_group.models.length} 个模型`,
-      });
-    } catch (err) {
-      setKeyProbeStates((prev) => ({
-        ...prev,
-        [g.id]: { ...prev[g.id], saving: false },
-      }));
-      pushApiError(err, `保存分组「${g.name}」模型列表失败`);
-    }
-  };
-
   // Model Routes Handlers (4A multi-key aware + 1B primary/fallback unified)
   const updateRouteProvider = (
     purpose: ModelPurpose,
     value: string,
     target: RouteSlotTarget = 'primary',
   ) => {
-    if (target === 'primary' && (value || null) !== (routesMap[purpose]?.provider_id ?? null)) {
-      clearRouteTestResult(purpose);
-    }
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1429,9 +1118,6 @@ export function ProvidersSettingsPage() {
     value: string,
     target: RouteSlotTarget = 'primary',
   ) => {
-    if (target === 'primary' && (value || null) !== (routesMap[purpose]?.model_id ?? null)) {
-      clearRouteTestResult(purpose);
-    }
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1504,9 +1190,6 @@ export function ProvidersSettingsPage() {
     groupId: string | null,
     target: RouteSlotTarget = 'primary',
   ) => {
-    if (target === 'primary') {
-      clearRouteTestResult(purpose);
-    }
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1529,12 +1212,6 @@ export function ProvidersSettingsPage() {
     nextKeyId: string,
     target: RouteSlotTarget = 'primary',
   ) => {
-    if (
-      target === 'primary' &&
-      (nextKeyId || null) !== (routesMap[purpose]?.provider_key_id ?? null)
-    ) {
-      clearRouteTestResult(purpose);
-    }
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1680,56 +1357,6 @@ export function ProvidersSettingsPage() {
       pushApiError(err, '一键套用默认便宜小模型失败');
     } finally {
       setApplyingUtility(false);
-    }
-  };
-
-  const handleTestModelRoute = async (purpose: TestableRoutePurpose) => {
-    const r = routesMap[purpose];
-    const pid = r?.provider_id?.trim() || null;
-    const mid = r?.model_id?.trim() || null;
-    if (!pid || !mid) return;
-
-    const prov = providerById.get(pid);
-    const hasKeyGroupsMeta = Array.isArray(prov?.key_groups);
-    const validKeyId = !r?.provider_key_id
-      ? null
-      : !hasKeyGroupsMeta || prov!.key_groups!.some((g) => g.id === r.provider_key_id)
-        ? r.provider_key_id
-        : null;
-
-    const reqSeq = routeTestSeqRef.current[purpose] + 1;
-    routeTestSeqRef.current[purpose] = reqSeq;
-    setTestingRoutePurposes((prev) => ({ ...prev, [purpose]: true }));
-    try {
-      const res = await api.testModelRoute(purpose, {
-        provider_id: pid,
-        provider_key_id: validKeyId,
-        model_id: mid,
-      });
-      if (routeTestSeqRef.current[purpose] !== reqSeq) return;
-      setRouteTestResults((prev) => ({ ...prev, [purpose]: res }));
-    } catch (err) {
-      if (routeTestSeqRef.current[purpose] !== reqSeq) return;
-      const statusCode = err instanceof ApiError && err.status > 0 ? err.status : null;
-      const errorMsg =
-        err instanceof Error && err.message
-          ? err.message
-          : '连通测试请求失败，请检查网络连接或服务端状态';
-      setRouteTestResults((prev) => ({
-        ...prev,
-        [purpose]: {
-          ok: false,
-          purpose,
-          provider_id: pid,
-          model_id: mid,
-          status_code: statusCode,
-          error: errorMsg,
-        },
-      }));
-    } finally {
-      if (routeTestSeqRef.current[purpose] === reqSeq) {
-        setTestingRoutePurposes((prev) => ({ ...prev, [purpose]: false }));
-      }
     }
   };
 
@@ -2121,6 +1748,8 @@ export function ProvidersSettingsPage() {
     const slotLabelPrefix = target === 'fallback' ? `${purpose} 回退` : purpose;
     const providerSelectId = `${routeFieldIdPrefix}-${testIdPrefix}-provider-${purpose}`;
     const keyGroupSelectId = `${routeFieldIdPrefix}-${testIdPrefix}-key-group-${purpose}`;
+    const providerMismatchId = `${providerSelectId}-mismatch`;
+    const providerOptions = partitionProvidersForPurpose(providers, purpose, slot.providerId);
 
     const selectedProv = slot.providerId ? providerById.get(slot.providerId) : undefined;
     const savedModels = selectedProv?.models ?? [];
@@ -2203,22 +1832,40 @@ export function ProvidersSettingsPage() {
             id={providerSelectId}
             data-testid={`${testIdPrefix}-provider-${purpose}`}
             value={slot.providerId ?? ''}
+            aria-describedby={providerOptions.mismatch ? providerMismatchId : undefined}
             onChange={(e) => updateRouteProvider(purpose, e.target.value, target)}
             className="w-full px-3 py-2 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
           >
             <option value="">{target === 'fallback' ? '（不启用回退）' : '（未分配）'}</option>
-            {providers.map((p) => {
-              const pEnabledGroups = getEnabledKeyGroups(p);
-              return (
+            {providerOptions.mismatch && (
+              <option value={providerOptions.mismatch.id}>
+                {formatProviderOptionLabel(providerOptions.mismatch)}（协议不匹配，请改选）
+              </option>
+            )}
+            {providerOptions.groups.map((group) => {
+              const options = group.providers.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name}
-                  {p.is_aether_tunnel ? ' [中转隧道]' : ''}
-                  {pEnabledGroups.length >= 2 ? ` (${pEnabledGroups.length}分组)` : ''}
-                  {!p.enabled ? ' (已停用)' : ''}
+                  {formatProviderOptionLabel(p)}
                 </option>
+              ));
+              return group.label ? (
+                <optgroup key={group.key} label={group.label}>
+                  {options}
+                </optgroup>
+              ) : (
+                options
               );
             })}
           </select>
+          {providerOptions.mismatch && (
+            <p
+              id={providerMismatchId}
+              role="status"
+              className="mt-1 text-[11px] leading-relaxed text-[#8A4B12]"
+            >
+              所选供应商的协议不适用于此用途，保存会被拒绝，请改选其他供应商
+            </p>
+          )}
         </div>
 
         <div className="min-w-0">
@@ -2438,7 +2085,7 @@ export function ProvidersSettingsPage() {
                   <span>独立模型供应商</span>
                 </h2>
                 <p className="text-xs text-[#6E6259] mt-0.5">
-                  支持 OpenAI Chat / Responses / Gemini Native 及兼容中转/隧道，密钥在服务端加密存储
+                  支持 OpenAI Chat / Responses / Gemini Native、向量嵌入与召回重排专用协议及兼容中转/隧道，密钥在服务端加密存储
                 </p>
               </div>
 
@@ -2510,7 +2157,7 @@ export function ProvidersSettingsPage() {
                     >
                       {PROTOCOL_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
-                          {opt.label} ({opt.hint})
+                          {opt.label} — {opt.hint}
                         </option>
                       ))}
                     </select>
@@ -2519,7 +2166,7 @@ export function ProvidersSettingsPage() {
                       data-testid="provider-protocol-endpoint-hint"
                       className="mt-1.5 text-[11px] leading-relaxed text-[#6E6259]"
                     >
-                      Base URL 填到 /v1 即可，无需单建嵌入/重排协议；分配给 Embedding / Rerank 时系统会自动拼接 /embeddings 与 /rerank（Gemini 自动拼接 :batchEmbedContents）。
+                      聊天对话选前三项；向量化选「向量嵌入」、重排选「召回重排」，Base URL 填到 /v1 即可。
                     </p>
                   </div>
 
@@ -2539,69 +2186,74 @@ export function ProvidersSettingsPage() {
                   </div>
 
                   {providerForm.editingId &&
-                    (providerById.get(providerForm.editingId)?.key_groups?.length ?? 0) >= 2 && (
-                      <div className="sm:col-span-2 rounded-xl bg-[#FEF8F2] border border-[#F0D9C2] px-3 py-2 text-[11px] text-[#8A5A2B]">
-                        该供应商已启用多 Key 分组：各分组的独立密钥与模型列表请在供应商卡片下方「Key 分组管理」中维护（此处修改默认仅同步首组）。
-                      </div>
-                    )}
-
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-[#6E6259] mb-1">
-                      API Key
-                      {providerForm.editingId && providerForm.has_key && (
-                        <span className="ml-2 font-mono text-[11px] text-[#5E836D]">
-                          （当前已加密存储 {providerForm.key_hint || '****'}，留空保持不变）
-                        </span>
-                      )}
-                    </label>
-                    <input
-                      type="password"
-                      data-testid="provider-input-apikey"
-                      autoComplete="off"
-                      disabled={providerForm.clear_api_key}
-                      value={providerForm.api_key}
-                      onChange={(e) => setProviderForm((f) => ({ ...f, api_key: e.target.value }))}
-                      placeholder={
-                        providerForm.editingId
-                          ? '输入新密钥以替换，留空保留原密钥'
-                          : '输入 API Key（可留空，如无鉴权）'
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#E8E0D5] text-sm font-mono text-[#2C2520] disabled:opacity-50 focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                    />
-                    {providerForm.editingId && providerForm.has_key && (
-                      <label className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-[#9E2F2A] cursor-pointer">
+                  (providerById.get(providerForm.editingId)?.key_groups?.length ?? 0) >= 2 ? (
+                    <div
+                      data-testid="provider-multikey-readonly-notice"
+                      className="sm:col-span-2 rounded-xl bg-[#FEF8F2] border border-[#F0D9C2] px-3 py-2.5 text-xs text-[#8A5A2B] leading-relaxed"
+                    >
+                      该供应商已启用多 Key 分组：各分组的独立 API Key 与模型列表请直接修改下方「Key 分组管理」中对应分组，此处仅编辑名称、协议与 Base URL 等公共属性。
+                    </div>
+                  ) : (
+                    <>
+                      <div className="sm:col-span-2">
+                        <label className="block text-xs font-medium text-[#6E6259] mb-1">
+                          API Key
+                          {providerForm.editingId && providerForm.has_key && (
+                            <span className="ml-2 font-mono text-[11px] text-[#5E836D]">
+                              （当前已加密存储 {providerForm.key_hint || '****'}，留空保持不变）
+                            </span>
+                          )}
+                        </label>
                         <input
-                          type="checkbox"
-                          checked={providerForm.clear_api_key}
-                          onChange={(e) =>
-                            setProviderForm((f) => ({
-                              ...f,
-                              clear_api_key: e.target.checked,
-                              api_key: e.target.checked ? '' : f.api_key,
-                            }))
+                          type="password"
+                          data-testid="provider-input-apikey"
+                          autoComplete="off"
+                          disabled={providerForm.clear_api_key}
+                          value={providerForm.api_key}
+                          onChange={(e) => setProviderForm((f) => ({ ...f, api_key: e.target.value }))}
+                          placeholder={
+                            providerForm.editingId
+                              ? '输入新密钥以替换，留空保留原密钥'
+                              : '输入 API Key（可留空，如无鉴权）'
                           }
-                          className="accent-[#A63530]"
+                          className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#E8E0D5] text-sm font-mono text-[#2C2520] disabled:opacity-50 focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                         />
-                        <span>清除当前已保存的 API Key</span>
-                      </label>
-                    )}
-                  </div>
+                        {providerForm.editingId && providerForm.has_key && (
+                          <label className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-[#9E2F2A] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={providerForm.clear_api_key}
+                              onChange={(e) =>
+                                setProviderForm((f) => ({
+                                  ...f,
+                                  clear_api_key: e.target.checked,
+                                  api_key: e.target.checked ? '' : f.api_key,
+                                }))
+                              }
+                              className="accent-[#A63530]"
+                            />
+                            <span>清除当前已保存的 API Key</span>
+                          </label>
+                        )}
+                      </div>
 
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-[#6E6259] mb-1">
-                      手动模型列表（每行一个或逗号分隔；也可保存后点「探测模型列表」勾选）
-                    </label>
-                    <textarea
-                      rows={2}
-                      data-testid="provider-input-models"
-                      value={providerForm.modelsText}
-                      onChange={(e) =>
-                        setProviderForm((f) => ({ ...f, modelsText: e.target.value }))
-                      }
-                      placeholder="例如 gemini-2.5-pro, gpt-4o-mini"
-                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                    />
-                  </div>
+                      <div className="sm:col-span-2">
+                        <label className="block text-xs font-medium text-[#6E6259] mb-1">
+                          手动模型列表（每行一个或逗号分隔；也可保存后在卡片中点「获取模型列表」勾选）
+                        </label>
+                        <textarea
+                          rows={2}
+                          data-testid="provider-input-models"
+                          value={providerForm.modelsText}
+                          onChange={(e) =>
+                            setProviderForm((f) => ({ ...f, modelsText: e.target.value }))
+                          }
+                          placeholder={getProtocolOption(providerForm.protocol).modelPlaceholder}
+                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                        />
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -2650,7 +2302,7 @@ export function ProvidersSettingsPage() {
                       className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
                     >
                       {savingProvider ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" />
                       ) : (
                         <Save className="w-3.5 h-3.5" />
                       )}
@@ -2664,7 +2316,7 @@ export function ProvidersSettingsPage() {
             {/* Provider List */}
             {loadingProviders ? (
               <div className="py-8 flex items-center justify-center gap-2 text-sm text-[#6E6259]">
-                <Loader2 className="w-5 h-5 animate-spin text-[#C86D4E]" />
+                <Loader2 className="w-5 h-5 motion-safe:animate-spin text-[#C86D4E]" />
                 <span>正在加载供应商列表…</span>
               </div>
             ) : providers.length === 0 ? (
@@ -2677,50 +2329,56 @@ export function ProvidersSettingsPage() {
             ) : (
               <div className="space-y-3">
                 {providers.map((p) => {
-                  const probe = probeStates[p.id];
-                  const isProbing = probingProviderId === p.id;
-                  const filteredProbeModels = probe
-                    ? probe.models.filter((m) =>
-                        probe.search.trim()
-                          ? m.toLowerCase().includes(probe.search.trim().toLowerCase())
-                          : true,
-                      )
-                    : [];
                   const keyGroups = p.key_groups ?? [];
+                  const owner = resolveSingleOwnerWriteTarget(p);
+                  // Compact single-owner card: no key group yet, or exactly one enabled group.
+                  const compactOwner =
+                    owner.kind === 'provider' || (owner.kind === 'key_group' && owner.group.enabled)
+                      ? owner
+                      : null;
+                  const compactKeyId = compactOwner?.kind === 'key_group' ? compactOwner.keyId : null;
                   const enabledKeyGroupCount = keyGroups.filter((g) => g.enabled).length;
-                  const isMultiKey = keyGroups.length >= 2;
                   const isAddingKeyGroup =
                     keyGroupForm?.providerId === p.id && keyGroupForm.editingKeyId === null;
+                  const keySummary =
+                    compactOwner?.kind === 'key_group'
+                      ? {
+                          hasKey: compactOwner.group.has_api_key,
+                          hint: compactOwner.group.api_key_masked,
+                        }
+                      : compactOwner
+                        ? { hasKey: p.has_key, hint: p.key_hint }
+                        : null;
 
                   return (
                     <div
                       key={p.id}
                       data-testid={`provider-card-${p.id}`}
-                      className={`rounded-2xl border border-[#EAE2D7] p-4 space-y-3 transition-colors ${
+                      className={`rounded-2xl border border-[#EAE2D7] p-4 space-y-3 motion-safe:transition-colors ${
                         p.enabled ? 'bg-[#FCFBF8]' : 'bg-[#FAF7F2]/60 opacity-75'
                       }`}
                     >
                       <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                         <div className="min-w-0 space-y-1.5">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-semibold text-[#2C2520]">{p.name}</span>
-                            <span className="px-2 py-0.5 rounded-md bg-[#F2ECE3] text-[#6E6259] text-[11px] font-mono">
+                            <span className="text-sm font-semibold text-[#2C2520] break-words">{p.name}</span>
+                            <span className="px-2 py-0.5 rounded-md bg-[#F2ECE3] text-[#5C5048] text-[11px] font-mono">
                               {formatProtocolBadge(p.protocol)}
                             </span>
-                            {isMultiKey && (
+                            {keyGroups.length >= 2 && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#ECF4EE] text-[#355A44] text-[11px] font-medium">
-                                <KeyRound className="w-3 h-3" />
+                                <KeyRound className="w-3 h-3" aria-hidden="true" />
                                 多 Key · {enabledKeyGroupCount}/{keyGroups.length} 组
                               </span>
                             )}
                             {p.is_aether_tunnel && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FCEEE8] text-[#B35B3D] text-[11px] font-medium">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FCEEE8] text-[#9C4A2F] text-[11px] font-medium">
                                 <Zap className="w-3 h-3" aria-hidden="true" />
                                 中转隧道
                               </span>
                             )}
                             {!p.enabled && (
-                              <span className="px-2 py-0.5 rounded-md bg-[#EFE9DF] text-[#8C7F74] text-[11px]">
+                              <span className="px-2 py-0.5 rounded-md bg-[#EFE9DF] text-[#5C5048] text-[11px]">
                                 已停用
                               </span>
                             )}
@@ -2728,43 +2386,41 @@ export function ProvidersSettingsPage() {
 
                           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#6E6259]">
                             <span className="font-mono break-all">{p.base_url}</span>
-                            <span className="inline-flex items-center gap-1 shrink-0">
-                              <KeyRound className="w-3.5 h-3.5 text-[#5E836D]" />
-                              {p.has_key ? (
-                                <span className="font-mono text-[#355A44]">
-                                  已设密钥 ({p.key_hint || '****'})
-                                </span>
-                              ) : (
-                                <span className="text-[#9C8F84]">未配置密钥</span>
-                              )}
-                            </span>
+                            {keySummary && (
+                              <span className="inline-flex items-center gap-1 shrink-0">
+                                <KeyRound className="w-3.5 h-3.5 text-[#5E836D]" aria-hidden="true" />
+                                {keySummary.hasKey ? (
+                                  <span className="font-mono text-[#355A44]">
+                                    已设密钥 ({keySummary.hint || '****'})
+                                  </span>
+                                ) : (
+                                  <span className="text-[#6E6259]">未配置密钥</span>
+                                )}
+                              </span>
+                            )}
                           </div>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            data-testid={`provider-probe-${p.id}`}
-                            disabled={isProbing}
-                            onClick={() => void handleProbeProvider(p)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#ECF4EE] hover:bg-[#DFEDE3] border border-[#C9E0CF] text-[#355A44] text-xs font-medium disabled:opacity-50 cursor-pointer"
+                            data-testid={`provider-edit-${p.id}`}
+                            onClick={() => openEditProviderForm(p)}
+                            className="inline-flex items-center gap-1 min-h-[32px] pointer-coarse:min-h-11 px-2.5 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-xs text-[#5C5048] motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
                           >
-                            {isProbing ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Radar className="w-3.5 h-3.5" />
-                            )}
-                            <span>探测模型列表</span>
+                            <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>编辑</span>
                           </button>
 
                           <button
                             type="button"
-                            data-testid={`provider-edit-${p.id}`}
-                            onClick={() => openEditProviderForm(p)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-xs text-[#6E6259] cursor-pointer"
+                            data-testid={`provider-add-key-${p.id}`}
+                            aria-expanded={isAddingKeyGroup}
+                            onClick={() => openNewKeyGroupForm(p.id)}
+                            className="inline-flex items-center gap-1 min-h-[32px] pointer-coarse:min-h-11 px-2.5 rounded-xl bg-white hover:bg-[#FCEEE8] border border-[#E5DBC9] hover:border-[#E8BFA9] text-xs font-medium text-[#9C4A2F] motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
                           >
-                            <Edit3 className="w-3.5 h-3.5" />
-                            <span>编辑</span>
+                            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>新增分组 Key</span>
                           </button>
 
                           <button
@@ -2772,358 +2428,184 @@ export function ProvidersSettingsPage() {
                             data-testid={`provider-delete-${p.id}`}
                             disabled={deletingProviderId === p.id}
                             onClick={() => void handleDeleteProvider(p)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#FDF0EF] border border-[#E8E0D5] text-xs text-[#A63530] disabled:opacity-50 cursor-pointer"
+                            className="inline-flex items-center gap-1 min-h-[32px] pointer-coarse:min-h-11 px-2.5 rounded-xl bg-white hover:bg-[#FDF0EF] border border-[#E8E0D5] text-xs text-[#A63530] disabled:opacity-50 motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                             <span>删除</span>
                           </button>
                         </div>
                       </div>
 
-                      {/* Saved models chips */}
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] text-[#8C7F74] mr-1">
-                          已保存模型 ({p.models.length})：
-                        </span>
-                        {p.models.length === 0 ? (
-                          <span className="text-[11px] text-[#9C8F84] italic">
-                            暂无（可点击「探测模型列表」拉取并手动勾选保存）
-                          </span>
-                        ) : (
-                          p.models.map((m) => (
-                            <span
-                              key={m}
-                              data-testid={`provider-saved-model-${p.id}`}
-                              className="px-2 py-0.5 rounded-lg bg-white border border-[#E5DBC9] text-[11px] font-mono text-[#2C2520]"
-                            >
-                              {m}
-                            </span>
-                          ))
-                        )}
-                      </div>
-
-                      {/* PROBE CANDIDATES PANEL (NEVER AUTO-SAVES!) */}
-                      {probe && (
-                        <div
-                          data-testid={`provider-probe-panel-${p.id}`}
-                          className="rounded-2xl bg-[#FAF7F2] border border-[#DFD4C4] p-3.5 sm:p-4 space-y-3"
+                      {/* Inline Create Key Group Form */}
+                      {isAddingKeyGroup && keyGroupForm && (
+                        <form
+                          data-testid={`provider-key-form-${p.id}`}
+                          onSubmit={handleSaveKeyGroup}
+                          className="rounded-xl bg-white border border-[#E5DBC9] p-3 space-y-2.5"
                         >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div className="space-y-1">
-                              <div className="text-xs font-semibold text-[#2C2520] flex items-center gap-1.5">
-                                <Radar className="w-3.5 h-3.5 text-[#5E836D]" />
-                                <span>{probe.healthNote || '探测结果候选列表'}</span>
-                              </div>
-                              <p className="text-[11px] text-[#A85D16] bg-[#FEF3E6] border border-[#F3D1A7] px-2.5 py-1 rounded-lg inline-block">
-                                勾选后请点击「保存模型列表」才会持久化；未点击保存前刷新页面不会改动数据库。
-                              </p>
-                            </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-[#2C2520]">
+                              新增 Key 分组
+                            </span>
                             <button
                               type="button"
-                              onClick={() =>
-                                setProbeStates((prev) => {
-                                  const next = { ...prev };
-                                  delete next[p.id];
-                                  return next;
-                                })
-                              }
-                              aria-label="关闭探测面板"
-                              className="p-1 rounded-lg text-[#8C7F74] hover:bg-[#EFE9DF] cursor-pointer"
+                              onClick={() => setKeyGroupForm(null)}
+                              aria-label="取消新增 Key 分组"
+                              className="p-0.5 rounded-md text-[#8C7F74] hover:bg-[#EFE9DF] cursor-pointer"
                             >
-                              <X className="w-4 h-4" />
+                              <X className="w-3.5 h-3.5" />
                             </button>
                           </div>
 
-                          {probe.error ? (
-                            <div className="flex items-start gap-2 p-3 rounded-xl bg-[#FDF0EF] border border-[#F3C4C1] text-xs text-[#9E2F2A]">
-                              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                              <span className="break-words">{probe.error}</span>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-medium text-[#6E6259] mb-1">
+                                分组名称 *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                data-testid={`provider-key-input-name-${p.id}`}
+                                value={keyGroupForm.name}
+                                onChange={(e) =>
+                                  setKeyGroupForm((f) => (f ? { ...f, name: e.target.value } : f))
+                                }
+                                placeholder="例如 Claude 渠道 / Gemini 渠道 / 低价池"
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                              />
                             </div>
-                          ) : probe.models.length === 0 ? (
-                            <div className="text-xs text-[#6E6259]">上游未返回可用模型 ID。</div>
-                          ) : (
-                            <>
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="relative flex-1 min-w-[180px]">
-                                  <Search className="w-3.5 h-3.5 text-[#9C8F84] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                                  <input
-                                    type="text"
-                                    value={probe.search}
-                                    onChange={(e) =>
-                                      setProbeStates((prev) => ({
-                                        ...prev,
-                                        [p.id]: { ...prev[p.id], search: e.target.value },
-                                      }))
-                                    }
-                                    placeholder="筛选候选模型…"
-                                    className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-white border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                                  />
-                                </div>
-                                <div className="flex items-center gap-2 text-xs">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setProbeSelectionBulk(p.id, filteredProbeModels)
-                                    }
-                                    className="text-[#5E836D] hover:underline cursor-pointer"
-                                  >
-                                    全选当前 ({filteredProbeModels.length})
-                                  </button>
-                                  <span className="text-[#D8CFC3]">|</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => setProbeSelectionBulk(p.id, [])}
-                                    className="text-[#6E6259] hover:underline cursor-pointer"
-                                  >
-                                    清空
-                                  </button>
-                                </div>
-                              </div>
 
-                              <div className="max-h-52 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-1">
-                                {filteredProbeModels.map((modelId) => {
-                                  const checked = probe.selected.has(modelId);
-                                  return (
-                                    <label
-                                      key={modelId}
-                                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-xs font-mono cursor-pointer transition-colors ${
-                                        checked
-                                          ? 'bg-[#FCEEE8]/70 border-[#E8BFA9] text-[#2C2520]'
-                                          : 'bg-white border-[#EAE2D7] text-[#6E6259] hover:bg-[#FAF7F2]'
-                                      }`}
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        checked={checked}
-                                        onChange={() => toggleProbeCandidate(p.id, modelId)}
-                                        className="accent-[#C86D4E] shrink-0"
-                                      />
-                                      <span className="truncate" title={modelId}>
-                                        {modelId}
-                                      </span>
-                                    </label>
-                                  );
-                                })}
-                              </div>
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-medium text-[#6E6259] mb-1">
+                                分组 API Key（服务端加密）
+                              </label>
+                              <input
+                                type="password"
+                                autoComplete="off"
+                                data-testid={`provider-key-input-apikey-${p.id}`}
+                                value={keyGroupForm.api_key}
+                                onChange={(e) =>
+                                  setKeyGroupForm((f) =>
+                                    f ? { ...f, api_key: e.target.value } : f,
+                                  )
+                                }
+                                placeholder="输入该分组专属 API Key（可留空）"
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                              />
+                            </div>
 
-                              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#EAE2D7]">
-                                <span className="text-xs text-[#6E6259]">
-                                  已勾选 <strong className="text-[#2C2520]">{probe.selected.size}</strong> 个模型
-                                </span>
-                                <button
-                                  type="button"
-                                  data-testid={`provider-save-models-${p.id}`}
-                                  disabled={probe.saving}
-                                  onClick={() => void handleSaveProbedModels(p)}
-                                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
-                                >
-                                  {probe.saving ? (
-                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  ) : (
-                                    <Check className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>保存模型列表</span>
-                                </button>
-                              </div>
-                            </>
-                          )}
-                        </div>
+                            <div className="sm:col-span-2 min-w-0">
+                              <label className="block text-[11px] font-medium text-[#6E6259] mb-1">
+                                可选模型列表（每行一个或逗号分隔；也可保存后点该组「获取模型列表」勾选）
+                              </label>
+                              <textarea
+                                rows={2}
+                                data-testid={`provider-key-input-models-${p.id}`}
+                                value={keyGroupForm.modelsText}
+                                onChange={(e) =>
+                                  setKeyGroupForm((f) =>
+                                    f ? { ...f, modelsText: e.target.value } : f,
+                                  )
+                                }
+                                placeholder="例如 claude-sonnet-4-20250514, gemini-2.5-pro"
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                            <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#2C2520] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={keyGroupForm.enabled}
+                                onChange={(e) =>
+                                  setKeyGroupForm((f) =>
+                                    f ? { ...f, enabled: e.target.checked } : f,
+                                  )
+                                }
+                                className="w-3.5 h-3.5 accent-[#5E836D]"
+                              />
+                              <span>启用该分组</span>
+                            </label>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setKeyGroupForm(null)}
+                                className="px-2.5 py-1.5 rounded-lg bg-white border border-[#E8E0D5] text-[11px] font-medium text-[#6E6259] hover:bg-[#F5EFE6] cursor-pointer"
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="submit"
+                                data-testid={`provider-key-submit-${p.id}`}
+                                disabled={savingKeyGroup}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
+                              >
+                                {savingKeyGroup ? (
+                                  <Loader2 className="w-3 h-3 motion-safe:animate-spin" />
+                                ) : (
+                                  <Save className="w-3 h-3" />
+                                )}
+                                <span>保存分组</span>
+                              </button>
+                            </div>
+                          </div>
+                        </form>
                       )}
 
-                      {/* KEY GROUPS MANAGEMENT (4A: Multi-Key Same-Relay Support) */}
-                      <div
-                        data-testid={`provider-key-groups-${p.id}`}
-                        className={`rounded-xl border border-[#EFE8DC] ${
-                          isMultiKey ? 'bg-[#FAF7F2]/80 p-3 space-y-2.5' : 'bg-[#FAF7F2]/50 px-3 py-2 space-y-2'
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
+                      {compactOwner ? (
+                        <ProviderModelList
+                          key={`${p.id}:${compactKeyId ?? 'provider'}:${keySummary?.hasKey ? '1' : '0'}:${keySummary?.hint ?? ''}:${p.protocol}:${p.base_url}`}
+                          providerId={p.id}
+                          protocol={p.protocol}
+                          models={compactOwner.models}
+                          onSaveModels={(models, summary) =>
+                            persistOwnerModels(p, compactKeyId, models, summary)
+                          }
+                          onProbe={() =>
+                            compactKeyId
+                              ? api.probeProviderKey(p.id, compactKeyId)
+                              : api.probeProvider(p.id)
+                          }
+                          onTestModel={(modelId, mode) =>
+                            testProviderModel(p.id, compactKeyId, modelId, mode)
+                          }
+                          testIds={{
+                            probe: `provider-probe-${p.id}`,
+                            probePanel: `provider-probe-panel-${p.id}`,
+                            saveProbed: `provider-save-models-${p.id}`,
+                          }}
+                        />
+                      ) : (
+                        <div
+                          data-testid={`provider-key-groups-${p.id}`}
+                          className="rounded-xl border border-[#EFE8DC] bg-[#FAF7F2]/80 p-3 space-y-2.5"
+                        >
                           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                            <KeyRound className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" />
+                            <KeyRound className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
                             <span className="text-xs font-semibold text-[#2C2520]">
                               Key 分组管理 ({keyGroups.length})
                             </span>
-                            {isMultiKey ? (
-                              <span className="px-1.5 py-0.5 rounded-md bg-[#FCEEE8] text-[#B35B3D] text-[10px] font-medium">
+                            {keyGroups.length >= 2 && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-[#FCEEE8] text-[#9C4A2F] text-[10px] font-medium">
                                 多 Key 独立路由
-                              </span>
-                            ) : (
-                              <span className="text-[11px] text-[#8C7F74]">
-                                同站多渠道可添加独立 Key 分组
                               </span>
                             )}
                           </div>
 
-                          <button
-                            type="button"
-                            data-testid={`provider-add-key-${p.id}`}
-                            onClick={() => openNewKeyGroupForm(p.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-[#FCEEE8] border border-[#E5DBC9] hover:border-[#E8BFA9] text-[#B35B3D] text-[11px] font-medium transition-colors cursor-pointer shrink-0"
-                          >
-                            <Plus className="w-3 h-3" />
-                            <span>新增分组 Key</span>
-                          </button>
-                        </div>
-
-                        {/* Inline Create Key Group Form */}
-                        {isAddingKeyGroup && keyGroupForm && (
-                          <form
-                            data-testid={`provider-key-form-${p.id}`}
-                            onSubmit={handleSaveKeyGroup}
-                            className="rounded-xl bg-white border border-[#E5DBC9] p-3 space-y-2.5"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-semibold text-[#2C2520]">
-                                新增 Key 分组
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => setKeyGroupForm(null)}
-                                aria-label="取消新增 Key 分组"
-                                className="p-0.5 rounded-md text-[#8C7F74] hover:bg-[#EFE9DF] cursor-pointer"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                              <div className="min-w-0">
-                                <label className="block text-[11px] font-medium text-[#6E6259] mb-1">
-                                  分组名称 *
-                                </label>
-                                <input
-                                  type="text"
-                                  required
-                                  data-testid={`provider-key-input-name-${p.id}`}
-                                  value={keyGroupForm.name}
-                                  onChange={(e) =>
-                                    setKeyGroupForm((f) => (f ? { ...f, name: e.target.value } : f))
-                                  }
-                                  placeholder="例如 Claude 渠道 / Gemini 渠道 / 低价池"
-                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                                />
-                              </div>
-
-                              <div className="min-w-0">
-                                <label className="block text-[11px] font-medium text-[#6E6259] mb-1">
-                                  分组 API Key（服务端加密）
-                                </label>
-                                <input
-                                  type="password"
-                                  autoComplete="off"
-                                  data-testid={`provider-key-input-apikey-${p.id}`}
-                                  value={keyGroupForm.api_key}
-                                  onChange={(e) =>
-                                    setKeyGroupForm((f) =>
-                                      f ? { ...f, api_key: e.target.value } : f,
-                                    )
-                                  }
-                                  placeholder="输入该分组专属 API Key（可留空）"
-                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                                />
-                              </div>
-
-                              <div className="sm:col-span-2 min-w-0">
-                                <label className="block text-[11px] font-medium text-[#6E6259] mb-1">
-                                  可选模型列表（每行一个或逗号分隔；也可保存后点该组「探测模型」勾选）
-                                </label>
-                                <textarea
-                                  rows={2}
-                                  data-testid={`provider-key-input-models-${p.id}`}
-                                  value={keyGroupForm.modelsText}
-                                  onChange={(e) =>
-                                    setKeyGroupForm((f) =>
-                                      f ? { ...f, modelsText: e.target.value } : f,
-                                    )
-                                  }
-                                  placeholder="例如 claude-sonnet-4-20250514, gemini-2.5-pro"
-                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                                />
-                              </div>
-                            </div>
-
-                            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                              <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#2C2520] cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={keyGroupForm.enabled}
-                                  onChange={(e) =>
-                                    setKeyGroupForm((f) =>
-                                      f ? { ...f, enabled: e.target.checked } : f,
-                                    )
-                                  }
-                                  className="w-3.5 h-3.5 accent-[#5E836D]"
-                                />
-                                <span>启用该分组</span>
-                              </label>
-
-                              <div className="flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => setKeyGroupForm(null)}
-                                  className="px-2.5 py-1.5 rounded-lg bg-white border border-[#E8E0D5] text-[11px] font-medium text-[#6E6259] hover:bg-[#F5EFE6] cursor-pointer"
-                                >
-                                  取消
-                                </button>
-                                <button
-                                  type="submit"
-                                  data-testid={`provider-key-submit-${p.id}`}
-                                  disabled={savingKeyGroup}
-                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
-                                >
-                                  {savingKeyGroup ? (
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                  ) : (
-                                    <Save className="w-3 h-3" />
-                                  )}
-                                  <span>保存分组</span>
-                                </button>
-                              </div>
-                            </div>
-                          </form>
-                        )}
-
-                        {/* Key Groups List */}
-                        {keyGroups.length === 0 ? (
-                          !isAddingKeyGroup && (
-                            <p className="text-[11px] text-[#9C8F84] italic">
-                              暂无 Key 分组，可点击右上角「新增分组 Key」配置。
-                            </p>
-                          )
-                        ) : (
                           <div className="space-y-2">
                             {keyGroups.map((g) => {
                               const isEditingThisKey =
                                 keyGroupForm?.providerId === p.id &&
                                 keyGroupForm.editingKeyId === g.id;
-                              const keyProbe = keyProbeStates[g.id];
-                              const isProbingKey = probingKeyGroupId === g.id;
-                              const filteredKeyProbeModels = keyProbe
-                                ? keyProbe.models.filter((m) =>
-                                    keyProbe.search.trim()
-                                      ? m.toLowerCase().includes(keyProbe.search.trim().toLowerCase())
-                                      : true,
-                                  )
-                                : [];
-                              const visibleLimit = isMultiKey ? 16 : 8;
-                              const isModelsExpanded = Boolean(expandedKeyModels[g.id]);
-                              const displayedGroupModels =
-                                isModelsExpanded || g.models.length <= visibleLimit
-                                  ? g.models
-                                  : g.models.slice(0, visibleLimit);
-                              const hiddenModelsCount = Math.max(
-                                0,
-                                g.models.length - displayedGroupModels.length,
-                              );
 
                               return (
                                 <div
                                   key={g.id}
                                   data-testid={`provider-key-item-${g.id}`}
-                                  className={`rounded-xl border border-[#EAE2D7] ${
-                                    isMultiKey ? 'px-3 py-2.5' : 'px-2.5 py-2'
-                                  } space-y-2 transition-colors ${
-                                    g.enabled ? 'bg-white' : 'bg-[#FAF7F2]/70 opacity-75'
+                                  className={`rounded-xl border border-[#EAE2D7] px-3 py-2.5 space-y-2.5 ${
+                                    g.enabled ? 'bg-white' : 'bg-[#FAF7F2]'
                                   }`}
                                 >
                                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -3133,47 +2615,29 @@ export function ProvidersSettingsPage() {
                                       </span>
                                       {g.has_api_key ? (
                                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#ECF4EE] text-[#355A44] text-[10px] font-mono">
-                                          <KeyRound className="w-2.5 h-2.5 shrink-0" />
+                                          <KeyRound className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                                           <span>{g.api_key_masked || '****'}</span>
                                         </span>
                                       ) : (
-                                        <span className="px-1.5 py-0.5 rounded-md bg-[#F2ECE3] text-[#9C8F84] text-[10px]">
+                                        <span className="px-1.5 py-0.5 rounded-md bg-[#F2ECE3] text-[#5C5048] text-[10px]">
                                           未设密钥
                                         </span>
                                       )}
                                       {!g.enabled && (
-                                        <span className="px-1.5 py-0.5 rounded-md bg-[#EFE9DF] text-[#8C7F74] text-[10px]">
+                                        <span className="px-1.5 py-0.5 rounded-md bg-[#EFE9DF] text-[#5C5048] text-[10px]">
                                           已停用
                                         </span>
                                       )}
-                                      <span className="text-[10px] text-[#8C7F74]">
-                                        {g.models.length} 个模型
-                                      </span>
                                     </div>
 
                                     <div className="flex flex-wrap items-center gap-1 shrink-0">
                                       <button
                                         type="button"
-                                        data-testid={`provider-key-probe-${g.id}`}
-                                        disabled={isProbingKey}
-                                        onClick={() => void handleProbeKeyGroup(p, g)}
-                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#ECF4EE] hover:bg-[#DFEDE3] border border-[#C9E0CF] text-[#355A44] text-[11px] font-medium disabled:opacity-50 cursor-pointer"
-                                      >
-                                        {isProbingKey ? (
-                                          <Loader2 className="w-3 h-3 animate-spin" />
-                                        ) : (
-                                          <Radar className="w-3 h-3" />
-                                        )}
-                                        <span>探测模型</span>
-                                      </button>
-
-                                      <button
-                                        type="button"
                                         data-testid={`provider-key-edit-${g.id}`}
                                         onClick={() => openEditKeyGroupForm(p.id, g)}
-                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-[11px] text-[#6E6259] cursor-pointer"
+                                        className="inline-flex items-center gap-1 min-h-[32px] pointer-coarse:min-h-11 px-2 rounded-lg bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-[11px] text-[#5C5048] motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
                                       >
-                                        <Edit3 className="w-3 h-3" />
+                                        <Edit3 className="w-3 h-3" aria-hidden="true" />
                                         <span>编辑</span>
                                       </button>
 
@@ -3182,62 +2646,13 @@ export function ProvidersSettingsPage() {
                                         data-testid={`provider-key-delete-${g.id}`}
                                         disabled={deletingKeyGroupId === g.id}
                                         onClick={() => void handleDeleteKeyGroup(p, g)}
-                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-[#FDF0EF] border border-[#E8E0D5] text-[11px] text-[#A63530] disabled:opacity-50 cursor-pointer"
+                                        className="inline-flex items-center gap-1 min-h-[32px] pointer-coarse:min-h-11 px-2 rounded-lg bg-white hover:bg-[#FDF0EF] border border-[#E8E0D5] text-[11px] text-[#A63530] disabled:opacity-50 motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
                                       >
-                                        <Trash2 className="w-3 h-3" />
+                                        <Trash2 className="w-3 h-3" aria-hidden="true" />
                                         <span>删除</span>
                                       </button>
                                     </div>
                                   </div>
-
-                                  {/* Saved models chips for this key group */}
-                                  {g.models.length > 0 ? (
-                                    <div className="flex flex-wrap items-center gap-1">
-                                      {displayedGroupModels.map((m) => (
-                                        <span
-                                          key={m}
-                                          data-testid={`provider-key-saved-model-${g.id}`}
-                                          className="px-1.5 py-0.5 rounded-md bg-[#FAF7F2] border border-[#E8E0D5] text-[10px] font-mono text-[#2C2520] break-all"
-                                        >
-                                          {m}
-                                        </span>
-                                      ))}
-                                      {hiddenModelsCount > 0 && (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setExpandedKeyModels((prev) => ({
-                                              ...prev,
-                                              [g.id]: true,
-                                            }))
-                                          }
-                                          className="px-1.5 py-0.5 rounded-md bg-[#F2ECE3] hover:bg-[#EAE1D3] text-[10px] text-[#6E6259] cursor-pointer"
-                                        >
-                                          +{hiddenModelsCount} 展开
-                                        </button>
-                                      )}
-                                      {isModelsExpanded && g.models.length > visibleLimit && (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setExpandedKeyModels((prev) => ({
-                                              ...prev,
-                                              [g.id]: false,
-                                            }))
-                                          }
-                                          className="px-1.5 py-0.5 rounded-md bg-[#F2ECE3] hover:bg-[#EAE1D3] text-[10px] text-[#6E6259] cursor-pointer"
-                                        >
-                                          收起
-                                        </button>
-                                      )}
-                                    </div>
-                                  ) : (
-                                    isMultiKey && (
-                                      <p className="text-[10px] text-[#9C8F84] italic">
-                                        该分组暂无已存模型（可点「探测模型」勾选保存或「编辑」手填）
-                                      </p>
-                                    )
-                                  )}
 
                                   {/* Inline Edit Key Group Form */}
                                   {isEditingThisKey && keyGroupForm && (
@@ -3377,7 +2792,7 @@ export function ProvidersSettingsPage() {
                                             className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
                                           >
                                             {savingKeyGroup ? (
-                                              <Loader2 className="w-3 h-3 animate-spin" />
+                                              <Loader2 className="w-3 h-3 motion-safe:animate-spin" />
                                             ) : (
                                               <Save className="w-3 h-3" />
                                             )}
@@ -3388,159 +2803,31 @@ export function ProvidersSettingsPage() {
                                     </form>
                                   )}
 
-                                  {/* KEY GROUP PROBE CANDIDATES PANEL (NEVER AUTO-SAVES!) */}
-                                  {keyProbe && (
-                                    <div
-                                      data-testid={`provider-key-probe-panel-${g.id}`}
-                                      className="rounded-xl bg-[#FAF7F2] border border-[#DFD4C4] p-3 space-y-2.5"
-                                    >
-                                      <div className="flex flex-wrap items-start justify-between gap-2">
-                                        <div className="space-y-1">
-                                          <div className="text-xs font-semibold text-[#2C2520] flex items-center gap-1.5">
-                                            <Radar className="w-3.5 h-3.5 text-[#5E836D]" />
-                                            <span>
-                                              分组「{g.name}」·{' '}
-                                              {keyProbe.healthNote || '探测结果候选列表'}
-                                            </span>
-                                          </div>
-                                          <p className="text-[11px] text-[#A85D16] bg-[#FEF3E6] border border-[#F3D1A7] px-2 py-0.5 rounded-lg inline-block">
-                                            勾选后请点击「保存该分组模型」才会持久化；未点击保存前刷新页面不会改动数据库。
-                                          </p>
-                                        </div>
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setKeyProbeStates((prev) => {
-                                              const next = { ...prev };
-                                              delete next[g.id];
-                                              return next;
-                                            })
-                                          }
-                                          aria-label="关闭分组探测面板"
-                                          className="p-1 rounded-lg text-[#8C7F74] hover:bg-[#EFE9DF] cursor-pointer"
-                                        >
-                                          <X className="w-3.5 h-3.5" />
-                                        </button>
-                                      </div>
-
-                                      {keyProbe.error ? (
-                                        <div className="flex items-start gap-2 p-2.5 rounded-xl bg-[#FDF0EF] border border-[#F3C4C1] text-xs text-[#9E2F2A]">
-                                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                                          <span className="break-words">{keyProbe.error}</span>
-                                        </div>
-                                      ) : keyProbe.models.length === 0 ? (
-                                        <div className="text-xs text-[#6E6259]">
-                                          该分组 Key 上游未返回可用模型 ID。
-                                        </div>
-                                      ) : (
-                                        <>
-                                          <div className="flex flex-wrap items-center justify-between gap-2">
-                                            <div className="relative flex-1 min-w-[160px]">
-                                              <Search className="w-3.5 h-3.5 text-[#9C8F84] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                                              <input
-                                                type="text"
-                                                value={keyProbe.search}
-                                                onChange={(e) =>
-                                                  setKeyProbeStates((prev) => ({
-                                                    ...prev,
-                                                    [g.id]: {
-                                                      ...prev[g.id],
-                                                      search: e.target.value,
-                                                    },
-                                                  }))
-                                                }
-                                                placeholder="筛选该分组候选模型…"
-                                                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-white border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                                              />
-                                            </div>
-                                            <div className="flex items-center gap-2 text-xs">
-                                              <button
-                                                type="button"
-                                                onClick={() =>
-                                                  setKeyProbeSelectionBulk(
-                                                    g.id,
-                                                    filteredKeyProbeModels,
-                                                    Boolean(keyProbe.search.trim()),
-                                                  )
-                                                }
-                                                className="text-[#5E836D] hover:underline cursor-pointer"
-                                              >
-                                                全选当前 ({filteredKeyProbeModels.length})
-                                              </button>
-                                              <span className="text-[#D8CFC3]">|</span>
-                                              <button
-                                                type="button"
-                                                onClick={() => setKeyProbeSelectionBulk(g.id, [])}
-                                                className="text-[#6E6259] hover:underline cursor-pointer"
-                                              >
-                                                清空
-                                              </button>
-                                            </div>
-                                          </div>
-
-                                          <div className="max-h-52 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-1">
-                                            {filteredKeyProbeModels.map((modelId) => {
-                                              const checked = keyProbe.selected.has(modelId);
-                                              return (
-                                                <label
-                                                  key={modelId}
-                                                  className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-xs font-mono cursor-pointer transition-colors ${
-                                                    checked
-                                                      ? 'bg-[#FCEEE8]/70 border-[#E8BFA9] text-[#2C2520]'
-                                                      : 'bg-white border-[#EAE2D7] text-[#6E6259] hover:bg-[#FAF7F2]'
-                                                  }`}
-                                                >
-                                                  <input
-                                                    type="checkbox"
-                                                    checked={checked}
-                                                    onChange={() =>
-                                                      toggleKeyProbeCandidate(g.id, modelId)
-                                                    }
-                                                    className="accent-[#C86D4E] shrink-0"
-                                                  />
-                                                  <span className="truncate" title={modelId}>
-                                                    {modelId}
-                                                  </span>
-                                                </label>
-                                              );
-                                            })}
-                                          </div>
-
-                                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#EAE2D7]">
-                                            <span className="text-xs text-[#6E6259]">
-                                              已勾选{' '}
-                                              <strong className="text-[#2C2520]">
-                                                {keyProbe.selected.size}
-                                              </strong>{' '}
-                                              个模型
-                                            </span>
-                                            <button
-                                              type="button"
-                                              data-testid={`provider-key-save-models-${g.id}`}
-                                              disabled={keyProbe.saving}
-                                              onClick={() =>
-                                                void handleSaveProbedKeyGroupModels(p, g)
-                                              }
-                                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
-                                            >
-                                              {keyProbe.saving ? (
-                                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                              ) : (
-                                                <Check className="w-3.5 h-3.5" />
-                                              )}
-                                              <span>保存该分组模型</span>
-                                            </button>
-                                          </div>
-                                        </>
-                                      )}
-                                    </div>
-                                  )}
+                                  <ProviderModelList
+                                    key={`${p.id}:${g.id}:${g.has_api_key ? '1' : '0'}:${g.api_key_masked ?? ''}:${p.protocol}:${p.base_url}`}
+                                    providerId={p.id}
+                                    keyId={keyGroups.length >= 2 ? g.id : undefined}
+                                    protocol={p.protocol}
+                                    models={g.models}
+                                    onSaveModels={(models, summary) =>
+                                      persistOwnerModels(p, g.id, models, summary)
+                                    }
+                                    onProbe={() => api.probeProviderKey(p.id, g.id)}
+                                    onTestModel={(modelId, mode) =>
+                                      testProviderModel(p.id, g.id, modelId, mode)
+                                    }
+                                    testIds={{
+                                      probe: `provider-key-probe-${g.id}`,
+                                      probePanel: `provider-key-probe-panel-${g.id}`,
+                                      saveProbed: `provider-key-save-models-${g.id}`,
+                                    }}
+                                  />
                                 </div>
                               );
                             })}
                           </div>
-                        )}
-                      </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -3785,153 +3072,44 @@ export function ProvidersSettingsPage() {
 
                       {subtasksExpanded && (
                         <div className="space-y-3">
-                          {UTILITY_SUBTASKS.map((task) => {
-                            const testablePurpose = isTestableRoutePurpose(task.purpose)
-                              ? task.purpose
-                              : null;
-                            const taskRoute = routesMap[task.purpose];
-                            const canTestRoute = Boolean(
-                              taskRoute?.provider_id?.trim() && taskRoute?.model_id?.trim(),
-                            );
-                            const isTestingRoute = testablePurpose
-                              ? Boolean(testingRoutePurposes[testablePurpose])
-                              : false;
-                            const routeTestResult = testablePurpose
-                              ? routeTestResults[testablePurpose]
-                              : undefined;
-
-                            return (
-                              <div
-                                key={task.purpose}
-                                data-testid={`route-row-${task.purpose}`}
-                                className="p-3 rounded-2xl bg-white border border-[#EFE8DC] space-y-2 min-w-0"
-                              >
-                                {testablePurpose ? (
-                                  <div className="space-y-1">
-                                    <div className="flex items-start sm:items-center justify-between gap-2 min-w-0">
-                                      <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
-                                        <span className="text-xs font-semibold text-[#2C2520]">
-                                          {task.label}
-                                        </span>
-                                        <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#6E6259] text-[10px] font-mono">
-                                          {task.purpose}
-                                        </span>
-                                        <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[#4C627A] text-[10px]">
-                                          专用模型
-                                        </span>
-                                      </div>
-                                      <button
-                                        type="button"
-                                        data-testid={`route-test-${testablePurpose}`}
-                                        disabled={
-                                          !canTestRoute || isTestingRoute || loadingProviders
-                                        }
-                                        aria-busy={isTestingRoute || undefined}
-                                        title={
-                                          !canTestRoute
-                                            ? '请先选择供应商与模型 ID 后再测试连通'
-                                            : isTestingRoute
-                                              ? '正在测试连通性…'
-                                              : '使用当前所选供应商与模型测试连通性（无需先保存）'
-                                        }
-                                        onClick={() => void handleTestModelRoute(testablePurpose)}
-                                        className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#ECF4EE] hover:bg-[#DFEDE3] border border-[#C9E0CF] text-[#355A44] text-[11px] font-medium disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#456B54] cursor-pointer"
-                                      >
-                                        {isTestingRoute ? (
-                                          <Loader2
-                                            className="w-3 h-3 motion-safe:animate-spin shrink-0"
-                                            aria-hidden="true"
-                                          />
-                                        ) : (
-                                          <Radar
-                                            className="w-3 h-3 shrink-0"
-                                            aria-hidden="true"
-                                          />
-                                        )}
-                                        <span>{isTestingRoute ? '测试中…' : '测试连通'}</span>
-                                      </button>
-                                    </div>
-                                    <p className="text-[11px] text-[#6E6259] leading-relaxed">
-                                      {task.desc}
-                                    </p>
+                          {UTILITY_SUBTASKS.map((task) => (
+                            <div
+                              key={task.purpose}
+                              data-testid={`route-row-${task.purpose}`}
+                              className="p-3 rounded-2xl bg-white border border-[#EFE8DC] space-y-2 min-w-0"
+                            >
+                              {task.isTextUtility ? (
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="text-xs font-semibold text-[#2C2520]">
+                                      {task.label}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#5C5048] text-[10px] font-mono">
+                                      {task.purpose}
+                                    </span>
                                   </div>
-                                ) : (
-                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                      <span className="text-xs font-semibold text-[#2C2520]">
-                                        {task.label}
-                                      </span>
-                                      <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#6E6259] text-[10px] font-mono">
-                                        {task.purpose}
-                                      </span>
-                                    </div>
-                                    <span className="text-[11px] text-[#8C7F74]">{task.desc}</span>
+                                  <span className="text-[11px] text-[#6E6259]">{task.desc}</span>
+                                </div>
+                              ) : (
+                                <div className="space-y-1">
+                                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0">
+                                    <span className="text-xs font-semibold text-[#2C2520]">
+                                      {task.label}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#5C5048] text-[10px] font-mono">
+                                      {task.purpose}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[#3F566E] text-[10px]">
+                                      专用模型
+                                    </span>
                                   </div>
-                                )}
+                                  <p className="text-[11px] text-[#6E6259] leading-relaxed">{task.desc}</p>
+                                </div>
+                              )}
 
-                                {renderRouteSelectors(task.purpose)}
-
-                                {testablePurpose && routeTestResult && (
-                                  <div
-                                    role="status"
-                                    aria-live="polite"
-                                    data-testid={`route-test-result-${testablePurpose}`}
-                                    className={`rounded-xl border px-2.5 py-1.5 text-[11px] leading-relaxed min-w-0 ${
-                                      routeTestResult.ok
-                                        ? 'bg-[#ECF4EE] border-[#C9E0CF] text-[#2F543E]'
-                                        : 'bg-[#FDF0EF] border-[#F3C4C1] text-[#9E2F2A]'
-                                    }`}
-                                  >
-                                    <div className="flex items-start gap-1.5 min-w-0">
-                                      {routeTestResult.ok ? (
-                                        <Check
-                                          className="w-3.5 h-3.5 text-[#355A44] shrink-0 mt-0.5"
-                                          aria-hidden="true"
-                                        />
-                                      ) : (
-                                        <AlertCircle
-                                          className="w-3.5 h-3.5 text-[#A63530] shrink-0 mt-0.5"
-                                          aria-hidden="true"
-                                        />
-                                      )}
-                                      <div className="min-w-0 flex-1 space-y-0.5">
-                                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
-                                          {!routeTestResult.ok &&
-                                            typeof routeTestResult.status_code === 'number' &&
-                                            routeTestResult.status_code > 0 && (
-                                              <span className="px-1.5 py-0.5 rounded bg-[#F9DDD9] text-[#8E2520] text-[10px] font-mono font-semibold shrink-0">
-                                                HTTP {routeTestResult.status_code}
-                                              </span>
-                                            )}
-                                          <span className="font-medium tabular-nums break-words">
-                                            {formatRouteTestSummary(routeTestResult)}
-                                          </span>
-                                          {!routeTestResult.ok &&
-                                            typeof routeTestResult.latency_ms === 'number' &&
-                                            Number.isFinite(routeTestResult.latency_ms) && (
-                                              <span className="text-[10px] text-[#B35A56] tabular-nums shrink-0">
-                                                ({Math.round(routeTestResult.latency_ms)}ms)
-                                              </span>
-                                            )}
-                                        </div>
-                                        {routeTestResult.endpoint_url && (
-                                          <div
-                                            className={`text-[10px] font-mono break-all ${
-                                              routeTestResult.ok
-                                                ? 'text-[#4E6E5B]'
-                                                : 'text-[#A6534F]'
-                                            }`}
-                                          >
-                                            {routeTestResult.endpoint_url}
-                                          </div>
-                                        )}
-                                      </div>
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
+                              {renderRouteSelectors(task.purpose)}
+                            </div>
+                          ))}
                         </div>
                       )}
                     </div>
@@ -4669,7 +3847,7 @@ export function ProvidersSettingsPage() {
                 className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
               >
                 {savingImportantDates ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
                 ) : (
                   <Save className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
