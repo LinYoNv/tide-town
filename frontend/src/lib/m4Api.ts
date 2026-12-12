@@ -147,6 +147,7 @@ export interface ProactiveConfig {
   cooldown_minutes: number;
   persona_judge_min_score: number;
   native_apk_push_enabled: boolean;
+  town_event_push_enabled?: boolean;
   ack_timeout_seconds: number;
   ntfy_enabled: boolean;
   ntfy_url: string;
@@ -166,6 +167,7 @@ export interface ProactiveConfigUpdatePayload {
   cooldown_minutes?: number;
   persona_judge_min_score?: number;
   native_apk_push_enabled?: boolean;
+  town_event_push_enabled?: boolean;
   ack_timeout_seconds?: number;
   ntfy_enabled?: boolean;
   ntfy_url?: string;
@@ -398,6 +400,7 @@ function normalizeProactiveConfig(rawInput: unknown): ProactiveConfig {
     cooldown_minutes: Math.max(0, Math.round(asNumber(raw.cooldown_minutes, 15))),
     persona_judge_min_score: Math.min(100, Math.max(0, Math.round(asNumber(raw.persona_judge_min_score, 70)))),
     native_apk_push_enabled: asBoolean(raw.native_apk_push_enabled, true),
+    town_event_push_enabled: asBoolean(raw.town_event_push_enabled, true),
     ack_timeout_seconds: ackTimeoutSeconds,
     ntfy_enabled: Boolean(raw.ntfy_enabled ?? false),
     ntfy_url: asString(raw.ntfy_url, 'http://127.0.0.1:8415'),
@@ -642,4 +645,3 @@ export const m4Api = {
     };
   },
 };
-

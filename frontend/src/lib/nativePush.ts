@@ -10,6 +10,7 @@ import {
   isValidPushToken,
   shouldAutoSyncNativePush,
 } from './nativePushSync';
+import { normalizeScheduleDeepLink } from './townEventHelpers';
 
 /**
  * Capacitor 8 Android 16 native bridge for `CompanionPush` foreground service
@@ -761,26 +762,28 @@ export async function openAppDetailsSettings(): Promise<NativeActionResult> {
  * - `rptown://phone/{charId}` / `rptown://app/phone/{charId}`
  * - `https://<host>/phone/{charId}` / `http://<host>/phone/{charId}`
  * - `/phone/{charId}`, `/phone/group`, `/room/{roomId}`, `/keep-alive`
+ * - `/schedule` and `rptown://schedule` with optional allowlisted `tab` and `char`
  */
 export function parseDeepLinkPath(rawUrlOrPath: string): string | null {
   const trimmed = rawUrlOrPath.trim();
   if (!trimmed) return null;
 
   let pathname = '';
+  let search = '';
   if (trimmed.startsWith('/')) {
     if (trimmed.startsWith('//')) return null; // reject protocol-relative URLs
-    const cut = [trimmed.indexOf('?'), trimmed.indexOf('#')]
-      .filter((i) => i >= 0)
-      .reduce((min, i) => Math.min(min, i), trimmed.length);
-    pathname = trimmed.slice(0, cut);
+    const withoutHash = trimmed.split('#', 1)[0];
+    pathname = withoutHash.split('?', 1)[0];
+    search = withoutHash.slice(pathname.length);
   } else {
     try {
       const parsed = new URL(trimmed);
+      search = parsed.search;
       const protocol = parsed.protocol.toLowerCase();
       if (protocol === 'rptown:') {
         const host = parsed.hostname.replace(/^\/+|\/+$/g, '');
         const rest = parsed.pathname.replace(/^\/+/, '');
-        if (host === 'phone' || host === 'room' || host === 'keep-alive' || host === 'town') {
+        if (['phone', 'room', 'keep-alive', 'town', 'schedule'].includes(host)) {
           pathname = rest ? `/${host}/${rest}` : `/${host}`;
         } else {
           pathname = rest ? `/${rest}` : '';
@@ -808,6 +811,9 @@ export function parseDeepLinkPath(rawUrlOrPath: string): string | null {
   }
   if (segments[0] === 'keep-alive' && segments.length === 1) {
     return '/keep-alive';
+  }
+  if (segments[0] === 'schedule' && segments.length === 1) {
+    return normalizeScheduleDeepLink(search);
   }
   return null;
 }
@@ -1142,7 +1148,7 @@ export function registerNativeBackButtonHandler(
 }
 
 /**
- * Subscribe to Deep Link open events (`/phone/{charId}`) from:
+ * Subscribe to supported Deep Link open events from:
  * 1. `@capacitor/app` (`appUrlOpen` + cold-start `getLaunchUrl`)
  * 2. Native `CompanionPush` (`deepLink` + cold-start `getPendingDeepLink` / `getLaunchDeepLink`)
  * 3. DOM custom event `rptown:deeplink` (Web / E2E verification)

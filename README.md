@@ -170,40 +170,10 @@ pnpm run dev
 
 ## 自定义世界观与地图
 
-除内置默认世界 **「潮汐小镇（`tide_town`）」** 外，你可以随时新建、导入并原子切换多套完全不同的世界观与地图（如星轨学院、赛博夜城、水墨江湖、哥特庄园等）。切换世界会自动保存每个世界的角色位置与卧室档案，**绝不删除或破坏既有潮汐小镇的历史消息、记忆与世界书**。
-
-### 方式 1：应用内可视化 / AI 建图（零代码）
-
-进入 Web 端 **「设置 → 世界与地图 → 创建新世界」**：
-- **AI 规划建图**：输入一句话世界观灵感，选择 5 套视觉主题皮肤（`warm_paper` / `cyber_neon` / `ink_wash` / `starry_academy` / `gothic_crimson`），内置 AI 自动生成完整世界提示词、多场所/多楼层/房间布局、排班隐私角色、随世界词条与英文生图提示词；
-- **一键补图或简图即玩**：如已配置生图引擎，可一键后台批量补全总览图、楼层平面图与房间背景图；未配置生图或暂不传图时，自动降级为**动态通用简图 SVG**，同样 100% 立即可玩，后续随时可拖拽微调坐标或上传自定义底图。
-
-### 方式 2：外部 Agent 生成 + 一键导入（生成完直接用）
-
-更习惯用 **Claude / ChatGPT / Cursor / Antigravity** 等外部 Agent 深度共创世界观？完整协议、字段说明、最小可用 JSON 范例与**可直接复制发给外部 Agent 的提示词模板**已整理在：
-
-👉 **[`docs/WORLD_PACK_SPEC.md`](docs/WORLD_PACK_SPEC.md)（外部 Agent 世界地图包规范与提示词手册）**
-
-1. **直接复制提示词模板**发给你的外部 Agent，按偏好生成标准 `tide-town-world-pack` v1 格式的 `.json` 或含图 `.zip` 地图包；
-2. 在 Web 端 **「设置 → 世界与地图 → 创建新世界 → 导入地图包」** 上传文件即可生效，或让外部 Agent 直接通过 3 条 REST API 自动化完成：
-
-```bash
-# 1. 登录获取 30 天 Bearer Token（占位地址与密码请按实际替换）
-TOKEN=$(curl -sS -X POST "http://127.0.0.1:8410/api/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"password":"<YOUR_PASSWORD>","device_name":"world-agent","device_type":"web","issue_token":true}' \
-  | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
-
-# 2. 预检校验（dry_run=true 零写入，返回精确 errors[{path, message}] 供 Agent 自修复）
-curl -sS -X POST "http://127.0.0.1:8410/api/worlds/import?dry_run=true" \
-  -H "Authorization: Bearer ${TOKEN}" -H "Content-Type: application/json" --data-binary @my-world.json
-
-# 3. 正式导入并立即激活（同样支持 -F "file=@my-world.zip" 上传含图压缩包）
-curl -sS -X POST "http://127.0.0.1:8410/api/worlds/import?activate=true" \
-  -H "Authorization: Bearer ${TOKEN}" -H "Content-Type: application/json" --data-binary @my-world.json
-```
-
-> 跨世界同名场所/房间 ID 会在导入时**自动安全重映射**并返回 `id_remaps`，也可先调 `GET /api/worlds/schema` 拉取机器可读 Schema 或调 `GET /api/worlds/tide_town/export` 导出内置潮汐小镇作为范例。
+默认内置 **「潮汐小镇」**。在应用内 **「设置 → 世界与地图」**，可新建世界、用 AI 建图或导入自定义世界。
+详细步骤由程序内引导提示，并可选择多套视觉主题皮肤。
+切换世界时，各世界的历史消息、记忆和世界书都会无损保留。
+如需用外部 Agent 生成标准地图包，请参阅 [`docs/WORLD_PACK_SPEC.md`](docs/WORLD_PACK_SPEC.md)。
 
 ---
 
@@ -472,11 +442,11 @@ bash mobile/scripts/publish_web_bundle.sh --changelog "v1.0.0 多角色接力与
 </details>
 
 <details>
-<summary><strong>5. 如何自定义全新世界观与地图、用外部 Agent 生成导入，或给小镇换底图与导入世界书？</strong></summary>
+<summary><strong>5. 如何管理世界、换底图或导入世界书？</strong></summary>
 
-- **自定义多世界观 & 外部 Agent 导入**：进入 **「设置 → 世界与地图 → 创建新世界」** 可在应用内使用 AI 建图、挑选 5 套主题皮肤并批量生图；也可将 [`docs/WORLD_PACK_SPEC.md`](docs/WORLD_PACK_SPEC.md) 中的提示词模板直接复制给外部 Agent 生成 `.json`/`.zip` 地图包，通过网页上传或 `POST /api/worlds/import`（支持 `?dry_run=true` 预检与 `?activate=true` 一键激活）立即可用；未配底图时自动降级为动态通用简图 SVG，且跨世界 ID 冲突会自动重映射、不破坏既有潮汐小镇数据。
-- **底图替换与多楼层**：在「小镇地图」右上角可直接上传自定义总览底图并拖拽微调建筑坐标；进入建筑内部即可管理/新增楼层（如 `2F`、`B1` 秘密空间）、上传每层户型底图与单间背景图。手绘风格提示词模板见 [`docs/NAI_MAP_PROMPTS.md`](docs/NAI_MAP_PROMPTS.md)。
-- **世界书**：进入「知识库 / 世界书」页面，支持直接导入与导出兼容 SillyTavern 标准的 JSON 世界书，地图包也可随世界附带专属 `worldbook_entries`。
+- 在 **「设置 → 世界与地图」** 管理和切换世界。
+- 在「小镇地图」右上角更换底图，手绘底图提示词见 [`docs/NAI_MAP_PROMPTS.md`](docs/NAI_MAP_PROMPTS.md)。
+- 「知识库 / 世界书」支持导入和导出 SillyTavern JSON 世界书。
 
 </details>
 

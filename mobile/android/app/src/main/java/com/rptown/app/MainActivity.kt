@@ -19,6 +19,16 @@ class MainActivity : BridgeActivity() {
         super.onCreate(savedInstanceState)
     }
 
+    override fun onStart() {
+        PushRuntimeState.setAppInForeground(true)
+        super.onStart()
+    }
+
+    override fun onStop() {
+        PushRuntimeState.setAppInForeground(false)
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         setIntent(intent)
         super.onNewIntent(intent)

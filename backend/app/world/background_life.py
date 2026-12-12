@@ -33,6 +33,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from urllib.parse import quote
 
 from app.config import Settings
 from app.db.database import Database, utc_now_iso
@@ -40,6 +41,7 @@ from app.proactive.dispatcher import (
     DEFAULT_PROACTIVE_CONFIG,
     PROACTIVE_CONFIG_KEY,
     USER_REST_SILENCE_KEY,
+    schedule_town_event_nonblocking,
 )
 from app.proactive.engine import (
     PROACTIVE_DRAFT_SKIP_TOKEN,
@@ -1953,6 +1955,7 @@ class BackgroundLifeScheduler:
         """Collect wakeup unread via rest_gate, schedule async catchup, and broadcast character.woke_up."""
         woke_up_summaries: list[dict[str, Any]] = []
         if not woke_up_targets:
+            logger.info("Wakeup notification skipped: no newly-awake characters")
             return woke_up_summaries
 
         states_map = sleep_states_by_char or {}
@@ -1971,6 +1974,7 @@ class BackgroundLifeScheduler:
 
             unread_by_room, unread_items, unread_count, ok = await self._collect_wakeup_unread_for_char(char_id)
             if not ok:
+                logger.info("Wakeup notification skipped: unread collection unavailable (char=%s)", char_id)
                 continue
 
             scheduled_rooms = await self._schedule_wakeup_catchup_for_character(
@@ -1994,6 +1998,30 @@ class BackgroundLifeScheduler:
             }
             woke_up_summaries.append(summary)
             await self._broadcast("character.woke_up", summary)
+
+            if catching_up:
+                logger.info(
+                    "Skipping redundant character.woke_up town push for %s: wakeup catchup reply push is scheduled",
+                    char_id,
+                )
+            else:
+                if unread_count > 0:
+                    push_body = f"{char_name}刚刚醒来，看到了你留下的 {unread_count} 条手机消息"
+                else:
+                    push_body = f"{char_name}刚刚醒来了"
+                deep_link_path = (
+                    "/phone/group"
+                    if unread_count > 0 and len(unread_rooms) == 1 and unread_rooms[0] == "phone:group"
+                    else f"/phone/{quote(char_id, safe='')}"
+                )
+                schedule_town_event_nonblocking(
+                    self.push_dispatcher,
+                    event_type="character.woke_up",
+                    title=f"{char_name}醒来了",
+                    body=push_body,
+                    deep_link_path=deep_link_path,
+                    character_id=char_id,
+                )
 
         return woke_up_summaries
 

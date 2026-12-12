@@ -52,6 +52,15 @@ class PushContractTest {
         assertEquals("/phone/char_b", httpsLink!!.path)
         assertEquals("char_b", httpsLink.characterId)
 
+        val phoneRoot = PushProtocol.parseDeepLink("/phone")
+        assertNotNull(phoneRoot)
+        assertEquals("/phone", phoneRoot!!.path)
+
+        val room = PushProtocol.parseDeepLink("rptown://room/room_a")
+        assertNotNull(room)
+        assertEquals("/room/room_a", room!!.path)
+        assertNull(room.characterId)
+
         val keepAlive = PushProtocol.parseDeepLink("rptown://keep-alive")
         assertNotNull(keepAlive)
         assertEquals("/keep-alive", keepAlive!!.path)
@@ -87,6 +96,94 @@ class PushContractTest {
         val ackObj = JSONObject(PushProtocol.buildAckFrame("proactive:99"))
         assertEquals("ack", ackObj.getString("type"))
         assertEquals("proactive:99", ackObj.getString("msg_id"))
+    }
+
+    @Test
+    fun parseScheduleDeepLinksAndWhitelistQueryParameters() {
+        val schedule = PushProtocol.parseDeepLink("/schedule")
+        assertNotNull(schedule)
+        assertEquals("/schedule", schedule!!.path)
+        assertEquals("rptown://schedule", schedule.url)
+        assertNull(schedule.characterId)
+
+        val backstage = PushProtocol.parseDeepLink("rptown://schedule?tab=backstage")
+        assertNotNull(backstage)
+        assertEquals("/schedule?tab=backstage", backstage!!.path)
+        assertEquals("rptown://schedule?tab=backstage", backstage.url)
+
+        val diary = PushProtocol.parseDeepLink("/schedule?tab=diary&char=char_a")
+        assertNotNull(diary)
+        assertEquals("/schedule?tab=diary&char=char_a", diary!!.path)
+        assertEquals("rptown://schedule?tab=diary&char=char_a", diary.url)
+        assertEquals("char_a", diary.characterId)
+
+        val externalWithUnknownQuery = PushProtocol.parseDeepLink(
+            "https://example.com/schedule?tab=backstage&evil=1"
+        )
+        assertNotNull(externalWithUnknownQuery)
+        assertEquals("/schedule?tab=backstage", externalWithUnknownQuery!!.path)
+        assertEquals("rptown://schedule?tab=backstage", externalWithUnknownQuery.url)
+
+        assertNull(PushProtocol.parseDeepLink("/schedule?tab=unknown"))
+        assertNull(PushProtocol.parseDeepLink("/schedule?tab=diary&char=.."))
+        assertNull(PushProtocol.parseDeepLink("/schedule?char=char_a%2Fsecret"))
+        assertNull(PushProtocol.parseDeepLink("/schedule?tab=timeline&tab=diary"))
+    }
+
+    @Test
+    fun extractTownEventPushSupportsFlatAndNestedFrames() {
+        val wokeUp = PushProtocol.extractTownEventPush(
+            """{"type":"town.event_push","msg_id":"town_evt:woke:1","event_type":"character.woke_up","title":"林晚醒来了","body":"林晚刚刚醒来了","character_id":"char_a","deep_link_path":"/phone/char_a"}"""
+        )
+        assertNotNull(wokeUp)
+        assertEquals("town_evt:woke:1", wokeUp!!.msgId)
+        assertEquals("character.woke_up", wokeUp.eventType)
+        assertEquals("林晚醒来了", wokeUp.title)
+        assertEquals("林晚刚刚醒来了", wokeUp.body)
+        assertEquals("char_a", wokeUp.characterId)
+        assertEquals("/phone/char_a", wokeUp.deepLinkPath)
+
+        val backstage = PushProtocol.extractTownEventPush(
+            """{"type":"town.event_push","payload":{"msg_id":"town_evt:backstage:2","event_type":"schedule.backstage","title":"幕后小剧场","body":"小镇有新动态","deep_link_path":"/schedule?tab=backstage"}}"""
+        )
+        assertNotNull(backstage)
+        assertEquals("town_evt:backstage:2", backstage!!.msgId)
+        assertEquals("schedule.backstage", backstage.eventType)
+        assertEquals("/schedule?tab=backstage", backstage.deepLinkPath)
+        assertNull(backstage.characterId)
+
+        val diary = PushProtocol.extractTownEventPush(
+            """{"type":"town.event_push","msg_id":"town_evt:diary:3","payload":{"event_type":"schedule.diary","deep_link_path":"/schedule?tab=diary&char=char_b","character_id":"char_b"}}"""
+        )
+        assertNotNull(diary)
+        assertEquals("schedule.diary", diary!!.eventType)
+        assertEquals("潮汐小镇动态", diary.title)
+        assertEquals("小镇有新动态", diary.body)
+        assertEquals("char_b", diary.characterId)
+        assertEquals("/schedule?tab=diary&char=char_b", diary.deepLinkPath)
+
+        assertNull(PushProtocol.extractTownEventPush("""{"type":"town.event_push","payload":{"title":"缺少 ID"}}"""))
+        assertNull(PushProtocol.extractTownEventPush("""{"type":"proactive.push","msg_id":"wrong-type"}"""))
+    }
+
+    @Test
+    fun resolveTownEventDeepLinkUsesValidatedPathThenCharacterFallback() {
+        val explicit = PushProtocol.resolveTownEventDeepLink("/schedule?tab=diary&char=char_a", "char_b")
+        assertEquals("/schedule?tab=diary&char=char_a", explicit.path)
+        assertEquals("rptown://schedule?tab=diary&char=char_a", explicit.url)
+
+        val fallback = PushProtocol.resolveTownEventDeepLink("/schedule?tab=invalid", "char_b")
+        assertEquals("/phone/char_b", fallback.path)
+        assertEquals("rptown://phone/char_b", fallback.url)
+
+        val groupFallback = PushProtocol.resolveTownEventDeepLink(null, null)
+        assertEquals("/phone", groupFallback.path)
+    }
+
+    @Test
+    fun townEventNotificationIsPostedOnlyWhenAppIsInBackground() {
+        assertFalse(PushProtocol.shouldPostTownEventNotification(appInForeground = true))
+        assertTrue(PushProtocol.shouldPostTownEventNotification(appInForeground = false))
     }
 
     @Test

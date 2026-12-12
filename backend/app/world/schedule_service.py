@@ -342,7 +342,23 @@ _EXPLICIT_NOT_ASLEEP_RE = re.compile(
 )
 
 # Negated wake-up expressions that must not falsely trigger wake-up/awake classification.
-_NEGATED_WAKEUP_RE = re.compile(r"不想起床|不起床|没起床|赖床不起|起不来|没睡醒")
+_NEGATED_WAKEUP_RE = re.compile(
+    r"(?:"
+    r"(?:丝毫|完全|一点也|全然|根本|压根|也|都|仍|依然|还)?"
+    r"(?:没有|没|未|不愿|不肯|不想|不再|不会|不能|不|别|免得|防止|怕|懒得|难以|无法)"
+    r"(?:被[^，。！？；、\n]{0,16})?"
+    r"(?:吵醒|叫醒|惊醒|闹醒|弄醒|晃醒|震醒|醒来|醒过来|睡醒|转醒|苏醒|醒|起床|起身|下床|睁眼|清醒)"
+    r"|不想起床|不起床|没起床|赖床不起|起不来|没睡醒"
+    r")"
+)
+
+# Sleeping through until natural waking is not evidence that the character has woken yet.
+_SLEEP_TO_NATURAL_WAKE_RE = re.compile(r"(?:一觉)?睡(?:到|至)自然醒|一觉到自然醒")
+
+# Negated phone/message actions must not override an explicit sleep description as awake.
+_NEGATED_AWAKE_ACTIVITY_RE = re.compile(
+    r"(?:一点也|也|还|仍|依然)?(?:没有|没|未|不想|不愿|懒得|不去|不|别)(?:玩手机|刷手机|看手机|回消息|发消息)"
+)
 
 # Pre-sleep / about-to-sleep cues: signal 'drowsy' and mask inner sleep verbs so
 # phrases like "准备睡觉" or "睡觉前护肤" are never misclassified as already 'asleep'.
@@ -394,6 +410,7 @@ _ASLEEP_STRONG_KEYWORDS: tuple[str, ...] = (
     "睡午觉", "睡回笼觉", "睡个好觉", "睡个懒觉", "睡个午觉", "睡个回笼觉", "睡个觉",
     "酣睡", "沉睡", "深眠", "安眠", "安睡", "休眠", "浅眠", "浅睡",
     "接着睡", "继续睡", "再睡一会儿", "再睡一会", "再睡会", "赖床睡",
+    "睡到自然醒", "睡至自然醒", "一觉到自然醒",
     "睡着", "睡熟", "睡一会儿", "睡一会", "睡了一会儿", "睡了一会",
     "午睡", "打盹", "打个盹", "打瞌睡", "眯一会", "眯一会儿", "眯了一会", "眯了一会儿", "眯一下", "小睡",
     "就寝", "入梦", "梦乡", "好眠",
@@ -855,6 +872,8 @@ def _classify_sleep_text(raw_text: str, *, is_night_hour: bool) -> tuple[str | N
         return None, "neutral"
 
     awake_scan = _NEGATED_WAKEUP_RE.sub(" ", text)
+    awake_scan = _SLEEP_TO_NATURAL_WAKE_RE.sub(" ", awake_scan)
+    awake_scan = _NEGATED_AWAKE_ACTIVITY_RE.sub(" ", awake_scan)
     if any(kw in awake_scan for kw in _WAKEUP_KEYWORDS):
         return "awake", "wakeup"
     if any(kw in awake_scan for kw in _AWAKE_ACTIVITY_KEYWORDS):

@@ -11,8 +11,10 @@ import math
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -48,6 +50,7 @@ DEFAULT_PROACTIVE_CONFIG: dict[str, Any] = {
     "ntfy_token_enc": None,
     "character_enabled": {},
     "native_apk_push_enabled": True,
+    "town_event_push_enabled": True,
     "ack_timeout_seconds": 20.0,
     "base_interval_minutes": 120,
 }
@@ -188,6 +191,7 @@ async def load_proactive_config(
         "ntfy_token_hint": hint,
         "character_enabled": dict(merged["character_enabled"]),
         "native_apk_push_enabled": bool(merged["native_apk_push_enabled"]),
+        "town_event_push_enabled": bool(merged["town_event_push_enabled"]),
         "ack_timeout_seconds": safe_ack_timeout,
         "base_interval_minutes": max(5, int(merged["base_interval_minutes"])),
         "user_rest_silence_until": rest_silence_until,
@@ -268,6 +272,8 @@ async def save_proactive_config(
         current["persona_judge_min_score"] = val
     if "ntfy_enabled" in updates and updates["ntfy_enabled"] is not None:
         current["ntfy_enabled"] = bool(updates["ntfy_enabled"])
+    if "town_event_push_enabled" in updates and updates["town_event_push_enabled"] is not None:
+        current["town_event_push_enabled"] = bool(updates["town_event_push_enabled"])
     if "ntfy_url" in updates and updates["ntfy_url"] is not None:
         current["ntfy_url"] = _validate_optional_http_url(updates["ntfy_url"], "ntfy_url")
     if "ntfy_topic" in updates and updates["ntfy_topic"] is not None:
@@ -386,6 +392,61 @@ def _diagnose_ntfy_config(ntfy_url: str, ntfy_topic: str) -> str | None:
     return None
 
 
+def schedule_town_event_nonblocking(dispatcher: Any, **event: Any) -> bool:
+    """Queue a town event without making a world/background workflow await push delivery."""
+    if dispatcher is None:
+        logger.info("Town event push skipped: push dispatcher is not configured")
+        return False
+
+    schedule_fn = getattr(dispatcher, "schedule_town_event", None)
+    if callable(schedule_fn):
+        try:
+            task = schedule_fn(**event)
+        except Exception:
+            logger.exception("Town event push scheduling failed (event_type=%s)", event.get("event_type"))
+            return False
+        if task is None:
+            logger.info("Town event push was not scheduled (event_type=%s)", event.get("event_type"))
+            return False
+        return True
+
+    dispatch_fn = getattr(dispatcher, "dispatch_town_event", None)
+    if not callable(dispatch_fn):
+        logger.info("Town event push skipped: dispatcher has no town-event API")
+        return False
+    try:
+        pending = dispatch_fn(**event)
+        if not inspect.isawaitable(pending):
+            logger.info("Town event push skipped: dispatch_town_event returned a non-awaitable")
+            return False
+        task = asyncio.get_running_loop().create_task(pending)
+    except Exception:
+        close_fn = getattr(locals().get("pending"), "close", None)
+        if callable(close_fn):
+            close_fn()
+        logger.exception("Town event push task creation failed (event_type=%s)", event.get("event_type"))
+        return False
+
+    event_type = event.get("event_type")
+
+    def _observe_task(done: asyncio.Task[Any]) -> None:
+        try:
+            exc = done.exception()
+        except asyncio.CancelledError:
+            logger.info("Town event push task cancelled (event_type=%s)", event_type)
+            return
+        if exc is not None:
+            logger.error(
+                "Town event push task failed (event_type=%s): %s",
+                event_type,
+                exc,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
+    task.add_done_callback(_observe_task)
+    return True
+
+
 class NtfyWebhookChannel:
     """Self-hosted ntfy HTTP webhook publisher (Phase 1 primary / Phase 2 fallback)."""
 
@@ -485,6 +546,7 @@ class PushDispatcher:
         self.ws_hub = ws_hub
         self.ntfy_channel = ntfy_channel or NtfyWebhookChannel(http_client=http_client)
         self._seen_apk_client = False
+        self._town_event_tasks: set[asyncio.Task[Any]] = set()
 
     async def _load_active_world_name(self) -> str:
         default_name = str(BUILTIN_TIDE_TOWN_META.get("name") or "潮汐小镇")
@@ -584,6 +646,329 @@ class PushDispatcher:
         except Exception as exc:  # noqa: BLE001
             logger.warning("PushDispatcher WS broadcast(%s) failed: %s", event_type, exc)
             return 0
+
+    async def _broadcast_town_event_ws(self, payload: dict[str, Any]) -> int:
+        """Broadcast only to Android APK clients; never widen this to all WS clients."""
+        broadcast_fn = getattr(self.ws_hub, "broadcast", None)
+        if not callable(broadcast_fn):
+            logger.info("Town event native WS skipped: WS hub broadcast is unavailable")
+            return 0
+        try:
+            result = broadcast_fn(
+                "town.event_push",
+                payload,
+                client_types=("android_apk",),
+            )
+            if inspect.isawaitable(result):
+                result = await result
+            return int(result or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Town event Android APK WS broadcast failed: %s", exc)
+            return 0
+
+    async def dispatch_town_event(
+        self,
+        *,
+        event_type: str,
+        title: str,
+        body: str,
+        deep_link_path: str,
+        character_id: str | None = None,
+        event_id: str | None = None,
+        ack_timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Send a low-priority system town event to Android APK WS, then ntfy if needed.
+
+        This path intentionally does not touch proactive records, timeline messages, quotas,
+        or PersonaJudge; it is an independent system-notification delivery path.
+        """
+        msg_id = f"town_evt:{event_type}:{event_id or uuid.uuid4().hex[:12]}"
+        try:
+            # Import lazily because engine also imports dispatcher configuration constants.
+            from app.proactive.engine import is_in_quiet_hours
+
+            cfg = await load_proactive_config(self.db, self.secrets, include_decrypted_token=True)
+            ntfy_token = cfg.pop("_ntfy_token_plaintext", None)
+
+            if not cfg.get("town_event_push_enabled", True):
+                logger.info("Town event push skipped: disabled (event_type=%s)", event_type)
+                return {"ok": False, "skipped": "town_event_push_disabled"}
+
+            now_utc = datetime.now(timezone.utc)
+            rest_until = cfg.get("user_rest_silence_until")
+            if isinstance(rest_until, str) and rest_until.strip():
+                try:
+                    rest_text = rest_until.strip()
+                    if rest_text.endswith("Z"):
+                        rest_text = rest_text[:-1] + "+00:00"
+                    rest_dt = datetime.fromisoformat(rest_text)
+                    if rest_dt.tzinfo is None:
+                        rest_dt = rest_dt.replace(tzinfo=timezone.utc)
+                    if rest_dt.astimezone(timezone.utc) > now_utc:
+                        logger.info(
+                            "Town event push skipped: user rest silence active until %s (event_type=%s)",
+                            rest_until,
+                            event_type,
+                        )
+                        return {"ok": False, "skipped": "user_rest_silence"}
+                except (TypeError, ValueError):
+                    logger.warning("Ignoring invalid user_rest_silence_until=%r", rest_until)
+
+            default_tz_name = str(
+                getattr(self.settings, "timezone", None)
+                or getattr(self.settings, "system_timezone", None)
+                or "Asia/Shanghai"
+            )
+            db_tz = await self.db.get_config("system_timezone", default_tz_name)
+            timezone_name = str(db_tz or default_tz_name).strip() or "Asia/Shanghai"
+            try:
+                local_tz = ZoneInfo(timezone_name)
+            except (ZoneInfoNotFoundError, ValueError):
+                logger.warning("Unknown timezone=%r for town event quiet-hours check; using UTC", timezone_name)
+                local_tz = timezone.utc
+            local_now = now_utc.astimezone(local_tz)
+            if is_in_quiet_hours(
+                local_now,
+                str(cfg.get("quiet_start") or "23:30"),
+                str(cfg.get("quiet_end") or "08:00"),
+            ):
+                logger.info(
+                    "Town event push skipped: quiet hours (event_type=%s local_time=%s timezone=%s)",
+                    event_type,
+                    local_now.isoformat(),
+                    timezone_name,
+                )
+                return {"ok": False, "skipped": "quiet_hours"}
+
+            clean_title = " ".join(str(title or "").split())[:160]
+            clean_body = " ".join(str(body or "").split())[:500]
+            clean_deep_link = "/" + str(deep_link_path or "/phone").strip().lstrip("/")
+            public_base = str(cfg.get("public_base_url") or "").strip().rstrip("/")
+            click_url = f"{public_base}{clean_deep_link}" if public_base else None
+            icon_url = (
+                f"{public_base}/api/characters/{quote(character_id, safe='')}/avatar"
+                if public_base and character_id
+                else None
+            )
+            ws_payload: dict[str, Any] = {
+                "msg_id": msg_id,
+                "event_type": event_type,
+                "title": clean_title,
+                "body": clean_body,
+                "character_id": character_id,
+                "deep_link_path": clean_deep_link,
+                "click_url": click_url,
+                "icon_url": icon_url,
+            }
+
+            native_enabled = bool(cfg.get("native_apk_push_enabled", True))
+            effective_ack_timeout = min(
+                300.0,
+                max(
+                    0.05,
+                    float(
+                        ack_timeout_seconds
+                        if ack_timeout_seconds is not None
+                        else cfg.get("ack_timeout_seconds", 20.0)
+                    ),
+                ),
+            )
+            fallback_used = False
+            native_miss_reason: str | None = None
+
+            if native_enabled:
+                try:
+                    apk_count = self._apk_client_count()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Town event APK client count failed: %s", exc)
+                    apk_count = 0
+                if apk_count > 0 and self.ws_hub is not None:
+                    self._seen_apk_client = True
+                    ack_event = asyncio.Event()
+
+                    def _on_ack(acked_msg_id: Any, _client: Any = None) -> None:
+                        if str(acked_msg_id) == msg_id:
+                            ack_event.set()
+
+                    add_listener = getattr(self.ws_hub, "add_ack_listener", None)
+                    remove_listener = getattr(self.ws_hub, "remove_ack_listener", None)
+                    if callable(add_listener):
+                        try:
+                            add_listener(_on_ack)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("Town event ACK listener registration failed: %s", exc)
+                            native_miss_reason = "native_ws_ack_listener_failed"
+                        else:
+                            try:
+                                sent_count = await self._broadcast_town_event_ws(ws_payload)
+                                if sent_count > 0:
+                                    try:
+                                        await asyncio.wait_for(ack_event.wait(), timeout=effective_ack_timeout)
+                                        logger.info(
+                                            "Town event ACKed by android_apk (event_type=%s msg_id=%s)",
+                                            event_type,
+                                            msg_id,
+                                        )
+                                        return {
+                                            "ok": True,
+                                            "delivery_channel": "native_ws",
+                                            "msg_id": msg_id,
+                                            "fallback_used": False,
+                                        }
+                                    except asyncio.TimeoutError:
+                                        native_miss_reason = "native_ws_ack_timeout"
+                                        logger.info(
+                                            "Town event APK ACK timed out after %.2fs (event_type=%s msg_id=%s)",
+                                            effective_ack_timeout,
+                                            event_type,
+                                            msg_id,
+                                        )
+                                else:
+                                    native_miss_reason = "native_ws_send_failed"
+                                    logger.info(
+                                        "Town event APK WS sent to 0 clients (event_type=%s msg_id=%s)",
+                                        event_type,
+                                        msg_id,
+                                    )
+                            finally:
+                                if callable(remove_listener):
+                                    try:
+                                        remove_listener(_on_ack)
+                                    except Exception as exc:  # noqa: BLE001
+                                        logger.warning("Town event ACK listener cleanup failed: %s", exc)
+                    else:
+                        native_miss_reason = "native_ws_ack_listener_unavailable"
+                        logger.info("Town event APK WS skipped: ACK listener is unavailable")
+                else:
+                    native_miss_reason = "native_ws_offline"
+                    logger.info("Town event APK WS offline (event_type=%s); trying ntfy if configured", event_type)
+                fallback_used = native_miss_reason is not None
+            else:
+                native_miss_reason = "native_ws_disabled"
+                logger.info("Town event native APK push disabled (event_type=%s)", event_type)
+
+            if bool(cfg.get("ntfy_enabled", True)):
+                ntfy_url = str(cfg.get("ntfy_url") or "")
+                ntfy_topic = str(cfg.get("ntfy_topic") or "")
+                ntfy_config_reason = _diagnose_ntfy_config(ntfy_url, ntfy_topic)
+                if ntfy_config_reason is None:
+                    try:
+                        ntfy_result = await self.ntfy_channel.send(
+                            ntfy_url=ntfy_url,
+                            topic=ntfy_topic,
+                            title=clean_title,
+                            body=clean_body,
+                            token=ntfy_token,
+                            click_url=click_url,
+                            icon_url=icon_url,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Town event ntfy delivery raised (%s)", type(exc).__name__)
+                        return {
+                            "ok": False,
+                            "delivery_channel": "none",
+                            "msg_id": msg_id,
+                            "reason": f"ntfy_send_error:{type(exc).__name__}",
+                        }
+                    if bool(getattr(ntfy_result, "ok", False)):
+                        logger.info(
+                            "Town event sent via ntfy (event_type=%s msg_id=%s fallback_used=%s)",
+                            event_type,
+                            msg_id,
+                            fallback_used,
+                        )
+                        return {
+                            "ok": True,
+                            "delivery_channel": "ntfy",
+                            "msg_id": msg_id,
+                            "fallback_used": fallback_used,
+                        }
+                    reason = str(getattr(ntfy_result, "error", None) or "ntfy_send_failed")
+                    logger.info("Town event ntfy delivery failed (event_type=%s reason=%s)", event_type, reason)
+                    return {
+                        "ok": False,
+                        "delivery_channel": "none",
+                        "msg_id": msg_id,
+                        "reason": f"ntfy_send_failed:{reason}",
+                    }
+                logger.info(
+                    "Town event ntfy skipped: invalid configuration (reason=%s event_type=%s)",
+                    ntfy_config_reason,
+                    event_type,
+                )
+                final_reason = ntfy_config_reason
+            else:
+                logger.info("Town event ntfy skipped: disabled (event_type=%s)", event_type)
+                final_reason = "ntfy_disabled"
+
+            if native_miss_reason:
+                final_reason = f"{native_miss_reason};{final_reason}"
+            logger.info("Town event push unavailable (event_type=%s reason=%s)", event_type, final_reason)
+            return {"ok": False, "delivery_channel": "none", "msg_id": msg_id, "reason": final_reason}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Town event dispatch failed safely (event_type=%s)", event_type)
+            return {
+                "ok": False,
+                "delivery_channel": "none",
+                "msg_id": msg_id,
+                "reason": f"dispatch_error:{type(exc).__name__}",
+            }
+
+    def schedule_town_event(
+        self,
+        *,
+        event_type: str,
+        title: str,
+        body: str,
+        deep_link_path: str,
+        character_id: str | None = None,
+        event_id: str | None = None,
+        ack_timeout_seconds: float | None = None,
+    ) -> asyncio.Task[Any] | None:
+        """Create a tracked background task so ACK waits never block world minute-sync."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            logger.info("Town event not scheduled: no running event loop (event_type=%s)", event_type)
+            return None
+
+        pending: Any = None
+        try:
+            pending = self.dispatch_town_event(
+                event_type=event_type,
+                title=title,
+                body=body,
+                deep_link_path=deep_link_path,
+                character_id=character_id,
+                event_id=event_id,
+                ack_timeout_seconds=ack_timeout_seconds,
+            )
+            task = loop.create_task(pending, name=f"town-event-push-{event_type}")
+        except Exception:
+            close_fn = getattr(pending, "close", None)
+            if callable(close_fn):
+                close_fn()
+            logger.exception("Town event task creation failed (event_type=%s)", event_type)
+            return None
+        self._town_event_tasks.add(task)
+
+        def _on_done(done: asyncio.Task[Any]) -> None:
+            self._town_event_tasks.discard(done)
+            try:
+                exc = done.exception()
+            except asyncio.CancelledError:
+                logger.info("Town event push task cancelled (event_type=%s)", event_type)
+                return
+            if exc is not None:
+                logger.error(
+                    "Town event push task raised (event_type=%s): %s",
+                    event_type,
+                    exc,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+
+        task.add_done_callback(_on_done)
+        return task
 
     async def _update_record_delivery(
         self,

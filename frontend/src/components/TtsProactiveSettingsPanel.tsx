@@ -320,6 +320,7 @@ const DEFAULT_PROACTIVE_CONFIG: ProactiveConfig = {
   cooldown_minutes: 15,
   persona_judge_min_score: 70,
   native_apk_push_enabled: true,
+  town_event_push_enabled: true,
   ack_timeout_seconds: 20,
   ntfy_enabled: false,
   ntfy_url: 'http://127.0.0.1:8415',
@@ -986,6 +987,7 @@ export function TtsProactiveSettingsPanel() {
           Math.max(0, Math.round(proactiveConfig.persona_judge_min_score)),
         ),
         native_apk_push_enabled: proactiveConfig.native_apk_push_enabled,
+        town_event_push_enabled: proactiveConfig.town_event_push_enabled,
         ack_timeout_seconds:
           Number.isFinite(proactiveConfig.ack_timeout_seconds) &&
           proactiveConfig.ack_timeout_seconds > 0
@@ -1081,6 +1083,8 @@ export function TtsProactiveSettingsPanel() {
 
   const nativeApkPushId = `${proactivePushIdPrefix}-native-apk-push`;
   const nativeApkPushHintId = `${proactivePushIdPrefix}-native-apk-push-hint`;
+  const townEventPushId = `${proactivePushIdPrefix}-town-event-push`;
+  const townEventPushHintId = `${proactivePushIdPrefix}-town-event-push-hint`;
   const ntfyEnabledId = `${proactivePushIdPrefix}-ntfy-enabled`;
   const ntfyEnabledHintId = `${proactivePushIdPrefix}-ntfy-enabled-hint`;
   const ntfyUrlId = `${proactivePushIdPrefix}-ntfy-url`;
@@ -2570,6 +2574,38 @@ export function TtsProactiveSettingsPanel() {
                 </div>
               </div>
 
+              <div className="flex items-start gap-3 p-3.5 rounded-xl border bg-white border-[#E8E0D5] min-w-0">
+                <input
+                  id={townEventPushId}
+                  name="town_event_push_enabled"
+                  type="checkbox"
+                  data-testid="toggle-town-event-push"
+                  checked={proactiveConfig.town_event_push_enabled ?? true}
+                  aria-describedby={townEventPushHintId}
+                  onChange={(e) =>
+                    setProactiveConfig((prev) => ({
+                      ...prev,
+                      town_event_push_enabled: e.target.checked,
+                    }))
+                  }
+                  className="w-4 h-4 mt-0.5 accent-[#5E836D] shrink-0 cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <label
+                    htmlFor={townEventPushId}
+                    className="block text-xs font-semibold text-[#2C2520] leading-snug cursor-pointer break-words"
+                  >
+                    小镇动态后台通知（醒来 / 幕后小剧场 / 今日日记）
+                  </label>
+                  <p
+                    id={townEventPushHintId}
+                    className="text-[11px] text-[#6E6259] leading-relaxed break-words"
+                  >
+                    App 切出后台时，在手机系统通知栏弹出角色醒来、幕后小剧场与今日日记提醒（优先走原生保活通道，离线自动降级 ntfy；不占用每日主动消息配额）。
+                  </p>
+                </div>
+              </div>
+
               {/* Optional Fallback Channel: Self-hosted ntfy */}
               <div className="rounded-xl bg-[#FAF7F2] border border-[#EAE2D7] p-3.5 space-y-3.5 min-w-0">
                 <div className="flex items-start gap-3 p-3 rounded-xl bg-white border border-[#E8E0D5] hover:border-[#D4C5B3] motion-safe:transition-colors min-w-0">
@@ -3136,4 +3172,3 @@ export function TtsProactiveSettingsPanel() {
     </div>
   );
 }
-

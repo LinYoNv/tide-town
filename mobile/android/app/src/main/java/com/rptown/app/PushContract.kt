@@ -23,6 +23,7 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -33,9 +34,11 @@ object PushContract {
     const val PLUGIN_NAME = "CompanionPush"
     const val CHANNEL_KEEPALIVE_ID = "channel_keepalive"
     const val CHANNEL_CHAT_ID = "channel_chat"
+    const val CHANNEL_TOWN_EVENTS_ID = "channel_town_events"
 
     const val NOTIF_ID_KEEPALIVE = 1001
     const val NOTIF_ID_CHAT_BASE = 2000
+    const val NOTIF_ID_TOWN_EVENT_BASE = 72_000
 
     const val HEARTBEAT_INTERVAL_MS = 35_000L
     const val HEARTBEAT_PONG_TIMEOUT_MS = 15_000L
@@ -65,6 +68,15 @@ data class IncomingPushMessage(
     val characterId: String?,
     val characterName: String,
     val body: String
+)
+
+data class IncomingTownEventPush(
+    val msgId: String,
+    val eventType: String,
+    val title: String,
+    val body: String,
+    val characterId: String?,
+    val deepLinkPath: String?
 )
 
 data class PersistedPushConfig(
@@ -159,21 +171,29 @@ object PushProtocol {
         val trimmed = rawUrlOrPath?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
 
+        var rawQuery: String? = null
         val rawPath: String = if (trimmed.startsWith("/")) {
             if (trimmed.startsWith("//")) return null
-            val qIdx = trimmed.indexOf('?').takeIf { it >= 0 } ?: trimmed.length
-            val hIdx = trimmed.indexOf('#').takeIf { it >= 0 } ?: trimmed.length
-            trimmed.substring(0, minOf(qIdx, hIdx))
+            val fragmentless = trimmed.substringBefore('#')
+            val qIdx = fragmentless.indexOf('?')
+            if (qIdx >= 0) rawQuery = fragmentless.substring(qIdx + 1)
+            if (qIdx >= 0) fragmentless.substring(0, qIdx) else fragmentless
         } else {
             try {
                 val uri = URI(trimmed)
+                rawQuery = uri.rawQuery
                 when (uri.scheme?.lowercase()) {
                     "rptown" -> {
                         val host = (uri.host ?: "").trim('/')
                         val rest = (uri.rawPath ?: "").trimStart('/')
-                        if (host == "phone" || host == "room" || host == "keep-alive" || host == "town") {
+                        if (host == "phone" || host == "room" || host == "keep-alive" ||
+                            host == "town" || host == "schedule"
+                        ) {
                             if (rest.isNotEmpty()) "/$host/$rest" else "/$host"
                         } else {
+                            if (host.isNotEmpty() && (rest == "schedule" || rest.startsWith("schedule/"))) {
+                                return null
+                            }
                             if (rest.isNotEmpty()) "/$rest" else ""
                         }
                     }
@@ -195,6 +215,23 @@ object PushProtocol {
             if (seg == "." || seg == ".." || decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\')) {
                 return null
             }
+        }
+
+        if (segments[0] == "schedule") {
+            if (segments.size != 1) return null
+            val query = parseScheduleQuery(rawQuery) ?: return null
+            val schedulePath = buildString {
+                append("/schedule")
+                val params = mutableListOf<String>()
+                query.tab?.let { params += "tab=${encodePathSegment(it)}" }
+                query.characterId?.let { params += "char=${encodePathSegment(it)}" }
+                if (params.isNotEmpty()) append("?").append(params.joinToString("&"))
+            }
+            return DeepLinkPayload(
+                url = "rptown://schedule${schedulePath.removePrefix("/schedule")}",
+                path = schedulePath,
+                characterId = query.characterId
+            )
         }
 
         val validatedPath: String = when (segments[0]) {
@@ -267,6 +304,42 @@ object PushProtocol {
         }
     }
 
+    fun extractTownEventPush(rawText: String): IncomingTownEventPush? {
+        return try {
+            val root = JSONObject(rawText)
+            if (root.optString("type", "") != "town.event_push") return null
+            val payload = root.optJSONObject("payload")
+            val msgId = optNonBlankString(root, "msg_id")
+                ?: optNonBlankString(payload, "msg_id")
+                ?: return null
+
+            IncomingTownEventPush(
+                msgId = msgId,
+                eventType = optNonBlankString(root, "event_type")
+                    ?: optNonBlankString(payload, "event_type")
+                    ?: "",
+                title = optNonBlankString(root, "title")
+                    ?: optNonBlankString(payload, "title")
+                    ?: "潮汐小镇动态",
+                body = optNonBlankString(root, "body")
+                    ?: optNonBlankString(payload, "body")
+                    ?: "小镇有新动态",
+                characterId = optNonBlankString(root, "character_id")
+                    ?: optNonBlankString(payload, "character_id"),
+                deepLinkPath = optNonBlankString(root, "deep_link_path")
+                    ?: optNonBlankString(payload, "deep_link_path")
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun resolveTownEventDeepLink(deepLinkPath: String?, characterId: String?): DeepLinkPayload {
+        return parseDeepLink(deepLinkPath) ?: buildChatDeepLink(characterId)
+    }
+
+    fun shouldPostTownEventNotification(appInForeground: Boolean): Boolean = !appInForeground
+
     fun buildPingFrame(): String = """{"type":"ping"}"""
 
     fun buildAckFrame(msgId: String): String {
@@ -285,6 +358,59 @@ object PushProtocol {
         }
         val clampedJitter = jitterRatio.coerceIn(-0.2, 0.2)
         return (baseMs * (1.0 + clampedJitter)).toLong().coerceAtLeast(500L)
+    }
+
+    private data class ScheduleDeepLinkQuery(
+        val tab: String?,
+        val characterId: String?
+    )
+
+    /** Returns null for an invalid whitelisted parameter; unknown parameters are ignored. */
+    private fun parseScheduleQuery(rawQuery: String?): ScheduleDeepLinkQuery? {
+        if (rawQuery.isNullOrEmpty()) return ScheduleDeepLinkQuery(tab = null, characterId = null)
+
+        var tab: String? = null
+        var characterId: String? = null
+        var sawTab = false
+        var sawCharacterId = false
+
+        for (pair in rawQuery.split('&')) {
+            if (pair.isEmpty()) continue
+            val equalsIndex = pair.indexOf('=')
+            val rawName = if (equalsIndex >= 0) pair.substring(0, equalsIndex) else pair
+            val name = decodeQueryComponent(rawName) ?: return null
+            if (name != "tab" && name != "char") continue
+            val rawValue = if (equalsIndex >= 0) pair.substring(equalsIndex + 1) else ""
+            val value = decodeQueryComponent(rawValue) ?: return null
+
+            when (name) {
+                "tab" -> {
+                    if (sawTab || (value != "timeline" && value != "backstage" && value != "diary")) return null
+                    sawTab = true
+                    tab = value
+                }
+                "char" -> {
+                    if (sawCharacterId || !isSafeScheduleCharacterId(value)) return null
+                    sawCharacterId = true
+                    characterId = value
+                }
+            }
+        }
+        return ScheduleDeepLinkQuery(tab = tab, characterId = characterId)
+    }
+
+    private fun isSafeScheduleCharacterId(value: String): Boolean {
+        return value.isNotBlank() && value != "." && value != ".." &&
+            !value.contains('/') && !value.contains('\\') &&
+            value.none { Character.isISOControl(it) }
+    }
+
+    private fun decodeQueryComponent(raw: String): String? {
+        return try {
+            URLDecoder.decode(raw, StandardCharsets.UTF_8.name())
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun optNonBlankString(obj: JSONObject?, key: String): String? {
@@ -309,10 +435,17 @@ object PushProtocol {
  */
 object PushRuntimeState {
     private val snapshotRef = AtomicReference(PushRuntimeSnapshot())
+    private val appInForeground = AtomicBoolean(false)
     private val listeners = CopyOnWriteArraySet<(PushRuntimeSnapshot) -> Unit>()
     private val pendingDeepLinkRef = AtomicReference<DeepLinkPayload?>(null)
 
     fun current(): PushRuntimeSnapshot = snapshotRef.get()
+
+    fun setAppInForeground(inForeground: Boolean) {
+        appInForeground.set(inForeground)
+    }
+
+    fun isAppInForeground(): Boolean = appInForeground.get()
 
     fun update(transform: (PushRuntimeSnapshot) -> PushRuntimeSnapshot): PushRuntimeSnapshot {
         while (true) {
@@ -484,8 +617,21 @@ object NotificationChannels {
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
 
+        val townEventsChannel = NotificationChannel(
+            PushContract.CHANNEL_TOWN_EVENTS_ID,
+            "小镇动态通知",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "接收角色醒来、幕后小剧场与今日日记等后台动态通知"
+            setShowBadge(true)
+            enableVibration(true)
+            enableLights(true)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+
         manager.createNotificationChannel(keepAliveChannel)
         manager.createNotificationChannel(chatChannel)
+        manager.createNotificationChannel(townEventsChannel)
     }
 }
 

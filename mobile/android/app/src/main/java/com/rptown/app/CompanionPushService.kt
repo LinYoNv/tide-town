@@ -35,8 +35,8 @@ import java.util.concurrent.TimeUnit
  * survives screen-off Doze/OriginOS WebView freezes and recents task swipe-away:
  * - 35s application-level ping/pong heartbeat + 15s pong watchdog
  * - Exponential backoff reconnect + ConnectivityManager.NetworkCallback Wi-Fi/5G switch recovery
- * - Immediate `{"type":"ack","msg_id":"..."}` reply before posting chat notification
- * - Dual notification channels: `channel_keepalive` (IMPORTANCE_MIN) & `channel_chat` (IMPORTANCE_HIGH)
+ * - Immediate ACKs for chat and town-event frames before notification handling
+ * - Separate keepalive, chat, and town-event notification channels
  */
 class CompanionPushService : Service() {
 
@@ -437,6 +437,41 @@ class CompanionPushService : Service() {
                     postChatNotification(msg)
                 }
             }
+            "town.event_push" -> {
+                val event = PushProtocol.extractTownEventPush(rawText)
+                if (event == null) {
+                    Log.w(TAG, "Received town.event_push without valid msg_id; skipping")
+                    return
+                }
+
+                val ackSent = webSocket.send(PushProtocol.buildAckFrame(event.msgId))
+                val ackTs = System.currentTimeMillis()
+                Log.i(
+                    TAG,
+                    "Received town.event_push msg_id=${event.msgId} event=${event.eventType} ackSent=$ackSent"
+                )
+                if (ackSent) {
+                    PushRuntimeState.update { state ->
+                        state.copy(
+                            lastAckMsgId = event.msgId,
+                            lastAckAtMs = ackTs,
+                            lastError = null
+                        )
+                    }
+                } else {
+                    Log.w(TAG, "Failed to send ACK for town.event_push msg_id=${event.msgId}")
+                }
+
+                if (!rememberMsgId(event.msgId)) {
+                    Log.i(TAG, "Ignoring duplicate town.event_push msg_id=${event.msgId}")
+                    return
+                }
+                if (PushProtocol.shouldPostTownEventNotification(PushRuntimeState.isAppInForeground())) {
+                    postTownEventNotification(event)
+                } else {
+                    Log.i(TAG, "App is foreground; skipping system notification for msg_id=${event.msgId}")
+                }
+            }
             "error" -> {
                 val errMsg = root.optString("message", "").ifBlank {
                     root.optString("code", "服务端返回 WS 错误")
@@ -580,6 +615,51 @@ class CompanionPushService : Service() {
             NotificationManagerCompat.from(this).notify(notifId, notification)
         } catch (err: SecurityException) {
             Log.w(TAG, "SecurityException posting chat notification for msg_id=${msg.msgId}")
+        }
+    }
+
+    private fun postTownEventNotification(event: IncomingTownEventPush) {
+        if (!SystemPushDiagnostics.isNotificationsAuthorized(this)) {
+            Log.w(TAG, "Notifications not authorized; cannot show town event msg_id=${event.msgId}")
+            return
+        }
+
+        val deepLink = PushProtocol.resolveTownEventDeepLink(event.deepLinkPath, event.characterId)
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            action = Intent.ACTION_VIEW
+            data = Uri.parse(deepLink.url)
+            putExtra(PushContract.EXTRA_DEEP_LINK_URL, deepLink.url)
+            putExtra(PushContract.EXTRA_DEEP_LINK_PATH, deepLink.path)
+            if (deepLink.characterId != null) {
+                putExtra(PushContract.EXTRA_CHARACTER_ID, deepLink.characterId)
+            }
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        val notifId = PushContract.NOTIF_ID_TOWN_EVENT_BASE +
+            ((event.msgId.hashCode() and Int.MAX_VALUE) % 50_000)
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            notifId,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, PushContract.CHANNEL_TOWN_EVENTS_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(event.title)
+            .setContentText(event.body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(event.body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        try {
+            NotificationManagerCompat.from(this).notify(notifId, notification)
+        } catch (err: SecurityException) {
+            Log.w(TAG, "SecurityException posting town event notification for msg_id=${event.msgId}")
         }
     }
 

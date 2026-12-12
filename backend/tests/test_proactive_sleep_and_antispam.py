@@ -505,6 +505,98 @@ def test_infer_sleep_state_awake_counterexamples_never_misclassified(
     assert is_sleep_slot(hour, activity, detail_note) is False
 
 
+@pytest.mark.parametrize(
+    ("hour", "activity", "detail_note"),
+    [
+        (
+            8,
+            "深度睡眠，丝毫没被早间的动静吵醒",
+            "拉严的窗帘挡住微弱晨光，继续安稳沉睡",
+        ),
+        (8, "熟睡，未被闹钟叫醒", ""),
+        (8, "安稳沉睡，丝毫不会被窗外动静惊醒", ""),
+        (8, "继续补觉，一觉睡到自然醒", ""),
+        (8, "睡到自然醒", ""),
+        (8, "一觉睡到自然醒", ""),
+        (8, "睡至自然醒", ""),
+        (8, "一觉到自然醒", ""),
+        (8, "在卧室里睡觉，懒得起床也不看手机", ""),
+        (8, "深度睡眠，还没醒", ""),
+        (8, "睡觉，懒得看手机也没回消息", ""),
+    ],
+)
+def test_infer_sleep_state_negated_wakeup_cues_remain_asleep(
+    hour: int, activity: str, detail_note: str
+) -> None:
+    """Negated waking and phone actions must not override explicit sleep cues."""
+    assert infer_sleep_state(hour, activity, detail_note) == "asleep"
+
+
+@pytest.mark.parametrize(
+    "activity",
+    [
+        "被闹钟吵醒后起床洗漱",
+        "自然醒伸个懒腰下床",
+        "刚睡醒查看手机消息",
+        "被室友叫醒准备出门",
+        "熟睡到半点后起床洗漱",
+        "睡醒后赖床",
+        "刚睡醒刷手机",
+    ],
+)
+def test_infer_sleep_state_real_wakeup_cues_remain_awake(activity: str) -> None:
+    """Positive wake-up cues must remain awake after negation masking."""
+    assert infer_sleep_state(8, activity) == "awake"
+
+
+@pytest.mark.asyncio
+async def test_sync_negated_wakeup_slot_does_not_report_false_wakeup(tmp_path: Path) -> None:
+    """Moving from 07:00 deep sleep into the negated-wakeup 08:00 slot is not a wake-up."""
+    env = await _init_env(tmp_path)
+    db: Database = env["db"]
+
+    try:
+        await _insert_slot(
+            db,
+            character_id="char_a",
+            local_date=BASE_DATE,
+            hour=7,
+            activity="深度睡眠，抱着抱枕蜷缩成小小一团",
+        )
+        await _insert_slot(
+            db,
+            character_id="char_a",
+            local_date=BASE_DATE,
+            hour=8,
+            activity="深度睡眠，丝毫没被早间的动静吵醒",
+            detail_note="拉严的窗帘挡住微弱晨光，继续安稳沉睡",
+        )
+        slot_7 = await db.fetchone(
+            "SELECT * FROM schedule_slots WHERE character_id = 'char_a' AND local_date = ? AND hour = 7",
+            (BASE_DATE,),
+        )
+        slot_8 = await db.fetchone(
+            "SELECT * FROM schedule_slots WHERE character_id = 'char_a' AND local_date = ? AND hour = 8",
+            (BASE_DATE,),
+        )
+        assert slot_7 is not None and slot_8 is not None
+
+        async with db.write_transaction() as conn:
+            first_sync = await sync_character_state_from_slot(
+                conn, "char_a", slot_7, now_iso="2026-12-06T23:00:00.000000Z"
+            )
+            transition = await sync_character_state_from_slot(
+                conn, "char_a", slot_8, now_iso="2026-12-07T00:00:00.000000Z"
+            )
+
+        assert first_sync["new_sleep_state"] == "asleep"
+        assert transition["old_sleep_state"] == "asleep"
+        assert transition["new_sleep_state"] == "asleep"
+        assert transition["woke_up"] is False
+    finally:
+        await _close_env(env)
+
+
 @pytest.mark.asyncio
 async def test_sync_character_state_and_decay_positive_energy_for_daytime_deep_sleep(
     tmp_path: Path,

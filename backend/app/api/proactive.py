@@ -57,6 +57,7 @@ class ProactiveConfigUpdateRequest(BaseModel):
     clear_ntfy_token: bool | None = None
     character_enabled: dict[str, bool] | None = None
     native_apk_push_enabled: bool | None = None
+    town_event_push_enabled: bool | None = None
     ack_timeout_seconds: float | None = None
     base_interval_minutes: int | None = None
 

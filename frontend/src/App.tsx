@@ -16,6 +16,7 @@ import {
   syncNativePushCredentials,
 } from './lib/nativePush';
 import { installGlobalProactivePushBridge } from './lib/proactiveBridge';
+import { isStaleTownEventTs } from './lib/townEventHelpers';
 import { townWs } from './lib/ws';
 import { useAppStore } from './stores/appStore';
 
@@ -199,6 +200,8 @@ function AppShell() {
           break;
         }
         case 'character.woke_up': {
+          void refreshWorld();
+          if (isStaleTownEventTs(msg.ts)) break;
           const charId = typeof msg.character_id === 'string' ? msg.character_id.trim() : '';
           const rawName = typeof msg.character_name === 'string' ? msg.character_name.trim() : '';
           const charName =
@@ -244,11 +247,11 @@ function AppShell() {
               actionTo,
             });
           }
-          void refreshWorld();
           break;
         }
         case 'backstage.created': {
           incrementBackstageUnread();
+          if (isStaleTownEventTs(msg.ts)) break;
           const placeName = typeof msg.place_name === 'string' ? msg.place_name.trim() : '';
           const roomName = typeof msg.room_name === 'string' ? msg.room_name.trim() : '';
           const where =
@@ -265,6 +268,7 @@ function AppShell() {
         }
         case 'diary.created': {
           incrementDiaryUnread();
+          if (isStaleTownEventTs(msg.ts)) break;
           const charId = typeof msg.character_id === 'string' ? msg.character_id.trim() : '';
           const rawName = typeof msg.character_name === 'string' ? msg.character_name.trim() : '';
           const charName =

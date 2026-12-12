@@ -750,6 +750,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             secrets=secrets,
             ws_hub=ws_hub,
         )
+        if backstage_service is not None:
+            # BackstageService is constructed before PushDispatcher; bind the shared instance now.
+            setattr(backstage_service, "push_dispatcher", push_dispatcher)
         proactive_kwargs: dict[str, Any] = {
             "db": db,
             "settings": cfg,

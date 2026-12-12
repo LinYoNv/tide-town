@@ -26,6 +26,7 @@ import sqlite3
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Sequence
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.chat.timeline_service import (
@@ -34,6 +35,7 @@ from app.chat.timeline_service import (
 )
 from app.config import Settings
 from app.db.database import Database, utc_now_iso
+from app.proactive.dispatcher import schedule_town_event_nonblocking
 from app.memory.classifier import tokenize_zh
 from app.memory.lifecycle import consolidate_old_memories
 from app.world.schedule_service import (
@@ -627,6 +629,7 @@ class BackstageService:
         timeline_service: Any = None,
         state_service: Any = None,
         ws_hub: Any = None,
+        push_dispatcher: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -634,6 +637,7 @@ class BackstageService:
         self.timeline_service = timeline_service
         self.state_service = state_service
         self.ws_hub = ws_hub
+        self.push_dispatcher = push_dispatcher
 
     async def _get_timezone(self) -> ZoneInfo:
         tz_name = await self.db.get_config("system_timezone", "Asia/Shanghai")
@@ -1353,6 +1357,22 @@ class BackstageService:
         await self._broadcast("backstage.updated", event_payload)
         await self._broadcast("backstage.created", event_payload)
 
+        where = f"{place_name}·{room_name}" if place_name and room_name else (room_name or place_name)
+        event_body = (
+            f"小镇在「{where}」发生了一场新的幕后小剧场（共 {len(written_messages)} 句）"
+            if where
+            else f"小镇里发生了一场新的幕后小剧场（共 {len(written_messages)} 句）"
+        )
+        schedule_town_event_nonblocking(
+            self.push_dispatcher,
+            event_type="backstage.created",
+            title="小镇发生了新的幕后小剧场",
+            body=event_body,
+            deep_link_path="/schedule?tab=backstage",
+            character_id=None,
+            event_id=str(trace_id or "") or None,
+        )
+
         return {
             "triggered": True,
             "skipped_reason": None,
@@ -1948,15 +1968,23 @@ class BackstageService:
             len(evidence["source_msg_ids"]),
         )
 
-        await self._broadcast(
-            "diary.created",
-            {
-                "character_id": character_id,
-                "diary_date": target_date,
-                "memory_id": memory_id,
-                "rewritten": rewritten,
-                "degraded": degraded,
-            },
+        diary_event_payload = {
+            "character_id": character_id,
+            "character_name": char_name,
+            "diary_date": target_date,
+            "memory_id": memory_id,
+            "rewritten": rewritten,
+            "degraded": degraded,
+        }
+        await self._broadcast("diary.created", diary_event_payload)
+        schedule_town_event_nonblocking(
+            self.push_dispatcher,
+            event_type="diary.created",
+            title=f"{char_name}写了新的今日日记",
+            body=f"{char_name}写下了一篇新的今日日记，点击查看",
+            deep_link_path=f"/schedule?tab=diary&char={quote(character_id, safe='')}",
+            character_id=character_id,
+            event_id=f"{character_id}:{target_date}:{memory_id}",
         )
 
         return {
