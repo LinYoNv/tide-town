@@ -666,6 +666,31 @@ class PushDispatcher:
             logger.warning("Town event Android APK WS broadcast failed: %s", exc)
             return 0
 
+    async def _resolve_character_icon_url(self, character_id: str | None, public_base: str) -> str | None:
+        """Return only a real, configured character avatar URL for push notifications."""
+        clean_character_id = str(character_id or "").strip()
+        if not clean_character_id:
+            return None
+        try:
+            row = await self.db.fetchone(
+                "SELECT avatar_url FROM characters WHERE id = ?",
+                (clean_character_id,),
+            )
+        except Exception:
+            logger.warning("Could not resolve push avatar for character=%s", clean_character_id, exc_info=True)
+            return None
+        if row is None:
+            return None
+        avatar_url = str(row["avatar_url"] or "").strip()
+        if not avatar_url:
+            return None
+        if avatar_url.startswith(("http://", "https://")):
+            return avatar_url
+        base = str(public_base or "").strip().rstrip("/")
+        if avatar_url.startswith("/") and base:
+            return f"{base}{avatar_url}"
+        return None
+
     async def dispatch_town_event(
         self,
         *,
@@ -745,11 +770,7 @@ class PushDispatcher:
             clean_deep_link = "/" + str(deep_link_path or "/phone").strip().lstrip("/")
             public_base = str(cfg.get("public_base_url") or "").strip().rstrip("/")
             click_url = f"{public_base}{clean_deep_link}" if public_base else None
-            icon_url = (
-                f"{public_base}/api/characters/{quote(character_id, safe='')}/avatar"
-                if public_base and character_id
-                else None
-            )
+            icon_url = await self._resolve_character_icon_url(character_id, public_base)
             ws_payload: dict[str, Any] = {
                 "msg_id": msg_id,
                 "event_type": event_type,
@@ -1027,7 +1048,7 @@ class PushDispatcher:
             )
         else:
             click_url = None
-        icon_url = f"{public_base}/api/characters/{encoded_char_id}/avatar" if public_base else None
+        icon_url = await self._resolve_character_icon_url(character_id, public_base)
 
         push_msg_id = str(message_id) if message_id is not None else f"proactive:{record_id}"
         summary = (content or "").strip()[:500]

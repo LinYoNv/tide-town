@@ -49,6 +49,7 @@ PUBLIC_CONFIG_KEYS: tuple[str, ...] = (
     "user_room_id",
     "history_max_turns",
     "history_max_chars",
+    "worldbook_max_chars",
     "vision_recent_turns",
     "phone_debounce_enabled",
     "phone_debounce_ms",
@@ -69,6 +70,7 @@ _WRITABLE_CONFIG_KEY_SET = _PUBLIC_CONFIG_KEY_SET - _READONLY_PUBLIC_CONFIG_KEYS
 
 _CONFIG_DEFAULTS: dict[str, Any] = {
     **DEFAULT_SYSTEM_CONFIG,
+    "worldbook_max_chars": 2500,
     "important_dates": [],
     "holiday_overrides": {},
 }
@@ -85,6 +87,7 @@ _SOLAR_MONTH_MAX_DAY: dict[int, int] = {
 _INT_LIMITS: dict[str, tuple[int, int]] = {
     "history_max_turns": (1, 200),
     "history_max_chars": (500, 200_000),
+    "worldbook_max_chars": (500, 100_000),
     "vision_recent_turns": (0, 20),
     "phone_debounce_ms": (200, 10_000),
     "trace_max_rows": (10, 5_000),

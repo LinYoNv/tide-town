@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TTS_PROVIDER = "fish_audio"
 DEFAULT_TTS_BASE_URL = "https://api.fish.audio"
-DEFAULT_TTS_PROXY_URL = "socks5h://127.0.0.1:1080"
+DEFAULT_TTS_PROXY_URL = ""
 DEFAULT_TTS_MODEL = "s2.1-pro"
 DEFAULT_TTS_FORMAT = "ogg"
 DEFAULT_TTS_SPEED = 1.0

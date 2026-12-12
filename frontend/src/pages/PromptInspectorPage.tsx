@@ -2025,6 +2025,9 @@ export function PromptInspectorPage() {
                               className={`w-24 px-2.5 py-1.5 rounded-lg bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] ${INPUT_FOCUS_WARM}`}
                             />
                           </label>
+                          {inferSection(slot) === 'history' && (
+                            <span className="basis-full text-[10px] leading-relaxed text-[#8C7F74]">设置正数时优先于系统设置中的全局历史字数上限；清空留空则回落使用全局设置</span>
+                          )}
 
                           {/* Up / Down reorder */}
                           <div className="inline-flex items-center rounded-xl border border-[#E8E0D5] bg-white overflow-hidden">

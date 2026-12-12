@@ -1368,32 +1368,99 @@ def _sanitize_persona_for_sfw_retry(persona_profile: str, max_chars: int = 1600)
     return cleaned
 
 
-def _extract_persona_profile(persona_text: str, max_chars: int = 3600) -> str:
-    """Extract core persona profile for schedule planning without chat output-constraint noise.
+_PERSONA_RULE_TAG_RE = re.compile(
+    r"<(system|rules|format)\b[^>]*>[\s\S]*?</\1\s*>", re.IGNORECASE
+)
+_PERSONA_PROFILE_HEADING_RE = re.compile(
+    r"角色设定|人物设定|人物简介|基本信息|角色信息|性格|外貌|背景故事|人物档案|"
+    r"\b(?:character|profile|personality)\b", re.IGNORECASE
+)
+_PERSONA_RULE_HEADING_RE = re.compile(
+    r"运行说明|系统规则|输出规则|输出格式|格式要求|交互规则|禁令|"
+    r"\b(?:system|rules|format)\b", re.IGNORECASE
+)
 
-    Priority:
-    1. Extract <Role_Profile>...</Role_Profile> body (passes 100% core persona while filtering trailing constraints).
-    2. Fallback: strip <output_contract>...</output_contract> and <Output_Constraints>...(</Output_Constraints>|$),
-       trim whitespace, and truncate to max_chars.
-    """
+
+def _extract_persona_profile(persona_text: str, max_chars: int = 3600) -> str:
+    """Extract character-focused text, preferring explicit profile tags and headings."""
     if not persona_text or not isinstance(persona_text, str):
         return ""
     limit = max(0, int(max_chars))
-    if limit == 0:
+    if not limit:
         return ""
 
     role_match = _ROLE_PROFILE_RE.search(persona_text)
-    if role_match:
-        extracted = role_match.group(1).strip()
-        if extracted:
-            return extracted[:limit].rstrip() if len(extracted) > limit else extracted
+    if role_match and role_match.group(1).strip():
+        return role_match.group(1).strip()[:limit].rstrip()
 
     cleaned = _OUTPUT_CONTRACT_RE.sub("", persona_text)
     cleaned = _OUTPUT_CONSTRAINTS_RE.sub("", cleaned)
+    cleaned = _PERSONA_RULE_TAG_RE.sub("", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-    if len(cleaned) > limit:
-        return cleaned[:limit].rstrip()
-    return cleaned
+    if len(cleaned) <= limit:
+        return cleaned
+
+    # Split Markdown documents at headings; omit rule-only sections and gather
+    # profile sections even when they occur well beyond the front of an import.
+    heading_re = re.compile(r"(?m)^\s{0,3}#{1,6}\s+[^\n]+")
+    matches = list(heading_re.finditer(cleaned))
+    sections: list[tuple[str, bool]] = []
+    if matches:
+        if matches[0].start() > 0:
+            sections.append((cleaned[:matches[0].start()].strip(), False))
+        for index, match in enumerate(matches):
+            stop = matches[index + 1].start() if index + 1 < len(matches) else len(cleaned)
+            block = cleaned[match.start():stop].strip()
+            title = match.group(0)
+            has_profile = bool(_PERSONA_PROFILE_HEADING_RE.search(title))
+            is_rule = bool(_PERSONA_RULE_HEADING_RE.search(title)) and not has_profile
+            if block and not is_rule:
+                sections.append((block, has_profile))
+    else:
+        sections = [(cleaned, False)]
+
+    profile_sections = [text for text, is_profile in sections if is_profile]
+    if profile_sections:
+        result = "\n\n".join(profile_sections)
+        return result[:limit].rstrip()
+
+    # No semantic headings: remove leading rule-tag blocks and rule-only
+    # markdown sections above, then preserve ordinary-card behavior.
+    fallback = "\n\n".join(text for text, _ in sections).strip() or cleaned
+    return fallback[:limit].rstrip()
+
+
+async def load_character_core_card_brief(db: Any, character_id: str, max_chars: int = 800) -> str:
+    """Load enabled core-card facts in priority order; tolerate older/missing schemas."""
+    limit = max(0, int(max_chars))
+    if not limit:
+        return ""
+    try:
+        rows = await db.fetchall(
+            """SELECT label, kind, content FROM character_core_cards
+               WHERE character_id = ? AND enabled = 1
+               ORDER BY priority DESC, id ASC""",
+            (character_id,),
+        )
+    except Exception:
+        return ""
+
+    parts: list[str] = []
+    remaining = limit
+    for row in rows or []:
+        label = str(row["label"] or row["kind"] or "core").strip()
+        content = re.sub(r"\s+", " ", str(row["content"] or "")).strip()
+        if not content or remaining <= 0:
+            continue
+        item = f"[{label}] {content}"
+        if parts:
+            item = "\n" + item
+        if len(item) > remaining:
+            item = item[:remaining].rstrip()
+        if item:
+            parts.append(item)
+            remaining -= len(item)
+    return "".join(parts).strip()
 
 
 def _season_for_month(month: int) -> str:
@@ -3326,7 +3393,11 @@ class ScheduleService:
 
         calendar_ctx = await self._resolve_calendar_context(target_dt)
         repeat_motifs = await extract_recent_repeat_motifs(self.db, character_id, target_date, days=3)
-        persona_profile = _extract_persona_profile(str(char_row.get("persona_text") or ""))
+        persona_profile = "\n".join(part for part in (
+            str(char_row.get("short_bio") or "").strip(),
+            await load_character_core_card_brief(self.db, character_id),
+            _extract_persona_profile(str(char_row.get("persona_text") or "")),
+        ) if part)
 
         # Peer slots: collect full room map for A-4 overlap guard, and deterministically sample 2~3 public anchors
         peer_rows = await self.db.fetchall(

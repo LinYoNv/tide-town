@@ -10,7 +10,7 @@ import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -28,11 +28,43 @@ from app.llm.wire_inspector import WireInspector, redact_url_secrets
 
 logger = logging.getLogger(__name__)
 
+_GEMINI_API_VERSION_RE = re.compile(r"/v\d+(?:alpha|beta)?$")
+_GEMINI_SAFETY_CATEGORIES = (
+    "HARM_CATEGORY_HARASSMENT",
+    "HARM_CATEGORY_HATE_SPEECH",
+    "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+    "HARM_CATEGORY_DANGEROUS_CONTENT",
+)
+
+
+def normalize_gemini_base_url(base_url: str) -> str:
+    """Ensure a Gemini API base URL has a version path unless it already targets models."""
+    cleaned = str(base_url or "").strip().rstrip("/")
+    if not cleaned:
+        return cleaned
+    parts = urlsplit(cleaned)
+    path = parts.path.rstrip("/")
+    if not _GEMINI_API_VERSION_RE.search(path) and "/models" not in path:
+        path = f"{path}/v1beta"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _gemini_models_base(base_url: str) -> str:
+    """Return a Gemini base ending in `/models`, without duplicating that segment."""
+    cleaned = normalize_gemini_base_url(base_url)
+    parts = urlsplit(cleaned)
+    path = parts.path.rstrip("/")
+    if not path.endswith("/models"):
+        path = f"{path}/models"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
 _DATA_URI_EXTRACT_RE = re.compile(
     r"^data:(?P<mime>[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+)(?:;[^,]*)?;base64,(?P<b64>.*)$",
     re.DOTALL,
 )
-_INTERNAL_PARAM_KEYS = frozenset({"timeout_s", "connect_timeout_s", "stream", "disable_thinking"})
+_INTERNAL_PARAM_KEYS = frozenset(
+    {"timeout_s", "connect_timeout_s", "stream", "disable_thinking", "gemini_disable_safety"}
+)
 _CROSS_PROTOCOL_COMMON_PARAM_KEYS = frozenset(
     {
         "temperature",
@@ -1160,6 +1192,8 @@ class LLMClient:
     ) -> tuple[str, dict[str, str], dict[str, Any], bool]:
         protocol = provider["protocol"]
         base_url = str(provider["base_url"]).rstrip("/")
+        if protocol == "gemini_native":
+            base_url = normalize_gemini_base_url(base_url)
         api_key = provider.get("api_key")
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -1203,7 +1237,7 @@ class LLMClient:
         elif protocol == "gemini_native":
             clean_model = model_id[len("models/") :] if model_id.startswith("models/") else model_id
             action = "streamGenerateContent?alt=sse" if stream else "generateContent"
-            url = f"{base_url}/models/{clean_model}:{action}"
+            url = f"{_gemini_models_base(base_url)}/{clean_model}:{action}"
             if api_key and not any(k.lower() == "x-goog-api-key" for k in headers):
                 headers["x-goog-api-key"] = api_key
             body = {
@@ -1212,6 +1246,14 @@ class LLMClient:
             if system_prompt:
                 body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
             gen_cfg: dict[str, Any] = {}
+            if (
+                params.get("gemini_disable_safety") is True
+                and not isinstance(params.get("safetySettings"), list)
+            ):
+                body["safetySettings"] = [
+                    {"category": category, "threshold": "BLOCK_NONE"}
+                    for category in _GEMINI_SAFETY_CATEGORIES
+                ]
             for k, v in params.items():
                 if k in _INTERNAL_PARAM_KEYS or v is None:
                     continue
@@ -2322,6 +2364,8 @@ class LLMClient:
 
         protocol = prov_row["protocol"]
         base_url = str(prov_row["base_url"]).rstrip("/")
+        if protocol == "gemini_native":
+            base_url = normalize_gemini_base_url(base_url)
         is_aether = bool(prov_row["is_aether_tunnel"])
         extra_headers = _parse_json_dict(prov_row["extra_headers_json"])
 
@@ -2379,7 +2423,7 @@ class LLMClient:
             if api_key and not any(k.lower() == "authorization" for k in headers):
                 headers["Authorization"] = f"Bearer {api_key}"
 
-        models_url = f"{base_url}/models"
+        models_url = _gemini_models_base(base_url) if protocol == "gemini_native" else f"{base_url}/models"
         models: list[str] = []
         health_info: dict[str, Any] | None = None
         error_msg: str | None = None

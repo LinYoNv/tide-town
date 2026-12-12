@@ -29,6 +29,16 @@ import type {
   WorldUpdatePayload,
 } from './types';
 
+declare module './types' {
+  interface WorldImportResult {
+    overwrites_active_world?: boolean;
+    removed_room_ids?: string[];
+    affected_schedule_slot_count?: number;
+    affected_character_count?: number;
+    user_will_relocate?: boolean;
+  }
+}
+
 const WORLD_UPLOAD_TIMEOUT_MS = 120_000;
 
 function asInt(val: unknown, fallback = 0): number {
@@ -105,6 +115,11 @@ function normalizeImportResult(raw: Record<string, unknown>): WorldImportResult 
     valid: Boolean(raw.valid),
     dry_run: Boolean(raw.dry_run),
     imported: raw.imported === undefined ? undefined : Boolean(raw.imported),
+    overwrites_active_world: raw.overwrites_active_world === undefined ? undefined : Boolean(raw.overwrites_active_world),
+    removed_room_ids: Array.isArray(raw.removed_room_ids) ? raw.removed_room_ids.filter((id): id is string => typeof id === 'string') : undefined,
+    affected_schedule_slot_count: raw.affected_schedule_slot_count === undefined ? undefined : asInt(raw.affected_schedule_slot_count),
+    affected_character_count: raw.affected_character_count === undefined ? undefined : asInt(raw.affected_character_count),
+    user_will_relocate: raw.user_will_relocate === undefined ? undefined : Boolean(raw.user_will_relocate),
     activated: raw.activated === undefined ? undefined : Boolean(raw.activated),
     world_id: typeof raw.world_id === 'string' ? raw.world_id : undefined,
     world: worldRaw,

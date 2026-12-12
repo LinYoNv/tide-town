@@ -895,7 +895,7 @@ class PromptComposer:
                             catalog = await wardrobe_store.build_compact_wardrobe_catalog(
                                 self.db,
                                 character_id,
-                                limit=12,
+                                limit=24,
                             )
                             if catalog and catalog.strip():
                                 cleaned_catalog = catalog.strip()

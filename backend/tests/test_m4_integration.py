@@ -786,7 +786,7 @@ async def test_m4_04_and_05_proactive_rest_silence_unlock_cancel_reinjection_and
             ntfy_req = captured_ntfy_reqs[0]
             assert ntfy_req.headers.get("authorization") == f"Bearer {ntfy_secret}"
             assert ntfy_req.headers.get("click") == "https://town.example.test/phone/char_a"
-            assert ntfy_req.headers.get("icon") == "https://town.example.test/api/characters/char_a/avatar"
+            assert "icon" not in ntfy_req.headers
 
             # Verify GET /api/proactive/records surfaces the dispatched record cleanly
             rec_resp = await client.get(

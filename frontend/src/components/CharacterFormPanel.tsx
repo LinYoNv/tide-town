@@ -816,6 +816,11 @@ export function CharacterFormPanel({
               placeholder="粘贴或书写角色的完整设定、说话习惯、经历与边界。所有空格、缩进、空行都会原字保留…"
               className="w-full px-3.5 py-3 rounded-2xl bg-[#FAF7F2]/80 focus:bg-white border border-[#E5DACB] text-sm font-mono text-[#2C2520] placeholder:text-[#A3968A] leading-relaxed resize-y focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] motion-safe:transition-colors tide-validated-field"
             />
+            {form.persona_text.trim().length > 4000 && !/<Role_Profile>/i.test(form.persona_text) && (
+              <p role="status" data-testid="char-role-profile-hint" className="mt-2 rounded-xl border border-[#E8D9BD] bg-[#FBF6E9] px-3 py-2 text-xs leading-relaxed text-[#725A32]">
+                检测到超长角色卡且未包含 <code className="font-mono">&lt;Role_Profile&gt;</code> 标签：建议填写上方「一句话简介」或角色核心卡，或用 <code className="font-mono">&lt;Role_Profile&gt;...&lt;/Role_Profile&gt;</code> 包裹核心人设，帮助日程规划与主动消息更精准理解角色。
+              </p>
+            )}
             {personaError && (
               <p id={personaErrorId} className={ERROR_TEXT_CLS}>
                 <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />

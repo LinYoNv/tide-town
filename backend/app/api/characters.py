@@ -31,7 +31,7 @@ from app.world.character_assets import (
     etag_matches,
     extract_appearance_tags_from_image,
     format_http_etag,
-    gc_unreferenced_character_assets,
+    gc_unreferenced_character_assets as _gc_unreferenced_character_assets,
     load_character_asset,
     normalize_etag,
     save_character_asset,
@@ -349,6 +349,25 @@ def _avatar_points_to_asset(avatar_url: str | None, asset_id: str | None) -> boo
         return False
     prefix = f"/api/characters/assets/{clean_id}"
     return clean_url == prefix or clean_url.startswith(f"{prefix}?")
+
+
+_AVATAR_ASSET_URL_RE = re.compile(r"^/api/characters/assets/([A-Za-z0-9_-]+)(?:\?[^#]*)?(?:#.*)?$")
+
+
+async def gc_unreferenced_character_assets(conn: Any, settings: Any) -> list[str]:
+    """Protect assets referenced by either a reference image or a character avatar."""
+    rows = await conn.fetchall("SELECT ref_image_asset_id, avatar_url FROM characters")
+    referenced_ids = {str(row[0]).strip() for row in rows if row[0]}
+    for row in rows:
+        match = _AVATAR_ASSET_URL_RE.fullmatch(str(row[1] or "").strip())
+        if match:
+            referenced_ids.add(match.group(1))
+
+    class _GCReferenceView:
+        async def fetchall(self, _query: str) -> list[tuple[str]]:
+            return [(asset_id,) for asset_id in referenced_ids]
+
+    return await _gc_unreferenced_character_assets(_GCReferenceView(), settings)
 
 
 def _get_image_gen_service(request: Request) -> Any:
@@ -1688,8 +1707,6 @@ async def _bind_character_reference_asset(
     old_avatar_url = existing["avatar_url"]
     if set_as_avatar:
         next_avatar_url = new_ref_url
-    elif old_asset_id and _avatar_points_to_asset(old_avatar_url, old_asset_id):
-        next_avatar_url = None
     else:
         next_avatar_url = old_avatar_url
 

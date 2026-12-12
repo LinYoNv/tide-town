@@ -1430,6 +1430,13 @@ export function WorldWizardDialog({
                             {dryRunResult.summary.theme_key}
                           </span>
                         </div>
+                        {dryRunResult.overwrites_active_world && (
+                          <div role="alert" data-testid="wizard-overwrite-warning" className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-950">
+                            <strong>正在覆盖当前使用中的世界：</strong>{(dryRunResult.removed_room_ids?.length ?? 0) === 0
+                              ? '所有现有房间 ID 均保留，今日日程与角色位置将无损保留。'
+                              : <>保留房间内的日程与角色位置会无损保留；仅已删除的 {dryRunResult.removed_room_ids?.length ?? 0} 个房间关联的 {dryRunResult.affected_schedule_slot_count ?? 0} 条未锁定日程会被清理、{dryRunResult.affected_character_count ?? 0} 位滞留角色将迁回出生点（已锁定日程不受影响）。</>}
+                          </div>
+                        )}
                         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
                           {[
                             { label: '场所', val: dryRunResult.summary.place_count },
@@ -2337,6 +2344,13 @@ export function WorldWizardDialog({
                   </p>
                 </div>
 
+                {dryRunResult?.overwrites_active_world && (
+                  <div role="alert" data-testid="wizard-overwrite-confirmation" className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-950">
+                    <strong>正在覆盖当前使用中的世界：</strong>{(dryRunResult.removed_room_ids?.length ?? 0) === 0
+                      ? '所有现有房间 ID 均保留，今日日程与角色位置将无损保留。'
+                      : <>保留房间内的日程与角色位置会无损保留；仅已删除的 {dryRunResult.removed_room_ids?.length ?? 0} 个房间关联的 {dryRunResult.affected_schedule_slot_count ?? 0} 条未锁定日程会被清理、{dryRunResult.affected_character_count ?? 0} 位滞留角色将迁回出生点（已锁定日程不受影响）。</>}
+                  </div>
+                )}
                 <label className="min-h-[44px] flex items-start gap-3 p-3 rounded-xl bg-white border border-[#E6DDD0] cursor-pointer">
                   <input
                     type="checkbox"

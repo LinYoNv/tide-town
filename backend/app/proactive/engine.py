@@ -33,6 +33,7 @@ from app.proactive.persona_judge import (
 from app.world import schedule_service as _schedule_service
 from app.world.schedule_service import (
     _extract_persona_profile,
+    load_character_core_card_brief,
     format_slot_time_label,
     get_active_slot_for_time,
 )
@@ -2081,7 +2082,11 @@ class ProactiveEngine:
         )
 
         raw_persona = str(char_row["persona_text"] or "")
-        persona_excerpt = _extract_persona_profile(raw_persona, max_chars=400) or raw_persona[:400]
+        persona_excerpt = "\n".join(part for part in (
+            str(char_row["short_bio"] or "").strip()[:200],
+            await load_character_core_card_brief(self.db, opp.character_id, max_chars=300),
+            _extract_persona_profile(raw_persona, max_chars=600),
+        ) if part)[:1000].rstrip()
 
         last_user_at = await self._get_last_user_message_time(opp.character_id, runtime_entry)
         recent_proactive_summaries = await self._load_recent_proactive_summaries(

@@ -182,7 +182,7 @@ async def test_dispatch_town_event_targets_apk_acks_and_does_not_persist(tmp_pat
             "character_id": "char_a",
             "deep_link_path": "/phone/char_a",
             "click_url": "https://town.example.test/phone/char_a",
-            "icon_url": "https://town.example.test/api/characters/char_a/avatar",
+            "icon_url": None,
         }
         assert ntfy.calls == []
         after_records = await db.fetchone("SELECT COUNT(*) AS n FROM proactive_records")
@@ -263,7 +263,7 @@ async def test_dispatch_town_event_falls_back_to_ntfy(
         assert call["click_url"] == (
             "https://town.example.test/schedule?tab=diary&char=char_a"
         )
-        assert call["icon_url"] == "https://town.example.test/api/characters/char_a/avatar"
+        assert call["icon_url"] is None
         if apk_online:
             assert len(apk_socket.sent) == 1
         else:

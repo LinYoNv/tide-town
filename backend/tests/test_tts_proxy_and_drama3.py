@@ -168,15 +168,15 @@ async def test_default_proxy_merge_semantics_and_provider_wiring(tmp_path: Path)
 
     try:
         svc = TTSCacheService(db=db, settings=cfg, secrets=secrets)
-        assert DEFAULT_TTS_CONFIG["proxy_url"] == DEFAULT_TTS_PROXY_URL == "socks5h://127.0.0.1:1080"
+        assert DEFAULT_TTS_CONFIG["proxy_url"] == DEFAULT_TTS_PROXY_URL == ""
 
-        # 1) Fresh DB inherits default socks5h://127.0.0.1:1080
+        # 1) Fresh DB inherits direct-connection default ""
         raw_fresh = await svc.get_raw_config()
         pub_fresh = await svc.get_public_config()
-        assert raw_fresh["proxy_url"] == "socks5h://127.0.0.1:1080"
-        assert pub_fresh["proxy_url"] == "socks5h://127.0.0.1:1080"
+        assert raw_fresh["proxy_url"] == ""
+        assert pub_fresh["proxy_url"] == ""
 
-        # 2) Existing legacy DB row lacking 'proxy_url' automatically inherits default
+        # 2) Existing legacy DB row lacking 'proxy_url' inherits direct-connection default ""
         await db.set_config(
             TTS_CONFIG_KEY,
             {
@@ -191,15 +191,21 @@ async def test_default_proxy_merge_semantics_and_provider_wiring(tmp_path: Path)
             },
         )
         raw_legacy = await svc.get_raw_config()
-        assert raw_legacy["proxy_url"] == "socks5h://127.0.0.1:1080"
+        assert raw_legacy["proxy_url"] == ""
         assert raw_legacy["model_id"] == "drama-3"
 
         provider_default = svc._create_provider(raw_legacy, "fish_audio")
         assert isinstance(provider_default, FishAudioTTSProvider)
-        assert provider_default.proxy_url == "socks5h://127.0.0.1:1080"
+        assert provider_default.proxy_url == ""
         assert provider_default.connect_timeout_seconds == pytest.approx(DEFAULT_CONNECT_TIMEOUT_SECONDS)
 
-        # 3) Explicit empty string overrides default and persists direct connection across reloads
+        # 3) Explicit proxy_url persists across reloads and unrelated updates, and "" clears it cleanly
+        pub_proxy = await svc.update_config({"proxy_url": "socks5h://127.0.0.1:1080"})
+        assert pub_proxy["proxy_url"] == "socks5h://127.0.0.1:1080"
+        pub_after_speed = await svc.update_config({"speed": 1.15})
+        assert pub_after_speed["speed"] == pytest.approx(1.15)
+        assert pub_after_speed["proxy_url"] == "socks5h://127.0.0.1:1080"
+
         pub_direct = await svc.update_config({"proxy_url": ""})
         assert pub_direct["proxy_url"] == ""
         raw_direct = await svc.get_raw_config()
@@ -207,11 +213,6 @@ async def test_default_proxy_merge_semantics_and_provider_wiring(tmp_path: Path)
         provider_direct = svc._create_provider(raw_direct, "fish_audio")
         assert isinstance(provider_direct, FishAudioTTSProvider)
         assert provider_direct.proxy_url == ""
-
-        # 4) Updating unrelated field does NOT revert explicit empty proxy_url back to default
-        pub_after_speed = await svc.update_config({"speed": 1.15})
-        assert pub_after_speed["speed"] == pytest.approx(1.15)
-        assert pub_after_speed["proxy_url"] == ""
     finally:
         await db.close()
 
@@ -359,10 +360,10 @@ def test_tts_config_api_proxy_url_validation_and_persistence(tmp_path: Path) -> 
     with TestClient(app) as client:
         headers = _login(client)
 
-        # Initial GET exposes default proxy_url
+        # Initial GET exposes direct-connection default proxy_url ""
         r0 = client.get("/api/tts/config", headers=headers)
         assert r0.status_code == 200
-        assert r0.json()["proxy_url"] == "socks5h://127.0.0.1:1080"
+        assert r0.json()["proxy_url"] == ""
 
         # Invalid protocol -> 400 with Chinese explanation
         r_bad_scheme = client.put("/api/tts/config", headers=headers, json={"proxy_url": "ftp://bad"})

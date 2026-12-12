@@ -1586,6 +1586,10 @@ function normalizeUserPersona(raw: unknown): UserPersona {
   };
 }
 
+declare module './types' {
+  interface SystemConfig { worldbook_max_chars?: number }
+}
+
 function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfig {
   const cfg = (raw.config ?? raw) as Record<string, unknown>;
   const multiCharReplyMode: MultiCharReplyMode =
@@ -1608,6 +1612,7 @@ function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfig {
     user_room_id: typeof cfg.user_room_id === 'string' ? cfg.user_room_id : null,
     history_max_turns: Number(cfg.history_max_turns ?? 20),
     history_max_chars: Number(cfg.history_max_chars ?? 12000),
+    worldbook_max_chars: Number(cfg.worldbook_max_chars ?? 2500),
     vision_recent_turns: Number(cfg.vision_recent_turns ?? 3),
     phone_debounce_enabled: Boolean(cfg.phone_debounce_enabled ?? true),
     phone_debounce_ms: Number(cfg.phone_debounce_ms ?? 2000),

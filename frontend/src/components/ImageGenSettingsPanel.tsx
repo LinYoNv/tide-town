@@ -20,7 +20,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import {
-  DEFAULT_IMAGE_GEN_CONFIG,
+  DEFAULT_IMAGE_GEN_CONFIG as API_DEFAULT_IMAGE_GEN_CONFIG,
   DEFAULT_IMAGE_GEN_PROXY_URL,
   DEFAULT_NEGATIVE_PROMPT,
   FALLBACK_DEFAULT_ARTIST_SLOTS,
@@ -34,6 +34,12 @@ import {
 } from '../lib/imageGenApi';
 import type { Character } from '../lib/types';
 import { useAppStore } from '../stores/appStore';
+
+const DEFAULT_IMAGE_GEN_CONFIG: ImageGenConfig = {
+  ...API_DEFAULT_IMAGE_GEN_CONFIG,
+  nai_native: { ...API_DEFAULT_IMAGE_GEN_CONFIG.nai_native, proxy_url: '' },
+  gpt_image: { ...API_DEFAULT_IMAGE_GEN_CONFIG.gpt_image, proxy_url: '' },
+};
 
 const MAX_ARTIST_SLOTS = 30;
 
@@ -174,6 +180,7 @@ function ProxyInput({ value, onChange }: { value: string; onChange: (v: string) 
     <div className="min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
         <label className="text-xs font-medium text-[#5A4F47]">代理地址 (proxy_url)</label>
+        <p className="text-[11px] text-[#8C7F74]">默认留空直连；仅当服务器无法直连海外接口时按需填写本地代理。</p>
         <div className="flex flex-wrap gap-1">
           <button
             type="button"

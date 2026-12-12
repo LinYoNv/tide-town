@@ -2519,6 +2519,46 @@ class WorldService:
             "asset_count": total_assets,
         }
 
+        overwrites_active_world = bool(
+            is_overwrite and target_world_id and await get_active_world_id(self.db) == target_world_id
+        )
+        impact: dict[str, Any] = {
+            "overwrites_active_world": overwrites_active_world,
+            "removed_room_ids": [],
+            "affected_schedule_slot_count": 0,
+            "affected_character_count": 0,
+            "user_will_relocate": False,
+        }
+        if overwrites_active_world and not errors:
+            old_rooms = await self.db.fetchall(
+                "SELECT r.id FROM rooms r JOIN town_places tp ON tp.id = r.place_id WHERE tp.world_id = ?",
+                (target_world_id,),
+            )
+            old_room_ids = {str(row["id"]) for row in old_rooms}
+            new_room_ids = {str(room["id"]) for place in parsed_places for room in place["rooms"]}
+            removed_room_ids = sorted(old_room_ids - new_room_ids)
+            impact["removed_room_ids"] = removed_room_ids
+            if removed_room_ids:
+                timezone_name = str(await self.db.get_config("system_timezone", self.settings.system_timezone) or self.settings.system_timezone)
+                try:
+                    local_tz = ZoneInfo(timezone_name)
+                except ZoneInfoNotFoundError:
+                    local_tz = ZoneInfo("Asia/Shanghai")
+                today_str = datetime.now(timezone.utc).astimezone(local_tz).strftime("%Y-%m-%d")
+                placeholders = ", ".join("?" for _ in removed_room_ids)
+                slots = await self.db.fetchone(
+                    f"SELECT COUNT(*) AS cnt FROM schedule_slots WHERE local_date >= ? AND locked_by_user = 0 AND room_id IN ({placeholders})",
+                    (today_str, *removed_room_ids),
+                )
+                impact["affected_schedule_slot_count"] = int(slots["cnt"] if slots else 0)
+                chars = await self.db.fetchone(
+                    f"SELECT COUNT(DISTINCT character_id) AS cnt FROM character_states WHERE room_id IN ({placeholders})",
+                    tuple(removed_room_ids),
+                )
+                impact["affected_character_count"] = int(chars["cnt"] if chars else 0)
+                user_room = await self.db.get_config("user_room_id")
+                impact["user_will_relocate"] = user_room in set(removed_room_ids)
+
         if dry_run:
             return {
                 "valid": len(errors) == 0,
@@ -2527,6 +2567,7 @@ class WorldService:
                 "warnings": warnings,
                 "summary": summary,
                 "id_remaps": id_remaps,
+                **impact,
             }
 
         if errors:
@@ -2609,9 +2650,38 @@ class WorldService:
 
             # 2. Single atomic SQLite transaction
             async with self.db.write_transaction() as conn:
+                active_overwrite_snapshot: dict[str, Any] | None = None
                 if is_overwrite and existing_world_row is not None:
+                    overwrote_active_world = await get_active_world_id(conn) == target_world_id
+                    if overwrote_active_world:
+                        async with conn.execute("SELECT value_json FROM system_config WHERE key = ?", ("user_room_id",)) as cur:
+                            user_config = await cur.fetchone()
+                        try:
+                            previous_user_room = json.loads(user_config["value_json"]) if user_config else None
+                        except (TypeError, ValueError):
+                            previous_user_room = None
+                        async with conn.execute(
+                            "SELECT r.id FROM rooms r JOIN town_places tp ON tp.id = r.place_id WHERE tp.world_id = ?",
+                            (target_world_id,),
+                        ) as cur:
+                            previous_room_ids = {str(row["id"]) for row in await cur.fetchall()}
+                        async with conn.execute(
+                            """SELECT c.id AS character_id, cs.room_id AS state_room_id, cs.sleep_state,
+                                      c.default_routine_json, p.room_id AS profile_room_id,
+                                      p.bedroom_room_id, p.favorite_rooms_json
+                               FROM characters c LEFT JOIN character_states cs ON cs.character_id = c.id
+                               LEFT JOIN character_world_profiles p ON p.character_id = c.id AND p.world_id = ?""",
+                            (target_world_id,),
+                        ) as cur:
+                            character_snapshots = [dict(row) for row in await cur.fetchall()]
+                        active_overwrite_snapshot = {
+                            "user_room_id": previous_user_room,
+                            "room_ids": previous_room_ids,
+                            "characters": character_snapshots,
+                        }
                     await conn.execute("DELETE FROM worldbook_entries WHERE scope_world_id = ?", (target_world_id,))
-                    await conn.execute("DELETE FROM town_places WHERE world_id = ?", (target_world_id,))
+                    if not overwrote_active_world:
+                        await conn.execute("DELETE FROM town_places WHERE world_id = ?", (target_world_id,))
                     await conn.execute(
                         """
                         UPDATE worlds
@@ -2680,6 +2750,12 @@ class WorldService:
                           id, world_id, name, description, category, map_x, map_y,
                           cover_image_url, cover_prompt, icon, sort_order, enabled, created_at, floors_json
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET world_id = excluded.world_id,
+                          name = excluded.name, description = excluded.description,
+                          category = excluded.category, map_x = excluded.map_x, map_y = excluded.map_y,
+                          cover_image_url = excluded.cover_image_url, cover_prompt = excluded.cover_prompt,
+                          icon = excluded.icon, sort_order = excluded.sort_order, enabled = excluded.enabled,
+                          floors_json = excluded.floors_json
                         """,
                         (
                             place["id"],
@@ -2705,6 +2781,14 @@ class WorldService:
                               id, place_id, name, description, room_x, room_y, bg_image_url, icon,
                               sort_order, enabled, created_at, floor_id, room_role, auto_schedule_excluded, bg_prompt
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(id) DO UPDATE SET place_id = excluded.place_id,
+                              name = excluded.name, description = excluded.description,
+                              room_x = excluded.room_x, room_y = excluded.room_y,
+                              bg_image_url = excluded.bg_image_url, icon = excluded.icon,
+                              sort_order = excluded.sort_order, enabled = excluded.enabled,
+                              floor_id = excluded.floor_id, room_role = excluded.room_role,
+                              auto_schedule_excluded = excluded.auto_schedule_excluded,
+                              bg_prompt = excluded.bg_prompt
                             """,
                             (
                                 rm["id"],
@@ -2724,6 +2808,80 @@ class WorldService:
                                 rm["bg_prompt"],
                             ),
                         )
+
+                if overwrote_active_world and active_overwrite_snapshot is not None:
+                    new_room_ids = {str(room["id"]) for place in parsed_places for room in place["rooms"]}
+                    removed_room_ids = active_overwrite_snapshot["room_ids"] - new_room_ids
+                    if removed_room_ids:
+                        removed_list = sorted(removed_room_ids)
+                        placeholders = ", ".join("?" for _ in removed_list)
+                        timezone_name = str(await self.db.get_config("system_timezone", self.settings.system_timezone) or self.settings.system_timezone)
+                        try:
+                            local_tz = ZoneInfo(timezone_name)
+                        except ZoneInfoNotFoundError:
+                            local_tz = ZoneInfo("Asia/Shanghai")
+                        today_str = datetime.now(timezone.utc).astimezone(local_tz).strftime("%Y-%m-%d")
+                        await conn.execute(
+                            f"DELETE FROM schedule_slots WHERE local_date >= ? AND locked_by_user = 0 AND room_id IN ({placeholders})",
+                            (today_str, *removed_list),
+                        )
+                        await conn.execute(
+                            f"DELETE FROM rooms WHERE id IN ({placeholders}) AND place_id IN (SELECT id FROM town_places WHERE world_id = ?)",
+                            (*removed_list, target_world_id),
+                        )
+                    new_place_ids = sorted({str(place["id"]) for place in parsed_places})
+                    if new_place_ids:
+                        placeholders = ", ".join("?" for _ in new_place_ids)
+                        await conn.execute(
+                            f"DELETE FROM town_places WHERE world_id = ? AND id NOT IN ({placeholders})",
+                            (target_world_id, *new_place_ids),
+                        )
+
+                    spawn_room_id = final_spawn_room_id
+                    user_room = active_overwrite_snapshot["user_room_id"]
+                    next_user_room = user_room if isinstance(user_room, str) and user_room in new_room_ids else spawn_room_id
+                    for key, value in (("town_world_prompt", world_prompt), ("town_map_config", map_cfg), ("user_room_id", next_user_room)):
+                        await conn.execute(
+                            """INSERT INTO system_config (key, value_json, updated_at) VALUES (?, ?, ?)
+                               ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at""",
+                            (key, json.dumps(value, ensure_ascii=False), now),
+                        )
+
+                    bedrooms = [str(room["id"]) for place in parsed_places if place["enabled"]
+                                for room in place["rooms"] if room["enabled"] and room["room_role"] == "char_bedroom"]
+                    snapshots = active_overwrite_snapshot["characters"]
+                    claimed = {str(row["bedroom_room_id"]) for row in snapshots
+                               if isinstance(row["bedroom_room_id"], str) and row["bedroom_room_id"] in new_room_ids}
+                    for snap in snapshots:
+                        cid = str(snap["character_id"])
+                        routine = _safe_json_loads(snap["default_routine_json"], {})
+                        old_bed = snap["bedroom_room_id"] or routine.get("bedroom_room_id")
+                        if isinstance(old_bed, str) and old_bed in new_room_ids:
+                            bedroom = old_bed
+                        else:
+                            bedroom = next((rid for rid in bedrooms if rid not in claimed), None)
+                            if bedroom:
+                                claimed.add(bedroom)
+                        old_favs = _safe_json_loads(snap["favorite_rooms_json"], routine.get("favorite_rooms", []))
+                        favorites = list(dict.fromkeys(rid for rid in old_favs if isinstance(rid, str) and rid in new_room_ids)) if isinstance(old_favs, list) else []
+                        state_room = snap["state_room_id"]
+                        if state_room not in new_room_ids:
+                            state_room = bedroom if snap["sleep_state"] == "asleep" and bedroom else spawn_room_id
+                        profile_room = snap["profile_room_id"]
+                        if profile_room not in new_room_ids:
+                            profile_room = bedroom if snap["sleep_state"] == "asleep" and bedroom else spawn_room_id
+                        await conn.execute("UPDATE character_states SET room_id = ?, updated_at = ? WHERE character_id = ?", (state_room, now, cid))
+                        await conn.execute(
+                            """INSERT INTO character_world_profiles
+                               (character_id, world_id, room_id, bedroom_room_id, favorite_rooms_json, updated_at)
+                               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(character_id, world_id) DO UPDATE SET
+                               room_id=excluded.room_id, bedroom_room_id=excluded.bedroom_room_id,
+                               favorite_rooms_json=excluded.favorite_rooms_json, updated_at=excluded.updated_at""",
+                            (cid, target_world_id, profile_room, bedroom, json.dumps(favorites, ensure_ascii=False), now),
+                        )
+                        routine["bedroom_room_id"] = bedroom
+                        routine["favorite_rooms"] = favorites
+                        await conn.execute("UPDATE characters SET default_routine_json = ?, updated_at = ? WHERE id = ?", (json.dumps(routine, ensure_ascii=False), now, cid))
 
                 for wb in parsed_wbs:
                     await conn.execute(
@@ -2755,22 +2913,6 @@ class WorldService:
                         ),
                     )
 
-                # If overwriting the currently active world, keep system_config consistent
-                if is_overwrite and await get_active_world_id(conn) == target_world_id:
-                    overwrote_active_world = True
-                    for cfg_key, cfg_val in (
-                        ("town_world_prompt", world_prompt),
-                        ("town_map_config", map_cfg),
-                        ("user_room_id", final_spawn_room_id),
-                    ):
-                        await conn.execute(
-                            """
-                            INSERT INTO system_config (key, value_json, updated_at)
-                            VALUES (?, ?, ?)
-                            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-                            """,
-                            (cfg_key, json.dumps(cfg_val, ensure_ascii=False), now),
-                        )
 
             # 3. Swap staged assets into final per-world directory
             has_staged_files = any(staging_dir.iterdir())
@@ -2792,7 +2934,32 @@ class WorldService:
             raise
 
         if overwrote_active_world:
-            await self.activate_world(target_world_id, force_rebalance=True)
+            removed_room_ids = set(impact["removed_room_ids"])
+            transit = self.transit_service
+            get_transits = getattr(transit, "get_all_transits", None)
+            cancel_walk = getattr(transit, "cancel_walk", None)
+            affected_character_ids = {
+                str(row["character_id"])
+                for row in active_overwrite_snapshot["characters"]
+                if row["state_room_id"] in removed_room_ids or row["profile_room_id"] in removed_room_ids
+            }
+            if callable(get_transits) and callable(cancel_walk):
+                active_transits = get_transits()
+                if isinstance(active_transits, dict):
+                    for cid, walk in active_transits.items():
+                        if cid in affected_character_ids or walk.get("from_room_id") in removed_room_ids or walk.get("to_room_id") in removed_room_ids:
+                            result = cancel_walk(cid)
+                            if inspect.isawaitable(result):
+                                await result
+            world = await self.get_world(target_world_id, include_places=True)
+            world_summary = {key: world[key] for key in (
+                "id", "name", "badge_char", "subtitle", "theme_key", "genre_style", "visual_style_prompt",
+                "home_place_id", "default_spawn_room_id", "user_bedroom_room_id", "is_builtin")}
+            await self._broadcast("world.switched", {
+                "previous_world_id": target_world_id, "world_id": target_world_id, "world": world_summary,
+                "user_room_id": await self.db.get_config("user_room_id"), "map_config": world["map_config"],
+            })
+            await self._broadcast("map.updated", {"action": "world_overwritten", "world_id": target_world_id})
         elif activate:
             await self.activate_world(target_world_id)
 
@@ -2811,6 +2978,7 @@ class WorldService:
             "warnings": warnings,
             "summary": summary,
             "id_remaps": id_remaps,
+            **impact,
         }
 
     async def export_world_pack(
@@ -3019,6 +3187,11 @@ class WorldService:
                     "asset_count": 0,
                 },
                 "id_remaps": id_remaps,
+                "overwrites_active_world": False,
+                "removed_room_ids": [],
+                "affected_schedule_slot_count": 0,
+                "affected_character_count": 0,
+                "user_will_relocate": False,
             }
         raise AppError(
             "ERR_WORLD_PACK_INVALID",

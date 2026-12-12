@@ -654,8 +654,8 @@ def test_encrypted_config_multi_backend_isolation_clear_and_validation(tmp_path:
         assert cfg0["request_timeout"] == 180
         assert cfg0["sta1n"]["size_tier"] == "竖图"
         assert cfg0["sta1n"]["bypass_system_proxy"] is True
-        assert cfg0["nai_native"]["proxy_url"] == "socks5h://127.0.0.1:1080"
-        assert cfg0["gpt_image"]["proxy_url"] == "socks5h://127.0.0.1:1080"
+        assert cfg0["nai_native"]["proxy_url"] == ""
+        assert cfg0["gpt_image"]["proxy_url"] == ""
         assert len(cfg0["presets"]["artists"]) == len(DEFAULT_ARTIST_PRESETS) == 6
         assert cfg0["cache_files"] == 0 and cfg0["cache_bytes"] == 0
 

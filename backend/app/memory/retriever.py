@@ -35,7 +35,7 @@ import numpy as np
 from app.config import Settings
 from app.db.crypto import redact_headers
 from app.db.database import Database, utc_now_iso
-from app.llm.client import resolve_provider_key
+from app.llm.client import normalize_gemini_base_url, resolve_provider_key
 from app.llm.wire_inspector import redact_url_secrets
 from app.memory.classifier import build_fts_query, tokenize_zh
 from app.memory.lifecycle import (
@@ -911,7 +911,13 @@ class EmbeddingClient:
         headers = self._build_auth_headers(provider)
         if provider["protocol"] == "gemini_native":
             clean_model = model_id[len("models/") :] if model_id.startswith("models/") else model_id
-            url = _join_endpoint_url(provider["base_url"], f"/models/{clean_model}:batchEmbedContents")
+            gemini_base = normalize_gemini_base_url(provider["base_url"])
+            models_base = (
+                gemini_base
+                if urlsplit(gemini_base).path.rstrip("/").endswith("/models")
+                else _join_endpoint_url(gemini_base, "/models")
+            )
+            url = _join_endpoint_url(models_base, f"/{clean_model}:batchEmbedContents")
             body: dict[str, Any] = {
                 "requests": [
                     {"model": f"models/{clean_model}", "content": {"parts": [{"text": t}]}}
@@ -2253,7 +2259,7 @@ class MemoryRetriever:
                     if sim > 0.12 and mid in cand_rows:
                         vec_scores[mid] = max(0.0, min(1.0, float(sim)))
 
-            # Optional 1.5s cheap query rewrite when strong_recall_cue & weak first-pass hits
+            # Optional rewrite bounded by timeout_s=2.8 / wait_for(3.0) when strong_recall_cue & weak first-pass hits
             if (
                 decision.route_layer == "standard_recall"
                 and decision.strong_recall_cue

@@ -69,7 +69,7 @@ from app.tts.fish_audio import normalize_proxy_url, redact_proxy_url
 logger = logging.getLogger(__name__)
 
 IMAGE_GEN_CONFIG_KEY = "image_gen_config"
-DEFAULT_IMAGE_GEN_PROXY_URL = "socks5h://127.0.0.1:1080"
+DEFAULT_IMAGE_GEN_PROXY_URL = ""
 
 CACHE_MAX_MB_MIN = 64
 CACHE_MAX_MB_MAX = 4096

@@ -2418,18 +2418,31 @@ def _format_seasons_zh(seasons: list[str]) -> str:
 async def build_compact_wardrobe_catalog(
     db: Database,
     character_id: str,
-    limit: int = 12,
+    limit: int = 24,
 ) -> str:
     char_id = _validate_character_id(character_id)
     safe_limit = max(1, min(int(limit), 50))
+    state_row = await db.fetchone(
+        "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+        (char_id,),
+    )
+    current_outfit = parse_current_outfit_json(state_row["current_outfit_json"]) if state_row else None
+    current_item_id = str((current_outfit or {}).get("wardrobe_item_id") or "")
     rows = await db.fetchall(
         """
         SELECT * FROM wardrobe_items
         WHERE character_id = ? AND archived = 0
-        ORDER BY is_favorite DESC, wear_count DESC, updated_at DESC, created_at DESC
+        ORDER BY
+            CASE WHEN id = ? THEN 0 ELSE 1 END ASC,
+            is_favorite DESC,
+            (last_worn_date IS NOT NULL) ASC,
+            last_worn_date ASC,
+            wear_count ASC,
+            created_at DESC,
+            id ASC
         LIMIT ?
         """,
-        (char_id, safe_limit),
+        (char_id, current_item_id, safe_limit),
     )
     if not rows:
         return ""
@@ -2452,7 +2465,7 @@ async def build_planner_wardrobe_brief(
     db: Database,
     character_id: str,
     local_date: str | None = None,
-    limit: int = 16,
+    limit: int = 32,
 ) -> tuple[str, list[dict[str, Any]]]:
     char_id = _validate_character_id(character_id)
     resolved_date = await _resolve_local_date(db, local_date)
@@ -2463,7 +2476,12 @@ async def build_planner_wardrobe_brief(
         """
         SELECT * FROM wardrobe_items
         WHERE character_id = ? AND archived = 0 AND category != 'accessory'
-        ORDER BY is_favorite DESC, updated_at DESC, created_at DESC
+        ORDER BY is_favorite DESC,
+                 (last_worn_date IS NOT NULL) ASC,
+                 last_worn_date ASC,
+                 wear_count ASC,
+                 created_at DESC,
+                 id ASC
         LIMIT ?
         """,
         (char_id, safe_limit),

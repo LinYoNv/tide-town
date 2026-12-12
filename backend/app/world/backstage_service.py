@@ -41,6 +41,7 @@ from app.memory.lifecycle import consolidate_old_memories
 from app.world.schedule_service import (
     _extract_json_object,
     _extract_persona_profile,
+    load_character_core_card_brief,
     _resolve_local_dt,
     format_slot_time_label,
     load_active_world_meta,
@@ -52,7 +53,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_BACKSTAGE_IDLE_MINUTES: int = 45
 DEFAULT_BACKSTAGE_DAILY_LIMIT: int = 3
 DEFAULT_BACKSTAGE_ROOM_COOLDOWN_MINUTES: int = 60
-BACKSTAGE_PERSONA_SUMMARY_MAX_CHARS: int = 400
+BACKSTAGE_PERSONA_SUMMARY_MAX_CHARS: int = 900
 MAX_BACKSTAGE_PARTICIPANTS: int = 3
 DIARY_SIMILARITY_THRESHOLD: float = 0.48
 DIARY_PLANNED_LINES_LIMIT: int = 32
@@ -979,12 +980,23 @@ class BackstageService:
             room_id = str(st["room_id"]).strip() if (st is not None and st["room_id"]) else ""
             sleep_state = str(st["sleep_state"] or "awake") if st is not None else "awake"
             activity_text = str(st["activity_text"] or "待在房间里") if st is not None else "待在房间里"
+            short_bio = str(row["short_bio"] or "").strip()
+            core_brief = await load_character_core_card_brief(self.db, cid, max_chars=300)
+            profile = _extract_backstage_persona_summary(
+                str(row["persona_text"] or ""), max_chars=600,
+            )
+            persona_summary = "\n".join(
+                part for part in (short_bio, core_brief, profile) if part
+            )
+            persona_summary = re.sub(r"[ \t]+", " ", persona_summary)
+            persona_summary = re.sub(r"\n{2,}", "\n", persona_summary).strip()
+            persona_summary = persona_summary[:BACKSTAGE_PERSONA_SUMMARY_MAX_CHARS].rstrip()
             entry = {
                 "id": cid,
                 "name": str(row["name"]),
-                "short_bio": str(row["short_bio"] or ""),
+                "short_bio": short_bio,
                 "persona_text": str(row["persona_text"] or ""),
-                "persona_summary": _extract_backstage_persona_summary(str(row["persona_text"] or "")),
+                "persona_summary": persona_summary,
                 "sort_index": idx,
                 "room_id": room_id,
                 "sleep_state": sleep_state,

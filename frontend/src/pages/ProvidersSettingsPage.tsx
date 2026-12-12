@@ -217,6 +217,7 @@ function normalizeRouteForDirtyCheck(route: ModelRoute | undefined): string {
     route.fallback_provider_id?.trim() || null,
     route.fallback_provider_key_id?.trim() || null,
     route.fallback_model_id?.trim() || null,
+    route.params ?? {},
   ]);
 }
 
@@ -345,7 +346,7 @@ const UTILITY_SUBTASKS: Array<{
     isTextUtility: true,
   },
   { purpose: 'schedule_planner', label: '日程规划师', desc: 'M2 每日 24 小时作息生成', isTextUtility: true },
-  { purpose: 'schedule_revisor', label: '日程动态改写', desc: 'M2 根据聊天约定实时修改日程', isTextUtility: true },
+  { purpose: 'schedule_revisor', label: '日程动态改写', desc: 'M2 根据聊天约定实时修改日程；同时负责衣柜/赠衣识图，建议配置支持视觉图片输入的模型（不支持时自动回退主力对话模型）', isTextUtility: true },
   { purpose: 'memory_summarizer', label: '长期记忆提炼', desc: 'M3 对话摘要与五层记忆归档', isTextUtility: true },
   { purpose: 'persona_judge', label: '人设一致性审核', desc: '辅助检查人设偏移与记忆纠偏', isTextUtility: true },
   { purpose: 'backstage', label: '幕后小剧场', desc: 'M2 角色离线日常互动与日记', isTextUtility: true },
@@ -1393,6 +1394,8 @@ export function ProvidersSettingsPage() {
   const [filterEnglishCot, setFilterEnglishCot] = useState(true);
   const [phoneDebounceEnabled, setPhoneDebounceEnabled] = useState(true);
   const [phoneDebounceMs, setPhoneDebounceMs] = useState(2000);
+  const [historyMaxChars, setHistoryMaxChars] = useState(12000);
+  const [worldbookMaxChars, setWorldbookMaxChars] = useState(2500);
   const [sleepGateEnabled, setSleepGateEnabled] = useState(false);
   const [multiCharReplyMode, setMultiCharReplyMode] = useState<MultiCharReplyMode>('serial');
   const [airMaxBotChain, setAirMaxBotChain] = useState<number>(2);
@@ -1424,6 +1427,8 @@ export function ProvidersSettingsPage() {
     setFilterEnglishCot(Boolean(systemConfig.aether_filter_english_cot));
     setPhoneDebounceEnabled(Boolean(systemConfig.phone_debounce_enabled));
     setPhoneDebounceMs(Number(systemConfig.phone_debounce_ms ?? 2000));
+    setHistoryMaxChars(Number(systemConfig.history_max_chars ?? 12000));
+    setWorldbookMaxChars(Number(systemConfig.worldbook_max_chars ?? 2500));
     setSleepGateEnabled(Boolean(systemConfig.sleep_gate_enabled));
     setMultiCharReplyMode(
       systemConfig.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial',
@@ -1715,6 +1720,8 @@ export function ProvidersSettingsPage() {
         aether_filter_english_cot: filterEnglishCot,
         phone_debounce_enabled: phoneDebounceEnabled,
         phone_debounce_ms: Math.max(200, Math.min(10000, Number(phoneDebounceMs) || 2000)),
+        history_max_chars: Math.max(500, Math.min(100000, Number(historyMaxChars) || 12000)),
+        worldbook_max_chars: Math.max(500, Math.min(100000, Number(worldbookMaxChars) || 2500)),
         sleep_gate_enabled: sleepGateEnabled,
         multi_char_reply_mode: multiCharReplyMode,
         air_max_bot_chain: airMaxBotChain,
@@ -1820,6 +1827,7 @@ export function ProvidersSettingsPage() {
     ) : null;
 
     return (
+      <>
       <div className={`grid grid-cols-1 ${stacked ? 'gap-3' : 'sm:grid-cols-2 gap-2.5'}`}>
         <div className="min-w-0">
           <label
@@ -1936,6 +1944,13 @@ export function ProvidersSettingsPage() {
           )}
         </div>
       </div>
+      {target === 'primary' && selectedProv?.protocol === 'gemini_native' && (
+        <label className="flex items-start gap-2 rounded-xl border border-[#E8E0D5] bg-[#FAF7F2] px-3 py-2 text-xs text-[#4E443D]">
+          <input type="checkbox" data-testid={`route-gemini-safety-${purpose}`} checked={route.params?.gemini_disable_safety === true} onChange={(e) => setRoutesMap((prev) => ({ ...prev, [purpose]: { ...prev[purpose], params: { ...(prev[purpose]?.params ?? {}), gemini_disable_safety: e.target.checked } } }))} className="mt-0.5 h-4 w-4 shrink-0 accent-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]" />
+          <span>放宽 Gemini 默认安全拦截（注入 BLOCK_NONE）</span>
+        </label>
+      )}
+      </>
     );
   };
 
@@ -2180,9 +2195,10 @@ export function ProvidersSettingsPage() {
                       required
                       value={providerForm.base_url}
                       onChange={(e) => setProviderForm((f) => ({ ...f, base_url: e.target.value }))}
-                      placeholder="https://api.example.com/v1"
+                      placeholder={providerForm.protocol === 'gemini_native' ? 'https://generativelanguage.googleapis.com/v1beta' : 'https://api.example.com/v1'}
                       className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#E8E0D5] text-sm font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                     />
+                    {providerForm.protocol === 'gemini_native' && <p className="mt-1 text-[11px] leading-relaxed text-[#6E6259]">可填根地址或带 /v1beta，后端会自动补齐 /v1beta</p>}
                   </div>
 
                   {providerForm.editingId &&
@@ -3000,6 +3016,7 @@ export function ProvidersSettingsPage() {
                         </button>
                       </div>
 
+                      <p className="text-[11px] leading-relaxed text-[#6E6259]">兼作记忆召回查询改写（限时 ≤3 秒，超时自动回退原查询词），建议配置低延迟快速模型。</p>
                       {renderRouteSelectors('utility_default')}
 
                       {/* Utility Default Optional Fallback Slot (Compact) */}
@@ -3388,6 +3405,17 @@ export function ProvidersSettingsPage() {
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <label className="block min-w-0 p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] text-xs space-y-2">
+                  <span className="font-semibold text-[#2C2520]">全局历史字数上限（history_max_chars）</span>
+                  <input type="number" min={500} max={100000} step={500} value={historyMaxChars} onChange={(e) => setHistoryMaxChars(Number(e.target.value) || 0)} className="w-full min-w-0 rounded-lg border border-[#E8E0D5] bg-white px-3 py-2 font-mono focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]" />
+                  <span className="block text-[11px] leading-relaxed text-[#6E6259]">若在「提示词调试 → history 栏位」设置了大于 0 的 max_chars，将以栏位上限优先；将栏位留空则沿用此处全局上限。</span>
+                </label>
+                <label className="block min-w-0 p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] text-xs space-y-2">
+                  <span className="font-semibold text-[#2C2520]">世界书最大注入字数（worldbook_max_chars）</span>
+                  <input data-testid="input-worldbook-max-chars" type="number" min={500} max={100000} step={500} value={worldbookMaxChars} onChange={(e) => setWorldbookMaxChars(Number(e.target.value) || 0)} className="w-full min-w-0 rounded-lg border border-[#E8E0D5] bg-white px-3 py-2 font-mono focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]" />
+                  <span className="block text-[11px] text-[#6E6259]">范围 500–100000，默认 2500 字。</span>
+                </label>
+
                 <label className="flex items-start gap-3 p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] cursor-pointer">
                   <input
                     type="checkbox"

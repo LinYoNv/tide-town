@@ -1558,7 +1558,7 @@ async def process_chat_outfit_turn(
         cur_outfit = await get_current_outfit(db, cid)
         current_outfit_map[cid] = cur_outfit
         cur_line = format_outfit_one_line(cur_outfit) if cur_outfit else "暂无记录"
-        catalog = await build_compact_wardrobe_catalog(db, cid, limit=12)
+        catalog = await build_compact_wardrobe_catalog(db, cid, limit=24)
         char_context_blocks.append(
             f"【角色 {cname} (character_id={cid})】\n"
             f"- 当前穿着：{cur_line}\n"

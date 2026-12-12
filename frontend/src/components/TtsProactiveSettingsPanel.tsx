@@ -1274,7 +1274,7 @@ export function TtsProactiveSettingsPanel() {
                       htmlFor="tts-proxy-url-input"
                       className="text-xs font-medium text-[#2C2520]"
                     >
-                      代理地址（可选，仅作用于 Fish Audio）
+                      代理地址（默认留空直连；服务器无法直连海外接口时按需填写本地代理，仅作用于 Fish Audio）
                     </label>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
@@ -1315,7 +1315,7 @@ export function TtsProactiveSettingsPanel() {
                     className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                   />
                   <p className="text-[11px] text-[#8C7F74] leading-relaxed">
-                    仅对 Fish Audio 生效，不影响模型对话与消息推送；socks5h:// 走远端 DNS 解析，避免国内 DNS 污染。
+                    默认留空直连；仅当服务器无法直连海外接口时按需填写本地代理。仅对 Fish Audio 生效，不影响模型对话与消息推送。
                   </p>
                 </div>
 

@@ -1987,14 +1987,14 @@ class WardrobeService:
     def needs_wardrobe_prompt_context(user_text: str) -> bool:
         return needs_wardrobe_prompt_context(user_text)
 
-    async def build_compact_wardrobe_catalog(self, character_id: str, limit: int = 12) -> str:
+    async def build_compact_wardrobe_catalog(self, character_id: str, limit: int = 24) -> str:
         return await build_compact_wardrobe_catalog(self.db, character_id, limit=limit)
 
     async def build_planner_wardrobe_brief(
         self,
         character_id: str,
         local_date: str | None = None,
-        limit: int = 16,
+        limit: int = 32,
     ) -> tuple[str, list[dict[str, Any]]]:
         resolved_date = await self._resolve_local_date(local_date)
         return await build_planner_wardrobe_brief(self.db, character_id, resolved_date, limit=limit)

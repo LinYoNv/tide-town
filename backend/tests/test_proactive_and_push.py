@@ -1049,7 +1049,7 @@ async def test_push_dispatcher_phase1_ntfy_headers_and_record(tmp_path: Path) ->
         assert req.headers["Authorization"] == "Bearer tk_ntfy_secret_1234"
         assert _decode_rfc2047(req.headers["Title"]) == "小雪"
         assert req.headers["Click"] == "https://town.example.com/phone/char_a"
-        assert req.headers["Icon"] == "https://town.example.com/api/characters/char_a/avatar"
+        assert "Icon" not in req.headers
         assert req.content.decode("utf-8") == "下午茶时间到啦～"
 
         rec = await env["db"].fetchone("SELECT * FROM proactive_records WHERE id = ?", (res.record_id,))
