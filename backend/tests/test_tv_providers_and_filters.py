@@ -28,6 +28,7 @@ from app.tv.providers import (
     detect_source_kind,
     extract_router_data_json,
     get_wbi_mixin_key,
+    normalize_or_extract_source_url,
     sign_wbi_params,
 )
 from app.tv.safety import (
@@ -1239,4 +1240,225 @@ async def test_bilibili_code_minus_352_invalidates_wbi_and_douyin_slidesinfo_and
     with pytest.raises(AppError) as exc_info:
         await dy_evil.resolve_url("https://v.douyin.com/evil/")
     assert exc_info.value.code == ERR_TV_SSRF_BLOCKED
+
+
+def test_normalize_or_extract_source_url_tolerance_and_security() -> None:
+    # 1. Schemeless Bilibili / Douyin URLs -> auto-prefixed with https://
+    schemeless_cases = [
+        (
+            "bilibili.com/video/BV1SXWf65EVj/?trackid=web_other",
+            "https://bilibili.com/video/BV1SXWf65EVj/?trackid=web_other",
+            "bilibili",
+        ),
+        (
+            "www.bilibili.com/video/BV1SXWf65EVj",
+            "https://www.bilibili.com/video/BV1SXWf65EVj",
+            "bilibili",
+        ),
+        (
+            "m.bilibili.com/video/av170001?p=2",
+            "https://m.bilibili.com/video/av170001?p=2",
+            "bilibili",
+        ),
+        ("b23.tv/abc123", "https://b23.tv/abc123", "bilibili"),
+        ("bili2233.cn/xyz789", "https://bili2233.cn/xyz789", "bilibili"),
+        ("v.douyin.com/iRNBho6u/", "https://v.douyin.com/iRNBho6u/", "douyin"),
+        (
+            "www.douyin.com/video/7312345678901234567",
+            "https://www.douyin.com/video/7312345678901234567",
+            "douyin",
+        ),
+        (
+            "iesdouyin.com/share/video/7312345678901234567/",
+            "https://iesdouyin.com/share/video/7312345678901234567/",
+            "douyin",
+        ),
+    ]
+    for raw, expected_url, expected_kind in schemeless_cases:
+        assert normalize_or_extract_source_url(raw) == expected_url
+        assert detect_source_kind(raw) == expected_kind
+
+    # 2. Pure BV / av IDs
+    assert normalize_or_extract_source_url("BV1SXWf65EVj") == "https://www.bilibili.com/video/BV1SXWf65EVj"
+    assert detect_source_kind("BV1SXWf65EVj") == "bilibili"
+    assert normalize_or_extract_source_url("av170001") == "https://www.bilibili.com/video/av170001"
+    assert normalize_or_extract_source_url("AV170001") == "https://www.bilibili.com/video/av170001"
+    assert detect_source_kind("av170001") == "bilibili"
+
+    # 3. Full App share text (with https://, schemeless URL, or standalone BV ID)
+    bili_share = "【超治愈海边日落】 https://b23.tv/abc1234，快来看看！"
+    assert normalize_or_extract_source_url(bili_share) == "https://b23.tv/abc1234"
+    assert detect_source_kind(bili_share) == "bilibili"
+
+    douyin_share = "7.48 复制打开抖音，看看【某某的作品】 https://v.douyin.com/iRNBho6u/复制此链接"
+    assert normalize_or_extract_source_url(douyin_share) == "https://v.douyin.com/iRNBho6u/"
+    assert detect_source_kind(douyin_share) == "douyin"
+
+    # Glued Chinese share text directly after an http(s) URL (no whitespace)
+    glued_douyin = "https://v.douyin.com/iRNBho6u/复制此链接"
+    assert normalize_or_extract_source_url(glued_douyin) == "https://v.douyin.com/iRNBho6u/"
+    assert detect_source_kind(glued_douyin) == "douyin"
+
+    glued_bili = "https://b23.tv/abc123【精彩视频】"
+    assert normalize_or_extract_source_url(glued_bili) == "https://b23.tv/abc123"
+    assert detect_source_kind(glued_bili) == "bilibili"
+
+    # Non-ASCII direct video filename URL is preserved verbatim
+    cn_direct = "https://cdn.example.com/视频/海边日落.mp4"
+    assert normalize_or_extract_source_url(cn_direct) == cn_direct
+    assert detect_source_kind(cn_direct) == "direct_url"
+
+    schemeless_share = "推荐你看看 bilibili.com/video/BV1SXWf65EVj/?p=2（超好看）"
+    assert normalize_or_extract_source_url(schemeless_share) == "https://bilibili.com/video/BV1SXWf65EVj/?p=2"
+    assert detect_source_kind(schemeless_share) == "bilibili"
+
+    bv_share = "快看这个视频 BV1SXWf65EVj 太好笑了"
+    assert normalize_or_extract_source_url(bv_share) == "https://www.bilibili.com/video/BV1SXWf65EVj"
+    assert detect_source_kind(bv_share) == "bilibili"
+
+    # 4. Security negative cases: disallowed schemes & spoofed hosts must NEVER be rewritten into valid sources
+    for unsafe_or_invalid in (
+        "file:///etc/passwd",
+        "file:///tmp/BV1SXWf65EVj.mp4",
+        "javascript:alert(1)",
+        "javascript:open('https://b23.tv/abc')",
+        "ftp://www.bilibili.com/video/BV1SXWf65EVj",
+        "evilbilibili.com/video/BV1SXWf65EVj",
+        "http://127.0.0.1/bilibili.com/video/BV1SXWf65EVj",
+        "127.0.0.1/BV1SXWf65EVj",
+        "data:text/html,BV1SXWf65EVj",
+    ):
+        assert detect_source_kind(unsafe_or_invalid) is None
+
+
+async def test_bilibili_playurl_prioritizes_upos_preserves_backups_and_resolves_schemeless(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_dns_map(
+        monkeypatch,
+        {
+            "api.bilibili.com": ["116.207.118.3"],
+            "xy111x222.mcdn.bilivideo.cn": ["116.207.118.11"],
+            "txl6.nexitech.cn": ["93.184.216.34"],
+            "upos-sz-mirrorcos.bilivideo.com": ["116.207.118.12"],
+            "upos-sz-mirrorali.bilivideo.com": ["116.207.118.13"],
+            "cn-sh-fx-01.bilivideo.com": ["116.207.118.14"],
+            "extra-pcdn.example.net": ["93.184.216.35"],
+        },
+    )
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if path == "/x/frontend/finger/spi":
+            return httpx.Response(200, json={"code": 0, "data": {"b_3": "B3", "b_4": "B4"}})
+        if path == "/x/web-interface/view":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "bvid": "BV1SXWf65EVj",
+                        "aid": 900001,
+                        "cid": 900002,
+                        "title": "海岸延时摄影",
+                        "duration": 150,
+                        "owner": {"name": "风景记录"},
+                    },
+                },
+            )
+        if path == "/x/web-interface/nav":
+            return httpx.Response(
+                200,
+                json={
+                    "code": -101,
+                    "data": {
+                        "wbi_img": {
+                            "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                            "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+                        }
+                    },
+                },
+            )
+        if path == "/x/player/wbi/v2":
+            return httpx.Response(200, json={"code": 0, "data": {"subtitle": {"subtitles": []}}})
+        if path == "/x/v1/dm/list.so":
+            return httpx.Response(200, content=b"<i></i>")
+        if path == "/x/player/wbi/playurl":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "durl": [
+                            {
+                                "url": "https://xy111x222.mcdn.bilivideo.cn/upgcxcode/mcdn.mp4",
+                                "backup_url": [
+                                    "https://txl6.nexitech.cn/upgcxcode/pcdn1.mp4",
+                                    "http://10.0.0.1/internal-evil.mp4",
+                                    "https://cn-sh-fx-01.bilivideo.com/upgcxcode/bili_mirror.mp4",
+                                    "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/upos1.mp4",
+                                    "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/upos2.mp4",
+                                    "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/upos1.mp4",
+                                    "https://extra-pcdn.example.net/upgcxcode/pcdn2.mp4",
+                                ],
+                            }
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    resolver = TvSourceResolver(transport=httpx.MockTransport(_handler))
+    # Pass a schemeless URL directly into resolve_url
+    res = await resolver.resolve_url("bilibili.com/video/BV1SXWf65EVj/?trackid=web_other")
+    assert res.source_kind == "bilibili"
+    assert res.external_id == "BV1SXWf65EVj"
+    assert res.playback_mode == "proxy_video"
+    # upos-*.bilivideo.com must be promoted ahead of mcdn and PCDN, preserving order and capping backups at 4
+    assert res.upstream_stream_url == "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/upos1.mp4"
+    assert res.upstream_backup_urls == [
+        "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/upos2.mp4",
+        "https://cn-sh-fx-01.bilivideo.com/upgcxcode/bili_mirror.mp4",
+        "https://xy111x222.mcdn.bilivideo.cn/upgcxcode/mcdn.mp4",
+        "https://txl6.nexitech.cn/upgcxcode/pcdn1.mp4",
+    ]
+    assert all("10.0.0.1" not in u for u in [res.upstream_stream_url, *res.upstream_backup_urls])
+
+    # Also verify private IP direct URL is still strictly rejected by SSRF check
+    with pytest.raises(AppError) as exc_priv:
+        await resolver.resolve_url("http://127.0.0.1/video.mp4")
+    assert exc_priv.value.code == ERR_TV_SSRF_BLOCKED
+
+    # Rare case: Bilibili playurl returns ONLY a verified public PCDN host (fallback kept) vs ONLY private IP (degrades to iframe)
+    def _pcdn_only_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/x/player/wbi/playurl":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"durl": [{"url": "https://txl6.nexitech.cn/upgcxcode/pcdn_only.mp4"}]}},
+            )
+        return _handler(req)
+
+    pcdn_resolver = TvSourceResolver(transport=httpx.MockTransport(_pcdn_only_handler))
+    pcdn_res = await pcdn_resolver.resolve_url("BV1SXWf65EVj")
+    assert pcdn_res.playback_mode == "proxy_video"
+    assert pcdn_res.upstream_stream_url == "https://txl6.nexitech.cn/upgcxcode/pcdn_only.mp4"
+    assert pcdn_res.upstream_backup_urls == []
+
+    def _private_only_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/x/player/wbi/playurl":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"durl": [{"url": "http://10.0.0.1/private.mp4"}]}},
+            )
+        return _handler(req)
+
+    priv_resolver = TvSourceResolver(transport=httpx.MockTransport(_private_only_handler))
+    priv_res = await priv_resolver.resolve_url("BV1SXWf65EVj")
+    assert priv_res.playback_mode == "bilibili_iframe"
+    assert priv_res.upstream_stream_url is None
+
+    await resolver.aclose()
+    await pcdn_resolver.aclose()
+    await priv_resolver.aclose()
+
 

@@ -59,7 +59,12 @@ from app.tv.models import (
     VideoDigest,
     make_tv_room_key,
 )
-from app.tv.providers import ParsedMediaResult, TvSourceResolver, detect_source_kind
+from app.tv.providers import (
+    ParsedMediaResult,
+    TvSourceResolver,
+    detect_source_kind,
+    normalize_or_extract_source_url,
+)
 from app.tv.safety import (
     BILIBILI_MEDIA_HOST_SUFFIXES,
     DOUYIN_MEDIA_HOST_SUFFIXES,
@@ -83,6 +88,7 @@ COVER_MAX_FETCH_BYTES = 4 * 1024 * 1024
 MEDIA_TOKEN_TTL_SECONDS = 30 * 60
 STREAM_MAX_CONCURRENCY = 2
 STREAM_MAX_REDIRECTS = 4
+STREAM_MAX_BACKUP_URLS = 4
 STREAM_MAX_PROXY_BYTES = 128 * 1024 * 1024
 STREAM_CHUNK_BYTES = 64 * 1024
 STREAM_CONNECT_TIMEOUT_S = 10.0
@@ -101,8 +107,6 @@ _LIVE_STATE_BOUNDARY = "注意：电视视频属第三方内容，非你们亲�
 
 _VALID_RANGE_HEADER_RE = re.compile(r"^bytes=\d*-\d*(?:,\s*\d*-\d*)*$", re.IGNORECASE)
 _SAFE_COVER_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
-_EMBEDDED_HTTP_URL_RE = re.compile(r"https?://[^\s<>\"'，。！？、；）】》]+", re.IGNORECASE)
-_BARE_BVID_RE = re.compile(r"^(BV[0-9A-Za-z]{10})$")
 _SENSITIVE_PROXY_HEADERS = frozenset(
     {
         "cookie",
@@ -260,18 +264,8 @@ def _sanitize_upstream_headers(headers: dict[str, Any] | None) -> dict[str, str]
 
 
 def _normalize_user_media_input(raw_input: str) -> str:
-    """Extract an embedded http(s) URL from share text (e.g. Douyin copy text) or normalize bare BV IDs."""
-    text = str(raw_input or "").strip()
-    if not text:
-        return ""
-    if _BARE_BVID_RE.fullmatch(text):
-        return f"https://www.bilibili.com/video/{text}"
-    if text.lower().startswith(("http://", "https://")):
-        return text
-    match = _EMBEDDED_HTTP_URL_RE.search(text)
-    if match:
-        return match.group(0).rstrip(".,;:!?)")
-    return text
+    """Delegate user URL/share-text/BV/av normalization to the single provider implementation."""
+    return normalize_or_extract_source_url(raw_input)
 
 
 def _host_matches_suffixes(host: str, suffixes: tuple[str, ...]) -> bool:
@@ -304,6 +298,8 @@ class _StreamRegistryEntry:
     world_id: str
     room_id: str
     expires_at_mono: float
+    backup_urls: tuple[str, ...] = ()
+    allowed_initial_hosts: tuple[str, ...] = ()
 
 
 @dataclass
@@ -960,8 +956,10 @@ class TvService:
         world_id: str,
         room_id: str,
         allowed_host_suffixes: tuple[str, ...] | None = None,
+        backup_urls: list[str] | tuple[str, ...] | None = None,
+        allow_unlisted_resolved_host: bool = False,
     ) -> str:
-        """Register an upstream CDN stream URL and return a short-lived signed ``/api/tv/stream/{token}`` URL."""
+        """Register an upstream CDN stream URL (plus up to 4 backups) and return a signed ``/api/tv/stream/{token}``."""
         cleaned_url = str(upstream_url or "").strip()
         parsed = urlsplit(cleaned_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -976,25 +974,89 @@ class TvService:
         if not effective_suffixes:
             effective_suffixes = canonical_suffixes
 
+        cleaned_backups: list[str] = []
+        seen_urls: set[str] = {cleaned_url}
+        for raw_backup in backup_urls or ():
+            cand = str(raw_backup or "").strip()
+            if not cand or cand in seen_urls:
+                continue
+            cand_parsed = urlsplit(cand)
+            if cand_parsed.scheme not in ("http", "https") or not cand_parsed.hostname:
+                logger.warning("Dropped malformed TV backup stream URL: %r", cand[:80])
+                continue
+            seen_urls.add(cand)
+            cleaned_backups.append(cand)
+
+        primary_url = cleaned_url
+        remaining_backups = list(cleaned_backups)
         if not _host_matches_suffixes(parsed.hostname, effective_suffixes):
-            raise AppError(
-                ERR_TV_SSRF_BLOCKED,
-                "视频流代理仅允许受信任的 B 站/抖音媒体 CDN 域名",
-                status_code=403,
-                detail={"host": parsed.hostname},
+            promoted_idx = next(
+                (
+                    idx
+                    for idx, cand in enumerate(remaining_backups)
+                    if _host_matches_suffixes(urlsplit(cand).hostname or "", effective_suffixes)
+                ),
+                None,
             )
+            if promoted_idx is not None:
+                promoted_url = remaining_backups.pop(promoted_idx)
+                logger.info(
+                    "Promoted allowlisted backup stream host %s ahead of unlisted primary host %s",
+                    urlsplit(promoted_url).hostname,
+                    parsed.hostname,
+                )
+                remaining_backups.append(primary_url)
+                primary_url = promoted_url
+            elif not allow_unlisted_resolved_host:
+                logger.warning(
+                    "Rejected untrusted TV stream proxy host %r (allowed=%r)",
+                    parsed.hostname,
+                    effective_suffixes,
+                )
+                raise AppError(
+                    ERR_TV_SSRF_BLOCKED,
+                    "视频流代理仅允许受信任的 B 站/抖音媒体 CDN 域名",
+                    status_code=403,
+                    detail={"host": parsed.hostname},
+                )
+            else:
+                logger.info(
+                    "Allowing internally resolved PCDN primary host %s with exact-host pinning",
+                    parsed.hostname,
+                )
+
+        final_backups: list[str] = []
+        allowed_initial_hosts: list[str] = []
+        primary_host = (urlsplit(primary_url).hostname or "").strip().lower().rstrip(".")
+        if primary_host and not _host_matches_suffixes(primary_host, effective_suffixes):
+            allowed_initial_hosts.append(primary_host)
+
+        for cand in remaining_backups:
+            cand_host = (urlsplit(cand).hostname or "").strip().lower().rstrip(".")
+            if _host_matches_suffixes(cand_host, effective_suffixes):
+                final_backups.append(cand)
+            elif allow_unlisted_resolved_host:
+                final_backups.append(cand)
+                if cand_host and cand_host not in allowed_initial_hosts:
+                    allowed_initial_hosts.append(cand_host)
+            else:
+                logger.warning("Dropped untrusted TV backup stream host %r", cand_host)
+            if len(final_backups) >= STREAM_MAX_BACKUP_URLS:
+                break
 
         self._prune_expired_streams()
         stream_key = py_secrets.token_urlsafe(16)
         safe_headers = _sanitize_upstream_headers(headers)
         self._stream_registry[stream_key] = _StreamRegistryEntry(
             stream_key=stream_key,
-            upstream_url=cleaned_url,
+            upstream_url=primary_url,
             headers=safe_headers,
             allowed_host_suffixes=effective_suffixes,
             world_id=world_id,
             room_id=room_id,
             expires_at_mono=time.monotonic() + MEDIA_TOKEN_TTL_SECONDS,
+            backup_urls=tuple(final_backups),
+            allowed_initial_hosts=tuple(allowed_initial_hosts),
         )
         token = self._sign_media_token("stream", stream_key, ttl_sec=MEDIA_TOKEN_TTL_SECONDS)
         return f"/api/tv/stream/{token}"
@@ -1018,10 +1080,10 @@ class TvService:
         *,
         range_header: str | None = None,
     ) -> tuple[int, dict[str, str], AsyncIterator[bytes]]:
-        """Open a controlled, SSRF-verified, Range-preserving CDN proxy stream (max 2 concurrent)."""
+        """Open a controlled, SSRF-verified, Range-preserving CDN proxy stream with backup failover."""
         entry = self.resolve_stream_entry(media_token)
 
-        req_headers = dict(entry.headers)
+        req_headers = _sanitize_upstream_headers(entry.headers)
         if range_header is not None and range_header.strip():
             clean_range = range_header.strip()
             if not _VALID_RANGE_HEADER_RE.fullmatch(clean_range):
@@ -1042,8 +1104,23 @@ class TvService:
         entered_ctx: Any = None
         transferred_ownership = False
 
+        async def _close_active() -> None:
+            nonlocal client, response, entered_ctx
+            if entered_ctx is not None:
+                try:
+                    await entered_ctx.__aexit__(None, None, None)
+                except Exception:  # noqa: BLE001
+                    pass
+                entered_ctx = None
+            response = None
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:  # noqa: BLE001
+                    pass
+                client = None
+
         try:
-            current_url = entry.upstream_url
             timeout = httpx.Timeout(STREAM_READ_TIMEOUT_S, connect=STREAM_CONNECT_TIMEOUT_S)
             client_kwargs: dict[str, Any] = {
                 "timeout": timeout,
@@ -1053,62 +1130,141 @@ class TvService:
             if self._stream_transport is not None:
                 client_kwargs["transport"] = self._stream_transport
 
-            for hop in range(STREAM_MAX_REDIRECTS + 1):
-                pinned_ip, hostname, port = await resolve_and_validate_url(
-                    current_url,
-                    allowed_host_suffixes=entry.allowed_host_suffixes,
-                )
-                pinned_url, host_header, extensions = build_pinned_request_target(
-                    current_url,
-                    pinned_ip,
-                    hostname,
-                    port,
-                )
-                hop_headers = dict(req_headers)
-                hop_headers["Host"] = host_header
+            candidates: list[str] = [entry.upstream_url, *entry.backup_urls]
+            last_error: AppError | None = None
 
-                client = httpx.AsyncClient(**client_kwargs)
-                ctx = client.stream(
-                    "GET",
-                    pinned_url,
-                    headers=hop_headers,
-                    extensions=extensions,
-                )
-                try:
-                    response = await ctx.__aenter__()
-                    entered_ctx = ctx
-                except httpx.HTTPError as exc:
-                    raise AppError(
+            for cand_idx, candidate_url in enumerate(candidates):
+                current_url = candidate_url
+                prev_hostname: str | None = None
+                cand_succeeded = False
+
+                for hop in range(STREAM_MAX_REDIRECTS + 1):
+                    validate_kwargs: dict[str, Any] = {
+                        "allowed_host_suffixes": entry.allowed_host_suffixes if hop == 0 else None,
+                    }
+                    if hop == 0 and entry.allowed_initial_hosts:
+                        validate_kwargs["allowed_hosts"] = set(entry.allowed_initial_hosts)
+
+                    # Strict per-hop public-IP & anti-DNS-rebinding check; ERR_TV_SSRF_BLOCKED propagates immediately.
+                    pinned_ip, hostname, port = await resolve_and_validate_url(
+                        current_url,
+                        **validate_kwargs,
+                    )
+                    if hop >= 1:
+                        logger.info(
+                            "TV stream proxy followed safe CDN redirect hop %d: %s -> %s (pinned=%s)",
+                            hop,
+                            prev_hostname,
+                            hostname,
+                            pinned_ip,
+                        )
+
+                    pinned_url, host_header, extensions = build_pinned_request_target(
+                        current_url,
+                        pinned_ip,
+                        hostname,
+                        port,
+                    )
+                    cross_host = prev_hostname is not None and prev_hostname != hostname
+                    hop_headers = {
+                        k: v
+                        for k, v in req_headers.items()
+                        if not (
+                            cross_host
+                            and k.lower() in ("cookie", "authorization", "proxy-authorization")
+                        )
+                    }
+                    hop_headers["Host"] = host_header
+
+                    client = httpx.AsyncClient(**client_kwargs)
+                    ctx = client.stream(
+                        "GET",
+                        pinned_url,
+                        headers=hop_headers,
+                        extensions=extensions,
+                    )
+                    try:
+                        response = await ctx.__aenter__()
+                        entered_ctx = ctx
+                    except httpx.HTTPError as exc:
+                        await _close_active()
+                        logger.warning(
+                            "TV stream proxy candidate %d/%d connection error (%s) on host=%s",
+                            cand_idx + 1,
+                            len(candidates),
+                            type(exc).__name__,
+                            hostname,
+                        )
+                        last_error = AppError(
+                            ERR_TV_PARSE_FAILED,
+                            f"上游视频流连接失败：{type(exc).__name__}",
+                            status_code=502,
+                        )
+                        break
+
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get("location")
+                        await _close_active()
+                        if not location or hop >= STREAM_MAX_REDIRECTS:
+                            logger.warning(
+                                "TV stream proxy candidate %d/%d redirect failed (hop=%d, location_present=%s, host=%s)",
+                                cand_idx + 1,
+                                len(candidates),
+                                hop,
+                                bool(location),
+                                hostname,
+                            )
+                            last_error = AppError(
+                                ERR_TV_PARSE_FAILED,
+                                "上游视频流重定向次数过多或地址缺失",
+                                status_code=502,
+                            )
+                            break
+                        prev_hostname = hostname
+                        current_url = urljoin(current_url, location.strip())
+                        continue
+
+                    status_code = response.status_code
+                    if status_code in (200, 206, 416):
+                        if cand_idx > 0:
+                            logger.info(
+                                "TV stream proxy failover succeeded on backup candidate %d/%d (host=%s, status=%d)",
+                                cand_idx + 1,
+                                len(candidates),
+                                hostname,
+                                status_code,
+                            )
+                        cand_succeeded = True
+                        break
+
+                    await _close_active()
+                    logger.warning(
+                        "TV stream proxy candidate %d/%d returned HTTP %d (host=%s)%s",
+                        cand_idx + 1,
+                        len(candidates),
+                        status_code,
+                        hostname,
+                        "; failing over to next backup" if (cand_idx + 1) < len(candidates) else "",
+                    )
+                    last_error = AppError(
                         ERR_TV_PARSE_FAILED,
-                        f"上游视频流连接失败：{type(exc).__name__}",
+                        f"上游视频流返回 HTTP {status_code}",
                         status_code=502,
-                    ) from exc
+                        detail={"upstream_status": status_code},
+                    )
+                    break
 
-                if response.status_code in (301, 302, 303, 307, 308):
-                    location = response.headers.get("location")
-                    await entered_ctx.__aexit__(None, None, None)
-                    await client.aclose()
-                    entered_ctx = None
-                    response = None
-                    client = None
-                    if not location or hop >= STREAM_MAX_REDIRECTS:
-                        raise AppError(ERR_TV_PARSE_FAILED, "上游视频流重定向次数过多或地址缺失", status_code=502)
-                    current_url = urljoin(current_url, location.strip())
-                    continue
-                break
+                if cand_succeeded:
+                    break
 
-            assert response is not None
-            assert client is not None
-            assert entered_ctx is not None
-            status_code = response.status_code
-            if status_code not in (200, 206, 416):
-                raise AppError(
+            if response is None or client is None or entered_ctx is None:
+                raise last_error or AppError(
                     ERR_TV_PARSE_FAILED,
-                    f"上游视频流返回 HTTP {status_code}",
+                    "所有上游视频流候选节点均不可用",
                     status_code=502,
-                    detail={"upstream_status": status_code},
                 )
 
+            status_code = response.status_code
             out_headers: dict[str, str] = {
                 "Accept-Ranges": "bytes",
                 "Cache-Control": "private, no-store",
@@ -1153,16 +1309,7 @@ class TvService:
             return status_code, out_headers, _body_iter()
         finally:
             if not transferred_ownership:
-                if entered_ctx is not None:
-                    try:
-                        await entered_ctx.__aexit__(None, None, None)
-                    except Exception:  # noqa: BLE001
-                        pass
-                if client is not None:
-                    try:
-                        await client.aclose()
-                    except Exception:  # noqa: BLE001
-                        pass
+                await _close_active()
                 self._stream_semaphore.release()
 
     # ------------------------------------------------------------------
@@ -1539,12 +1686,15 @@ class TvService:
                     if parsed.source_kind == "bilibili"
                     else tuple(DOUYIN_MEDIA_HOST_SUFFIXES)
                 )
+                backup_urls = list(getattr(parsed, "upstream_backup_urls", None) or [])
                 playback_url = self.register_stream(
                     upstream_url=stream_upstream_url,
                     headers=stream_headers,
                     world_id=world_id,
                     room_id=room_id,
                     allowed_host_suffixes=allowed_suffixes,
+                    backup_urls=backup_urls,
+                    allow_unlisted_resolved_host=(parsed.source_kind == "bilibili"),
                 )
             except AppError as exc:
                 logger.warning("Failed to register TV stream proxy (%s): %s", exc.code, exc.message)

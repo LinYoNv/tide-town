@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import socket
 import struct
 import time
 import zlib
@@ -37,6 +38,7 @@ from app.tv.digest import TvDigestEngine
 from app.tv.models import (
     ERR_TV_DISABLED,
     ERR_TV_MEDIA_TOKEN_INVALID,
+    ERR_TV_PARSE_FAILED,
     ERR_TV_PAYLOAD_TOO_LARGE,
     ERR_TV_ROOM_NOT_FOUND,
     ERR_TV_SSRF_BLOCKED,
@@ -1413,3 +1415,337 @@ async def test_load_media_with_parsed_result_and_cover_lru_eviction(
     finally:
         await env.service.aclose()
         await env.db.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. PCDN Dynamic Redirect Allow, Strict Hop-0 & Private-IP SSRF Defense,
+#     and Multi-Backup Failover
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stream_proxy_pcdn_redirect_ssrf_defense_and_backup_failover(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dns_map: dict[str, list[str]] = {
+        "upos-sz-mirrorcos.bilivideo.com": ["116.207.118.10"],
+        "upos-sz-mirrorali.bilivideo.com": ["116.207.118.11"],
+        "upos-sz-mirrorhw.bilivideo.com": ["116.207.118.12"],
+        "txl6.nexitech.cn": ["93.184.216.34"],
+        "mixed-evil.pcdn.example": ["93.184.216.34", "10.0.0.9"],
+    }
+
+    def _fake_getaddrinfo(
+        host: str,
+        port: int,
+        family: int = 0,
+        type: int = 0,
+        proto: int = 0,
+        flags: int = 0,
+    ):
+        norm = str(host).strip().lower().rstrip(".")
+        if norm not in dns_map:
+            raise socket.gaierror(f"mock DNS miss for {host}")
+        out = []
+        for ip in dns_map[norm]:
+            if ":" in ip:
+                out.append((socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip, int(port), 0, 0)))
+            else:
+                out.append((socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, int(port))))
+        return out
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+    seen_requests: list[httpx.Request] = []
+
+    async def _stream_handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        host = request.headers.get("host", "")
+        path = request.url.path
+
+        # 1) Bilibili official host 302 -> dynamic public PCDN host
+        if host == "upos-sz-mirrorcos.bilivideo.com" and path == "/pcdn-redir.mp4":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://txl6.nexitech.cn/edge/video_seg.mp4?sign=ok"},
+            )
+        if host == "txl6.nexitech.cn" and path == "/edge/video_seg.mp4":
+            return httpx.Response(
+                206,
+                headers={
+                    "Content-Type": "video/mp4",
+                    "Content-Range": "bytes 0-15/1024",
+                    "Content-Length": "16",
+                    "Accept-Ranges": "bytes",
+                },
+                content=b"PCDN-206-PAYLOAD",
+            )
+
+        # 2) SSRF redirect traps to non-public IPs / mixed DNS
+        if host == "upos-sz-mirrorcos.bilivideo.com" and path == "/redir-127":
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1/secret"})
+        if host == "upos-sz-mirrorcos.bilivideo.com" and path == "/redir-10":
+            return httpx.Response(302, headers={"Location": "http://10.0.0.1/internal"})
+        if host == "upos-sz-mirrorcos.bilivideo.com" and path == "/redir-169":
+            return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+        if host == "upos-sz-mirrorcos.bilivideo.com" and path == "/redir-v6loopback":
+            return httpx.Response(302, headers={"Location": "http://[::1]/secret"})
+        if host == "upos-sz-mirrorcos.bilivideo.com" and path == "/redir-mixed":
+            return httpx.Response(302, headers={"Location": "https://mixed-evil.pcdn.example/seg.mp4"})
+
+        # 3) Backup failover: primary 403 -> backup1 502 -> backup2 206
+        if host == "upos-sz-mirrorcos.bilivideo.com" and path == "/failover-403.mp4":
+            return httpx.Response(403, content=b"forbidden")
+        if host == "upos-sz-mirrorali.bilivideo.com" and path == "/failover-502.mp4":
+            return httpx.Response(502, content=b"bad gateway")
+        if host == "upos-sz-mirrorhw.bilivideo.com" and path == "/failover-ok.mp4":
+            return httpx.Response(
+                206,
+                headers={
+                    "Content-Type": "video/mp4",
+                    "Content-Range": "bytes 0-11/512",
+                    "Content-Length": "12",
+                    "Accept-Ranges": "bytes",
+                },
+                content=b"BACKUP-OK-12",
+            )
+
+        # 4) Connection error on primary -> succeeds on backup
+        if host == "upos-sz-mirrorcos.bilivideo.com" and path == "/conn-err.mp4":
+            raise httpx.ConnectError("simulated upstream connect failure", request=request)
+
+        # 5) All candidates fail
+        if path == "/all-fail.mp4":
+            return httpx.Response(503, content=b"unavailable")
+
+        return httpx.Response(404)
+
+    env = await _setup_env(tmp_path, stream_transport=httpx.MockTransport(_stream_handler))
+    try:
+        # (A) Hop 0 strictly blocks non-allowlisted hosts even if DNS resolves to a public IP
+        from app.tv.safety import BILIBILI_MEDIA_HOST_SUFFIXES
+        from app.tv.service import _StreamRegistryEntry
+
+        unlisted_key = "test_hop0_unlisted_key"
+        env.service._stream_registry[unlisted_key] = _StreamRegistryEntry(
+            stream_key=unlisted_key,
+            upstream_url="https://txl6.nexitech.cn/edge/video_seg.mp4",
+            headers={"Referer": "https://www.bilibili.com/"},
+            allowed_host_suffixes=tuple(BILIBILI_MEDIA_HOST_SUFFIXES),
+            world_id="tide_town",
+            room_id="home_living",
+            expires_at_mono=time.monotonic() + 600.0,
+        )
+        unlisted_tok = env.service._sign_media_token("stream", unlisted_key)
+        seen_requests.clear()
+        with pytest.raises(AppError) as exc_hop0:
+            await env.service.open_stream_proxy(unlisted_tok, range_header="bytes=0-15")
+        assert exc_hop0.value.code == ERR_TV_SSRF_BLOCKED
+        assert len(seen_requests) == 0
+        assert env.service._stream_semaphore._value == 2
+
+        # (B) Hop 0 bilivideo.com -> 302 to dynamic public PCDN (txl6.nexitech.cn -> 93.184.216.34)
+        #     succeeds with 206 Partial Content, pinned IP, TLS SNI, and ZERO Cookie/Authorization leakage
+        pcdn_stream_url = env.service.register_stream(
+            upstream_url="https://upos-sz-mirrorcos.bilivideo.com/pcdn-redir.mp4",
+            headers={
+                "Referer": "https://www.bilibili.com/",
+                "User-Agent": "TestPlayer/1.0",
+                "Cookie": "SESSDATA=must_not_leak",
+                "Authorization": "Bearer must_not_leak",
+            },
+            world_id="tide_town",
+            room_id="home_living",
+            allowed_host_suffixes=tuple(BILIBILI_MEDIA_HOST_SUFFIXES),
+        )
+        pcdn_token = pcdn_stream_url.rsplit("/", 1)[-1]
+        seen_requests.clear()
+        status_code, out_headers, body_iter = await env.service.open_stream_proxy(
+            pcdn_token,
+            range_header="bytes=0-15",
+        )
+        payload = b"".join([chunk async for chunk in body_iter])
+        assert status_code == 206
+        assert out_headers["Content-Range"] == "bytes 0-15/1024"
+        assert out_headers["Accept-Ranges"] == "bytes"
+        assert payload == b"PCDN-206-PAYLOAD"
+        assert len(seen_requests) == 2
+        # Hop 0 pinned to bilivideo public IP
+        assert seen_requests[0].url.host == "116.207.118.10"
+        assert seen_requests[0].headers["host"] == "upos-sz-mirrorcos.bilivideo.com"
+        assert seen_requests[0].extensions["sni_hostname"] == "upos-sz-mirrorcos.bilivideo.com"
+        # Hop 1 pinned to dynamic PCDN public IP with correct Host & SNI & preserved Range
+        assert seen_requests[1].url.host == "93.184.216.34"
+        assert seen_requests[1].headers["host"] == "txl6.nexitech.cn"
+        assert seen_requests[1].extensions["sni_hostname"] == "txl6.nexitech.cn"
+        assert seen_requests[1].headers.get("range") == "bytes=0-15"
+        for req in seen_requests:
+            hdrs = {k.lower(): v for k, v in req.headers.items()}
+            assert "cookie" not in hdrs
+            assert "authorization" not in hdrs
+        assert env.service._stream_semaphore._value == 2
+
+        # (C) Security negative cases: 302 redirects to loopback/private/link-local/IPv6 loopback/mixed DNS
+        #     must ALWAYS be blocked with ERR_TV_SSRF_BLOCKED without connecting to hop 1 (even if backups exist)
+        for trap_path in ("/redir-127", "/redir-10", "/redir-169", "/redir-v6loopback", "/redir-mixed"):
+            trap_url = env.service.register_stream(
+                upstream_url=f"https://upos-sz-mirrorcos.bilivideo.com{trap_path}",
+                backup_urls=["https://upos-sz-mirrorhw.bilivideo.com/failover-ok.mp4"],
+                headers={"Referer": "https://www.bilibili.com/"},
+                world_id="tide_town",
+                room_id="home_living",
+                allowed_host_suffixes=tuple(BILIBILI_MEDIA_HOST_SUFFIXES),
+            )
+            trap_token = trap_url.rsplit("/", 1)[-1]
+            seen_requests.clear()
+            with pytest.raises(AppError) as exc_trap:
+                await env.service.open_stream_proxy(trap_token, range_header="bytes=0-15")
+            assert exc_trap.value.code == ERR_TV_SSRF_BLOCKED
+            assert len(seen_requests) == 1  # Blocked strictly before connecting to hop 1 or failing over
+            assert env.service._stream_semaphore._value == 2
+
+        # (D) Primary 403 -> backup1 502 -> backup2 206 automatic failover
+        failover_url = env.service.register_stream(
+            upstream_url="https://upos-sz-mirrorcos.bilivideo.com/failover-403.mp4",
+            backup_urls=[
+                "https://upos-sz-mirrorali.bilivideo.com/failover-502.mp4",
+                "https://upos-sz-mirrorhw.bilivideo.com/failover-ok.mp4",
+            ],
+            headers={"Referer": "https://www.bilibili.com/"},
+            world_id="tide_town",
+            room_id="home_living",
+            allowed_host_suffixes=tuple(BILIBILI_MEDIA_HOST_SUFFIXES),
+        )
+        failover_token = failover_url.rsplit("/", 1)[-1]
+        seen_requests.clear()
+        fo_status, fo_headers, fo_iter = await env.service.open_stream_proxy(
+            failover_token,
+            range_header="bytes=0-11",
+        )
+        fo_payload = b"".join([chunk async for chunk in fo_iter])
+        assert fo_status == 206
+        assert fo_headers["Content-Range"] == "bytes 0-11/512"
+        assert fo_payload == b"BACKUP-OK-12"
+        assert [r.headers["host"] for r in seen_requests] == [
+            "upos-sz-mirrorcos.bilivideo.com",
+            "upos-sz-mirrorali.bilivideo.com",
+            "upos-sz-mirrorhw.bilivideo.com",
+        ]
+        assert env.service._stream_semaphore._value == 2
+
+        # (E) Connection error on primary automatically fails over to backup
+        conn_url = env.service.register_stream(
+            upstream_url="https://upos-sz-mirrorcos.bilivideo.com/conn-err.mp4",
+            backup_urls=["https://upos-sz-mirrorhw.bilivideo.com/failover-ok.mp4"],
+            headers={"Referer": "https://www.bilibili.com/"},
+            world_id="tide_town",
+            room_id="home_living",
+            allowed_host_suffixes=tuple(BILIBILI_MEDIA_HOST_SUFFIXES),
+        )
+        conn_token = conn_url.rsplit("/", 1)[-1]
+        c_status, _, c_iter = await env.service.open_stream_proxy(conn_token, range_header="bytes=0-11")
+        assert c_status == 206
+        assert b"".join([chunk async for chunk in c_iter]) == b"BACKUP-OK-12"
+        assert env.service._stream_semaphore._value == 2
+
+        # (F) All candidates fail -> clear AppError(ERR_TV_PARSE_FAILED, 502) and semaphore released
+        all_fail_url = env.service.register_stream(
+            upstream_url="https://upos-sz-mirrorcos.bilivideo.com/all-fail.mp4",
+            backup_urls=["https://upos-sz-mirrorali.bilivideo.com/all-fail.mp4"],
+            headers={"Referer": "https://www.bilibili.com/"},
+            world_id="tide_town",
+            room_id="home_living",
+            allowed_host_suffixes=tuple(BILIBILI_MEDIA_HOST_SUFFIXES),
+        )
+        all_fail_token = all_fail_url.rsplit("/", 1)[-1]
+        with pytest.raises(AppError) as exc_fail:
+            await env.service.open_stream_proxy(all_fail_token, range_header="bytes=0-11")
+        assert exc_fail.value.code == ERR_TV_PARSE_FAILED
+        assert exc_fail.value.status_code == 502
+        assert env.service._stream_semaphore._value == 2
+
+        # (G) register_stream promotes an allowlisted backup ahead of an unlisted primary
+        promoted_url = env.service.register_stream(
+            upstream_url="https://txl6.nexitech.cn/edge/video_seg.mp4",
+            backup_urls=["https://upos-sz-mirrorhw.bilivideo.com/failover-ok.mp4"],
+            headers={"Referer": "https://www.bilibili.com/"},
+            world_id="tide_town",
+            room_id="home_living",
+            allowed_host_suffixes=tuple(BILIBILI_MEDIA_HOST_SUFFIXES),
+        )
+        promoted_entry = env.service.resolve_stream_entry(promoted_url.rsplit("/", 1)[-1])
+        assert promoted_entry.upstream_url == "https://upos-sz-mirrorhw.bilivideo.com/failover-ok.mp4"
+        assert promoted_entry.backup_urls == ()
+
+        # (H) End-to-end load_media with schemeless URL & upstream_backup_urls propagated to stream registry
+        from app.tv.providers import ParsedMediaResult
+
+        class _BackupStubResolver:
+            def __init__(self) -> None:
+                self.seen_urls: list[str] = []
+
+            async def resolve_url(self, url: str, *, forced_kind: Any = None) -> ParsedMediaResult:
+                self.seen_urls.append(url)
+                return ParsedMediaResult(
+                    source_kind="bilibili",
+                    external_id="BV1SXWf65EVj",
+                    source_url=url,
+                    title="海边日出",
+                    duration_sec=60.0,
+                    playback_mode="proxy_video",
+                    upstream_stream_url="https://upos-sz-mirrorcos.bilivideo.com/failover-403.mp4",
+                    upstream_backup_urls=["https://upos-sz-mirrorhw.bilivideo.com/failover-ok.mp4"],
+                    upstream_stream_headers={"Referer": "https://www.bilibili.com/"},
+                )
+
+        stub_res = _BackupStubResolver()
+        env.service._resolver = stub_res  # type: ignore[assignment]
+        await env.service.update_config(TvConfigUpdateRequest(enabled=True, active_world_room_id="home_living"))
+        snap = await env.service.load_media(
+            TvLoadRequest(room_id="home_living", url="bilibili.com/video/BV1SXWf65EVj/?trackid=web_other")
+        )
+        assert stub_res.seen_urls == ["https://bilibili.com/video/BV1SXWf65EVj/?trackid=web_other"]
+        assert snap.current_item is not None
+        assert snap.current_item.playback_mode == "proxy_video"
+        assert snap.current_item.playback_url is not None
+        loaded_tok = snap.current_item.playback_url.rsplit("/", 1)[-1]
+        loaded_entry = env.service.resolve_stream_entry(loaded_tok)
+        assert loaded_entry.backup_urls == ("https://upos-sz-mirrorhw.bilivideo.com/failover-ok.mp4",)
+        # Playback through the loaded stream transparently fails over from 403 -> 206 backup
+        ld_status, _, ld_iter = await env.service.open_stream_proxy(loaded_tok, range_header="bytes=0-11")
+        assert ld_status == 206
+        assert b"".join([chunk async for chunk in ld_iter]) == b"BACKUP-OK-12"
+
+        # (I) Rare internal Bilibili PCDN-only result works via exact-host pinning while external callers stay blocked
+        class _PcdnOnlyStubResolver:
+            async def resolve_url(self, url: str, *, forced_kind: Any = None) -> ParsedMediaResult:
+                return ParsedMediaResult(
+                    source_kind="bilibili",
+                    external_id="BV1SXWf65EVj",
+                    source_url=url,
+                    title="纯PCDN节点视频",
+                    duration_sec=30.0,
+                    playback_mode="proxy_video",
+                    upstream_stream_url="https://txl6.nexitech.cn/edge/video_seg.mp4",
+                    upstream_stream_headers={"Referer": "https://www.bilibili.com/"},
+                )
+
+        env.service._resolver = _PcdnOnlyStubResolver()  # type: ignore[assignment]
+        pcdn_snap = await env.service.load_media(
+            TvLoadRequest(room_id="home_living", url="BV1SXWf65EVj")
+        )
+        assert pcdn_snap.current_item is not None
+        assert pcdn_snap.current_item.playback_mode == "proxy_video"
+        assert pcdn_snap.current_item.playback_url is not None
+        pcdn_only_tok = pcdn_snap.current_item.playback_url.rsplit("/", 1)[-1]
+        pcdn_only_entry = env.service.resolve_stream_entry(pcdn_only_tok)
+        assert pcdn_only_entry.allowed_initial_hosts == ("txl6.nexitech.cn",)
+        po_status, _, po_iter = await env.service.open_stream_proxy(pcdn_only_tok, range_header="bytes=0-15")
+        assert po_status == 206
+        assert b"".join([chunk async for chunk in po_iter]) == b"PCDN-206-PAYLOAD"
+        assert env.service._stream_semaphore._value == 2
+    finally:
+        await env.service.aclose()
+        await env.db.close()
+

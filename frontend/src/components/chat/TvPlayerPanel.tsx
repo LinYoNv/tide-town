@@ -8,9 +8,11 @@ import {
   type ChangeEvent,
   type FormEvent,
   type MutableRefObject,
+  type SyntheticEvent,
 } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Captions,
   ChevronDown,
   ChevronUp,
@@ -28,6 +30,7 @@ import {
   Pause,
   Play,
   Power,
+  RotateCw,
   SkipForward,
   Sparkles,
   Trash2,
@@ -171,6 +174,44 @@ function isSafeHttpUrl(url: string | null | undefined): url is string {
   return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
 }
 
+function getSafeIframeUrl(url: string | null | undefined): string | null {
+  if (typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed || !/^(?:https?:\/\/|\/\/)/i.test(trimmed)) return null;
+  return trimmed;
+}
+
+function describeVideoMediaError(
+  code: number | undefined,
+  playbackMode: TvPlaybackMode | null,
+  sourceKind: TvSourceKind | null,
+): string {
+  if (playbackMode === 'screen_share') {
+    return '共享画面预览异常，请重新开始共享标签页。';
+  }
+  if (playbackMode === 'local_blob' || sourceKind === 'local') {
+    if (code === 3 || code === 4) {
+      return '本地视频编码暂不受当前浏览器支持，可转换为 H.264 MP4 后重试。';
+    }
+    return '本地视频加载失败，请点击重试或重新选择文件。';
+  }
+  if (playbackMode === 'proxy_video') {
+    if (code === 1) return '代理视频流加载被中断，请点击重试加载。';
+    if (code === 2) return '代理视频流网络中断或已过期，请重试或重新加载链接。';
+    if (code === 3) return '代理视频流解码失败，当前浏览器可能不支持该视频编码。';
+    if (code === 4) return '代理视频流暂不可播（可能已过期或上游限流），请重试或重新加载链接。';
+    return '代理视频流加载失败，请点击重试或重新加载链接。';
+  }
+  if (playbackMode === 'direct_video') {
+    if (code === 1) return '直链视频加载被中断，请点击重试加载。';
+    if (code === 2) return '直链视频网络请求失败，请确认地址可访问后重试。';
+    if (code === 3) return '直链视频解码失败，当前浏览器可能不支持该编码格式。';
+    if (code === 4) return '直链视频无法播放（可能受防盗链限制或格式不支持），可尝试打开原链接。';
+    return '直链视频加载失败，请点击重试或打开原链接查看。';
+  }
+  return '视频流加载失败，请点击重试或换一个片源。';
+}
+
 function formatActionError(err: unknown, fallback: string): string {
   if (err instanceof ApiError && err.message.trim()) {
     return err.message.trim();
@@ -249,6 +290,9 @@ export function TvPlayerPanel({
   const [captureStatusLabel, setCaptureStatusLabel] = useState<string | null>(null);
   const [capturedFrameCount, setCapturedFrameCount] = useState(0);
   const [videoEnded, setVideoEnded] = useState(false);
+  const [preferIframe, setPreferIframe] = useState(false);
+  const [videoLoadError, setVideoLoadError] = useState<string | null>(null);
+  const [videoRetryNonce, setVideoRetryNonce] = useState(0);
 
   // Inline notices
   const [feedback, setFeedback] = useState<FeedbackBanner | null>(null);
@@ -299,6 +343,69 @@ export function TvPlayerPanel({
     ? session.auto_comment_enabled
     : Boolean(config?.auto_comment_enabled);
   const queueItems = session?.queue ?? [];
+
+  // Derived playback mode & fallback state (declared before handlers to avoid forward refs)
+  const safeIframeUrl = useMemo(
+    () => getSafeIframeUrl(currentItem?.iframe_url),
+    [currentItem?.iframe_url],
+  );
+
+  const isUsingIframeFallback = Boolean(
+    !isScreenSharing &&
+      preferIframe &&
+      safeIframeUrl &&
+      currentItem?.playback_mode !== 'local_blob',
+  );
+
+  const shouldRenderIframe = Boolean(
+    !isScreenSharing &&
+      safeIframeUrl &&
+      (currentItem?.playback_mode === 'bilibili_iframe' || isUsingIframeFallback),
+  );
+
+  const effectivePlaybackMode: TvPlaybackMode | null = isScreenSharing
+    ? 'screen_share'
+    : isUsingIframeFallback
+      ? 'bilibili_iframe'
+      : currentItem?.playback_mode ?? null;
+
+  const resolvedVideoSrc = useMemo(() => {
+    if (isScreenSharing) return null;
+    if (currentItem?.playback_mode === 'local_blob') {
+      return localObjectUrl;
+    }
+    if (
+      currentItem?.playback_mode === 'proxy_video' ||
+      currentItem?.playback_mode === 'direct_video'
+    ) {
+      return resolveTvMediaUrl(currentItem.playback_url);
+    }
+    return null;
+  }, [isScreenSharing, currentItem?.playback_mode, currentItem?.playback_url, localObjectUrl]);
+
+  const shouldRenderVideoElement =
+    !shouldRenderIframe &&
+    (isScreenSharing ||
+      Boolean(
+        resolvedVideoSrc &&
+          (effectivePlaybackMode === 'local_blob' ||
+            effectivePlaybackMode === 'proxy_video' ||
+            effectivePlaybackMode === 'direct_video'),
+      ));
+
+  const canToggleBilibiliIframe = Boolean(
+    !isScreenSharing &&
+      !localObjectUrl &&
+      currentItem?.source_kind === 'bilibili' &&
+      currentItem.playback_mode !== 'local_blob' &&
+      currentItem.playback_mode !== 'screen_share' &&
+      resolvedVideoSrc &&
+      safeIframeUrl,
+  );
+
+  const videoElementKey = isScreenSharing
+    ? `screen:${videoRetryNonce}`
+    : `media:${videoRetryNonce}`;
 
   // Reconfigure DwellFrameGate when capture interval or mode changes
   useEffect(() => {
@@ -412,6 +519,8 @@ export function TvPlayerPanel({
     setSttNotice(null);
     setFeedback(null);
     setVideoEnded(false);
+    setPreferIframe(false);
+    setVideoLoadError(null);
     lastBufferedLumaRef.current = null;
     dwellGateRef.current.reset();
   }, [roomId, worldId, stopScreenShare, revokeLocalObjectUrl]);
@@ -427,6 +536,7 @@ export function TvPlayerPanel({
 
   // Reset CORS taint flag & ended banner when the loaded media item changes
   const currentItemId = currentItem?.item_id ?? null;
+  const currentPlaybackUrl = currentItem?.playback_url ?? null;
   useEffect(() => {
     setCorsTainted(false);
     setVideoEnded(false);
@@ -438,6 +548,12 @@ export function TvPlayerPanel({
       setDisplayDurationSec(session.duration_sec || session.current_item?.duration_sec || 0);
     }
   }, [currentItemId]);
+
+  // Reset iframe fallback & video error state whenever media item, stream URL, or local video URL changes
+  useEffect(() => {
+    setPreferIframe(false);
+    setVideoLoadError(null);
+  }, [currentItemId, currentPlaybackUrl, localObjectUrl]);
 
   // Compute current playback telemetry for sync, react, and parent ChatRoomPage messages
   const readLivePlaybackSnapshot = useCallback((): {
@@ -516,7 +632,7 @@ export function TvPlayerPanel({
         console.warn('[TvPlayerPanel] Failed to autoplay screen share preview:', err);
       });
     }
-  }, [isScreenSharing]);
+  }, [isScreenSharing, videoRetryNonce, videoLoadError]);
 
   const pushSyncState = useCallback(
     async (opts?: {
@@ -891,7 +1007,7 @@ export function TvPlayerPanel({
   const handleLoadOrEnqueueLink = async (enqueueOnly: boolean) => {
     const trimmed = linkUrl.trim();
     if (!trimmed) {
-      setFeedback({ tone: 'warning', text: '请先粘贴 B 站、抖音或直链视频地址' });
+      setFeedback({ tone: 'warning', text: '请先粘贴 B 站 / 抖音链接、BV 号或直链视频地址' });
       return;
     }
     if (enqueueOnly) {
@@ -910,6 +1026,8 @@ export function TvPlayerPanel({
         revokeLocalObjectUrl();
         setCorsTainted(false);
         setVideoEnded(false);
+        setPreferIframe(false);
+        setVideoLoadError(null);
         setCapturedFrameCount(0);
       }
       const payload = {
@@ -958,6 +1076,8 @@ export function TvPlayerPanel({
     revokeLocalObjectUrl();
     setCorsTainted(false);
     setVideoEnded(false);
+    setPreferIframe(false);
+    setVideoLoadError(null);
     setCapturedFrameCount(0);
     setCaptureStatusLabel('准备采集本地画面…');
     dwellGateRef.current.reset();
@@ -1060,6 +1180,8 @@ export function TvPlayerPanel({
     revokeLocalObjectUrl();
     setCorsTainted(false);
     setVideoEnded(false);
+    setPreferIframe(false);
+    setVideoLoadError(null);
     setCapturedFrameCount(0);
     dwellGateRef.current.reset();
     contactSheetBufferRef.current = [];
@@ -1161,6 +1283,8 @@ export function TvPlayerPanel({
     revokeLocalObjectUrl();
     setCorsTainted(false);
     setVideoEnded(false);
+    setPreferIframe(false);
+    setVideoLoadError(null);
     const expectedKey = roomKeyRef.current;
     try {
       const updated = await nextTvQueueItem(roomId, worldId);
@@ -1207,6 +1331,8 @@ export function TvPlayerPanel({
     const video = videoRef.current;
     const canAttemptCapture =
       Boolean(video) &&
+      !videoLoadError &&
+      !shouldRenderIframe &&
       (isScreenSharingRef.current ||
         Boolean(localObjectUrlRef.current) ||
         currentItem?.playback_mode === 'proxy_video' ||
@@ -1279,6 +1405,7 @@ export function TvPlayerPanel({
   const handleVideoLoadedMetadata = () => {
     const video = videoRef.current;
     if (!video || isScreenSharingRef.current) return;
+    setVideoLoadError(null);
     if (Number.isFinite(video.duration) && video.duration > 0) {
       setDisplayDurationSec(video.duration);
     }
@@ -1286,6 +1413,7 @@ export function TvPlayerPanel({
   };
 
   const handleVideoPlay = () => {
+    setVideoLoadError(null);
     setIsVideoPlaying(true);
     setVideoEnded(false);
     void pushSyncState({ force: true, isPlayingOverride: true });
@@ -1309,6 +1437,67 @@ export function TvPlayerPanel({
     void pushSyncState({ force: true, isPlayingOverride: false });
   };
 
+  const handleVideoError = (ev: SyntheticEvent<HTMLVideoElement>) => {
+    if (!mountedRef.current) return;
+    const mediaError = ev.currentTarget.error;
+    const mode = effectivePlaybackMode ?? currentItem?.playback_mode ?? null;
+
+    console.warn('[TvPlayerPanel] HTML5 video playback error:', {
+      code: mediaError?.code ?? null,
+      message: mediaError?.message || null,
+      playback_mode: mode,
+      source_kind: currentItem?.source_kind ?? null,
+    });
+
+    setIsVideoPlaying(false);
+
+    if (
+      !isScreenSharingRef.current &&
+      currentItem?.source_kind === 'bilibili' &&
+      safeIframeUrl &&
+      !preferIframe
+    ) {
+      setVideoLoadError(null);
+      setPreferIframe(true);
+      setFeedback({
+        tone: 'warning',
+        text: '代理视频流加载失败，已自动切换为 B 站官方内嵌播放器（点「看这幕」仍可结合画面印象与弹幕一起聊）。',
+      });
+      return;
+    }
+
+    setVideoLoadError(
+      describeVideoMediaError(mediaError?.code, mode, currentItem?.source_kind ?? null),
+    );
+  };
+
+  const handleRetryVideoLoad = () => {
+    setVideoLoadError(null);
+    setVideoRetryNonce((prev) => prev + 1);
+  };
+
+  const handleToggleBilibiliIframe = () => {
+    if (!canToggleBilibiliIframe) return;
+    if (shouldRenderIframe) {
+      setPreferIframe(false);
+      setVideoLoadError(null);
+      setVideoRetryNonce((prev) => prev + 1);
+      setFeedback({ tone: 'info', text: '已切回代理视频流播放。' });
+      return;
+    }
+    const wasPlaying = isVideoPlayingRef.current;
+    setIsVideoPlaying(false);
+    setVideoLoadError(null);
+    setPreferIframe(true);
+    setFeedback({
+      tone: 'info',
+      text: '已切换为 B 站官方内嵌播放器（点「看这幕」仍可结合画面印象与弹幕一起聊）。',
+    });
+    if (wasPlaying) {
+      void pushSyncState({ force: true, isPlayingOverride: false });
+    }
+  };
+
   const handleToggleMiniPlayPause = () => {
     const video = videoRef.current;
     if (!video || isScreenSharing) return;
@@ -1322,37 +1511,10 @@ export function TvPlayerPanel({
   };
 
   // Derived visual metadata
-  const effectivePlaybackMode: TvPlaybackMode | null = isScreenSharing
-    ? 'screen_share'
-    : currentItem?.playback_mode ?? null;
-
-  const resolvedVideoSrc = useMemo(() => {
-    if (isScreenSharing) return null;
-    if (currentItem?.playback_mode === 'local_blob') {
-      return localObjectUrl;
-    }
-    if (
-      currentItem?.playback_mode === 'proxy_video' ||
-      currentItem?.playback_mode === 'direct_video'
-    ) {
-      return resolveTvMediaUrl(currentItem.playback_url);
-    }
-    return null;
-  }, [isScreenSharing, currentItem?.playback_mode, currentItem?.playback_url, localObjectUrl]);
-
   const resolvedCoverUrl = useMemo(
     () => resolveTvMediaUrl(currentItem?.cover_url),
     [currentItem?.cover_url],
   );
-
-  const shouldRenderVideoElement =
-    isScreenSharing ||
-    Boolean(
-      resolvedVideoSrc &&
-        (effectivePlaybackMode === 'local_blob' ||
-          effectivePlaybackMode === 'proxy_video' ||
-          effectivePlaybackMode === 'direct_video'),
-    );
 
   const isLocalSessionMissingBlob =
     !isScreenSharing &&
@@ -1459,14 +1621,16 @@ export function TvPlayerPanel({
             <div className="text-[10px] text-[#7D6E62] truncate tabular-nums">
               {isScreenSharing
                 ? `同屏中 · ${formatTvTimestamp(displayTimeSec)}`
-                : currentItem
-                  ? `${understandingMeta.label}${displayTimeSec > 0 ? ` · ${formatTvTimestamp(displayTimeSec)}` : ''}`
-                  : '点击展开选择视频'}
+                : videoLoadError
+                  ? '视频加载失败 · 点击展开重试'
+                  : currentItem
+                    ? `${understandingMeta.label}${displayTimeSec > 0 ? ` · ${formatTvTimestamp(displayTimeSec)}` : ''}`
+                    : '点击展开选择视频'}
             </div>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            {shouldRenderVideoElement && !isScreenSharing && (
+            {shouldRenderVideoElement && !videoLoadError && !isScreenSharing && (
               <button
                 type="button"
                 data-testid="tv-mini-play-toggle"
@@ -1652,9 +1816,74 @@ export function TvPlayerPanel({
             data-testid="tv-video-viewport"
             className="relative w-full aspect-video rounded-xl overflow-hidden bg-[#1D1916] border border-[#E8E0D5] shadow-2xs"
           >
-            {shouldRenderVideoElement ? (
+            {shouldRenderIframe && safeIframeUrl ? (
+              <iframe
+                data-testid="tv-bilibili-iframe"
+                src={safeIframeUrl}
+                title={currentItem?.title || 'B站视频播放器'}
+                className="w-full h-full border-0 bg-[#110F0E]"
+                allow="fullscreen; picture-in-picture"
+                allowFullScreen
+                referrerPolicy="no-referrer"
+              />
+            ) : shouldRenderVideoElement && videoLoadError ? (
+              <div
+                data-testid="tv-video-error"
+                role="alert"
+                className="w-full h-full flex flex-col items-center justify-center gap-2 p-3 sm:p-4 text-center bg-[#FAF7F2] text-[#2C2520] overflow-y-auto"
+              >
+                <span
+                  className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-[#FCEEE8] border border-[#F0D1C2] text-[#C86D4E] shrink-0"
+                  aria-hidden="true"
+                >
+                  <AlertTriangle className="w-4 h-4" />
+                </span>
+                <div className="space-y-0.5 max-w-xs min-w-0">
+                  <p className="text-xs font-semibold text-[#2C2520]">
+                    {effectivePlaybackMode === 'local_blob' ? '本地视频加载失败' : '视频流加载失败'}
+                  </p>
+                  <p className="text-[11px] text-[#6E6259] leading-snug break-words line-clamp-3">
+                    {videoLoadError}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="tv-video-retry-btn"
+                    onClick={handleRetryVideoLoad}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium cursor-pointer transition-colors ${FOCUS_RING}`}
+                  >
+                    <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>重试加载</span>
+                  </button>
+                  {effectivePlaybackMode === 'local_blob' ? (
+                    <button
+                      type="button"
+                      onClick={() => localVideoInputRef.current?.click()}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-[#5C5047] text-xs font-medium cursor-pointer transition-colors ${FOCUS_RING}`}
+                    >
+                      <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>重新选文件</span>
+                    </button>
+                  ) : (
+                    isSafeHttpUrl(currentItem?.source_url) && (
+                      <a
+                        href={currentItem.source_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-[#5C5047] text-xs font-medium transition-colors ${FOCUS_RING}`}
+                      >
+                        <span>打开原链接</span>
+                        <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                      </a>
+                    )
+                  )}
+                </div>
+              </div>
+            ) : shouldRenderVideoElement ? (
               <>
                 <video
+                  key={videoElementKey}
                   ref={videoRef}
                   data-testid="tv-html5-video"
                   src={isScreenSharing ? undefined : resolvedVideoSrc ?? undefined}
@@ -1673,6 +1902,7 @@ export function TvPlayerPanel({
                   onPause={handleVideoPause}
                   onSeeked={handleVideoSeeked}
                   onEnded={handleVideoEnded}
+                  onError={handleVideoError}
                   className="w-full h-full object-contain bg-[#110F0E]"
                 />
 
@@ -1728,16 +1958,6 @@ export function TvPlayerPanel({
                   </div>
                 )}
               </>
-            ) : currentItem?.playback_mode === 'bilibili_iframe' && currentItem.iframe_url ? (
-              <iframe
-                data-testid="tv-bilibili-iframe"
-                src={currentItem.iframe_url}
-                title={currentItem.title || 'B站视频播放器'}
-                className="w-full h-full border-0 bg-[#110F0E]"
-                allow="fullscreen; picture-in-picture"
-                allowFullScreen
-                referrerPolicy="no-referrer"
-              />
             ) : isLocalSessionMissingBlob ? (
               <div className="w-full h-full flex flex-col items-center justify-center gap-2.5 p-4 text-center bg-gradient-to-b from-[#2A231E] to-[#1D1815] text-[#F5EFE6]">
                 <Film className="w-7 h-7 text-[#E09B7F]" aria-hidden="true" />
@@ -1917,6 +2137,22 @@ export function TvPlayerPanel({
                     {capturedFrameCount > 0 && <span>· {capturedFrameCount}帧</span>}
                   </span>
                 )}
+
+                {canToggleBilibiliIframe && (
+                  <button
+                    type="button"
+                    data-testid="tv-toggle-iframe-btn"
+                    onClick={handleToggleBilibiliIframe}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${FOCUS_RING} ${
+                      shouldRenderIframe
+                        ? 'bg-[#FCEEE8] border-[#E8B8A2] text-[#9E4E34] hover:bg-[#F8E2D7]'
+                        : 'bg-white border-[#DFD3C3] text-[#5C5047] hover:bg-[#FAF7F2] hover:border-[#C86D4E]/60 hover:text-[#B35B3D]'
+                    }`}
+                  >
+                    <ArrowLeftRight className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    <span>{shouldRenderIframe ? '切回代理直播' : '切官方内嵌'}</span>
+                  </button>
+                )}
               </div>
 
               {/* Honest Degradation / CORS / STT Notice */}
@@ -1978,21 +2214,24 @@ export function TvPlayerPanel({
           {/* Mode Panel: Paste Link */}
           {activeTab === 'link' && (
             <form
+              noValidate
               onSubmit={handleLinkFormSubmit}
               className="p-2.5 rounded-xl bg-[#FAF7F2] border border-[#EFE8DC] space-y-2 min-w-0"
             >
               <label htmlFor={linkInputId} className="block text-[11px] font-medium text-[#6E6259]">
-                粘贴 B 站、抖音或 MP4 / WebM 直链
+                粘贴 B 站 / 抖音链接、BV 号或直链
               </label>
               <div className="flex items-center gap-1.5 min-w-0">
                 <input
                   id={linkInputId}
                   type="text"
-                  inputMode="url"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
                   data-testid="tv-link-input"
                   value={linkUrl}
                   onChange={(e) => setLinkUrl(e.target.value)}
-                  placeholder="粘贴 B 站链接 / BV 号、抖音分享链接或 MP4 直链…"
+                  placeholder="粘贴 B 站 / 抖音链接、BV 号或直链..."
                   className={`flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-white border border-[#E5DACB] text-base sm:text-xs text-[#2C2520] placeholder:text-[#A3978C] ${FOCUS_RING}`}
                 />
               </div>

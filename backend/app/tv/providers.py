@@ -82,6 +82,25 @@ _BILI_WBI_INVALIDATE_CODES: frozenset[int] = frozenset({-352, -403, -412})
 
 _BVID_RE = re.compile(r"(BV[0-9A-Za-z]{10})")
 _AVID_RE = re.compile(r"(?:^|/|\b)av(\d+)", re.IGNORECASE)
+_DISALLOWED_SCHEME_PREFIX_RE = re.compile(
+    r"^(?:(?:file|ftp|ftps|javascript|vbscript|data|blob|about|chrome|gopher|dict|ldap|ldaps|ws|wss|ssh|telnet):|"
+    r"(?!https?://)[a-z][a-z0-9+.-]*://)",
+    re.IGNORECASE,
+)
+_EMBEDDED_HTTP_URL_RE = re.compile(
+    r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+",
+    re.IGNORECASE,
+)
+_SCHEMELESS_KNOWN_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9._/@:-])"
+    r"(?:(?:[a-z0-9-]+\.)*(?:bilibili\.com|b23\.tv|bili2233\.cn|douyin\.com|iesdouyin\.com))"
+    r"/[A-Za-z0-9\-._~:/?#\[\]@!$&()*+,;=%]+",
+    re.IGNORECASE,
+)
+_STANDALONE_BVID_RE = re.compile(r"(?<![A-Za-z0-9_/.:-])(BV[0-9A-Za-z]{10})(?![A-Za-z0-9_])")
+_PURE_AVID_RE = re.compile(r"^av(\d{1,12})$", re.IGNORECASE)
+_STANDALONE_AVID_RE = re.compile(r"(?<![A-Za-z0-9_/.:-])av(\d{4,12})(?![A-Za-z0-9_])", re.IGNORECASE)
+_MAX_BILIBILI_BACKUP_URLS = 4
 _DOUYIN_AWEME_ID_RE = re.compile(
     r"/(?:share/)?(?:video|note|slides)/(\d{8,24})(?:[/?#]|$)",
     re.IGNORECASE,
@@ -104,6 +123,7 @@ class ParsedMediaResult:
     raw_cover_url: str | None = None
     playback_mode: PlaybackMode = "metadata_only"
     upstream_stream_url: str | None = None
+    upstream_backup_urls: list[str] = field(default_factory=list)
     upstream_stream_headers: dict[str, str] = field(default_factory=dict)
     direct_playback_url: str | None = None
     iframe_url: str | None = None
@@ -113,11 +133,93 @@ class ParsedMediaResult:
     degradation_reason: str | None = None
 
 
+def _strip_trailing_url_punctuation(url: str) -> str:
+    """Trim sentence-ending punctuation and unbalanced closing brackets from an extracted URL."""
+    cleaned = url
+    while cleaned:
+        last = cleaned[-1]
+        if last in ".,;:!?":
+            cleaned = cleaned[:-1]
+            continue
+        if last == ")" and cleaned.count(")") > cleaned.count("("):
+            cleaned = cleaned[:-1]
+            continue
+        if last == "]" and cleaned.count("]") > cleaned.count("["):
+            cleaned = cleaned[:-1]
+            continue
+        break
+    return cleaned
+
+
+def normalize_or_extract_source_url(raw: str) -> str:
+    """Normalize pasted URLs, schemeless Bilibili/Douyin links, bare BV/av IDs, or App share text.
+
+    Strictly preserves disallowed schemes (e.g. ``file://``, ``javascript:``, ``ftp://``) and
+    raw private-IP URLs without rewriting so downstream detectors and SSRF checks reject them.
+    """
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+
+    # Never rewrite or extract out of explicitly disallowed URI schemes
+    if _DISALLOWED_SCHEME_PREFIX_RE.match(text):
+        return text
+
+    # Direct single http(s) URL without whitespace:
+    # - Pure ASCII URL: return as-is (trimmed of trailing unbalanced punctuation only when needed)
+    # - Non-ASCII direct video URL (e.g. Chinese .mp4 filename): preserve verbatim
+    # - Non-ASCII glued share text (e.g. "https://v.douyin.com/abc/复制此链接"): fall through to extractor
+    if text.lower().startswith(("http://", "https://")) and not any(ch.isspace() for ch in text):
+        if text.isascii():
+            return text
+        parsed_direct = urlsplit(text)
+        if any((parsed_direct.path or "").lower().endswith(ext) for ext in DIRECT_VIDEO_EXTENSIONS):
+            return text
+
+    # Protocol-relative URL for known Bilibili/Douyin hosts (e.g. //www.bilibili.com/video/BV...)
+    if text.startswith("//") and not any(ch.isspace() for ch in text):
+        proto_candidate = "https:" + text
+        if urlsplit(proto_candidate).hostname:
+            return proto_candidate
+
+    # Extract first valid http(s):// URL embedded in share text
+    for match in _EMBEDDED_HTTP_URL_RE.finditer(text):
+        candidate = _strip_trailing_url_punctuation(match.group(0))
+        if urlsplit(candidate).hostname:
+            return candidate
+
+    # Extract first schemeless known Bilibili / Douyin URL and prepend https://
+    schemeless_match = _SCHEMELESS_KNOWN_URL_RE.search(text)
+    if schemeless_match:
+        candidate = _strip_trailing_url_punctuation(schemeless_match.group(0))
+        full_candidate = f"https://{candidate}"
+        if urlsplit(full_candidate).hostname:
+            return full_candidate
+
+    # Pure or share-text standalone Bilibili BV ID (case-sensitive)
+    bvid_match = _STANDALONE_BVID_RE.search(text)
+    if bvid_match:
+        return f"https://www.bilibili.com/video/{bvid_match.group(1)}"
+
+    # Pure av<digits> or standalone av<digits>
+    pure_av_match = _PURE_AVID_RE.fullmatch(text)
+    if pure_av_match:
+        return f"https://www.bilibili.com/video/av{pure_av_match.group(1)}"
+    standalone_av_match = _STANDALONE_AVID_RE.search(text)
+    if standalone_av_match:
+        return f"https://www.bilibili.com/video/av{standalone_av_match.group(1)}"
+
+    return text
+
+
 def detect_source_kind(url: str) -> TvSourceKind | None:
-    """Identify supported TV source kind from an http/https URL."""
-    if not isinstance(url, str) or not url.strip():
+    """Identify supported TV source kind from a URL, schemeless link, BV/av ID, or share text."""
+    normalized = normalize_or_extract_source_url(url)
+    if not normalized:
         return None
-    parsed = urlsplit(url.strip())
+    parsed = urlsplit(normalized)
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         return None
@@ -226,6 +328,45 @@ def _normalize_https_url(raw_url: str | None) -> str | None:
         host = (parsed.hostname or "").lower()
         if host.endswith(("hdslb.com", "biliimg.com", "douyinpic.com")):
             return "https://" + cleaned[len("http://") :]
+    return cleaned
+
+
+def _host_matches_suffixes(hostname: str, suffixes: tuple[str, ...]) -> bool:
+    norm = (hostname or "").strip().lower().rstrip(".")
+    if not norm:
+        return False
+    for raw_suffix in suffixes:
+        suffix = raw_suffix.strip().lower().lstrip(".")
+        if suffix and (norm == suffix or norm.endswith("." + suffix)):
+            return True
+    return False
+
+
+def _rank_bilibili_playurl_candidate(url: str) -> int:
+    """Prioritize stable official Bilibili upos/bilivideo.com mirrors ahead of mcdn and PCDN nodes."""
+    host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return 99
+    is_mcdn = host == "mcdn.bilivideo.cn" or host.endswith(".mcdn.bilivideo.cn") or ".mcdn." in f".{host}."
+    is_bilivideo_com = host == "bilivideo.com" or host.endswith(".bilivideo.com")
+    if is_bilivideo_com and not is_mcdn:
+        return 0 if host.startswith("upos-") else 1
+    if _host_matches_suffixes(host, BILIBILI_MEDIA_HOST_SUFFIXES):
+        return 3 if is_mcdn else 2
+    return 4
+
+
+def _normalize_bilibili_stream_candidate(raw_url: Any) -> str | None:
+    if not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("//"):
+        cleaned = "https:" + cleaned
+    parsed = urlsplit(cleaned)
+    if (parsed.scheme or "").lower() not in ("http", "https") or not parsed.hostname:
+        return None
     return cleaned
 
 
@@ -367,15 +508,26 @@ class TvSourceResolver:
         if not raw_url:
             raise AppError(ERR_TV_UNSUPPORTED_SOURCE, "请提供有效的视频链接", status_code=400)
 
-        kind = forced_kind or detect_source_kind(raw_url)
-        if kind == "bilibili":
-            return await self._resolve_bilibili(raw_url)
-        if kind == "douyin":
-            return await self._resolve_douyin(raw_url)
-        if kind == "direct_url":
-            return await self._resolve_direct_video(raw_url)
+        normalized_url = normalize_or_extract_source_url(raw_url)
+        if not normalized_url:
+            raise AppError(ERR_TV_UNSUPPORTED_SOURCE, "请提供有效的视频链接", status_code=400)
+        if normalized_url != raw_url:
+            logger.info("Normalized TV source input -> %s", normalized_url)
 
-        logger.warning("Unsupported TV source URL: %r (forced_kind=%r)", raw_url, forced_kind)
+        kind = forced_kind or detect_source_kind(normalized_url)
+        if kind == "bilibili":
+            return await self._resolve_bilibili(normalized_url)
+        if kind == "douyin":
+            return await self._resolve_douyin(normalized_url)
+        if kind == "direct_url":
+            return await self._resolve_direct_video(normalized_url)
+
+        logger.warning(
+            "Unsupported TV source URL: %r (normalized=%r, forced_kind=%r)",
+            raw_url,
+            normalized_url,
+            forced_kind,
+        )
         raise AppError(
             ERR_TV_UNSUPPORTED_SOURCE,
             "暂不支持该链接格式（当前支持 B 站、抖音或直链 MP4/WebM/M4V/MOV）",
@@ -697,13 +849,14 @@ class TvSourceResolver:
         bvid: str,
         aid: int | str,
         cid: int | str,
-    ) -> tuple[str | None, str | None]:
+    ) -> tuple[str | None, list[str], str | None]:
         wbi_keys = await self._ensure_wbi_keys()
         if wbi_keys is None:
-            return None, "B 站 WBI 签名暂不可用，已降级为官方内嵌播放"
+            return None, [], "B 站 WBI 签名暂不可用，已降级为官方内嵌播放"
         img_key, sub_key = wbi_keys
 
         last_err: str | None = None
+        fallback_pcdn: tuple[str, list[str]] | None = None
         for qn in (32, 16, 64):
             params: dict[str, Any] = {
                 "cid": cid,
@@ -742,28 +895,76 @@ class TvSourceResolver:
                 continue
 
             first_seg = durl[0] if isinstance(durl[0], dict) else {}
-            candidates: list[str] = []
-            primary = str(first_seg.get("url") or "").strip()
-            if primary:
-                candidates.append(primary)
-            backups = first_seg.get("backup_url")
-            if isinstance(backups, list):
-                candidates.extend(str(u).strip() for u in backups if isinstance(u, str) and u.strip())
+            raw_candidates: list[Any] = [first_seg.get("url")]
+            backups_field = first_seg.get("backup_url")
+            if backups_field is None:
+                backups_field = first_seg.get("backupUrl")
+            if isinstance(backups_field, list):
+                raw_candidates.extend(backups_field)
 
-            for candidate in candidates:
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for raw_cand in raw_candidates:
+                norm_cand = _normalize_bilibili_stream_candidate(raw_cand)
+                if norm_cand and norm_cand not in seen:
+                    seen.add(norm_cand)
+                    deduped.append(norm_cand)
+
+            if not deduped:
+                last_err = "B 站未返回有效的 MP4 播放地址"
+                continue
+
+            original_first = deduped[0]
+            ordered = sorted(deduped, key=_rank_bilibili_playurl_candidate)
+            if ordered[0] != original_first:
+                logger.info(
+                    "Reordered Bilibili playurl candidates for qn=%d: promoted %s ahead of %s",
+                    qn,
+                    urlsplit(ordered[0]).hostname,
+                    urlsplit(original_first).hostname,
+                )
+
+            verified: list[str] = []
+            max_candidates_to_keep = 1 + _MAX_BILIBILI_BACKUP_URLS
+            for candidate in ordered[:8]:
                 try:
-                    await resolve_and_validate_url(
-                        candidate,
-                        allowed_host_suffixes=BILIBILI_MEDIA_HOST_SUFFIXES,
-                    )
-                    return candidate, None
+                    await resolve_and_validate_url(candidate, allowed_host_suffixes=None)
+                    verified.append(candidate)
+                    if len(verified) >= max_candidates_to_keep:
+                        break
                 except AppError as exc:
                     logger.warning("Rejected Bilibili playurl candidate (%s): %s", candidate[:80], exc.message)
                     continue
+
+            if verified:
+                primary = verified[0]
+                backups = verified[1:max_candidates_to_keep]
+                primary_host = urlsplit(primary).hostname or ""
+                if _host_matches_suffixes(primary_host, BILIBILI_MEDIA_HOST_SUFFIXES):
+                    return primary, backups, None
+                logger.info(
+                    "Bilibili playurl qn=%d only returned public PCDN host %s (backups=%d); keeping as fallback",
+                    qn,
+                    primary_host,
+                    len(backups),
+                )
+                if fallback_pcdn is None:
+                    fallback_pcdn = (primary, backups)
+                last_err = "B 站当前清晰度仅返回动态 PCDN 节点"
+                continue
+
             last_err = "B 站返回的视频流域名未通过安全校验"
 
+        if fallback_pcdn is not None:
+            logger.info(
+                "Using verified public PCDN fallback stream host=%s (backups=%d)",
+                urlsplit(fallback_pcdn[0]).hostname,
+                len(fallback_pcdn[1]),
+            )
+            return fallback_pcdn[0], fallback_pcdn[1], None
+
         reason = f"{last_err}，已降级为官方内嵌播放" if last_err else "B 站暂未返回可代理单流，已降级为官方内嵌播放"
-        return None, reason
+        return None, [], reason
 
     async def _resolve_bilibili(self, url: str) -> ParsedMediaResult:
         final_url = url
@@ -834,6 +1035,7 @@ class TvSourceResolver:
         danmaku_peaks: list[DanmakuPeak] = []
         danmaku_summary = ""
         upstream_stream_url: str | None = None
+        upstream_backup_urls: list[str] = []
         upstream_stream_headers: dict[str, str] = {}
         playback_mode: PlaybackMode = "bilibili_iframe"
         degradation_reason: str | None = None
@@ -847,7 +1049,7 @@ class TvSourceResolver:
                 duration_sec=duration_sec,
             )
             danmaku_peaks, danmaku_summary = await self._fetch_bilibili_danmaku(cid)
-            stream_url, play_err = await self._fetch_bilibili_playurl(
+            stream_url, backup_urls, play_err = await self._fetch_bilibili_playurl(
                 bvid=resolved_bvid,
                 aid=resolved_aid,
                 cid=cid,
@@ -855,6 +1057,7 @@ class TvSourceResolver:
             if stream_url:
                 playback_mode = "proxy_video"
                 upstream_stream_url = stream_url
+                upstream_backup_urls = backup_urls
                 # Strictly NO Cookie / SESSDATA forwarded to media CDN
                 upstream_stream_headers = {
                     "Referer": "https://www.bilibili.com/",
@@ -879,6 +1082,7 @@ class TvSourceResolver:
             raw_cover_url=raw_cover_url,
             playback_mode=playback_mode,
             upstream_stream_url=upstream_stream_url,
+            upstream_backup_urls=upstream_backup_urls,
             upstream_stream_headers=upstream_stream_headers,
             iframe_url=iframe_url,
             subtitle_cues=subtitle_cues,
@@ -1143,5 +1347,6 @@ __all__ = [
     "detect_source_kind",
     "extract_router_data_json",
     "get_wbi_mixin_key",
+    "normalize_or_extract_source_url",
     "sign_wbi_params",
 ]
