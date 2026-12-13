@@ -3,7 +3,6 @@ import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Map,
   Smartphone,
-  CalendarClock,
   Users,
   Images,
   BookHeart,
@@ -24,6 +23,7 @@ import {
   Download,
   Zap,
 } from 'lucide-react';
+import { ConfirmDialog } from './ConfirmDialog';
 import {
   checkForAppUpdate,
   confirmWebBundleReady,
@@ -76,13 +76,13 @@ const DESKTOP_NAV_GROUPS: NavGroup[] = [
         match: (p) => p.startsWith('/phone'),
       },
       {
-        to: '/schedule',
-        label: '今日日程',
-        shortLabel: '日程',
-        testId: 'nav-schedule',
-        icon: CalendarClock,
+        to: '/memoir',
+        label: '潮汐回忆录',
+        shortLabel: '回忆录',
+        testId: 'nav-memoir',
+        icon: BookHeart,
         badgeKey: 'journal',
-        match: (p) => p.startsWith('/schedule'),
+        match: (p) => p.startsWith('/memoir'),
       },
       {
         to: '/characters',
@@ -105,14 +105,6 @@ const DESKTOP_NAV_GROUPS: NavGroup[] = [
         testId: 'nav-gallery',
         icon: Images,
         match: (p) => p.startsWith('/gallery'),
-      },
-      {
-        to: '/memoir',
-        label: '潮汐回忆录',
-        shortLabel: '回忆录',
-        testId: 'nav-memoir',
-        icon: BookHeart,
-        match: (p) => p.startsWith('/memoir'),
       },
       {
         to: '/knowledge',
@@ -172,15 +164,6 @@ const MOBILE_MORE_GROUPS: NavGroup[] = [
         testId: 'nav-gallery-mobile',
         icon: Images,
         match: (p) => p.startsWith('/gallery'),
-      },
-      {
-        to: '/memoir',
-        label: '潮汐回忆录',
-        shortLabel: '回忆录',
-        description: '日记、金句与时光',
-        testId: 'nav-memoir-mobile',
-        icon: BookHeart,
-        match: (p) => p.startsWith('/memoir'),
       },
       {
         to: '/knowledge',
@@ -493,15 +476,17 @@ function MobileMoreDrawer({
   open,
   pathname,
   availableUpdate,
-  memoirLabel,
+  loggingOut,
   onClose,
+  onRequestLogout,
 }: {
   id: string;
   open: boolean;
   pathname: string;
   availableUpdate: AvailableUpdateNotice | null;
-  memoirLabel: string;
+  loggingOut: boolean;
   onClose: () => void;
+  onRequestLogout: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const closingByPropRef = useRef(false);
@@ -612,7 +597,7 @@ function MobileMoreDrawer({
                     const active = item.match(pathname);
                     const showUpdateDot = item.badgeKey === 'update' && availableUpdate !== null;
                     const descText = showUpdateDot ? availableUpdate.navLabel : item.description;
-                    const itemLabel = item.to === '/memoir' ? memoirLabel : item.label;
+                    const itemLabel = item.label;
                     const isFullWidthTail =
                       group.items.length % 2 === 1 && idx === group.items.length - 1;
                     return (
@@ -673,6 +658,23 @@ function MobileMoreDrawer({
             );
           })}
         </nav>
+
+        <div className="mt-4 pt-3.5 border-t border-[#EFE8DC]">
+          <button
+            type="button"
+            data-testid="logout-btn-mobile"
+            disabled={loggingOut}
+            onClick={onRequestLogout}
+            className={`w-full min-h-[44px] flex items-center justify-center gap-2 px-4 py-2.5 rounded-2xl border border-[#F2D5D2] bg-[#FDF5F4] text-[#A63530] hover:bg-[#FCEBE9] active:bg-[#F9DFDC] disabled:opacity-50 text-[13px] font-semibold motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
+          >
+            <LogOut
+              className="w-[17px] h-[17px] shrink-0 -scale-x-100"
+              strokeWidth={1.9}
+              aria-hidden="true"
+            />
+            <span>退出登录</span>
+          </button>
+        </div>
       </div>
     </dialog>
   );
@@ -689,6 +691,8 @@ export function Layout({ children }: { children: ReactNode }) {
   const logout = useAppStore((s) => s.logout);
 
   const [moreOpen, setMoreOpen] = useState(false);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const moreDialogId = useId();
   const desktopNavIdPrefix = useId();
   const webBundleConfirmedRef = useRef(false);
@@ -699,7 +703,23 @@ export function Layout({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setMoreOpen(false);
+    setLogoutConfirmOpen(false);
   }, [location.pathname]);
+
+  const handleRequestLogout = () => {
+    if (loggingOut) return;
+    setMoreOpen(false);
+    setLogoutConfirmOpen(true);
+  };
+
+  const handleConfirmLogout = () => {
+    if (loggingOut) return;
+    setLogoutConfirmOpen(false);
+    setLoggingOut(true);
+    void logout().finally(() => {
+      setLoggingOut(false);
+    });
+  };
 
   // Confirm active Web Bundle OTA is healthy once Layout mounts inside native Android (prevents rollback)
   useEffect(() => {
@@ -801,7 +821,7 @@ export function Layout({ children }: { children: ReactNode }) {
         跳到主要内容
       </a>
 
-      {/* Desktop Left Sidebar (>=1024px landscape only; 10 full direct routes) */}
+      {/* Desktop Left Sidebar (>=1024px landscape only; 9 full direct routes) */}
       <aside className="app-desktop-sidebar shrink-0 bg-white border-r border-[#E8E0D5] sticky top-0 h-[100dvh] self-start">
         <div className="world-divider px-5 pt-6 pb-4 border-b border-[#F2ECE3]">
           <button
@@ -920,8 +940,9 @@ export function Layout({ children }: { children: ReactNode }) {
           <button
             type="button"
             data-testid="logout-btn"
-            onClick={() => void logout()}
-            className={`w-full flex items-center justify-start gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-[#6E6259] hover:text-[#A63530] hover:bg-[#FDF0EF] transition-colors cursor-pointer ${FOCUS_RING}`}
+            disabled={loggingOut}
+            onClick={handleRequestLogout}
+            className={`w-full flex items-center justify-start gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-[#6E6259] hover:text-[#A63530] hover:bg-[#FDF0EF] disabled:opacity-50 transition-colors cursor-pointer ${FOCUS_RING}`}
           >
             <LogOut
               className="w-[18px] h-[18px] shrink-0 -scale-x-100"
@@ -978,7 +999,7 @@ export function Layout({ children }: { children: ReactNode }) {
               <button
                 type="button"
                 onClick={() => navigate('/')}
-                className={`flex items-center gap-2 shrink-0 text-left cursor-pointer group rounded-lg max-w-[52%] ${FOCUS_RING}`}
+                className={`min-h-8 flex items-center gap-2 shrink-0 text-left cursor-pointer group rounded-lg max-w-[52%] ${FOCUS_RING}`}
               >
                 <div
                   aria-hidden="true"
@@ -991,26 +1012,13 @@ export function Layout({ children }: { children: ReactNode }) {
                 </span>
               </button>
             )}
-            <div
-              className={`world-loc-card inline-flex items-center gap-1 min-w-0 px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EFE8DC] text-[11px] text-[#6E6259] ${
-                activeMoreItem ? 'ml-auto' : ''
-              }`}
-            >
+            <div className="world-loc-card ml-auto inline-flex items-center gap-1 min-w-0 px-2.5 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EFE8DC] text-[11px] text-[#6E6259]">
               <MapPin className="w-3 h-3 text-[#5E836D] shrink-0" aria-hidden="true" />
               <span className="truncate">
                 {currentLoc ? `${currentLoc.place.name} · ${currentLoc.room.name}` : `${worldShortName}漫步中`}
               </span>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void logout()}
-            aria-label="退出登录"
-            title="退出登录"
-            className={`p-2 rounded-lg text-[#6E6259] hover:text-[#A63530] hover:bg-[#FDF0EF] transition-colors shrink-0 cursor-pointer ${FOCUS_RING}`}
-          >
-            <LogOut className="w-4 h-4 -scale-x-100" aria-hidden="true" />
-          </button>
         </header>
       )}
 
@@ -1136,8 +1144,24 @@ export function Layout({ children }: { children: ReactNode }) {
         open={moreOpen}
         pathname={location.pathname}
         availableUpdate={availableUpdate}
-        memoirLabel={memoirNavLabel}
+        loggingOut={loggingOut}
         onClose={() => setMoreOpen(false)}
+        onRequestLogout={handleRequestLogout}
+      />
+
+      <ConfirmDialog
+        open={logoutConfirmOpen}
+        title="确认退出登录？"
+        description="退出后需要重新输入小镇访问密码才能进入。"
+        confirmLabel="确认退出"
+        cancelLabel="取消"
+        danger
+        busy={loggingOut}
+        testId="confirm-logout-dialog"
+        cancelTestId="confirm-logout-cancel-btn"
+        confirmTestId="confirm-logout-confirm-btn"
+        onConfirm={handleConfirmLogout}
+        onCancel={() => setLogoutConfirmOpen(false)}
       />
 
       <ToastStack />

@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -10,6 +11,7 @@ import {
 } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
+  CalendarClock,
   FileText,
   Loader2,
   MoreHorizontal,
@@ -32,16 +34,18 @@ import {
   CharacterRefDrawer,
   type RefGenBackend,
 } from '../components/characters/CharacterRefDrawer';
+import { CharacterSchedulePanel } from '../components/characters/CharacterSchedulePanel';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ImageLightbox } from '../components/ImageLightbox';
 import { StorybookAvatar } from '../components/StorybookAvatar';
+import { getLocalTodayStr } from '../components/schedule/scheduleHelpers';
 import { ApiError, api } from '../lib/api';
 import { imageGenApi, type ConfiguredImageGenBackends } from '../lib/imageGenApi';
 import type { Character, CharacterExportBundle, TownPlace } from '../lib/types';
 import { useAppStore } from '../stores/appStore';
 import { WardrobePage } from './WardrobePage';
 
-type CharacterSection = 'wardrobe' | 'persona';
+type CharacterSection = 'wardrobe' | 'persona' | 'schedule';
 
 type ConfirmDialogState =
   | { kind: 'delete'; character: Character }
@@ -71,8 +75,38 @@ function formatApiErrorText(err: unknown, fallbackMessage: string): string {
   return fallbackMessage;
 }
 
-const parseSection = (raw: string | null): CharacterSection =>
-  raw === 'persona' ? 'persona' : 'wardrobe';
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidIsoDate(val: string | null | undefined): val is string {
+  if (!val || !ISO_DATE_RE.test(val)) return false;
+  const [y, m, d] = val.split('-').map((n) => Number.parseInt(n, 10));
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function getTzTodayStr(tz: string): string {
+  const now = new Date();
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const pick = (t: string) => parts.find((p) => p.type === t)?.value;
+    const [y, m, d] = [pick('year'), pick('month'), pick('day')];
+    return y && m && d ? `${y}-${m}-${d}` : getLocalTodayStr(now);
+  } catch {
+    return getLocalTodayStr(now);
+  }
+}
+
+const parseSection = (raw: string | null): CharacterSection => {
+  if (raw === 'persona') return 'persona';
+  if (raw === 'schedule') return 'schedule';
+  return 'wardrobe';
+};
 
 const HAS_NATIVE_FOCUSGROUP =
   typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'focusGroup');
@@ -292,6 +326,7 @@ export function CharactersPage() {
   const characters = useAppStore((s) => s.characters);
   const places = useAppStore((s) => s.places);
   const activeWorld = useAppStore((s) => s.activeWorld);
+  const systemConfig = useAppStore((s) => s.systemConfig);
   const refreshWorld = useAppStore((s) => s.refreshWorld);
   const pushToast = useAppStore((s) => s.pushToast);
   const pushApiError = useAppStore((s) => s.pushApiError);
@@ -332,6 +367,7 @@ export function CharactersPage() {
   const [exportingCharId, setExportingCharId] = useState<string | null>(null);
 
   const personaPanelRef = useRef<HTMLDivElement | null>(null);
+  const schedulePanelRef = useRef<HTMLDivElement | null>(null);
   const charTabListRef = useRef<HTMLDivElement | null>(null);
   const sectionTabListRef = useRef<HTMLDivElement | null>(null);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -347,7 +383,9 @@ export function CharactersPage() {
   const prevSelectedCharIdRef = useRef<string | null>(null);
   const prevSectionRef = useRef<CharacterSection | null>(null);
 
-  const queryCharId = searchParams.get('character_id');
+  const queryCharId = searchParams.get('character_id') || searchParams.get('char');
+  const rawQueryDate = searchParams.get('date');
+  const validQueryDate = isValidIsoDate(rawQueryDate) ? rawQueryDate : undefined;
   const section: CharacterSection = parseSection(searchParams.get('section'));
 
   // Single source of truth: URL ?character_id= if valid, else local fallback, else first character
@@ -480,11 +518,36 @@ export function CharactersPage() {
 
   const syncUrlParams = (charId: string, nextSection: CharacterSection) => {
     const next = new URLSearchParams(searchParams);
+    next.delete('char');
     if (charId) next.set('character_id', charId);
     else next.delete('character_id');
     next.set('section', nextSection);
+    if (nextSection !== 'schedule') {
+      next.delete('date');
+    }
     setSearchParams(next, { replace: true });
   };
+
+  const handleScheduleDateChange = useCallback(
+    (nextDate: string) => {
+      if (!isValidIsoDate(nextDate)) return;
+      const tz = systemConfig?.system_timezone || 'Asia/Shanghai';
+      const todayStr = getTzTodayStr(tz);
+      const nextParam = nextDate === todayStr ? null : nextDate;
+      setSearchParams(
+        (prev) => {
+          const currentParam = prev.get('date');
+          if (currentParam === nextParam) return prev;
+          const next = new URLSearchParams(prev);
+          if (nextParam === null) next.delete('date');
+          else next.set('date', nextParam);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams, systemConfig?.system_timezone],
+  );
 
   const requestLeaveDirtyEdit = (actionLabel: string, onConfirm: () => void) => {
     if (section !== 'persona' || !isEditingPersona || !editDirty) {
@@ -574,6 +637,21 @@ export function CharactersPage() {
         block: 'nearest',
       });
     }, 50);
+  };
+
+  const handleOpenScheduleFromHero = () => {
+    if (section === 'schedule') {
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      schedulePanelRef.current?.scrollIntoView({
+        behavior: reducedMotion ? 'auto' : 'smooth',
+        block: 'nearest',
+      });
+      return;
+    }
+    handleSelectSection('schedule');
   };
 
   const handleStartEditPersona = (focusField?: CharacterFormFocusRequest['field']) => {
@@ -1200,7 +1278,7 @@ export function CharactersPage() {
               </div>
               <h2 className="text-base font-bold text-[#2C2520]">还没有角色入住{worldShortName}</h2>
               <p className="text-xs text-[#6E6259] max-w-md mx-auto leading-relaxed [text-wrap:pretty]">
-                先创建第一位居民角色或导入已有角色卡，即可在这里统一管理她的人设档案、固定作息与每日衣橱穿搭。
+                先创建第一位居民角色或导入已有角色卡，即可在这里统一管理她的人设档案、固定作息、每日衣橱穿搭与今日日程。
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
                 <button
@@ -1244,24 +1322,27 @@ export function CharactersPage() {
                   onEdit={() => handleStartEditPersona()}
                   onExport={() => handleExportCharacter(selectedChar)}
                   onDelete={() => handleDeleteCharacter(selectedChar)}
+                  onOpenSchedule={handleOpenScheduleFromHero}
+                  activeSection={section}
                   onPreviewImage={(payload) => setLightbox(payload)}
                   exporting={exportingCharId === selectedChar.id}
                   deleting={deletingCharId === selectedChar.id}
                 />
 
-                {/* Refined 2-Tab Segmented Switcher (WAI-ARIA Tablist + URL ?section= Sync) */}
+                {/* Refined 3-Tab Segmented Switcher (WAI-ARIA Tablist + URL ?section= Sync) */}
                 <div
                   ref={sectionTabListRef}
                   role="tablist"
                   aria-label="角色详情分区"
                   onKeyDown={(e) => handleTabListKeyDown(e, false)}
                   {...({ focusgroup: 'tablist wrap nomemory' } as Record<string, unknown>)}
-                  className="grid grid-cols-2 sm:inline-flex flex-nowrap items-center gap-1 p-1 rounded-2xl bg-[#F4EFE6] border border-[#E8E0D5] max-w-full"
+                  className="grid grid-cols-3 sm:inline-flex flex-nowrap items-center gap-1 p-1 rounded-2xl bg-[#F4EFE6] border border-[#E8E0D5] max-w-full"
                 >
                   {(
                     [
                       ['wardrobe', 'char-section-wardrobe', '衣橱与穿搭', Shirt],
                       ['persona', 'char-section-persona', '人设与固定作息', FileText],
+                      ['schedule', 'char-section-schedule', '今日日程', CalendarClock],
                     ] as const
                   ).map(([key, testId, label, Icon]) => {
                     const active = section === key;
@@ -1277,14 +1358,14 @@ export function CharactersPage() {
                         onClick={() => handleSelectSection(key)}
                         onFocus={(e) => scrollTabIntoView(e.currentTarget)}
                         {...(active ? ({ focusgroupstart: '' } as Record<string, unknown>) : {})}
-                        className={`tide-tab shrink-0 inline-flex items-center justify-center gap-1.5 min-h-9 px-3.5 py-2 rounded-xl text-xs font-semibold motion-safe:transition-colors whitespace-nowrap cursor-pointer ${TAB_FOCUS_RING_CLS} ${
+                        className={`tide-tab min-w-0 shrink-0 inline-flex items-center justify-center gap-1 sm:gap-1.5 min-h-9 px-1.5 sm:px-3.5 py-2 rounded-xl text-[11px] sm:text-xs font-semibold motion-safe:transition-colors whitespace-nowrap cursor-pointer ${TAB_FOCUS_RING_CLS} ${
                           active
                             ? 'bg-[#FFFDFA] text-[#B35B3D] shadow-xs border border-[#E7CFC3]'
                             : 'text-[#6E6259] hover:text-[#2C2520] border border-transparent'
                         }`}
                       >
-                        <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        <span>{label}</span>
+                        <Icon className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{label}</span>
                         {key === 'persona' && isEditingPersona && editDirty && (
                           <>
                             <span
@@ -1313,6 +1394,14 @@ export function CharactersPage() {
                       refGenBackend={refGenBackend}
                       onRefGenBackendChange={handleSelectRefBackend}
                     />
+                  ) : section === 'schedule' ? (
+                    <div ref={schedulePanelRef} className="min-w-0">
+                      <CharacterSchedulePanel
+                        character={selectedChar}
+                        initialDate={validQueryDate}
+                        onDateChange={handleScheduleDateChange}
+                      />
+                    </div>
                   ) : (
                     <div ref={personaPanelRef} className="min-w-0">
                       {isEditingPersona ? (

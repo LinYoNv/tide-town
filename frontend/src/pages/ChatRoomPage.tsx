@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -10,7 +11,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowDown,
   ArrowLeft,
@@ -66,6 +67,23 @@ import {
   type SseEvent,
 } from '../lib/api';
 import {
+  DEFAULT_NEAR_BOTTOM_THRESHOLD_PX,
+  PROGRAMMATIC_AUTO_SCROLL_GRACE_MS,
+  PROGRAMMATIC_SMOOTH_SCROLL_GRACE_MS,
+  SNAP_BOTTOM_EPSILON_PX,
+  TOUCH_SCROLL_UP_THRESHOLD_PX,
+  USER_SCROLL_INTENT_WINDOW_MS,
+  computeDistanceFromBottom,
+  computeNextPinTimeoutDelayMs,
+  isProgrammaticScrollActive,
+  isUpwardScrollKeyEvent,
+  isWithinBottomThreshold,
+  resolveScrollEventState,
+  shouldArmInitialBottomPin,
+  shouldSnapToBottomOnContentGrowth,
+  type ProgrammaticScrollGuard,
+} from '../lib/chatAutoScroll';
+import {
   StreamDraftRegistry,
   applyActiveSnapshotToTimeline,
   extractStreamFallbackMeta,
@@ -113,7 +131,7 @@ import {
 
 const TIMELINE_PAGE_SIZE = 50;
 const MAX_JUMP_FETCH_PAGES = 4;
-const NEAR_BOTTOM_THRESHOLD_PX = 96;
+const NEAR_BOTTOM_THRESHOLD_PX = DEFAULT_NEAR_BOTTOM_THRESHOLD_PX;
 const AUTOPLAY_VOICE_STORAGE_KEY = 'rp_town_chat_autoplay_voice';
 const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D4E]';
@@ -1400,6 +1418,7 @@ function extractPendingGiftFromWs(raw: Record<string, unknown>): WardrobePending
 
 export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const { roomId, target } = useParams<{ roomId?: string; target?: string }>();
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
@@ -1664,6 +1683,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const moreMenuPanelRef = useRef<HTMLDivElement | null>(null);
   const moreMenuEnterFocusRef = useRef(false);
   const messageListRef = useRef<HTMLDivElement | null>(null);
+  const messageListContentRef = useRef<HTMLDivElement | null>(null);
   const msgRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const highlightTimerRef = useRef<number | null>(null);
   const activePopoverCharIdRef = useRef<string | null>(null);
@@ -1700,9 +1720,32 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const generatingImageIdsRef = useRef<Set<number>>(new Set());
   const lastImageFailToastByMsgRef = useRef<Map<number, number>>(new Map());
 
-  // Scroll stickiness, pagination, drag counter, bookmark set, and silent catch-up refs
+  // Scroll stickiness, initial bottom-pin stabilization, pagination, drag counter, bookmark set, and silent catch-up refs
+  const loadingTimelineRef = useRef(loadingTimeline);
+  loadingTimelineRef.current = loadingTimeline;
   const isNearBottomRef = useRef(true);
   const pendingInitialScrollRef = useRef(true);
+  const initialPinActiveRef = useRef(false);
+  const initialPinStartedAtRef = useRef(0);
+  const initialPinTimerRef = useRef<number | null>(null);
+  const initialSnapRafRef = useRef<number | null>(null);
+  const growthSnapRafRef = useRef<number | null>(null);
+  const prependAnchorPendingRef = useRef(false);
+  const prependAnchorRaf1Ref = useRef<number | null>(null);
+  const prependAnchorRaf2Ref = useRef<number | null>(null);
+  const highlightMsgParamRef = useRef<number | null>(null);
+  const highlightJumpActiveRef = useRef(false);
+  const hydratedRoomKeyRef = useRef<string | null>(null);
+  const programmaticScrollRef = useRef<ProgrammaticScrollGuard | null>(null);
+  const userScrollIntentUntilRef = useRef(0);
+  const pointerDownInListRef = useRef(false);
+  const touchStartYRef = useRef<number | null>(null);
+  const touchMinYRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const lastScrollHeightRef = useRef(0);
+  const lastClientHeightRef = useRef(0);
+  const prevLocationKeyRef = useRef(location.key);
+  const prevRoomKeyForLocationRef = useRef(roomKey);
   const hasMoreHistoryRef = useRef(false);
   hasMoreHistoryRef.current = hasMoreHistory;
   const loadingOlderRef = useRef(false);
@@ -1782,24 +1825,253 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     }
   }, [clearScheduleBannerTimers]);
 
-  const scrollMessageListToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
-    const el = messageListRef.current;
-    if (!el) return;
-    if (typeof el.scrollTo === 'function') {
-      el.scrollTo({ top: el.scrollHeight, behavior });
-    } else {
-      el.scrollTop = el.scrollHeight;
+  const clearInitialPinTimer = useCallback(() => {
+    if (initialPinTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(initialPinTimerRef.current);
+      initialPinTimerRef.current = null;
     }
   }, []);
+
+  const cancelPendingSnapRafs = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (initialSnapRafRef.current !== null) {
+      window.cancelAnimationFrame(initialSnapRafRef.current);
+      initialSnapRafRef.current = null;
+    }
+    if (growthSnapRafRef.current !== null) {
+      window.cancelAnimationFrame(growthSnapRafRef.current);
+      growthSnapRafRef.current = null;
+    }
+  }, []);
+
+  const cancelPrependAnchorRafs = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (prependAnchorRaf1Ref.current !== null) {
+      window.cancelAnimationFrame(prependAnchorRaf1Ref.current);
+      prependAnchorRaf1Ref.current = null;
+    }
+    if (prependAnchorRaf2Ref.current !== null) {
+      window.cancelAnimationFrame(prependAnchorRaf2Ref.current);
+      prependAnchorRaf2Ref.current = null;
+    }
+  }, []);
+
+  const disarmInitialPin = useCallback(() => {
+    initialPinActiveRef.current = false;
+    initialPinStartedAtRef.current = 0;
+    clearInitialPinTimer();
+    if (initialSnapRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(initialSnapRafRef.current);
+      initialSnapRafRef.current = null;
+    }
+  }, [clearInitialPinTimer]);
+
+  const scheduleInitialPinIdleRelease = useCallback(() => {
+    clearInitialPinTimer();
+    if (!initialPinActiveRef.current || typeof window === 'undefined') return;
+    const delayMs = computeNextPinTimeoutDelayMs({
+      startedAtMs: initialPinStartedAtRef.current,
+      nowMs: Date.now(),
+    });
+    if (delayMs <= 0) {
+      initialPinActiveRef.current = false;
+      return;
+    }
+    initialPinTimerRef.current = window.setTimeout(() => {
+      initialPinTimerRef.current = null;
+      initialPinActiveRef.current = false;
+    }, delayMs);
+  }, [clearInitialPinTimer]);
+
+  const scrollMessageListToBottom = useCallback(
+    (behavior: ScrollBehavior = 'smooth', opts?: { force?: boolean }) => {
+      const el = messageListRef.current;
+      if (!el) return;
+      const distance = computeDistanceFromBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
+      if (!opts?.force && distance <= SNAP_BOTTOM_EPSILON_PX) {
+        lastScrollTopRef.current = el.scrollTop;
+        lastScrollHeightRef.current = el.scrollHeight;
+        lastClientHeightRef.current = el.clientHeight;
+        return;
+      }
+      const now = Date.now();
+      const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (behavior === 'auto') {
+        el.scrollTop = el.scrollHeight;
+        const landedTop = el.scrollTop;
+        programmaticScrollRef.current = {
+          mode: 'auto',
+          targetTop: landedTop,
+          untilMs: now + PROGRAMMATIC_AUTO_SCROLL_GRACE_MS,
+        };
+        lastScrollTopRef.current = landedTop;
+      } else {
+        programmaticScrollRef.current = {
+          mode: 'smooth',
+          targetTop,
+          untilMs: now + PROGRAMMATIC_SMOOTH_SCROLL_GRACE_MS,
+        };
+        if (typeof el.scrollTo === 'function') {
+          el.scrollTo({ top: el.scrollHeight, behavior });
+        } else {
+          el.scrollTop = el.scrollHeight;
+        }
+      }
+      lastScrollHeightRef.current = el.scrollHeight;
+      lastClientHeightRef.current = el.clientHeight;
+    },
+    [],
+  );
+
+  const canSnapToBottomNow = useCallback(
+    () =>
+      shouldSnapToBottomOnContentGrowth({
+        pinActive: initialPinActiveRef.current,
+        isNearBottom: isNearBottomRef.current,
+        loadingOlderHistory: loadingOlderRef.current || prependAnchorPendingRef.current,
+        hasHighlightMsg: highlightJumpActiveRef.current,
+      }),
+    [],
+  );
+
+  const snapDuringContentGrowth = useCallback(
+    (opts?: { scheduleFollowUpFrame?: boolean }) => {
+      const runSnap = () => {
+        if (loadingTimelineRef.current || messagesRef.current.length === 0) return;
+        if (!canSnapToBottomNow()) return;
+        isNearBottomRef.current = true;
+        setShowScrollBottomBtn((prev) => (prev ? false : prev));
+        scrollMessageListToBottom('auto');
+        if (initialPinActiveRef.current) {
+          scheduleInitialPinIdleRelease();
+        }
+      };
+
+      runSnap();
+
+      if (
+        opts?.scheduleFollowUpFrame &&
+        typeof window !== 'undefined' &&
+        growthSnapRafRef.current === null
+      ) {
+        growthSnapRafRef.current = window.requestAnimationFrame(() => {
+          growthSnapRafRef.current = null;
+          runSnap();
+        });
+      }
+    },
+    [canSnapToBottomNow, scheduleInitialPinIdleRelease, scrollMessageListToBottom],
+  );
+
+  const armInitialBottomPinAndSnap = useCallback(() => {
+    highlightJumpActiveRef.current = false;
+    initialPinActiveRef.current = true;
+    initialPinStartedAtRef.current = Date.now();
+    scheduleInitialPinIdleRelease();
+    isNearBottomRef.current = true;
+    setShowScrollBottomBtn((prev) => (prev ? false : prev));
+    scrollMessageListToBottom('auto', { force: true });
+
+    if (typeof window !== 'undefined') {
+      if (initialSnapRafRef.current !== null) {
+        window.cancelAnimationFrame(initialSnapRafRef.current);
+      }
+      initialSnapRafRef.current = window.requestAnimationFrame(() => {
+        initialSnapRafRef.current = null;
+        if (loadingTimelineRef.current || messagesRef.current.length === 0) return;
+        if (!canSnapToBottomNow()) return;
+        isNearBottomRef.current = true;
+        setShowScrollBottomBtn((prev) => (prev ? false : prev));
+        scrollMessageListToBottom('auto');
+        if (initialPinActiveRef.current) {
+          scheduleInitialPinIdleRelease();
+        }
+      });
+    }
+  }, [canSnapToBottomNow, scheduleInitialPinIdleRelease, scrollMessageListToBottom]);
+
+  const scrollTailMessageIntoView = useCallback(
+    (msgId: number) => {
+      const cur = messagesRef.current;
+      if (cur.length === 0 || cur[cur.length - 1].id !== msgId || !canSnapToBottomNow()) {
+        return;
+      }
+      window.requestAnimationFrame(() => {
+        if (!canSnapToBottomNow()) return;
+        if (initialPinActiveRef.current) {
+          snapDuringContentGrowth();
+        } else {
+          scrollMessageListToBottom('smooth');
+        }
+      });
+    },
+    [canSnapToBottomNow, scrollMessageListToBottom, snapDuringContentGrowth],
+  );
 
   const handleMessageListScroll = useCallback(() => {
     const el = messageListRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const near = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
-    isNearBottomRef.current = near;
-    setShowScrollBottomBtn((prev) => (prev === !near ? prev : !near));
-  }, []);
+    const now = Date.now();
+    const prevScrollTop = lastScrollTopRef.current;
+    const prevScrollHeight = lastScrollHeightRef.current;
+    const prevClientHeight = lastClientHeightRef.current;
+    const nextScrollTop = el.scrollTop;
+    const nextScrollHeight = el.scrollHeight;
+    const nextClientHeight = el.clientHeight;
+
+    const programmatic = isProgrammaticScrollActive({
+      guard: programmaticScrollRef.current,
+      nowMs: now,
+      prevScrollTop,
+      nextScrollTop,
+    });
+    if (!programmatic && programmaticScrollRef.current !== null) {
+      programmaticScrollRef.current = null;
+    }
+
+    const userIntentActive =
+      pointerDownInListRef.current || now <= userScrollIntentUntilRef.current;
+
+    const resolution = resolveScrollEventState({
+      scrollHeight: nextScrollHeight,
+      scrollTop: nextScrollTop,
+      clientHeight: nextClientHeight,
+      prevScrollTop,
+      prevScrollHeight,
+      prevClientHeight,
+      pinActive: initialPinActiveRef.current,
+      wasNearBottom: isNearBottomRef.current,
+      isProgrammaticScroll: programmatic,
+      userIntentActive,
+      loadingOlderHistory: loadingOlderRef.current || prependAnchorPendingRef.current,
+      hasHighlightMsg: highlightJumpActiveRef.current,
+      thresholdPx: NEAR_BOTTOM_THRESHOLD_PX,
+    });
+
+    if (
+      programmatic &&
+      programmaticScrollRef.current?.mode === 'smooth' &&
+      resolution.distanceFromBottom <= SNAP_BOTTOM_EPSILON_PX
+    ) {
+      programmaticScrollRef.current = null;
+    }
+
+    lastScrollTopRef.current = nextScrollTop;
+    lastScrollHeightRef.current = nextScrollHeight;
+    lastClientHeightRef.current = nextClientHeight;
+
+    if (initialPinActiveRef.current && !resolution.nextPinActive) {
+      disarmInitialPin();
+    }
+    isNearBottomRef.current = resolution.nextIsNearBottom;
+    setShowScrollBottomBtn((prev) =>
+      prev === resolution.showScrollBottomBtn ? prev : resolution.showScrollBottomBtn,
+    );
+
+    if (resolution.shouldSnapBack) {
+      snapDuringContentGrowth();
+    }
+  }, [disarmInitialPin, snapDuringContentGrowth]);
 
   const clearPendingDeltas = useCallback(() => {
     if (deltaRafIdRef.current !== null && typeof window !== 'undefined') {
@@ -1834,14 +2106,14 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       return changed ? next : prev;
     });
 
-    if (isNearBottomRef.current && typeof window !== 'undefined') {
+    if (canSnapToBottomNow() && typeof window !== 'undefined') {
       window.requestAnimationFrame(() => {
-        if (isNearBottomRef.current) {
+        if (canSnapToBottomNow()) {
           scrollMessageListToBottom('auto');
         }
       });
     }
-  }, [scrollMessageListToBottom]);
+  }, [canSnapToBottomNow, scrollMessageListToBottom]);
 
   const clearRoomStreamTracking = useCallback(
     (opts?: { resetClosedDrafts?: boolean }) => {
@@ -2623,6 +2895,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const mentionParam = searchParams.get('mention');
   const draftParam = searchParams.get('draft');
   const highlightMsgParam = parsePositiveInt(searchParams.get('highlight_msg'));
+  highlightMsgParamRef.current = highlightMsgParam;
 
   useEffect(() => {
     if (!mentionParam && !draftParam) {
@@ -2745,10 +3018,24 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     const bufferedWsEvents: WsMessage[] = [];
 
     clearRoomStreamTracking({ resetClosedDrafts: true });
+    disarmInitialPin();
+    cancelPendingSnapRafs();
+    cancelPrependAnchorRafs();
+    prependAnchorPendingRef.current = false;
+    programmaticScrollRef.current = null;
+    userScrollIntentUntilRef.current = 0;
+    pointerDownInListRef.current = false;
+    touchStartYRef.current = null;
+    touchMinYRef.current = null;
+    lastScrollTopRef.current = 0;
+    lastScrollHeightRef.current = 0;
+    lastClientHeightRef.current = 0;
+    hydratedRoomKeyRef.current = null;
     stoppingRef.current = false;
     pendingUnseqPhoneCharReplyRef.current = false;
     pendingInitialScrollRef.current = true;
-    isNearBottomRef.current = true;
+    highlightJumpActiveRef.current = Boolean(highlightMsgParamRef.current);
+    isNearBottomRef.current = !highlightMsgParamRef.current;
     dragDepthRef.current = 0;
     autoPlayQueueRef.current = [];
     activeAutoPlayMsgIdRef.current = null;
@@ -2943,6 +3230,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         }
       } finally {
         if (!cancelled) {
+          hydratedRoomKeyRef.current = roomKey;
           setLoadingTimeline(false);
         }
       }
@@ -2976,6 +3264,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     clearRoomStreamTracking,
     clearScheduleBannerTimers,
     syncPhoneReadReceipt,
+    disarmInitialPin,
+    cancelPendingSnapRafs,
+    cancelPrependAnchorRafs,
   ]);
 
   // Silent catch-up on WS reconnect, returning to foreground, & same-path native deep-link tap
@@ -2989,6 +3280,15 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       }
     };
     const handleDeepLinkRefresh = () => {
+      if (
+        !loadingTimelineRef.current &&
+        shouldArmInitialBottomPin({
+          hasHighlightMsg: Boolean(highlightMsgParamRef.current),
+          messageCount: messagesRef.current.length,
+        })
+      ) {
+        armInitialBottomPinAndSnap();
+      }
       void syncLatestRoomStateSilent(roomKey);
     };
     if (typeof document !== 'undefined') {
@@ -3006,7 +3306,42 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         window.removeEventListener('rptown:deeplink-refresh', handleDeepLinkRefresh);
       }
     };
-  }, [roomKey, syncLatestRoomStateSilent]);
+  }, [roomKey, syncLatestRoomStateSilent, armInitialBottomPinAndSnap]);
+
+  // Re-arm initial bottom pin when explicitly re-entering the SAME route (e.g. from phone list / map / toast)
+  useEffect(() => {
+    const isSameRoomReentry =
+      prevRoomKeyForLocationRef.current === roomKey &&
+      prevLocationKeyRef.current !== location.key;
+    prevRoomKeyForLocationRef.current = roomKey;
+    prevLocationKeyRef.current = location.key;
+    if (!isSameRoomReentry) return;
+
+    highlightJumpActiveRef.current = Boolean(highlightMsgParam);
+    if (loadingTimelineRef.current) {
+      pendingInitialScrollRef.current = true;
+      return;
+    }
+    if (
+      shouldArmInitialBottomPin({
+        hasHighlightMsg: Boolean(highlightMsgParam),
+        messageCount: messagesRef.current.length,
+      })
+    ) {
+      armInitialBottomPinAndSnap();
+    } else {
+      disarmInitialPin();
+      if (highlightMsgParam) {
+        isNearBottomRef.current = false;
+      }
+    }
+  }, [
+    location.key,
+    roomKey,
+    highlightMsgParam,
+    armInitialBottomPinAndSnap,
+    disarmInitialPin,
+  ]);
 
   const recordMemoryCurated = useCallback(
     (raw: Record<string, unknown>, fallbackAnchorId?: number | null) => {
@@ -3228,16 +3563,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           return;
         }
 
-        const scrollIfTail = () => {
-          const cur = messagesRef.current;
-          if (isNearBottomRef.current && cur.length > 0 && cur[cur.length - 1].id === msgId) {
-            window.requestAnimationFrame(() => {
-              if (isNearBottomRef.current) {
-                scrollMessageListToBottom('smooth');
-              }
-            });
-          }
-        };
+        const scrollIfTail = () => scrollTailMessageIntoView(msgId);
 
         const existsNow = messagesRef.current.some((m) => m.id === msgId);
 
@@ -3332,7 +3658,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         }
       },
     );
-  }, [enqueueAutoPlayMessage, handleAudioAssetReady, scrollMessageListToBottom]);
+  }, [enqueueAutoPlayMessage, handleAudioAssetReady, scrollTailMessageIntoView]);
 
   const clearGeneratingImage = useCallback((messageId: number) => {
     generatingImageIdsRef.current.delete(messageId);
@@ -3468,16 +3794,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           return;
         }
 
-        const scrollIfTail = () => {
-          const cur = messagesRef.current;
-          if (isNearBottomRef.current && cur.length > 0 && cur[cur.length - 1].id === msgId) {
-            window.requestAnimationFrame(() => {
-              if (isNearBottomRef.current) {
-                scrollMessageListToBottom('smooth');
-              }
-            });
-          }
-        };
+        const scrollIfTail = () => scrollTailMessageIntoView(msgId);
 
         if (evt.type === 'message.image_generating') {
           const imgMode = normalizeChatImageMode(evt.mode ?? inner.mode);
@@ -3522,7 +3839,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     appendAttachmentToMessage,
     clearGeneratingImage,
     pushImageGenErrorOnce,
-    scrollMessageListToBottom,
+    scrollTailMessageIntoView,
   ]);
 
   // Register active phone room (`phone:dm:<charId>` and `phone:group`) with proactiveBridge so
@@ -4103,32 +4420,203 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     }
   };
 
-  // Instant scroll to bottom on initial room load (no slow dizzy scroll),
-  // and sticky-bottom auto-scroll on subsequent arrivals ONLY while user stays near bottom.
+  // Track async content growth (content-visibility: auto, lazy <img>, AudioBubble, gift cards)
+  // and user-initiated upward scroll gestures so initial entry lands cleanly at the bottom
+  // without ever fighting the user's scrollbar.
   useEffect(() => {
-    if (loadingTimeline) return;
+    const scrollEl = messageListRef.current;
+    const contentEl = messageListContentRef.current;
+    if (!scrollEl || !contentEl) return;
+
+    const markUserUpwardIntentAndDisarm = () => {
+      programmaticScrollRef.current = null;
+      userScrollIntentUntilRef.current = Date.now() + USER_SCROLL_INTENT_WINDOW_MS;
+      if (initialPinActiveRef.current) {
+        disarmInitialPin();
+      }
+    };
+
+    const handleWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0) {
+        markUserUpwardIntentAndDisarm();
+      }
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 0) return;
+      const y = e.touches[0].clientY;
+      touchStartYRef.current = y;
+      touchMinYRef.current = y;
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (touchStartYRef.current === null || e.touches.length === 0) return;
+      const currentY = e.touches[0].clientY;
+      const minY =
+        touchMinYRef.current === null ? currentY : Math.min(touchMinYRef.current, currentY);
+      touchMinYRef.current = minY;
+      // Dragging a finger downward scrolls the message list UP toward older history.
+      if (currentY - minY >= TOUCH_SCROLL_UP_THRESHOLD_PX) {
+        markUserUpwardIntentAndDisarm();
+      }
+    };
+
+    const handleTouchEnd = () => {
+      touchStartYRef.current = null;
+      touchMinYRef.current = null;
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
+      pointerDownInListRef.current = true;
+      userScrollIntentUntilRef.current = Date.now() + USER_SCROLL_INTENT_WINDOW_MS;
+    };
+
+    const handleWindowPointerUp = () => {
+      if (!pointerDownInListRef.current) return;
+      pointerDownInListRef.current = false;
+      userScrollIntentUntilRef.current = Date.now() + USER_SCROLL_INTENT_WINDOW_MS;
+    };
+
+    const handleWindowKeyDown = (e: globalThis.KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toUpperCase() ?? '';
+      const isEditableTarget = Boolean(
+        tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          targetEl?.isContentEditable,
+      );
+      if (
+        isUpwardScrollKeyEvent({
+          key: e.key,
+          shiftKey: e.shiftKey,
+          isEditableTarget,
+        })
+      ) {
+        markUserUpwardIntentAndDisarm();
+      }
+    };
+
+    const handleCaptureLoad = (e: Event) => {
+      const targetEl = e.target as HTMLElement | null;
+      if (!targetEl || targetEl.tagName !== 'IMG') return;
+      snapDuringContentGrowth({ scheduleFollowUpFrame: true });
+    };
+
+    scrollEl.addEventListener('wheel', handleWheel, { passive: true });
+    scrollEl.addEventListener('touchstart', handleTouchStart, { passive: true });
+    scrollEl.addEventListener('touchmove', handleTouchMove, { passive: true });
+    scrollEl.addEventListener('touchend', handleTouchEnd, { passive: true });
+    scrollEl.addEventListener('touchcancel', handleTouchEnd, { passive: true });
+    scrollEl.addEventListener('pointerdown', handlePointerDown, { passive: true });
+    scrollEl.addEventListener('load', handleCaptureLoad, true);
+    window.addEventListener('pointerup', handleWindowPointerUp, { passive: true });
+    window.addEventListener('pointercancel', handleWindowPointerUp, { passive: true });
+    window.addEventListener('keydown', handleWindowKeyDown, { passive: true });
+
+    let lastContentHeight = contentEl.getBoundingClientRect().height;
+    let lastViewportHeight = scrollEl.clientHeight;
+    let resizeObserver: ResizeObserver | null = null;
+
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver((entries) => {
+        let shouldSnap = false;
+        for (const entry of entries) {
+          const nextHeight = entry.contentRect.height;
+          if (entry.target === contentEl) {
+            if (Math.abs(nextHeight - lastContentHeight) > SNAP_BOTTOM_EPSILON_PX) {
+              const grew = nextHeight > lastContentHeight + SNAP_BOTTOM_EPSILON_PX;
+              lastContentHeight = nextHeight;
+              if (grew || initialPinActiveRef.current) {
+                shouldSnap = true;
+              }
+            }
+          } else if (entry.target === scrollEl) {
+            if (Math.abs(nextHeight - lastViewportHeight) > SNAP_BOTTOM_EPSILON_PX) {
+              const shrank = nextHeight < lastViewportHeight - SNAP_BOTTOM_EPSILON_PX;
+              lastViewportHeight = nextHeight;
+              if (shrank || initialPinActiveRef.current) {
+                shouldSnap = true;
+              }
+            }
+          }
+        }
+        if (shouldSnap) {
+          snapDuringContentGrowth({ scheduleFollowUpFrame: true });
+        }
+      });
+      resizeObserver.observe(contentEl);
+      resizeObserver.observe(scrollEl);
+    }
+
+    return () => {
+      scrollEl.removeEventListener('wheel', handleWheel);
+      scrollEl.removeEventListener('touchstart', handleTouchStart);
+      scrollEl.removeEventListener('touchmove', handleTouchMove);
+      scrollEl.removeEventListener('touchend', handleTouchEnd);
+      scrollEl.removeEventListener('touchcancel', handleTouchEnd);
+      scrollEl.removeEventListener('pointerdown', handlePointerDown);
+      scrollEl.removeEventListener('load', handleCaptureLoad, true);
+      window.removeEventListener('pointerup', handleWindowPointerUp);
+      window.removeEventListener('pointercancel', handleWindowPointerUp);
+      window.removeEventListener('keydown', handleWindowKeyDown);
+      resizeObserver?.disconnect();
+      disarmInitialPin();
+      cancelPendingSnapRafs();
+      cancelPrependAnchorRafs();
+    };
+  }, [
+    cancelPendingSnapRafs,
+    cancelPrependAnchorRafs,
+    disarmInitialPin,
+    snapDuringContentGrowth,
+  ]);
+
+  // Instant scroll to bottom on initial room load (before paint, pinned across async height growth),
+  // and sticky-bottom auto-scroll on subsequent arrivals ONLY while user stays near bottom.
+  useLayoutEffect(() => {
+    if (loadingTimeline || hydratedRoomKeyRef.current !== roomKey) return;
     if (pendingInitialScrollRef.current) {
       pendingInitialScrollRef.current = false;
-      if (!highlightMsgParam && messages.length > 0) {
-        isNearBottomRef.current = true;
-        setShowScrollBottomBtn(false);
-        window.requestAnimationFrame(() => {
-          scrollMessageListToBottom('auto');
-        });
+      if (
+        shouldArmInitialBottomPin({
+          hasHighlightMsg: Boolean(highlightMsgParam),
+          messageCount: messages.length,
+        })
+      ) {
+        armInitialBottomPinAndSnap();
+      } else {
+        disarmInitialPin();
+        if (highlightMsgParam) {
+          isNearBottomRef.current = false;
+        }
       }
       return;
     }
     if (
-      isNearBottomRef.current &&
+      loadingOlderRef.current ||
+      prependAnchorPendingRef.current ||
+      highlightJumpActiveRef.current
+    ) {
+      return;
+    }
+    if (
+      (initialPinActiveRef.current || isNearBottomRef.current) &&
       (messages.length > 0 ||
         sending ||
         curatedBadges.length > 0 ||
         pendingGifts.length > 0 ||
         asleepNoticeLines.length > 0)
     ) {
-      scrollMessageListToBottom('smooth');
+      if (initialPinActiveRef.current) {
+        snapDuringContentGrowth();
+      } else {
+        scrollMessageListToBottom('smooth');
+      }
     }
   }, [
+    roomKey,
     loadingTimeline,
     highlightMsgParam,
     messages.length,
@@ -4136,6 +4624,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     curatedBadges.length,
     pendingGifts.length,
     asleepNoticeLines.length,
+    armInitialBottomPinAndSnap,
+    disarmInitialPin,
+    snapDuringContentGrowth,
     scrollMessageListToBottom,
   ]);
 
@@ -4234,12 +4725,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       return { loadedCount: 0, hasMore: false, merged: messagesRef.current };
     }
     const minSeq = Math.min(...persistedSeqs);
-    const container = messageListRef.current;
-    const prevScrollHeight = container?.scrollHeight ?? 0;
-    const prevScrollTop = container?.scrollTop ?? 0;
+    disarmInitialPin();
 
     loadingOlderRef.current = true;
+    prependAnchorPendingRef.current = true;
     setLoadingOlder(true);
+    let scheduledAnchorRestore = false;
     try {
       const olderList = await api.getTimeline({
         room_key: targetRoomKey,
@@ -4256,6 +4747,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       hasMoreHistoryRef.current = nextHasMore;
       setHasMoreHistory(nextHasMore);
 
+      const container = messageListRef.current;
+      const prevScrollHeight = container?.scrollHeight ?? 0;
+      const prevScrollTop = container?.scrollTop ?? 0;
+
       const nextMerged = mergeTimelineById(messagesRef.current, olderList, {
         preserveLocalAudio: true,
         bookmarkedIds: bookmarkedIdsSetRef.current,
@@ -4264,11 +4759,41 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       setMessages(nextMerged);
 
       if (container && olderList.length > 0) {
-        window.requestAnimationFrame(() => {
+        scheduledAnchorRestore = true;
+        cancelPrependAnchorRafs();
+        prependAnchorRaf1Ref.current = window.requestAnimationFrame(() => {
+          prependAnchorRaf1Ref.current = null;
+          if (activeRoomKeyRef.current !== targetRoomKey) {
+            prependAnchorPendingRef.current = false;
+            return;
+          }
           const delta = container.scrollHeight - prevScrollHeight;
           if (delta > 0) {
             container.scrollTop = prevScrollTop + delta;
+            const landedTop = container.scrollTop;
+            programmaticScrollRef.current = {
+              mode: 'auto',
+              targetTop: landedTop,
+              untilMs: Date.now() + PROGRAMMATIC_AUTO_SCROLL_GRACE_MS,
+            };
           }
+          lastScrollTopRef.current = container.scrollTop;
+          lastScrollHeightRef.current = container.scrollHeight;
+          lastClientHeightRef.current = container.clientHeight;
+          const nearAfterPrepend = isWithinBottomThreshold(
+            container.scrollHeight,
+            container.scrollTop,
+            container.clientHeight,
+            NEAR_BOTTOM_THRESHOLD_PX,
+          );
+          isNearBottomRef.current = nearAfterPrepend;
+          setShowScrollBottomBtn((prev) =>
+            prev === !nearAfterPrepend ? prev : !nearAfterPrepend,
+          );
+          prependAnchorRaf2Ref.current = window.requestAnimationFrame(() => {
+            prependAnchorRaf2Ref.current = null;
+            prependAnchorPendingRef.current = false;
+          });
         });
       }
       return { loadedCount: olderList.length, hasMore: nextHasMore, merged: nextMerged };
@@ -4278,13 +4803,18 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     } finally {
       loadingOlderRef.current = false;
       setLoadingOlder(false);
+      if (!scheduledAnchorRestore) {
+        prependAnchorPendingRef.current = false;
+      }
     }
-  }, [isGroup, pushApiError, target]);
+  }, [cancelPrependAnchorRafs, disarmInitialPin, isGroup, pushApiError, target]);
 
   const scrollAndHighlightRow = useCallback((targetId: number): boolean => {
     const container = messageListRef.current;
     const targetEl = msgRowRefs.current.get(targetId);
     if (!container || !targetEl) return false;
+
+    disarmInitialPin();
 
     const containerRect = container.getBoundingClientRect();
     const targetRect = targetEl.getBoundingClientRect();
@@ -4300,6 +4830,24 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+    const nearAfterJump = isWithinBottomThreshold(
+      container.scrollHeight,
+      clampedTop,
+      container.clientHeight,
+      NEAR_BOTTOM_THRESHOLD_PX,
+    );
+    isNearBottomRef.current = nearAfterJump;
+    setShowScrollBottomBtn((prev) => (prev === !nearAfterJump ? prev : !nearAfterJump));
+    programmaticScrollRef.current = {
+      mode: prefersReducedMotion ? 'auto' : 'smooth',
+      targetTop: clampedTop,
+      untilMs:
+        Date.now() +
+        (prefersReducedMotion
+          ? PROGRAMMATIC_AUTO_SCROLL_GRACE_MS
+          : PROGRAMMATIC_SMOOTH_SCROLL_GRACE_MS),
+    };
+
     if (typeof container.scrollTo === 'function') {
       container.scrollTo({
         top: clampedTop,
@@ -4308,6 +4856,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     } else {
       container.scrollTop = clampedTop;
     }
+    if (prefersReducedMotion || typeof container.scrollTo !== 'function') {
+      lastScrollTopRef.current = container.scrollTop;
+    }
+    lastScrollHeightRef.current = container.scrollHeight;
+    lastClientHeightRef.current = container.clientHeight;
 
     if (highlightTimerRef.current !== null) {
       window.clearTimeout(highlightTimerRef.current);
@@ -4321,10 +4874,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       highlightTimerRef.current = null;
     }, 1800);
     return true;
-  }, []);
+  }, [disarmInitialPin]);
 
   const handleJumpToMessage = useCallback(
     async (targetId: number) => {
+      disarmInitialPin();
       if (scrollAndHighlightRow(targetId)) return;
 
       // Auto-paginate backward up to MAX_JUMP_FETCH_PAGES (4 pages) to locate older referenced/search messages
@@ -4358,7 +4912,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           : '原消息较早或已被撤回，不在当前历史窗口内',
       });
     },
-    [handleLoadOlderHistory, pushToast, scrollAndHighlightRow],
+    [disarmInitialPin, handleLoadOlderHistory, pushToast, scrollAndHighlightRow],
   );
 
   // Auto-jump to ?highlight_msg=<id> (from Gallery / Memoir / Phone Global Search)
@@ -4591,9 +5145,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   }, []);
 
   const handleScrollToBottomClick = useCallback(() => {
+    highlightJumpActiveRef.current = false;
     isNearBottomRef.current = true;
     setShowScrollBottomBtn(false);
-    scrollMessageListToBottom('smooth');
+    scrollMessageListToBottom('smooth', { force: true });
   }, [scrollMessageListToBottom]);
 
   const handleToggleThought = useCallback(
@@ -4889,6 +5444,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       autoPlayQueueRef.current = [];
       activeAutoPlayMsgIdRef.current = null;
       stoppingRef.current = false;
+      highlightJumpActiveRef.current = false;
       isNearBottomRef.current = true;
       setShowScrollBottomBtn(false);
       setStreamError(null);
@@ -5942,15 +6498,16 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         const headline = scheduleBanner.summary.startsWith(scheduleBanner.character_name)
           ? scheduleBanner.summary
           : `${scheduleBanner.character_name} ${scheduleBanner.summary}`;
-        const scheduleQueryParts: string[] = [];
+        const scheduleQueryParts: string[] = ['section=schedule'];
         if (scheduleBanner.character_id) {
-          scheduleQueryParts.push(`char=${encodeURIComponent(scheduleBanner.character_id)}`);
+          scheduleQueryParts.push(
+            `character_id=${encodeURIComponent(scheduleBanner.character_id)}`,
+          );
         }
         if (isValidScheduleDate(scheduleBanner.date)) {
           scheduleQueryParts.push(`date=${encodeURIComponent(scheduleBanner.date)}`);
         }
-        const scheduleLinkTo =
-          scheduleQueryParts.length > 0 ? `/schedule?${scheduleQueryParts.join('&')}` : '/schedule';
+        const scheduleLinkTo = `/characters?${scheduleQueryParts.join('&')}`;
         return (
           <div
             ref={scheduleBannerElRef}
@@ -6047,7 +6604,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           onScroll={handleMessageListScroll}
           className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-3 sm:px-6 py-4 space-y-4"
         >
-          <div className="max-w-3xl mx-auto w-full space-y-4">
+          <div ref={messageListContentRef} className="max-w-3xl mx-auto w-full space-y-4">
             {!loadingTimeline && messages.length > 0 && hasMoreHistory && (
               <div className="flex justify-center pb-1">
                 <button

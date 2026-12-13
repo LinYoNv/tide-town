@@ -29,9 +29,6 @@ const ChatRoomPage = lazy(() =>
 const PhoneListPage = lazy(() =>
   import('./pages/PhoneListPage').then((m) => ({ default: m.PhoneListPage })),
 );
-const SchedulePage = lazy(() =>
-  import('./pages/SchedulePage').then((m) => ({ default: m.SchedulePage })),
-);
 const CharactersPage = lazy(() =>
   import('./pages/CharactersPage').then((m) => ({ default: m.CharactersPage })),
 );
@@ -73,6 +70,16 @@ function RouteSkeleton() {
   );
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidIsoDate(val: string | null | undefined): val is string {
+  if (!val || !ISO_DATE_RE.test(val)) return false;
+  const [y, m, d] = val.split('-').map((n) => Number.parseInt(n, 10));
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
 function WardrobeRedirect() {
   const [searchParams] = useSearchParams();
   const charId = searchParams.get('character_id')?.trim();
@@ -80,6 +87,35 @@ function WardrobeRedirect() {
     ? `/characters?character_id=${encodeURIComponent(charId)}&section=wardrobe`
     : '/characters?section=wardrobe';
   return <Navigate to={target} replace />;
+}
+
+function ScheduleRedirect() {
+  const [searchParams] = useSearchParams();
+  const rawTab = searchParams.get('tab')?.trim().toLowerCase() ?? '';
+  const charParam = searchParams.get('char')?.trim() || '';
+  const characterIdParam = searchParams.get('character_id')?.trim() || '';
+
+  if (rawTab === 'backstage' || rawTab === 'diary') {
+    const nextParams = new URLSearchParams();
+    nextParams.set('tab', rawTab);
+    const charId = charParam || characterIdParam;
+    if (charId) {
+      nextParams.set('char', charId);
+    }
+    return <Navigate to={`/memoir?${nextParams.toString()}`} replace />;
+  }
+
+  const nextParams = new URLSearchParams();
+  nextParams.set('section', 'schedule');
+  const charId = characterIdParam || charParam;
+  if (charId) {
+    nextParams.set('character_id', charId);
+  }
+  const rawDate = searchParams.get('date')?.trim() ?? '';
+  if (isValidIsoDate(rawDate)) {
+    nextParams.set('date', rawDate);
+  }
+  return <Navigate to={`/characters?${nextParams.toString()}`} replace />;
 }
 
 function AppShell() {
@@ -262,7 +298,7 @@ function AppShell() {
               ? `小镇在「${where}」发生了一场新的幕后小剧场`
               : '小镇里发生了一场新的幕后小剧场',
             actionLabel: '去看看',
-            actionTo: '/schedule?tab=backstage',
+            actionTo: '/memoir?tab=backstage',
           });
           break;
         }
@@ -280,8 +316,8 @@ function AppShell() {
             message: `${charName}写下了一篇新的今日日记`,
             actionLabel: '去阅读',
             actionTo: charId
-              ? `/schedule?tab=diary&char=${encodeURIComponent(charId)}`
-              : '/schedule?tab=diary',
+              ? `/memoir?tab=diary&char=${encodeURIComponent(charId)}`
+              : '/memoir?tab=diary',
           });
           break;
         }
@@ -337,7 +373,7 @@ function AppShell() {
           <Route path="/room/:roomId" element={<ChatRoomPage mode="in_person" />} />
           <Route path="/phone" element={<PhoneListPage />} />
           <Route path="/phone/:target" element={<ChatRoomPage mode="phone" />} />
-          <Route path="/schedule" element={<SchedulePage />} />
+          <Route path="/schedule" element={<ScheduleRedirect />} />
           <Route path="/characters" element={<CharactersPage />} />
           <Route path="/wardrobe" element={<WardrobeRedirect />} />
           <Route path="/gallery" element={<GalleryPage />} />

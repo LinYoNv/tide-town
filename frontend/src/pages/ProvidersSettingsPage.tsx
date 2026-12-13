@@ -459,6 +459,44 @@ function getFormModels(provider: Provider): string[] {
   return owner.kind === 'multi' ? provider.models : owner.models;
 }
 
+const PROVIDERS_SECTION_COLLAPSED_KEY = 'rp_town_providers_section_collapsed';
+
+function readStoredProvidersSectionCollapsed(): boolean {
+  try {
+    const raw = localStorage.getItem(PROVIDERS_SECTION_COLLAPSED_KEY);
+    return raw === '1' || raw === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function persistProvidersSectionCollapsed(collapsed: boolean): void {
+  try {
+    localStorage.setItem(PROVIDERS_SECTION_COLLAPSED_KEY, collapsed ? '1' : '0');
+  } catch {
+    // ignore storage errors (e.g. restricted webview or quota exceeded)
+  }
+}
+
+function countProviderModels(provider: Provider): number {
+  const groups = provider.key_groups ?? [];
+  const unique = new Set<string>();
+  if (groups.length > 0) {
+    for (const g of groups) {
+      for (const modelId of g.models ?? []) {
+        const cleaned = modelId.trim();
+        if (cleaned) unique.add(cleaned);
+      }
+    }
+    return unique.size;
+  }
+  for (const modelId of provider.models ?? []) {
+    const cleaned = modelId.trim();
+    if (cleaned) unique.add(cleaned);
+  }
+  return unique.size;
+}
+
 function getEnabledKeyGroups(provider?: Provider): ProviderKeyGroup[] {
   if (!provider?.key_groups || provider.key_groups.length === 0) return [];
   return provider.key_groups.filter((g) => g.enabled);
@@ -576,6 +614,11 @@ export function ProvidersSettingsPage() {
 
   // --- TAB 1: PROVIDERS & MODEL ROUTES ---
   const routeFieldIdPrefix = useId();
+  const providersSectionHeadingId = useId();
+  const providersSectionBodyId = useId();
+  const [providersSectionCollapsed, setProvidersSectionCollapsed] = useState<boolean>(
+    readStoredProvidersSectionCollapsed,
+  );
   const [providers, setProviders] = useState<Provider[]>([]);
   const [routesMap, setRoutesMap] = useState<Record<ModelPurpose, ModelRoute>>(createInitialRoutesMap);
   const [savedRoutesMap, setSavedRoutesMap] = useState<Record<ModelPurpose, ModelRoute>>(
@@ -660,12 +703,57 @@ export function ProvidersSettingsPage() {
     [providers],
   );
 
+  const providersSummary = useMemo(() => {
+    let totalModels = 0;
+    const previewItems: Array<{
+      id: string;
+      name: string;
+      protocolBadge: string;
+      modelCount: number;
+      enabled: boolean;
+    }> = [];
+    for (const p of providers) {
+      const modelCount = countProviderModels(p);
+      totalModels += modelCount;
+      if (previewItems.length < 4) {
+        previewItems.push({
+          id: p.id,
+          name: p.name,
+          protocolBadge: formatProtocolBadge(p.protocol),
+          modelCount,
+          enabled: p.enabled,
+        });
+      }
+    }
+    return {
+      providerCount: providers.length,
+      totalModels,
+      previewItems,
+      overflowCount: Math.max(0, providers.length - previewItems.length),
+    };
+  }, [providers]);
+
+  const setProvidersSectionCollapsedPersisted = useCallback((collapsed: boolean) => {
+    setProvidersSectionCollapsed(collapsed);
+    persistProvidersSectionCollapsed(collapsed);
+  }, []);
+
+  const handleToggleProvidersSection = () => {
+    setProvidersSectionCollapsedPersisted(!providersSectionCollapsed);
+  };
+
   const openNewProviderForm = () => {
+    if (providersSectionCollapsed) {
+      setProvidersSectionCollapsedPersisted(false);
+    }
     setProviderForm({ ...EMPTY_PROVIDER_FORM });
     setProviderFormOpen(true);
   };
 
   const openEditProviderForm = (p: Provider) => {
+    if (providersSectionCollapsed) {
+      setProvidersSectionCollapsedPersisted(false);
+    }
     const modelsText = getFormModels(p).join('\n');
     setProviderForm({
       editingId: p.id,
@@ -2092,31 +2180,128 @@ export function ProvidersSettingsPage() {
       {activeTab === 'providers' && (
         <div role="tabpanel" aria-labelledby={`${settingsTabIdPrefix}-providers`} className="space-y-6">
           {/* UPPER SECTION: INDEPENDENT MODEL PROVIDERS */}
-          <section className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-4 shadow-[0_2px_14px_rgba(44,37,32,0.04)]">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#F2ECE3]">
-              <div>
-                <h2 className="text-base font-semibold text-[#2C2520] flex items-center gap-2">
-                  <Server className="w-4 h-4 text-[#C86D4E]" />
-                  <span>独立模型供应商</span>
-                </h2>
-                <p className="text-xs text-[#6E6259] mt-0.5">
-                  支持 OpenAI Chat / Responses / Gemini Native、向量嵌入与召回重排专用协议及兼容中转/隧道，密钥在服务端加密存储
-                </p>
+          <section
+            aria-labelledby={providersSectionHeadingId}
+            className={`bg-white border border-[#E8E0D5] rounded-3xl shadow-[0_2px_14px_rgba(44,37,32,0.04)] ${
+              providersSectionCollapsed ? 'px-5 py-4 sm:px-6 sm:py-4' : 'p-5 sm:p-6'
+            }`}
+          >
+            <div
+              className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                providersSectionCollapsed ? '' : 'pb-3 border-b border-[#F2ECE3]'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2
+                    id={providersSectionHeadingId}
+                    className="text-base font-semibold text-[#2C2520] flex items-center gap-2"
+                  >
+                    <Server className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                    <span>独立模型供应商</span>
+                  </h2>
+                  <span
+                    data-testid="providers-section-summary"
+                    className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] font-medium text-[#6E6259]"
+                  >
+                    {loadingProviders && providers.length === 0
+                      ? '加载中…'
+                      : `已配 ${providersSummary.providerCount} 个供应商 · 共 ${providersSummary.totalModels} 个模型`}
+                  </span>
+                  {providersSectionCollapsed && providerFormOpen && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#E8BFA9] text-[10px] font-medium text-[#9C4A2F]">
+                      表单编辑中
+                    </span>
+                  )}
+                </div>
+
+                {providersSectionCollapsed ? (
+                  loadingProviders && providers.length === 0 ? (
+                    <p className="text-xs text-[#6E6259] mt-1">正在加载供应商列表…</p>
+                  ) : providers.length === 0 ? (
+                    <p className="text-xs text-[#6E6259] mt-1">
+                      尚未配置任何模型供应商，点击右侧「新增供应商」开始配置
+                    </p>
+                  ) : (
+                    <div
+                      data-testid="providers-collapsed-preview"
+                      className="flex flex-wrap items-center gap-1.5 mt-1.5"
+                    >
+                      {providersSummary.previewItems.map((item) => (
+                        <span
+                          key={item.id}
+                          title={`${item.name}（${item.protocolBadge} · ${item.modelCount} 个模型${item.enabled ? '' : ' · 已停用'}）`}
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border text-[11px] max-w-[180px] ${
+                            item.enabled
+                              ? 'bg-[#FCFBF8] border-[#EAE2D7] text-[#4A4038]'
+                              : 'bg-[#FAF7F2] border-[#ECE5DA] text-[#6E6259] opacity-80'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              item.enabled ? 'bg-[#5E836D]' : 'bg-[#B8ACA0]'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate font-medium">{item.name}</span>
+                          <span className="text-[10px] text-[#6E6259] shrink-0">
+                            {item.modelCount}
+                          </span>
+                        </span>
+                      ))}
+                      {providersSummary.overflowCount > 0 && (
+                        <span className="text-[11px] text-[#6E6259] px-1">
+                          +{providersSummary.overflowCount} 个
+                        </span>
+                      )}
+                    </div>
+                  )
+                ) : (
+                  <p className="text-xs text-[#6E6259] mt-0.5">
+                    支持 OpenAI Chat / Responses / Gemini Native、向量嵌入与召回重排专用协议及兼容中转/隧道，密钥在服务端加密存储
+                  </p>
+                )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
                   data-testid="provider-add-btn"
                   onClick={openNewProviderForm}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 min-h-[36px] pointer-coarse:min-h-11 px-3.5 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>新增供应商</span>
                 </button>
+
+                <button
+                  type="button"
+                  data-testid="providers-section-toggle"
+                  aria-expanded={!providersSectionCollapsed}
+                  aria-controls={providersSectionBodyId}
+                  title={providersSectionCollapsed ? '展开独立模型供应商列表' : '收起独立模型供应商列表'}
+                  onClick={handleToggleProvidersSection}
+                  className="inline-flex items-center gap-1.5 min-h-[36px] pointer-coarse:min-h-11 px-3 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#F2ECE3] border border-[#E5DBC9] text-xs font-medium text-[#5C5048] hover:text-[#2C2520] motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+                >
+                  <span>{providersSectionCollapsed ? '展开' : '收起'}</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-[#6E6259] motion-safe:transition-transform duration-200 ${
+                      providersSectionCollapsed ? '' : 'rotate-180'
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
               </div>
             </div>
 
+            <div
+              id={providersSectionBodyId}
+              data-testid="providers-section-body"
+              hidden={providersSectionCollapsed}
+              className={providersSectionCollapsed ? undefined : 'mt-4 space-y-4'}
+            >
+              {!providersSectionCollapsed && (
+                <>
             {/* Provider Add / Edit Form */}
             {providerFormOpen && (
               <form
@@ -2849,6 +3034,9 @@ export function ProvidersSettingsPage() {
                 })}
               </div>
             )}
+                </>
+              )}
+            </div>
           </section>
 
           {/* LOWER SECTION: MODEL ROUTES (TWO CLEAR COLUMNS) */}

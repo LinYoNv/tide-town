@@ -28,6 +28,8 @@ export interface CharacterHeroCardProps {
   onEdit: () => void;
   onExport: () => void | Promise<void>;
   onDelete: () => void | Promise<void>;
+  onOpenSchedule?: () => void;
+  activeSection?: 'wardrobe' | 'persona' | 'schedule';
   onPreviewImage?: (payload: CharacterHeroPreviewPayload) => void;
   exporting?: boolean;
   deleting?: boolean;
@@ -48,6 +50,8 @@ export function CharacterHeroCard({
   onEdit,
   onExport,
   onDelete,
+  onOpenSchedule,
+  activeSection,
   onPreviewImage,
   exporting = false,
   deleting = false,
@@ -172,6 +176,13 @@ export function CharacterHeroCard({
     [character.place_name, character.room_name].filter(Boolean).join(' · ') ||
     (character.room_id ? '当前房间' : '小镇 · 未分配房间');
   const appearanceTags = character.appearance_tags?.trim() || '';
+  const isScheduleActive = activeSection === 'schedule';
+  const scheduleActionCls = `flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-9 px-3 sm:px-3.5 py-1.5 rounded-full border text-xs font-semibold whitespace-nowrap motion-safe:transition-colors ${FOCUS_RING_CLS} ${
+    isScheduleActive
+      ? 'bg-[#FCEEE8] hover:bg-[#F7DFD3] border-[#C86D4E] text-[#B35B3D] shadow-2xs'
+      : 'bg-[#FAF7F2] hover:bg-[#F1EAE0] border-[#E5DACB] text-[#534A43]'
+  }`;
+  const scheduleIconCls = `w-3.5 h-3.5 shrink-0 ${isScheduleActive ? 'text-[#C86D4E]' : 'text-[#8C6D58]'}`;
 
   const handlePreviewPortrait = () => {
     if (!refImageSrc || !onPreviewImage) return;
@@ -455,14 +466,27 @@ export function CharacterHeroCard({
             </Link>
           )}
 
-          <Link
-            to={`/schedule?char=${encodeURIComponent(character.id)}`}
-            data-testid="character-quick-schedule-link"
-            className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-9 px-3 sm:px-3.5 py-1.5 rounded-full bg-[#FAF7F2] hover:bg-[#F1EAE0] border border-[#E5DACB] text-xs font-semibold text-[#534A43] whitespace-nowrap motion-safe:transition-colors ${FOCUS_RING_CLS}`}
-          >
-            <Calendar className="w-3.5 h-3.5 text-[#8C6D58] shrink-0" aria-hidden="true" />
-            <span>看日程</span>
-          </Link>
+          {onOpenSchedule ? (
+            <button
+              type="button"
+              data-testid="character-quick-schedule-link"
+              aria-pressed={activeSection !== undefined ? isScheduleActive : undefined}
+              onClick={onOpenSchedule}
+              className={`${scheduleActionCls} cursor-pointer`}
+            >
+              <Calendar className={scheduleIconCls} aria-hidden="true" />
+              <span>看日程</span>
+            </button>
+          ) : (
+            <Link
+              to={`/characters?character_id=${encodeURIComponent(character.id)}&section=schedule`}
+              data-testid="character-quick-schedule-link"
+              className={scheduleActionCls}
+            >
+              <Calendar className={scheduleIconCls} aria-hidden="true" />
+              <span>看日程</span>
+            </Link>
+          )}
         </div>
       </div>
     </section>
