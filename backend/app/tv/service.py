@@ -97,6 +97,12 @@ STREAM_REGISTRY_MAX_ENTRIES = 64
 EPHEMERAL_FRAME_MAX_AGE_SECONDS = 90.0
 LIVE_STATE_MAX_CHARS = 320
 LIVE_STATE_SPOILER_SLACK_SEC = 3.0
+LIVE_AUDIO_WINDOW_SEC = 45.0
+LIVE_SUBTITLE_WINDOW_SEC = 30.0
+LIVE_TIMELINE_WINDOW_SEC = 45.0
+LIVE_DANMAKU_GRACE_SEC = 15.0
+TV_RECENT_AUTO_SPEAKERS_LIMIT = 4
+TV_COMMENTED_CUES_MAX_KEYS = 128
 TV_MAX_FRAME_URI_BYTES = 380 * 1024
 TV_MAX_QUEUE_ITEMS = 50
 TV_ROLLING_NOTES_LIMIT = 12
@@ -154,13 +160,207 @@ def _clean_one_line(text: Any, max_chars: int = 0) -> str:
     return cleaned
 
 
-def _format_mmss(seconds: float) -> str:
-    sec = max(0, int(round(float(seconds or 0.0))))
-    mins, rem = divmod(sec, 60)
-    hours, mins = divmod(mins, 60)
-    if hours > 0:
-        return f"{hours}:{mins:02d}:{rem:02d}"
-    return f"{mins:02d}:{rem:02d}"
+def _format_watch_stage(current_time_sec: float, duration_sec: float, is_playing: bool) -> str:
+    """Return a natural conversational watch stage instead of raw MM:SS progress timestamps."""
+    if not is_playing:
+        return "已暂停"
+    cur = max(0.0, float(current_time_sec or 0.0))
+    dur = max(0.0, float(duration_sec or 0.0))
+    if dur <= 0.0:
+        return "正在看"
+    ratio = cur / dur
+    if ratio >= 0.78:
+        return "快看完了"
+    if cur < 12.0 or ratio < 0.15:
+        return "刚开场"
+    return "正在看"
+
+
+def _pick_latest_cue(cues: list[TimelineCue]) -> TimelineCue | None:
+    if not cues:
+        return None
+    return max(enumerate(cues), key=lambda pair: (float(pair[1].at_sec), pair[0]))[1]
+
+
+def _cue_identity_key(kind: str, cue: TimelineCue) -> str:
+    return f"{kind}:{round(float(cue.at_sec), 1)}:{_clean_one_line(cue.text, 64)}"
+
+
+@dataclass(slots=True)
+class _SelectedLiveCues:
+    live_note: TimelineCue | None = None
+    audio_note: TimelineCue | None = None
+    subtitle_cue: TimelineCue | None = None
+    timeline_cue: TimelineCue | None = None
+    danmaku_peak: DanmakuPeak | None = None
+    danmaku_start_sec: int | None = None
+    has_any_timestamped: bool = False
+
+
+def _select_live_cues(runtime: _TvRoomRuntime) -> _SelectedLiveCues:
+    """Select spoiler-free (t <= current_time_sec + 3.0) live cues with strict priority & recency windows."""
+    cur = max(0.0, float(runtime.current_time_sec))
+    cutoff = cur + LIVE_STATE_SPOILER_SLACK_SEC
+    digest = runtime.digest
+
+    live_note: TimelineCue | None = None
+    audio_note: TimelineCue | None = None
+    subtitle_cue: TimelineCue | None = None
+    timeline_cue: TimelineCue | None = None
+    danmaku_peak: DanmakuPeak | None = None
+    danmaku_start_sec: int | None = None
+
+    if digest is not None:
+        live_past = [
+            c for c in digest.recent_live_notes if float(c.at_sec) <= cutoff and c.text.strip()
+        ]
+        live_note = _pick_latest_cue(live_past)
+
+        audio_past = [
+            c
+            for c in digest.recent_audio_notes
+            if float(c.at_sec) <= cutoff
+            and (cur - float(c.at_sec)) <= LIVE_AUDIO_WINDOW_SEC
+            and c.text.strip()
+        ]
+        audio_note = _pick_latest_cue(audio_past)
+
+        sub_recent = [
+            c
+            for c in digest.subtitle_cues
+            if float(c.at_sec) <= cutoff
+            and (cur - float(c.at_sec)) <= LIVE_SUBTITLE_WINDOW_SEC
+            and c.text.strip()
+        ]
+        if sub_recent:
+            subtitle_cue = _pick_latest_cue(sub_recent)
+        elif live_note is None:
+            sub_past = [
+                c for c in digest.subtitle_cues if float(c.at_sec) <= cutoff and c.text.strip()
+            ]
+            subtitle_cue = _pick_latest_cue(sub_past)
+
+        tl_past = [
+            c
+            for c in digest.timeline
+            if float(c.at_sec) <= cutoff
+            and c.kind != "danmaku"
+            and (cur - float(c.at_sec)) <= LIVE_TIMELINE_WINDOW_SEC
+            and c.text.strip()
+        ]
+        timeline_cue = _pick_latest_cue(tl_past)
+
+        dm_candidates = [
+            (idx, p, int(round(float(p.start_sec))))
+            for idx, p in enumerate(digest.danmaku_peaks)
+            if float(p.start_sec) <= cutoff
+            and cur <= max(float(p.start_sec), float(p.end_sec)) + LIVE_DANMAKU_GRACE_SEC
+            and int(round(float(p.start_sec))) not in runtime.commented_danmaku_starts
+            and any(_clean_one_line(h, 20) for h in p.highlights if h)
+        ]
+        if dm_candidates:
+            _idx, chosen_dm, chosen_start = max(
+                dm_candidates,
+                key=lambda item: (float(item[1].start_sec), item[0]),
+            )
+            danmaku_peak = chosen_dm
+            danmaku_start_sec = chosen_start
+
+    if (
+        subtitle_cue is None
+        and runtime.latest_subtitle_excerpt.strip()
+        and float(runtime.latest_subtitle_at_sec) <= cutoff
+        and (
+            (cur - float(runtime.latest_subtitle_at_sec)) <= LIVE_SUBTITLE_WINDOW_SEC
+            or live_note is None
+        )
+    ):
+        subtitle_cue = TimelineCue(
+            at_sec=max(0.0, float(runtime.latest_subtitle_at_sec)),
+            text=runtime.latest_subtitle_excerpt.strip(),
+            kind="subtitle",
+        )
+
+    has_any_timestamped = bool(
+        (
+            digest is not None
+            and (
+                digest.recent_live_notes
+                or digest.recent_audio_notes
+                or digest.timeline
+                or digest.subtitle_cues
+                or digest.danmaku_peaks
+            )
+        )
+        or runtime.latest_subtitle_excerpt.strip()
+    )
+
+    return _SelectedLiveCues(
+        live_note=live_note,
+        audio_note=audio_note,
+        subtitle_cue=subtitle_cue,
+        timeline_cue=timeline_cue,
+        danmaku_peak=danmaku_peak,
+        danmaku_start_sec=danmaku_start_sec,
+        has_any_timestamped=has_any_timestamped,
+    )
+
+
+def _active_display_cues(cues: _SelectedLiveCues) -> list[tuple[str, Any]]:
+    """Return the at-most-2 highest-priority cues that will actually render into <live_state>."""
+    active: list[tuple[str, Any]] = []
+    if cues.live_note is not None:
+        active.append(("live", cues.live_note))
+    if cues.audio_note is not None and len(active) < 2:
+        active.append(("audio", cues.audio_note))
+    if cues.subtitle_cue is not None and len(active) < 2:
+        active.append(("sub", cues.subtitle_cue))
+    if cues.timeline_cue is not None and len(active) < 2:
+        active.append(("tl", cues.timeline_cue))
+    if cues.danmaku_peak is not None and cues.danmaku_start_sec is not None and len(active) < 2:
+        active.append(("dm", (cues.danmaku_peak, cues.danmaku_start_sec)))
+    return active
+
+
+def _compute_novel_scene_fingerprint(runtime: _TvRoomRuntime) -> tuple[str, int | None]:
+    """Compute a fingerprint of genuinely novel, unconsumed live cues that will actually appear in <live_state>.
+
+    Returns ``("", None)`` when nothing new is visible since the last companion turn so auto-comment
+    stays quiet rather than repeating stale opening danmaku or already-discussed cues.
+    """
+    cues = _select_live_cues(runtime)
+    active_cues = _active_display_cues(cues)
+    parts: list[str] = []
+    used_danmaku_start: int | None = None
+
+    for slot_kind, payload in active_cues:
+        if slot_kind == "live":
+            live_ts = float(payload.at_sec)
+            live_norm = _clean_one_line(payload.text, 96)
+            is_novel_live = (
+                live_ts > runtime.last_commented_live_note_ts + 1e-6
+                or (
+                    abs(live_ts - runtime.last_commented_live_note_ts) <= 1e-6
+                    and live_norm != runtime.last_commented_live_note_text
+                )
+            )
+            if is_novel_live and live_norm:
+                parts.append(f"live:{round(live_ts, 1)}:{live_norm}")
+        elif slot_kind in ("audio", "sub", "tl"):
+            cue_key = _cue_identity_key(slot_kind, payload)
+            if cue_key not in runtime.commented_cue_keys:
+                parts.append(cue_key)
+        elif slot_kind == "dm":
+            peak, dm_start = payload
+            if dm_start not in runtime.commented_danmaku_starts:
+                hi_text = "/".join(_clean_one_line(h, 20) for h in peak.highlights[:2] if h)
+                if hi_text:
+                    parts.append(f"dm:{dm_start}:{hi_text}")
+                    used_danmaku_start = dm_start
+
+    if not parts:
+        return ("", None)
+    return ("|".join(parts), used_danmaku_start)
 
 
 def _derive_media_signing_key(secrets: SecretManager | None) -> bytes:
@@ -332,8 +532,23 @@ class _TvRoomRuntime:
     digest_cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     digest_task: asyncio.Task[Any] | None = None
     item_generation: int = 0
+    # Anti-repeat & multi-character rotation tracking (reset on load / next / close)
+    last_commented_scene_fp: str = ""
+    last_commented_live_note_ts: float = -1.0
+    last_commented_live_note_text: str = ""
+    commented_danmaku_starts: set[int] = field(default_factory=set)
+    commented_cue_keys: dict[str, None] = field(default_factory=dict)
+    recent_auto_speakers: list[str] = field(default_factory=list)
     # Cached raw inputs for queued items promoted via /queue/next
     queued_extras: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def reset_companion_tracking(self) -> None:
+        self.last_commented_scene_fp = ""
+        self.last_commented_live_note_ts = -1.0
+        self.last_commented_live_note_text = ""
+        self.commented_danmaku_starts.clear()
+        self.commented_cue_keys.clear()
+        self.recent_auto_speakers.clear()
 
 
 class TvService:
@@ -738,6 +953,7 @@ class TvService:
             runtime.is_open = False
             runtime.is_playing = False
             runtime.latest_frame_data_uri = None
+            runtime.reset_companion_tracking()
             closed_snapshot = TvRoomSessionPublic(
                 world_id=key[0],
                 room_id=key[1],
@@ -1356,65 +1572,52 @@ class TvService:
         if runtime.current_item is None:
             return f"房间设施：电视已打开，暂未选择视频。\n{_LIVE_STATE_BOUNDARY}"
 
-        cutoff = float(runtime.current_time_sec) + LIVE_STATE_SPOILER_SLACK_SEC
-        play_state = "播放中" if runtime.is_playing else "已暂停"
-        ts_str = _format_mmss(runtime.current_time_sec)
-        if runtime.duration_sec > 0:
-            ts_str = f"{ts_str}/{_format_mmss(runtime.duration_sec)}"
+        eff_duration = (
+            float(runtime.duration_sec)
+            if runtime.duration_sec > 0
+            else float(runtime.current_item.duration_sec or 0.0)
+        )
+        watch_stage = _format_watch_stage(
+            runtime.current_time_sec,
+            eff_duration,
+            runtime.is_playing,
+        )
 
         safe_title = escape_angle_brackets(_clean_one_line(runtime.current_item.title, 44))
         app_part = ""
         if runtime.live_source_app:
             safe_app = escape_angle_brackets(_clean_one_line(runtime.live_source_app, 18))
             app_part = f"[{safe_app}]"
-        header = f"电视（{play_state} {ts_str}）：正在一起看{app_part}《{safe_title}》"
+        header = f"电视（{watch_stage}）：正在一起看{app_part}《{safe_title}》"
 
-        # Strictly select ONLY cues at_sec <= current_time_sec + 3.0 (anti-spoiler invariant).
+        # Strictly select ONLY cues at_sec <= current_time_sec + 3.0 (anti-spoiler invariant)
+        # with live vision first and expired/consumed danmaku filtered out.
+        cues = _select_live_cues(runtime)
         snippets: list[str] = []
-        digest = runtime.digest
-        if digest is not None:
-            live_past = [c for c in digest.recent_live_notes if float(c.at_sec) <= cutoff and c.text.strip()]
-            if live_past:
-                latest_live = max(live_past, key=lambda c: c.at_sec)
-                snippets.append(f"画面：{escape_angle_brackets(_clean_one_line(latest_live.text, 76))}")
-
-            audio_past = [c for c in digest.recent_audio_notes if float(c.at_sec) <= cutoff and c.text.strip()]
-            if audio_past:
-                latest_audio = max(audio_past, key=lambda c: c.at_sec)
-                snippets.append(f"原声：{escape_angle_brackets(_clean_one_line(latest_audio.text, 56))}")
-
-            timeline_past = [c for c in digest.timeline if float(c.at_sec) <= cutoff and c.text.strip()]
-            if timeline_past and len(snippets) < 2:
-                latest_tl = max(timeline_past, key=lambda c: c.at_sec)
-                snippets.append(f"剧情：{escape_angle_brackets(_clean_one_line(latest_tl.text, 64))}")
-
-            subtitle_past = [c for c in digest.subtitle_cues if float(c.at_sec) <= cutoff and c.text.strip()]
-            if subtitle_past and len(snippets) < 2:
-                latest_sub = max(subtitle_past, key=lambda c: c.at_sec)
-                snippets.append(f"台词：{escape_angle_brackets(_clean_one_line(latest_sub.text, 56))}")
-
-            danmaku_past = [
-                p for p in digest.danmaku_peaks if float(p.start_sec) <= cutoff and p.highlights
-            ]
-            if danmaku_past and len(snippets) < 2:
-                latest_dm = max(danmaku_past, key=lambda p: p.start_sec)
-                hi_text = " / ".join(_clean_one_line(h, 20) for h in latest_dm.highlights[:2] if h)
+        for slot_kind, payload in _active_display_cues(cues):
+            if slot_kind == "live":
+                snippets.append(f"当前画面：{escape_angle_brackets(_clean_one_line(payload.text, 96))}")
+            elif slot_kind == "audio":
+                snippets.append(f"原声：{escape_angle_brackets(_clean_one_line(payload.text, 56))}")
+            elif slot_kind == "sub":
+                snippets.append(f"台词：{escape_angle_brackets(_clean_one_line(payload.text, 56))}")
+            elif slot_kind == "tl":
+                snippets.append(f"情节：{escape_angle_brackets(_clean_one_line(payload.text, 64))}")
+            elif slot_kind == "dm":
+                peak, _dm_start = payload
+                hi_text = " / ".join(_clean_one_line(h, 20) for h in peak.highlights[:2] if h)
                 if hi_text:
-                    snippets.append(f"弹幕高能：{escape_angle_brackets(hi_text)}")
+                    snippets.append(f"弹幕氛围：{escape_angle_brackets(hi_text)}")
 
-            # Only fall back to brief general digest summary when no timestamped cues exist at all.
-            has_any_timestamped = bool(
-                digest.recent_live_notes
-                or digest.recent_audio_notes
-                or digest.timeline
-                or digest.subtitle_cues
-                or digest.danmaku_peaks
-            )
-            if not snippets and digest.summary and not has_any_timestamped:
-                snippets.append(f"梗概：{escape_angle_brackets(_clean_one_line(digest.summary, 90))}")
-
-        if not snippets and runtime.latest_subtitle_excerpt and runtime.latest_subtitle_at_sec <= cutoff:
-            snippets.append(f"台词：{escape_angle_brackets(_clean_one_line(runtime.latest_subtitle_excerpt, 64))}")
+        # Only fall back to brief general digest summary when no timestamped cues exist at all and not yet discussed.
+        if (
+            not snippets
+            and runtime.digest is not None
+            and runtime.digest.summary
+            and not cues.has_any_timestamped
+            and not runtime.last_commented_scene_fp
+        ):
+            snippets.append(f"梗概：{escape_angle_brackets(_clean_one_line(runtime.digest.summary, 90))}")
 
         # Compose with strict <= 320 char hard budget while ALWAYS preserving the boundary line.
         boundary = _LIVE_STATE_BOUNDARY
@@ -1573,6 +1776,7 @@ class TvService:
                 runtime.latest_frame_caption = ""
                 runtime.latest_frame_at_mono = 0.0
                 runtime.live_source_app = None
+                runtime.reset_companion_tracking()
                 runtime.updated_at = utc_now_iso()
                 snapshot = self._build_public_snapshot(runtime, config)
             self._purge_room_streams(resolved_wid, clean_room)
@@ -1787,6 +1991,7 @@ class TvService:
             runtime.latest_subtitle_excerpt = ""
             runtime.latest_subtitle_at_sec = 0.0
             runtime.live_source_app = app_label if item.source_kind == "screen_share" else None
+            runtime.reset_companion_tracking()
             runtime.digest = VideoDigest(
                 summary=_clean_one_line(item.description or item.title, 160),
                 danmaku_peaks=danmaku_peaks,
@@ -1982,6 +2187,7 @@ class TvService:
             runtime.current_time_sec = 0.0
             runtime.duration_sec = 0.0
             runtime.latest_frame_data_uri = None
+            runtime.reset_companion_tracking()
             runtime.updated_at = utc_now_iso()
             snapshot = self._build_public_snapshot(runtime, config)
         await self._broadcast_session(snapshot)
@@ -2243,6 +2449,17 @@ class TvService:
         if runtime.last_user_activity_mono > 0 and (now_mono - runtime.last_user_activity_mono) < AUTO_COMMENT_USER_GRACE_SEC:
             return
 
+        novel_fp, _ = _compute_novel_scene_fingerprint(runtime)
+        if not novel_fp or novel_fp == runtime.last_commented_scene_fp:
+            logger.info(
+                "TV auto-comment skipped at schedule (no_new_tv_content): world=%s room=%s t=%.1fs fp=%r",
+                runtime.world_id,
+                runtime.room_id,
+                runtime.current_time_sec,
+                novel_fp,
+            )
+            return
+
         cancel_event = asyncio.Event()
         runtime.auto_comment_cancel_event = cancel_event
         generation = runtime.item_generation
@@ -2373,6 +2590,26 @@ class TvService:
                 "speakers": [],
             }
 
+        # Step 1.5: Anti-repeat novelty gate for automatic companion turns (manual "看这幕" always passes).
+        generation_at_trigger = runtime.item_generation
+        consumed_active_cues = _active_display_cues(_select_live_cues(runtime))
+        novel_fp, used_danmaku_start = _compute_novel_scene_fingerprint(runtime)
+        if is_auto and (not novel_fp or novel_fp == runtime.last_commented_scene_fp):
+            logger.info(
+                "TV auto-comment skipped (no_new_tv_content): world=%s room=%s t=%.1fs fp=%r",
+                resolved_wid,
+                clean_room,
+                runtime.current_time_sec,
+                novel_fp,
+            )
+            snapshot = self._build_public_snapshot(runtime, config)
+            return {
+                "status": "skipped",
+                "reason": "no_new_tv_content",
+                "session": snapshot.model_dump(),
+                "speakers": [],
+            }
+
         # Step 2: Ensure at least one awake resident is in the room (asleep residents strictly isolated).
         awake = await self._list_awake_residents(clean_room)
         if not awake:
@@ -2385,20 +2622,33 @@ class TvService:
                 "speakers": [],
             }
 
-        # Step 3: Build explicit non-user trigger context (spoiler-free) and invoke TurnOrchestrator.
+        # Step 3: Build explicit non-user trigger context (spoiler-free, no raw MM:SS) and invoke TurnOrchestrator.
         live_scene = await self.build_room_live_state(
             world_id=resolved_wid,
             room_id=clean_room,
             channel="in_person",
         )
         title = runtime.current_item.title if runtime.current_item else "电视画面"
-        ts_label = _format_mmss(runtime.current_time_sec)
+        eff_duration = (
+            float(runtime.duration_sec)
+            if runtime.duration_sec > 0
+            else (float(runtime.current_item.duration_sec or 0.0) if runtime.current_item else 0.0)
+        )
+        watch_stage = _format_watch_stage(runtime.current_time_sec, eff_duration, runtime.is_playing)
         user_note = _clean_one_line(req.note, 120)
-        trigger_parts = [f"[电视伴看] 正在一起看《{title}》（{ts_label}）"]
+        trigger_parts = [f"[电视伴看] 正在一起看《{title}》（{watch_stage}）"]
         if live_scene:
             trigger_parts.append(live_scene.replace("\n", " "))
         if user_note:
             trigger_parts.append(f"用户刚才顺口说：{user_note}")
+        if len(awake) >= 2 and runtime.recent_auto_speakers:
+            awake_name_by_id = {r["id"]: r["name"] for r in awake}
+            last_speaker_id = runtime.recent_auto_speakers[-1]
+            if last_speaker_id in awake_name_by_id:
+                last_name = _clean_one_line(awake_name_by_id[last_speaker_id], 24) or last_speaker_id
+                trigger_parts.append(
+                    f"上一轮电视搭话的是 {last_name}，若另一位在场同伴有感触可自然轮流开口"
+                )
         trigger_context = "；".join(trigger_parts)
 
         run_fn = getattr(self.turn_orchestrator, "run_tv_companion_turn", None)
@@ -2425,6 +2675,7 @@ class TvService:
             "tv_tag": tv_tag,
             "ephemeral_images": ephemeral_images,
             "user_note": user_note,
+            "recent_speakers": list(runtime.recent_auto_speakers),
         }
         filtered_kwargs = {k: v for k, v in call_kwargs.items() if _accepts_kwarg(run_fn, k)}
 
@@ -2465,6 +2716,33 @@ class TvService:
                 runtime.last_react_mono = now_mono
                 if is_auto:
                     runtime.last_auto_comment_mono = now_mono
+                if runtime.item_generation == generation_at_trigger:
+                    if novel_fp:
+                        runtime.last_commented_scene_fp = novel_fp
+                    if used_danmaku_start is not None:
+                        runtime.commented_danmaku_starts.add(used_danmaku_start)
+                    for slot_kind, payload in consumed_active_cues:
+                        if slot_kind == "live":
+                            live_ts = float(payload.at_sec)
+                            live_norm = _clean_one_line(payload.text, 96)
+                            if live_ts >= runtime.last_commented_live_note_ts:
+                                runtime.last_commented_live_note_ts = live_ts
+                                runtime.last_commented_live_note_text = live_norm
+                        elif slot_kind in ("audio", "sub", "tl"):
+                            runtime.commented_cue_keys[_cue_identity_key(slot_kind, payload)] = None
+                        elif slot_kind == "dm":
+                            _peak, dm_start = payload
+                            runtime.commented_danmaku_starts.add(dm_start)
+                    while len(runtime.commented_cue_keys) > TV_COMMENTED_CUES_MAX_KEYS:
+                        runtime.commented_cue_keys.pop(next(iter(runtime.commented_cue_keys)))
+                    for spk in speakers:
+                        clean_spk = str(spk or "").strip()
+                        if clean_spk:
+                            runtime.recent_auto_speakers.append(clean_spk)
+                    if len(runtime.recent_auto_speakers) > TV_RECENT_AUTO_SPEAKERS_LIMIT:
+                        runtime.recent_auto_speakers = runtime.recent_auto_speakers[
+                            -TV_RECENT_AUTO_SPEAKERS_LIMIT:
+                        ]
             runtime.updated_at = utc_now_iso()
             snapshot = self._build_public_snapshot(runtime, config)
 

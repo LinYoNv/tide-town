@@ -4,9 +4,11 @@ import {
   DwellFrameGate,
   captureVideoFrameAsJpeg,
   computeGrayscaleMad,
+  computePlaybackCaptureIntervalSec,
   formatTvTimestamp,
   getSubtitleExcerptAt,
   parseClientSubtitles,
+  shouldEmitInitialOpeningFrame,
   supportsDisplayMediaCapture,
 } from './tvCapture.ts';
 
@@ -256,5 +258,135 @@ test('DwellFrameGate snapshots input buffers defensively and captureVideoFrameAs
   // Node runtime has no DOM document -> captureVideoFrameAsJpeg returns explicit not_ready instead of throwing
   const result = captureVideoFrameAsJpeg(null as unknown as HTMLVideoElement);
   assert.deepEqual(result, { error: 'not_ready' });
+});
+
+test('computePlaybackCaptureIntervalSec enforces per-mode clamps and token-saving cadence', () => {
+  // screen_share: clamp(configured, 4, 60)
+  assert.equal(computePlaybackCaptureIntervalSec('screen_share', 1), 4);
+  assert.equal(computePlaybackCaptureIntervalSec('screen_share', 4), 4);
+  assert.equal(computePlaybackCaptureIntervalSec('screen_share', 8), 8);
+  assert.equal(computePlaybackCaptureIntervalSec('screen_share', 60), 60);
+  assert.equal(computePlaybackCaptureIntervalSec('screen_share', 120), 60);
+  assert.equal(computePlaybackCaptureIntervalSec('screen_share', -10), 4);
+  assert.equal(computePlaybackCaptureIntervalSec('screen_share', Number.NaN), 8);
+
+  // local_blob: clamp(configured, 5, 60)
+  assert.equal(computePlaybackCaptureIntervalSec('local_blob', 3), 5);
+  assert.equal(computePlaybackCaptureIntervalSec('local_blob', 5), 5);
+  assert.equal(computePlaybackCaptureIntervalSec('local_blob', 8), 8);
+  assert.equal(computePlaybackCaptureIntervalSec('local_blob', 45), 45);
+  assert.equal(computePlaybackCaptureIntervalSec('local_blob', 90), 60);
+  assert.equal(computePlaybackCaptureIntervalSec('local_blob', 0), 5);
+  assert.equal(computePlaybackCaptureIntervalSec('local_blob', Number.POSITIVE_INFINITY), 8);
+
+  // proxy_video & direct_video: max(18, min(60, round(configured * 2)))
+  for (const mode of ['proxy_video', 'direct_video'] as const) {
+    assert.equal(computePlaybackCaptureIntervalSec(mode, 8), 18);
+    assert.equal(computePlaybackCaptureIntervalSec(mode, 3), 18);
+    assert.equal(computePlaybackCaptureIntervalSec(mode, 9), 18);
+    assert.equal(computePlaybackCaptureIntervalSec(mode, 10), 20);
+    assert.equal(computePlaybackCaptureIntervalSec(mode, 12), 24);
+    assert.equal(computePlaybackCaptureIntervalSec(mode, 15.4), 31);
+    assert.equal(computePlaybackCaptureIntervalSec(mode, 30), 60);
+    assert.equal(computePlaybackCaptureIntervalSec(mode, 45), 60);
+    assert.equal(computePlaybackCaptureIntervalSec(mode, -5), 18);
+    assert.equal(computePlaybackCaptureIntervalSec(mode, Number.NaN), 18);
+  }
+
+  // Fallback for other/unknown playback modes remains safely bounded
+  assert.equal(computePlaybackCaptureIntervalSec('unknown_mode', 2), 5);
+  assert.equal(computePlaybackCaptureIntervalSec('unknown_mode', 12), 12);
+  assert.equal(computePlaybackCaptureIntervalSec('unknown_mode', 99), 60);
+});
+
+test('shouldEmitInitialOpeningFrame gates opening frame by delay, prior upload state, and valid inputs', () => {
+  // Below default 3000ms threshold -> false
+  assert.equal(
+    shouldEmitInitialOpeningFrame({ elapsedPlayMs: 0, hasUploadedAnyFrame: false }),
+    false,
+  );
+  assert.equal(
+    shouldEmitInitialOpeningFrame({ elapsedPlayMs: 2999, hasUploadedAnyFrame: false }),
+    false,
+  );
+
+  // At and above default 3000ms with no prior upload -> true
+  assert.equal(
+    shouldEmitInitialOpeningFrame({ elapsedPlayMs: 3000, hasUploadedAnyFrame: false }),
+    true,
+  );
+  assert.equal(
+    shouldEmitInitialOpeningFrame({ elapsedPlayMs: 8500, hasUploadedAnyFrame: false }),
+    true,
+  );
+
+  // Already uploaded at least one live frame -> always false
+  assert.equal(
+    shouldEmitInitialOpeningFrame({ elapsedPlayMs: 3000, hasUploadedAnyFrame: true }),
+    false,
+  );
+  assert.equal(
+    shouldEmitInitialOpeningFrame({ elapsedPlayMs: 60000, hasUploadedAnyFrame: true }),
+    false,
+  );
+
+  // Custom minOpeningDelayMs boundary checks
+  assert.equal(
+    shouldEmitInitialOpeningFrame({
+      elapsedPlayMs: 4999,
+      hasUploadedAnyFrame: false,
+      minOpeningDelayMs: 5000,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldEmitInitialOpeningFrame({
+      elapsedPlayMs: 5000,
+      hasUploadedAnyFrame: false,
+      minOpeningDelayMs: 5000,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldEmitInitialOpeningFrame({
+      elapsedPlayMs: 0,
+      hasUploadedAnyFrame: false,
+      minOpeningDelayMs: 0,
+    }),
+    true,
+  );
+
+  // Defensive handling of negative / non-finite elapsedPlayMs and invalid minOpeningDelayMs
+  assert.equal(
+    shouldEmitInitialOpeningFrame({ elapsedPlayMs: -100, hasUploadedAnyFrame: false }),
+    false,
+  );
+  assert.equal(
+    shouldEmitInitialOpeningFrame({ elapsedPlayMs: Number.NaN, hasUploadedAnyFrame: false }),
+    false,
+  );
+  assert.equal(
+    shouldEmitInitialOpeningFrame({
+      elapsedPlayMs: Number.POSITIVE_INFINITY,
+      hasUploadedAnyFrame: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldEmitInitialOpeningFrame({
+      elapsedPlayMs: 2500,
+      hasUploadedAnyFrame: false,
+      minOpeningDelayMs: -500,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldEmitInitialOpeningFrame({
+      elapsedPlayMs: 3000,
+      hasUploadedAnyFrame: false,
+      minOpeningDelayMs: Number.NaN,
+    }),
+    true,
+  );
 });
 

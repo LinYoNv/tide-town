@@ -58,11 +58,13 @@ import {
   captureVideoFrameAsJpeg,
   composeContactSheet2x2,
   computeGrayscaleMad,
+  computePlaybackCaptureIntervalSec,
   formatTvTimestamp,
   getSubtitleExcerptAt,
   parseClientSubtitles,
   pickSupportedAudioRecorderMime,
   sampleVideoLuma32,
+  shouldEmitInitialOpeningFrame,
   supportsDisplayMediaCapture,
   type ClientSubtitleCue,
   type ContactSheetFrame,
@@ -77,6 +79,13 @@ import type {
   TvUnderstandingLevel,
 } from '../../lib/tvTypes';
 
+export interface TvTimeReportSnapshot {
+  currentTimeSec: number;
+  isPlaying: boolean;
+  subtitleExcerpt: string | null;
+  flushLiveFrameIfStale?: () => Promise<void>;
+}
+
 export interface TvPlayerPanelProps {
   roomId: string;
   worldId?: string | null;
@@ -85,10 +94,10 @@ export interface TvPlayerPanelProps {
   isMobile: boolean;
   onSessionChange: (session: TvRoomSession) => void;
   onClosePanel: () => void;
-  onTimeReportRef?: MutableRefObject<
-    (() => { currentTimeSec: number; isPlaying: boolean; subtitleExcerpt: string | null }) | null
-  >;
+  onTimeReportRef?: MutableRefObject<(() => TvTimeReportSnapshot) | null>;
 }
+
+type WebLiveFrameSourceMode = 'local' | 'screen_share' | 'direct_url';
 
 type PanelModeTab = 'link' | 'local' | 'screen' | 'queue';
 
@@ -102,6 +111,11 @@ const FOCUS_RING =
 
 const SYNC_INTERVAL_MS = 5000;
 const CAPTURE_TICK_MS = 1000;
+const PLAYBACK_SAMPLE_INTERVAL_MS = 2500;
+const PLAYBACK_SCENE_CHANGE_THRESHOLD = 5.5;
+const MAX_CONTACT_SHEET_BUFFER = 3;
+const STALE_LIVE_FRAME_MS = 10_000;
+const UPLOAD_ERROR_BACKOFF_MS = 5000;
 const AUDIO_SLICE_MS = 12_000;
 const AUDIO_MIN_BYTES = 1024;
 const AUDIO_MAX_BYTES = 1_900_000; // Backend limit is 2 MB
@@ -236,6 +250,40 @@ function normalizeAudioMime(mime: string): string {
   return 'audio/webm';
 }
 
+function resolveLiveFrameSourceMode(
+  playbackMode: TvPlaybackMode | null,
+  isScreenSharing: boolean,
+): WebLiveFrameSourceMode {
+  if (isScreenSharing || playbackMode === 'screen_share') {
+    return 'screen_share';
+  }
+  if (playbackMode === 'local_blob') {
+    return 'local';
+  }
+  return 'direct_url';
+}
+
+function buildContactSheetBatch(
+  buffered: readonly ContactSheetFrame[],
+  currentFrame: ContactSheetFrame,
+  lastBufferedLuma: Uint8Array | null,
+  currentLuma: Uint8Array,
+  maxBuffered: number,
+): ContactSheetFrame[] {
+  const recent = buffered.slice(-maxBuffered);
+  if (recent.length === 0) {
+    return [currentFrame];
+  }
+  if (
+    recent.length === 1 &&
+    lastBufferedLuma &&
+    computeGrayscaleMad(lastBufferedLuma, currentLuma) < PLAYBACK_SCENE_CHANGE_THRESHOLD
+  ) {
+    return [currentFrame];
+  }
+  return [...recent, currentFrame];
+}
+
 export function TvPlayerPanel({
   roomId,
   worldId,
@@ -321,13 +369,22 @@ export function TvPlayerPanel({
   const syncInFlightRef = useRef(false);
   const lastSyncAtRef = useRef(0);
   const captureInFlightRef = useRef(false);
-  const lastLocalEmitAtRef = useRef(0);
-  const lastBufferedKeyframeAtRef = useRef(0);
+  const hasUploadedAnyFrameRef = useRef(false);
+  const lastUploadedFrameAtRef = useRef(0);
+  const lastUploadedLumaRef = useRef<Uint8Array | null>(null);
+  const lastPlaybackSampleAtRef = useRef(0);
   const lastBufferedLumaRef = useRef<Uint8Array | null>(null);
+  const lastStaticSkipAtRef = useRef(0);
+  const lastFailedUploadAtRef = useRef(0);
+  const accumulatedPlayMsRef = useRef(0);
+  const captureSegmentStartedAtRef = useRef<number | null>(null);
   const contactSheetBufferRef = useRef<ContactSheetFrame[]>([]);
   const dwellGateRef = useRef<DwellFrameGate>(new DwellFrameGate());
   const screenAppLabelRef = useRef('');
   const prevSessionOpenRef = useRef<boolean>(Boolean(session?.is_open));
+  const currentItemIdRef = useRef<string | null>(session?.current_item?.item_id ?? null);
+  const preferIframeRef = useRef(false);
+  const videoLoadErrorRef = useRef<string | null>(null);
 
   sessionRef.current = session;
   configRef.current = config;
@@ -336,9 +393,16 @@ export function TvPlayerPanel({
   isVideoPlayingRef.current = isVideoPlaying;
   corsTaintedRef.current = corsTainted;
   screenAppLabelRef.current = screenAppLabel;
+  currentItemIdRef.current = session?.current_item?.item_id ?? null;
+  preferIframeRef.current = preferIframe;
+  videoLoadErrorRef.current = videoLoadError;
 
   const currentItem: TvMediaItem | null = session?.current_item ?? null;
   const captureIntervalSec = Math.max(3, config?.local_capture_interval_sec ?? 8);
+  const localEffectiveCaptureIntervalSec = computePlaybackCaptureIntervalSec(
+    'local_blob',
+    captureIntervalSec,
+  );
   const autoCommentEnabled = session
     ? session.auto_comment_enabled
     : Boolean(config?.auto_comment_enabled);
@@ -407,27 +471,37 @@ export function TvPlayerPanel({
     ? `screen:${videoRetryNonce}`
     : `media:${videoRetryNonce}`;
 
-  // Reconfigure DwellFrameGate when capture interval or mode changes
+  // Reconfigure DwellFrameGate (used for PC screen/tab sharing) when capture interval changes
   useEffect(() => {
-    const minIntervalMs = isScreenSharing
-      ? Math.max(5000, captureIntervalSec * 1000)
-      : Math.max(3000, captureIntervalSec * 1000);
-    const dwellMs = isScreenSharing ? 3500 : Math.min(2500, Math.round(captureIntervalSec * 400));
+    const minIntervalMs =
+      computePlaybackCaptureIntervalSec('screen_share', captureIntervalSec) * 1000;
     dwellGateRef.current = new DwellFrameGate({
-      sceneChangeThreshold: 5.5,
-      dwellMs,
+      sceneChangeThreshold: PLAYBACK_SCENE_CHANGE_THRESHOLD,
+      dwellMs: 3500,
       minIntervalMs,
     });
-    contactSheetBufferRef.current = [];
-    lastLocalEmitAtRef.current = 0;
-    lastBufferedKeyframeAtRef.current = 0;
-    lastBufferedLumaRef.current = null;
   }, [captureIntervalSec, isScreenSharing]);
 
   const isSameActiveRoom = useCallback(
     (expectedKey: string): boolean => mountedRef.current && roomKeyRef.current === expectedKey,
     [],
   );
+
+  const resetLiveCaptureState = useCallback((opts?: { keepUploadHistory?: boolean }) => {
+    contactSheetBufferRef.current = [];
+    lastBufferedLumaRef.current = null;
+    lastPlaybackSampleAtRef.current = 0;
+    lastStaticSkipAtRef.current = 0;
+    dwellGateRef.current.reset();
+    if (!opts?.keepUploadHistory) {
+      hasUploadedAnyFrameRef.current = false;
+      lastUploadedFrameAtRef.current = 0;
+      lastUploadedLumaRef.current = null;
+      lastFailedUploadAtRef.current = 0;
+      accumulatedPlayMsRef.current = 0;
+      captureSegmentStartedAtRef.current = null;
+    }
+  }, []);
 
   const revokeLocalObjectUrl = useCallback(() => {
     if (localObjectUrlRef.current) {
@@ -480,13 +554,12 @@ export function TvPlayerPanel({
       setIsScreenSharing(false);
       setScreenAudioStatus('off');
       setCaptureStatusLabel(null);
-      dwellGateRef.current.reset();
-      contactSheetBufferRef.current = [];
+      resetLiveCaptureState();
       if (reasonText && mountedRef.current) {
         setFeedback({ tone: 'info', text: reasonText });
       }
     },
-    [stopAudioCapture],
+    [stopAudioCapture, resetLiveCaptureState],
   );
 
   // Unmount cleanup (timers, MediaStream, MediaRecorder, ObjectURL)
@@ -521,33 +594,42 @@ export function TvPlayerPanel({
     setVideoEnded(false);
     setPreferIframe(false);
     setVideoLoadError(null);
-    lastBufferedLumaRef.current = null;
-    dwellGateRef.current.reset();
-  }, [roomId, worldId, stopScreenShare, revokeLocalObjectUrl]);
+    resetLiveCaptureState();
+  }, [roomId, worldId, stopScreenShare, revokeLocalObjectUrl, resetLiveCaptureState]);
 
-  // Stop screen sharing if the TV session transitions from open -> closed externally (e.g. WS event)
+  // Reset live capture & stop screen sharing if the TV session transitions from open -> closed externally (e.g. WS event)
   useEffect(() => {
     const isOpenNow = Boolean(session?.is_open);
-    if (prevSessionOpenRef.current && !isOpenNow && isScreenSharingRef.current) {
-      stopScreenShare('房间电视已关闭，停止共享');
+    if (prevSessionOpenRef.current && !isOpenNow) {
+      if (isScreenSharingRef.current) {
+        stopScreenShare('房间电视已关闭，停止共享');
+      }
+      resetLiveCaptureState();
+      setIsVideoPlaying(false);
+      setCapturedFrameCount(0);
+      setCaptureStatusLabel(null);
     }
     prevSessionOpenRef.current = isOpenNow;
-  }, [session?.is_open, stopScreenShare]);
+  }, [session?.is_open, stopScreenShare, resetLiveCaptureState]);
 
-  // Reset CORS taint flag & ended banner when the loaded media item changes
+  // Reset CORS taint flag, capture buffers, & ended banner when the loaded media item changes
   const currentItemId = currentItem?.item_id ?? null;
   const currentPlaybackUrl = currentItem?.playback_url ?? null;
   useEffect(() => {
     setCorsTainted(false);
     setVideoEnded(false);
     setCaptureStatusLabel(null);
-    contactSheetBufferRef.current = [];
-    dwellGateRef.current.reset();
+    setCapturedFrameCount(0);
+    resetLiveCaptureState();
+    const video = videoRef.current;
+    if (!isScreenSharingRef.current && (!video || video.paused || video.ended)) {
+      setIsVideoPlaying(false);
+    }
     if (session) {
       setDisplayTimeSec(session.current_time_sec || 0);
       setDisplayDurationSec(session.duration_sec || session.current_item?.duration_sec || 0);
     }
-  }, [currentItemId]);
+  }, [currentItemId, resetLiveCaptureState]);
 
   // Reset iframe fallback & video error state whenever media item, stream URL, or local video URL changes
   useEffect(() => {
@@ -603,7 +685,176 @@ export function TvPlayerPanel({
     };
   }, []);
 
-  // Expose live time reporter to ChatRoomPage via onTimeReportRef
+  // Helper: capture current frame (optionally stitching buffered change frames into a <=60KB 2x2 contact sheet)
+  // and upload to /api/tv/live/frame while holding captureInFlightRef across async steps.
+  const captureAndUploadCurrentFrame = useCallback(
+    async (opts: {
+      video: HTMLVideoElement;
+      isScreen: boolean;
+      playbackMode: TvPlaybackMode | null;
+      atSec: number;
+      composeWithBuffer: boolean;
+      markDwellGate?: boolean;
+    }): Promise<boolean> => {
+      if (!mountedRef.current || captureInFlightRef.current || corsTaintedRef.current) {
+        return false;
+      }
+
+      const { video, isScreen, playbackMode, atSec, composeWithBuffer, markDwellGate } = opts;
+      const expectedKey = roomKeyRef.current;
+      const expectedItemId = currentItemIdRef.current;
+      const expectedIsScreen = isScreen;
+
+      const captured = captureVideoFrameAsJpeg(video, { maxWidth: 540, quality: 0.72 });
+      if ('error' in captured) {
+        if (captured.error === 'cors_tainted') {
+          setCorsTainted(true);
+          setCaptureStatusLabel('外链受跨域限制，仅文字伴看');
+        }
+        return false;
+      }
+
+      const sourceMode = resolveLiveFrameSourceMode(playbackMode, isScreen);
+      const excerpt = isScreen
+        ? null
+        : getSubtitleExcerptAt(subtitleCuesRef.current, atSec, SUBTITLE_WINDOW_SEC) || null;
+      const bufferedSnapshot = composeWithBuffer ? contactSheetBufferRef.current.slice() : [];
+      const lastBufferedLumaSnapshot = lastBufferedLumaRef.current;
+
+      const isStillSameContext = () =>
+        isSameActiveRoom(expectedKey) &&
+        (expectedIsScreen
+          ? isScreenSharingRef.current
+          : currentItemIdRef.current === expectedItemId);
+
+      captureInFlightRef.current = true;
+      try {
+        let payloadDataUri = captured.dataUri;
+        if (composeWithBuffer) {
+          const batch = buildContactSheetBatch(
+            bufferedSnapshot,
+            { dataUri: captured.dataUri, atSec },
+            lastBufferedLumaSnapshot,
+            captured.luma32,
+            MAX_CONTACT_SHEET_BUFFER,
+          );
+          try {
+            const stitched = await composeContactSheet2x2(batch);
+            if (stitched) {
+              payloadDataUri = stitched;
+            }
+          } catch (err) {
+            console.warn(
+              '[TvPlayerPanel] composeContactSheet2x2 failed, falling back to single frame:',
+              err,
+            );
+          }
+        }
+
+        if (!isStillSameContext()) {
+          return false;
+        }
+
+        const updated = await ingestTvLiveFrame({
+          room_id: roomId,
+          world_id: worldId ?? undefined,
+          image_data_uri: payloadDataUri,
+          current_time_sec: Math.round(Math.max(0, atSec) * 10) / 10,
+          source_mode: sourceMode,
+          app_label:
+            sourceMode === 'screen_share'
+              ? screenAppLabelRef.current.trim() || '浏览器标签页'
+              : null,
+          subtitle_excerpt: excerpt,
+        });
+
+        if (!isStillSameContext()) {
+          return false;
+        }
+
+        const uploadedAtMs = Date.now();
+        hasUploadedAnyFrameRef.current = true;
+        lastUploadedFrameAtRef.current = uploadedAtMs;
+        lastUploadedLumaRef.current = new Uint8Array(captured.luma32);
+        lastBufferedLumaRef.current = new Uint8Array(captured.luma32);
+        lastPlaybackSampleAtRef.current = uploadedAtMs;
+        lastStaticSkipAtRef.current = 0;
+        lastFailedUploadAtRef.current = 0;
+        if (composeWithBuffer) {
+          contactSheetBufferRef.current = [];
+        }
+        if (markDwellGate) {
+          dwellGateRef.current.markEmitted(captured.luma32, uploadedAtMs);
+        }
+
+        onSessionChange(updated);
+        setCapturedFrameCount((prev) => prev + 1);
+        setCaptureStatusLabel(`已同步画面 ${formatTvTimestamp(atSec)}`);
+        return true;
+      } catch (err) {
+        console.warn('[TvPlayerPanel] ingestTvLiveFrame failed:', err);
+        lastFailedUploadAtRef.current = Date.now();
+        if (isStillSameContext()) {
+          setCaptureStatusLabel('画面上报稍后重试');
+        }
+        return false;
+      } finally {
+        captureInFlightRef.current = false;
+      }
+    },
+    [roomId, worldId, isSameActiveRoom, onSessionChange],
+  );
+
+  // On-demand stale-frame flush invoked before sending a chat message in a TV room
+  const flushLiveFrameIfStale = useCallback(async (): Promise<void> => {
+    try {
+      if (!mountedRef.current || captureInFlightRef.current || corsTaintedRef.current) {
+        return;
+      }
+      const liveSess = sessionRef.current;
+      if (!liveSess?.is_open) return;
+
+      const video = videoRef.current;
+      if (!video) return;
+
+      const isScreen = isScreenSharingRef.current;
+      const playbackMode = liveSess.current_item?.playback_mode ?? null;
+      const canCapturePlayback =
+        isScreen ||
+        (!preferIframeRef.current &&
+          !videoLoadErrorRef.current &&
+          (playbackMode === 'proxy_video' ||
+            playbackMode === 'direct_video' ||
+            (playbackMode === 'local_blob' && Boolean(localObjectUrlRef.current))));
+      if (!canCapturePlayback) return;
+      if (!isScreen && (video.paused || video.ended)) return;
+
+      const nowMs = Date.now();
+      if (
+        hasUploadedAnyFrameRef.current &&
+        nowMs - lastUploadedFrameAtRef.current < STALE_LIVE_FRAME_MS
+      ) {
+        return;
+      }
+
+      const atSec = isScreen
+        ? Math.max(0, (nowMs - screenShareStartedAtRef.current) / 1000)
+        : Math.max(0, video.currentTime || 0);
+
+      await captureAndUploadCurrentFrame({
+        video,
+        isScreen,
+        playbackMode,
+        atSec,
+        composeWithBuffer: !isScreen,
+        markDwellGate: isScreen,
+      });
+    } catch (err) {
+      console.warn('[TvPlayerPanel] flushLiveFrameIfStale failed silently:', err);
+    }
+  }, [captureAndUploadCurrentFrame]);
+
+  // Expose live time reporter & stale-frame flusher to ChatRoomPage via onTimeReportRef
   useEffect(() => {
     if (!onTimeReportRef) return;
     onTimeReportRef.current = () => {
@@ -612,12 +863,13 @@ export function TvPlayerPanel({
         currentTimeSec: snap.currentTimeSec,
         isPlaying: snap.isPlaying,
         subtitleExcerpt: snap.subtitleExcerpt,
+        flushLiveFrameIfStale,
       };
     };
     return () => {
       onTimeReportRef.current = null;
     };
-  }, [onTimeReportRef, readLivePlaybackSnapshot]);
+  }, [onTimeReportRef, readLivePlaybackSnapshot, flushLiveFrameIfStale]);
 
   // Attach screen stream to <video> whenever video element mounts or stream changes
   useEffect(() => {
@@ -694,55 +946,25 @@ export function TvPlayerPanel({
     };
   }, [session?.is_open, isVideoPlaying, isScreenSharing, pushSyncState]);
 
-  // Helper: upload a captured frame to /api/tv/live/frame
-  const uploadLiveFrame = useCallback(
-    async (
-      imageDataUri: string,
-      sourceMode: 'local' | 'screen_share',
-      atSec: number,
-      subtitleExcerpt: string | null,
-    ) => {
-      const expectedKey = roomKeyRef.current;
-      captureInFlightRef.current = true;
-      try {
-        const updated = await ingestTvLiveFrame({
-          room_id: roomId,
-          world_id: worldId ?? undefined,
-          image_data_uri: imageDataUri,
-          current_time_sec: Math.round(Math.max(0, atSec) * 10) / 10,
-          source_mode: sourceMode,
-          app_label:
-            sourceMode === 'screen_share'
-              ? screenAppLabelRef.current.trim() || '浏览器标签页'
-              : null,
-          subtitle_excerpt: subtitleExcerpt,
-        });
-        if (isSameActiveRoom(expectedKey)) {
-          onSessionChange(updated);
-          setCapturedFrameCount((prev) => prev + 1);
-          setCaptureStatusLabel(`已同步画面 ${formatTvTimestamp(atSec)}`);
-        }
-      } catch (err) {
-        console.warn('[TvPlayerPanel] ingestTvLiveFrame failed:', err);
-        if (isSameActiveRoom(expectedKey)) {
-          setCaptureStatusLabel('画面上报稍后重试');
-        }
-      } finally {
-        captureInFlightRef.current = false;
-      }
-    },
-    [roomId, worldId, isSameActiveRoom, onSessionChange],
+  // Live capture loop covering proxy_video, local_blob, direct_video, and PC screen_share
+  const currentPlaybackMode = currentItem?.playback_mode ?? null;
+  const videoPlaybackCaptureActive = Boolean(
+    isVideoPlaying &&
+      !isScreenSharing &&
+      !preferIframe &&
+      !videoLoadError &&
+      !corsTainted &&
+      shouldRenderVideoElement &&
+      (currentPlaybackMode === 'proxy_video' ||
+        currentPlaybackMode === 'local_blob' ||
+        currentPlaybackMode === 'direct_video'),
   );
-
-  // DwellFrameGate live capture loop for local video & PC screen-share
-  const localCaptureActive = Boolean(
-    localObjectUrl && currentItem?.playback_mode === 'local_blob' && isVideoPlaying,
-  );
-  const captureLoopActive = isScreenSharing || localCaptureActive;
+  const captureLoopActive = isScreenSharing || videoPlaybackCaptureActive;
 
   useEffect(() => {
     if (!captureLoopActive) return;
-    const captureStartedAtMs = Date.now();
+    const segmentStartedAtMs = Date.now();
+    captureSegmentStartedAtRef.current = segmentStartedAtMs;
 
     const tick = async () => {
       if (!mountedRef.current || captureInFlightRef.current || corsTaintedRef.current) {
@@ -754,6 +976,76 @@ export function TvPlayerPanel({
       const isScreen = isScreenSharingRef.current;
       if (!isScreen && (video.paused || video.ended)) return;
 
+      const nowMs = Date.now();
+
+      // Mode 1: PC Screen / Tab sharing uses DwellFrameGate (blocks rapid swiping, skips static screen)
+      if (isScreen) {
+        const luma = sampleVideoLuma32(video);
+        if (!(luma instanceof Uint8Array)) {
+          if (luma.error === 'cors_tainted') {
+            setCorsTainted(true);
+            setCaptureStatusLabel('外链受跨域限制，仅文字伴看');
+          }
+          return;
+        }
+        const atSec = Math.max(0, (nowMs - screenShareStartedAtRef.current) / 1000);
+        setDisplayTimeSec(atSec);
+        const decision = dwellGateRef.current.evaluate(luma, nowMs);
+        if (!decision.shouldEmit) {
+          if (decision.reason === 'still') {
+            setCaptureStatusLabel('静止画面已跳过');
+          } else if (decision.reason === 'wait_dwell' || decision.reason === 'scene_changed') {
+            setCaptureStatusLabel('画面切换中，等待稳定…');
+          }
+          return;
+        }
+        if (nowMs - lastFailedUploadAtRef.current < UPLOAD_ERROR_BACKOFF_MS) {
+          return;
+        }
+        await captureAndUploadCurrentFrame({
+          video,
+          isScreen: true,
+          playbackMode: 'screen_share',
+          atSec,
+          composeWithBuffer: false,
+        });
+        return;
+      }
+
+      // Mode 2: Video playback (proxy_video / local_blob / direct_video)
+      // - Samples 32x32 grayscale in memory every ~2.5s (0 network, 0 tokens)
+      // - Buffers up to 3 FIFO distinct change frames (MAD >= 5.5) at 360px JPEG
+      // - Emits a single <=60KB 2x2 timestamped contact sheet on opening (~3s) or periodic beat with real visual change
+      const playbackMode = sessionRef.current?.current_item?.playback_mode ?? null;
+      const effectiveIntervalSec = computePlaybackCaptureIntervalSec(
+        playbackMode ?? 'local_blob',
+        configRef.current?.local_capture_interval_sec ?? captureIntervalSec,
+      );
+      const intervalMs = effectiveIntervalSec * 1000;
+
+      if (captureSegmentStartedAtRef.current === null) {
+        captureSegmentStartedAtRef.current = nowMs;
+      }
+      const elapsedPlayMs =
+        accumulatedPlayMsRef.current + Math.max(0, nowMs - captureSegmentStartedAtRef.current);
+
+      const openingDue = shouldEmitInitialOpeningFrame({
+        elapsedPlayMs,
+        hasUploadedAnyFrame: hasUploadedAnyFrameRef.current,
+      });
+      const periodicDue =
+        hasUploadedAnyFrameRef.current && nowMs - lastUploadedFrameAtRef.current >= intervalMs;
+      const sampleDue = nowMs - lastPlaybackSampleAtRef.current >= PLAYBACK_SAMPLE_INTERVAL_MS;
+      const periodicThrottledAfterStaticSkip =
+        periodicDue &&
+        !sampleDue &&
+        contactSheetBufferRef.current.length === 0 &&
+        nowMs - lastStaticSkipAtRef.current < PLAYBACK_SAMPLE_INTERVAL_MS;
+
+      if (!openingDue && (!periodicDue || periodicThrottledAfterStaticSkip) && !sampleDue) {
+        return;
+      }
+
       const luma = sampleVideoLuma32(video);
       if (!(luma instanceof Uint8Array)) {
         if (luma.error === 'cors_tainted') {
@@ -763,88 +1055,67 @@ export function TvPlayerPanel({
         return;
       }
 
-      const nowMs = Date.now();
-      const atSec = isScreen
-        ? Math.max(0, (nowMs - screenShareStartedAtRef.current) / 1000)
-        : Math.max(0, video.currentTime || 0);
-      const decision = dwellGateRef.current.evaluate(luma, nowMs);
+      const atSec = Math.max(0, video.currentTime || 0);
+      const inErrorBackoff = nowMs - lastFailedUploadAtRef.current < UPLOAD_ERROR_BACKOFF_MS;
 
-      if (isScreen) {
-        setDisplayTimeSec(atSec);
+      if (openingDue && !inErrorBackoff) {
+        await captureAndUploadCurrentFrame({
+          video,
+          isScreen: false,
+          playbackMode,
+          atSec,
+          composeWithBuffer: true,
+        });
+        return;
       }
 
-      // In local video playback, collect distinct intermediate keyframes for a compact 2x2 contact sheet
-      const intervalMs = captureIntervalSec * 1000;
-      const subSampleMs = Math.max(2000, Math.floor(intervalMs / 2));
-      const distinctFromLastBuffered =
-        !lastBufferedLumaRef.current ||
-        computeGrayscaleMad(lastBufferedLumaRef.current, luma) >= 3.0;
-      if (
-        !isScreen &&
-        !decision.shouldEmit &&
-        distinctFromLastBuffered &&
-        nowMs - lastBufferedKeyframeAtRef.current >= subSampleMs &&
-        contactSheetBufferRef.current.length < 3
-      ) {
-        const subShot = captureVideoFrameAsJpeg(video, { maxWidth: 360, quality: 0.62 });
-        if ('dataUri' in subShot) {
-          contactSheetBufferRef.current.push({ dataUri: subShot.dataUri, atSec });
-          lastBufferedKeyframeAtRef.current = nowMs;
-          lastBufferedLumaRef.current = subShot.luma32;
-        } else if (subShot.error === 'cors_tainted') {
-          setCorsTainted(true);
+      if (periodicDue && !inErrorBackoff) {
+        const hasBufferedChanges = contactSheetBufferRef.current.length > 0;
+        const currentChangedFromLastUpload =
+          !lastUploadedLumaRef.current ||
+          computeGrayscaleMad(lastUploadedLumaRef.current, luma) >= PLAYBACK_SCENE_CHANGE_THRESHOLD;
+
+        if (!hasBufferedChanges && !currentChangedFromLastUpload) {
+          lastPlaybackSampleAtRef.current = nowMs;
+          lastStaticSkipAtRef.current = nowMs;
+          setCaptureStatusLabel('静止画面已跳过');
           return;
         }
-      }
 
-      // In local video mode ONLY (never in screen_share), if a fast-cut movie continuously
-      // resets scene_changed past 1.5x interval, still emit periodically so playback stays understood.
-      const lastLocalAnchor = lastLocalEmitAtRef.current || captureStartedAtMs;
-      const localActionFallback =
-        !isScreen &&
-        decision.reason === 'scene_changed' &&
-        nowMs - lastLocalAnchor >= Math.round(intervalMs * 1.5);
-
-      if (!decision.shouldEmit && !localActionFallback) {
-        if (decision.reason === 'still') {
-          setCaptureStatusLabel('静止画面已跳过');
-        } else if (decision.reason === 'wait_dwell' || decision.reason === 'scene_changed') {
-          setCaptureStatusLabel(isScreen ? '画面切换中，等待稳定…' : '等待画面稳定…');
-        }
+        await captureAndUploadCurrentFrame({
+          video,
+          isScreen: false,
+          playbackMode,
+          atSec,
+          composeWithBuffer: true,
+        });
         return;
       }
 
-      const captured = captureVideoFrameAsJpeg(video, { maxWidth: 540, quality: 0.72 });
-      if ('error' in captured) {
-        if (captured.error === 'cors_tainted') {
-          setCorsTainted(true);
-          setCaptureStatusLabel('外链受跨域限制，仅文字伴看');
-        }
-        return;
-      }
-
-      if (localActionFallback) {
-        dwellGateRef.current.markEmitted(captured.luma32, nowMs);
-      }
-
-      let payloadDataUri = captured.dataUri;
-      if (!isScreen) {
-        lastLocalEmitAtRef.current = nowMs;
-        if (contactSheetBufferRef.current.length >= 1) {
-          const batch = [...contactSheetBufferRef.current.slice(-3), { dataUri: captured.dataUri, atSec }];
-          contactSheetBufferRef.current = [];
-          lastBufferedLumaRef.current = null;
-          const stitched = await composeContactSheet2x2(batch);
-          if (stitched) {
-            payloadDataUri = stitched;
+      if (sampleDue) {
+        lastPlaybackSampleAtRef.current = nowMs;
+        const baselineLuma = lastBufferedLumaRef.current ?? lastUploadedLumaRef.current;
+        const hasDistinctChange =
+          !baselineLuma ||
+          computeGrayscaleMad(baselineLuma, luma) >= PLAYBACK_SCENE_CHANGE_THRESHOLD;
+        if (hasDistinctChange) {
+          const subShot = captureVideoFrameAsJpeg(video, { maxWidth: 360, quality: 0.62 });
+          if ('dataUri' in subShot) {
+            const nextBuffer = [
+              ...contactSheetBufferRef.current,
+              { dataUri: subShot.dataUri, atSec },
+            ];
+            if (nextBuffer.length > MAX_CONTACT_SHEET_BUFFER) {
+              nextBuffer.splice(0, nextBuffer.length - MAX_CONTACT_SHEET_BUFFER);
+            }
+            contactSheetBufferRef.current = nextBuffer;
+            lastBufferedLumaRef.current = subShot.luma32;
+          } else if (subShot.error === 'cors_tainted') {
+            setCorsTainted(true);
+            setCaptureStatusLabel('外链受跨域限制，仅文字伴看');
           }
         }
       }
-
-      const excerpt = isScreen
-        ? null
-        : getSubtitleExcerptAt(subtitleCuesRef.current, atSec, SUBTITLE_WINDOW_SEC) || null;
-      await uploadLiveFrame(payloadDataUri, isScreen ? 'screen_share' : 'local', atSec, excerpt);
     };
 
     const timer = window.setInterval(() => {
@@ -853,8 +1124,12 @@ export function TvPlayerPanel({
 
     return () => {
       window.clearInterval(timer);
+      if (!isScreenSharingRef.current && captureSegmentStartedAtRef.current === segmentStartedAtMs) {
+        accumulatedPlayMsRef.current += Math.max(0, Date.now() - segmentStartedAtMs);
+        captureSegmentStartedAtRef.current = null;
+      }
     };
-  }, [captureLoopActive, captureIntervalSec, uploadLiveFrame]);
+  }, [captureLoopActive, currentItemId, captureIntervalSec, captureAndUploadCurrentFrame]);
 
   // Self-contained 12s audio slice loop for PC tab sharing (fresh MediaRecorder per slice so each
   // chunk carries a complete container header accepted by OpenAI/Gemini STT endpoints)
@@ -988,6 +1263,10 @@ export function TvPlayerPanel({
     setFeedback(null);
     stopScreenShare();
     revokeLocalObjectUrl();
+    resetLiveCaptureState();
+    setIsVideoPlaying(false);
+    setCapturedFrameCount(0);
+    setCaptureStatusLabel(null);
     const expectedKey = roomKeyRef.current;
     try {
       const closed = await closeTv(roomId, worldId);
@@ -1024,6 +1303,8 @@ export function TvPlayerPanel({
       if (!enqueueOnly) {
         stopScreenShare();
         revokeLocalObjectUrl();
+        resetLiveCaptureState();
+        setIsVideoPlaying(false);
         setCorsTainted(false);
         setVideoEnded(false);
         setPreferIframe(false);
@@ -1074,15 +1355,14 @@ export function TvPlayerPanel({
     setLoadingSource(true);
     stopScreenShare();
     revokeLocalObjectUrl();
+    resetLiveCaptureState();
+    setIsVideoPlaying(false);
     setCorsTainted(false);
     setVideoEnded(false);
     setPreferIframe(false);
     setVideoLoadError(null);
     setCapturedFrameCount(0);
     setCaptureStatusLabel('准备采集本地画面…');
-    dwellGateRef.current.reset();
-    contactSheetBufferRef.current = [];
-    lastLocalEmitAtRef.current = 0;
 
     const objectUrl = URL.createObjectURL(file);
     localObjectUrlRef.current = objectUrl;
@@ -1178,13 +1458,13 @@ export function TvPlayerPanel({
 
     stopScreenShare();
     revokeLocalObjectUrl();
+    resetLiveCaptureState();
+    setIsVideoPlaying(false);
     setCorsTainted(false);
     setVideoEnded(false);
     setPreferIframe(false);
     setVideoLoadError(null);
     setCapturedFrameCount(0);
-    dwellGateRef.current.reset();
-    contactSheetBufferRef.current = [];
 
     const videoTrack = stream.getVideoTracks()[0];
     if (!videoTrack) {
@@ -1281,10 +1561,13 @@ export function TvPlayerPanel({
     setFeedback(null);
     stopScreenShare();
     revokeLocalObjectUrl();
+    resetLiveCaptureState();
+    setIsVideoPlaying(false);
     setCorsTainted(false);
     setVideoEnded(false);
     setPreferIframe(false);
     setVideoLoadError(null);
+    setCapturedFrameCount(0);
     const expectedKey = roomKeyRef.current;
     try {
       const updated = await nextTvQueueItem(roomId, worldId);
@@ -1324,8 +1607,11 @@ export function TvPlayerPanel({
     setFeedback(null);
 
     const expectedKey = roomKeyRef.current;
+    const expectedItemId = currentItemIdRef.current;
+    const expectedIsScreen = isScreenSharingRef.current;
     const snap = readLivePlaybackSnapshot();
     let frameDataUri: string | null = null;
+    let capturedLuma: Uint8Array | null = null;
     let corsDegradedThisClick = false;
 
     const video = videoRef.current;
@@ -1342,6 +1628,29 @@ export function TvPlayerPanel({
       const shot = captureVideoFrameAsJpeg(video, { maxWidth: 540, quality: 0.72 });
       if ('dataUri' in shot) {
         frameDataUri = shot.dataUri;
+        capturedLuma = shot.luma32;
+        if (!isScreenSharingRef.current && contactSheetBufferRef.current.length > 0) {
+          const reactBatch = buildContactSheetBatch(
+            contactSheetBufferRef.current,
+            { dataUri: shot.dataUri, atSec: snap.currentTimeSec },
+            lastBufferedLumaRef.current,
+            shot.luma32,
+            2,
+          );
+          if (reactBatch.length > 1) {
+            try {
+              const stitched = await composeContactSheet2x2(reactBatch);
+              if (stitched) {
+                frameDataUri = stitched;
+              }
+            } catch (err) {
+              console.warn(
+                '[TvPlayerPanel] composeContactSheet2x2 failed in handleReactNow, falling back to single frame:',
+                err,
+              );
+            }
+          }
+        }
         dwellGateRef.current.markEmitted(shot.luma32, Date.now());
       } else if (shot.error === 'cors_tainted') {
         corsDegradedThisClick = true;
@@ -1359,6 +1668,21 @@ export function TvPlayerPanel({
         subtitle_excerpt: snap.subtitleExcerpt,
       });
       if (!isSameActiveRoom(expectedKey)) return;
+      if (
+        frameDataUri &&
+        capturedLuma &&
+        (expectedIsScreen
+          ? isScreenSharingRef.current
+          : currentItemIdRef.current === expectedItemId)
+      ) {
+        const reactedAtMs = Date.now();
+        hasUploadedAnyFrameRef.current = true;
+        lastUploadedFrameAtRef.current = reactedAtMs;
+        lastUploadedLumaRef.current = new Uint8Array(capturedLuma);
+        lastBufferedLumaRef.current = new Uint8Array(capturedLuma);
+        lastPlaybackSampleAtRef.current = reactedAtMs;
+        contactSheetBufferRef.current = [];
+      }
       onSessionChange(res.session);
 
       if (res.status === 'triggered') {
@@ -1426,8 +1750,8 @@ export function TvPlayerPanel({
 
   const handleVideoSeeked = () => {
     handleVideoTimeUpdate();
-    dwellGateRef.current.reset();
-    contactSheetBufferRef.current = [];
+    resetLiveCaptureState({ keepUploadHistory: true });
+    lastUploadedLumaRef.current = null;
     void pushSyncState({ force: true });
   };
 
@@ -2283,7 +2607,7 @@ export function TvPlayerPanel({
               <div className="space-y-0.5">
                 <p className="text-xs font-medium text-[#2C2520]">本地视频零上传秒播</p>
                 <p className="text-[11px] text-[#7D6E62] leading-relaxed">
-                  视频仅在当前浏览器播放不上传服务器，每 {captureIntervalSec} 秒自动防抖抽帧并跳过静止画面。
+                  视频仅在当前浏览器播放不上传服务器，每 {localEffectiveCaptureIntervalSec} 秒自动防抖抽帧并跳过静止画面。
                 </p>
               </div>
 

@@ -14,6 +14,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import struct
 import time
 import zlib
@@ -587,6 +588,8 @@ async def test_prompt_composer_tv_disabled_byte_identical_and_enabled_kvcache_sp
         )
         assert tv_snippet
         assert len(tv_snippet) <= LIVE_STATE_MAX_CHARS
+        assert re.search(r"\b\d{1,2}:\d{2}\b", tv_snippet) is None
+        assert "刚开场" in tv_snippet
 
         res_tv_playing = await env.composer.build(
             character_id="char_a",
@@ -600,6 +603,7 @@ async def test_prompt_composer_tv_disabled_byte_identical_and_enabled_kvcache_sp
         assert "潮汐灯塔日志" in playing_live
         assert past_cue in playing_live or near_cue in playing_live
         assert "第三方内容" in playing_live
+        assert "00:30" not in playing_live and "05:00" not in playing_live
         assert spoiler_text not in res_tv_playing.system_prompt
         assert "剧透大结局反转" not in res_tv_playing.system_prompt
 
@@ -911,7 +915,7 @@ async def test_air_coordinator_trigger_context_overrides_stale_user_history(tmp_
             room_key="room:home_living",
             user_message="",
             present_characters=["char_a", "char_b"],
-            trigger_context="[电视伴看] 正在一起看《海岛手记》（00:45），镜头切换到潮汐退去后的礁石栈道。",
+            trigger_context="[电视伴看] 正在一起看《海岛手记》（正在看），镜头切换到潮汐退去后的礁石栈道。",
         )
         assert decision_judge.targets == ["char_b"]
         assert env.llm.complete_calls
@@ -1133,6 +1137,7 @@ async def test_turn_orchestrator_run_tv_companion_turn_awake_sleep_single_frame_
                 current_time_sec=70.0,
                 is_playing=True,
                 auto_comment_override=True,
+                subtitle_excerpt="列车在雾港铁桥中央骤然刹停",
             )
         )
         # Wait until the auto companion turn has actually acquired room_lock and entered LLM streaming.
@@ -1488,3 +1493,187 @@ def test_create_app_lifespan_wires_tv_service_and_router(tmp_path: Path) -> None
         tv_svc.aclose = _spy_aclose  # type: ignore[method-assign]
 
     assert aclose_called is True
+
+
+# ---------------------------------------------------------------------------
+# 11. End-to-End Companion Anti-Repeat, Live Frame Priority, Natural Prompts,
+#     Multi-Character Rotation (Judge + Fallback), & KV-Cache Invariant
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_tv_companion_e2e_anti_repeat_rotation_prompt_and_kvcache(
+    tmp_path: Path,
+) -> None:
+    env = await _build_seeded_env(tmp_path)
+    try:
+        await _seed_character(env.db, char_id="char_a", name="林知夏", aliases=["小夏"], room_id="home_living")
+        await _seed_character(env.db, char_id="char_b", name="沈清宁", aliases=["清宁"], room_id="home_living")
+
+        # Configure air_judge_a route so Level 4 judge runs with real AirCoordinator funnel
+        now = utc_now_iso()
+        async with env.db.write_transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO providers
+                  (id, name, protocol, base_url, api_key_enc, is_aether_tunnel, models_json, enabled, created_at, updated_at)
+                VALUES ('prov_judge', 'Judge', 'openai_chat', 'http://judge.test/v1', ?, 0, '["judge-m"]', 1, ?, ?)
+                """,
+                (env.secrets.encrypt("sk-judge"), now, now),
+            )
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO model_routes (purpose, provider_id, model_id, params_json, updated_at)
+                VALUES ('air_judge_a', 'prov_judge', 'judge-m', '{}', ?)
+                """,
+                (now,),
+            )
+
+        # Capture baseline KV-Cache static_prefix for char_a before opening TV
+        from datetime import datetime, timezone
+
+        now_dt = datetime(2026, 5, 1, 10, 0, 0, tzinfo=timezone.utc)
+        baseline_a = await env.composer.build(
+            character_id="char_a",
+            channel="in_person",
+            room_id="home_living",
+            now_utc=now_dt,
+        )
+        baseline_static_a, _ = split_system_like_aether_8320(baseline_a.system_prompt)
+        assert baseline_static_a
+
+        # Open TV with ONLY an opening 0-30s danmaku peak + a future spoiler
+        opening_digest = VideoDigest(
+            summary="绝不可泄露的全片剧透FUTURE_E2E_SUMMARY",
+            timeline=[
+                TimelineCue(at_sec=120.0, text="FUTURE_E2E_SCENE_大反转", kind="scene"),
+            ],
+            danmaku_peaks=[
+                DanmakuPeak(start_sec=0.0, end_sec=30.0, count=75, highlights=["前排打卡", "开场好燃"]),
+                DanmakuPeak(start_sec=150.0, end_sec=170.0, count=90, highlights=["FUTURE_E2E_DM"]),
+            ],
+            understanding_level="text_only",
+        )
+        await _enable_tv_and_open_media(
+            env.tv_service,
+            room_id="home_living",
+            title="海边音乐季现场",
+            current_time_sec=1.0,
+            auto_comment_enabled=True,
+            digest=opening_digest,
+        )
+        key = make_tv_room_key(BUILTIN_TIDE_TOWN_WORLD_ID, "home_living")
+        rt = env.tv_service._sessions[key]
+        rt.duration_sec = 200.0
+        await env.tv_service.update_config(TvConfigUpdateRequest(auto_comment_max_speakers=1))
+
+        # Round 1 (t=1s): Auto-comment triggers on opening danmaku; dual-race judge selects char_a.
+        r1_judge_json = json.dumps({"targets": ["char_a"], "reason": "小夏先搭话"})
+        env.llm.complete_queue.extend([r1_judge_json, r1_judge_json])
+        env.llm.stream_queue.append({"content": "一开场大家热情就这么高，挺热闹的。"})
+        res1 = await env.tv_service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=1.0),
+            is_auto=True,
+        )
+        assert res1["status"] == "triggered"
+        assert res1["speakers"] == ["char_a"]
+        assert len(env.llm.stream_calls) == 1
+
+        # Verify KV-Cache static_prefix byte-identical, no MM:SS, no spoilers, and updated companion cue text
+        call1 = env.llm.stream_calls[0]
+        static1, live_blocks1 = split_system_like_aether_8320(call1["system_prompt"])
+        assert static1 == baseline_static_a
+        live_text1 = "\n".join(live_blocks1)
+        assert "00:01" not in live_text1 and "03:20" not in live_text1
+        assert "FUTURE_E2E_SUMMARY" not in call1["system_prompt"]
+        assert "FUTURE_E2E_SCENE" not in call1["system_prompt"]
+        assert "FUTURE_E2E_DM" not in call1["system_prompt"]
+        last_user_msg1 = call1["messages"][-1]
+        assert last_user_msg1["role"] == "user"
+        assert "像坐在沙发上一起看视频那样" in str(last_user_msg1["content"])
+        assert "不要报播放时间或进度条秒数" in str(last_user_msg1["content"])
+        assert "不要重复刚才已经聊过的弹幕或旧内容" in str(last_user_msg1["content"])
+
+        # Round 2 (t=15s & t=54s): No new frame/subtitles -> strictly skipped with zero LLM calls!
+        calls_before_skip = len(env.llm.stream_calls)
+        for stale_t in (15.0, 54.0):
+            rt.last_auto_comment_mono = 0.0
+            rt.last_react_mono = 0.0
+            res_skip = await env.tv_service.trigger_react(
+                TvReactRequest(room_id="home_living", current_time_sec=stale_t),
+                is_auto=True,
+            )
+            assert res_skip["status"] == "skipped"
+            assert res_skip["reason"] == "no_new_tv_content"
+        assert len(env.llm.stream_calls) == calls_before_skip
+
+        # Round 3 (t=45s): Fresh live frame ingested -> judge MUST NOT be hijacked by Level 3 on "林知夏";
+        # judge receives the rotation hint and selects char_b!
+        rt.auto_comment_override = False
+        env.llm.complete_queue.append("吉他手突然跳上音响，台下观众挥舞荧光棒欢呼")  # VLM live frame digest
+        await env.tv_service.ingest_live_frame(
+            TvLiveFrameRequest(
+                room_id="home_living",
+                world_id=BUILTIN_TIDE_TOWN_WORLD_ID,
+                image_data_uri=_make_png_data_uri(),
+                current_time_sec=45.0,
+                source_mode="local",
+            )
+        )
+        rt.auto_comment_override = None
+        rt.last_auto_comment_mono = 0.0
+        rt.last_react_mono = 0.0
+
+        r3_judge_json = json.dumps({"targets": ["char_b"], "reason": "上一轮林知夏刚说过，这次轮到清宁"})
+        env.llm.complete_queue.extend([r3_judge_json, r3_judge_json])
+        env.llm.stream_queue.append({"content": "哇，跳上音响那一下真燃，差点以为要摔了。"})
+        complete_before = len(env.llm.complete_calls)
+        res3 = await env.tv_service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=45.0),
+            is_auto=True,
+        )
+        assert res3["status"] == "triggered"
+        assert res3["speakers"] == ["char_b"]
+        # Confirm Level 4 judge actually ran (was NOT short-circuited by Level 3 on "林知夏") and saw rotation hint!
+        judge_calls = [
+            c
+            for c in env.llm.complete_calls[complete_before:]
+            if c["purpose"] in ("air_judge_a", "air_judge_b")
+        ]
+        assert judge_calls
+        judge_prompt = str(judge_calls[0]["messages"][0]["content"])
+        assert "上一轮电视搭话的是 林知夏" in judge_prompt
+        assert "当前画面：吉他手突然跳上音响" in judge_prompt
+        assert "00:45" not in judge_prompt
+
+        # Round 4: When judge is unavailable (fallback_recent), auto companion still rotates away from char_b -> char_a!
+        env.air.llm_client = None
+        rt.digest.recent_live_notes.append(
+            TimelineCue(at_sec=68.0, text="舞台飘起金色纸屑，观众跟着副歌大合唱", kind="live")
+        )
+        rt.last_auto_comment_mono = 0.0
+        rt.last_react_mono = 0.0
+        env.llm.stream_queue.append({"content": "金色纸屑落下来的时候整个画面像电影一样。"})
+        res4 = await env.tv_service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=68.0),
+            is_auto=True,
+        )
+        assert res4["status"] == "triggered"
+        assert res4["speakers"] == ["char_a"]
+
+        # Round 5: Manual "看这幕" with user note uses updated natural user-note companion cue
+        env.llm.stream_queue.append({"content": "嗯，那把吉他音色确实很亮！"})
+        res5 = await env.tv_service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=72.0, note="这把电吉他音色好绝"),
+            is_auto=False,
+        )
+        assert res5["status"] == "triggered"
+        manual_last_user = env.llm.stream_calls[-1]["messages"][-1]
+        assert manual_last_user["role"] == "user"
+        assert (
+            str(manual_last_user["content"])
+            == "[电视伴看] 对方指着屏幕顺口说：这把电吉他音色好绝（请结合眼前电视画面自然接话，不要报播放时间或进度条秒数）"
+        )
+    finally:
+        await env.tv_service.aclose()
+        await env.db.close()

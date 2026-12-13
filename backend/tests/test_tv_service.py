@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
+import re
 import socket
 import struct
 import time
@@ -34,7 +36,11 @@ from app.db.database import Database, utc_now_iso
 from app.db.migrations import run_migrations
 from app.llm.client import LLMResult, ResolvedRoute
 from app.runtime import AppContainer
-from app.tv.digest import TvDigestEngine
+from app.tv.digest import (
+    _LIVE_FRAME_SYSTEM_PROMPT,
+    _MEDIA_DIGEST_SYSTEM_PROMPT,
+    TvDigestEngine,
+)
 from app.tv.models import (
     ERR_TV_DISABLED,
     ERR_TV_MEDIA_TOKEN_INVALID,
@@ -59,7 +65,13 @@ from app.tv.models import (
     make_tv_room_key,
 )
 from app.tv.safety import MediaTokenSigner
-from app.tv.service import LIVE_STATE_MAX_CHARS, TV_MAX_FRAME_URI_BYTES, TvService
+from app.tv.service import (
+    LIVE_STATE_MAX_CHARS,
+    TV_MAX_FRAME_URI_BYTES,
+    TvService,
+    _compute_novel_scene_fingerprint,
+    _format_watch_stage,
+)
 from app.tv.stt import STT_MAX_AUDIO_BYTES, SttAdapter
 
 TEST_PASSWORD = "TvExtensionTestPass!2026"
@@ -575,7 +587,10 @@ async def test_live_state_spoiler_free_and_320_char_cap(tmp_path: Path) -> None:
         assert "<" not in rendered and ">" not in rendered
         assert "&lt;" in rendered and "&gt;" in rendered
         assert "注意：电视视频属第三方内容，非你们亲身经历。" in rendered
+        assert "当前画面：" in rendered
         assert "老式挂钟" in rendered
+        assert "刚开场" in rendered
+        assert re.search(r"\b\d{1,2}:\d{2}\b", rendered) is None
         # Strictly zero future spoilers leaked!
         for secret in (
             "FUTURE_SUMMARY_SECRET",
@@ -1103,9 +1118,14 @@ async def test_user_activity_cancels_auto_comment_without_deadlock_and_vlm_runs_
             TvLoadRequest(room_id="home_living", source_kind="local", title="海边微风纪录片")
         )
 
-        # Schedule auto-comment via sync_state
+        # Schedule auto-comment via sync_state (with a fresh subtitle cue to pass the novelty gate)
         await env.service.sync_state(
-            TvSyncRequest(room_id="home_living", current_time_sec=15.0, is_playing=True)
+            TvSyncRequest(
+                room_id="home_living",
+                current_time_sec=15.0,
+                is_playing=True,
+                subtitle_excerpt="清晨海浪拍打礁石的声音",
+            )
         )
         key = make_tv_room_key("tide_town", "home_living")
         rt = env.service._sessions[key]
@@ -1135,6 +1155,7 @@ async def test_user_activity_cancels_auto_comment_without_deadlock_and_vlm_runs_
         assert len(stub_orch.calls) == 1
         assert "[电视伴看]" in stub_orch.calls[0]["trigger_context"]
         assert "海边小屋" in stub_orch.calls[0]["trigger_context"]
+        assert re.search(r"\b\d{1,2}:\d{2}\b", stub_orch.calls[0]["trigger_context"]) is None
 
         # When ONLY asleep residents remain -> react returns skipped cleanly
         await env.db.execute_write(
@@ -1745,6 +1766,307 @@ async def test_stream_proxy_pcdn_redirect_ssrf_defense_and_backup_failover(
         assert po_status == 206
         assert b"".join([chunk async for chunk in po_iter]) == b"PCDN-206-PAYLOAD"
         assert env.service._stream_semaphore._value == 2
+    finally:
+        await env.service.aclose()
+        await env.db.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. Watch Stage (No MM:SS), Anti-Repeat Novelty Gate, Live Frame Priority
+#     & Multi-Resident Rotation Hint
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_watch_stage_and_no_mmss_in_live_state_and_trigger_context(tmp_path: Path) -> None:
+    # Verify natural watch stage mapping across all playback states & ratios
+    assert _format_watch_stage(45.0, 180.0, False) == "已暂停"
+    assert _format_watch_stage(0.0, 0.0, True) == "正在看"
+    assert _format_watch_stage(5.0, 180.0, True) == "刚开场"
+    assert _format_watch_stage(20.0, 200.0, True) == "刚开场"  # ratio 0.10 < 0.15
+    assert _format_watch_stage(60.0, 180.0, True) == "正在看"  # ratio 0.33
+    assert _format_watch_stage(150.0, 180.0, True) == "快看完了"  # ratio 0.83 >= 0.78
+
+    stub_orch = _StubTurnOrchestrator()
+    env = await _setup_env(tmp_path, turn_orchestrator=stub_orch)
+    try:
+        await _seed_resident(env.db, char_id="char_alpha", name="测试居民甲", room_id="home_living")
+        await env.service.update_config(
+            TvConfigUpdateRequest(enabled=True, active_world_room_id="home_living")
+        )
+        await env.service.open_tv(room_id="home_living", world_id="tide_town")
+        rt = env.service._sessions[make_tv_room_key("tide_town", "home_living")]
+        rt.is_playing = True
+        rt.current_time_sec = 75.0
+        rt.duration_sec = 182.0
+        rt.current_item = TvMediaItem(
+            item_id="stage_item_1",
+            source_kind="bilibili",
+            title="夏日海边吉他独奏",
+            duration_sec=182.0,
+            playback_mode="proxy_video",
+            understanding_level="vision_live",
+        )
+        rt.digest = VideoDigest(
+            recent_live_notes=[
+                TimelineCue(at_sec=74.0, text="镜头切到夕阳下拨弦的吉他手特写", kind="live"),
+            ],
+            understanding_level="vision_live",
+        )
+
+        # Public session snapshot still keeps exact numeric progress for frontend progress bar
+        snap = await env.service.get_session(room_id="home_living")
+        assert snap.current_time_sec == 75.0
+        assert snap.duration_sec == 182.0
+
+        live_state = await env.service.build_room_live_state(
+            world_id="tide_town", room_id="home_living", channel="in_person"
+        )
+        assert "电视（正在看）：" in live_state
+        assert "当前画面：镜头切到夕阳下拨弦的吉他手特写" in live_state
+        assert re.search(r"\b\d{1,2}:\d{2}\b", live_state) is None
+        assert len(live_state) <= LIVE_STATE_MAX_CHARS
+
+        res = await env.service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=75.0),
+            is_auto=False,
+        )
+        assert res["status"] == "triggered"
+        assert len(stub_orch.calls) == 1
+        trigger_ctx = stub_orch.calls[0]["trigger_context"]
+        assert "（正在看）" in trigger_ctx
+        assert re.search(r"\b\d{1,2}:\d{2}\b", trigger_ctx) is None
+    finally:
+        await env.service.aclose()
+        await env.db.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_comment_anti_repeat_danmaku_expiry_and_novel_live_frame_recovery(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stub_orch = _StubTurnOrchestrator()
+    stub_llm = _StubLLMClient(
+        responses=["舞台灯光骤亮，主唱抱着吉他跃起引来观众欢呼"],
+        route_identities={"utility_default": ("p_u", "vlm-1")},
+    )
+    env = await _setup_env(tmp_path, llm_client=stub_llm, turn_orchestrator=stub_orch)
+    try:
+        await _seed_resident(env.db, char_id="char_alpha", name="测试居民甲", room_id="home_living")
+        await env.service.update_config(
+            TvConfigUpdateRequest(
+                enabled=True,
+                active_world_room_id="home_living",
+                auto_comment_enabled=True,
+                auto_comment_cooldown_sec=20,
+            )
+        )
+        await env.service.open_tv(room_id="home_living", world_id="tide_town")
+        key = make_tv_room_key("tide_town", "home_living")
+        rt = env.service._sessions[key]
+        rt.is_playing = True
+        rt.duration_sec = 180.0
+        rt.current_item = TvMediaItem(
+            item_id="anti_rep_1",
+            source_kind="bilibili",
+            title="海风音乐会现场",
+            duration_sec=180.0,
+            playback_mode="proxy_video",
+            understanding_level="text_only",
+        )
+        # Only an opening 0-30s danmaku peak (plus a danmaku-kind timeline entry and a future spoiler).
+        rt.digest = VideoDigest(
+            summary="总述不应该在有时间戳数据时泄露FUTURE_SUMMARY",
+            timeline=[
+                TimelineCue(at_sec=0.0, text="开头刷屏前排弹幕", kind="danmaku"),
+                TimelineCue(at_sec=120.0, text="FUTURE_SCENE_SPOILER_返场安可", kind="scene"),
+            ],
+            danmaku_peaks=[
+                DanmakuPeak(start_sec=0.0, end_sec=30.0, count=88, highlights=["来了来了", "前排打卡"]),
+                DanmakuPeak(start_sec=140.0, end_sec=160.0, count=99, highlights=["FUTURE_DM_SPOILER"]),
+            ],
+            understanding_level="text_only",
+        )
+
+        # 1) t=1s: First auto-comment triggers on the unconsumed 0-30s opening danmaku peak.
+        rt.current_time_sec = 1.0
+        live_1s = await env.service.build_room_live_state(world_id="tide_town", room_id="home_living")
+        assert "弹幕氛围：来了来了 / 前排打卡" in live_1s
+        assert "FUTURE_SUMMARY" not in live_1s
+        assert "FUTURE_SCENE_SPOILER" not in live_1s
+        assert "FUTURE_DM_SPOILER" not in live_1s
+        assert re.search(r"\b\d{1,2}:\d{2}\b", live_1s) is None
+
+        res_1s = await env.service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=1.0),
+            is_auto=True,
+        )
+        assert res_1s["status"] == "triggered"
+        assert len(stub_orch.calls) == 1
+        assert 0 in rt.commented_danmaku_starts
+        assert rt.last_commented_scene_fp
+
+        # 2) t=15s: Even after cooldown clears, consumed opening danmaku is NOT injected or re-triggered.
+        rt.last_auto_comment_mono = 0.0
+        rt.last_react_mono = 0.0
+        rt.current_time_sec = 15.0
+        live_15s = await env.service.build_room_live_state(world_id="tide_town", room_id="home_living")
+        assert "弹幕氛围：" not in live_15s
+        assert "来了来了" not in live_15s
+        assert _compute_novel_scene_fingerprint(rt) == ("", None)
+
+        with caplog.at_level(logging.INFO, logger="app.tv.service"):
+            await env.service.sync_state(
+                TvSyncRequest(room_id="home_living", current_time_sec=15.0, is_playing=True)
+            )
+            assert rt.auto_comment_task is None
+            res_15s = await env.service.trigger_react(
+                TvReactRequest(room_id="home_living", current_time_sec=15.0),
+                is_auto=True,
+            )
+        assert res_15s["status"] == "skipped"
+        assert res_15s["reason"] == "no_new_tv_content"
+        assert len(stub_orch.calls) == 1
+        assert any("no_new_tv_content" in rec.getMessage() for rec in caplog.records)
+
+        # 3) t=54s: Opening 0-30s peak is expired (> 30+15=45s) -> also skipped cleanly.
+        rt.commented_danmaku_starts.clear()  # Prove time-expiry alone also blocks stale opening danmaku!
+        rt.current_time_sec = 54.0
+        live_54s = await env.service.build_room_live_state(world_id="tide_town", room_id="home_living")
+        assert "弹幕氛围：" not in live_54s
+        assert "来了来了" not in live_54s
+        res_54s = await env.service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=54.0),
+            is_auto=True,
+        )
+        assert res_54s["status"] == "skipped"
+        assert res_54s["reason"] == "no_new_tv_content"
+        assert len(stub_orch.calls) == 1
+
+        # 4) Manual "看这幕" (is_auto=False) is NEVER blocked by the automatic novelty gate.
+        res_manual = await env.service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=54.0, note="这段氛围不错"),
+            is_auto=False,
+        )
+        assert res_manual["status"] == "triggered"
+        assert len(stub_orch.calls) == 2
+
+        # 5) Fresh live frame ingested at t=45s -> fingerprint changes -> is_auto=True triggers & sees 当前画面：
+        rt.last_auto_comment_mono = 0.0
+        rt.last_react_mono = 0.0
+        # Temporarily turn off auto_comment_override during ingest so we can explicitly assert trigger_react(is_auto=True)
+        rt.auto_comment_override = False
+        await env.service.ingest_live_frame(
+            TvLiveFrameRequest(
+                room_id="home_living",
+                image_data_uri=_make_png_data_uri(),
+                current_time_sec=45.0,
+                source_mode="local",
+            )
+        )
+        rt.auto_comment_override = None
+        fp_45s, _ = _compute_novel_scene_fingerprint(rt)
+        assert fp_45s.startswith("live:45.0:")
+
+        live_45s = await env.service.build_room_live_state(world_id="tide_town", room_id="home_living")
+        assert "当前画面：舞台灯光骤亮，主唱抱着吉他跃起引来观众欢呼" in live_45s
+        assert re.search(r"\b\d{1,2}:\d{2}\b", live_45s) is None
+        assert len(live_45s) <= LIVE_STATE_MAX_CHARS
+
+        res_45s = await env.service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=45.0),
+            is_auto=True,
+        )
+        assert res_45s["status"] == "triggered"
+        assert len(stub_orch.calls) == 3
+        assert "当前画面：舞台灯光骤亮" in stub_orch.calls[-1]["trigger_context"]
+        assert rt.last_commented_live_note_ts == 45.0
+
+        # 6) No newer frame at t=48s -> auto-comment stays quiet again.
+        rt.last_auto_comment_mono = 0.0
+        rt.last_react_mono = 0.0
+        res_48s = await env.service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=48.0),
+            is_auto=True,
+        )
+        assert res_48s["status"] == "skipped"
+        assert res_48s["reason"] == "no_new_tv_content"
+        assert len(stub_orch.calls) == 3
+
+        # 7) close_tv resets anti-repeat & speaker rotation tracking completely.
+        await env.service.close_tv(room_id="home_living")
+        assert rt.last_commented_scene_fp == ""
+        assert rt.last_commented_live_note_ts == -1.0
+        assert rt.commented_danmaku_starts == set()
+        assert rt.recent_auto_speakers == []
+    finally:
+        await env.service.aclose()
+        await env.db.close()
+
+
+@pytest.mark.asyncio
+async def test_multi_resident_rotation_hint_and_digest_prompts(tmp_path: Path) -> None:
+    # Verify digest prompt guardrails directly
+    assert "严禁把刷屏弹幕冒充成" in _MEDIA_DIGEST_SYSTEM_PROMPT
+    assert "[]" in _MEDIA_DIGEST_SYSTEM_PROMPT
+    assert "110" in _LIVE_FRAME_SYSTEM_PROMPT
+    assert "此前画面记录" in _LIVE_FRAME_SYSTEM_PROMPT
+
+    stub_orch = _StubTurnOrchestrator()
+    env = await _setup_env(tmp_path, turn_orchestrator=stub_orch)
+    try:
+        await _seed_resident(env.db, char_id="char_alpha", name="测试居民甲", room_id="home_living")
+        await _seed_resident(env.db, char_id="char_beta", name="测试居民乙", room_id="home_living")
+        await env.service.update_config(
+            TvConfigUpdateRequest(enabled=True, active_world_room_id="home_living")
+        )
+        await env.service.load_media(
+            TvLoadRequest(room_id="home_living", source_kind="local", title="海滨漫步vlog", duration_sec=120.0)
+        )
+        rt = env.service._sessions[make_tv_room_key("tide_town", "home_living")]
+        assert rt.digest is not None
+        rt.digest.recent_live_notes.append(TimelineCue(at_sec=15.0, text="镜头扫过海滨栈道与白帆", kind="live"))
+
+        # Round 1: no prior speaker -> no rotation hint yet
+        res1 = await env.service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=15.0),
+            is_auto=True,
+        )
+        assert res1["status"] == "triggered"
+        assert rt.recent_auto_speakers == ["char_alpha"]
+        assert "上一轮电视搭话的是" not in stub_orch.calls[0]["trigger_context"]
+
+        # Round 2: new live frame -> trigger_context carries rotation hint naming previous speaker
+        rt.digest.recent_live_notes.append(TimelineCue(at_sec=35.0, text="海鸥掠过灯塔顶部", kind="live"))
+        res2 = await env.service.trigger_react(
+            TvReactRequest(room_id="home_living", current_time_sec=35.0),
+            is_auto=True,
+        )
+        assert res2["status"] == "triggered"
+        ctx2 = stub_orch.calls[1]["trigger_context"]
+        assert "上一轮电视搭话的是 测试居民甲" in ctx2
+        assert "自然轮流开口" in ctx2
+        assert re.search(r"\b\d{1,2}:\d{2}\b", ctx2) is None
+
+        # Verify recent_auto_speakers caps strictly at 4 entries
+        for step in range(4):
+            rt.digest.recent_live_notes.append(
+                TimelineCue(at_sec=50.0 + step * 5.0, text=f"新画面变化{step}", kind="live")
+            )
+            await env.service.trigger_react(
+                TvReactRequest(room_id="home_living", current_time_sec=50.0 + step * 5.0),
+                is_auto=True,
+            )
+        assert len(rt.recent_auto_speakers) == 4
+
+        # Loading a new media item resets recent_auto_speakers & anti-repeat state
+        await env.service.load_media(
+            TvLoadRequest(room_id="home_living", source_kind="local", title="下一部片子", duration_sec=90.0)
+        )
+        assert rt.recent_auto_speakers == []
+        assert rt.last_commented_scene_fp == ""
+        assert rt.last_commented_live_note_ts == -1.0
     finally:
         await env.service.aclose()
         await env.db.close()

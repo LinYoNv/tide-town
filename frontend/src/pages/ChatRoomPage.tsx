@@ -57,7 +57,7 @@ import {
   type AudioAssetReadyMeta,
   type GenerateImageRequestMode,
 } from '../components/chat/ChatMessageBubble';
-import { TvPlayerPanel } from '../components/chat/TvPlayerPanel';
+import { TvPlayerPanel, type TvTimeReportSnapshot } from '../components/chat/TvPlayerPanel';
 import {
   ChatComposer,
   compressImageFilesForUpload,
@@ -145,6 +145,7 @@ const MAX_JUMP_FETCH_PAGES = 4;
 const NEAR_BOTTOM_THRESHOLD_PX = DEFAULT_NEAR_BOTTOM_THRESHOLD_PX;
 const AUTOPLAY_VOICE_STORAGE_KEY = 'rp_town_chat_autoplay_voice';
 const TV_PRE_SEND_SYNC_TIMEOUT_MS = 180;
+const TV_PRE_SEND_FLUSH_FRAME_TIMEOUT_MS = 280;
 const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D4E]';
 const EMPTY_TRANSITS: CharacterTransit[] = [];
@@ -1771,9 +1772,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   modeRef.current = mode;
   const activeRoomKeyRef = useRef(roomKey);
   activeRoomKeyRef.current = roomKey;
-  const tvTimeReportRef = useRef<
-    (() => { currentTimeSec: number; isPlaying: boolean; subtitleExcerpt: string | null }) | null
-  >(null);
+  const tvTimeReportRef = useRef<(() => TvTimeReportSnapshot) | null>(null);
   const tvSessionRef = useRef<TvRoomSession | null>(tvSession);
   tvSessionRef.current = tvSession;
   const isTvRoomRef = useRef(isTvRoom);
@@ -5739,6 +5738,27 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               ]);
               if (timerId !== null) {
                 window.clearTimeout(timerId);
+              }
+            }
+
+            if (
+              snap.isPlaying &&
+              !session.detached &&
+              !session.userStopped &&
+              activeRoomKeyRef.current === session.roomKey
+            ) {
+              const flushPromise = tvTimeReportRef.current?.()?.flushLiveFrameIfStale?.();
+              if (flushPromise) {
+                let flushTimerId: number | null = null;
+                await Promise.race([
+                  flushPromise.catch(() => {}),
+                  new Promise<void>((resolve) => {
+                    flushTimerId = window.setTimeout(resolve, TV_PRE_SEND_FLUSH_FRAME_TIMEOUT_MS);
+                  }),
+                ]);
+                if (flushTimerId !== null) {
+                  window.clearTimeout(flushTimerId);
+                }
               }
             }
           } catch (err) {

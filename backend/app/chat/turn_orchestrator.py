@@ -3774,6 +3774,7 @@ class TurnOrchestrator:
         tv_tag: dict[str, str] | None = None,
         ephemeral_images: list[dict[str, str]] | None = None,
         user_note: str | None = None,
+        recent_speakers: list[str] | None = None,
     ) -> dict[str, Any]:
         """Run a watch-together companion reaction turn with strict active-world, sleep isolation,
         non-blocking auto lock check, single-frame billing cap, and instant cancellation."""
@@ -3846,6 +3847,23 @@ class TurnOrchestrator:
         eff_max_speakers = max(1, int(max_speakers or 1))
         clean_note = str(user_note or "").strip()
         clean_trigger = str(trigger_context or "").strip()
+        clean_recent_speakers = [str(s).strip() for s in (recent_speakers or []) if str(s).strip()]
+
+        # Separate trailing speaker-rotation hint so AirCoordinator Level 3 alias matching
+        # never misinterprets the previous speaker's name as an explicit mention, while
+        # Level 4 Judge still receives the rotation hint via user_message.
+        rotation_marker = "；上一轮电视搭话的是 "
+        judge_trigger_core = clean_trigger
+        rotation_hint = ""
+        if rotation_marker in clean_trigger:
+            core_part, tail_part = clean_trigger.rsplit(rotation_marker, 1)
+            judge_trigger_core = core_part.strip()
+            rotation_hint = f"上一轮电视搭话的是 {tail_part.strip()}"
+        judge_user_message = (
+            f"{clean_note}；{rotation_hint}"
+            if (clean_note and rotation_hint)
+            else (clean_note or rotation_hint)
+        )
 
         async with lock:
             if effective_cancel.is_set():
@@ -3873,11 +3891,11 @@ class TurnOrchestrator:
             if self.air_coordinator is not None:
                 decide_kwargs: dict[str, Any] = {
                     "room_key": room_key,
-                    "user_message": clean_note,
+                    "user_message": judge_user_message,
                     "present_characters": list(awake_char_ids),
                 }
                 if _accepts_kwarg(self.air_coordinator.decide_speakers, "trigger_context"):
-                    decide_kwargs["trigger_context"] = clean_trigger
+                    decide_kwargs["trigger_context"] = judge_trigger_core or clean_trigger
                 if _accepts_kwarg(self.air_coordinator.decide_speakers, "cancel_event"):
                     decide_kwargs["cancel_event"] = effective_cancel
                 decision = await self.air_coordinator.decide_speakers(**decide_kwargs)
@@ -3888,6 +3906,27 @@ class TurnOrchestrator:
                 selected_targets = [
                     cid for cid in (decision.targets or []) if cid in awake_set
                 ][:eff_max_speakers]
+                if (
+                    is_auto
+                    and len(awake_char_ids) >= 2
+                    and decision.level == "fallback_recent"
+                    and clean_recent_speakers
+                    and len(selected_targets) == 1
+                    and selected_targets[0] == clean_recent_speakers[-1]
+                ):
+                    last_seen_idx = {cid: idx for idx, cid in enumerate(clean_recent_speakers)}
+                    alt_candidates = sorted(
+                        (cid for cid in awake_char_ids if cid != clean_recent_speakers[-1]),
+                        key=lambda cid: last_seen_idx.get(cid, -1),
+                    )
+                    if alt_candidates:
+                        logger.info(
+                            "TV companion rotated fallback_recent speaker from %s to %s in room_key=%s",
+                            selected_targets[0],
+                            alt_candidates[0],
+                            room_key,
+                        )
+                        selected_targets = [alt_candidates[0]]
                 if not selected_targets:
                     if is_auto:
                         return {"status": "skipped", "reason": "air_silent", "speakers": []}
@@ -3903,8 +3942,9 @@ class TurnOrchestrator:
                 room_id=clean_room_id,
                 world_id=active_world_id,
             )
+            dynamic_live_state = judge_trigger_core or clean_trigger
             tv_extra_dynamic: dict[str, str] | None = (
-                {"live_state": clean_trigger} if clean_trigger else None
+                {"live_state": dynamic_live_state} if dynamic_live_state else None
             )
 
             run = _RoomGenerationRun(
@@ -4871,9 +4911,9 @@ class TurnOrchestrator:
             ):
                 note_clean = str(tv_user_note or "").strip()
                 cue_text = (
-                    f"[电视伴看] {note_clean}"
+                    f"[电视伴看] 对方指着屏幕顺口说：{note_clean}（请结合眼前电视画面自然接话，不要报播放时间或进度条秒数）"
                     if note_clean
-                    else "[电视伴看] 请结合此刻正在一起看的电视画面与进度，自然简短地聊一句或吐槽一句。"
+                    else "[电视伴看] 像坐在沙发上一起看视频那样，针对眼前刚看到的画面、动作、氛围或笑点随口聊一两句即可；不要报播放时间或进度条秒数，不要重复刚才已经聊过的弹幕或旧内容。"
                 )
                 composed.messages.append({"role": "user", "content": cue_text})
         except AppError as exc:

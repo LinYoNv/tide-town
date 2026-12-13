@@ -58,6 +58,8 @@ export interface ContactSheetFrame {
 export const DEFAULT_SCENE_CHANGE_THRESHOLD = 5.5;
 export const DEFAULT_DWELL_MS = 3500;
 export const DEFAULT_MIN_EMIT_INTERVAL_MS = 6000;
+export const DEFAULT_PLAYBACK_CAPTURE_INTERVAL_SEC = 8;
+export const DEFAULT_OPENING_FRAME_DELAY_MS = 3000;
 export const CONTACT_SHEET_MAX_DATA_URI_BYTES = 60 * 1024;
 export const SINGLE_FRAME_MAX_DATA_URI_BYTES = 240 * 1024;
 
@@ -90,6 +92,62 @@ export function formatTvTimestamp(sec: number): string {
     return `${hours}:${mm}:${ss}`;
   }
   return `${mm}:${ss}`;
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * Compute the effective periodic capture interval (seconds) for a given playback mode.
+ * - `screen_share`: clamp(configured, 4, 60)
+ * - `local_blob`: clamp(configured, 5, 60)
+ * - `proxy_video` / `direct_video`: max(18, min(60, round(configured * 2))) so 2x2 contact
+ *   sheets capture key visual transitions while keeping vision token usage low.
+ */
+export function computePlaybackCaptureIntervalSec(
+  playbackMode: string,
+  configuredIntervalSec: number,
+): number {
+  const safeConfigured = Number.isFinite(configuredIntervalSec)
+    ? configuredIntervalSec
+    : DEFAULT_PLAYBACK_CAPTURE_INTERVAL_SEC;
+
+  if (playbackMode === 'screen_share') {
+    return clampNumber(Math.round(safeConfigured), 4, 60);
+  }
+  if (playbackMode === 'local_blob') {
+    return clampNumber(Math.round(safeConfigured), 5, 60);
+  }
+  if (playbackMode === 'proxy_video' || playbackMode === 'direct_video') {
+    return Math.max(18, Math.min(60, Math.round(safeConfigured * 2)));
+  }
+  return clampNumber(Math.round(safeConfigured), 5, 60);
+}
+
+/**
+ * Decide whether a newly started video should proactively emit one opening real frame
+ * once active playback has elapsed past `minOpeningDelayMs` (~3s) and no live frame has
+ * been uploaded for this item yet.
+ */
+export function shouldEmitInitialOpeningFrame(opts: {
+  elapsedPlayMs: number;
+  hasUploadedAnyFrame: boolean;
+  minOpeningDelayMs?: number;
+}): boolean {
+  if (opts.hasUploadedAnyFrame) {
+    return false;
+  }
+  if (!Number.isFinite(opts.elapsedPlayMs) || opts.elapsedPlayMs < 0) {
+    return false;
+  }
+  const delayMs =
+    typeof opts.minOpeningDelayMs === 'number' &&
+    Number.isFinite(opts.minOpeningDelayMs) &&
+    opts.minOpeningDelayMs >= 0
+      ? opts.minOpeningDelayMs
+      : DEFAULT_OPENING_FRAME_DELAY_MS;
+  return opts.elapsedPlayMs >= delayMs;
 }
 
 function parseSubtitleTimestampToken(token: string): number | null {
