@@ -2,10 +2,9 @@ import { useCallback, useEffect, useId, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Check,
-  ChevronDown,
-  ChevronUp,
   Eye,
   EyeOff,
+  HardDrive,
   Images,
   Loader2,
   Palette,
@@ -19,6 +18,7 @@ import {
   Trash2,
   Wallet,
 } from 'lucide-react';
+import { DisclosureSection } from './ui/DisclosureSection';
 import {
   DEFAULT_IMAGE_GEN_CONFIG as API_DEFAULT_IMAGE_GEN_CONFIG,
   DEFAULT_IMAGE_GEN_PROXY_URL,
@@ -46,8 +46,10 @@ const MAX_ARTIST_SLOTS = 30;
 const CARD_CLS =
   'rounded-2xl border border-[#E8E0D5] bg-[#FFFDFA] p-4 sm:p-5 shadow-xs space-y-4';
 const INSET_CLS =
-  'rounded-xl border border-[#E8E0D5] bg-[#FAF7F2]/85 p-3 sm:p-4 space-y-3';
+  'rounded-xl border border-[#EAE2D7] bg-[#FAF7F2]/75 p-3.5 sm:p-4 space-y-3.5';
 const LABEL_CLS = 'block text-xs font-medium text-[#5A4F47] mb-1';
+const FOCUS_RING_CLS =
+  'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
 const INPUT_CLS =
   'w-full min-w-0 rounded-xl border border-[#DDD3C5] bg-white px-3 py-2 text-sm text-[#2C2520] placeholder:text-[#A3968A] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] disabled:bg-[#F3EFE9] disabled:text-[#9C8F84]';
 
@@ -287,8 +289,7 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
-  const [fallbackOpen, setFallbackOpen] = useState(false);
-  const [naiParamsOpen, setNaiParamsOpen] = useState(true);
+  const [artistSlotsOpen, setArtistSlotsOpen] = useState(false);
   const [quotaLoading, setQuotaLoading] = useState(false);
   const [quotaResult, setQuotaResult] = useState<ImageGenQuotaResponse | null>(null);
 
@@ -301,8 +302,6 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
       setSavedActiveBackend(cfg.active_backend);
       setEditingBackend(cfg.active_backend);
       setSecrets(EMPTY_SECRETS);
-      setFallbackOpen(cfg.nai_native.enable_fallback || Boolean(cfg.nai_native.backup_base_url));
-      setNaiParamsOpen(cfg.active_backend !== 'gpt_image');
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '加载生图配置失败');
       pushApiError(err, '加载生图配置失败');
@@ -459,11 +458,13 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
   const handleSave = async () => {
     if (draft.enable_artist_slots) {
       if (draft.artist_slots.length === 0) {
+        setArtistSlotsOpen(true);
         pushToast({ type: 'error', message: '至少需要保留 1 个画风槽位' });
         return;
       }
       const emptySlot = draft.artist_slots.find((slot) => !slot.name.trim());
       if (emptySlot) {
+        setArtistSlotsOpen(true);
         pushToast({ type: 'error', message: '请为所有画风槽位填写名称后再保存' });
         return;
       }
@@ -552,7 +553,23 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
     draft.artist_slots.find((s) => s.id === draft.active_artist_slot) ?? draft.artist_slots[0];
 
   const isNaiContext = draft.active_backend !== 'gpt_image' || editingBackend !== 'gpt_image';
-  const showNaiParams = isNaiContext || naiParamsOpen;
+  const artistPresetLabel =
+    draft.artist_preset === 'custom'
+      ? '自定义画师串'
+      : draft.artist_preset === 'none'
+        ? '无画师串'
+        : activeArtistObj?.label || draft.artist_preset;
+  const artistDisclosureSummary = draft.enable_artist_slots
+    ? `当前「${activeSlotObj?.name.trim() || '未命名'}」· 共 ${draft.artist_slots.length} 组槽位`
+    : `预设：${artistPresetLabel}`;
+  const samplingDisclosureSummary = `${draft.resolution} · ${draft.steps} 步 · CFG ${draft.scale} · ${draft.sampler}`;
+  const maintenanceDisclosureSummary = `超时 ${draft.request_timeout}s · 缓存 ${draft.cache_files} 张 / ${fmtMb(draft.cache_bytes)}`;
+  const naiNetworkSummary = `${draft.nai_native.protocol_mode === 'legacy_openai' ? '兼容协议' : '原生协议'} · ${
+    draft.nai_native.proxy_url.trim() ? '已配代理' : '直连'
+  }${draft.nai_native.enable_fallback ? ' · 故障转移已开' : ''}`;
+  const gptAdvancedSummary = `${draft.gpt_image.api_mode === 'chat_completions' ? 'Chat 兼容' : 'Images API'} · ${draft.gpt_image.output_format.toUpperCase()} · ${
+    draft.gpt_image.proxy_url.trim() ? '已配代理' : '直连'
+  }`;
 
   if (loading) {
     return (
@@ -571,7 +588,7 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
           <button
             type="button"
             onClick={() => void loadConfig()}
-            className="inline-flex items-center gap-1 rounded-lg border border-[#EBC4B5] bg-white px-2.5 py-1 font-medium hover:bg-[#FDF5F4] cursor-pointer"
+            className={`inline-flex items-center gap-1 rounded-lg border border-[#EBC4B5] bg-white px-2.5 py-1 font-medium hover:bg-[#FDF5F4] cursor-pointer ${FOCUS_RING_CLS}`}
           >
             <RefreshCw className="w-3.5 h-3.5" />
             重试
@@ -651,7 +668,6 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
               onChange={(e) => {
                 const next = e.target.value as ImageGenBackend;
                 setDraft((p) => ({ ...p, active_backend: next }));
-                if (next !== 'gpt_image') setNaiParamsOpen(true);
               }}
               className="rounded-xl border border-[#DDD3C5] bg-white px-2.5 py-1.5 text-xs font-medium text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] cursor-pointer"
             >
@@ -679,7 +695,6 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                   data-testid={`imggen-backend-${b.id}`}
                   onClick={() => {
                     setEditingBackend(b.id);
-                    if (b.id !== 'gpt_image') setNaiParamsOpen(true);
                   }}
                   className={pillCls(isEditing)}
                 >
@@ -730,9 +745,8 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                 data-testid="imggen-set-default-btn"
                 onClick={() => {
                   setDraft((p) => ({ ...p, active_backend: editingBackend }));
-                  if (editingBackend !== 'gpt_image') setNaiParamsOpen(true);
                 }}
-                className="inline-flex items-center gap-1 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] px-3 py-1 text-xs font-medium text-[#B35B3D] transition-colors cursor-pointer shrink-0"
+                className={`inline-flex items-center gap-1 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] px-3 py-1 text-xs font-medium text-[#B35B3D] transition-colors cursor-pointer shrink-0 ${FOCUS_RING_CLS}`}
               >
                 <Star className="w-3.5 h-3.5 fill-current" />
                 设为默认渠道
@@ -792,7 +806,7 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                   data-testid="imggen-sta1n-quota-btn"
                   disabled={quotaLoading}
                   onClick={() => void handleQueryQuota()}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] px-3 py-1.5 text-xs font-medium text-[#B35B3D] hover:bg-[#F7DFD3] disabled:opacity-50 cursor-pointer"
+                  className={`inline-flex items-center gap-1.5 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] px-3 py-1.5 text-xs font-medium text-[#B35B3D] hover:bg-[#F7DFD3] disabled:opacity-50 cursor-pointer ${FOCUS_RING_CLS}`}
                 >
                   {quotaLoading ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -885,19 +899,6 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                   value={draft.nai_native.model}
                   options={presets.nai_models}
                   onChange={(model) => patchNai({ model })}
-                />
-                <SelectField
-                  label="协议模式"
-                  value={draft.nai_native.protocol_mode}
-                  options={[
-                    { value: 'native_ai', label: 'native_ai（官方 /ai/generate-image）' },
-                    { value: 'legacy_openai', label: 'legacy_openai（旧中转兼容协议）' },
-                  ]}
-                  onChange={(protocol_mode) => patchNai({ protocol_mode })}
-                />
-                <ProxyInput
-                  value={draft.nai_native.proxy_url}
-                  onChange={(proxy_url) => patchNai({ proxy_url })}
                 />
               </div>
               <div className="border-t border-[#E8E0D5]/80 pt-3 space-y-2.5">
@@ -1003,58 +1004,63 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                   </p>
                 </div>
               </div>
-              <div className="border-t border-[#E8E0D5]/80 pt-2.5">
-                <button
-                  type="button"
-                  onClick={() => setFallbackOpen((v) => !v)}
-                  className="flex w-full items-center justify-between text-xs font-medium text-[#5A4F47] hover:text-[#B35B3D] cursor-pointer"
-                >
-                  <span>
-                    备选渠道故障转移 {draft.nai_native.enable_fallback ? '（已开启）' : '（可选）'}
-                  </span>
-                  {fallbackOpen ? (
-                    <ChevronUp className="w-4 h-4" />
-                  ) : (
-                    <ChevronDown className="w-4 h-4" />
-                  )}
-                </button>
-                {fallbackOpen && (
-                  <div className="mt-3 space-y-3">
-                    <label className="inline-flex items-center gap-2 text-xs text-[#5A4F47] cursor-pointer select-none">
+
+              <DisclosureSection
+                variant="subtle"
+                testId="imggen-nai-network-disclosure"
+                title="协议模式、代理与备选站故障转移"
+                summary={naiNetworkSummary}
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <SelectField
+                    label="协议模式"
+                    value={draft.nai_native.protocol_mode}
+                    options={[
+                      { value: 'native_ai', label: 'native_ai（官方 /ai/generate-image）' },
+                      { value: 'legacy_openai', label: 'legacy_openai（旧中转兼容协议）' },
+                    ]}
+                    onChange={(protocol_mode) => patchNai({ protocol_mode })}
+                  />
+                  <ProxyInput
+                    value={draft.nai_native.proxy_url}
+                    onChange={(proxy_url) => patchNai({ proxy_url })}
+                  />
+                </div>
+                <div className="border-t border-[#EAE2D7]/80 pt-3 space-y-3">
+                  <label className="inline-flex items-center gap-2 text-xs text-[#5A4F47] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={draft.nai_native.enable_fallback}
+                      onChange={(e) => patchNai({ enable_fallback: e.target.checked })}
+                      className="rounded border-[#D4C8B8] text-[#C86D4E] focus:ring-[#C86D4E]"
+                    />
+                    主站 5xx/连接失败自动切备选站（读超时不切站防重复扣费）
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="min-w-0">
+                      <label className={LABEL_CLS}>备选 Base URL</label>
                       <input
-                        type="checkbox"
-                        checked={draft.nai_native.enable_fallback}
-                        onChange={(e) => patchNai({ enable_fallback: e.target.checked })}
-                        className="rounded border-[#D4C8B8] text-[#C86D4E] focus:ring-[#C86D4E]"
-                      />
-                      主站 5xx/连接失败自动切备选站（读超时不切站防重复扣费）
-                    </label>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="min-w-0">
-                        <label className={LABEL_CLS}>备选 Base URL</label>
-                        <input
-                          type="url"
-                          value={draft.nai_native.backup_base_url}
-                          onChange={(e) => patchNai({ backup_base_url: e.target.value })}
-                          placeholder="https://nai-relay.example.com"
-                          className={INPUT_CLS}
-                        />
-                      </div>
-                      <SecretInput
-                        label="备选 API Key"
-                        testId="imggen-nai-backup-key"
-                        value={secrets.naiBackupKey}
-                        onChange={(v) => setSecrets((s) => ({ ...s, naiBackupKey: v }))}
-                        hasSecret={draft.nai_native.has_backup_api_key}
-                        hint={draft.nai_native.backup_api_key_hint}
-                        clear={secrets.clearNaiBackupKey}
-                        onClearChange={(v) => setSecrets((s) => ({ ...s, clearNaiBackupKey: v }))}
-                        placeholder="输入备选站 API Key"
+                        type="url"
+                        value={draft.nai_native.backup_base_url}
+                        onChange={(e) => patchNai({ backup_base_url: e.target.value })}
+                        placeholder="https://nai-relay.example.com"
+                        className={INPUT_CLS}
                       />
                     </div>
+                    <SecretInput
+                      label="备选 API Key"
+                      testId="imggen-nai-backup-key"
+                      value={secrets.naiBackupKey}
+                      onChange={(v) => setSecrets((s) => ({ ...s, naiBackupKey: v }))}
+                      hasSecret={draft.nai_native.has_backup_api_key}
+                      hint={draft.nai_native.backup_api_key_hint}
+                      clear={secrets.clearNaiBackupKey}
+                      onClearChange={(v) => setSecrets((s) => ({ ...s, clearNaiBackupKey: v }))}
+                      placeholder="输入备选站 API Key"
+                    />
                   </div>
-                )}
-              </div>
+                </div>
+              </DisclosureSection>
             </div>
           )}
 
@@ -1082,7 +1088,7 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                   onClearChange={(v) => setSecrets((s) => ({ ...s, clearGptKey: v }))}
                   placeholder="sk-..."
                 />
-                <div className="min-w-0">
+                <div className="min-w-0 sm:col-span-2">
                   <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
                     <label className="text-xs font-medium text-[#5A4F47]">模型 ID</label>
                     <div className="flex flex-wrap gap-1">
@@ -1107,17 +1113,6 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                   />
                 </div>
                 <SelectField
-                  label="接口模式"
-                  value={draft.gpt_image.api_mode}
-                  options={[
-                    { value: 'images_api', label: 'images_api（/v1/images/generations）' },
-                    { value: 'chat_completions', label: 'chat_completions（/v1/chat/completions）' },
-                  ]}
-                  onChange={(api_mode) => patchGpt({ api_mode })}
-                />
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <SelectField
                   label="尺寸"
                   value={draft.gpt_image.size}
                   options={presets.gpt_image_sizes}
@@ -1129,46 +1124,85 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                   options={presets.gpt_image_qualities}
                   onChange={(quality) => patchGpt({ quality })}
                 />
-                <SelectField
-                  label="格式"
-                  value={draft.gpt_image.output_format}
-                  options={presets.gpt_image_formats}
-                  onChange={(output_format) => patchGpt({ output_format })}
-                />
-                <SelectField
-                  label="背景"
-                  value={draft.gpt_image.background}
-                  options={presets.gpt_image_backgrounds}
-                  onChange={(background) => patchGpt({ background })}
-                />
               </div>
-              <ProxyInput
-                value={draft.gpt_image.proxy_url}
-                onChange={(proxy_url) => patchGpt({ proxy_url })}
-              />
+
+              <DisclosureSection
+                variant="subtle"
+                testId="imggen-gpt-advanced-disclosure"
+                title="接口模式、输出格式与网络代理"
+                summary={gptAdvancedSummary}
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <SelectField
+                    label="接口模式"
+                    value={draft.gpt_image.api_mode}
+                    options={[
+                      { value: 'images_api', label: 'images_api（/v1/images/generations）' },
+                      { value: 'chat_completions', label: 'chat_completions（/v1/chat/completions）' },
+                    ]}
+                    onChange={(api_mode) => patchGpt({ api_mode })}
+                  />
+                  <SelectField
+                    label="格式"
+                    value={draft.gpt_image.output_format}
+                    options={presets.gpt_image_formats}
+                    onChange={(output_format) => patchGpt({ output_format })}
+                  />
+                  <SelectField
+                    label="背景"
+                    value={draft.gpt_image.background}
+                    options={presets.gpt_image_backgrounds}
+                    onChange={(background) => patchGpt({ background })}
+                  />
+                </div>
+                <ProxyInput
+                  value={draft.gpt_image.proxy_url}
+                  onChange={(proxy_url) => patchGpt({ proxy_url })}
+                />
+              </DisclosureSection>
             </div>
           )}
         </div>
       </section>
 
-      {/* ② NAI 共用画风参数 + 全局运维与保存卡 */}
+      {/* ② 高级参数、维护与全局保存卡（常用清晰，低频折叠） */}
       <section className={CARD_CLS}>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div className="min-w-0">
             <h2 className="flex items-center gap-2 text-base font-semibold text-[#2C2520]">
-              <Palette className="w-4 h-4 text-[#C86D4E] shrink-0" />
-              ② NAI 共用画风参数与全局保存
+              <Palette className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
+              <span>② 高级画风参数与全局保存</span>
             </h2>
-            {draft.enable_artist_slots && activeSlotObj && (
-              <span className="inline-flex items-center rounded-full border border-[#E8BFA9] bg-[#FCEEE8] px-2.5 py-0.5 text-[11px] font-medium text-[#B35B3D]">
-                当前生效：{activeSlotObj.name.trim() || '未命名画风'}
-              </span>
-            )}
+            <p className="mt-0.5 text-xs text-[#7D7066]">
+              低频画风槽位、采样细项与缓存维护已按需折叠，全部参数始终参与统一保存
+            </p>
           </div>
+          {draft.enable_artist_slots && activeSlotObj && (
+            <span className="inline-flex items-center rounded-full border border-[#E8BFA9] bg-[#FCEEE8] px-2.5 py-0.5 text-[11px] font-medium text-[#B35B3D]">
+              当前画风：{activeSlotObj.name.trim() || '未命名画风'}
+            </span>
+          )}
+        </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {showNaiParams && (
-              <label className="inline-flex items-center gap-2 rounded-full border border-[#E8E0D5] bg-[#FAF7F2] px-3 py-1 text-xs font-medium text-[#2C2520] cursor-pointer select-none">
+        <div className="space-y-2.5">
+          {/* 折叠区 A：NAI 画风槽位 / 画师串预设 */}
+          <DisclosureSection
+            testId="imggen-artist-slots-disclosure"
+            open={artistSlotsOpen}
+            onOpenChange={setArtistSlotsOpen}
+            icon={<Palette className="w-4 h-4" />}
+            title="NAI 画风槽位与画师串预设"
+            summary={artistDisclosureSummary}
+            badge={
+              !isNaiContext ? (
+                <span className="rounded-full border border-[#E2D9CE] bg-[#F3EFE9] px-2 py-0.5 text-[10px] font-medium text-[#7D7066]">
+                  当前为 GPT Image
+                </span>
+              ) : undefined
+            }
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 rounded-full border border-[#E8E0D5] bg-white px-3 py-1 text-xs font-medium text-[#2C2520] cursor-pointer select-none">
                 <input
                   type="checkbox"
                   data-testid="imggen-slots-enabled"
@@ -1180,65 +1214,45 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                 />
                 启用自定义画风槽位
               </label>
-            )}
-            {!isNaiContext && (
-              <button
-                type="button"
-                onClick={() => setNaiParamsOpen((v) => !v)}
-                className="inline-flex items-center gap-1 text-xs font-medium text-[#6E6259] hover:text-[#B35B3D] cursor-pointer"
-              >
-                {showNaiParams ? '收起 NAI 画风参数' : '展开 NAI 画风参数（当前为 GPT Image）'}
-                {showNaiParams ? (
-                  <ChevronUp className="w-4 h-4" />
-                ) : (
-                  <ChevronDown className="w-4 h-4" />
-                )}
-              </button>
-            )}
-          </div>
-        </div>
 
-        {showNaiParams && (
-          <div className="space-y-4">
+              {draft.enable_artist_slots && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="imggen-slot-add-btn"
+                    disabled={draft.artist_slots.length >= MAX_ARTIST_SLOTS}
+                    onClick={handleAddSlot}
+                    title={
+                      draft.artist_slots.length >= MAX_ARTIST_SLOTS
+                        ? `最多支持 ${MAX_ARTIST_SLOTS} 个画风槽位`
+                        : '新增画风槽位'
+                    }
+                    className={`inline-flex items-center gap-1 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-[#B35B3D] transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    新增画风槽位
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="imggen-slot-reset-btn"
+                    onClick={handleResetDefaultSlots}
+                    className={`inline-flex items-center gap-1 rounded-xl border border-[#DDD3C5] bg-white hover:bg-[#F5EFE6] px-3 py-1.5 text-xs font-medium text-[#5A4F47] transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                    恢复内置画风
+                  </button>
+                </div>
+              )}
+            </div>
+
             {draft.enable_artist_slots ? (
-              <div
-                data-testid="imggen-artist-slots-list"
-                className="rounded-xl border border-[#E8E0D5] bg-[#FAF7F2]/75 p-3 sm:p-4 space-y-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs text-[#6E6259]">
-                    共 <strong className="text-[#2C2520]">{draft.artist_slots.length}</strong> /{' '}
-                    {MAX_ARTIST_SLOTS} 个画风槽位
-                    {draft.artist_slots.length <= 1
-                      ? ' · 至少保留 1 个槽位'
-                      : ' · 支持自由增删改与一键切换'}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid="imggen-slot-add-btn"
-                      disabled={draft.artist_slots.length >= MAX_ARTIST_SLOTS}
-                      onClick={handleAddSlot}
-                      title={
-                        draft.artist_slots.length >= MAX_ARTIST_SLOTS
-                          ? `最多支持 ${MAX_ARTIST_SLOTS} 个画风槽位`
-                          : '新增画风槽位'
-                      }
-                      className="inline-flex items-center gap-1 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-[#B35B3D] transition-colors cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      新增画风槽位
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="imggen-slot-reset-btn"
-                      onClick={handleResetDefaultSlots}
-                      className="inline-flex items-center gap-1 rounded-xl border border-[#DDD3C5] bg-white hover:bg-[#F5EFE6] px-3 py-1.5 text-xs font-medium text-[#5A4F47] transition-colors cursor-pointer"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      恢复内置画风
-                    </button>
-                  </div>
+              <div data-testid="imggen-artist-slots-list" className="space-y-2.5">
+                <div className="text-[11px] text-[#6E6259]">
+                  共 <strong className="text-[#2C2520]">{draft.artist_slots.length}</strong> /{' '}
+                  {MAX_ARTIST_SLOTS} 个画风槽位
+                  {draft.artist_slots.length <= 1
+                    ? ' · 至少保留 1 个槽位'
+                    : ' · 支持自由增删改与一键切换'}
                 </div>
 
                 <div className="space-y-2.5">
@@ -1304,13 +1318,13 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                               onClick={() =>
                                 setDraft((p) => ({ ...p, active_artist_slot: slot.id }))
                               }
-                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer shrink-0 ${
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer shrink-0 ${FOCUS_RING_CLS} ${
                                 isActive
                                   ? 'border-[#C86D4E] bg-[#C86D4E] text-white'
                                   : 'border-[#DDD3C5] bg-white text-[#5A4F47] hover:border-[#C86D4E] hover:text-[#B35B3D]'
                               }`}
                             >
-                              {isActive && <Check className="w-3.5 h-3.5" />}
+                              {isActive && <Check className="w-3.5 h-3.5" aria-hidden="true" />}
                               {isActive ? '已生效' : '设为生效'}
                             </button>
 
@@ -1320,9 +1334,9 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                               disabled={onlyOne}
                               onClick={() => handleDeleteSlot(slot.id)}
                               title={onlyOne ? '至少保留 1 个画风槽位' : '删除该画风槽位'}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[#E8E0D5] bg-white px-2.5 py-1.5 text-xs font-medium text-[#7D7066] hover:border-[#F3C4C1] hover:bg-[#FDF0EF] hover:text-[#A63530] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0"
+                              className={`inline-flex items-center gap-1 rounded-lg border border-[#E8E0D5] bg-white px-2.5 py-1.5 text-xs font-medium text-[#7D7066] hover:border-[#F3C4C1] hover:bg-[#FDF0EF] hover:text-[#A63530] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0 ${FOCUS_RING_CLS}`}
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                               删除
                             </button>
                           </div>
@@ -1394,7 +1408,15 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                 )}
               </div>
             )}
+          </DisclosureSection>
 
+          {/* 折叠区 B：负面提示词与高级采样参数 */}
+          <DisclosureSection
+            testId="imggen-sampling-advanced-disclosure"
+            icon={<Sliders className="w-4 h-4" />}
+            title="高级采样参数与负面提示词"
+            summary={samplingDisclosureSummary}
+          >
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                 <label className="text-xs font-medium text-[#5A4F47]">
@@ -1408,9 +1430,9 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                       negative_prompt: presets.default_negative_prompt || DEFAULT_NEGATIVE_PROMPT,
                     }))
                   }
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#B35B3D] hover:underline cursor-pointer"
+                  className={`inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-[#B35B3D] hover:underline cursor-pointer ${FOCUS_RING_CLS}`}
                 >
-                  <RotateCcw className="w-3 h-3" />
+                  <RotateCcw className="w-3 h-3" aria-hidden="true" />
                   还原默认负面词
                 </button>
               </div>
@@ -1473,73 +1495,84 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
                 className="col-span-2 sm:col-span-1"
               />
             </div>
-          </div>
-        )}
+          </DisclosureSection>
 
-        {/* 底部全局运维与保存栏（含缓存统计与清空缓存） */}
-        <div className="border-t border-[#E8E0D5] pt-4 flex flex-col lg:flex-row lg:items-end justify-between gap-3">
-          <div className="grid grid-cols-2 gap-3 lg:w-64 shrink-0">
-            <NumField
-              label="请求超时 (秒)"
-              min={10}
-              max={600}
-              round
-              value={draft.request_timeout}
-              onChange={(request_timeout) => setDraft((p) => ({ ...p, request_timeout }))}
-            />
-            <NumField
-              label="缓存上限 (MB)"
-              min={32}
-              max={10240}
-              round
-              value={draft.cache_max_mb}
-              onChange={(cache_max_mb) => setDraft((p) => ({ ...p, cache_max_mb }))}
-            />
-          </div>
+          {/* 折叠区 C：超时与图片缓存维护 */}
+          <DisclosureSection
+            testId="imggen-maintenance-disclosure"
+            icon={<HardDrive className="w-4 h-4" />}
+            title="超时配置与图片缓存维护"
+            summary={maintenanceDisclosureSummary}
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-md">
+              <NumField
+                label="请求超时 (秒)"
+                min={10}
+                max={600}
+                round
+                value={draft.request_timeout}
+                onChange={(request_timeout) => setDraft((p) => ({ ...p, request_timeout }))}
+              />
+              <NumField
+                label="缓存上限 (MB)"
+                min={32}
+                max={10240}
+                round
+                value={draft.cache_max_mb}
+                onChange={(cache_max_mb) => setDraft((p) => ({ ...p, cache_max_mb }))}
+              />
+            </div>
 
-          <div className="flex flex-wrap items-center justify-between lg:justify-end gap-2.5 min-w-0">
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-[#EAE2D7]/80">
               <span
                 data-testid="imggen-cache-stats"
-                className="inline-flex items-center rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] px-3 py-2 text-xs text-[#6E6259] whitespace-nowrap"
+                className="inline-flex items-center rounded-xl bg-white border border-[#E8E0D5] px-3 py-1.5 text-xs text-[#6E6259] whitespace-nowrap"
               >
                 缓存：{draft.cache_files} 张 / {fmtMb(draft.cache_bytes)}
               </span>
-              <Link
-                to="/gallery"
-                data-testid="imggen-open-gallery-link"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] px-3 py-2 text-xs font-medium text-[#B35B3D] transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
-              >
-                <Images className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>查看生图记录 →</span>
-              </Link>
               <button
                 type="button"
                 data-testid="imggen-clear-cache-btn"
                 disabled={clearingCache}
                 onClick={() => void handleClearCache()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E8E0D5] bg-[#FAF7F2] hover:bg-[#F3EBE0] disabled:opacity-50 px-3 py-2 text-xs font-medium text-[#6E6259] hover:text-[#2C2520] transition-colors cursor-pointer whitespace-nowrap"
+                className={`inline-flex items-center gap-1.5 rounded-xl border border-[#E8D0CE] bg-white hover:bg-[#FDF0EF] disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-[#A63530] transition-colors cursor-pointer whitespace-nowrap ${FOCUS_RING_CLS}`}
               >
                 {clearingCache ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                 ) : (
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
                 清空缓存
               </button>
             </div>
+          </DisclosureSection>
+        </div>
 
-            <button
-              type="button"
-              data-testid="imggen-save-btn"
-              disabled={saving}
-              onClick={() => void handleSave()}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] px-5 py-2.5 text-sm font-medium text-white shadow-xs transition-colors disabled:opacity-50 cursor-pointer shrink-0 w-full sm:w-auto"
-            >
-              {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-              保存生图配置
-            </button>
-          </div>
+        {/* 底部常驻快捷入口与主保存按钮 */}
+        <div className="border-t border-[#EFE8DC] pt-3.5 flex flex-wrap items-center justify-between gap-2.5">
+          <Link
+            to="/gallery"
+            data-testid="imggen-open-gallery-link"
+            className={`inline-flex items-center gap-1.5 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] px-3.5 py-2 text-xs font-medium text-[#B35B3D] transition-colors whitespace-nowrap ${FOCUS_RING_CLS}`}
+          >
+            <Images className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>查看生图记录 →</span>
+          </Link>
+
+          <button
+            type="button"
+            data-testid="imggen-save-btn"
+            disabled={saving}
+            onClick={() => void handleSave()}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] px-5 py-2.5 text-sm font-medium text-white shadow-xs transition-colors disabled:opacity-50 cursor-pointer shrink-0 w-full sm:w-auto ${FOCUS_RING_CLS}`}
+          >
+            {saving ? (
+              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Save className="w-4 h-4" aria-hidden="true" />
+            )}
+            保存生图配置
+          </button>
         </div>
       </section>
     </div>

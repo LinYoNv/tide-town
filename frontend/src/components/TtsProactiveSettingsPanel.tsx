@@ -20,6 +20,7 @@ import {
   Save,
   Send,
   ShieldCheck,
+  Sliders,
   Smartphone,
   Sparkles,
   Trash2,
@@ -46,6 +47,10 @@ import {
 } from '../lib/m4Api';
 import { useAppStore } from '../stores/appStore';
 import { AudioBubble } from './AudioBubble';
+import { DisclosureSection } from './ui/DisclosureSection';
+
+const FOCUS_RING_CLS =
+  'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
 
 const TTS_MODEL_PRESETS = ['s2.1-pro', 's2-pro', 'drama-3', 'speech-1.6'];
 const DEFAULT_TTS_PROXY_URL = 'socks5h://127.0.0.1:1080';
@@ -468,6 +473,7 @@ export function TtsProactiveSettingsPanel() {
   const [clearTtsApiKey, setClearTtsApiKey] = useState(false);
   const [savingTts, setSavingTts] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
+  const [ttsAdvancedOpen, setTtsAdvancedOpen] = useState(false);
 
   // --- CHARACTER VOICES & AUDITION ---
   const proactiveRecordsHeadingId = useId();
@@ -743,7 +749,13 @@ export function TtsProactiveSettingsPanel() {
     }
     if (firstInvalidKey) {
       setLlmVoiceErrors(nextErrors);
-      llmVoiceInputRefs.current[firstInvalidKey]?.focus();
+      setTtsAdvancedOpen(true);
+      const targetKey = firstInvalidKey;
+      if (typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => llmVoiceInputRefs.current[targetKey]?.focus());
+      } else {
+        llmVoiceInputRefs.current[targetKey]?.focus();
+      }
       pushToast({
         type: 'error',
         code: 'VALIDATION_ERROR',
@@ -1076,6 +1088,64 @@ export function TtsProactiveSettingsPanel() {
   const allowDefaultVoiceFallback =
     ttsConfig.allow_default_voice_fallback ?? LLM_VOICE_DEFAULTS.allowDefaultVoiceFallback;
 
+  const enabledFilterRuleCount = useMemo(
+    () => TTS_FILTER_RULE_OPTIONS.filter((rule) => Boolean(textFilter[rule.key])).length,
+    [textFilter],
+  );
+  const boundVoiceCount = useMemo(
+    () => charVoices.filter((ch) => Boolean(ch.tts_voice_id?.trim())).length,
+    [charVoices],
+  );
+  const customVoiceTuningCount = useMemo(
+    () =>
+      charVoices.filter(
+        (ch) =>
+          readOptionalTtsNumber(ch.tts_config, 'speed') !== null ||
+          readOptionalTtsNumber(ch.tts_config, 'volume') !== null,
+      ).length,
+    [charVoices],
+  );
+  const deliveredRecordCount = useMemo(
+    () =>
+      records.filter(
+        (rec) =>
+          rec.status === 'acked' ||
+          rec.status === 'dispatched' ||
+          rec.status === 'fallback_sent',
+      ).length,
+    [records],
+  );
+
+  const ttsAdvancedSummary = `语速 ${ttsConfig.speed.toFixed(2)}x · ${
+    proxyUrl.trim() ? '已配代理' : '直连'
+  } · 主动语音${llmVoiceEnabled ? '开' : '关'}`;
+  const ttsFilterSummary = !textFilter.enabled
+    ? '已关闭'
+    : `已开启 ${enabledFilterRuleCount} 项规则${
+        parsedCustomRegexes.length > 0 ? ` · ${parsedCustomRegexes.length} 条正则` : ''
+      }`;
+  const charVoicesSummary =
+    charVoices.length === 0
+      ? '暂无角色'
+      : `已配 ${boundVoiceCount} / ${charVoices.length} 位角色音色${
+          customVoiceTuningCount > 0 ? ` · ${customVoiceTuningCount} 位专属调参` : ''
+        }`;
+  const ttsCacheSummary = `${formatByteSize(ttsConfig.cache_used_bytes)} / ${
+    ttsConfig.cache_max_mb
+  } MB · ${ttsConfig.cache_asset_count} 条`;
+  const proactiveAntiSpamSummary = `日上限 ${proactiveConfig.daily_limit_per_char} · 未回 ${proactiveConfig.unanswered_pause_after} 次熔断 · 冷却 ${proactiveConfig.cooldown_minutes} 分 · 裁判 ≥${proactiveConfig.persona_judge_min_score}`;
+  const ntfySummary = proactiveConfig.ntfy_enabled
+    ? proactiveConfig.ntfy_topic.trim()
+      ? `已启用 · ${proactiveConfig.ntfy_topic.trim()}`
+      : '已启用 · 待填主题'
+    : '未启用（仅用原生 App 可不配）';
+  const recordsSummary =
+    recordsLoading && records.length === 0
+      ? '加载中…'
+      : `最近 ${records.length} 条${
+          deliveredRecordCount > 0 ? ` · 已送达 ${deliveredRecordCount} 条` : ''
+        }`;
+
   const llmVoiceEnabledId = `${llmVoiceIdPrefix}-llm-voice-enabled`;
   const llmVoiceEnabledHintId = `${llmVoiceIdPrefix}-llm-voice-enabled-hint`;
   const defaultVoiceFallbackId = `${llmVoiceIdPrefix}-default-voice-fallback`;
@@ -1100,16 +1170,16 @@ export function TtsProactiveSettingsPanel() {
       {/* =================================================================== */}
       <section
         data-testid="tts-settings-section"
-        className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-5 shadow-[0_2px_14px_rgba(44,37,32,0.04)]"
+        className="bg-[#FFFDFA] border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-5 shadow-[0_2px_14px_rgba(44,37,32,0.04)]"
       >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#F2ECE3]">
           <div>
             <h2 className="text-base font-semibold text-[#2C2520] flex items-center gap-2">
-              <Volume2 className="w-4 h-4 text-[#C86D4E]" />
+              <Volume2 className="w-4 h-4 text-[#C86D4E]" aria-hidden="true" />
               <span>Fish Audio 语音与缓存</span>
             </h2>
             <p className="text-xs text-[#6E6259] mt-0.5">
-              能力供给与自动语音策略严格解耦，按内容哈希去重防重复计费，超限自动 LRU 回收
+              常用连接与触发策略直接可见，进阶清洗细则、单角色音色与磁盘缓存按需展开
             </p>
           </div>
 
@@ -1130,7 +1200,7 @@ export function TtsProactiveSettingsPanel() {
                   : 'bg-[#FDF6E9] border-[#EFE0BE] text-[#8A5D1F]'
               }`}
             >
-              <KeyRound className="w-3 h-3 text-[#C86D4E]" />
+              <KeyRound className="w-3 h-3 text-[#C86D4E]" aria-hidden="true" />
               {ttsConfig.has_api_key
                 ? `已加密 · ${ttsConfig.key_hint || '已保存'}`
                 : '未配置 Key'}
@@ -1141,13 +1211,13 @@ export function TtsProactiveSettingsPanel() {
         {ttsLoadError && (
           <div className="rounded-2xl bg-[#FDF0EF] border border-[#F2C8C5] px-4 py-3 flex items-center justify-between gap-3 text-xs text-[#A63530]">
             <span className="flex items-center gap-2 min-w-0 break-words">
-              <AlertCircle className="w-4 h-4 shrink-0" />
+              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>{ttsLoadError}</span>
             </span>
             <button
               type="button"
               onClick={() => void loadTtsConfig()}
-              className="px-2.5 py-1 rounded-lg bg-white border border-[#EABAB6] text-[#A63530] hover:bg-[#FCE8E6] shrink-0 cursor-pointer"
+              className={`px-2.5 py-1 rounded-lg bg-white border border-[#EABAB6] text-[#A63530] hover:bg-[#FCE8E6] shrink-0 cursor-pointer ${FOCUS_RING_CLS}`}
             >
               重试
             </button>
@@ -1156,13 +1226,13 @@ export function TtsProactiveSettingsPanel() {
 
         {ttsLoading ? (
           <div className="py-8 flex items-center justify-center gap-2 text-xs text-[#8C7F74]">
-            <Loader2 className="w-4 h-4 animate-spin text-[#C86D4E]" />
+            <Loader2 className="w-4 h-4 animate-spin text-[#C86D4E]" aria-hidden="true" />
             <span>正在加载语音配置…</span>
           </div>
         ) : (
-          <form onSubmit={handleSaveTtsConfig} className="space-y-5">
-            {/* Block 1A: Supply Config */}
-            <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE2D7] p-4 space-y-4">
+          <form onSubmit={handleSaveTtsConfig} noValidate className="space-y-5">
+            {/* Block 1A: Core Engine Connection (Always Visible, Flat Single-Layer) */}
+            <div className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold text-[#2C2520]">① 底层语音能力供给</h3>
@@ -1171,7 +1241,7 @@ export function TtsProactiveSettingsPanel() {
                   </p>
                 </div>
 
-                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white border border-[#E8E0D5] text-xs font-medium text-[#2C2520] cursor-pointer self-start sm:self-auto">
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-medium text-[#2C2520] cursor-pointer self-start sm:self-auto">
                   <input
                     type="checkbox"
                     data-testid="tts-input-enabled"
@@ -1179,7 +1249,7 @@ export function TtsProactiveSettingsPanel() {
                     onChange={(e) =>
                       setTtsConfig((prev) => ({ ...prev, enabled: e.target.checked }))
                     }
-                    className="w-4 h-4 accent-[#5E836D]"
+                    className={`w-4 h-4 accent-[#5E836D] ${FOCUS_RING_CLS}`}
                   />
                   <span>启用语音引擎供给</span>
                 </label>
@@ -1218,7 +1288,7 @@ export function TtsProactiveSettingsPanel() {
                 <div className="space-y-1 sm:col-span-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-medium text-[#2C2520] flex items-center gap-1.5">
-                      <ShieldCheck className="w-3.5 h-3.5 text-[#5E836D]" />
+                      <ShieldCheck className="w-3.5 h-3.5 text-[#5E836D]" aria-hidden="true" />
                       <span>Fish Audio API Key（AES-256-GCM 加密存储，永不回显明文）</span>
                     </label>
                     {ttsConfig.has_api_key && (
@@ -1231,7 +1301,7 @@ export function TtsProactiveSettingsPanel() {
                             setClearTtsApiKey(e.target.checked);
                             if (e.target.checked) setTtsApiKeyInput('');
                           }}
-                          className="w-3.5 h-3.5 accent-[#A63530]"
+                          className={`w-3.5 h-3.5 accent-[#A63530] ${FOCUS_RING_CLS}`}
                         />
                         <span>清除已保存 Key</span>
                       </label>
@@ -1260,63 +1330,12 @@ export function TtsProactiveSettingsPanel() {
                       className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-[#8C7F74] hover:text-[#2C2520] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                     >
                       {showTtsApiKey ? (
-                        <EyeOff className="w-3.5 h-3.5" />
+                        <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
                       ) : (
-                        <Eye className="w-3.5 h-3.5" />
+                        <Eye className="w-3.5 h-3.5" aria-hidden="true" />
                       )}
                     </button>
                   </div>
-                </div>
-
-                <div className="space-y-1.5 sm:col-span-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label
-                      htmlFor="tts-proxy-url-input"
-                      className="text-xs font-medium text-[#2C2520]"
-                    >
-                      代理地址（默认留空直连；服务器无法直连海外接口时按需填写本地代理，仅作用于 Fish Audio）
-                    </label>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        data-testid="tts-proxy-preset-local"
-                        onClick={() => setProxyUrl(DEFAULT_TTS_PROXY_URL)}
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] ${
-                          proxyUrl.trim() === DEFAULT_TTS_PROXY_URL
-                            ? 'bg-[#FCEEE8] border-[#E7C2B2] text-[#B35B3D]'
-                            : 'bg-white border-[#E8E0D5] text-[#6E6259] hover:border-[#D4C5B3]'
-                        }`}
-                      >
-                        本地 SOCKS5 代理 (127.0.0.1:1080)
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="tts-proxy-preset-direct"
-                        onClick={() => setProxyUrl('')}
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] ${
-                          proxyUrl.trim() === ''
-                            ? 'bg-[#FCEEE8] border-[#E7C2B2] text-[#B35B3D]'
-                            : 'bg-white border-[#E8E0D5] text-[#6E6259] hover:border-[#D4C5B3]'
-                        }`}
-                      >
-                        直连（清空）
-                      </button>
-                    </div>
-                  </div>
-                  <input
-                    id="tts-proxy-url-input"
-                    type="text"
-                    data-testid="tts-proxy-url"
-                    value={proxyUrl}
-                    onChange={(e) => setProxyUrl(e.target.value)}
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder="socks5h://127.0.0.1:1080（留空则直连）"
-                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                  />
-                  <p className="text-[11px] text-[#8C7F74] leading-relaxed">
-                    默认留空直连；仅当服务器无法直连海外接口时按需填写本地代理。仅对 Fish Audio 生效，不影响模型对话与消息推送。
-                  </p>
                 </div>
 
                 <div className="space-y-1.5">
@@ -1339,7 +1358,7 @@ export function TtsProactiveSettingsPanel() {
                         onClick={() =>
                           setTtsConfig((prev) => ({ ...prev, model_id: preset }))
                         }
-                        className={`px-2 py-0.5 rounded-lg text-[11px] font-mono border cursor-pointer transition-colors ${
+                        className={`px-2 py-0.5 rounded-lg text-[11px] font-mono border cursor-pointer transition-colors ${FOCUS_RING_CLS} ${
                           ttsConfig.model_id === preset
                             ? 'bg-[#FCEEE8] border-[#E7C2B2] text-[#B35B3D]'
                             : 'bg-white border-[#E8E0D5] text-[#6E6259] hover:border-[#D4C5B3]'
@@ -1349,9 +1368,6 @@ export function TtsProactiveSettingsPanel() {
                       </button>
                     ))}
                   </div>
-                  <p className="text-[11px] text-[#8C7F74]">
-                    S2 系列与 drama-3 模型自动将情绪括号标签转为方括号并保护代码块原文
-                  </p>
                 </div>
 
                 <div className="space-y-1">
@@ -1369,11 +1385,131 @@ export function TtsProactiveSettingsPanel() {
                     <option value="wav">WAV（无损体积较大）</option>
                   </select>
                 </div>
+              </div>
+            </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:col-span-2">
+            {/* Block 1B: Auto-Voice Strategy Switches (Core Toggles, Clean Divider) */}
+            <div className="border-t border-[#F0E9DE] pt-4 space-y-3">
+              <div>
+                <h3 className="text-sm font-semibold text-[#2C2520] flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-[#5E836D]" aria-hidden="true" />
+                  <span>② 自动语音触发策略（与底层供给严格解耦）</span>
+                </h3>
+                <p className="text-[11px] text-[#7C7066] mt-0.5">
+                  关闭自动策略后不会自动消耗额度，启用引擎时仍可对任意消息手动点击「朗读」按需播放
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#FAF7F2]/65 border border-[#EAE2D7] cursor-pointer hover:border-[#D4C5B3] transition-colors">
+                  <input
+                    type="checkbox"
+                    data-testid="tts-input-auto-phone"
+                    checked={ttsConfig.auto_voice_in_phone}
+                    onChange={(e) =>
+                      setTtsConfig((prev) => ({
+                        ...prev,
+                        auto_voice_in_phone: e.target.checked,
+                      }))
+                    }
+                    className={`w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0 ${FOCUS_RING_CLS}`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-[#2C2520]">手机模式自动附带语音条</div>
+                    <p className="text-[11px] text-[#8C7F74] mt-0.5">
+                      手机私聊/小群回复完成时自动按需触发语音条合成
+                    </p>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#FAF7F2]/65 border border-[#EAE2D7] cursor-pointer hover:border-[#D4C5B3] transition-colors">
+                  <input
+                    type="checkbox"
+                    data-testid="tts-input-auto-autonomous"
+                    checked={ttsConfig.auto_voice_autonomous}
+                    onChange={(e) =>
+                      setTtsConfig((prev) => ({
+                        ...prev,
+                        auto_voice_autonomous: e.target.checked,
+                      }))
+                    }
+                    className={`w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0 ${FOCUS_RING_CLS}`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-[#2C2520]">角色自主发送语音</div>
+                    <p className="text-[11px] text-[#8C7F74] mt-0.5">
+                      允许角色在合适语境或主动问候中自主选择语音形式
+                    </p>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            {/* Collapsible Expert Groups inside the TTS <form> (always mounted in DOM for 100% save fidelity) */}
+            <div className="space-y-2.5">
+              <DisclosureSection
+                testId="tts-advanced-disclosure"
+                open={ttsAdvancedOpen}
+                onOpenChange={setTtsAdvancedOpen}
+                icon={<Sliders className="w-4 h-4" />}
+                title="语音进阶参数、代理与主动语音工具"
+                summary={ttsAdvancedSummary}
+              >
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="tts-proxy-url-input"
+                      className="text-xs font-medium text-[#2C2520]"
+                    >
+                      代理地址（仅作用于 Fish Audio，默认留空直连）
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="tts-proxy-preset-local"
+                        onClick={() => setProxyUrl(DEFAULT_TTS_PROXY_URL)}
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS} ${
+                          proxyUrl.trim() === DEFAULT_TTS_PROXY_URL
+                            ? 'bg-[#FCEEE8] border-[#E7C2B2] text-[#B35B3D]'
+                            : 'bg-white border-[#E8E0D5] text-[#6E6259] hover:border-[#D4C5B3]'
+                        }`}
+                      >
+                        本地 SOCKS5 代理 (127.0.0.1:1080)
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="tts-proxy-preset-direct"
+                        onClick={() => setProxyUrl('')}
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS} ${
+                          proxyUrl.trim() === ''
+                            ? 'bg-[#FCEEE8] border-[#E7C2B2] text-[#B35B3D]'
+                            : 'bg-white border-[#E8E0D5] text-[#6E6259] hover:border-[#D4C5B3]'
+                        }`}
+                      >
+                        直连（清空）
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    id="tts-proxy-url-input"
+                    type="text"
+                    data-testid="tts-proxy-url"
+                    value={proxyUrl}
+                    onChange={(e) => setProxyUrl(e.target.value)}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="socks5h://127.0.0.1:1080（留空则直连）"
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                  />
+                  <p className="text-[11px] text-[#8C7F74] leading-relaxed">
+                    仅当服务器无法直连海外接口时按需填写本地代理，不影响模型对话与消息推送。S2 系列与 drama-3 模型会自动转换情绪括号标签并保护代码块原文。
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div className="space-y-1">
                     <label className="block text-xs font-medium text-[#2C2520]">
-                      语速 ({ttsConfig.speed.toFixed(2)}x)
+                      全局语速 ({ttsConfig.speed.toFixed(2)}x)
                     </label>
                     <input
                       type="number"
@@ -1394,7 +1530,7 @@ export function TtsProactiveSettingsPanel() {
 
                   <div className="space-y-1">
                     <label className="block text-xs font-medium text-[#2C2520]">
-                      音量增益 (dB)
+                      全局音量增益 (dB)
                     </label>
                     <input
                       type="number"
@@ -1415,7 +1551,7 @@ export function TtsProactiveSettingsPanel() {
 
                   <div className="space-y-1">
                     <label className="block text-xs font-medium text-[#2C2520]">
-                      LRU 上限 (MB)
+                      LRU 缓存上限 (MB)
                     </label>
                     <input
                       type="number"
@@ -1434,458 +1570,399 @@ export function TtsProactiveSettingsPanel() {
                     />
                   </div>
                 </div>
-              </div>
-            </div>
 
-            {/* Block 1B: Auto-Voice Strategy Switches (strictly decoupled from supply) */}
-            <div className="rounded-2xl bg-[#FCFBF8] border border-[#EAE2D7] p-4 space-y-4">
-              <div>
-                <h3 className="text-sm font-semibold text-[#2C2520] flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-[#5E836D]" aria-hidden="true" />
-                  <span>② 自动语音触发策略（与底层供给严格解耦）</span>
-                </h3>
-                <p className="text-[11px] text-[#7C7066] mt-0.5">
-                  关闭自动策略后不会自动消耗额度合成语音，但在启用引擎时，你仍可对任意消息手动点击「朗读」按需播放。
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-white border border-[#E8E0D5] cursor-pointer hover:border-[#D4C5B3] transition-colors">
-                  <input
-                    type="checkbox"
-                    data-testid="tts-input-auto-phone"
-                    checked={ttsConfig.auto_voice_in_phone}
-                    onChange={(e) =>
-                      setTtsConfig((prev) => ({
-                        ...prev,
-                        auto_voice_in_phone: e.target.checked,
-                      }))
-                    }
-                    className="w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0"
-                  />
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-[#2C2520]">手机模式自动附带语音条</div>
-                    <p className="text-[11px] text-[#8C7F74] mt-0.5">
-                      手机私聊/小群回复完成时自动按需触发语音条合成
+                {/* Sub-block: LLM Proactive Voice & Target-Duration Tool (Flattened inside Disclosure) */}
+                <div
+                  data-testid="tts-llm-voice-section"
+                  className="border-t border-[#E6DDD0] pt-3.5 min-w-0"
+                >
+                  <fieldset className="border-0 p-0 m-0 min-w-0">
+                    <legend className="p-0 text-xs font-semibold text-[#2C2520]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Mic className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                        <span>主动语音与指定时长工具</span>
+                      </span>
+                    </legend>
+                    <p className="text-[11px] text-[#6E6259] mt-1 leading-relaxed">
+                      调节角色主动附带语音的频率、单条时长与字数保护，以及未填专属音色时的默认兜底。
                     </p>
-                  </div>
-                </label>
 
-                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-white border border-[#E8E0D5] cursor-pointer hover:border-[#D4C5B3] transition-colors">
-                  <input
-                    type="checkbox"
-                    data-testid="tts-input-auto-autonomous"
-                    checked={ttsConfig.auto_voice_autonomous}
-                    onChange={(e) =>
-                      setTtsConfig((prev) => ({
-                        ...prev,
-                        auto_voice_autonomous: e.target.checked,
-                      }))
-                    }
-                    className="w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0"
-                  />
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-[#2C2520]">角色自主发送语音</div>
-                    <p className="text-[11px] text-[#8C7F74] mt-0.5">
-                      允许角色在合适语境或主动问候中自主选择语音形式
-                    </p>
-                  </div>
-                </label>
-              </div>
+                    <div className="mt-3 space-y-3.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="flex items-start gap-2.5 p-3 rounded-xl bg-white border border-[#E8E0D5] hover:border-[#D4C5B3] transition-colors min-w-0">
+                          <input
+                            id={llmVoiceEnabledId}
+                            name="llm_voice_enabled"
+                            type="checkbox"
+                            data-testid="tts-llm-voice-enabled"
+                            checked={llmVoiceEnabled}
+                            aria-describedby={llmVoiceEnabledHintId}
+                            onChange={(e) =>
+                              setTtsConfig((prev) => ({
+                                ...prev,
+                                llm_voice_enabled: e.target.checked,
+                              }))
+                            }
+                            className="w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0 cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <label
+                              htmlFor={llmVoiceEnabledId}
+                              className="block text-xs font-medium text-[#2C2520] leading-snug cursor-pointer"
+                            >
+                              允许角色主动附带语音 &amp; 响应“发 N 秒语音”
+                            </label>
+                            <p
+                              id={llmVoiceEnabledHintId}
+                              className="text-[11px] text-[#6E6259] mt-0.5 leading-relaxed"
+                            >
+                              开启后支持角色自然附带语音条，及按要求生成指定秒数语音
+                            </p>
+                          </div>
+                        </div>
 
-              {/* Sub-block: LLM Proactive Voice & Target-Duration Tool */}
-              <div
-                data-testid="tts-llm-voice-section"
-                className="rounded-xl bg-[#FAF7F2] border border-[#EAE2D7] p-3.5 sm:p-4 min-w-0"
-              >
-                <fieldset className="border-0 p-0 m-0 min-w-0">
-                  <legend className="p-0 text-xs font-semibold text-[#2C2520]">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Mic className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
-                      <span>主动语音与指定时长工具</span>
-                    </span>
-                  </legend>
-                  <p className="text-[11px] text-[#6E6259] mt-1 leading-relaxed">
-                    调节角色主动附带语音的频率、单条时长与字数保护，以及未填专属音色时的默认兜底。
-                  </p>
-
-                  <div className="mt-3 space-y-3.5">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="flex items-start gap-2.5 p-3 rounded-xl bg-white border border-[#E8E0D5] hover:border-[#D4C5B3] transition-colors min-w-0">
-                        <input
-                          id={llmVoiceEnabledId}
-                          name="llm_voice_enabled"
-                          type="checkbox"
-                          data-testid="tts-llm-voice-enabled"
-                          checked={llmVoiceEnabled}
-                          aria-describedby={llmVoiceEnabledHintId}
-                          onChange={(e) =>
-                            setTtsConfig((prev) => ({
-                              ...prev,
-                              llm_voice_enabled: e.target.checked,
-                            }))
-                          }
-                          className="w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0 cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <label
-                            htmlFor={llmVoiceEnabledId}
-                            className="block text-xs font-medium text-[#2C2520] leading-snug cursor-pointer"
-                          >
-                            允许角色主动附带语音 &amp; 响应“发 N 秒语音”
-                          </label>
-                          <p
-                            id={llmVoiceEnabledHintId}
-                            className="text-[11px] text-[#6E6259] mt-0.5 leading-relaxed"
-                          >
-                            开启后支持角色自然附带语音条，及按要求生成指定秒数语音
-                          </p>
+                        <div className="flex items-start gap-2.5 p-3 rounded-xl bg-white border border-[#E8E0D5] hover:border-[#D4C5B3] transition-colors min-w-0">
+                          <input
+                            id={defaultVoiceFallbackId}
+                            name="allow_default_voice_fallback"
+                            type="checkbox"
+                            data-testid="tts-default-voice-fallback"
+                            checked={allowDefaultVoiceFallback}
+                            aria-describedby={defaultVoiceFallbackHintId}
+                            onChange={(e) =>
+                              setTtsConfig((prev) => ({
+                                ...prev,
+                                allow_default_voice_fallback: e.target.checked,
+                              }))
+                            }
+                            className="w-4 h-4 mt-0.5 accent-[#5E836D] shrink-0 cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <label
+                              htmlFor={defaultVoiceFallbackId}
+                              className="block text-xs font-medium text-[#2C2520] leading-snug cursor-pointer"
+                            >
+                              角色未填音色 ID 时自动使用默认音色
+                            </label>
+                            <p
+                              id={defaultVoiceFallbackHintId}
+                              className="text-[11px] text-[#6E6259] mt-0.5 leading-relaxed"
+                            >
+                              留空即可直接发声，随时可到下方角色音色绑定填专属 ID
+                            </p>
+                          </div>
                         </div>
                       </div>
 
-                      <div className="flex items-start gap-2.5 p-3 rounded-xl bg-white border border-[#E8E0D5] hover:border-[#D4C5B3] transition-colors min-w-0">
-                        <input
-                          id={defaultVoiceFallbackId}
-                          name="allow_default_voice_fallback"
-                          type="checkbox"
-                          data-testid="tts-default-voice-fallback"
-                          checked={allowDefaultVoiceFallback}
-                          aria-describedby={defaultVoiceFallbackHintId}
-                          onChange={(e) =>
-                            setTtsConfig((prev) => ({
-                              ...prev,
-                              allow_default_voice_fallback: e.target.checked,
-                            }))
-                          }
-                          className="w-4 h-4 mt-0.5 accent-[#5E836D] shrink-0 cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <label
-                            htmlFor={defaultVoiceFallbackId}
-                            className="block text-xs font-medium text-[#2C2520] leading-snug cursor-pointer"
-                          >
-                            角色未填音色 ID 时自动使用默认音色
-                          </label>
-                          <p
-                            id={defaultVoiceFallbackHintId}
-                            className="text-[11px] text-[#6E6259] mt-0.5 leading-relaxed"
-                          >
-                            留空即可直接发声，随时可到下方角色音色绑定填专属 ID
-                          </p>
-                        </div>
+                      <div
+                        className={`grid grid-cols-1 sm:grid-cols-3 gap-3 transition-opacity ${
+                          llmVoiceEnabled ? 'opacity-100' : 'opacity-70'
+                        }`}
+                      >
+                        {LLM_VOICE_NUMBER_FIELDS.map((field) => {
+                          const inputId = `${llmVoiceIdPrefix}-${field.key}`;
+                          const hintId = `${inputId}-hint`;
+                          const errId = `${inputId}-error`;
+                          const fieldError = llmVoiceErrors[field.key];
+                          return (
+                            <div key={field.key} className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                                <label
+                                  htmlFor={inputId}
+                                  className="text-xs font-medium text-[#2C2520]"
+                                >
+                                  {field.label}
+                                </label>
+                                <span className="text-[11px] font-mono text-[#6E6259]">
+                                  {field.rangeLabel}
+                                </span>
+                              </div>
+                              <input
+                                ref={(el) => {
+                                  llmVoiceInputRefs.current[field.key] = el;
+                                }}
+                                id={inputId}
+                                name={field.configKey}
+                                type="number"
+                                inputMode="numeric"
+                                autoComplete="off"
+                                data-testid={field.testId}
+                                min={field.min}
+                                max={field.max}
+                                step={1}
+                                required
+                                value={llmVoiceDrafts[field.key]}
+                                aria-invalid={fieldError ? true : undefined}
+                                aria-describedby={fieldError ? `${hintId} ${errId}` : hintId}
+                                onChange={(e) => handleLlmVoiceDraftChange(field.key, e.target.value)}
+                                onBlur={(e) => handleLlmVoiceDraftBlur(field.key, e.target.value)}
+                                className={`w-full min-w-0 px-3 py-2 rounded-xl bg-white border text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
+                                  fieldError ? 'border-[#D96B64]' : 'border-[#E8E0D5]'
+                                }`}
+                              />
+                              <p
+                                id={hintId}
+                                className="text-[11px] text-[#6E6259] leading-relaxed"
+                              >
+                                {field.hint}
+                              </p>
+                              {fieldError && (
+                                <p
+                                  id={errId}
+                                  role="alert"
+                                  className="text-[11px] text-[#A63530] flex items-start gap-1 leading-snug"
+                                >
+                                  <AlertCircle
+                                    className="w-3.5 h-3.5 shrink-0 mt-0.5"
+                                    aria-hidden="true"
+                                  />
+                                  <span>{fieldError}</span>
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
+                  </fieldset>
+                </div>
+              </DisclosureSection>
 
-                    <div
-                      className={`grid grid-cols-1 sm:grid-cols-3 gap-3 transition-opacity ${
-                        llmVoiceEnabled ? 'opacity-100' : 'opacity-70'
-                      }`}
-                    >
-                      {LLM_VOICE_NUMBER_FIELDS.map((field) => {
-                        const inputId = `${llmVoiceIdPrefix}-${field.key}`;
-                        const hintId = `${inputId}-hint`;
-                        const errId = `${inputId}-error`;
-                        const fieldError = llmVoiceErrors[field.key];
+              {/* Block 1C: TTS Spoken Text Regex Filter & Live Preview (Default Collapsed) */}
+              <DisclosureSection
+                testId="tts-text-filter-disclosure"
+                icon={<Filter className="w-4 h-4" />}
+                title="朗读正文过滤与情绪标签细则"
+                summary={ttsFilterSummary}
+              >
+                <div data-testid="tts-text-filter-card" className="space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <p className="text-[11px] text-[#7C7066] leading-relaxed">
+                      朗读前自动去除动作描写、心声与括号旁白，仅送出台词正文；内置生图标签与思考块始终自动剥离
+                    </p>
+
+                    <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
+                      <button
+                        type="button"
+                        data-testid="tts-filter-reset-btn"
+                        onClick={handleResetTextFilter}
+                        title="恢复默认过滤规则"
+                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-[11px] font-medium text-[#6E6259] hover:text-[#2C2520] transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                      >
+                        <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                        <span>恢复默认</span>
+                      </button>
+
+                      <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white border border-[#E8E0D5] text-xs font-medium text-[#2C2520] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          data-testid="tts-filter-enabled"
+                          checked={textFilter.enabled}
+                          onChange={(e) => updateTextFilter({ enabled: e.target.checked })}
+                          className={`w-4 h-4 accent-[#5E836D] ${FOCUS_RING_CLS}`}
+                        />
+                        <span>启用正文正则过滤</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {!textFilter.enabled && (
+                    <div className="rounded-xl bg-[#FDF6E9] border border-[#EFE0BE] px-3 py-2 text-[11px] text-[#8A5D1F]">
+                      正文正则过滤总开关已关闭：朗读将保留括号与引号原文，仅自动剥离内置媒体/思考控制标签。
+                    </div>
+                  )}
+
+                  {/* Toggle pills for each built-in rule */}
+                  <div
+                    className={`space-y-2 transition-opacity ${
+                      textFilter.enabled ? 'opacity-100' : 'opacity-60'
+                    }`}
+                  >
+                    <div className="text-[11px] font-medium text-[#6E6259]">
+                      常用过滤规则（点击勾选或取消）
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                      {TTS_FILTER_RULE_OPTIONS.map((rule) => {
+                        const checked = Boolean(textFilter[rule.key]);
+                        const activeCls =
+                          rule.tone === 'preserve'
+                            ? 'bg-[#EEF5F0] border-[#CFE3D6] text-[#2F533E]'
+                            : 'bg-[#FCEEE8] border-[#E8C5B5] text-[#2C2520]';
+
                         return (
-                          <div key={field.key} className="space-y-1 min-w-0">
-                            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-                              <label
-                                htmlFor={inputId}
-                                className="text-xs font-medium text-[#2C2520]"
-                              >
-                                {field.label}
-                              </label>
-                              <span className="text-[11px] font-mono text-[#6E6259]">
-                                {field.rangeLabel}
-                              </span>
-                            </div>
+                          <label
+                            key={rule.key}
+                            className={`flex items-start gap-2 px-3 py-2 rounded-xl border transition-colors cursor-pointer select-none ${
+                              checked
+                                ? activeCls
+                                : 'bg-white border-[#E8E0D5] text-[#5C5047] hover:border-[#D4C5B3]'
+                            }`}
+                          >
                             <input
-                              ref={(el) => {
-                                llmVoiceInputRefs.current[field.key] = el;
-                              }}
-                              id={inputId}
-                              name={field.configKey}
-                              type="number"
-                              inputMode="numeric"
-                              autoComplete="off"
-                              data-testid={field.testId}
-                              min={field.min}
-                              max={field.max}
-                              step={1}
-                              required
-                              value={llmVoiceDrafts[field.key]}
-                              aria-invalid={fieldError ? true : undefined}
-                              aria-describedby={fieldError ? `${hintId} ${errId}` : hintId}
-                              onChange={(e) => handleLlmVoiceDraftChange(field.key, e.target.value)}
-                              onBlur={(e) => handleLlmVoiceDraftBlur(field.key, e.target.value)}
-                              className={`w-full min-w-0 px-3 py-2 rounded-xl bg-white border text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
-                                fieldError ? 'border-[#D96B64]' : 'border-[#E8E0D5]'
+                              type="checkbox"
+                              data-testid={rule.testId}
+                              checked={checked}
+                              onChange={(e) => updateTextFilter({ [rule.key]: e.target.checked })}
+                              className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${FOCUS_RING_CLS} ${
+                                rule.tone === 'preserve' ? 'accent-[#5E836D]' : 'accent-[#C86D4E]'
                               }`}
                             />
-                            <p
-                              id={hintId}
-                              className="text-[11px] text-[#6E6259] leading-relaxed"
-                            >
-                              {field.hint}
-                            </p>
-                            {fieldError && (
-                              <p
-                                id={errId}
-                                role="alert"
-                                className="text-[11px] text-[#A63530] flex items-start gap-1 leading-snug"
-                              >
-                                <AlertCircle
-                                  className="w-3.5 h-3.5 shrink-0 mt-0.5"
-                                  aria-hidden="true"
-                                />
-                                <span>{fieldError}</span>
-                              </p>
-                            )}
-                          </div>
+                            <span className="min-w-0 leading-snug">
+                              <span className="block text-xs font-medium">
+                                {rule.label}
+                                {rule.optional && (
+                                  <span className="ml-1 text-[10px] font-normal text-[#8C7F74]">
+                                    可选
+                                  </span>
+                                )}
+                              </span>
+                              <span className="block text-[10px] text-[#7C7066] font-mono truncate mt-0.5">
+                                {rule.example}
+                              </span>
+                            </span>
+                          </label>
                         );
                       })}
                     </div>
                   </div>
-                </fieldset>
-              </div>
-            </div>
 
-            {/* Block 1C: TTS Spoken Text Regex Filter & Live Preview */}
-            <div
-              data-testid="tts-text-filter-card"
-              className="rounded-2xl bg-[#FAF7F2] border border-[#EAE2D7] p-4 space-y-4"
-            >
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-[#2C2520] flex items-center gap-1.5">
-                    <Filter className="w-3.5 h-3.5 text-[#C86D4E]" />
-                    <span>③ 朗读正文过滤（只朗读台词正文）</span>
-                  </h3>
-                  <p className="text-[11px] text-[#7C7066] mt-0.5">
-                    朗读前自动去除动作描写、心声与括号旁白，仅送出台词正文；内置生图标签与思考块始终自动剥离
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-                  <button
-                    type="button"
-                    data-testid="tts-filter-reset-btn"
-                    onClick={handleResetTextFilter}
-                    title="恢复默认过滤规则"
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-[11px] font-medium text-[#6E6259] hover:text-[#2C2520] transition-colors cursor-pointer"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>恢复默认</span>
-                  </button>
-
-                  <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white border border-[#E8E0D5] text-xs font-medium text-[#2C2520] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      data-testid="tts-filter-enabled"
-                      checked={textFilter.enabled}
-                      onChange={(e) => updateTextFilter({ enabled: e.target.checked })}
-                      className="w-4 h-4 accent-[#5E836D]"
-                    />
-                    <span>启用正文正则过滤</span>
-                  </label>
-                </div>
-              </div>
-
-              {!textFilter.enabled && (
-                <div className="rounded-xl bg-[#FDF6E9] border border-[#EFE0BE] px-3 py-2 text-[11px] text-[#8A5D1F]">
-                  正文正则过滤总开关已关闭：朗读将保留括号与引号原文，仅自动剥离内置媒体/思考控制标签。
-                </div>
-              )}
-
-              {/* Toggle pills for each built-in rule */}
-              <div
-                className={`space-y-2 transition-opacity ${
-                  textFilter.enabled ? 'opacity-100' : 'opacity-60'
-                }`}
-              >
-                <div className="text-[11px] font-medium text-[#6E6259]">
-                  常用过滤规则（点击勾选或取消）
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-                  {TTS_FILTER_RULE_OPTIONS.map((rule) => {
-                    const checked = Boolean(textFilter[rule.key]);
-                    const activeCls =
-                      rule.tone === 'preserve'
-                        ? 'bg-[#EEF5F0] border-[#CFE3D6] text-[#2F533E]'
-                        : 'bg-[#FCEEE8] border-[#E8C5B5] text-[#2C2520]';
-
-                    return (
-                      <label
-                        key={rule.key}
-                        className={`flex items-start gap-2 px-3 py-2 rounded-xl border transition-colors cursor-pointer select-none ${
-                          checked
-                            ? activeCls
-                            : 'bg-white border-[#E8E0D5] text-[#5C5047] hover:border-[#D4C5B3]'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          data-testid={rule.testId}
-                          checked={checked}
-                          onChange={(e) => updateTextFilter({ [rule.key]: e.target.checked })}
-                          className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${
-                            rule.tone === 'preserve' ? 'accent-[#5E836D]' : 'accent-[#C86D4E]'
-                          }`}
-                        />
-                        <span className="min-w-0 leading-snug">
-                          <span className="block text-xs font-medium">
-                            {rule.label}
-                            {rule.optional && (
-                              <span className="ml-1 text-[10px] font-normal text-[#8C7F74]">
-                                可选
-                              </span>
-                            )}
-                          </span>
-                          <span className="block text-[10px] text-[#7C7066] font-mono truncate mt-0.5">
-                            {rule.example}
-                          </span>
-                        </span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Custom regex rules */}
-              <div
-                className={`space-y-1.5 transition-opacity ${
-                  textFilter.enabled ? 'opacity-100' : 'opacity-60'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    htmlFor="tts-filter-custom-regexes-input"
-                    className="text-xs font-medium text-[#2C2520]"
-                  >
-                    自定义正则过滤（每行一条正则，匹配内容将被移除）
-                  </label>
-                  <span
-                    className={`text-[11px] font-mono ${
-                      customRegexOverCount || customRegexOverLength
-                        ? 'text-[#A63530] font-semibold'
-                        : 'text-[#8C7F74]'
+                  {/* Custom regex rules */}
+                  <div
+                    className={`space-y-1.5 transition-opacity ${
+                      textFilter.enabled ? 'opacity-100' : 'opacity-60'
                     }`}
                   >
-                    {parsedCustomRegexes.length} / {MAX_CUSTOM_REGEXES} 条 · 单条 ≤{' '}
-                    {MAX_CUSTOM_REGEX_LENGTH} 字
-                  </span>
-                </div>
-                <textarea
-                  id="tts-filter-custom-regexes-input"
-                  data-testid="tts-filter-custom-regexes"
-                  rows={3}
-                  value={customRegexesText}
-                  onChange={(e) => setCustomRegexesText(e.target.value)}
-                  spellCheck={false}
-                  placeholder={'每行一条 Python 正则表达式（空行自动忽略），例如：\n\\[旁白：[^\\]]*\\]\n#[^\\s#]+'}
-                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] placeholder:text-[#A3968A] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] leading-relaxed"
-                />
-                {(customRegexOverCount || customRegexOverLength) && (
-                  <p className="text-[11px] text-[#A63530]">
-                    {customRegexOverCount
-                      ? `自定义正则最多支持 ${MAX_CUSTOM_REGEXES} 条，请精简后再保存或试测。`
-                      : `存在超过 ${MAX_CUSTOM_REGEX_LENGTH} 字的自定义正则，请缩短后再保存或试测。`}
-                  </p>
-                )}
-              </div>
-
-              {/* Live preview sandbox */}
-              <div className="rounded-xl bg-[#FFFDFA] border border-[#E6DACE] p-3.5 space-y-2.5">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <div className="text-xs font-semibold text-[#2C2520]">实时试测预览</div>
-                    <p className="text-[11px] text-[#8C7F74]">
-                      使用上方当前勾选与自定义正则即时试测（零外部语音调用、不计费），满意后再点击下方「保存语音配置」
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="tts-filter-preview-btn"
-                    disabled={filterPreviewLoading}
-                    onClick={() => void handlePreviewTtsText()}
-                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#FCEEE8] hover:bg-[#F7DFD5] border border-[#EFCBC0] text-[#B35B3D] text-xs font-medium shrink-0 disabled:opacity-50 transition-colors cursor-pointer self-start sm:self-auto"
-                  >
-                    {filterPreviewLoading ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Play className="w-3.5 h-3.5" />
-                    )}
-                    <span>{filterPreviewLoading ? '试测中…' : '试测过滤结果'}</span>
-                  </button>
-                </div>
-
-                <div className="space-y-1">
-                  <label
-                    htmlFor="tts-filter-preview-input-el"
-                    className="block text-[11px] font-medium text-[#6E6259]"
-                  >
-                    示例 RP 文本（可直接修改测试）
-                  </label>
-                  <textarea
-                    id="tts-filter-preview-input-el"
-                    data-testid="tts-filter-preview-input"
-                    rows={3}
-                    value={filterPreviewInput}
-                    onChange={(e) => setFilterPreviewInput(e.target.value)}
-                    placeholder="输入带动作描写、心声或情绪标签的 RP 文本…"
-                    className="w-full px-3 py-2 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] leading-relaxed"
-                  />
-                </div>
-
-                <div
-                  data-testid="tts-filter-preview-output"
-                  className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
-                    filterPreviewError
-                      ? 'bg-[#FDF0EF] border-[#F2C8C5] text-[#A63530]'
-                      : filterPreviewResult
-                        ? filterPreviewResult.has_speakable_content &&
-                          filterPreviewResult.processed_text
-                          ? 'bg-[#F5FAF6] border-[#CFE3D6] text-[#2C2520]'
-                          : 'bg-[#FDF6E9] border-[#EFE0BE] text-[#8A5D1F]'
-                        : 'bg-[#FAF7F2] border-dashed border-[#DFD5C7] text-[#8C7F74]'
-                  }`}
-                >
-                  {filterPreviewError ? (
-                    <div className="flex items-start gap-2 break-words">
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                      <span>{filterPreviewError}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="tts-filter-custom-regexes-input"
+                        className="text-xs font-medium text-[#2C2520]"
+                      >
+                        自定义正则过滤（每行一条正则，匹配内容将被移除）
+                      </label>
+                      <span
+                        className={`text-[11px] font-mono ${
+                          customRegexOverCount || customRegexOverLength
+                            ? 'text-[#A63530] font-semibold'
+                            : 'text-[#8C7F74]'
+                        }`}
+                      >
+                        {parsedCustomRegexes.length} / {MAX_CUSTOM_REGEXES} 条 · 单条 ≤{' '}
+                        {MAX_CUSTOM_REGEX_LENGTH} 字
+                      </span>
                     </div>
-                  ) : filterPreviewResult ? (
-                    filterPreviewResult.has_speakable_content &&
-                    filterPreviewResult.processed_text ? (
-                      <div className="space-y-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#3F6851]">
-                          <span className="font-semibold">最终送去朗读的纯净正文</span>
-                          <span className="font-mono text-[10px] text-[#5C7A68]">
-                            模型 {filterPreviewResult.model_id || ttsConfig.model_id || 's2.1-pro'} ·
-                            原 {filterPreviewResult.original_text.length} 字 → 朗读{' '}
-                            {filterPreviewResult.processed_text.length} 字
-                          </span>
-                        </div>
-                        <div className="whitespace-pre-wrap break-words text-[#2C2520] font-medium">
-                          {filterPreviewResult.processed_text}
-                        </div>
+                    <textarea
+                      id="tts-filter-custom-regexes-input"
+                      data-testid="tts-filter-custom-regexes"
+                      rows={3}
+                      value={customRegexesText}
+                      onChange={(e) => setCustomRegexesText(e.target.value)}
+                      spellCheck={false}
+                      placeholder={'每行一条 Python 正则表达式（空行自动忽略），例如：\n\\[旁白：[^\\]]*\\]\n#[^\\s#]+'}
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] placeholder:text-[#A3968A] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] leading-relaxed"
+                    />
+                    {(customRegexOverCount || customRegexOverLength) && (
+                      <p className="text-[11px] text-[#A63530]">
+                        {customRegexOverCount
+                          ? `自定义正则最多支持 ${MAX_CUSTOM_REGEXES} 条，请精简后再保存或试测。`
+                          : `存在超过 ${MAX_CUSTOM_REGEX_LENGTH} 字的自定义正则，请缩短后再保存或试测。`}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Live preview sandbox */}
+                  <div className="border-t border-[#E6DDD0] pt-3.5 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-[#2C2520]">实时试测预览</div>
+                        <p className="text-[11px] text-[#8C7F74]">
+                          使用上方当前勾选与自定义正则即时试测（零外部语音调用、不计费），满意后再点击下方「保存语音配置」
+                        </p>
                       </div>
-                    ) : (
-                      <div className="space-y-0.5">
-                        <div className="font-semibold">过滤后无正文可朗读</div>
-                        <div className="text-[11px] opacity-90">
-                          该条文本去除非台词内容后没有剩余可朗读文字，实际点播时不会向语音引擎发起空请求。
+                      <button
+                        type="button"
+                        data-testid="tts-filter-preview-btn"
+                        disabled={filterPreviewLoading}
+                        onClick={() => void handlePreviewTtsText()}
+                        className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#FCEEE8] hover:bg-[#F7DFD5] border border-[#EFCBC0] text-[#B35B3D] text-xs font-medium shrink-0 disabled:opacity-50 transition-colors cursor-pointer self-start sm:self-auto ${FOCUS_RING_CLS}`}
+                      >
+                        {filterPreviewLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>{filterPreviewLoading ? '试测中…' : '试测过滤结果'}</span>
+                      </button>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="tts-filter-preview-input-el"
+                        className="block text-[11px] font-medium text-[#6E6259]"
+                      >
+                        示例 RP 文本（可直接修改测试）
+                      </label>
+                      <textarea
+                        id="tts-filter-preview-input-el"
+                        data-testid="tts-filter-preview-input"
+                        rows={3}
+                        value={filterPreviewInput}
+                        onChange={(e) => setFilterPreviewInput(e.target.value)}
+                        placeholder="输入带动作描写、心声或情绪标签的 RP 文本…"
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] leading-relaxed"
+                      />
+                    </div>
+
+                    <div
+                      data-testid="tts-filter-preview-output"
+                      className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
+                        filterPreviewError
+                          ? 'bg-[#FDF0EF] border-[#F2C8C5] text-[#A63530]'
+                          : filterPreviewResult
+                            ? filterPreviewResult.has_speakable_content &&
+                              filterPreviewResult.processed_text
+                              ? 'bg-[#F5FAF6] border-[#CFE3D6] text-[#2C2520]'
+                              : 'bg-[#FDF6E9] border-[#EFE0BE] text-[#8A5D1F]'
+                            : 'bg-white border-dashed border-[#DFD5C7] text-[#8C7F74]'
+                      }`}
+                    >
+                      {filterPreviewError ? (
+                        <div className="flex items-start gap-2 break-words">
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                          <span>{filterPreviewError}</span>
                         </div>
-                      </div>
-                    )
-                  ) : (
-                    <span>
-                      点击「试测过滤结果」实时查看最终送往 Fish Audio 的纯净朗读正文。
-                    </span>
-                  )}
+                      ) : filterPreviewResult ? (
+                        filterPreviewResult.has_speakable_content &&
+                        filterPreviewResult.processed_text ? (
+                          <div className="space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#3F6851]">
+                              <span className="font-semibold">最终送去朗读的纯净正文</span>
+                              <span className="font-mono text-[10px] text-[#5C7A68]">
+                                模型 {filterPreviewResult.model_id || ttsConfig.model_id || 's2.1-pro'} ·
+                                原 {filterPreviewResult.original_text.length} 字 → 朗读{' '}
+                                {filterPreviewResult.processed_text.length} 字
+                              </span>
+                            </div>
+                            <div className="whitespace-pre-wrap break-words text-[#2C2520] font-medium">
+                              {filterPreviewResult.processed_text}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-0.5">
+                            <div className="font-semibold">过滤后无正文可朗读</div>
+                            <div className="text-[11px] opacity-90">
+                              该条文本去除非台词内容后没有剩余可朗读文字，实际点播时不会向语音引擎发起空请求。
+                            </div>
+                          </div>
+                        )
+                      ) : (
+                        <span>
+                          点击「试测过滤结果」实时查看最终送往 Fish Audio 的纯净朗读正文。
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
+              </DisclosureSection>
             </div>
 
             <div className="flex justify-end">
@@ -1893,12 +1970,12 @@ export function TtsProactiveSettingsPanel() {
                 type="submit"
                 data-testid="tts-save-btn"
                 disabled={savingTts}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium transition-colors cursor-pointer"
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
               >
                 {savingTts ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                 ) : (
-                  <Save className="w-3.5 h-3.5" />
+                  <Save className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
                 <span>保存语音配置</span>
               </button>
@@ -1906,331 +1983,337 @@ export function TtsProactiveSettingsPanel() {
           </form>
         )}
 
-        {/* Block 1D: Per-Character Voice Binding & Audition */}
-        <div
-          data-testid="tts-character-voices"
-          className="rounded-2xl bg-[#FAF7F2] border border-[#EAE2D7] p-4 space-y-3.5"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold text-[#2C2520] flex items-center gap-1.5">
-                <Mic className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />
-                <span>④ 各角色专属音色绑定（tts_voice_id）、语速/音量与试听</span>
-              </h3>
-              <p className="text-[11px] text-[#7C7066]">
+        {/* Collapsible Secondary TTS Tools: Per-Character Voices & Audio Cache */}
+        <div className="space-y-2.5 pt-1 border-t border-[#F0E9DE]">
+          {/* Block 1D: Per-Character Voice Binding & Audition */}
+          <DisclosureSection
+            testId="tts-character-voices-disclosure"
+            icon={<Mic className="w-4 h-4" />}
+            title="各角色专属音色覆盖与试听"
+            summary={charVoicesSummary}
+          >
+            <div data-testid="tts-character-voices" className="space-y-3.5">
+              <p className="text-[11px] text-[#7C7066] leading-relaxed">
                 为每位角色绑定独立的 Fish Audio reference_id 与专属语速/音量（留空自动沿用全局配置），并可直接点击「试听语音」实测发声
               </p>
-            </div>
-          </div>
 
-          <div className="space-y-1">
-            <label
-              htmlFor="tts-audition-text-input"
-              className="block text-[11px] font-medium text-[#6E6259]"
-            >
-              试听样本文本
-            </label>
-            <input
-              id="tts-audition-text-input"
-              type="text"
-              data-testid="tts-audition-text"
-              value={auditionText}
-              onChange={(e) => setAuditionText(e.target.value)}
-              placeholder="输入一段测试文本用于角色音色试听…"
-              className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-            />
-          </div>
+              <div className="space-y-1">
+                <label
+                  htmlFor="tts-audition-text-input"
+                  className="block text-[11px] font-medium text-[#6E6259]"
+                >
+                  试听样本文本
+                </label>
+                <input
+                  id="tts-audition-text-input"
+                  type="text"
+                  data-testid="tts-audition-text"
+                  value={auditionText}
+                  onChange={(e) => setAuditionText(e.target.value)}
+                  placeholder="输入一段测试文本用于角色音色试听…"
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                />
+              </div>
 
-          {charVoices.length === 0 ? (
-            <div className="rounded-xl bg-white border border-dashed border-[#DFD5C7] p-5 text-center text-xs text-[#8C7F74]">
-              尚未创建角色，请先前往左侧「角色管理」新增角色后再绑定专属音色。
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {charVoices.map((ch) => {
-                const draft = voiceDrafts[ch.id] ?? '';
-                const speedDraft = speedDrafts[ch.id] ?? '';
-                const volumeDraft = volumeDrafts[ch.id] ?? '';
-                const savedSpeed = readOptionalTtsNumber(ch.tts_config, 'speed');
-                const savedVolume = readOptionalTtsNumber(ch.tts_config, 'volume');
-                const isDirty =
-                  draft.trim() !== (ch.tts_voice_id ?? '').trim() ||
-                  speedDraft.trim() !== formatTtsDraftNumber(savedSpeed) ||
-                  volumeDraft.trim() !== formatTtsDraftNumber(savedVolume);
-                const isSaving = savingVoiceCharId === ch.id;
-                const isAuditioning = auditioningCharId === ch.id;
-                const auditionHit = auditionResults[ch.id];
-                const auditionErr = auditionErrors[ch.id];
+              {charVoices.length === 0 ? (
+                <div className="rounded-xl bg-white border border-dashed border-[#DFD5C7] p-5 text-center text-xs text-[#8C7F74]">
+                  尚未创建角色，请先前往左侧「角色管理」新增角色后再绑定专属音色。
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {charVoices.map((ch) => {
+                    const draft = voiceDrafts[ch.id] ?? '';
+                    const speedDraft = speedDrafts[ch.id] ?? '';
+                    const volumeDraft = volumeDrafts[ch.id] ?? '';
+                    const savedSpeed = readOptionalTtsNumber(ch.tts_config, 'speed');
+                    const savedVolume = readOptionalTtsNumber(ch.tts_config, 'volume');
+                    const isDirty =
+                      draft.trim() !== (ch.tts_voice_id ?? '').trim() ||
+                      speedDraft.trim() !== formatTtsDraftNumber(savedSpeed) ||
+                      volumeDraft.trim() !== formatTtsDraftNumber(savedVolume);
+                    const isSaving = savingVoiceCharId === ch.id;
+                    const isAuditioning = auditioningCharId === ch.id;
+                    const auditionHit = auditionResults[ch.id];
+                    const auditionErr = auditionErrors[ch.id];
 
-                return (
-                  <div
-                    key={ch.id}
-                    data-testid={`tts-char-voice-row-${ch.id}`}
-                    className="rounded-xl bg-white border border-[#EAE2D7] p-3.5 space-y-2.5"
-                  >
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
-                      <div className="flex items-center gap-2.5 min-w-0 sm:w-44 shrink-0">
-                        <div className="w-8 h-8 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] text-[#B35B3D] font-semibold text-xs flex items-center justify-center shrink-0">
-                          {ch.name.slice(0, 1)}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="text-xs font-semibold text-[#2C2520] truncate">
-                              {ch.name}
-                            </span>
-                            {savedSpeed !== null && (
-                              <span className="px-1.5 py-0.5 rounded-md bg-[#FCEEE8] text-[#B35B3D] text-[10px] font-mono shrink-0">
-                                {savedSpeed.toFixed(2)}x
-                              </span>
-                            )}
+                    return (
+                      <div
+                        key={ch.id}
+                        data-testid={`tts-char-voice-row-${ch.id}`}
+                        className="rounded-xl bg-white border border-[#EAE2D7] p-3.5 space-y-2.5"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                          <div className="flex items-center gap-2.5 min-w-0 sm:w-44 shrink-0">
+                            <div className="w-8 h-8 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] text-[#B35B3D] font-semibold text-xs flex items-center justify-center shrink-0">
+                              {ch.name.slice(0, 1)}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-xs font-semibold text-[#2C2520] truncate">
+                                  {ch.name}
+                                </span>
+                                {savedSpeed !== null && (
+                                  <span className="px-1.5 py-0.5 rounded-md bg-[#FCEEE8] text-[#B35B3D] text-[10px] font-mono shrink-0">
+                                    {savedSpeed.toFixed(2)}x
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-[#8C7F74] font-mono truncate">
+                                {ch.id}
+                              </div>
+                            </div>
                           </div>
-                          <div className="text-[10px] text-[#8C7F74] font-mono truncate">
-                            {ch.id}
-                          </div>
-                        </div>
-                      </div>
 
-                      <input
-                        type="text"
-                        aria-label={`${ch.name} 专属音色 ID`}
-                        data-testid={`tts-char-voice-input-${ch.id}`}
-                        value={draft}
-                        onChange={(e) =>
-                          setVoiceDrafts((prev) => ({ ...prev, [ch.id]: e.target.value }))
-                        }
-                        placeholder="输入 Fish Audio 32 位 voice_id / reference_id"
-                        className="flex-1 min-w-0 px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                      />
+                          <input
+                            type="text"
+                            aria-label={`${ch.name} 专属音色 ID`}
+                            data-testid={`tts-char-voice-input-${ch.id}`}
+                            value={draft}
+                            onChange={(e) =>
+                              setVoiceDrafts((prev) => ({ ...prev, [ch.id]: e.target.value }))
+                            }
+                            placeholder="输入 Fish Audio 32 位 voice_id / reference_id"
+                            className="flex-1 min-w-0 px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                          />
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          data-testid={`tts-char-voice-save-${ch.id}`}
-                          disabled={isSaving}
-                          onClick={() => void handleSaveCharacterVoice(ch)}
-                          className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] ${
-                            isDirty
-                              ? 'bg-[#5E836D] hover:bg-[#4D6F5B] border-[#5E836D] text-white'
-                              : 'bg-white hover:bg-[#FAF7F2] border-[#E8E0D5] text-[#2C2520]'
-                          }`}
-                        >
-                          {isSaving ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                          ) : (
-                            <Save className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                          <span>保存音色</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          data-testid={`tts-char-audition-btn-${ch.id}`}
-                          disabled={isAuditioning}
-                          onClick={() => void handleAuditionCharacter(ch)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#FCEEE8] hover:bg-[#F7DFD5] border border-[#EFCBC0] text-[#B35B3D] text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
-                        >
-                          {isAuditioning ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                          ) : (
-                            <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                          <span>试听语音</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Per-character TTS Speed & Volume overrides */}
-                    <div className="pt-2 border-t border-[#F2ECE3] grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <label
-                            htmlFor={`tts-char-speed-${ch.id}`}
-                            className="text-[11px] font-medium text-[#6E6259]"
-                          >
-                            专属语速（推荐 0.7–1.5，留空沿用全局）
-                          </label>
-                          <div className="flex flex-wrap items-center gap-1">
-                            {CHAR_SPEED_PRESETS.map((preset) => {
-                              const active =
-                                speedDraft.trim() !== '' &&
-                                Number(speedDraft) === preset;
-                              return (
-                                <button
-                                  key={preset}
-                                  type="button"
-                                  onClick={() =>
-                                    setSpeedDrafts((prev) => ({
-                                      ...prev,
-                                      [ch.id]: String(preset),
-                                    }))
-                                  }
-                                  className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
-                                    active
-                                      ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#B35B3D] font-semibold'
-                                      : 'bg-[#FAF7F2] border-[#E8E0D5] text-[#6E6259] hover:border-[#D4C5B3]'
-                                  }`}
-                                >
-                                  {preset.toFixed(2)}x
-                                </button>
-                              );
-                            })}
-                            {speedDraft.trim() !== '' && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setSpeedDrafts((prev) => ({ ...prev, [ch.id]: '' }))
-                                }
-                                className="px-1.5 py-0.5 rounded-md border border-[#E8E0D5] bg-white text-[10px] text-[#7C7066] hover:text-[#2C2520] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                              >
-                                沿用全局
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        <input
-                          id={`tts-char-speed-${ch.id}`}
-                          type="number"
-                          data-testid={`tts-char-speed-input-${ch.id}`}
-                          min={0.5}
-                          max={2.0}
-                          step={0.05}
-                          inputMode="decimal"
-                          value={speedDraft}
-                          onChange={(e) =>
-                            setSpeedDrafts((prev) => ({ ...prev, [ch.id]: e.target.value }))
-                          }
-                          placeholder={`沿用全局 (${ttsConfig.speed.toFixed(2)}x)`}
-                          className="w-full px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                        />
-                      </div>
-
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <label
-                            htmlFor={`tts-char-volume-${ch.id}`}
-                            className="text-[11px] font-medium text-[#6E6259]"
-                          >
-                            专属音量增益 dB（-20 ~ 20，留空沿用全局）
-                          </label>
-                          {volumeDraft.trim() !== '' && (
+                          <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
-                              onClick={() =>
-                                setVolumeDrafts((prev) => ({ ...prev, [ch.id]: '' }))
-                              }
-                              className="px-1.5 py-0.5 rounded-md border border-[#E8E0D5] bg-white text-[10px] text-[#7C7066] hover:text-[#2C2520] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                              data-testid={`tts-char-voice-save-${ch.id}`}
+                              disabled={isSaving}
+                              onClick={() => void handleSaveCharacterVoice(ch)}
+                              className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50 ${FOCUS_RING_CLS} ${
+                                isDirty
+                                  ? 'bg-[#5E836D] hover:bg-[#4D6F5B] border-[#5E836D] text-white'
+                                  : 'bg-white hover:bg-[#FAF7F2] border-[#E8E0D5] text-[#2C2520]'
+                              }`}
                             >
-                              沿用全局
+                              {isSaving ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                              <span>保存音色</span>
                             </button>
-                          )}
+
+                            <button
+                              type="button"
+                              data-testid={`tts-char-audition-btn-${ch.id}`}
+                              disabled={isAuditioning}
+                              onClick={() => void handleAuditionCharacter(ch)}
+                              className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#FCEEE8] hover:bg-[#F7DFD5] border border-[#EFCBC0] text-[#B35B3D] text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${FOCUS_RING_CLS}`}
+                            >
+                              {isAuditioning ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                              <span>试听语音</span>
+                            </button>
+                          </div>
                         </div>
-                        <input
-                          id={`tts-char-volume-${ch.id}`}
-                          type="number"
-                          data-testid={`tts-char-volume-input-${ch.id}`}
-                          min={-20}
-                          max={20}
-                          step={1}
-                          inputMode="decimal"
-                          value={volumeDraft}
-                          onChange={(e) =>
-                            setVolumeDrafts((prev) => ({ ...prev, [ch.id]: e.target.value }))
-                          }
-                          placeholder={`沿用全局 (${ttsConfig.volume} dB)`}
-                          className="w-full px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                        />
+
+                        {/* Per-character TTS Speed & Volume overrides */}
+                        <div className="pt-2 border-t border-[#F2ECE3] grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <label
+                                htmlFor={`tts-char-speed-${ch.id}`}
+                                className="text-[11px] font-medium text-[#6E6259]"
+                              >
+                                专属语速（推荐 0.7–1.5，留空沿用全局）
+                              </label>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {CHAR_SPEED_PRESETS.map((preset) => {
+                                  const active =
+                                    speedDraft.trim() !== '' &&
+                                    Number(speedDraft) === preset;
+                                  return (
+                                    <button
+                                      key={preset}
+                                      type="button"
+                                      onClick={() =>
+                                        setSpeedDrafts((prev) => ({
+                                          ...prev,
+                                          [ch.id]: String(preset),
+                                        }))
+                                      }
+                                      className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
+                                        active
+                                          ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#B35B3D] font-semibold'
+                                          : 'bg-[#FAF7F2] border-[#E8E0D5] text-[#6E6259] hover:border-[#D4C5B3]'
+                                      }`}
+                                    >
+                                      {preset.toFixed(2)}x
+                                    </button>
+                                  );
+                                })}
+                                {speedDraft.trim() !== '' && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSpeedDrafts((prev) => ({ ...prev, [ch.id]: '' }))
+                                    }
+                                    className="px-1.5 py-0.5 rounded-md border border-[#E8E0D5] bg-white text-[10px] text-[#7C7066] hover:text-[#2C2520] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                                  >
+                                    沿用全局
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <input
+                              id={`tts-char-speed-${ch.id}`}
+                              type="number"
+                              data-testid={`tts-char-speed-input-${ch.id}`}
+                              min={0.5}
+                              max={2.0}
+                              step={0.05}
+                              inputMode="decimal"
+                              value={speedDraft}
+                              onChange={(e) =>
+                                setSpeedDrafts((prev) => ({ ...prev, [ch.id]: e.target.value }))
+                              }
+                              placeholder={`沿用全局 (${ttsConfig.speed.toFixed(2)}x)`}
+                              className="w-full px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                            />
+                          </div>
+
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <label
+                                htmlFor={`tts-char-volume-${ch.id}`}
+                                className="text-[11px] font-medium text-[#6E6259]"
+                              >
+                                专属音量增益 dB（-20 ~ 20，留空沿用全局）
+                              </label>
+                              {volumeDraft.trim() !== '' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setVolumeDrafts((prev) => ({ ...prev, [ch.id]: '' }))
+                                  }
+                                  className="px-1.5 py-0.5 rounded-md border border-[#E8E0D5] bg-white text-[10px] text-[#7C7066] hover:text-[#2C2520] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                                >
+                                  沿用全局
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              id={`tts-char-volume-${ch.id}`}
+                              type="number"
+                              data-testid={`tts-char-volume-input-${ch.id}`}
+                              min={-20}
+                              max={20}
+                              step={1}
+                              inputMode="decimal"
+                              value={volumeDraft}
+                              onChange={(e) =>
+                                setVolumeDrafts((prev) => ({ ...prev, [ch.id]: e.target.value }))
+                              }
+                              placeholder={`沿用全局 (${ttsConfig.volume} dB)`}
+                              className="w-full px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                            />
+                          </div>
+                        </div>
+
+                        {auditionHit && (
+                          <div className="pt-1 flex flex-wrap items-center gap-2">
+                            <AudioBubble
+                              key={`${ch.id}-${auditionHit.runId}`}
+                              characterId={ch.id}
+                              text={auditionText}
+                              voiceId={draft.trim() || ch.tts_voice_id}
+                              initialAudioAssetId={auditionHit.asset.asset_id}
+                              autoPlay
+                              label="试听"
+                            />
+                            <span className="text-[11px] text-[#7C7066]">
+                              {auditionHit.asset.cached ? '命中内容哈希缓存（0 外呼）' : '新合成已缓存'}
+                              {auditionHit.asset.byte_size > 0
+                                ? ` · ${formatByteSize(auditionHit.asset.byte_size)}`
+                                : ''}
+                              {auditionHit.asset.format ? ` · ${auditionHit.asset.format.toUpperCase()}` : ''}
+                            </span>
+                          </div>
+                        )}
+
+                        {auditionErr && (
+                          <div className="rounded-xl bg-[#FDF0EF] border border-[#F2C8C5] px-3 py-2 text-[11px] text-[#A63530] flex items-center gap-1.5 break-words">
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>{auditionErr}</span>
+                          </div>
+                        )}
                       </div>
-                    </div>
-
-                    {auditionHit && (
-                      <div className="pt-1 flex flex-wrap items-center gap-2">
-                        <AudioBubble
-                          key={`${ch.id}-${auditionHit.runId}`}
-                          characterId={ch.id}
-                          text={auditionText}
-                          voiceId={draft.trim() || ch.tts_voice_id}
-                          initialAudioAssetId={auditionHit.asset.asset_id}
-                          autoPlay
-                          label="试听"
-                        />
-                        <span className="text-[11px] text-[#7C7066]">
-                          {auditionHit.asset.cached ? '命中内容哈希缓存（0 外呼）' : '新合成已缓存'}
-                          {auditionHit.asset.byte_size > 0
-                            ? ` · ${formatByteSize(auditionHit.asset.byte_size)}`
-                            : ''}
-                          {auditionHit.asset.format ? ` · ${auditionHit.asset.format.toUpperCase()}` : ''}
-                        </span>
-                      </div>
-                    )}
-
-                    {auditionErr && (
-                      <div className="rounded-xl bg-[#FDF0EF] border border-[#F2C8C5] px-3 py-2 text-[11px] text-[#A63530] flex items-center gap-1.5 break-words">
-                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                        <span>{auditionErr}</span>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Block 1D: Audio Cache Usage & Clear */}
-        <div className="rounded-2xl bg-[#FCFBF8] border border-[#EAE2D7] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-2 flex-1 min-w-0">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-[#2C2520] flex items-center gap-1.5">
-                <HardDrive className="w-3.5 h-3.5 text-[#5E836D]" />
-                <span>音频磁盘缓存占用（sha256 去重 + LRU）</span>
-              </span>
-              <span
-                data-testid="tts-cache-stats"
-                className="text-xs font-mono text-[#6E6259]"
-              >
-                {formatByteSize(ttsConfig.cache_used_bytes)} / {ttsConfig.cache_max_mb} MB ·{' '}
-                {ttsConfig.cache_asset_count} 条音频
-              </span>
-            </div>
-            <div className="w-full h-2 rounded-full bg-[#EFE9DF] overflow-hidden">
-              <div
-                className={`h-full rounded-full transition-[width] duration-300 ${
-                  cacheUsagePct >= 85 ? 'bg-[#C86D4E]' : 'bg-[#5E836D]'
-                }`}
-                style={{ width: `${cacheUsagePct}%` }}
-              />
-            </div>
-            <p className="text-[11px] text-[#8C7F74]">
-              清理缓存会删除磁盘音频文件并自动将关联消息的 audio_asset_id 置空，下次点播将重新合成
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void loadTtsConfig()}
-              disabled={ttsLoading}
-              title="刷新缓存统计"
-              className="p-2 rounded-xl bg-white hover:bg-[#FAF7F2] border border-[#E8E0D5] text-[#6E6259] hover:text-[#2C2520] cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${ttsLoading ? 'animate-spin' : ''}`} />
-            </button>
-
-            <button
-              type="button"
-              data-testid="tts-clear-cache-btn"
-              disabled={clearingCache}
-              onClick={() => void handleClearAudioCache()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-[#FDF0EF] border border-[#E8D0CE] text-xs font-medium text-[#A63530] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              {clearingCache ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="w-3.5 h-3.5" />
+                    );
+                  })}
+                </div>
               )}
-              <span>一键清理音频缓存</span>
-            </button>
-          </div>
+            </div>
+          </DisclosureSection>
+
+          {/* Block 1E: Audio Cache Usage & Clear */}
+          <DisclosureSection
+            testId="tts-cache-disclosure"
+            icon={<HardDrive className="w-4 h-4 text-[#5E836D]" />}
+            title="音频磁盘缓存与清理"
+            summary={ttsCacheSummary}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-2 flex-1 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[#2C2520]">
+                    磁盘占用（sha256 去重 + LRU）
+                  </span>
+                  <span
+                    data-testid="tts-cache-stats"
+                    className="text-xs font-mono text-[#6E6259]"
+                  >
+                    {formatByteSize(ttsConfig.cache_used_bytes)} / {ttsConfig.cache_max_mb} MB ·{' '}
+                    {ttsConfig.cache_asset_count} 条音频
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-[#EFE9DF] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-[width] duration-300 ${
+                      cacheUsagePct >= 85 ? 'bg-[#C86D4E]' : 'bg-[#5E836D]'
+                    }`}
+                    style={{ width: `${cacheUsagePct}%` }}
+                  />
+                </div>
+                <p className="text-[11px] text-[#8C7F74]">
+                  清理缓存会删除磁盘音频文件并自动将关联消息的 audio_asset_id 置空，下次点播将重新合成
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void loadTtsConfig()}
+                  disabled={ttsLoading}
+                  title="刷新缓存统计"
+                  aria-label="刷新缓存统计"
+                  className={`p-2 rounded-xl bg-white hover:bg-[#FAF7F2] border border-[#E8E0D5] text-[#6E6259] hover:text-[#2C2520] cursor-pointer disabled:opacity-50 ${FOCUS_RING_CLS}`}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${ttsLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="tts-clear-cache-btn"
+                  disabled={clearingCache}
+                  onClick={() => void handleClearAudioCache()}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-[#FDF0EF] border border-[#E8D0CE] text-xs font-medium text-[#A63530] disabled:opacity-50 transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                >
+                  {clearingCache ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>一键清理音频缓存</span>
+                </button>
+              </div>
+            </div>
+          </DisclosureSection>
         </div>
       </section>
 
@@ -2239,7 +2322,7 @@ export function TtsProactiveSettingsPanel() {
       {/* =================================================================== */}
       <section
         data-testid="proactive-settings-section"
-        className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-5 shadow-[0_2px_14px_rgba(44,37,32,0.04)]"
+        className="bg-[#FFFDFA] border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-5 shadow-[0_2px_14px_rgba(44,37,32,0.04)]"
       >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#F2ECE3]">
           <div className="min-w-0">
@@ -2248,7 +2331,7 @@ export function TtsProactiveSettingsPanel() {
               <span>主动消息与手机推送</span>
             </h2>
             <p className="text-xs text-[#6E6259] mt-0.5 leading-relaxed">
-              五重防骚扰门槛 + fail-closed 人设裁判 + App 原生推送（可选 ntfy 兜底）与实时流水审计
+              核心开关、免打扰与通知渠道常驻首屏，熔断阈值、ntfy 备用配置与投递流水按需展开
             </p>
           </div>
 
@@ -2286,13 +2369,13 @@ export function TtsProactiveSettingsPanel() {
         {proactiveLoadError && (
           <div className="rounded-2xl bg-[#FDF0EF] border border-[#F2C8C5] px-4 py-3 flex items-center justify-between gap-3 text-xs text-[#A63530]">
             <span className="flex items-center gap-2 min-w-0 break-words">
-              <AlertCircle className="w-4 h-4 shrink-0" />
+              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>{proactiveLoadError}</span>
             </span>
             <button
               type="button"
               onClick={() => void loadProactiveConfig()}
-              className="px-2.5 py-1 rounded-lg bg-white border border-[#EABAB6] text-[#A63530] hover:bg-[#FCE8E6] shrink-0 cursor-pointer"
+              className={`px-2.5 py-1 rounded-lg bg-white border border-[#EABAB6] text-[#A63530] hover:bg-[#FCE8E6] shrink-0 cursor-pointer ${FOCUS_RING_CLS}`}
             >
               重试
             </button>
@@ -2301,22 +2384,22 @@ export function TtsProactiveSettingsPanel() {
 
         {proactiveLoading ? (
           <div className="py-8 flex items-center justify-center gap-2 text-xs text-[#8C7F74]">
-            <Loader2 className="w-4 h-4 animate-spin text-[#5E836D]" />
+            <Loader2 className="w-4 h-4 animate-spin text-[#5E836D]" aria-hidden="true" />
             <span>正在加载主动消息与推送配置…</span>
           </div>
         ) : (
-          <form onSubmit={handleSaveProactiveConfig} className="space-y-5">
-            {/* Block 2A: Anti-Harassment Rules */}
-            <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE2D7] p-4 space-y-4">
+          <form onSubmit={handleSaveProactiveConfig} noValidate className="space-y-5">
+            {/* Block 2A: Core Proactive Toggle, Quiet Hours & Intensity (Always Visible, Flat Single-Layer) */}
+            <div className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-semibold text-[#2C2520]">① 主动消息防骚扰规则</h3>
+                  <h3 className="text-sm font-semibold text-[#2C2520]">① 主动消息与免打扰</h3>
                   <p className="text-[11px] text-[#7C7066]">
-                    支持跨午夜静默、连续未回自动熔断、日配额在途占坑与只读人设裁判（fail-closed）
+                    控制角色是否主动问候、夜间静默时段与联系频率（支持跨午夜免打扰）
                   </p>
                 </div>
 
-                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white border border-[#E8E0D5] text-xs font-medium text-[#2C2520] cursor-pointer self-start sm:self-auto">
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-medium text-[#2C2520] cursor-pointer self-start sm:self-auto">
                   <input
                     type="checkbox"
                     data-testid="proactive-input-enabled"
@@ -2324,21 +2407,21 @@ export function TtsProactiveSettingsPanel() {
                     onChange={(e) =>
                       setProactiveConfig((prev) => ({ ...prev, enabled: e.target.checked }))
                     }
-                    className="w-4 h-4 accent-[#5E836D]"
+                    className={`w-4 h-4 accent-[#5E836D] ${FOCUS_RING_CLS}`}
                   />
                   <span>启用主动消息引擎</span>
                 </label>
               </div>
 
               {/* Quiet Hours */}
-              <div className="rounded-xl bg-white border border-[#EAE2D7] p-3.5 space-y-2.5">
+              <div className="rounded-2xl bg-[#FAF7F2]/70 border border-[#EAE2D7] p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-[#2C2520] flex items-center gap-1.5">
-                    <Moon className="w-3.5 h-3.5 text-[#C86D4E]" />
+                    <Moon className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />
                     <span>静默时段（支持跨午夜）</span>
                   </span>
                   {crossMidnight && (
-                    <span className="px-2 py-0.5 rounded-md bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] text-[#6E6259]">
+                    <span className="px-2 py-0.5 rounded-md bg-white border border-[#E8E0D5] text-[11px] text-[#6E6259]">
                       跨午夜：当日 {proactiveConfig.quiet_start} 至次日 {proactiveConfig.quiet_end}
                     </span>
                   )}
@@ -2354,7 +2437,7 @@ export function TtsProactiveSettingsPanel() {
                       onChange={(e) =>
                         setProactiveConfig((prev) => ({ ...prev, quiet_start: e.target.value }))
                       }
-                      className="w-full px-3 py-2 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                     />
                   </div>
                   <div className="space-y-1">
@@ -2366,7 +2449,7 @@ export function TtsProactiveSettingsPanel() {
                       onChange={(e) =>
                         setProactiveConfig((prev) => ({ ...prev, quiet_end: e.target.value }))
                       }
-                      className="w-full px-3 py-2 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                     />
                   </div>
                 </div>
@@ -2386,7 +2469,7 @@ export function TtsProactiveSettingsPanel() {
                         onClick={() =>
                           setProactiveConfig((prev) => ({ ...prev, intensity: opt.value }))
                         }
-                        className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                        className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${FOCUS_RING_CLS} ${
                           active
                             ? 'bg-[#FCEEE8] border-[#C86D4E] shadow-xs'
                             : 'bg-white border-[#E8E0D5] hover:border-[#D4C5B3]'
@@ -2416,107 +2499,17 @@ export function TtsProactiveSettingsPanel() {
                   })}
                 </div>
               </div>
-
-              {/* Numeric Limits */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-[#2C2520]">
-                    每角色每日上限
-                  </label>
-                  <input
-                    type="number"
-                    data-testid="proactive-input-daily-limit"
-                    min={0}
-                    max={20}
-                    value={proactiveConfig.daily_limit_per_char}
-                    onChange={(e) =>
-                      setProactiveConfig((prev) => ({
-                        ...prev,
-                        daily_limit_per_char: Math.max(0, Number(e.target.value) || 0),
-                      }))
-                    }
-                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                  />
-                  <p className="text-[10px] text-[#8C7F74]">含在途 pending 占坑</p>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-[#2C2520]">
-                    连续未回熔断阈值
-                  </label>
-                  <input
-                    type="number"
-                    data-testid="proactive-input-unanswered-pause"
-                    min={1}
-                    max={10}
-                    value={proactiveConfig.unanswered_pause_after}
-                    onChange={(e) =>
-                      setProactiveConfig((prev) => ({
-                        ...prev,
-                        unanswered_pause_after: Math.max(1, Number(e.target.value) || 1),
-                      }))
-                    }
-                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                  />
-                  <p className="text-[10px] text-[#8C7F74]">你再次发言即自动解除</p>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-[#2C2520]">
-                    刚聊完冷却 (分钟)
-                  </label>
-                  <input
-                    type="number"
-                    data-testid="proactive-input-cooldown"
-                    min={0}
-                    max={240}
-                    value={proactiveConfig.cooldown_minutes}
-                    onChange={(e) =>
-                      setProactiveConfig((prev) => ({
-                        ...prev,
-                        cooldown_minutes: Math.max(0, Number(e.target.value) || 0),
-                      }))
-                    }
-                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                  />
-                  <p className="text-[10px] text-[#8C7F74]">避免刚聊完又跳弹窗</p>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-[#2C2520]">
-                    人设裁判最低分 (0-100)
-                  </label>
-                  <input
-                    type="number"
-                    data-testid="proactive-input-judge-score"
-                    min={0}
-                    max={100}
-                    value={proactiveConfig.persona_judge_min_score}
-                    onChange={(e) =>
-                      setProactiveConfig((prev) => ({
-                        ...prev,
-                        persona_judge_min_score: Math.min(
-                          100,
-                          Math.max(0, Number(e.target.value) || 0),
-                        ),
-                      }))
-                    }
-                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                  />
-                  <p className="text-[10px] text-[#8C7F74]">低分或超时 fail-closed 丢弃</p>
-                </div>
-              </div>
             </div>
 
-            {/* Block 2B: Mobile Push Channels (Native Android App Primary + Optional ntfy Fallback) */}
-            <div className="rounded-2xl bg-[#FCFBF8] border border-[#EAE2D7] p-4 space-y-4 min-w-0">
+            {/* Block 2B: Notification Push Channels (Core Always-Visible Switches) */}
+            <div className="border-t border-[#F0E9DE] pt-4 space-y-3 min-w-0">
               <div className="min-w-0">
                 <h3 className="text-sm font-semibold text-[#2C2520] flex items-center gap-1.5">
                   <Bell className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
-                  <span>② 手机推送通道</span>
+                  <span>② 手机通知栏推送开关</span>
                 </h3>
                 <p className="text-[11px] text-[#6E6259] mt-0.5 leading-relaxed">
-                  优先通过潮汐小镇 Android App 原生保活服务直接弹出系统通知栏，可按需开启 ntfy 作为备用兜底
+                  优先通过潮汐小镇 Android App 原生保活服务直接弹出系统通知栏，可按需在下方展开开启 ntfy 兜底
                 </p>
               </div>
 
@@ -2605,9 +2598,117 @@ export function TtsProactiveSettingsPanel() {
                   </p>
                 </div>
               </div>
+            </div>
+
+            {/* Collapsible Expert Groups inside the Proactive <form> */}
+            <div className="space-y-2.5">
+              {/* Advanced Anti-Spam & Circuit Breaker Thresholds */}
+              <DisclosureSection
+                testId="proactive-antispam-disclosure"
+                icon={<ShieldCheck className="w-4 h-4 text-[#5E836D]" />}
+                title="高级防骚扰与熔断阈值"
+                summary={proactiveAntiSpamSummary}
+              >
+                <p className="text-[11px] text-[#7C7066] leading-relaxed">
+                  调节单角色日配额、连续未回自动熔断、刚聊完冷却与只读人设裁判（fail-closed）分数门槛
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium text-[#2C2520]">
+                      每角色每日上限
+                    </label>
+                    <input
+                      type="number"
+                      data-testid="proactive-input-daily-limit"
+                      min={0}
+                      max={20}
+                      value={proactiveConfig.daily_limit_per_char}
+                      onChange={(e) =>
+                        setProactiveConfig((prev) => ({
+                          ...prev,
+                          daily_limit_per_char: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    />
+                    <p className="text-[10px] text-[#8C7F74]">含在途 pending 占坑</p>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium text-[#2C2520]">
+                      连续未回熔断阈值
+                    </label>
+                    <input
+                      type="number"
+                      data-testid="proactive-input-unanswered-pause"
+                      min={1}
+                      max={10}
+                      value={proactiveConfig.unanswered_pause_after}
+                      onChange={(e) =>
+                        setProactiveConfig((prev) => ({
+                          ...prev,
+                          unanswered_pause_after: Math.max(1, Number(e.target.value) || 1),
+                        }))
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    />
+                    <p className="text-[10px] text-[#8C7F74]">你再次发言即自动解除</p>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium text-[#2C2520]">
+                      刚聊完冷却 (分钟)
+                    </label>
+                    <input
+                      type="number"
+                      data-testid="proactive-input-cooldown"
+                      min={0}
+                      max={240}
+                      value={proactiveConfig.cooldown_minutes}
+                      onChange={(e) =>
+                        setProactiveConfig((prev) => ({
+                          ...prev,
+                          cooldown_minutes: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    />
+                    <p className="text-[10px] text-[#8C7F74]">避免刚聊完又跳弹窗</p>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium text-[#2C2520]">
+                      人设裁判最低分 (0-100)
+                    </label>
+                    <input
+                      type="number"
+                      data-testid="proactive-input-judge-score"
+                      min={0}
+                      max={100}
+                      value={proactiveConfig.persona_judge_min_score}
+                      onChange={(e) =>
+                        setProactiveConfig((prev) => ({
+                          ...prev,
+                          persona_judge_min_score: Math.min(
+                            100,
+                            Math.max(0, Number(e.target.value) || 0),
+                          ),
+                        }))
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    />
+                    <p className="text-[10px] text-[#8C7F74]">低分或超时 fail-closed 丢弃</p>
+                  </div>
+                </div>
+              </DisclosureSection>
 
               {/* Optional Fallback Channel: Self-hosted ntfy */}
-              <div className="rounded-xl bg-[#FAF7F2] border border-[#EAE2D7] p-3.5 space-y-3.5 min-w-0">
+              <DisclosureSection
+                testId="proactive-ntfy-disclosure"
+                icon={<Bell className="w-4 h-4" />}
+                title="ntfy 备用兜底推送配置"
+                summary={ntfySummary}
+              >
                 <div className="flex items-start gap-3 p-3 rounded-xl bg-white border border-[#E8E0D5] hover:border-[#D4C5B3] motion-safe:transition-colors min-w-0">
                   <input
                     id={ntfyEnabledId}
@@ -2785,7 +2886,7 @@ export function TtsProactiveSettingsPanel() {
                     </div>
                   </div>
                 </div>
-              </div>
+              </DisclosureSection>
             </div>
 
             <div className="flex justify-end">
@@ -2793,7 +2894,7 @@ export function TtsProactiveSettingsPanel() {
                 type="submit"
                 data-testid="proactive-save-btn"
                 disabled={savingProactive}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#5E836D] hover:bg-[#4D6F5B] disabled:opacity-50 text-white text-xs font-medium motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#5E836D] hover:bg-[#4D6F5B] disabled:opacity-50 text-white text-xs font-medium motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
               >
                 {savingProactive ? (
                   <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
@@ -2806,8 +2907,8 @@ export function TtsProactiveSettingsPanel() {
           </form>
         )}
 
-        {/* Block 2C: One-Click Test Push */}
-        <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE2D7] p-4 space-y-3">
+        {/* Block 2C: Compact One-Click Test Push Bar (Clean Divider, No Extra Nested Card) */}
+        <div className="border-t border-[#F0E9DE] pt-4 space-y-3">
           <div>
             <h3 className="text-sm font-semibold text-[#2C2520]">③ 一键测试手机推送链路</h3>
             <p className="text-[11px] text-[#7C7066]">
@@ -2846,12 +2947,12 @@ export function TtsProactiveSettingsPanel() {
               data-testid="proactive-test-push-btn"
               disabled={sendingTestPush}
               onClick={() => void handleSendTestPush()}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium shrink-0 transition-colors cursor-pointer"
+              className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium shrink-0 transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
             >
               {sendingTestPush ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
               ) : (
-                <Send className="w-3.5 h-3.5" />
+                <Send className="w-3.5 h-3.5" aria-hidden="true" />
               )}
               <span>一键测试手机推送</span>
             </button>
@@ -2867,9 +2968,9 @@ export function TtsProactiveSettingsPanel() {
               }`}
             >
               {testPushResult.ok ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
               ) : (
-                <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <XCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
               )}
               <div className="min-w-0 space-y-0.5 break-words">
                 <div className="font-medium">
@@ -2887,286 +2988,295 @@ export function TtsProactiveSettingsPanel() {
           )}
         </div>
 
-        {/* Block 2D: Proactive Records Audit Table (Desktop Table + <640px Mobile Stacked Cards) */}
-        <div className="space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-            <div>
-              <h3 id={proactiveRecordsHeadingId} className="text-sm font-semibold text-[#2C2520]">
-                ④ 主动消息机会 / 质检 / 投递 / 拦截流水
-              </h3>
-              <p className="text-[11px] text-[#7C7066]">
-                全量记录每次触发机会、PersonaJudge 打分、推送通道、降级标记与拦截原因（最近 50 条）
-              </p>
+        {/* Collapsible Ops & Diagnostics: Push History Log & APK Keep-Alive Guide */}
+        <div className="space-y-2.5">
+          {/* Block 2D: Proactive Records Audit Table */}
+          <DisclosureSection
+            testId="proactive-records-disclosure"
+            icon={<BellRing className="w-4 h-4 text-[#5E836D]" />}
+            title="推送投递与拦截历史流水"
+            summary={recordsSummary}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div>
+                <h3 id={proactiveRecordsHeadingId} className="text-xs font-semibold text-[#2C2520]">
+                  机会 / 质检 / 投递 / 拦截审计流水
+                </h3>
+                <p className="text-[11px] text-[#7C7066]">
+                  全量记录每次触发机会、PersonaJudge 打分、推送通道、降级标记与拦截原因（最近 50 条）
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="按角色筛选推送流水"
+                  data-testid="proactive-records-char-filter"
+                  value={recordsCharFilter}
+                  onChange={(e) => setRecordsCharFilter(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl bg-white border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                >
+                  <option value="">全部角色</option>
+                  {charVoices.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      {ch.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="按状态筛选推送流水"
+                  data-testid="proactive-records-status-filter"
+                  value={recordsStatusFilter}
+                  onChange={(e) => setRecordsStatusFilter(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl bg-white border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                >
+                  {PROACTIVE_STATUS_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  data-testid="proactive-records-refresh-btn"
+                  disabled={recordsLoading}
+                  onClick={() =>
+                    void loadProactiveRecords(recordsCharFilter, recordsStatusFilter)
+                  }
+                  className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white hover:bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] disabled:opacity-50 cursor-pointer ${FOCUS_RING_CLS}`}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${recordsLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  <span>刷新</span>
+                </button>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                aria-label="按角色筛选推送流水"
-                data-testid="proactive-records-char-filter"
-                value={recordsCharFilter}
-                onChange={(e) => setRecordsCharFilter(e.target.value)}
-                className="px-2.5 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+            {recordsError && (
+              <div
+                role="alert"
+                className="rounded-xl bg-[#FDF0EF] border border-[#F2C8C5] px-3.5 py-2.5 text-xs text-[#A63530] flex items-center gap-2"
               >
-                <option value="">全部角色</option>
-                {charVoices.map((ch) => (
-                  <option key={ch.id} value={ch.id}>
-                    {ch.name}
-                  </option>
-                ))}
-              </select>
+                <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span className="break-words">{recordsError}</span>
+              </div>
+            )}
 
-              <select
-                aria-label="按状态筛选推送流水"
-                data-testid="proactive-records-status-filter"
-                value={recordsStatusFilter}
-                onChange={(e) => setRecordsStatusFilter(e.target.value)}
-                className="px-2.5 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+            <div
+              tabIndex={0}
+              role="region"
+              aria-labelledby={proactiveRecordsHeadingId}
+              className={`w-full sm:overflow-x-auto sm:rounded-xl sm:border sm:border-[#EAE2D7] ${FOCUS_RING_CLS}`}
+            >
+              <table
+                data-testid="proactive-records-table"
+                className="block sm:table w-full text-left border-collapse text-xs"
               >
-                {PROACTIVE_STATUS_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+                <caption className="visually-hidden">
+                  主动消息机会、质检、投递与拦截流水（最近 50 条）
+                </caption>
+                <thead className="hidden sm:table-header-group">
+                  <tr className="bg-[#FAF7F2] border-b border-[#EAE2D7] text-[11px] font-semibold text-[#6E6259]">
+                    <th scope="col" className="py-2.5 px-3 whitespace-nowrap">
+                      时间 / 角色
+                    </th>
+                    <th scope="col" className="py-2.5 px-3 whitespace-nowrap">
+                      意图与去重键
+                    </th>
+                    <th scope="col" className="py-2.5 px-3 whitespace-nowrap">
+                      状态与通道
+                    </th>
+                    <th scope="col" className="py-2.5 px-3">
+                      质检 / 拦截原因
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="block sm:table-row-group space-y-2.5 sm:space-y-0 sm:divide-y sm:divide-[#F2ECE3] sm:bg-white">
+                  {recordsLoading && records.length === 0 ? (
+                    <tr className="empty-row block sm:table-row rounded-xl border border-[#EAE2D7] bg-white sm:rounded-none sm:border-0">
+                      <td colSpan={4} className="block sm:table-cell py-8 px-4 text-center text-[#8C7F74]">
+                        <span className="inline-flex items-center gap-2">
+                          <Loader2 className="w-4 h-4 animate-spin text-[#C86D4E]" aria-hidden="true" />
+                          正在加载主动推送流水…
+                        </span>
+                      </td>
+                    </tr>
+                  ) : records.length === 0 ? (
+                    <tr className="empty-row block sm:table-row rounded-xl border border-[#EAE2D7] bg-white sm:rounded-none sm:border-0">
+                      <td colSpan={4} className="block sm:table-cell py-8 px-4 text-center text-[#8C7F74]">
+                        当前筛选条件下暂无主动消息记录
+                      </td>
+                    </tr>
+                  ) : (
+                    records.map((rec) => {
+                      const badge = getStatusBadgeMeta(rec.status);
+                      const charLabel =
+                        rec.character_name || charNameMap.get(rec.character_id) || rec.character_id;
+                      const judgeScore =
+                        rec.judge_result && typeof rec.judge_result.score === 'number'
+                          ? rec.judge_result.score
+                          : null;
+                      const judgeDecision =
+                        rec.judge_result && typeof rec.judge_result.decision === 'string'
+                          ? rec.judge_result.decision
+                          : null;
+                      const rawJudgeReason =
+                        rec.judge_result && typeof rec.judge_result.reason === 'string'
+                          ? rec.judge_result.reason.trim() || null
+                          : null;
+                      const rawErrorText = rec.error_text ? rec.error_text.trim() || null : null;
+                      const displayJudgeReason = formatProactiveReason(rawJudgeReason);
+                      const displayErrorText = formatProactiveReason(rawErrorText);
+                      const showErrorText = Boolean(
+                        displayErrorText &&
+                          rawErrorText !== rawJudgeReason &&
+                          displayErrorText !== displayJudgeReason,
+                      );
+
+                      return (
+                        <tr
+                          key={rec.id}
+                          data-testid={`proactive-record-row-${rec.id}`}
+                          className="block sm:table-row rounded-xl border border-[#EAE2D7] bg-white p-3.5 space-y-2.5 shadow-[0_1px_4px_rgba(44,37,32,0.03)] sm:rounded-none sm:border-0 sm:p-0 sm:space-y-0 sm:shadow-none sm:hover:bg-[#FCFBF8] align-top"
+                        >
+                          <td className="block sm:table-cell p-0 pb-2 border-b border-[#F2ECE3] sm:border-0 sm:py-2.5 sm:px-3 sm:whitespace-nowrap">
+                            <div className="flex items-center justify-between gap-2 sm:block">
+                              <div className="font-mono text-[11px] text-[#6E6259]">
+                                {formatDateTime(rec.created_at)}
+                              </div>
+                              <div className="text-xs font-semibold sm:font-medium text-[#2C2520] sm:mt-0.5 truncate">
+                                {charLabel}
+                              </div>
+                            </div>
+                          </td>
+
+                          <td className="block sm:table-cell p-0 sm:py-2.5 sm:px-3 sm:max-w-[220px]">
+                            <div className="sm:hidden text-[10px] font-medium text-[#8C7F74] mb-0.5">
+                              意图与去重键
+                            </div>
+                            <div className="font-medium text-[#2C2520] break-words">
+                              {rec.intent || '—'}
+                            </div>
+                            <div
+                              title={rec.dedupe_key}
+                              className="text-[10px] font-mono text-[#8C7F74] break-all sm:break-normal sm:truncate mt-0.5"
+                            >
+                              {rec.dedupe_key || '—'}
+                            </div>
+                          </td>
+
+                          <td className="block sm:table-cell p-0 sm:py-2.5 sm:px-3 sm:whitespace-nowrap">
+                            <div className="sm:hidden text-[10px] font-medium text-[#8C7F74] mb-1">
+                              状态与通道
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-md border text-[11px] font-medium ${badge.className}`}
+                              >
+                                {badge.label}
+                              </span>
+                              {rec.fallback_used && (
+                                <span className="inline-flex px-1.5 py-0.5 rounded-md bg-[#FDF6E9] border border-[#EFE0BE] text-[#8A5D1F] text-[10px] font-medium">
+                                  降级兜底
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[#7C7066] font-mono mt-1 break-all sm:break-normal">
+                              {rec.delivery_channel || '—'}
+                              {rec.message_id ? ` · msg#${rec.message_id}` : ''}
+                            </div>
+                          </td>
+
+                          <td className="block sm:table-cell p-0 pt-2 border-t border-dashed border-[#F0EAE0] sm:border-0 sm:py-2.5 sm:px-3 sm:min-w-[180px] sm:max-w-[340px]">
+                            <div className="sm:hidden text-[10px] font-medium text-[#8C7F74] mb-1">
+                              质检 / 拦截原因
+                            </div>
+                            {(judgeDecision || judgeScore !== null) && (
+                              <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                                {judgeDecision && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                                      judgeDecision === 'send'
+                                        ? 'bg-[#EEF5F0] text-[#3F6851]'
+                                        : 'bg-[#FDF0EF] text-[#A63530]'
+                                    }`}
+                                  >
+                                    judge:{judgeDecision}
+                                  </span>
+                                )}
+                                {judgeScore !== null && (
+                                  <span className="text-[11px] font-mono text-[#6E6259]">
+                                    得分 {judgeScore}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {displayJudgeReason && (
+                              <div
+                                title={
+                                  rawJudgeReason && rawJudgeReason !== displayJudgeReason
+                                    ? rawJudgeReason
+                                    : undefined
+                                }
+                                data-reason-code={rawJudgeReason ?? undefined}
+                                className="text-[11px] text-[#5B5047] break-words leading-relaxed"
+                              >
+                                {displayJudgeReason}
+                              </div>
+                            )}
+                            {showErrorText && displayErrorText && (
+                              <div
+                                title={
+                                  rawErrorText && rawErrorText !== displayErrorText
+                                    ? rawErrorText
+                                    : undefined
+                                }
+                                data-reason-code={rawErrorText ?? undefined}
+                                className={`text-[11px] break-words leading-relaxed ${
+                                  displayJudgeReason ? 'mt-0.5' : ''
+                                } ${rec.status === 'failed' ? 'text-[#A63530]' : 'text-[#6E6259]'}`}
+                              >
+                                {displayErrorText}
+                              </div>
+                            )}
+                            {!judgeDecision &&
+                              judgeScore === null &&
+                              !displayJudgeReason &&
+                              !showErrorText && <span className="text-[11px] text-[#A69A8F]">—</span>}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </DisclosureSection>
+
+          {/* Block 2E: Phase 2 Android 16 APK Keep-Alive Health & vivo Guide Entry */}
+          <DisclosureSection
+            testId="proactive-keepalive-disclosure"
+            icon={<Smartphone className="w-4 h-4 text-[#5E836D]" />}
+            title="Android APK 保活体检与 vivo 指引"
+            summary="Android 16 原生保活 · vivo OriginOS 四件套"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-[11px] text-[#7C7066] leading-relaxed min-w-0 flex-1">
+                实时查验原生 remoteMessaging 前台服务、系统通知权限、电池优化豁免与 OkHttp WS 心跳，并查看 vivo OriginOS 保活白名单配置步骤（Web 浏览器访问将安全降级展示只读状态）。
+              </p>
 
               <button
                 type="button"
-                data-testid="proactive-records-refresh-btn"
-                disabled={recordsLoading}
-                onClick={() =>
-                  void loadProactiveRecords(recordsCharFilter, recordsStatusFilter)
-                }
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white hover:bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] disabled:opacity-50 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                data-testid="open-keepalive-health-btn"
+                onClick={() => navigate('/keepalive')}
+                className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-white hover:bg-[#FCEEE8] border border-[#E8D5CB] hover:border-[#C86D4E] text-[#B35B3D] text-xs font-medium shrink-0 transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${recordsLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
-                <span>刷新</span>
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>查看 APK 保活体检与指引</span>
+                <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               </button>
             </div>
-          </div>
-
-          {recordsError && (
-            <div
-              role="alert"
-              className="rounded-xl bg-[#FDF0EF] border border-[#F2C8C5] px-3.5 py-2.5 text-xs text-[#A63530] flex items-center gap-2"
-            >
-              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span className="break-words">{recordsError}</span>
-            </div>
-          )}
-
-          <div
-            tabIndex={0}
-            role="region"
-            aria-labelledby={proactiveRecordsHeadingId}
-            className="w-full sm:overflow-x-auto sm:rounded-2xl sm:border sm:border-[#EAE2D7] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
-          >
-            <table
-              data-testid="proactive-records-table"
-              className="block sm:table w-full text-left border-collapse text-xs"
-            >
-              <caption className="visually-hidden">
-                主动消息机会、质检、投递与拦截流水（最近 50 条）
-              </caption>
-              <thead className="hidden sm:table-header-group">
-                <tr className="bg-[#FAF7F2] border-b border-[#EAE2D7] text-[11px] font-semibold text-[#6E6259]">
-                  <th scope="col" className="py-2.5 px-3 whitespace-nowrap">
-                    时间 / 角色
-                  </th>
-                  <th scope="col" className="py-2.5 px-3 whitespace-nowrap">
-                    意图与去重键
-                  </th>
-                  <th scope="col" className="py-2.5 px-3 whitespace-nowrap">
-                    状态与通道
-                  </th>
-                  <th scope="col" className="py-2.5 px-3">
-                    质检 / 拦截原因
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="block sm:table-row-group space-y-2.5 sm:space-y-0 sm:divide-y sm:divide-[#F2ECE3] sm:bg-white">
-                {recordsLoading && records.length === 0 ? (
-                  <tr className="empty-row block sm:table-row rounded-2xl border border-[#EAE2D7] bg-white sm:rounded-none sm:border-0">
-                    <td colSpan={4} className="block sm:table-cell py-8 px-4 text-center text-[#8C7F74]">
-                      <span className="inline-flex items-center gap-2">
-                        <Loader2 className="w-4 h-4 animate-spin text-[#C86D4E]" aria-hidden="true" />
-                        正在加载主动推送流水…
-                      </span>
-                    </td>
-                  </tr>
-                ) : records.length === 0 ? (
-                  <tr className="empty-row block sm:table-row rounded-2xl border border-[#EAE2D7] bg-white sm:rounded-none sm:border-0">
-                    <td colSpan={4} className="block sm:table-cell py-8 px-4 text-center text-[#8C7F74]">
-                      当前筛选条件下暂无主动消息记录
-                    </td>
-                  </tr>
-                ) : (
-                  records.map((rec) => {
-                    const badge = getStatusBadgeMeta(rec.status);
-                    const charLabel =
-                      rec.character_name || charNameMap.get(rec.character_id) || rec.character_id;
-                    const judgeScore =
-                      rec.judge_result && typeof rec.judge_result.score === 'number'
-                        ? rec.judge_result.score
-                        : null;
-                    const judgeDecision =
-                      rec.judge_result && typeof rec.judge_result.decision === 'string'
-                        ? rec.judge_result.decision
-                        : null;
-                    const rawJudgeReason =
-                      rec.judge_result && typeof rec.judge_result.reason === 'string'
-                        ? rec.judge_result.reason.trim() || null
-                        : null;
-                    const rawErrorText = rec.error_text ? rec.error_text.trim() || null : null;
-                    const displayJudgeReason = formatProactiveReason(rawJudgeReason);
-                    const displayErrorText = formatProactiveReason(rawErrorText);
-                    const showErrorText = Boolean(
-                      displayErrorText &&
-                        rawErrorText !== rawJudgeReason &&
-                        displayErrorText !== displayJudgeReason,
-                    );
-
-                    return (
-                      <tr
-                        key={rec.id}
-                        data-testid={`proactive-record-row-${rec.id}`}
-                        className="block sm:table-row rounded-2xl border border-[#EAE2D7] bg-white p-3.5 space-y-2.5 shadow-[0_1px_4px_rgba(44,37,32,0.03)] sm:rounded-none sm:border-0 sm:p-0 sm:space-y-0 sm:shadow-none sm:hover:bg-[#FCFBF8] align-top"
-                      >
-                        <td className="block sm:table-cell p-0 pb-2 border-b border-[#F2ECE3] sm:border-0 sm:py-2.5 sm:px-3 sm:whitespace-nowrap">
-                          <div className="flex items-center justify-between gap-2 sm:block">
-                            <div className="font-mono text-[11px] text-[#6E6259]">
-                              {formatDateTime(rec.created_at)}
-                            </div>
-                            <div className="text-xs font-semibold sm:font-medium text-[#2C2520] sm:mt-0.5 truncate">
-                              {charLabel}
-                            </div>
-                          </div>
-                        </td>
-
-                        <td className="block sm:table-cell p-0 sm:py-2.5 sm:px-3 sm:max-w-[220px]">
-                          <div className="sm:hidden text-[10px] font-medium text-[#8C7F74] mb-0.5">
-                            意图与去重键
-                          </div>
-                          <div className="font-medium text-[#2C2520] break-words">
-                            {rec.intent || '—'}
-                          </div>
-                          <div
-                            title={rec.dedupe_key}
-                            className="text-[10px] font-mono text-[#8C7F74] break-all sm:break-normal sm:truncate mt-0.5"
-                          >
-                            {rec.dedupe_key || '—'}
-                          </div>
-                        </td>
-
-                        <td className="block sm:table-cell p-0 sm:py-2.5 sm:px-3 sm:whitespace-nowrap">
-                          <div className="sm:hidden text-[10px] font-medium text-[#8C7F74] mb-1">
-                            状态与通道
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span
-                              className={`inline-flex px-2 py-0.5 rounded-md border text-[11px] font-medium ${badge.className}`}
-                            >
-                              {badge.label}
-                            </span>
-                            {rec.fallback_used && (
-                              <span className="inline-flex px-1.5 py-0.5 rounded-md bg-[#FDF6E9] border border-[#EFE0BE] text-[#8A5D1F] text-[10px] font-medium">
-                                降级兜底
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-[#7C7066] font-mono mt-1 break-all sm:break-normal">
-                            {rec.delivery_channel || '—'}
-                            {rec.message_id ? ` · msg#${rec.message_id}` : ''}
-                          </div>
-                        </td>
-
-                        <td className="block sm:table-cell p-0 pt-2 border-t border-dashed border-[#F0EAE0] sm:border-0 sm:py-2.5 sm:px-3 sm:min-w-[180px] sm:max-w-[340px]">
-                          <div className="sm:hidden text-[10px] font-medium text-[#8C7F74] mb-1">
-                            质检 / 拦截原因
-                          </div>
-                          {(judgeDecision || judgeScore !== null) && (
-                            <div className="flex flex-wrap items-center gap-1.5 mb-1">
-                              {judgeDecision && (
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
-                                    judgeDecision === 'send'
-                                      ? 'bg-[#EEF5F0] text-[#3F6851]'
-                                      : 'bg-[#FDF0EF] text-[#A63530]'
-                                  }`}
-                                >
-                                  judge:{judgeDecision}
-                                </span>
-                              )}
-                              {judgeScore !== null && (
-                                <span className="text-[11px] font-mono text-[#6E6259]">
-                                  得分 {judgeScore}
-                                </span>
-                              )}
-                            </div>
-                          )}
-                          {displayJudgeReason && (
-                            <div
-                              title={
-                                rawJudgeReason && rawJudgeReason !== displayJudgeReason
-                                  ? rawJudgeReason
-                                  : undefined
-                              }
-                              data-reason-code={rawJudgeReason ?? undefined}
-                              className="text-[11px] text-[#5B5047] break-words leading-relaxed"
-                            >
-                              {displayJudgeReason}
-                            </div>
-                          )}
-                          {showErrorText && displayErrorText && (
-                            <div
-                              title={
-                                rawErrorText && rawErrorText !== displayErrorText
-                                  ? rawErrorText
-                                  : undefined
-                              }
-                              data-reason-code={rawErrorText ?? undefined}
-                              className={`text-[11px] break-words leading-relaxed ${
-                                displayJudgeReason ? 'mt-0.5' : ''
-                              } ${rec.status === 'failed' ? 'text-[#A63530]' : 'text-[#6E6259]'}`}
-                            >
-                              {displayErrorText}
-                            </div>
-                          )}
-                          {!judgeDecision &&
-                            judgeScore === null &&
-                            !displayJudgeReason &&
-                            !showErrorText && <span className="text-[11px] text-[#A69A8F]">—</span>}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        {/* Block 2E: Phase 2 Android 16 APK Keep-Alive Health & vivo Guide Entry */}
-        <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE2D7] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="space-y-1 min-w-0">
-            <h3 className="text-sm font-semibold text-[#2C2520] flex items-center gap-1.5">
-              <Smartphone className="w-3.5 h-3.5 text-[#5E836D] shrink-0" />
-              <span>⑤ 二期 Android 16 原生 APK 保活体检与 vivo 四件套指引</span>
-            </h3>
-            <p className="text-[11px] text-[#7C7066] leading-relaxed">
-              实时查验原生 remoteMessaging 前台服务、系统通知权限、电池优化豁免与 OkHttp WS 心跳，并查看 vivo OriginOS 保活白名单配置步骤（Web 浏览器访问将安全降级展示只读状态）。
-            </p>
-          </div>
-
-          <button
-            type="button"
-            data-testid="open-keepalive-health-btn"
-            onClick={() => navigate('/keepalive')}
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-white hover:bg-[#FCEEE8] border border-[#E8D5CB] hover:border-[#C86D4E] text-[#B35B3D] text-xs font-medium shrink-0 transition-colors cursor-pointer"
-          >
-            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-            <span>查看 APK 保活体检与指引</span>
-            <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-          </button>
+          </DisclosureSection>
         </div>
       </section>
     </div>

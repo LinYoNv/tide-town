@@ -38,6 +38,57 @@ const FALLBACK_KIND = { label: '生图', badgeCls: 'bg-[#F4EFE6]/95 text-[#5C504
 const BACKEND_LABELS: Record<string, string> = { nai_native: 'NAI', sta1n: 'sta1n', gpt_image: 'GPT Image' };
 const INIT_FILTERS = { characterId: '', kind: 'all', pinnedOnly: false, q: '' };
 
+type GalleryFrameMode = 'portrait-cover' | 'scene-contain' | 'garment-contain';
+const FULL_GARMENT_KINDS = new Set(['wardrobe_ref', 'daily_outfit']);
+const SCENE_OR_MAP_KINDS = new Set([
+  'chat_scene',
+  'town_bg',
+  'town_bg_night',
+  'place_floorplan',
+  'room_bg',
+]);
+
+function resolveGalleryAspectRatio(
+  item: ImageGenHistoryItem,
+  measuredRatios: Record<string, number>,
+): number | null {
+  if (
+    typeof item.width === 'number' &&
+    typeof item.height === 'number' &&
+    item.width > 0 &&
+    item.height > 0
+  ) {
+    return item.width / item.height;
+  }
+  const measured = measuredRatios[item.id];
+  return typeof measured === 'number' && Number.isFinite(measured) && measured > 0
+    ? measured
+    : null;
+}
+
+function getGalleryFrameMode(
+  item: ImageGenHistoryItem,
+  ratio: number | null,
+  isSceneFilter: boolean,
+): GalleryFrameMode {
+  if (FULL_GARMENT_KINDS.has(item.kind)) {
+    return 'garment-contain';
+  }
+  if (ratio !== null && ratio > 1.05) {
+    return 'scene-contain';
+  }
+  if (SCENE_OR_MAP_KINDS.has(item.kind) || isSceneFilter) {
+    if (ratio !== null && ratio < 0.85 && !isSceneFilter) {
+      return 'portrait-cover';
+    }
+    return 'scene-contain';
+  }
+  if (ratio !== null && ratio >= 0.92) {
+    return 'scene-contain';
+  }
+  return 'portrait-cover';
+}
+
 const fmtMb = (bytes: number) => `${((Number.isFinite(bytes) && bytes > 0 ? bytes : 0) / (1024 * 1024)).toFixed(2)} MB`;
 
 interface GalleryCharRefDegradeInfo {
@@ -299,7 +350,11 @@ function SetBackgroundDialog({ item, places, busy, onConfirm, onClose }: SetBgDi
           </div>
 
           <div className="flex items-center gap-3 rounded-2xl border border-[#EFE8DC] bg-[#FAF7F2] p-2.5">
-            <img src={item.url} alt="即将设为底图的预览" className="w-12 h-14 rounded-xl object-cover bg-[#EFE8DC] shrink-0" />
+            <img
+              src={item.url}
+              alt="即将设为底图的预览"
+              className="w-16 h-12 rounded-xl object-contain bg-[#F1EAE0] border border-[#E5DACB] p-0.5 shrink-0"
+            />
             <div className="min-w-0 text-xs text-[#5A4F47] space-y-0.5">
               <div className="font-semibold text-[#2C2520] truncate">{item.character_name || '画廊图片'}</div>
               <p className="text-[11px] text-[#7D7066] line-clamp-2">{item.prompt || '（无提示词记录）'}</p>
@@ -476,6 +531,7 @@ export function GalleryPage() {
   const [searchDraft, setSearchDraft] = useState('');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [brokenIds, setBrokenIds] = useState<Record<string, boolean>>({});
+  const [measuredRatios, setMeasuredRatios] = useState<Record<string, number>>({});
   const [busyMap, setBusyMap] = useState<Record<string, 'pin' | 'adopt'>>({});
   const [lightboxItem, setLightboxItem] = useState<ImageGenHistoryItem | null>(null);
   const [setBgTarget, setSetBgTarget] = useState<ImageGenHistoryItem | null>(null);
@@ -732,7 +788,14 @@ export function GalleryPage() {
         </div>
       ) : (
         <>
-          <ul role="list" className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-4">
+          <ul
+            role="list"
+            className={
+              filters.kind === 'chat_scene'
+                ? 'grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4'
+                : 'grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-4'
+            }
+          >
             {items.map((item) => {
               const kindMeta = KIND_MAP[item.kind] ?? FALLBACK_KIND;
               const backendLabel = BACKEND_LABELS[item.backend_type] ?? item.backend_type;
@@ -743,17 +806,61 @@ export function GalleryPage() {
               const cardTitle = `${charLabel ? `${charLabel} · ` : ''}${kindMeta.label}`;
               const busyKind = busyMap[item.id];
               const charRefDegrade = getGalleryCharRefDegrade(item);
+              const isSceneFilter = filters.kind === 'chat_scene';
+              const aspectRatio = resolveGalleryAspectRatio(item, measuredRatios);
+              const frameMode = getGalleryFrameMode(item, aspectRatio, isSceneFilter);
+              const isContainedFrame = frameMode !== 'portrait-cover';
+              const stageAspectCls = isSceneFilter ? 'aspect-[4/3] sm:aspect-[16/10]' : 'aspect-[4/5]';
+              const stageSurfaceCls =
+                frameMode === 'garment-contain'
+                  ? 'bg-gradient-to-b from-[#FAF6F0] to-[#F2EAE0] border-b border-[#EFE8DC]'
+                  : frameMode === 'scene-contain'
+                    ? 'bg-gradient-to-b from-[#F5EFE6] to-[#EDE5D9] border-b border-[#EFE8DC]'
+                    : 'bg-[#F4EFE6]';
 
               return (
                 <li key={item.id} data-testid={`gallery-card-${item.id}`} className="tide-cv-item rounded-2xl border border-[#E8E0D5] bg-[#FFFDFA] overflow-hidden shadow-xs flex flex-col min-w-0">
-                  <div className="relative aspect-[4/5] bg-[#F4EFE6] overflow-hidden">
-                    <button type="button" onClick={() => setLightboxItem(item)} aria-label={`查看大图：${cardTitle}`} className={`block w-full h-full cursor-zoom-in group ${RING}`}>
+                  <div
+                    data-frame-mode={frameMode}
+                    className={`relative ${stageAspectCls} ${stageSurfaceCls} overflow-hidden`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setLightboxItem(item)}
+                      aria-label={`查看大图：${cardTitle}`}
+                      className={`absolute inset-0 w-full h-full cursor-zoom-in group ${
+                        isContainedFrame
+                          ? 'flex items-center justify-center p-2 sm:p-2.5'
+                          : 'block'
+                      } ${RING}`}
+                    >
                       {brokenIds[item.id] ? (
                         <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 text-[#8C7F74] px-3 text-center">
                           <ImageOff className="w-6 h-6 text-[#C86D4E]" aria-hidden="true" /><span className="text-[11px]">预览加载失败</span>
                         </div>
                       ) : (
-                        <img src={item.url} alt={`${cardTitle}生图预览`} loading="lazy" decoding="async" onError={() => setBrokenIds((p) => ({ ...p, [item.id]: true }))} className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]" />
+                        <img
+                          src={item.url}
+                          alt={`${cardTitle}生图预览`}
+                          loading="lazy"
+                          decoding="async"
+                          onLoad={(e) => {
+                            if (item.width && item.height) return;
+                            const { naturalWidth, naturalHeight } = e.currentTarget;
+                            if (naturalWidth > 0 && naturalHeight > 0) {
+                              const nextRatio = naturalWidth / naturalHeight;
+                              setMeasuredRatios((prev) =>
+                                prev[item.id] === nextRatio ? prev : { ...prev, [item.id]: nextRatio },
+                              );
+                            }
+                          }}
+                          onError={() => setBrokenIds((p) => ({ ...p, [item.id]: true }))}
+                          className={
+                            isContainedFrame
+                              ? 'max-w-full max-h-full w-auto h-auto object-contain rounded-lg shadow-[0_2px_10px_rgba(44,37,32,0.10)] motion-safe:transition-transform motion-safe:duration-300 motion-safe:group-hover:scale-[1.02]'
+                              : 'w-full h-full object-cover object-top motion-safe:transition-transform motion-safe:duration-300 motion-safe:group-hover:scale-[1.03]'
+                          }
+                        />
                       )}
                     </button>
 

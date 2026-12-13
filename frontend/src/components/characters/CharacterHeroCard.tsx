@@ -37,8 +37,8 @@ const FOCUS_RING_CLS =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
 
 /**
- * Compact, deduplicated storybook character hero card (~170-195px on 390px mobile).
- * - Left: vertical portrait (or dashed storybook placeholder + StorybookAvatar) with a frosted "管理参考图" badge
+ * Refined storybook character profile dossier card.
+ * - Left: unobstructed vertical portrait (92×124 mobile / 116×154 desktop) with a clean below-portrait "管理参考图" micro-button
  * - Right: identity, status cues, compact Edit + overflow menu (Export / Danger Delete), short bio, clickable location + activity
  * - One-handed quick actions: 发消息 / 去房间 / 看日程
  */
@@ -185,57 +185,53 @@ export function CharacterHeroCard({
   return (
     <section
       data-testid={`character-card-${character.id}`}
-      className={`bg-[#FFFDFA] border border-[#E8E0D5] rounded-3xl p-3 sm:p-4 shadow-[0_2px_14px_rgba(44,37,32,0.04)] ${
+      className={`bg-[#FFFDFA] border border-[#E8E0D5] rounded-3xl p-3.5 sm:p-5 shadow-[0_2px_16px_rgba(44,37,32,0.045)] ${
         character.enabled ? '' : 'opacity-85'
       }`}
     >
-      <div className="grid grid-cols-[84px_minmax(0,1fr)] sm:grid-cols-[112px_minmax(0,1fr)] gap-x-3 sm:gap-x-4 gap-y-2.5 items-start">
-        {/* Left Column: Vertical Portrait / Warm Dashed Placeholder + Frosted Manage Pill */}
-        <div className="relative sm:row-span-2 w-[84px] h-[112px] sm:w-[112px] sm:h-[148px] shrink-0 rounded-2xl">
-          {showRefImage && refImageSrc ? (
-            <button
-              type="button"
-              onClick={handlePreviewPortrait}
-              disabled={!onPreviewImage}
-              aria-label={`查看「${character.name}」角色立绘大图`}
-              className={`group relative block w-full h-full rounded-2xl overflow-hidden border border-[#E2D6C5] bg-[#F2ECE3] shadow-2xs ${
-                onPreviewImage ? 'cursor-zoom-in' : 'cursor-default'
-              } ${FOCUS_RING_CLS}`}
-            >
-              <img
-                src={refImageSrc}
-                alt={`${character.name} 角色立绘`}
-                decoding="async"
-                onError={() => setImgFailed(true)}
-                className="w-full h-full object-cover object-top motion-safe:group-hover:scale-105 motion-safe:transition-transform motion-safe:duration-200"
-              />
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-[#2C2520]/45 via-[#2C2520]/15 to-transparent"
-              />
-            </button>
-          ) : (
-            <div className="w-full h-full rounded-2xl border-2 border-dashed border-[#DFD2C0] bg-[#FAF7F2] flex items-center justify-center pb-5">
-              <StorybookAvatar char={character} size={44} showMoodDot={false} />
-            </div>
-          )}
+      <div className="grid grid-cols-[92px_minmax(0,1fr)] sm:grid-cols-[116px_minmax(0,1fr)] gap-x-3.5 sm:gap-x-5 gap-y-3 items-start">
+        {/* Left Column: Unobstructed Vertical Portrait + Clean Below-Portrait Reference Action */}
+        <div className="sm:row-span-2 flex flex-col items-center gap-1.5 w-[92px] sm:w-[116px] shrink-0">
+          <div className="w-[92px] h-[124px] sm:w-[116px] sm:h-[154px] rounded-2xl">
+            {showRefImage && refImageSrc ? (
+              <button
+                type="button"
+                onClick={handlePreviewPortrait}
+                disabled={!onPreviewImage}
+                aria-label={`查看「${character.name}」角色立绘大图`}
+                className={`group relative block w-full h-full rounded-2xl overflow-hidden border border-[#E5D9C8] bg-[#F4EFE6] shadow-[0_3px_12px_rgba(44,37,32,0.08)] ring-1 ring-inset ring-white/40 ${
+                  onPreviewImage ? 'cursor-zoom-in' : 'cursor-default'
+                } ${FOCUS_RING_CLS}`}
+              >
+                <img
+                  src={refImageSrc}
+                  alt={`${character.name} 角色立绘`}
+                  decoding="async"
+                  onError={() => setImgFailed(true)}
+                  className="w-full h-full object-cover object-top motion-safe:group-hover:scale-[1.03] motion-safe:transition-transform motion-safe:duration-200"
+                />
+              </button>
+            ) : (
+              <div className="w-full h-full rounded-2xl border-[1.5px] border-dashed border-[#DFD2C0] bg-[#FAF7F2] flex flex-col items-center justify-center gap-1.5 px-2">
+                <StorybookAvatar char={character} size={46} showMoodDot={false} />
+                <span className="text-[10px] font-medium text-[#9C8F84]">暂无立绘</span>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
             data-testid="character-ref-manage-btn"
             onClick={onOpenRefDrawer}
-            className={`absolute bottom-1.5 left-1/2 -translate-x-1/2 z-10 inline-flex items-center justify-center gap-1 max-w-[calc(100%-8px)] min-h-6 px-1.5 sm:px-2.5 py-0.5 rounded-full bg-[#FFFDFA]/90 hover:bg-[#FFFDFA] backdrop-blur-md border border-[#E6DACB] text-[10px] font-semibold text-[#3E352E] hover:text-[#B35B3D] shadow-xs whitespace-nowrap cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+            className={`w-full inline-flex items-center justify-center gap-1 min-h-7 px-1.5 sm:px-2 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#EAE0D3] hover:border-[#E2BFA9] text-[10.5px] sm:text-[11px] font-medium text-[#6E6259] hover:text-[#B35B3D] whitespace-nowrap cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
           >
-            <ImageIcon
-              className="w-2.5 h-2.5 text-[#C86D4E] shrink-0 hidden sm:inline"
-              aria-hidden="true"
-            />
+            <ImageIcon className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
             <span>管理参考图</span>
           </button>
         </div>
 
         {/* Right Column Top: Identity, Status Indicators, Compact Actions, Bio, Location & Activity */}
-        <div className="min-w-0 space-y-1.5">
+        <div className="min-w-0 space-y-2">
           {/* Header Row */}
           <div className="flex items-start justify-between gap-2">
             <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 flex-1 pt-0.5">
@@ -395,7 +391,7 @@ export function CharacterHeroCard({
 
           {/* Short Bio (max 2 lines) */}
           {shortBio && (
-            <p className="text-xs sm:text-[13px] text-[#5C5148] leading-snug line-clamp-2 break-words [text-wrap:pretty]">
+            <p className="text-xs sm:text-[13px] text-[#5C5148] leading-relaxed line-clamp-2 break-words [text-wrap:pretty]">
               {shortBio}
             </p>
           )}
@@ -438,7 +434,7 @@ export function CharacterHeroCard({
         </div>
 
         {/* One-Handed Quick Action Bar (full width on mobile, right column on sm+) */}
-        <div className="col-span-2 sm:col-span-1 sm:col-start-2 flex flex-wrap items-center gap-2">
+        <div className="col-span-2 sm:col-span-1 sm:col-start-2 sm:self-end pt-0.5 sm:pt-1.5 sm:border-t sm:border-[#F2ECE3] flex flex-wrap items-center gap-2">
           <Link
             to={`/phone/${encodeURIComponent(character.id)}`}
             data-testid="character-quick-message-link"

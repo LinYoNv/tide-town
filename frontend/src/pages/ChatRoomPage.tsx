@@ -18,8 +18,8 @@ import {
   X,
   Eye,
   Undo2,
-  ChevronDown,
   ChevronUp,
+  MoreHorizontal,
   Sparkles,
   AlertCircle,
   MapPin,
@@ -1585,6 +1585,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const guardTargetRoomId = isGroup ? userRoomId : dmChar?.room_id ?? userRoomId;
 
   const searchInputId = useId();
+  const moreMenuTriggerId = useId();
+  const moreMenuId = useId();
 
   const [messages, setMessages] = useState<TimelineMessage[]>([]);
   const [loadingTimeline, setLoadingTimeline] = useState(true);
@@ -1596,6 +1598,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [bookmarkedIds, setBookmarkedIds] = useState<Record<number, boolean>>({});
   const [bookmarkBusyByMsgId, setBookmarkBusyByMsgId] = useState<Record<number, boolean>>({});
   const [searchOpen, setSearchOpen] = useState(false);
+  const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchingRoom, setSearchingRoom] = useState(false);
   const [searchResults, setSearchResults] = useState<ChatSearchResultItem[]>([]);
@@ -1629,14 +1632,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [highlightedMessageId, setHighlightedMessageId] = useState<number | null>(null);
   const [curatedBadges, setCuratedBadges] = useState<CuratedBadgeItem[]>([]);
 
-  // Room scene, 5A outfit bar (default collapsed on <1024px mobile to maximize chat viewport),
-  // 3A gift undo banner, & Scheme B pending gift states
+  // Room scene, outfit quick popover, 3A gift undo banner, & Scheme B pending gift states
   const [clockTick, setClockTick] = useState(0);
   const [failedBannerUrls, setFailedBannerUrls] = useState<Record<string, boolean>>({});
   const [movingToCharId, setMovingToCharId] = useState<string | null>(null);
-  const [outfitBarExpanded, setOutfitBarExpanded] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
-  );
   const [activePopoverCharId, setActivePopoverCharId] = useState<string | null>(null);
   const [outfitOverrides, setOutfitOverrides] = useState<Record<string, CurrentOutfit | null>>({});
   const [townWeather, setTownWeather] = useState<string>('');
@@ -1660,6 +1659,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const composerHandleRef = useRef<ChatComposerHandle | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const moreMenuContainerRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuPanelRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuEnterFocusRef = useRef(false);
   const messageListRef = useRef<HTMLDivElement | null>(null);
   const msgRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const highlightTimerRef = useRef<number | null>(null);
@@ -2756,6 +2759,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     setHasMoreHistory(false);
     setLoadingOlder(false);
     setSearchOpen(false);
+    setHeaderMoreOpen(false);
     setSearchQuery('');
     setSearchResults([]);
     setSearchError(null);
@@ -3935,6 +3939,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   };
 
   const handleToggleOutfitPopover = (charId: string) => {
+    setHeaderMoreOpen(false);
     if (activePopoverCharId === charId) {
       setActivePopoverCharId(null);
       return;
@@ -3945,6 +3950,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   };
 
   const handleOpenOutfitPopover = (charId: string) => {
+    setHeaderMoreOpen(false);
     setActivePopoverCharId(charId);
     const hasCached = Object.prototype.hasOwnProperty.call(wardrobeItemsByChar, charId);
     void loadWardrobeForChar(charId, hasCached);
@@ -4424,6 +4430,68 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       });
     }
   }, [searchOpen]);
+
+  // Dismiss header overflow menu on outside click, focus leave, or Escape; focus first item on keyboard open
+  useEffect(() => {
+    if (!headerMoreOpen) return;
+    if (moreMenuEnterFocusRef.current) {
+      moreMenuEnterFocusRef.current = false;
+      window.requestAnimationFrame(() => {
+        moreMenuPanelRef.current
+          ?.querySelector<HTMLButtonElement>(
+            '[role="menuitem"]:not([disabled]), [role="menuitemcheckbox"]:not([disabled])',
+          )
+          ?.focus();
+      });
+    }
+    const closeIfOutside = (target: EventTarget | null) => {
+      if (moreMenuContainerRef.current && !moreMenuContainerRef.current.contains(target as Node)) {
+        setHeaderMoreOpen(false);
+      }
+    };
+    const onPointerDown = (e: PointerEvent) => closeIfOutside(e.target);
+    const onFocusIn = (e: FocusEvent) => closeIfOutside(e.target);
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setHeaderMoreOpen(false);
+        moreMenuTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [headerMoreOpen]);
+
+  const handleHeaderMoreMenuKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled]), [role="menuitemcheckbox"]:not([disabled])',
+      ),
+    );
+    if (items.length === 0) return;
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (e.key === 'Tab') {
+      setHeaderMoreOpen(false);
+    }
+  };
 
   const executeRoomSearch = useCallback(
     async (rawQuery: string) => {
@@ -5140,6 +5208,20 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const activePopoverChar = activePopoverCharId ? charMap.get(activePopoverCharId) ?? null : null;
   const activePopoverOutfit = activePopoverChar ? getEffectiveOutfit(activePopoverChar) : null;
+  const dmOutfit = mode === 'phone' && !isGroup && dmChar ? getEffectiveOutfit(dmChar) : null;
+  const dmOutfitLabel =
+    mode === 'phone' && !isGroup && dmChar
+      ? formatOutfitShortLabel(dmOutfit, dmChar.default_routine?.default_outfit)
+      : '';
+  const dmOutfitLocked = Boolean(dmOutfit?.locked_by_user);
+
+  const activeHeaderToggleNames: string[] = [];
+  if (autoPlayVoice) activeHeaderToggleNames.push('语音连播');
+  if (defaultExpandThought) activeHeaderToggleNames.push('内心戏默认展开');
+  const hasActiveHeaderToggles = activeHeaderToggleNames.length > 0;
+  const headerMoreAriaLabel = hasActiveHeaderToggles
+    ? `更多聊天选项（已开启：${activeHeaderToggleNames.join('、')}）`
+    : '更多聊天选项';
 
   const TodIcon = effectiveTod === 'night' ? Moon : effectiveTod === 'dusk' ? Sunset : Sun;
   const bannerWeatherLabel = townWeather
@@ -5174,8 +5256,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
       {/* Top Chat Header */}
       <header
-        className="shrink-0 bg-[#FFFDFA]/95 backdrop-blur border-b border-[#E8E0D5] px-3 sm:px-5 pb-2.5 z-20"
-        style={{ paddingTop: 'max(0.65rem, var(--sat))' }}
+        className="relative shrink-0 bg-[#FFFDFA]/95 backdrop-blur border-b border-[#E8E0D5] px-3 sm:px-5 pb-2 z-30"
+        style={{ paddingTop: 'max(0.6rem, var(--sat))' }}
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -5196,21 +5278,46 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             {mode === 'phone' && !isGroup && dmChar && (
               <button
                 type="button"
+                data-testid={`chat-header-char-pill-${dmChar.id}`}
                 data-outfit-popover-trigger="true"
+                aria-expanded={activePopoverCharId === dmChar.id}
+                aria-haspopup="dialog"
+                aria-label={`查看 ${dmChar.name} 今日穿搭（${dmOutfitLabel}${dmOutfitLocked ? '，已锁定' : ''}）`}
                 onClick={() => handleToggleOutfitPopover(dmChar.id)}
-                title={`点击查看 ${dmChar.name} 今日穿搭`}
-                className={`shrink-0 cursor-pointer rounded-full ${FOCUS_RING}`}
+                title={`${dmChar.name}今日穿搭：${dmOutfitLabel}${dmOutfitLocked ? '（已锁定）' : ''} — 点击查看/换装`}
+                className={`relative shrink-0 cursor-pointer rounded-full transition-shadow ${FOCUS_RING} ${
+                  activePopoverCharId === dmChar.id
+                    ? 'ring-2 ring-[#C86D4E] ring-offset-1 ring-offset-[#FFFDFA]'
+                    : ''
+                }`}
               >
-                <StorybookAvatar char={dmChar} size={34} moodWhisper={dmChar.mood_whisper} />
+                <StorybookAvatar
+                  char={dmChar}
+                  size={34}
+                  moodWhisper={dmChar.mood_whisper}
+                  showMoodDot={false}
+                />
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full border flex items-center justify-center shadow-2xs transition-colors ${
+                    activePopoverCharId === dmChar.id
+                      ? 'bg-[#C86D4E] border-[#C86D4E] text-white'
+                      : dmOutfitLocked
+                        ? 'bg-[#EEF2F7] border-[#BFD0E2] text-[#3F5872]'
+                        : 'bg-[#FFFDFA] border-[#E8D5C5] text-[#B35B3D]'
+                  }`}
+                >
+                  <Shirt className="w-2.5 h-2.5" />
+                </span>
               </button>
             )}
 
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5 min-w-0">
                 {mode === 'in_person' ? (
-                  <MapPin className="w-4 h-4 text-[#5E836D] shrink-0" />
+                  <MapPin className="w-4 h-4 text-[#5E836D] shrink-0" aria-hidden="true" />
                 ) : (
-                  <Smartphone className="w-4 h-4 text-[#C86D4E] shrink-0" />
+                  <Smartphone className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
                 )}
                 <h1
                   data-testid="chat-title"
@@ -5252,75 +5359,240 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             </div>
           </div>
 
-          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-            <button
-              type="button"
-              data-testid="chat-autoplay-voice-toggle"
-              aria-pressed={autoPlayVoice}
-              onClick={() => setAutoPlayVoice((v) => !v)}
-              title={
-                autoPlayVoice
-                  ? '已开启语音连播：角色语音合成就绪后将依次自动播报'
-                  : '点击开启语音连播：角色连续回复时依次自动播报语音'
-              }
-              className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-xl text-[11px] font-medium border transition-colors cursor-pointer ${FOCUS_RING} ${
-                autoPlayVoice
-                  ? 'bg-[#FCEEE8] border-[#F0D5C8] text-[#B35B3D]'
-                  : 'bg-[#FAF7F2] border-[#E8E0D5] text-[#6E6259] hover:text-[#2C2520]'
-              }`}
-            >
-              <Volume2 className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden xs:inline sm:inline">连播</span>
-            </button>
-
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               data-testid="chat-search-toggle"
               aria-expanded={searchOpen}
               aria-label="搜索本房间聊天记录"
               title="搜索本房间聊天记录"
-              onClick={() => setSearchOpen((v) => !v)}
-              className={`p-2 rounded-xl border transition-colors cursor-pointer ${FOCUS_RING} ${
+              onClick={() => {
+                setHeaderMoreOpen(false);
+                setSearchOpen((v) => !v);
+              }}
+              className={`min-w-9 min-h-9 p-2 inline-flex items-center justify-center rounded-xl border transition-colors cursor-pointer ${FOCUS_RING} ${
                 searchOpen
                   ? 'bg-[#FCEEE8] border-[#F0D5C8] text-[#B35B3D]'
                   : 'bg-[#FAF7F2] hover:bg-[#FCEEE8] border-[#E8E0D5] text-[#6E6259] hover:text-[#B35B3D]'
               }`}
             >
-              <Search className="w-4 h-4" />
+              <Search className="w-4 h-4" aria-hidden="true" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => setDefaultExpandThought((v) => !v)}
-              className={`px-2 sm:px-2.5 py-1.5 rounded-xl text-[11px] font-medium border transition-colors cursor-pointer ${FOCUS_RING} ${
-                defaultExpandThought
-                  ? 'bg-[#FCEEE8] border-[#F0D5C8] text-[#B35B3D]'
-                  : 'bg-[#FAF7F2] border-[#E8E0D5] text-[#6E6259]'
-              }`}
-            >
-              {defaultExpandThought ? '内心戏：展开' : '内心戏：折叠'}
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/prompt')}
-              title="前往提示词透视栏"
-              aria-label="前往提示词透视栏"
-              className={`p-2 rounded-xl bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#E8E0D5] text-[#6E6259] hover:text-[#B35B3D] transition-colors cursor-pointer ${FOCUS_RING}`}
-            >
-              <Eye className="w-4 h-4" />
-            </button>
+            <div ref={moreMenuContainerRef} className="relative">
+              <button
+                ref={moreMenuTriggerRef}
+                id={moreMenuTriggerId}
+                type="button"
+                data-testid="chat-header-more-btn"
+                aria-haspopup="menu"
+                aria-expanded={headerMoreOpen}
+                aria-controls={headerMoreOpen ? moreMenuId : undefined}
+                aria-label={headerMoreAriaLabel}
+                title={headerMoreAriaLabel}
+                onClick={() => setHeaderMoreOpen((v) => !v)}
+                onKeyDown={(e) => {
+                  if (
+                    (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') &&
+                    !headerMoreOpen
+                  ) {
+                    e.preventDefault();
+                    moreMenuEnterFocusRef.current = true;
+                    setHeaderMoreOpen(true);
+                  }
+                }}
+                className={`relative min-w-9 min-h-9 p-2 inline-flex items-center justify-center rounded-xl border transition-colors cursor-pointer ${FOCUS_RING} ${
+                  headerMoreOpen
+                    ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#B35B3D]'
+                    : 'bg-[#FAF7F2] hover:bg-[#FCEEE8] border-[#E8E0D5] text-[#6E6259] hover:text-[#B35B3D]'
+                }`}
+              >
+                <MoreHorizontal className="w-4 h-4" aria-hidden="true" />
+                {hasActiveHeaderToggles && (
+                  <span
+                    data-testid="chat-header-more-indicator"
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#C86D4E] ring-2 ${
+                      headerMoreOpen ? 'ring-[#FCEEE8]' : 'ring-[#FAF7F2]'
+                    }`}
+                  />
+                )}
+              </button>
+
+              {headerMoreOpen && (
+                <div
+                  ref={moreMenuPanelRef}
+                  id={moreMenuId}
+                  role="menu"
+                  aria-labelledby={moreMenuTriggerId}
+                  data-testid="chat-header-more-menu"
+                  onKeyDown={handleHeaderMoreMenuKeyDown}
+                  className="absolute right-0 top-full mt-1.5 z-30 w-64 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-[#FFFDFA] border border-[#E6DDD0] shadow-[0_12px_36px_rgba(44,37,32,0.14)] p-1.5 space-y-0.5"
+                >
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={autoPlayVoice}
+                    data-testid="chat-autoplay-voice-toggle"
+                    onClick={() => setAutoPlayVoice((v) => !v)}
+                    className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${FOCUS_RING} ${
+                      autoPlayVoice
+                        ? 'bg-[#FDF4EE] hover:bg-[#FAE9DF]'
+                        : 'hover:bg-[#FAF5EC]'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Volume2
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          autoPlayVoice ? 'text-[#C86D4E]' : 'text-[#8C7F74]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#2C2520]">语音连播</div>
+                        <div className="text-[11px] text-[#8C7F74] leading-snug">
+                          {autoPlayVoice
+                            ? '已开启 · 语音就绪后自动依次播报'
+                            : '已关闭 · 连续回复时自动播报语音'}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                        autoPlayVoice
+                          ? 'bg-[#C86D4E] border-[#B95F40]'
+                          : 'bg-[#EDE6DC] border-[#DDD2C4]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-2xs transition-transform ${
+                          autoPlayVoice ? 'translate-x-[18px]' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={defaultExpandThought}
+                    data-testid="chat-thought-default-toggle"
+                    onClick={() => setDefaultExpandThought((v) => !v)}
+                    className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${FOCUS_RING} ${
+                      defaultExpandThought
+                        ? 'bg-[#FDF4EE] hover:bg-[#FAE9DF]'
+                        : 'hover:bg-[#FAF5EC]'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Sparkles
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          defaultExpandThought ? 'text-[#C86D4E]' : 'text-[#8C7F74]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#2C2520]">内心戏默认展开</div>
+                        <div className="text-[11px] text-[#8C7F74] leading-snug">
+                          {defaultExpandThought
+                            ? '已开启 · 默认展开每条内心独白'
+                            : '已折叠 · 可在每条消息按需点开'}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                        defaultExpandThought
+                          ? 'bg-[#C86D4E] border-[#B95F40]'
+                          : 'bg-[#EDE6DC] border-[#DDD2C4]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-2xs transition-transform ${
+                          defaultExpandThought ? 'translate-x-[18px]' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </span>
+                  </button>
+
+                  <div role="separator" className="my-1 border-t border-[#EFE8DC]" />
+
+                  {mode === 'phone' && !isGroup && dmChar && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="chat-more-dm-outfit"
+                      onClick={() => {
+                        setHeaderMoreOpen(false);
+                        handleOpenOutfitPopover(dmChar.id);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left hover:bg-[#FAF5EC] transition-colors cursor-pointer ${FOCUS_RING}`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <Shirt
+                          className="w-4 h-4 shrink-0 mt-0.5 text-[#C86D4E]"
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-[#2C2520]">
+                            <span>查看今日穿搭</span>
+                            {dmOutfitLocked && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 leading-none rounded-full bg-[#EEF2F7] border border-[#D3DFEC] text-[10px] font-medium text-[#3F5872]">
+                                <Lock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                <span>已锁定</span>
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[#8C7F74] truncate">{dmOutfitLabel}</div>
+                        </div>
+                      </div>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="chat-prompt-inspector-btn"
+                    onClick={() => {
+                      setHeaderMoreOpen(false);
+                      navigate('/prompt');
+                    }}
+                    className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left hover:bg-[#FAF5EC] transition-colors cursor-pointer ${FOCUS_RING}`}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Eye className="w-4 h-4 shrink-0 mt-0.5 text-[#8C7F74]" aria-hidden="true" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#2C2520]">提示词透视</div>
+                        <div className="text-[11px] text-[#8C7F74] leading-snug">
+                          查看最近一次对话的上下文构成
+                        </div>
+                      </div>
+                    </div>
+                    <ArrowUpRight className="w-3.5 h-3.5 text-[#A3978C] shrink-0" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* Prominent Presence Avatar Capsules for In-Person Rooms & Phone Group */}
+        {/* Unified Single-Row Presence & Today's Outfit Strip for In-Person Rooms & Phone Group */}
         {(mode === 'in_person' || isGroup) && (
           <div
             data-testid="chat-header-presence"
-            className="mt-2 flex flex-wrap items-center gap-1.5 sm:pl-10"
+            className="mt-1.5 flex flex-nowrap items-center gap-1.5 overflow-x-auto no-scrollbar py-1 -my-0.5 px-0.5 -mx-0.5 sm:pl-10 min-w-0"
           >
             {presentChars.length > 0 ? (
               presentChars.map((ch) => {
                 const sleepMeta = getSleepBadgeMeta(ch.sleep_state);
+                const outfit = getEffectiveOutfit(ch);
+                const outfitLabel = formatOutfitShortLabel(
+                  outfit,
+                  ch.default_routine?.default_outfit,
+                );
+                const isLocked = Boolean(outfit?.locked_by_user);
                 const incomingWalk =
                   mode === 'in_person' && ch.room_id !== roomId
                     ? incomingTransitByCharId.get(ch.id)
@@ -5343,45 +5615,64 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                     type="button"
                     data-testid={`chat-header-char-pill-${ch.id}`}
                     data-outfit-popover-trigger="true"
+                    aria-expanded={isSelected}
+                    aria-haspopup="dialog"
                     onClick={() => handleToggleOutfitPopover(ch.id)}
-                    title={`${ch.name}（${sleepMeta.label}）· ${activityHint}${moodText ? ` · ${moodText}` : ''} — 点击查看今日穿搭`}
-                    className={`inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full border text-xs transition-colors max-w-full cursor-pointer ${FOCUS_RING} ${
+                    title={`${ch.name}（${sleepMeta.label}）· ${activityHint}${moodText ? ` · ${moodText}` : ''} · 今日穿搭：${outfitLabel}${isLocked ? '（已锁定）' : ''} — 点击查看/换装`}
+                    className={`shrink-0 inline-flex items-center gap-1.5 pl-1 pr-2 py-0.5 rounded-full border text-xs transition-colors cursor-pointer ${FOCUS_RING} ${
                       isSelected
-                        ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#2C2520]'
+                        ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#2C2520] ring-1 ring-[#C86D4E]/20'
                         : 'bg-[#FAF7F2] hover:bg-[#F5EFE6] border-[#E6DCD0] text-[#2C2520]'
                     }`}
                   >
                     <StorybookAvatar char={ch} size={22} moodWhisper={ch.mood_whisper} />
-                    <span className="font-semibold text-xs shrink-0">{ch.name}</span>
+                    <span className="font-semibold text-xs shrink-0 whitespace-nowrap">
+                      {ch.name}
+                    </span>
                     <span
                       className={`w-2 h-2 rounded-full shrink-0 ${sleepMeta.dotCls}`}
                       aria-label={sleepMeta.label}
                     />
-                    <span className="text-[11px] text-[#6E6259] truncate max-w-[115px] sm:max-w-[180px] tabular-nums">
+                    <span className="text-[11px] text-[#6E6259] truncate max-w-[96px] sm:max-w-[150px] tabular-nums">
                       {activityHint}
                     </span>
                     {moodText && (
                       <span
                         data-testid="chat-header-mood-whisper"
-                        className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#FDF3EC] border border-[#F0D9C8] text-[10px] text-[#9E5238] truncate max-w-[96px] sm:max-w-[150px]"
+                        className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#FDF3EC] border border-[#F0D9C8] text-[10px] text-[#9E5238] truncate max-w-[84px] sm:max-w-[130px] shrink-0"
                       >
                         {moodText}
                       </span>
                     )}
+                    <span
+                      className={`inline-flex items-center gap-0.5 pl-1.5 ml-0.5 border-l shrink-0 ${
+                        isSelected
+                          ? 'border-[#E6B8A3] text-[#B35B3D]'
+                          : 'border-[#E6DCD0] text-[#B35B3D]/85'
+                      }`}
+                    >
+                      <Shirt className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      {isLocked && (
+                        <Lock
+                          className="w-2.5 h-2.5 shrink-0 text-[#3F5872]"
+                          aria-label="已锁定今日穿搭"
+                        />
+                      )}
+                    </span>
                   </button>
                 );
               })
             ) : incomingTransits.length > 0 ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FDF6EF] border border-[#F1DDD0] text-[11px] text-[#8E4B2E] max-w-full">
+              <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FDF6EF] border border-[#F1DDD0] text-[11px] text-[#8E4B2E] max-w-full">
                 <Footprints className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
                 <span className="truncate">
                   {incomingTransits.map((t) => t.character_name || '她').join('、')} 正在走过来…
                 </span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] text-[#8C7F74]">
+              <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] text-[#8C7F74]">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#C2B5A7]" />
-                <span>当面聊 · 房间里目前只有你</span>
+                <span>{isGroup ? '群聊 · 暂无成员' : '当面聊 · 房间里目前只有你'}</span>
               </span>
             )}
           </div>
@@ -5499,108 +5790,6 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           </search>
         )}
       </header>
-
-      {/* 5A Lightweight Collapsible Present Characters & Today's Outfit Bar */}
-      {presentChars.length > 0 && (
-        <div className="shrink-0 relative z-20">
-          <div
-            data-testid="chat-outfit-bar"
-            className="bg-[#FFFDFA]/95 border-b border-[#EFE8DC] px-3 sm:px-5 py-1.5"
-          >
-            {outfitBarExpanded ? (
-              <div className="flex items-center justify-between gap-2 min-w-0">
-                <div className="flex items-center gap-2 overflow-x-auto min-w-0 flex-1 py-0.5">
-                  {presentChars.map((ch) => {
-                    const outfit = getEffectiveOutfit(ch);
-                    const outfitLabel = formatOutfitShortLabel(
-                      outfit,
-                      ch.default_routine?.default_outfit,
-                    );
-                    const isLocked = Boolean(outfit?.locked_by_user);
-                    const isOpen = activePopoverCharId === ch.id;
-                    const shortAction = ch.activity_text?.trim() || '';
-
-                    return (
-                      <div
-                        key={ch.id}
-                        className="inline-flex items-center gap-1.5 shrink-0 max-w-full"
-                      >
-                        <StorybookAvatar char={ch} size={20} moodWhisper={ch.mood_whisper} />
-                        <span className="text-[11px] font-semibold text-[#433A33] shrink-0">
-                          {ch.name}
-                        </span>
-                        {shortAction && (
-                          <span className="hidden md:inline text-[11px] text-[#9C8F84] truncate max-w-[105px]">
-                            {shortAction}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          data-testid={`chat-outfit-pill-${ch.id}`}
-                          data-outfit-popover-trigger="true"
-                          aria-expanded={isOpen}
-                          aria-haspopup="dialog"
-                          onClick={() => handleToggleOutfitPopover(ch.id)}
-                          title={`${ch.name}今日穿搭：${outfit?.name || outfit?.description || outfitLabel}`}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors cursor-pointer max-w-[180px] sm:max-w-[230px] ${FOCUS_RING} ${
-                            isOpen
-                              ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#A44E32] ring-1 ring-[#C86D4E]/20'
-                              : 'bg-[#FDF5EF] hover:bg-[#FAE9DE] border-[#F0D9CC] text-[#9E4F34]'
-                          }`}
-                        >
-                          <Shirt className="w-3 h-3 shrink-0" />
-                          <span className="truncate">{outfitLabel}</span>
-                          {isLocked && (
-                            <Lock
-                              className="w-3 h-3 shrink-0 text-[#3F5872]"
-                              aria-label="已锁定今日穿搭"
-                            />
-                          )}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <button
-                  type="button"
-                  data-testid="chat-outfit-bar-toggle"
-                  aria-expanded={true}
-                  onClick={() => {
-                    setOutfitBarExpanded(false);
-                    setActivePopoverCharId(null);
-                  }}
-                  title="收起在场人物与穿搭条"
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[#8C7F74] hover:text-[#2C2520] hover:bg-[#F5EFE6] shrink-0 transition-colors cursor-pointer ${FOCUS_RING}`}
-                >
-                  <span className="hidden sm:inline">收起</span>
-                  <ChevronUp className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ) : (
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-[11px] text-[#8C7F74] min-w-0">
-                  <Shirt className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" />
-                  <span className="truncate">
-                    在场人物与今日穿搭（{presentChars.map((c) => c.name).join('、')}）
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  data-testid="chat-outfit-bar-toggle"
-                  aria-expanded={false}
-                  onClick={() => setOutfitBarExpanded(true)}
-                  title="展开在场人物与穿搭条"
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium text-[#6E6259] hover:text-[#B35B3D] hover:bg-[#F5EFE6] shrink-0 transition-colors cursor-pointer ${FOCUS_RING}`}
-                >
-                  <span>展开穿搭</span>
-                  <ChevronDown className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
 
       {/* 3A Auto-Gift Added Undo Micro-Banner */}
       {giftUndoBanners.length > 0 && (

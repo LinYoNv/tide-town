@@ -1,9 +1,48 @@
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  AlertTriangle, Check, ChevronDown, ChevronUp, Copy, CornerUpLeft, Eye, Loader2, Palette, RotateCcw, Sparkles, Star, Undo2,
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  CornerUpLeft,
+  Loader2,
+  Palette,
+  Sparkles,
+  Star,
 } from 'lucide-react';
 import { AudioBubble } from '../AudioBubble';
+import {
+  MessageContextMenu,
+  type MessageContextMenuCloseReason,
+} from './MessageContextMenu';
 import { buildApiUrl } from '../../lib/api';
+import {
+  LONG_PRESS_DELAY_MS,
+  MENU_ESTIMATED_WIDTH_PX,
+  POST_LONG_PRESS_CLICK_GUARD_MS,
+  POST_LONG_PRESS_CONTEXTMENU_GUARD_MS,
+  buildMessageMenuGroups,
+  canOpenMessageMenu,
+  isContextMenuKeyboardShortcut,
+  isLongPressExcludedTarget,
+  shouldBypassCustomContextMenu,
+  shouldCancelLongPress,
+  type ContextMenuPoint,
+  type MessageMenuActionId,
+  type MessageMenuTrigger,
+} from '../../lib/chatMessageMenu';
 import type { TtsSynthesizeResponse } from '../../lib/m4Api';
 import type { ChatAttachment, MessageReplyTo, TimelineMessage } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
@@ -52,10 +91,11 @@ const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D4E]';
 const FOCUS_RING_INSET =
   'focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#C86D4E]';
-const ACTION_BTN = `inline-flex items-center gap-1 min-h-[28px] px-1.5 py-0.5 text-[11px] text-[#8E8176] hover:text-[#C86D4E] hover:bg-[#F4EFE6]/80 disabled:opacity-40 transition-colors cursor-pointer rounded-md ${FOCUS_RING}`;
-const GEN_MODE_BTN = `inline-flex items-center min-h-[28px] px-2 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${FOCUS_RING_INSET}`;
+const GEN_MODE_BTN = `inline-flex items-center min-h-[30px] px-2 py-0.5 text-[10.5px] font-medium whitespace-nowrap transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${FOCUS_RING_INSET}`;
 const HIGHLIGHT_CLS =
   'ring-2 ring-[#C86D4E]/75 ring-offset-2 ring-offset-[#FAF7F2] bg-[#FCEEE8]/60 rounded-2xl px-1.5 py-1 -mx-1.5 -my-1 motion-safe:animate-[pulse_0.8s_ease-in-out_2]';
+const MENU_OPEN_RING_CLS = 'ring-2 ring-[#C86D4E]/45 ring-offset-2 ring-offset-[#FAF7F2]';
+const TOUCH_CALLOUT_NONE_STYLE: CSSProperties = { WebkitTouchCallout: 'none' };
 
 const GEN_MODE_OPTIONS = [
   { mode: 'selfie' as const, label: '自拍', testId: 'msg-gen-selfie', title: '指定生成角色自拍', aria: '生成自拍' },
@@ -147,6 +187,27 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+function triggerHapticFeedback(): void {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(12);
+    }
+  } catch {
+    // Ignore environments where vibration is blocked or unsupported
+  }
+}
+
+function clearAccidentalTouchSelection(): void {
+  try {
+    const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
+    if (sel && sel.rangeCount > 0) {
+      sel.removeAllRanges();
+    }
+  } catch {
+    // Ignore environments where selection clearing is restricted
+  }
+}
+
 function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
   const {
     msg, senderName, isThoughtOpen, onToggleThought, generatingMode, isHighlighted,
@@ -156,18 +217,57 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     onRecall, onJumpToMessage, curatedBadgesNode,
   } = props;
 
+  const thoughtPanelId = useId();
   const [copied, setCopied] = useState(false);
   const [showVoiceTranscript, setShowVoiceTranscript] = useState(true);
   const [showMixedVoiceTranscript, setShowMixedVoiceTranscript] = useState(false);
+  const [menuState, setMenuState] = useState<{
+    anchor: ContextMenuPoint;
+    trigger: MessageMenuTrigger;
+  } | null>(null);
+  const [isLongPressing, setIsLongPressing] = useState(false);
+
   const copyTimerRef = useRef<number | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressCleanupRef = useRef<(() => void) | null>(null);
+  const lastLongPressTriggeredAtRef = useRef<number>(0);
+  const suppressNextClickUntilRef = useRef<number>(0);
+  const lastPointerTypeRef = useRef<string>('mouse');
+  const returnFocusElRef = useRef<HTMLElement | null>(null);
+
+  const canOpenMenu = canOpenMessageMenu({
+    messageId: msg.id,
+    senderType: msg.sender_type,
+    isStreaming: msg._streaming,
+  });
+
+  const clearLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    if (longPressCleanupRef.current) {
+      longPressCleanupRef.current();
+      longPressCleanupRef.current = null;
+    }
+    setIsLongPressing(false);
+  }, []);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
+      clearLongPress();
     };
-  }, []);
+  }, [clearLongPress]);
+
+  useEffect(() => {
+    if (!canOpenMenu) {
+      clearLongPress();
+      setMenuState(null);
+    }
+  }, [canOpenMenu, clearLongPress]);
 
   const handleRowRef = useCallback(
     (el: HTMLDivElement | null) => {
@@ -213,6 +313,186 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     }
   }, [msg.content]);
 
+  const openMenu = useCallback(
+    (anchor: ContextMenuPoint, trigger: MessageMenuTrigger, returnFocusEl: HTMLElement | null) => {
+      if (!canOpenMenu) return;
+      returnFocusElRef.current = returnFocusEl;
+      setMenuState({ anchor, trigger });
+    },
+    [canOpenMenu],
+  );
+
+  const handleCloseMenu = useCallback((reason: MessageContextMenuCloseReason) => {
+    setMenuState(null);
+    if (reason === 'escape' && returnFocusElRef.current?.isConnected) {
+      returnFocusElRef.current.focus({ preventScroll: true });
+    }
+  }, []);
+
+  const handleMenuSelect = useCallback(
+    (action: MessageMenuActionId) => {
+      switch (action) {
+        case 'reply':
+          onReply(msg);
+          break;
+        case 'copy':
+          void handleCopy();
+          break;
+        case 'bookmark':
+          onToggleBookmark?.(msg);
+          break;
+        case 'regenerate':
+          onRegenerate(msg);
+          break;
+        case 'inspect_prompt':
+          onInspectPrompt(msg.trace_id);
+          break;
+        case 'recall':
+          onRecall(msg);
+          break;
+      }
+    },
+    [handleCopy, msg, onInspectPrompt, onRecall, onRegenerate, onReply, onToggleBookmark],
+  );
+
+  const handleBubbleContextMenu = useCallback(
+    (evt: ReactMouseEvent<HTMLElement>) => {
+      if (!canOpenMenu) return;
+      if (shouldBypassCustomContextMenu(evt)) return;
+      evt.preventDefault();
+      evt.stopPropagation();
+      clearLongPress();
+      if (Date.now() - lastLongPressTriggeredAtRef.current < POST_LONG_PRESS_CONTEXTMENU_GUARD_MS) {
+        return;
+      }
+      const trigger: MessageMenuTrigger = lastPointerTypeRef.current === 'touch' ? 'touch' : 'mouse';
+      openMenu({ x: evt.clientX, y: evt.clientY }, trigger, evt.currentTarget);
+    },
+    [canOpenMenu, clearLongPress, openMenu],
+  );
+
+  const handleBubblePointerDown = useCallback(
+    (evt: ReactPointerEvent<HTMLElement>) => {
+      lastPointerTypeRef.current = evt.pointerType || 'mouse';
+      if (!canOpenMenu) return;
+      if (evt.pointerType !== 'touch' && evt.pointerType !== 'pen') return;
+      if (!evt.isPrimary) {
+        clearLongPress();
+        return;
+      }
+
+      const targetEl = evt.target instanceof HTMLElement ? evt.target : null;
+      const hasExcludedAncestor = Boolean(
+        targetEl?.closest('input, textarea, select, [data-no-long-press="true"]'),
+      );
+      if (isLongPressExcludedTarget(targetEl?.tagName, hasExcludedAncestor)) {
+        return;
+      }
+
+      clearLongPress();
+      const pointerId = evt.pointerId;
+      const origin: ContextMenuPoint = { x: evt.clientX, y: evt.clientY };
+      const bubbleEl = evt.currentTarget;
+      setIsLongPressing(true);
+
+      const handleWinMove = (moveEvt: PointerEvent) => {
+        if (moveEvt.pointerId !== pointerId) return;
+        if (shouldCancelLongPress(origin, { x: moveEvt.clientX, y: moveEvt.clientY })) {
+          clearLongPress();
+        }
+      };
+
+      const handleWinEnd = (endEvt: PointerEvent) => {
+        if (endEvt.pointerId !== pointerId) return;
+        clearLongPress();
+      };
+
+      const handleWinScroll = () => {
+        clearLongPress();
+      };
+
+      window.addEventListener('pointermove', handleWinMove, { capture: true, passive: true });
+      window.addEventListener('pointerup', handleWinEnd, { capture: true, passive: true });
+      window.addEventListener('pointercancel', handleWinEnd, { capture: true, passive: true });
+      window.addEventListener('scroll', handleWinScroll, { capture: true, passive: true });
+
+      longPressCleanupRef.current = () => {
+        window.removeEventListener('pointermove', handleWinMove, true);
+        window.removeEventListener('pointerup', handleWinEnd, true);
+        window.removeEventListener('pointercancel', handleWinEnd, true);
+        window.removeEventListener('scroll', handleWinScroll, true);
+      };
+
+      longPressTimerRef.current = window.setTimeout(() => {
+        clearLongPress();
+        const now = Date.now();
+        lastLongPressTriggeredAtRef.current = now;
+        suppressNextClickUntilRef.current = now + POST_LONG_PRESS_CLICK_GUARD_MS;
+        clearAccidentalTouchSelection();
+        triggerHapticFeedback();
+        openMenu(origin, 'touch', bubbleEl);
+      }, LONG_PRESS_DELAY_MS);
+    },
+    [canOpenMenu, clearLongPress, openMenu],
+  );
+
+  const handleBubbleClickCapture = useCallback((evt: ReactMouseEvent<HTMLElement>) => {
+    if (Date.now() < suppressNextClickUntilRef.current) {
+      suppressNextClickUntilRef.current = 0;
+      evt.preventDefault();
+      evt.stopPropagation();
+    }
+  }, []);
+
+  const isUser = msg.sender_type === 'user';
+
+  const handleBubbleKeyDown = useCallback(
+    (evt: ReactKeyboardEvent<HTMLElement>) => {
+      if (!canOpenMenu) return;
+      if (!isContextMenuKeyboardShortcut(evt)) return;
+      evt.preventDefault();
+      evt.stopPropagation();
+      const rect = evt.currentTarget.getBoundingClientRect();
+      const anchorX = isUser ? Math.max(rect.left, rect.right - MENU_ESTIMATED_WIDTH_PX) : rect.left;
+      const anchorY = rect.bottom + 6;
+      const focusTarget =
+        document.activeElement instanceof HTMLElement ? document.activeElement : evt.currentTarget;
+      openMenu({ x: anchorX, y: anchorY }, 'keyboard', focusTarget);
+    },
+    [canOpenMenu, isUser, openMenu],
+  );
+
+  const bookmarked = isBookmarked ?? Boolean(msg.bookmarked);
+
+  const menuGroups = useMemo(
+    () =>
+      menuState
+        ? buildMessageMenuGroups({
+            messageId: msg.id,
+            senderType: msg.sender_type,
+            isStreaming: msg._streaming,
+            copied,
+            bookmarked,
+            bookmarkBusy,
+            canBookmark: Boolean(onToggleBookmark),
+            sending,
+            busyMsgId,
+          })
+        : [],
+    [
+      menuState,
+      msg.id,
+      msg.sender_type,
+      msg._streaming,
+      copied,
+      bookmarked,
+      bookmarkBusy,
+      onToggleBookmark,
+      sending,
+      busyMsgId,
+    ],
+  );
+
   const highlightCls = isHighlighted ? HIGHLIGHT_CLS : '';
 
   if (msg.sender_type === 'system_event') {
@@ -235,7 +515,6 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     );
   }
 
-  const isUser = msg.sender_type === 'user';
   const isPersistedCharacterMsg = !isUser && !msg._streaming && msg.id > 0;
   const isVoiceOnly = isPersistedCharacterMsg && msg.metadata?.voice_only === true;
   const rawVoiceText =
@@ -253,7 +532,6 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     (typeof msg.metadata?.voice_target_sec === 'number' && Number.isFinite(msg.metadata.voice_target_sec)
       ? msg.metadata.voice_target_sec
       : null);
-  const bookmarked = isBookmarked ?? Boolean(msg.bookmarked);
   const msgAttachments = msg.attachments ?? [];
   const inlineAttachments = msgAttachments.filter((att) => isUser || !isGeneratedChatAttachment(att));
   const generatedAttachments = !isUser ? msgAttachments.filter(isGeneratedChatAttachment) : [];
@@ -275,6 +553,50 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
   const isTranscriptForcedOpen = Boolean(msg.audio_error && !msg.audio_asset_id);
   const isVoiceTranscriptExpanded = showVoiceTranscript || isTranscriptForcedOpen;
   const isMixedTranscriptExpanded = showMixedVoiceTranscript || isTranscriptForcedOpen;
+  const hasPrimaryBubble = isVoiceOnly || hasBubbleBodyContent;
+
+  const menuPreviewText =
+    msg.content?.trim() ||
+    voiceOnlyTranscript ||
+    (msgAttachments.length > 0 ? '[图片]' : undefined);
+
+  const interactiveSurfaceCls = canOpenMenu
+    ? `[@media(pointer:coarse)]:select-none motion-safe:transition-transform motion-safe:duration-150 ${FOCUS_RING} ${
+        menuState ? MENU_OPEN_RING_CLS : ''
+      } ${isLongPressing ? 'motion-safe:scale-[0.985]' : ''}`
+    : '';
+
+  const primaryBubbleMenuProps = canOpenMenu
+    ? {
+        tabIndex: 0,
+        'aria-haspopup': 'menu' as const,
+        'aria-expanded': Boolean(menuState),
+        'data-menu-open': menuState ? 'true' : 'false',
+        style: TOUCH_CALLOUT_NONE_STYLE,
+        onContextMenu: handleBubbleContextMenu,
+        onPointerDown: handleBubblePointerDown,
+        onClickCapture: handleBubbleClickCapture,
+        onKeyDown: handleBubbleKeyDown,
+      }
+    : {};
+
+  const secondaryMediaMenuProps = canOpenMenu
+    ? {
+        ...(hasPrimaryBubble
+          ? {}
+          : {
+              tabIndex: 0,
+              'aria-haspopup': 'menu' as const,
+              'aria-expanded': Boolean(menuState),
+              'data-menu-open': menuState ? 'true' : 'false',
+            }),
+        style: TOUCH_CALLOUT_NONE_STYLE,
+        onContextMenu: handleBubbleContextMenu,
+        onPointerDown: handleBubblePointerDown,
+        onClickCapture: handleBubbleClickCapture,
+        onKeyDown: handleBubbleKeyDown,
+      }
+    : {};
 
   const quoteNode = replyTo
     ? replyTo.recalled ? (
@@ -361,10 +683,25 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
       data-highlighted={isHighlighted ? 'true' : 'false'}
       className={`tide-cv-item flex flex-col min-w-0 transition-all duration-300 ${isUser ? 'items-end' : 'items-start'} ${highlightCls}`}
     >
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-1 px-1 text-[11px] text-[#9C8F84]">
+      {/* Compact sender metadata header with inline thought chip */}
+      <div
+        className={`flex flex-wrap items-center gap-x-2 gap-y-1 mb-1 px-1 text-[11px] text-[#9C8F84] ${
+          isUser ? 'justify-end' : 'justify-start'
+        }`}
+      >
         <span className="font-medium text-[#6E6259]">{senderName}</span>
-        {msg.created_at && <span>{formatTime(msg.created_at)}</span>}
+        {msg.created_at && <span className="tabular-nums">{formatTime(msg.created_at)}</span>}
         {msg._streaming && <Loader2 aria-label="正在输入" className="w-3 h-3 motion-safe:animate-spin text-[#C86D4E]" />}
+        {bookmarked && canOpenMenu && (
+          <span
+            data-testid="msg-bookmarked-indicator"
+            title="已收藏为金句"
+            aria-label="已收藏为金句"
+            className="inline-flex items-center text-[#C86D4E]"
+          >
+            <Star className="w-3 h-3 fill-[#C86D4E]" aria-hidden="true" />
+          </span>
+        )}
         {msg.is_proactive && (
           <span
             data-testid="msg-proactive-badge"
@@ -373,30 +710,39 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
             主动发来
           </span>
         )}
-      </div>
-
-      {/* Thought accordion for assistant messages */}
-      {!isUser && msg.thought_content && (
-        <div className="max-w-[88%] sm:max-w-[78%] mb-1.5">
+        {!isUser && msg.thought_content && (
           <button
             type="button"
             data-testid="msg-thought-toggle"
             aria-expanded={isThoughtOpen}
+            aria-controls={thoughtPanelId}
             onClick={() => onToggleThought(msg.id)}
-            className={`inline-flex items-center gap-1.5 min-h-[28px] px-3 py-1 rounded-xl bg-[#F4EFE6] hover:bg-[#ECE4D8] border border-[#E5DBC9] text-[11px] text-[#7A6B5D] transition-colors cursor-pointer ${FOCUS_RING}`}
+            className={`inline-flex items-center gap-1 min-h-[22px] px-2 py-0.5 rounded-full border text-[10.5px] font-medium leading-tight transition-colors cursor-pointer ${FOCUS_RING} ${
+              isThoughtOpen
+                ? 'bg-[#FCEEE8]/85 border-[#EBCBBF] text-[#B35B3D]'
+                : 'bg-[#F5EFE6]/85 hover:bg-[#EFE6D8] border-[#E7DDD0] text-[#7F7063] hover:text-[#5F5247]'
+            }`}
           >
-            <Sparkles className="w-3 h-3 text-[#C86D4E]" aria-hidden="true" />
+            <Sparkles className="w-2.5 h-2.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
             <span>内心戏</span>
-            {isThoughtOpen ? <ChevronUp className="w-3 h-3" aria-hidden="true" /> : <ChevronDown className="w-3 h-3" aria-hidden="true" />}
+            <ChevronDown
+              className={`w-2.5 h-2.5 shrink-0 motion-safe:transition-transform motion-safe:duration-150 ${
+                isThoughtOpen ? 'rotate-180' : ''
+              }`}
+              aria-hidden="true"
+            />
           </button>
-          {isThoughtOpen && (
-            <div
-              data-testid="msg-thought-content"
-              className="mt-1.5 px-3.5 py-2.5 rounded-2xl bg-[#F6F1E9] border border-[#E8DFD1] text-xs text-[#6E6259] leading-relaxed whitespace-pre-wrap break-words italic"
-            >
-              {msg.thought_content}
-            </div>
-          )}
+        )}
+      </div>
+
+      {/* Expanded thought whisper note for assistant messages */}
+      {!isUser && msg.thought_content && isThoughtOpen && (
+        <div
+          id={thoughtPanelId}
+          data-testid="msg-thought-content"
+          className="max-w-[88%] sm:max-w-[78%] mb-1.5 px-3 py-2 rounded-xl rounded-tl-sm bg-[#F8F3EB]/95 border border-[#EAE0D2] border-l-2 border-l-[#D9A794] text-xs text-[#6E6259] leading-relaxed whitespace-pre-wrap break-words italic"
+        >
+          {msg.thought_content}
         </div>
       )}
 
@@ -404,7 +750,8 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
       {isVoiceOnly ? (
         <div
           data-testid="chat-msg-voice-only"
-          className="max-w-[88%] sm:max-w-[78%] min-w-0 rounded-2xl rounded-tl-sm bg-white border border-[#E8E0D5] px-2.5 py-2 sm:px-3.5 sm:py-2.5 text-sm leading-relaxed break-words shadow-[0_1px_6px_rgba(44,37,32,0.04)]"
+          {...primaryBubbleMenuProps}
+          className={`max-w-[88%] sm:max-w-[78%] min-w-0 rounded-2xl rounded-tl-sm bg-white border border-[#E8E0D5] px-2.5 py-2 sm:px-3.5 sm:py-2.5 text-sm leading-relaxed break-words shadow-[0_1px_6px_rgba(44,37,32,0.04)] ${interactiveSurfaceCls}`}
         >
           {quoteNode}
           {inlineAttachmentsNode}
@@ -443,9 +790,11 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
         </div>
       ) : hasBubbleBodyContent ? (
         <div
+          data-testid="chat-msg-bubble"
+          {...primaryBubbleMenuProps}
           className={`max-w-[88%] sm:max-w-[78%] rounded-2xl px-4 py-3 text-sm leading-relaxed break-words shadow-[0_1px_6px_rgba(44,37,32,0.04)] ${
             isUser ? 'bg-[#C86D4E] text-white rounded-tr-sm' : 'bg-white border border-[#E8E0D5] text-[#2C2520] rounded-tl-sm'
-          }`}
+          } ${interactiveSurfaceCls}`}
         >
           {quoteNode}
           {inlineAttachmentsNode}
@@ -464,7 +813,12 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
 
       {/* Generated character images (selfie / scene) & live loading placeholder */}
       {!isUser && (generatedAttachments.length > 0 || activeGeneratingMode) && (
-        <div className="mt-2 flex flex-wrap items-start gap-2 max-w-[88%] sm:max-w-[78%]">
+        <div
+          {...secondaryMediaMenuProps}
+          className={`mt-2 flex flex-wrap items-start gap-2 max-w-[88%] sm:max-w-[78%] rounded-2xl ${
+            !hasPrimaryBubble ? interactiveSurfaceCls : ''
+          }`}
+        >
           {generatedAttachments.map((att) => {
             const imgSrc = buildApiUrl(att.url || `/api/chat/uploads/${att.id}`);
             const modeMeta = getGeneratedImageModeMeta(att.mode);
@@ -554,19 +908,62 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
         </div>
       )}
 
-      {/* Voice playback bar for persisted character messages (omitted here for voice_only since AudioBubble leads the bubble) */}
-      {isPersistedCharacterMsg && !isVoiceOnly && (
-        <div className="mt-1.5 max-w-[88%] sm:max-w-[78%] min-w-0">
-          {audioBubbleNode}
-          {mixedVoiceTranscript && (
-            <div className="mt-1 max-w-full min-w-0">
+      {/* Direct media strip for persisted character messages: AudioBubble + image generation controls */}
+      {isPersistedCharacterMsg && (
+        <div className="mt-1.5 flex flex-col items-start gap-1.5 max-w-[88%] sm:max-w-[78%] min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 max-w-full min-w-0">
+            {!isVoiceOnly && <div className="min-w-0 max-w-full">{audioBubbleNode}</div>}
+
+            <div
+              role="group"
+              aria-label="为本条回复生成图片"
+              className="inline-flex items-center shrink-0 rounded-full border border-[#E7DAC9] bg-[#FFFDFA] shadow-[0_1px_2px_rgba(44,37,32,0.03)] overflow-hidden divide-x divide-[#EAE0D3]"
+            >
+              <button
+                type="button"
+                data-testid={`chat-msg-gen-image-${msg.id}`}
+                disabled={isImageGenDisabled}
+                onClick={() => onGenerateImage(msg, 'auto')}
+                title={generatingMeta?.loadingText ?? '智能识别频道与正文内容，自动生成自拍或场景画'}
+                className={`inline-flex items-center gap-1 min-h-[30px] px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-[#726052] hover:bg-[#FCEEE8] hover:text-[#B35B3D] disabled:opacity-55 disabled:cursor-not-allowed transition-colors cursor-pointer ${FOCUS_RING_INSET}`}
+              >
+                {activeGeneratingMode ? (
+                  <Loader2 className="w-3 h-3 motion-safe:animate-spin text-[#C86D4E] shrink-0" aria-hidden="true" />
+                ) : (
+                  <Palette className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                )}
+                <span>{activeGeneratingMode ? '生成中…' : '生成图片'}</span>
+              </button>
+              {GEN_MODE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.mode}
+                  type="button"
+                  data-testid={opt.testId}
+                  disabled={isImageGenDisabled}
+                  onClick={() => onGenerateImage(msg, opt.mode)}
+                  title={opt.title}
+                  aria-label={opt.aria}
+                  className={`${GEN_MODE_BTN} ${
+                    activeGeneratingMode === opt.mode
+                      ? 'bg-[#FCEEE8] text-[#B35B3D]'
+                      : 'text-[#847263] hover:bg-[#FCEEE8] hover:text-[#B35B3D]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {!isVoiceOnly && mixedVoiceTranscript && (
+            <div className="max-w-full min-w-0">
               {!isTranscriptForcedOpen && (
                 <button
                   type="button"
                   data-testid="msg-voice-transcript-toggle"
                   aria-expanded={isMixedTranscriptExpanded}
                   onClick={() => setShowMixedVoiceTranscript((v) => !v)}
-                  className={`inline-flex items-center gap-1 min-h-[28px] px-2 py-0.5 rounded-lg text-[11px] text-[#6E6259] hover:text-[#C86D4E] hover:bg-[#F4EFE6]/80 transition-colors cursor-pointer ${FOCUS_RING}`}
+                  className={`inline-flex items-center gap-1 min-h-[26px] px-2 py-0.5 rounded-lg text-[11px] text-[#6E6259] hover:text-[#C86D4E] hover:bg-[#F4EFE6]/80 transition-colors cursor-pointer ${FOCUS_RING}`}
                 >
                   <span>{isMixedTranscriptExpanded ? '收起语音文字' : '语音文字'}</span>
                   {isMixedTranscriptExpanded ? (
@@ -592,132 +989,21 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
         </div>
       )}
 
-      {/* Lightweight Action Bar (generous >= 28px mobile touch targets) */}
-      {!msg._streaming && msg.id > 0 && (
-        <div className="flex flex-wrap items-center gap-x-1.5 sm:gap-x-2 gap-y-1 mt-1 px-0.5">
-          {isPersistedCharacterMsg && (
-            <div
-              role="group"
-              aria-label="为本条回复生成图片"
-              className="inline-flex items-center rounded-full border border-[#E7DAC9] bg-[#FAF5EC] overflow-hidden divide-x divide-[#E7DAC9]"
-            >
-              <button
-                type="button"
-                data-testid={`chat-msg-gen-image-${msg.id}`}
-                disabled={isImageGenDisabled}
-                onClick={() => onGenerateImage(msg, 'auto')}
-                title={generatingMeta?.loadingText ?? '智能识别频道与正文内容，自动生成自拍或场景画'}
-                className={`inline-flex items-center gap-1 min-h-[28px] px-2.5 py-0.5 text-[11px] font-medium text-[#7C6858] hover:bg-[#FCEEE8] hover:text-[#B35B3D] disabled:opacity-55 disabled:cursor-not-allowed transition-colors cursor-pointer ${FOCUS_RING_INSET}`}
-              >
-                {activeGeneratingMode ? (
-                  <Loader2 className="w-3 h-3 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
-                ) : (
-                  <Palette className="w-3 h-3 text-[#C86D4E]" aria-hidden="true" />
-                )}
-                <span>{activeGeneratingMode ? '生成中…' : '生成图片'}</span>
-              </button>
-              {GEN_MODE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.mode}
-                  type="button"
-                  data-testid={opt.testId}
-                  disabled={isImageGenDisabled}
-                  onClick={() => onGenerateImage(msg, opt.mode)}
-                  title={opt.title}
-                  aria-label={opt.aria}
-                  className={`${GEN_MODE_BTN} ${
-                    activeGeneratingMode === opt.mode
-                      ? 'bg-[#FCEEE8] text-[#B35B3D]'
-                      : 'text-[#8C7868] hover:bg-[#FCEEE8] hover:text-[#B35B3D]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <button type="button" data-testid="msg-reply" onClick={() => onReply(msg)} title="引用这条消息" className={ACTION_BTN}>
-            <CornerUpLeft className="w-3 h-3" aria-hidden="true" />
-            <span>引用</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="msg-copy"
-            onClick={() => void handleCopy()}
-            title="复制消息正文"
-            className={ACTION_BTN}
-          >
-            {copied ? (
-              <Check className="w-3 h-3 text-[#4C725B]" aria-hidden="true" />
-            ) : (
-              <Copy className="w-3 h-3" aria-hidden="true" />
-            )}
-            <span>{copied ? '已复制' : '复制'}</span>
-          </button>
-
-          {onToggleBookmark && (
-            <button
-              type="button"
-              data-testid="msg-bookmark"
-              aria-pressed={bookmarked}
-              aria-label={bookmarked ? '取消收藏金句' : '收藏金句'}
-              disabled={bookmarkBusy}
-              onClick={() => onToggleBookmark(msg)}
-              title={bookmarked ? '取消收藏这条金句' : '收藏为金句（写入回忆录）'}
-              className={`${ACTION_BTN} ${
-                bookmarked ? 'text-[#C86D4E] bg-[#FCEEE8]/70 hover:bg-[#FCEEE8]' : ''
-              }`}
-            >
-              <Star
-                className={`w-3 h-3 ${bookmarked ? 'fill-[#C86D4E] text-[#C86D4E]' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{bookmarked ? '已收藏' : '收藏'}</span>
-            </button>
-          )}
-
-          {!isUser && (
-            <button
-              type="button"
-              data-testid="msg-inspect-prompt"
-              onClick={() => onInspectPrompt(msg.trace_id)}
-              title="查看本条回复的完整提示词与原始抓包"
-              className={ACTION_BTN}
-            >
-              <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>提示词</span>
-            </button>
-          )}
-
-          {!isUser && (
-            <button
-              type="button"
-              data-testid="msg-regenerate"
-              disabled={sending || busyMsgId !== null}
-              onClick={() => onRegenerate(msg)}
-              className={ACTION_BTN}
-            >
-              <RotateCcw className="w-3 h-3" aria-hidden="true" />
-              <span>重说</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            data-testid="msg-recall"
-            disabled={sending || busyMsgId !== null}
-            onClick={() => onRecall(msg)}
-            className={`${ACTION_BTN} hover:text-[#A63530]`}
-          >
-            <Undo2 className="w-3 h-3" aria-hidden="true" />
-            <span>撤回</span>
-          </button>
-        </div>
-      )}
-
       {curatedBadgesNode}
+
+      {menuState && canOpenMenu && (
+        <MessageContextMenu
+          open
+          messageId={msg.id}
+          senderName={senderName}
+          previewText={menuPreviewText}
+          anchor={menuState.anchor}
+          trigger={menuState.trigger}
+          groups={menuGroups}
+          onSelect={handleMenuSelect}
+          onClose={handleCloseMenu}
+        />
+      )}
     </div>
   );
 }

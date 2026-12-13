@@ -10,12 +10,12 @@ import {
 } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
+  ArrowLeft,
   ArrowRight,
   Bookmark,
   ChevronRight,
   Loader2,
   MapPin,
-  MessageSquare,
   RefreshCw,
   Search,
   Smartphone,
@@ -25,7 +25,17 @@ import {
 } from 'lucide-react';
 import { StorybookAvatar } from '../components/StorybookAvatar';
 import { api } from '../lib/api';
-import type { ChatSearchResultItem, PhoneChannelSummary } from '../lib/types';
+import {
+  buildContactPreview,
+  formatContactLocation,
+  hasContactAttention,
+  normalizeUnreadCount,
+  parsePhoneTimestampMs,
+  pickLatestPhoneTimestamp,
+  resolveGroupSectionPlacement,
+  sortPhoneContacts,
+} from '../lib/phoneListHelpers';
+import type { Character, ChatSearchResultItem, PhoneChannelSummary } from '../lib/types';
 import { townWs } from '../lib/ws';
 import {
   findRoomMeta,
@@ -60,9 +70,9 @@ const CARD_FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#C86D4E]';
 
 function formatSummaryTime(iso: string | null | undefined, tz: string): string {
-  if (!iso) return '';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return '';
+  const ms = parsePhoneTimestampMs(iso);
+  if (ms === null) return '';
+  const dt = new Date(ms);
   const now = new Date();
   try {
     const dayFmt = new Intl.DateTimeFormat('en-CA', {
@@ -170,6 +180,16 @@ function renderHighlightedSnippet(text: string, query: string) {
   );
 }
 
+interface ResolvedContactRow {
+  character: Character;
+  sameRoom: boolean;
+  summary: PhoneChannelSummary | undefined;
+  proactiveHit: { preview: string; receivedAt: string } | undefined;
+  unreadCount: number;
+  lastMessageAt: string | null;
+  hasAttention: boolean;
+}
+
 export function PhoneListPage() {
   const navigate = useNavigate();
   const characters = useAppStore((s) => s.characters);
@@ -187,6 +207,8 @@ export function PhoneListPage() {
 
   const tz = systemConfig?.system_timezone || 'Asia/Shanghai';
   const searchInputId = useId();
+  const contactsHeadingId = useId();
+  const groupHeadingId = useId();
 
   const [refreshing, setRefreshing] = useState(false);
   const [summariesByRoomKey, setSummariesByRoomKey] = useState<Record<string, PhoneChannelSummary>>({});
@@ -330,15 +352,65 @@ export function PhoneListPage() {
     enabledChars.length >= 2 &&
     enabledChars.every((ch) => isSameRoomAsUser(ch, userRoomId));
 
-  const resolveChannelUnread = (roomKey: string): number => {
-    const storeUnread = unreadPhoneByRoom[roomKey] ?? 0;
-    if (phoneUnreadLoaded) return storeUnread;
-    return Math.max(summariesByRoomKey[roomKey]?.unread_count ?? 0, storeUnread);
-  };
+  const resolveChannelUnread = useCallback(
+    (roomKey: string): number => {
+      const storeUnread = normalizeUnreadCount(unreadPhoneByRoom[roomKey]);
+      if (phoneUnreadLoaded) return storeUnread;
+      return Math.max(normalizeUnreadCount(summariesByRoomKey[roomKey]?.unread_count), storeUnread);
+    },
+    [phoneUnreadLoaded, summariesByRoomKey, unreadPhoneByRoom],
+  );
+
+  const sortedContactRows = useMemo<ResolvedContactRow[]>(() => {
+    const entries = enabledChars.map((character) => {
+      const sameRoom = isSameRoomAsUser(character, userRoomId);
+      const dmRoomKey = normalizePhoneRoomKey(`phone:dm:${character.id}`);
+      const summary = summariesByRoomKey[dmRoomKey];
+      const proactiveHit = !sameRoom ? recentProactiveByChar[character.id] : undefined;
+      const unreadCount = resolveChannelUnread(dmRoomKey);
+      const lastMessageAt = pickLatestPhoneTimestamp(
+        proactiveHit?.receivedAt,
+        summary?.has_message ? summary.created_at : null,
+      );
+      const attention = hasContactAttention({
+        unreadCount,
+        hasProactiveHint: Boolean(proactiveHit),
+        sameRoom,
+      });
+
+      return {
+        item: {
+          character,
+          sameRoom,
+          summary,
+          proactiveHit,
+          unreadCount,
+          lastMessageAt,
+          hasAttention: attention,
+        },
+        unreadCount,
+        hasProactiveHint: Boolean(proactiveHit),
+        sameRoom,
+        lastMessageAt,
+      };
+    });
+
+    return sortPhoneContacts(entries).map((entry) => entry.item);
+  }, [enabledChars, recentProactiveByChar, resolveChannelUnread, summariesByRoomKey, userRoomId]);
+
+  const totalPrivateUnread = useMemo(
+    () => sortedContactRows.reduce((sum, row) => sum + row.unreadCount, 0),
+    [sortedContactRows],
+  );
 
   const groupSummary = summariesByRoomKey['phone:group'];
   const groupUnreadCount = resolveChannelUnread('phone:group');
-  const groupTimeText = formatSummaryTime(groupSummary?.created_at, tz);
+  const groupLastMessageAt = groupSummary?.has_message ? groupSummary.created_at : null;
+  const groupTimeText = formatSummaryTime(groupLastMessageAt, tz);
+  const groupPlacement = resolveGroupSectionPlacement({
+    enabledCharacterCount: enabledChars.length,
+    groupUnreadCount,
+  });
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -349,13 +421,20 @@ export function PhoneListPage() {
     }
   };
 
+  const clearSearch = useCallback(() => {
+    searchSeqRef.current += 1;
+    setSearchQuery('');
+    setSubmittedQuery('');
+    setSearchResults([]);
+    setHasSearched(false);
+    setSearching(false);
+  }, []);
+
   const runSearch = useCallback(
     async (rawQuery: string) => {
       const q = rawQuery.trim();
       if (!q) {
-        setHasSearched(false);
-        setSubmittedQuery('');
-        setSearchResults([]);
+        clearSearch();
         return;
       }
       const seq = ++searchSeqRef.current;
@@ -375,7 +454,7 @@ export function PhoneListPage() {
         }
       }
     },
-    [pushApiError],
+    [clearSearch, pushApiError],
   );
 
   const handleSearchSubmit = (e: FormEvent) => {
@@ -390,57 +469,248 @@ export function PhoneListPage() {
       void runSearch(searchQuery);
     } else if (e.key === 'Escape' && (searchQuery || hasSearched)) {
       e.preventDefault();
-      setSearchQuery('');
-      setSubmittedQuery('');
-      setSearchResults([]);
-      setHasSearched(false);
+      clearSearch();
     }
   };
 
-  const clearSearch = () => {
-    searchSeqRef.current += 1;
-    setSearchQuery('');
-    setSubmittedQuery('');
-    setSearchResults([]);
-    setHasSearched(false);
-    setSearching(false);
+  const renderGroupSection = () => {
+    if (groupPlacement === 'hidden') return null;
+
+    const showGroupGotoInPerson = Boolean(allSameRoom && userRoomId);
+    const groupSenderPrefix = groupSummary?.sender_name ? `${groupSummary.sender_name}：` : '';
+    const groupExcerpt = groupSummary?.has_message
+      ? `${groupSenderPrefix}${groupSummary.excerpt || '[图片]'}`
+      : '';
+    const memberNames = enabledChars.map((c) => c.name).join('、');
+
+    return (
+      <section
+        aria-labelledby={groupHeadingId}
+        data-testid="phone-group-section"
+        className="space-y-1.5"
+      >
+        <div className="flex items-center justify-between px-1">
+          <h2
+            id={groupHeadingId}
+            className="text-[11px] font-semibold tracking-wide text-[#8C7F74] flex items-center gap-1.5"
+          >
+            <span>群聊</span>
+            {groupPlacement === 'pinned_top' && (
+              <span className="text-[10.5px] font-medium text-[#B35B3D]">· 有未读消息</span>
+            )}
+          </h2>
+          {!allSameRoom && (
+            <span className="text-[11px] text-[#9C8F84] tabular-nums">
+              {enabledChars.length} 位居民
+            </span>
+          )}
+        </div>
+
+        <div
+          className={`bg-white border rounded-2xl overflow-hidden shadow-[0_2px_10px_rgba(44,37,32,0.04)] ${
+            groupUnreadCount > 0 ? 'border-[#E8C5B4]' : 'border-[#E8E0D5]'
+          }`}
+        >
+          <div
+            className={`flex items-center gap-2 transition-colors ${
+              allSameRoom
+                ? 'bg-[#FAF7F2]/75 hover:bg-[#F5EFE6]/70 text-[#8C7F74]'
+                : groupUnreadCount > 0
+                  ? 'bg-[#FFFCF9] hover:bg-[#FAF7F2]/80'
+                  : 'hover:bg-[#FAF7F2]/70'
+            }`}
+          >
+            <Link
+              to="/phone/group"
+              data-testid="phone-item-group"
+              aria-label={
+                allSameRoom
+                  ? `查看${worldShortName}群聊记录（大家当前同处一室）`
+                  : `进入${worldShortName}群聊`
+              }
+              className={`flex-1 min-w-0 ${
+                showGroupGotoInPerson
+                  ? 'py-3 pl-3.5 pr-1 sm:py-3.5 sm:pl-4 sm:pr-2'
+                  : 'px-3.5 py-3 sm:px-4 sm:py-3.5'
+              } flex items-center gap-3 text-left ${CARD_FOCUS_RING}`}
+            >
+              <div
+                className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 border ${
+                  allSameRoom
+                    ? 'bg-[#EFEAE2] border-[#E3DBD0] text-[#9C8F84]'
+                    : groupUnreadCount > 0
+                      ? 'bg-[#FCEEE8] border-[#F0C8B8] text-[#B35B3D]'
+                      : 'bg-[#ECF4EE] border-[#D0E3D5] text-[#456B54]'
+                }`}
+              >
+                <Users className="w-[18px] h-[18px]" aria-hidden="true" />
+              </div>
+
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                    <span
+                      className={`font-semibold text-[15px] leading-snug truncate shrink-0 max-w-[56%] ${
+                        allSameRoom ? 'text-[#5F544B]' : 'text-[#2C2520]'
+                      }`}
+                    >
+                      {worldShortName}群聊
+                    </span>
+                    {allSameRoom ? (
+                      <span
+                        data-testid="phone-group-same-room-badge"
+                        title={`就在你身边 · ${currentLoc?.room.name || '同一房间'}`}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#EFE8DC] text-[#6E5F52] text-[11px] font-medium min-w-0"
+                      >
+                        <MapPin className="w-2.5 h-2.5 text-[#5E836D] shrink-0" aria-hidden="true" />
+                        <span className="truncate">
+                          同在 · {currentLoc?.room.name || '同一房间'}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-[#7B6F65] min-w-0">
+                        <span aria-hidden="true" className="text-[#D4C9BC] shrink-0">
+                          ·
+                        </span>
+                        <span className="truncate">{memberNames}</span>
+                      </span>
+                    )}
+                  </div>
+
+                  {groupTimeText && (
+                    <time
+                      dateTime={groupLastMessageAt ?? undefined}
+                      className="text-[11px] leading-none text-[#9C8F84] tabular-nums whitespace-nowrap shrink-0"
+                    >
+                      {groupTimeText}
+                    </time>
+                  )}
+                </div>
+
+                <div className="mt-1 flex items-center justify-between gap-2 min-w-0">
+                  <p
+                    className={`text-xs leading-snug truncate min-w-0 flex-1 ${
+                      groupUnreadCount > 0
+                        ? 'text-[#3D332B] font-medium'
+                        : groupExcerpt
+                          ? 'text-[#6E6259]'
+                          : 'text-[#9C8F84]'
+                    }`}
+                  >
+                    {allSameRoom ? (
+                      groupExcerpt ? (
+                        <>
+                          <span className="text-[#8F6B54] font-medium">群聊记录</span>
+                          <span className="text-[#C7BBAE] mx-1" aria-hidden="true">
+                            ·
+                          </span>
+                          <span>{groupExcerpt}</span>
+                        </>
+                      ) : (
+                        '查看群聊记录 · 大家此刻同处一室'
+                      )
+                    ) : (
+                      groupExcerpt || '和不在身边的她们一起聊'
+                    )}
+                  </p>
+
+                  {groupUnreadCount > 0 ? (
+                    <span
+                      data-testid="phone-unread-badge-group"
+                      aria-label={`${groupUnreadCount} 条未读消息`}
+                      className="bg-[#dc2626] text-white font-semibold text-[11px] leading-none min-w-[20px] h-5 px-1.5 rounded-full inline-flex items-center justify-center shadow-xs tabular-nums shrink-0"
+                    >
+                      {formatUnreadCount(groupUnreadCount)}
+                    </span>
+                  ) : (
+                    !showGroupGotoInPerson && (
+                      <ChevronRight
+                        className="w-4 h-4 text-[#C5B9AC] shrink-0"
+                        aria-hidden="true"
+                      />
+                    )
+                  )}
+                </div>
+              </div>
+            </Link>
+
+            {showGroupGotoInPerson && userRoomId && (
+              <Link
+                to={`/room/${encodeURIComponent(userRoomId)}`}
+                data-testid="phone-group-goto-inperson"
+                className={`mr-3 sm:mr-4 shrink-0 inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium whitespace-nowrap transition-colors ${FOCUS_RING}`}
+              >
+                <span>去当面聊</span>
+                <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              </Link>
+            )}
+          </div>
+        </div>
+      </section>
+    );
   };
 
   return (
-    <div className="max-w-3xl mx-auto w-full px-4 sm:px-6 py-5 sm:py-7 space-y-5">
-      {/* Header */}
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#2C2520] flex items-center gap-2">
-            <Smartphone className="w-5 h-5 text-[#C86D4E]" aria-hidden="true" />
-            <span>手机消息</span>
+    <div className="max-w-3xl mx-auto w-full px-3.5 sm:px-6 py-3 sm:py-5 space-y-3 sm:space-y-4">
+      {/* Slim Single-Row Header */}
+      <div className="flex items-center justify-between gap-2.5">
+        <div className="min-w-0 flex-1">
+          <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-[#2C2520] flex items-center gap-2 min-w-0">
+            <Smartphone
+              className="w-[18px] h-[18px] sm:w-5 sm:h-5 text-[#C86D4E] shrink-0"
+              aria-hidden="true"
+            />
+            <span className="truncate">手机消息</span>
           </h1>
-          <p className="text-xs sm:text-sm text-[#6E6259] mt-1">
-            给不在身边的她发消息；同处一室时请直接面对面聊
+          <p className="hidden sm:block text-xs text-[#7B6F65] mt-0.5 truncate">
+            给不在身边的她发消息；同处一室可直接去当面聊
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleRefresh()}
-          disabled={refreshing}
-          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-[#E8E0D5] hover:bg-[#FAF7F2] text-xs font-medium text-[#6E6259] cursor-pointer ${FOCUS_RING}`}
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />
-          <span>刷新</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => navigate('/town')}
+            data-testid="phone-change-room-btn"
+            title={
+              currentLoc
+                ? `当前位于 ${currentLoc.place.name} · ${currentLoc.room.name}，去${worldShortName}换房间`
+                : `去${worldShortName}换房间`
+            }
+            className={`inline-flex items-center gap-1 h-9 px-2.5 rounded-xl text-xs font-medium text-[#B35B3D] hover:bg-[#FCEEE8]/80 shrink-0 whitespace-nowrap cursor-pointer transition-colors ${FOCUS_RING}`}
+          >
+            <MapPin className="w-3.5 h-3.5 text-[#5E836D] shrink-0" aria-hidden="true" />
+            <span>换房间</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleRefresh()}
+            disabled={refreshing}
+            aria-label="刷新手机消息"
+            title="刷新"
+            data-testid="phone-refresh-btn"
+            className={`inline-flex items-center justify-center gap-1.5 h-9 w-9 sm:w-auto sm:px-3 rounded-xl bg-white border border-[#E8E0D5] hover:bg-[#FAF7F2] disabled:opacity-60 text-xs font-medium text-[#6E6259] shrink-0 whitespace-nowrap cursor-pointer transition-colors ${FOCUS_RING}`}
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 shrink-0 ${refreshing ? 'motion-safe:animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span className="hidden sm:inline">刷新</span>
+          </button>
+        </div>
       </div>
 
-      {/* Global Cross-Room & Phone Chat Search */}
+      {/* Compact Single-Line Global Chat Search */}
       <search aria-label="全局聊天搜索" className="space-y-2.5">
         <form
           onSubmit={handleSearchSubmit}
-          className="bg-white border border-[#E8E0D5] rounded-2xl p-2 flex items-center gap-2 shadow-[0_2px_10px_rgba(44,37,32,0.03)]"
+          className="bg-white border border-[#E8E0D5] rounded-2xl px-2 py-1 flex items-center gap-1.5 shadow-[0_1px_6px_rgba(44,37,32,0.03)]"
         >
           <label htmlFor={searchInputId} className="visually-hidden">
             搜索跨房间与手机聊天记录
           </label>
-          <Search className="w-4 h-4 text-[#8C7F74] ml-2 shrink-0" aria-hidden="true" />
+          <Search className="w-4 h-4 text-[#9C8F84] ml-1.5 shrink-0" aria-hidden="true" />
           <input
             id={searchInputId}
             name="q"
@@ -459,8 +729,8 @@ export function PhoneListPage() {
             autoCorrect="off"
             autoCapitalize="none"
             spellCheck={false}
-            placeholder="全局搜索房间与手机聊天记录（回车直达原消息）…"
-            className={`flex-1 min-w-0 bg-transparent text-base sm:text-sm text-[#2C2520] placeholder:text-[#9C8F84] py-1 px-1 rounded-lg ${FOCUS_RING}`}
+            placeholder="搜索聊天记录…"
+            className={`flex-1 min-w-0 bg-transparent text-base sm:text-sm leading-snug text-[#2C2520] placeholder:text-[#9C8F84] py-0.5 px-1 rounded-lg ${FOCUS_RING}`}
           />
           {(searchQuery || hasSearched) && (
             <button
@@ -476,7 +746,7 @@ export function PhoneListPage() {
             type="submit"
             data-testid="phone-global-search-submit"
             disabled={searching}
-            className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-60 text-white text-xs font-semibold shrink-0 cursor-pointer ${FOCUS_RING}`}
+            className={`inline-flex items-center justify-center gap-1 h-8 px-3 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-60 text-white text-xs font-semibold shrink-0 whitespace-nowrap cursor-pointer transition-colors ${FOCUS_RING}`}
           >
             {searching ? (
               <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
@@ -486,39 +756,51 @@ export function PhoneListPage() {
           </button>
         </form>
 
-        {/* Search Results Panel */}
+        {/* Focused Search Results Panel (replaces contact list while active) */}
         {hasSearched && (
           <section
             data-testid="phone-global-search-results"
             aria-label="聊天搜索结果"
             className="bg-white border border-[#E8E0D5] rounded-2xl overflow-hidden shadow-[0_4px_16px_rgba(44,37,32,0.06)]"
           >
-            <div className="px-4 py-2.5 bg-[#FAF7F2] border-b border-[#EFE8DC] flex items-center justify-between gap-2 text-xs">
-              <span aria-live="polite" className="text-[#6E6259]">
+            <div className="px-3.5 py-2.5 bg-[#FAF7F2] border-b border-[#EFE8DC] flex items-center justify-between gap-2 text-xs">
+              <span aria-live="polite" className="text-[#6E6259] min-w-0 truncate">
                 {searching
                   ? `正在搜索「${submittedQuery}」…`
-                  : `找到 ${searchResults.length} 条包含「${submittedQuery}」的对话记录`}
+                  : `找到 ${searchResults.length} 条包含「${submittedQuery}」的记录`}
               </span>
               <button
                 type="button"
                 onClick={clearSearch}
-                className={`text-[#B35B3D] hover:underline font-medium cursor-pointer rounded ${FOCUS_RING}`}
+                data-testid="phone-search-clear-btn"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[#B35B3D] hover:bg-[#FCEEE8]/80 font-medium shrink-0 whitespace-nowrap cursor-pointer transition-colors ${FOCUS_RING}`}
               >
-                收起结果
+                <ArrowLeft className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>返回联系人列表</span>
               </button>
             </div>
 
             {searching ? (
-              <div className="p-5 flex items-center justify-center gap-2 text-xs text-[#8C7F74]">
+              <div className="p-6 flex items-center justify-center gap-2 text-xs text-[#8C7F74]">
                 <Loader2 className="w-4 h-4 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
                 <span>检索跨房间与手机消息中…</span>
               </div>
             ) : searchResults.length === 0 ? (
-              <div className="p-5 text-center text-xs text-[#8C7F74]">
-                没有找到与「{submittedQuery}」匹配的聊天记录，换个关键词试试吧。
+              <div className="p-6 text-center space-y-3">
+                <p className="text-xs text-[#8C7F74]">
+                  没有找到与「{submittedQuery}」匹配的聊天记录，换个关键词试试吧。
+                </p>
+                <button
+                  type="button"
+                  onClick={clearSearch}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#F2ECE3] border border-[#E8E0D5] text-xs font-medium text-[#6E6259] cursor-pointer transition-colors ${FOCUS_RING}`}
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>清空搜索并返回</span>
+                </button>
               </div>
             ) : (
-              <ul className="divide-y divide-[#F2ECE3] max-h-80 overflow-y-auto tide-thin-scrollbar">
+              <ul className="divide-y divide-[#F2ECE3] max-h-[65dvh] overflow-y-auto tide-thin-scrollbar">
                 {searchResults.map((item) => {
                   const targetHref = buildSearchResultLink(item);
                   const channelLabel = buildSearchChannelLabel(item, charNameMap, worldShortName);
@@ -528,14 +810,14 @@ export function PhoneListPage() {
                       <Link
                         to={targetHref}
                         data-testid={`phone-search-result-${item.id}`}
-                        className={`block px-4 py-3 hover:bg-[#FAF7F2] transition-colors space-y-1 ${CARD_FOCUS_RING}`}
+                        className={`block px-3.5 sm:px-4 py-3 hover:bg-[#FAF7F2] transition-colors space-y-1 ${CARD_FOCUS_RING}`}
                       >
                         <div className="flex items-center justify-between gap-2 text-[11px]">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span className="font-semibold text-[#2C2520] truncate">
                               {item.sender_name || item.sender_id}
                             </span>
-                            <span className="px-2 py-0.5 rounded-full bg-[#F4EFE6] text-[#6E6259] shrink-0">
+                            <span className="px-2 py-0.5 rounded-md bg-[#F4EFE6] text-[#6E6259] shrink-0">
                               {channelLabel}
                             </span>
                             {item.bookmarked && (
@@ -545,7 +827,9 @@ export function PhoneListPage() {
                               />
                             )}
                           </div>
-                          <span className="text-[#9C8F84] tabular-nums shrink-0">{timeLabel}</span>
+                          <span className="text-[#9C8F84] tabular-nums shrink-0 whitespace-nowrap">
+                            {timeLabel}
+                          </span>
                         </div>
                         <p className="text-xs text-[#433A33] leading-relaxed line-clamp-2 break-words">
                           {renderHighlightedSnippet(item.content, submittedQuery)}
@@ -560,332 +844,248 @@ export function PhoneListPage() {
         )}
       </search>
 
-      {/* User current location bar */}
-      <div className="bg-white border border-[#E8E0D5] rounded-2xl px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
-        <div className="flex items-center gap-2 text-xs text-[#6E6259] min-w-0">
-          <MapPin className="w-4 h-4 text-[#5E836D] shrink-0" aria-hidden="true" />
-          <span className="truncate">
-            你当前位于：
-            <strong className="font-medium text-[#2C2520]">
-              {currentLoc ? `${currentLoc.place.name} · ${currentLoc.room.name}` : '未在具体房间'}
-            </strong>
-          </span>
+      {/* Default Inbox View (hidden while browsing search results) */}
+      {!hasSearched && (
+        <div className="space-y-3 sm:space-y-4">
+          {/* Pinned Group Chat (when group chat has unread messages) */}
+          {groupPlacement === 'pinned_top' && renderGroupSection()}
+
+          {/* Private Contacts Section */}
+          <section
+            aria-labelledby={enabledChars.length > 0 ? contactsHeadingId : undefined}
+            aria-label={enabledChars.length === 0 ? '私聊联系人' : undefined}
+            data-testid="phone-contacts-section"
+            className="space-y-1.5"
+          >
+            {enabledChars.length > 0 && (
+              <div className="flex items-center justify-between px-1">
+                <h2
+                  id={contactsHeadingId}
+                  className="text-[11px] font-semibold tracking-wide text-[#8C7F74]"
+                >
+                  私聊 · {sortedContactRows.length}
+                </h2>
+                {totalPrivateUnread > 0 && (
+                  <span className="text-[11px] font-medium text-[#B35B3D] tabular-nums">
+                    {totalPrivateUnread} 条未读
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className="bg-white border border-[#E8E0D5] rounded-2xl overflow-hidden shadow-[0_2px_10px_rgba(44,37,32,0.04)]">
+              {enabledChars.length === 0 ? (
+                <div className="p-8 text-center space-y-3">
+                  <p className="text-sm text-[#6E6259]">
+                    还没有角色，先去「角色管理」创建第一位居民吧。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/characters')}
+                    className={`px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium cursor-pointer transition-colors ${FOCUS_RING}`}
+                  >
+                    前往角色管理
+                  </button>
+                </div>
+              ) : (
+                <ul className="divide-y divide-[#F2ECE3]">
+                  {sortedContactRows.map(
+                    ({
+                      character: ch,
+                      sameRoom,
+                      summary,
+                      proactiveHit,
+                      unreadCount,
+                      lastMessageAt,
+                      hasAttention,
+                    }) => {
+                      const roomLabel = ch.room_name || currentLoc?.room.name || '当前房间';
+                      const locationText = formatContactLocation({
+                        placeName: ch.place_name,
+                        roomName: ch.room_name,
+                        worldName,
+                      });
+                      const moodWhisper = ch.mood_whisper?.trim() || null;
+                      const lastTimeText = formatSummaryTime(lastMessageAt, tz);
+                      const preview = buildContactPreview({
+                        sameRoom,
+                        proactivePreview: proactiveHit?.preview,
+                        summaryHasMessage: Boolean(summary?.has_message),
+                        summarySenderType: summary?.sender_type,
+                        summaryExcerpt: summary?.excerpt,
+                        loadingSummaries,
+                        activityText: ch.activity_text,
+                        shortBio: ch.short_bio,
+                      });
+
+                      const showGotoInPerson = Boolean(sameRoom && ch.room_id);
+
+                      return (
+                        <li
+                          key={ch.id}
+                          className={`flex items-center gap-2 transition-colors ${
+                            sameRoom
+                              ? 'bg-[#FAF7F2]/70 hover:bg-[#F5EFE6]/70 text-[#8C7F74]'
+                              : hasAttention
+                                ? 'bg-[#FFFCF9] hover:bg-[#FAF7F2]/80'
+                                : 'hover:bg-[#FAF7F2]/70'
+                          }`}
+                        >
+                          <Link
+                            to={`/phone/${encodeURIComponent(ch.id)}`}
+                            data-testid={`phone-item-${ch.id}`}
+                            aria-label={
+                              sameRoom
+                                ? `查看与 ${ch.name} 的私聊记录（当前同处一室）`
+                                : `与 ${ch.name} 手机私聊`
+                            }
+                            className={`flex-1 min-w-0 ${
+                              showGotoInPerson
+                                ? 'py-3 pl-3.5 pr-1 sm:py-3.5 sm:pl-4 sm:pr-2'
+                                : 'px-3.5 py-3 sm:px-4 sm:py-3.5'
+                            } flex items-center gap-3 text-left ${CARD_FOCUS_RING}`}
+                          >
+                            <div
+                              className={`shrink-0 flex items-center justify-center ${
+                                sameRoom ? 'opacity-80 saturate-75' : ''
+                              }`}
+                            >
+                              <StorybookAvatar char={ch} size={44} moodWhisper={moodWhisper} />
+                            </div>
+
+                            <div className="min-w-0 flex-1">
+                              {/* Line 1: Name + Lightweight Status + Timestamp */}
+                              <div className="flex items-center justify-between gap-2 min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                  <span
+                                    className={`font-semibold text-[15px] leading-snug truncate shrink-0 max-w-[48%] ${
+                                      sameRoom ? 'text-[#5F544B]' : 'text-[#2C2520]'
+                                    }`}
+                                  >
+                                    {ch.name}
+                                  </span>
+
+                                  {sameRoom ? (
+                                    <span
+                                      data-testid={`phone-same-room-badge-${ch.id}`}
+                                      title={`就在你身边 · ${roomLabel}`}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#EFE8DC] text-[#6E5F52] text-[11px] font-medium min-w-0"
+                                    >
+                                      <MapPin
+                                        className="w-2.5 h-2.5 text-[#5E836D] shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                      <span className="truncate">同在 · {roomLabel}</span>
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 text-[11px] text-[#537360] min-w-0">
+                                      <span aria-hidden="true" className="text-[#D4C9BC] shrink-0">
+                                        ·
+                                      </span>
+                                      <span className="truncate">{locationText}</span>
+                                    </span>
+                                  )}
+
+                                  {proactiveHit && (
+                                    <span
+                                      data-testid={`phone-proactive-badge-${ch.id}`}
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#FCEEE8] text-[#B35B3D] text-[10px] font-semibold leading-none shrink-0 whitespace-nowrap"
+                                    >
+                                      主动发来
+                                    </span>
+                                  )}
+
+                                  {moodWhisper && (
+                                    <span
+                                      data-testid={`phone-mood-${ch.id}`}
+                                      className="hidden sm:inline-flex items-center gap-0.5 text-[11px] text-[#A45035]/90 max-w-[130px] shrink-0"
+                                      title={moodWhisper}
+                                    >
+                                      <Sparkles className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                      <span className="truncate">{moodWhisper}</span>
+                                    </span>
+                                  )}
+                                </div>
+
+                                {lastTimeText && (
+                                  <time
+                                    dateTime={lastMessageAt ?? undefined}
+                                    className="text-[11px] leading-none text-[#9C8F84] tabular-nums whitespace-nowrap shrink-0"
+                                  >
+                                    {lastTimeText}
+                                  </time>
+                                )}
+                              </div>
+
+                              {/* Line 2: Clean Single-Line Preview + Unread Badge / Chevron */}
+                              <div className="mt-1 flex items-center justify-between gap-2 min-w-0">
+                                <p
+                                  className={`text-xs leading-snug truncate min-w-0 flex-1 ${
+                                    hasAttention
+                                      ? 'text-[#3D332B] font-medium'
+                                      : preview.isMutedFallback
+                                        ? 'text-[#9C8F84]'
+                                        : 'text-[#6E6259]'
+                                  }`}
+                                >
+                                  {preview.prefix ? (
+                                    <>
+                                      <span className="text-[#8F6B54] font-medium">
+                                        {preview.prefix}
+                                      </span>
+                                      <span className="text-[#C7BBAE] mx-1" aria-hidden="true">
+                                        ·
+                                      </span>
+                                      <span>{preview.text}</span>
+                                    </>
+                                  ) : (
+                                    preview.text
+                                  )}
+                                </p>
+
+                                {unreadCount > 0 ? (
+                                  <span
+                                    data-testid={`phone-unread-badge-${ch.id}`}
+                                    aria-label={`${unreadCount} 条未读消息`}
+                                    className="bg-[#dc2626] text-white font-semibold text-[11px] leading-none min-w-[20px] h-5 px-1.5 rounded-full inline-flex items-center justify-center shadow-xs tabular-nums shrink-0"
+                                  >
+                                    {formatUnreadCount(unreadCount)}
+                                  </span>
+                                ) : (
+                                  !showGotoInPerson && (
+                                    <ChevronRight
+                                      className="w-4 h-4 text-[#C5B9AC] shrink-0"
+                                      aria-hidden="true"
+                                    />
+                                  )
+                                )}
+                              </div>
+                            </div>
+                          </Link>
+
+                          {showGotoInPerson && ch.room_id && (
+                            <Link
+                              to={`/room/${encodeURIComponent(ch.room_id)}`}
+                              data-testid={`phone-goto-inperson-${ch.id}`}
+                              className={`mr-3 sm:mr-4 shrink-0 inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium whitespace-nowrap transition-colors ${FOCUS_RING}`}
+                            >
+                              <span>去当面聊</span>
+                              <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            </Link>
+                          )}
+                        </li>
+                      );
+                    },
+                  )}
+                </ul>
+              )}
+            </div>
+          </section>
+
+          {/* Standalone Group Chat Section (when no unread group messages) */}
+          {groupPlacement === 'separate_section' && renderGroupSection()}
         </div>
-        <button
-          type="button"
-          onClick={() => navigate('/town')}
-          className={`text-xs font-medium text-[#C86D4E] hover:underline inline-flex items-center gap-1 shrink-0 cursor-pointer rounded ${FOCUS_RING}`}
-        >
-          去{worldShortName}换房间 <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-        </button>
-      </div>
-
-      {/* Contact list (semantic <ul> + <Link>, zero nested interactive elements) */}
-      <div className="bg-white border border-[#E8E0D5] rounded-3xl overflow-hidden shadow-[0_2px_14px_rgba(44,37,32,0.04)]">
-        {enabledChars.length === 0 ? (
-          <div className="p-8 text-center space-y-3">
-            <p className="text-sm text-[#6E6259]">还没有角色，先去「角色管理」创建第一位居民吧。</p>
-            <button
-              type="button"
-              onClick={() => navigate('/characters')}
-              className={`px-4 py-2 rounded-xl bg-[#C86D4E] text-white text-xs font-medium cursor-pointer ${FOCUS_RING}`}
-            >
-              前往角色管理
-            </button>
-          </div>
-        ) : (
-          <ul className="divide-y divide-[#F2ECE3]">
-            {enabledChars.map((ch) => {
-              const sameRoom = isSameRoomAsUser(ch, userRoomId);
-              const roomLabel = ch.room_name || currentLoc?.room.name || '当前房间';
-              const proactiveHit = !sameRoom ? recentProactiveByChar[ch.id] : undefined;
-              const dmRoomKey = normalizePhoneRoomKey(`phone:dm:${ch.id}`);
-              const summary = summariesByRoomKey[dmRoomKey];
-              const unreadCount = resolveChannelUnread(dmRoomKey);
-              const moodWhisper = ch.mood_whisper?.trim() || null;
-
-              const lastTimeText = formatSummaryTime(
-                proactiveHit?.receivedAt ?? summary?.created_at,
-                tz,
-              );
-              const summaryExcerpt = summary?.has_message
-                ? summary.sender_type === 'user'
-                  ? `你：${summary.excerpt || '[图片]'}`
-                  : summary.excerpt || '[图片]'
-                : '';
-              const previewText = sameRoom
-                ? summaryExcerpt
-                  ? `同处一室 · 最近私聊：${summaryExcerpt}`
-                  : '同处一室时不发手机私聊，直接面对面说话吧'
-                : proactiveHit?.preview ||
-                  summaryExcerpt ||
-                  (loadingSummaries ? '加载最近消息…' : '') ||
-                  ch.activity_text ||
-                  ch.short_bio ||
-                  '点击开启手机私聊';
-
-              const showGotoInPerson = Boolean(sameRoom && ch.room_id);
-              const showRightMeta = Boolean(lastTimeText || unreadCount > 0 || !showGotoInPerson);
-
-              return (
-                <li
-                  key={ch.id}
-                  className={`flex items-center gap-2 transition-colors ${
-                    sameRoom
-                      ? 'bg-[#FAF7F2]/80 text-[#8C7F74]'
-                      : 'hover:bg-[#FAF7F2]/60'
-                  }`}
-                >
-                  <Link
-                    to={`/phone/${encodeURIComponent(ch.id)}`}
-                    data-testid={`phone-item-${ch.id}`}
-                    className={`flex-1 min-w-0 ${
-                      showGotoInPerson
-                        ? 'py-4 pl-4 pr-1 sm:py-5 sm:pl-5 sm:pr-2'
-                        : 'p-4 sm:p-5'
-                    } flex items-center justify-between gap-3 text-left ${CARD_FOCUS_RING}`}
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                      <div
-                        className={`shrink-0 flex items-center justify-center ${
-                          sameRoom ? 'grayscale opacity-75' : ''
-                        }`}
-                      >
-                        <StorybookAvatar char={ch} size={48} moodWhisper={moodWhisper} />
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                          <span
-                            className={`font-semibold text-sm sm:text-base truncate max-w-full ${
-                              sameRoom ? 'text-[#7C7066]' : 'text-[#2C2520]'
-                            }`}
-                          >
-                            {ch.name}
-                          </span>
-                          {sameRoom ? (
-                            <span
-                              data-testid={`phone-same-room-badge-${ch.id}`}
-                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#EFE9DF] border border-[#DFD6C8] text-[#7A6C60] text-[11px] font-medium max-w-full"
-                            >
-                              <span className="truncate">就在你身边 · {roomLabel}</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#ECF4EE] text-[#456B54] text-[11px] max-w-full">
-                              <span className="truncate">
-                                {ch.place_name || worldName}
-                                {ch.room_name ? ` · ${ch.room_name}` : ''}
-                              </span>
-                            </span>
-                          )}
-                          {proactiveHit && (
-                            <span
-                              data-testid={`phone-proactive-badge-${ch.id}`}
-                              className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#F3D8CC] text-[#B35B3D] text-[10px] font-medium shrink-0"
-                            >
-                              主动发来
-                            </span>
-                          )}
-                          {moodWhisper && (
-                            <span
-                              data-testid={`phone-mood-${ch.id}`}
-                              className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-[#FDF3EE] border border-[#F2D9CC] text-[#A45035] text-[10.5px] max-w-[140px] sm:max-w-[160px]"
-                              title={moodWhisper}
-                            >
-                              <Sparkles className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                              <span className="truncate">{moodWhisper}</span>
-                            </span>
-                          )}
-                        </div>
-
-                        <p
-                          className={`text-xs mt-1 truncate ${
-                            proactiveHit || unreadCount > 0
-                              ? 'text-[#3D332B] font-medium'
-                              : summary?.has_message && !sameRoom
-                                ? 'text-[#6E6259]'
-                                : 'text-[#8C7F74]'
-                          }`}
-                        >
-                          {previewText}
-                        </p>
-                      </div>
-                    </div>
-
-                    {showRightMeta && (
-                      <div className="flex flex-col items-end justify-center gap-1.5 shrink-0">
-                        {lastTimeText && (
-                          <time
-                            dateTime={proactiveHit?.receivedAt ?? summary?.created_at ?? undefined}
-                            className="text-[11px] leading-none text-[#9C8F84] tabular-nums whitespace-nowrap"
-                          >
-                            {lastTimeText}
-                          </time>
-                        )}
-                        {unreadCount > 0 ? (
-                          <span
-                            data-testid={`phone-unread-badge-${ch.id}`}
-                            aria-label={`${unreadCount} 条未读消息`}
-                            className="bg-[#dc2626] text-white font-semibold text-[11px] leading-none min-w-[20px] h-5 px-1.5 rounded-full inline-flex items-center justify-center shadow-xs tabular-nums"
-                          >
-                            {formatUnreadCount(unreadCount)}
-                          </span>
-                        ) : (
-                          !showGotoInPerson && (
-                            <span
-                              className="h-5 inline-flex items-center gap-1 text-xs text-[#9C8F84]"
-                              aria-hidden="true"
-                            >
-                              <MessageSquare className="w-3.5 h-3.5 text-[#C86D4E]" />
-                              <ChevronRight className="w-4 h-4" />
-                            </span>
-                          )
-                        )}
-                      </div>
-                    )}
-                  </Link>
-
-                  {showGotoInPerson && ch.room_id && (
-                    <Link
-                      to={`/room/${encodeURIComponent(ch.room_id)}`}
-                      data-testid={`phone-goto-inperson-${ch.id}`}
-                      className={`mr-3.5 sm:mr-5 shrink-0 inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium whitespace-nowrap transition-colors ${FOCUS_RING}`}
-                    >
-                      <span>去当面聊</span>
-                      <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    </Link>
-                  )}
-                </li>
-              );
-            })}
-
-            {/* Multi-character group chat */}
-            {enabledChars.length >= 2 && (() => {
-              const showGroupGotoInPerson = Boolean(allSameRoom && userRoomId);
-              const showGroupRightMeta = Boolean(
-                groupTimeText || groupUnreadCount > 0 || !showGroupGotoInPerson,
-              );
-              return (
-                <li
-                  className={`flex items-center gap-2 transition-colors ${
-                    allSameRoom
-                      ? 'bg-[#FAF7F2]/80 text-[#8C7F74]'
-                      : 'hover:bg-[#FAF7F2]/60'
-                  }`}
-                >
-                  <Link
-                    to="/phone/group"
-                    data-testid="phone-item-group"
-                    className={`flex-1 min-w-0 ${
-                      showGroupGotoInPerson
-                        ? 'py-4 pl-4 pr-1 sm:py-5 sm:pl-5 sm:pr-2'
-                        : 'p-4 sm:p-5'
-                    } flex items-center justify-between gap-3 text-left ${CARD_FOCUS_RING}`}
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                      <div
-                        className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 border ${
-                          allSameRoom
-                            ? 'bg-[#EFEAE2] border-[#E3DBD0] text-[#9C8F84]'
-                            : 'bg-[#ECF4EE] border-[#D0E3D5] text-[#456B54]'
-                        }`}
-                      >
-                        <Users className="w-5 h-5" aria-hidden="true" />
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                          <span
-                            className={`font-semibold text-sm sm:text-base truncate max-w-full ${
-                              allSameRoom ? 'text-[#7C7066]' : 'text-[#2C2520]'
-                            }`}
-                          >
-                            {worldShortName}群聊
-                          </span>
-                          {allSameRoom ? (
-                            <span
-                              data-testid="phone-group-same-room-badge"
-                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#EFE9DF] border border-[#DFD6C8] text-[#7A6C60] text-[11px] font-medium max-w-full"
-                            >
-                              <span className="truncate">
-                                就在你身边 · {currentLoc?.room.name || '同一房间'}
-                              </span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F4EFE6] text-[#6E6259] text-[11px] max-w-full">
-                              <span className="truncate">
-                                {enabledChars.map((c) => c.name).join('、')}
-                              </span>
-                            </span>
-                          )}
-                        </div>
-
-                        <p
-                          className={`text-xs mt-1 truncate ${
-                            groupUnreadCount > 0
-                              ? 'text-[#3D332B] font-medium'
-                              : groupSummary?.has_message && !allSameRoom
-                                ? 'text-[#6E6259]'
-                                : 'text-[#8C7F74]'
-                          }`}
-                        >
-                          {allSameRoom
-                            ? '大家此刻都在同一个房间里，直接面对面聊吧'
-                            : groupSummary?.has_message
-                              ? `${groupSummary.sender_name ? `${groupSummary.sender_name}：` : ''}${groupSummary.excerpt || '[图片]'}`
-                              : '至少有一位不在你当前房间，可以在群聊里一起聊'}
-                        </p>
-                      </div>
-                    </div>
-
-                    {showGroupRightMeta && (
-                      <div className="flex flex-col items-end justify-center gap-1.5 shrink-0">
-                        {groupTimeText && (
-                          <time
-                            dateTime={groupSummary?.created_at ?? undefined}
-                            className="text-[11px] leading-none text-[#9C8F84] tabular-nums whitespace-nowrap"
-                          >
-                            {groupTimeText}
-                          </time>
-                        )}
-                        {groupUnreadCount > 0 ? (
-                          <span
-                            data-testid="phone-unread-badge-group"
-                            aria-label={`${groupUnreadCount} 条未读消息`}
-                            className="bg-[#dc2626] text-white font-semibold text-[11px] leading-none min-w-[20px] h-5 px-1.5 rounded-full inline-flex items-center justify-center shadow-xs tabular-nums"
-                          >
-                            {formatUnreadCount(groupUnreadCount)}
-                          </span>
-                        ) : (
-                          !showGroupGotoInPerson && (
-                            <span
-                              className="h-5 inline-flex items-center text-[#9C8F84]"
-                              aria-hidden="true"
-                            >
-                              <ChevronRight className="w-4 h-4" />
-                            </span>
-                          )
-                        )}
-                      </div>
-                    )}
-                  </Link>
-
-                  {showGroupGotoInPerson && userRoomId && (
-                    <Link
-                      to={`/room/${encodeURIComponent(userRoomId)}`}
-                      data-testid="phone-group-goto-inperson"
-                      className={`mr-3.5 sm:mr-5 shrink-0 inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium whitespace-nowrap transition-colors ${FOCUS_RING}`}
-                    >
-                      <span>去当面聊</span>
-                      <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    </Link>
-                  )}
-                </li>
-              );
-            })()}
-          </ul>
-        )}
-      </div>
+      )}
     </div>
   );
 }

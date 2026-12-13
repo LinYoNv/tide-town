@@ -1996,8 +1996,10 @@ export function WardrobePage({
                   })
                 }
                 aria-label="点击查看大图"
-                className={`relative group overflow-hidden border border-[#E8E0D5] shrink-0 cursor-zoom-in shadow-xs ${FOCUS_RING_CLS} ${
-                  currentOutfit.image_style === 'character_tryon' ? 'bg-white' : 'bg-[#F5EFE6]'
+                className={`relative group overflow-hidden border border-[#E8E0D5] shrink-0 cursor-zoom-in shadow-xs flex items-center justify-center p-1 ${FOCUS_RING_CLS} ${
+                  currentOutfit.image_style === 'character_tryon'
+                    ? 'bg-[#FFFDF9]'
+                    : 'bg-gradient-to-b from-[#F8F3EB] to-[#F1EAE0]'
                 } ${
                   embedded
                     ? 'w-[78px] h-[78px] sm:w-24 sm:h-24 rounded-xl sm:rounded-2xl'
@@ -2008,11 +2010,7 @@ export function WardrobePage({
                   src={currentOutfitImageUrl}
                   alt={currentOutfit.name || '当前穿搭'}
                   decoding="async"
-                  className={`w-full h-full motion-safe:group-hover:scale-105 motion-safe:transition-transform duration-200 ${
-                    currentOutfit.image_style === 'character_tryon'
-                      ? 'object-contain'
-                      : 'object-cover'
-                  }`}
+                  className="max-w-full max-h-full w-auto h-auto object-contain rounded-lg shadow-[0_1px_4px_rgba(44,37,32,0.08)] motion-safe:group-hover:scale-[1.03] motion-safe:transition-transform duration-200"
                 />
                 <span
                   aria-hidden="true"
@@ -2380,14 +2378,14 @@ export function WardrobePage({
                             })
                           }
                           aria-label={`查看「${log.outfit_name || '历史穿搭'}」大图`}
-                          className={`w-11 h-11 rounded-xl overflow-hidden border border-[#E8E0D5] shrink-0 cursor-zoom-in ${FOCUS_RING_CLS}`}
+                          className={`w-12 h-12 rounded-xl overflow-hidden border border-[#E8E0D5] bg-[#F7F1E8] p-0.5 flex items-center justify-center shrink-0 cursor-zoom-in ${FOCUS_RING_CLS}`}
                         >
                           <img
                             src={logImgUrl}
                             alt={log.outfit_name || '历史穿搭'}
                             loading="lazy"
                             decoding="async"
-                            className="w-full h-full object-cover"
+                            className="max-w-full max-h-full w-auto h-auto object-contain rounded-lg"
                           />
                         </button>
                       )}
@@ -2649,17 +2647,17 @@ export function WardrobePage({
                       })
                     }
                     aria-label="点击查看参考图大图"
-                    className={`relative group w-24 h-24 rounded-2xl overflow-hidden border border-[#E8E0D5] bg-white shrink-0 cursor-zoom-in disabled:cursor-wait ${FOCUS_RING_CLS}`}
+                    className={`relative group w-24 h-24 rounded-2xl overflow-hidden border border-[#E8E0D5] p-1 flex items-center justify-center shrink-0 cursor-zoom-in disabled:cursor-wait ${
+                      itemForm.image_style === 'character_tryon'
+                        ? 'bg-[#FFFDF9]'
+                        : 'bg-gradient-to-b from-[#F8F3EB] to-[#F1EAE0]'
+                    } ${FOCUS_RING_CLS}`}
                   >
                     <img
                       src={itemForm.image_url}
                       alt="参考图预览"
                       decoding="async"
-                      className={`w-full h-full motion-safe:group-hover:scale-105 motion-safe:transition-transform ${
-                        itemForm.image_style === 'character_tryon'
-                          ? 'object-contain'
-                          : 'object-cover'
-                      }`}
+                      className="max-w-full max-h-full w-auto h-auto object-contain rounded-lg shadow-[0_1px_4px_rgba(44,37,32,0.08)] motion-safe:group-hover:scale-[1.03] motion-safe:transition-transform"
                     />
                     {itemForm.image_style === 'character_tryon' && !generatingTryon && (
                       <span
@@ -3218,10 +3216,12 @@ export function WardrobePage({
                   {/* Reference Image Top Area (if present) */}
                   {itemImgUrl ? (
                     <div
-                      className={`relative w-full overflow-hidden group ${
-                        item.image_style === 'character_tryon' ? 'bg-white' : 'bg-[#F5EFE6]'
+                      className={`relative w-full overflow-hidden group border-b border-[#EFE8DC] ${
+                        item.image_style === 'character_tryon'
+                          ? 'bg-gradient-to-b from-[#FFFDFA] to-[#F9F4EC]'
+                          : 'bg-gradient-to-b from-[#F8F3EB] to-[#F1EAE0]'
                       } ${
-                        embedded ? 'h-40 sm:h-44' : 'h-44 sm:h-48'
+                        embedded ? 'h-44 sm:h-48' : 'h-48 sm:h-52'
                       }`}
                     >
                       <button
@@ -3234,18 +3234,14 @@ export function WardrobePage({
                           })
                         }
                         aria-label={`查看「${item.name}」大图`}
-                        className={`w-full h-full block cursor-zoom-in ${FOCUS_RING_CLS}`}
+                        className={`w-full h-full flex items-center justify-center p-2.5 sm:p-3 cursor-zoom-in ${FOCUS_RING_CLS}`}
                       >
                         <img
                           src={itemImgUrl}
                           alt={item.name}
                           loading="lazy"
                           decoding="async"
-                          className={`w-full h-full motion-safe:group-hover:scale-105 motion-safe:transition-transform duration-300 ${
-                            item.image_style === 'character_tryon'
-                              ? 'object-contain'
-                              : 'object-cover'
-                          }`}
+                          className="max-w-full max-h-full w-auto h-auto object-contain rounded-xl shadow-[0_2px_10px_rgba(44,37,32,0.09)] motion-safe:group-hover:scale-[1.03] motion-safe:transition-transform duration-300"
                         />
                       </button>
 

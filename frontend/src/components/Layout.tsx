@@ -44,154 +44,192 @@ interface NavItem {
   match: (pathname: string) => boolean;
 }
 
+interface NavGroup {
+  id: string;
+  title: string;
+  items: NavItem[];
+}
+
 const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
 
-const DESKTOP_NAV_ITEMS: NavItem[] = [
+const DESKTOP_NAV_GROUPS: NavGroup[] = [
   {
-    to: '/',
-    label: '小镇地图',
-    shortLabel: '小镇',
-    testId: 'nav-town',
-    icon: Map,
-    match: (p) => p === '/' || p.startsWith('/town') || p.startsWith('/room'),
+    id: 'daily',
+    title: '日常陪伴',
+    items: [
+      {
+        to: '/',
+        label: '小镇地图',
+        shortLabel: '小镇',
+        testId: 'nav-town',
+        icon: Map,
+        match: (p) => p === '/' || p.startsWith('/town') || p.startsWith('/room'),
+      },
+      {
+        to: '/phone',
+        label: '手机消息',
+        shortLabel: '手机',
+        testId: 'nav-phone',
+        icon: Smartphone,
+        badgeKey: 'phone',
+        match: (p) => p.startsWith('/phone'),
+      },
+      {
+        to: '/schedule',
+        label: '今日日程',
+        shortLabel: '日程',
+        testId: 'nav-schedule',
+        icon: CalendarClock,
+        badgeKey: 'journal',
+        match: (p) => p.startsWith('/schedule'),
+      },
+      {
+        to: '/characters',
+        label: '角色管理',
+        shortLabel: '角色',
+        testId: 'nav-characters',
+        icon: Users,
+        match: (p) => p.startsWith('/characters') || p.startsWith('/wardrobe'),
+      },
+    ],
   },
   {
-    to: '/phone',
-    label: '手机消息',
-    shortLabel: '手机',
-    testId: 'nav-phone',
-    icon: Smartphone,
-    badgeKey: 'phone',
-    match: (p) => p.startsWith('/phone'),
+    id: 'content',
+    title: '内容与记忆',
+    items: [
+      {
+        to: '/gallery',
+        label: '生图记录',
+        shortLabel: '生图',
+        testId: 'nav-gallery',
+        icon: Images,
+        match: (p) => p.startsWith('/gallery'),
+      },
+      {
+        to: '/memoir',
+        label: '潮汐回忆录',
+        shortLabel: '回忆录',
+        testId: 'nav-memoir',
+        icon: BookHeart,
+        match: (p) => p.startsWith('/memoir'),
+      },
+      {
+        to: '/knowledge',
+        label: '记忆与世界书',
+        shortLabel: '记忆',
+        testId: 'nav-knowledge',
+        icon: BookOpen,
+        match: (p) => p.startsWith('/knowledge'),
+      },
+    ],
   },
   {
-    to: '/schedule',
-    label: '今日日程',
-    shortLabel: '日程',
-    testId: 'nav-schedule',
-    icon: CalendarClock,
-    badgeKey: 'journal',
-    match: (p) => p.startsWith('/schedule'),
-  },
-  {
-    to: '/characters',
-    label: '角色管理',
-    shortLabel: '角色',
-    testId: 'nav-characters',
-    icon: Users,
-    match: (p) => p.startsWith('/characters') || p.startsWith('/wardrobe'),
-  },
-  {
-    to: '/gallery',
-    label: '生图记录',
-    shortLabel: '生图',
-    testId: 'nav-gallery',
-    icon: Images,
-    match: (p) => p.startsWith('/gallery'),
-  },
-  {
-    to: '/memoir',
-    label: '潮汐回忆录',
-    shortLabel: '回忆录',
-    testId: 'nav-memoir',
-    icon: BookHeart,
-    match: (p) => p.startsWith('/memoir'),
-  },
-  {
-    to: '/knowledge',
-    label: '记忆与世界书',
-    shortLabel: '记忆',
-    testId: 'nav-knowledge',
-    icon: BookOpen,
-    match: (p) => p.startsWith('/knowledge'),
-  },
-  {
-    to: '/prompt',
-    label: '提示词',
-    shortLabel: '提示词',
-    testId: 'nav-prompt',
-    icon: Eye,
-    match: (p) => p.startsWith('/prompt'),
-  },
-  {
-    to: '/settings',
-    label: '模型与设置',
-    shortLabel: '设置',
-    testId: 'nav-settings',
-    icon: SlidersHorizontal,
-    match: (p) => p.startsWith('/settings'),
-  },
-  {
-    to: '/keepalive',
-    label: '保活诊断',
-    shortLabel: '保活',
-    testId: 'nav-keepalive',
-    icon: Activity,
-    badgeKey: 'update',
-    match: (p) => p.startsWith('/keepalive') || p.startsWith('/keep-alive'),
+    id: 'system',
+    title: '系统与调试',
+    items: [
+      {
+        to: '/prompt',
+        label: '提示词',
+        shortLabel: '提示词',
+        testId: 'nav-prompt',
+        icon: Eye,
+        match: (p) => p.startsWith('/prompt'),
+      },
+      {
+        to: '/settings',
+        label: '模型与设置',
+        shortLabel: '设置',
+        testId: 'nav-settings',
+        icon: SlidersHorizontal,
+        match: (p) => p.startsWith('/settings'),
+      },
+      {
+        to: '/keepalive',
+        label: '保活诊断',
+        shortLabel: '保活',
+        testId: 'nav-keepalive',
+        icon: Activity,
+        badgeKey: 'update',
+        match: (p) => p.startsWith('/keepalive') || p.startsWith('/keep-alive'),
+      },
+    ],
   },
 ];
 
-const MOBILE_PRIMARY_ITEMS: NavItem[] = DESKTOP_NAV_ITEMS.slice(0, 4);
+const MOBILE_PRIMARY_ITEMS: NavItem[] = DESKTOP_NAV_GROUPS[0].items;
 
-const MOBILE_MORE_ITEMS: NavItem[] = [
+const MOBILE_MORE_GROUPS: NavGroup[] = [
   {
-    to: '/gallery',
-    label: '生图记录',
-    shortLabel: '生图',
-    description: '画廊与场景快照',
-    testId: 'nav-gallery-mobile',
-    icon: Images,
-    match: (p) => p.startsWith('/gallery'),
+    id: 'town-content',
+    title: '小镇内容',
+    items: [
+      {
+        to: '/gallery',
+        label: '生图记录',
+        shortLabel: '生图',
+        description: '画廊与场景快照',
+        testId: 'nav-gallery-mobile',
+        icon: Images,
+        match: (p) => p.startsWith('/gallery'),
+      },
+      {
+        to: '/memoir',
+        label: '潮汐回忆录',
+        shortLabel: '回忆录',
+        description: '日记、金句与时光',
+        testId: 'nav-memoir-mobile',
+        icon: BookHeart,
+        match: (p) => p.startsWith('/memoir'),
+      },
+      {
+        to: '/knowledge',
+        label: '记忆与世界书',
+        shortLabel: '记忆',
+        description: '长期记忆与设定',
+        testId: 'nav-knowledge-mobile',
+        icon: BookOpen,
+        match: (p) => p.startsWith('/knowledge'),
+      },
+    ],
   },
   {
-    to: '/memoir',
-    label: '潮汐回忆录',
-    shortLabel: '回忆录',
-    description: '日记、金句与时光',
-    testId: 'nav-memoir-mobile',
-    icon: BookHeart,
-    match: (p) => p.startsWith('/memoir'),
-  },
-  {
-    to: '/knowledge',
-    label: '记忆与世界书',
-    shortLabel: '记忆',
-    description: '长期记忆与设定',
-    testId: 'nav-knowledge-mobile',
-    icon: BookOpen,
-    match: (p) => p.startsWith('/knowledge'),
-  },
-  {
-    to: '/prompt',
-    label: '提示词',
-    shortLabel: '提示词',
-    description: '上下文与槽位透视',
-    testId: 'nav-prompt-mobile',
-    icon: Eye,
-    match: (p) => p.startsWith('/prompt'),
-  },
-  {
-    to: '/settings',
-    label: '模型与设置',
-    shortLabel: '设置',
-    description: '模型路由与系统项',
-    testId: 'nav-settings-mobile',
-    icon: SlidersHorizontal,
-    match: (p) => p.startsWith('/settings'),
-  },
-  {
-    to: '/keepalive',
-    label: '保活诊断',
-    shortLabel: '保活',
-    description: '推送连接与自检',
-    testId: 'nav-keepalive-mobile',
-    icon: Activity,
-    badgeKey: 'update',
-    match: (p) => p.startsWith('/keepalive') || p.startsWith('/keep-alive'),
+    id: 'system-tools',
+    title: '系统与工具',
+    items: [
+      {
+        to: '/prompt',
+        label: '提示词',
+        shortLabel: '提示词',
+        description: '上下文与槽位透视',
+        testId: 'nav-prompt-mobile',
+        icon: Eye,
+        match: (p) => p.startsWith('/prompt'),
+      },
+      {
+        to: '/settings',
+        label: '模型与设置',
+        shortLabel: '设置',
+        description: '模型路由与系统项',
+        testId: 'nav-settings-mobile',
+        icon: SlidersHorizontal,
+        match: (p) => p.startsWith('/settings'),
+      },
+      {
+        to: '/keepalive',
+        label: '保活诊断',
+        shortLabel: '保活',
+        description: '推送连接与自检',
+        testId: 'nav-keepalive-mobile',
+        icon: Activity,
+        badgeKey: 'update',
+        match: (p) => p.startsWith('/keepalive') || p.startsWith('/keep-alive'),
+      },
+    ],
   },
 ];
+
+const MOBILE_MORE_ITEMS: NavItem[] = MOBILE_MORE_GROUPS.flatMap((group) => group.items);
 
 const UPDATE_BANNER_DISMISSED_KEY = 'rp_town_update_banner_dismissed_key';
 
@@ -557,70 +595,83 @@ function MobileMoreDrawer({
           </button>
         </div>
 
-        <nav aria-label="更多功能">
-          <ul className="grid grid-cols-2 gap-2.5">
-            {MOBILE_MORE_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = item.match(pathname);
-              const showUpdateDot = item.badgeKey === 'update' && availableUpdate !== null;
-              const descText = showUpdateDot ? availableUpdate.navLabel : item.description;
-              const itemLabel = item.to === '/memoir' ? memoirLabel : item.label;
-              return (
-                <li key={item.to}>
-                  <NavLink
-                    to={item.to}
-                    data-testid={item.testId}
-                    aria-current={active ? 'page' : undefined}
-                    aria-label={
-                      showUpdateDot ? `${itemLabel}，${availableUpdate.navLabel}` : undefined
-                    }
-                    onClick={onClose}
-                    className={`flex items-start gap-3 p-3.5 rounded-2xl border motion-safe:transition-colors ${FOCUS_RING} ${
-                      active
-                        ? 'bg-[#FCEEE8] border-[#E8BBAE] text-[#B35B3D]'
-                        : 'bg-white border-[#EFE8DC] text-[#2C2520] hover:bg-[#FAF7F2]'
-                    }`}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                        active
-                          ? 'bg-white/90 text-[#C86D4E]'
-                          : 'bg-[#FAF7F2] text-[#7B6F65]'
-                      }`}
-                    >
-                      <Icon className="w-[18px] h-[18px]" strokeWidth={active ? 2.1 : 1.8} />
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center gap-1.5 text-[13px] font-semibold leading-snug">
-                        <span className="truncate">{itemLabel}</span>
-                        {showUpdateDot && (
-                          <span
-                            data-testid="nav-update-dot"
-                            aria-hidden="true"
-                            className="w-2 h-2 rounded-full bg-[#C86D4E] ring-2 ring-[#FCEEE8] shrink-0"
-                          />
-                        )}
-                      </span>
-                      {descText && (
-                        <span
-                          className={`block text-[11px] mt-0.5 truncate ${
-                            showUpdateDot
-                              ? 'text-[#8F4329] font-medium'
-                              : active
-                                ? 'text-[#B35B3D]/80'
-                                : 'text-[#8C7F74]'
+        <nav aria-label="更多功能" className="space-y-4">
+          {MOBILE_MORE_GROUPS.map((group) => {
+            const groupHeadingId = `${titleId}-${group.id}`;
+            return (
+              <div key={group.id} role="group" aria-labelledby={groupHeadingId}>
+                <h3
+                  id={groupHeadingId}
+                  className="world-brand-subtitle px-1 mb-2 text-[11px] font-semibold tracking-[0.06em] text-[#7B6F65]"
+                >
+                  {group.title}
+                </h3>
+                <ul className="grid grid-cols-2 gap-2.5">
+                  {group.items.map((item, idx) => {
+                    const Icon = item.icon;
+                    const active = item.match(pathname);
+                    const showUpdateDot = item.badgeKey === 'update' && availableUpdate !== null;
+                    const descText = showUpdateDot ? availableUpdate.navLabel : item.description;
+                    const itemLabel = item.to === '/memoir' ? memoirLabel : item.label;
+                    const isFullWidthTail =
+                      group.items.length % 2 === 1 && idx === group.items.length - 1;
+                    return (
+                      <li key={item.to} className={isFullWidthTail ? 'col-span-2' : undefined}>
+                        <NavLink
+                          to={item.to}
+                          data-testid={item.testId}
+                          aria-current={active ? 'page' : undefined}
+                          aria-label={
+                            showUpdateDot ? `${itemLabel}，${availableUpdate.navLabel}` : undefined
+                          }
+                          onClick={onClose}
+                          className={`flex items-center gap-2.5 px-3.5 py-3 rounded-2xl border motion-safe:transition-colors ${FOCUS_RING} ${
+                            active
+                              ? 'bg-[#FCEEE8] border-[#E8BBAE] text-[#B35B3D]'
+                              : 'bg-white border-[#EFE8DC] text-[#2C2520] hover:bg-[#FAF7F2]'
                           }`}
                         >
-                          {descText}
-                        </span>
-                      )}
-                    </span>
-                  </NavLink>
-                </li>
-              );
-            })}
-          </ul>
+                          <span
+                            aria-hidden="true"
+                            className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                              active ? 'text-[#C86D4E]' : 'text-[#7B6F65]'
+                            }`}
+                          >
+                            <Icon className="w-[18px] h-[18px]" strokeWidth={active ? 2.1 : 1.8} />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center gap-1.5 text-[13px] font-semibold leading-snug">
+                              <span className="truncate">{itemLabel}</span>
+                              {showUpdateDot && (
+                                <span
+                                  data-testid="nav-update-dot"
+                                  aria-hidden="true"
+                                  className="w-2 h-2 rounded-full bg-[#C86D4E] ring-2 ring-[#FCEEE8] shrink-0"
+                                />
+                              )}
+                            </span>
+                            {descText && (
+                              <span
+                                className={`block text-[11px] mt-0.5 truncate ${
+                                  showUpdateDot
+                                    ? 'text-[#8F4329] font-medium'
+                                    : active
+                                      ? 'text-[#B35B3D]/80'
+                                      : 'text-[#8C7F74]'
+                                }`}
+                              >
+                                {descText}
+                              </span>
+                            )}
+                          </span>
+                        </NavLink>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            );
+          })}
         </nav>
       </div>
     </dialog>
@@ -639,6 +690,7 @@ export function Layout({ children }: { children: ReactNode }) {
 
   const [moreOpen, setMoreOpen] = useState(false);
   const moreDialogId = useId();
+  const desktopNavIdPrefix = useId();
   const webBundleConfirmedRef = useRef(false);
   const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdateNotice | null>(null);
   const [dismissedUpdateKey, setDismissedUpdateKey] = useState<string | null>(() =>
@@ -712,7 +764,10 @@ export function Layout({ children }: { children: ReactNode }) {
     (location.pathname.startsWith('/phone/') && location.pathname !== '/phone');
   const isKeepAliveRoute =
     location.pathname.startsWith('/keepalive') || location.pathname.startsWith('/keep-alive');
-  const isMoreActive = MOBILE_MORE_ITEMS.some((item) => item.match(location.pathname));
+  const activeMoreItem = MOBILE_MORE_ITEMS.find((item) => item.match(location.pathname)) ?? null;
+  const isMoreActive = activeMoreItem !== null;
+  const activeMoreLabel = activeMoreItem ? resolveNavLabel(activeMoreItem) : null;
+  const ActiveMoreIcon = activeMoreItem?.icon ?? null;
 
   const showUpdateBanner =
     !isChatScreen &&
@@ -771,63 +826,81 @@ export function Layout({ children }: { children: ReactNode }) {
           </button>
         </div>
 
-        <nav className="flex-1 px-3 py-4 overflow-y-auto tide-thin-scrollbar" aria-label="主菜单">
-          <ul className="space-y-1">
-            {DESKTOP_NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = item.match(location.pathname);
-              const displayLabel = resolveNavLabel(item);
-              const badgeCount = getBadgeCount(item.badgeKey);
-              const showUpdateDot = item.badgeKey === 'update' && availableUpdate !== null;
-              const badgeAriaLabel =
-                badgeCount > 0
-                  ? formatBadgeAriaLabel(item.badgeKey, badgeCount)
-                  : showUpdateDot
-                    ? availableUpdate.navLabel
-                    : undefined;
-              return (
-                <li key={item.to}>
-                  <NavLink
-                    to={item.to}
-                    data-testid={item.testId}
-                    aria-current={active ? 'page' : undefined}
-                    aria-label={badgeAriaLabel ? `${displayLabel}，${badgeAriaLabel}` : undefined}
-                    className={`tide-nav-link flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium motion-safe:transition-colors ${FOCUS_RING} ${
-                      active
-                        ? 'bg-[#FCEEE8] text-[#B35B3D]'
-                        : 'text-[#6E6259] hover:bg-[#FAF7F2] hover:text-[#2C2520]'
-                    }`}
-                  >
-                    <Icon
-                      className="w-[18px] h-[18px] shrink-0"
-                      strokeWidth={active ? 2.1 : 1.8}
-                      aria-hidden="true"
-                    />
-                    <span className="truncate flex-1">{displayLabel}</span>
-                    {badgeCount > 0 && (
-                      <span
-                        data-testid={`${item.testId}-badge`}
-                        aria-label={badgeAriaLabel}
-                        className="bg-[#dc2626] text-white font-semibold text-[11px] leading-none min-w-[20px] h-5 px-1.5 rounded-full inline-flex items-center justify-center ml-auto shrink-0 shadow-xs tabular-nums"
-                      >
-                        {formatBadgeCount(badgeCount)}
-                      </span>
-                    )}
-                    {showUpdateDot && (
-                      <span
-                        data-testid="nav-update-dot"
-                        aria-hidden="true"
-                        className="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#FCEEE8] border border-[#F0C8B8] text-[10px] font-semibold leading-none text-[#8F4329] shrink-0"
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full bg-[#C86D4E] shrink-0" />
-                        <span>{availableUpdate.badgeText}</span>
-                      </span>
-                    )}
-                  </NavLink>
-                </li>
-              );
-            })}
-          </ul>
+        <nav
+          className="flex-1 px-3 py-3.5 overflow-y-auto tide-thin-scrollbar space-y-4"
+          aria-label="主菜单"
+        >
+          {DESKTOP_NAV_GROUPS.map((group) => {
+            const groupHeadingId = `${desktopNavIdPrefix}-${group.id}`;
+            return (
+              <div key={group.id} role="group" aria-labelledby={groupHeadingId}>
+                <div
+                  id={groupHeadingId}
+                  className="world-brand-subtitle px-3.5 mb-1.5 text-[11px] font-semibold tracking-[0.06em] text-[#7B6F65] select-none"
+                >
+                  {group.title}
+                </div>
+                <ul className="space-y-0.5">
+                  {group.items.map((item) => {
+                    const Icon = item.icon;
+                    const active = item.match(location.pathname);
+                    const displayLabel = resolveNavLabel(item);
+                    const badgeCount = getBadgeCount(item.badgeKey);
+                    const showUpdateDot = item.badgeKey === 'update' && availableUpdate !== null;
+                    const badgeAriaLabel =
+                      badgeCount > 0
+                        ? formatBadgeAriaLabel(item.badgeKey, badgeCount)
+                        : showUpdateDot
+                          ? availableUpdate.navLabel
+                          : undefined;
+                    return (
+                      <li key={item.to}>
+                        <NavLink
+                          to={item.to}
+                          data-testid={item.testId}
+                          aria-current={active ? 'page' : undefined}
+                          aria-label={
+                            badgeAriaLabel ? `${displayLabel}，${badgeAriaLabel}` : undefined
+                          }
+                          className={`tide-nav-link flex items-center gap-3 px-3.5 py-2 rounded-xl text-sm font-medium motion-safe:transition-colors ${FOCUS_RING} ${
+                            active
+                              ? 'bg-[#FCEEE8] text-[#B35B3D]'
+                              : 'text-[#6E6259] hover:bg-[#FAF7F2] hover:text-[#2C2520]'
+                          }`}
+                        >
+                          <Icon
+                            className="w-[18px] h-[18px] shrink-0"
+                            strokeWidth={active ? 2.1 : 1.8}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate flex-1">{displayLabel}</span>
+                          {badgeCount > 0 && (
+                            <span
+                              data-testid={`${item.testId}-badge`}
+                              aria-label={badgeAriaLabel}
+                              className="bg-[#dc2626] text-white font-semibold text-[11px] leading-none min-w-[20px] h-5 px-1.5 rounded-full inline-flex items-center justify-center ml-auto shrink-0 shadow-xs tabular-nums"
+                            >
+                              {formatBadgeCount(badgeCount)}
+                            </span>
+                          )}
+                          {showUpdateDot && (
+                            <span
+                              data-testid="nav-update-dot"
+                              aria-hidden="true"
+                              className="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#FCEEE8] border border-[#F0C8B8] text-[10px] font-semibold leading-none text-[#8F4329] shrink-0"
+                            >
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#C86D4E] shrink-0" />
+                              <span>{availableUpdate.badgeText}</span>
+                            </span>
+                          )}
+                        </NavLink>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            );
+          })}
         </nav>
 
         <div className="world-divider p-3 border-t border-[#F2ECE3] space-y-2">
@@ -867,22 +940,62 @@ export function Layout({ children }: { children: ReactNode }) {
           style={{ paddingTop: 'max(0.65rem, var(--sat))' }}
         >
           <div className="flex items-center gap-2 min-w-0 flex-1">
-            <button
-              type="button"
-              onClick={() => navigate('/')}
-              className={`flex items-center gap-2 shrink-0 text-left cursor-pointer group rounded-lg max-w-[52%] ${FOCUS_RING}`}
-            >
-              <div
-                aria-hidden="true"
-                className="world-brand-badge w-7 h-7 rounded-lg bg-[#FCEEE8] border border-[#F3D8CC] text-[#C86D4E] flex items-center justify-center text-xs font-semibold shrink-0"
-              >
-                {worldBadgeChar}
+            {activeMoreItem && activeMoreLabel && ActiveMoreIcon ? (
+              <div className="flex items-center gap-1.5 min-w-0 shrink-0 max-w-[64%]">
+                <button
+                  type="button"
+                  onClick={() => navigate('/')}
+                  aria-label={`返回${worldName}`}
+                  title={`返回${worldName}`}
+                  className={`min-w-8 min-h-8 -ml-0.5 inline-flex items-center justify-center rounded-xl shrink-0 cursor-pointer group ${FOCUS_RING}`}
+                >
+                  <div
+                    aria-hidden="true"
+                    className="world-brand-badge w-7 h-7 rounded-lg bg-[#FCEEE8] border border-[#F3D8CC] text-[#C86D4E] flex items-center justify-center text-xs font-semibold shrink-0 group-hover:border-[#E2B5A2] motion-safe:transition-colors"
+                  >
+                    {worldBadgeChar}
+                  </div>
+                </button>
+                <ChevronRight
+                  className="world-brand-subtitle w-3.5 h-3.5 text-[#B5A89D] shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <ActiveMoreIcon
+                    className="w-3.5 h-3.5 shrink-0 text-[var(--w-accent)]"
+                    strokeWidth={2}
+                    aria-hidden="true"
+                  />
+                  <span
+                    data-testid="mobile-header-page-title"
+                    className="world-brand-title text-sm font-semibold text-[#2C2520] truncate leading-tight"
+                  >
+                    {activeMoreLabel}
+                  </span>
+                </span>
               </div>
-              <span className="world-brand-title text-sm font-semibold text-[#2C2520] truncate leading-tight group-hover:text-[#C86D4E] motion-safe:transition-colors">
-                {worldName}
-              </span>
-            </button>
-            <div className="world-loc-card inline-flex items-center gap-1 min-w-0 px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EFE8DC] text-[11px] text-[#6E6259]">
+            ) : (
+              <button
+                type="button"
+                onClick={() => navigate('/')}
+                className={`flex items-center gap-2 shrink-0 text-left cursor-pointer group rounded-lg max-w-[52%] ${FOCUS_RING}`}
+              >
+                <div
+                  aria-hidden="true"
+                  className="world-brand-badge w-7 h-7 rounded-lg bg-[#FCEEE8] border border-[#F3D8CC] text-[#C86D4E] flex items-center justify-center text-xs font-semibold shrink-0"
+                >
+                  {worldBadgeChar}
+                </div>
+                <span className="world-brand-title text-sm font-semibold text-[#2C2520] truncate leading-tight group-hover:text-[#C86D4E] motion-safe:transition-colors">
+                  {worldName}
+                </span>
+              </button>
+            )}
+            <div
+              className={`world-loc-card inline-flex items-center gap-1 min-w-0 px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EFE8DC] text-[11px] text-[#6E6259] ${
+                activeMoreItem ? 'ml-auto' : ''
+              }`}
+            >
               <MapPin className="w-3 h-3 text-[#5E836D] shrink-0" aria-hidden="true" />
               <span className="truncate">
                 {currentLoc ? `${currentLoc.place.name} · ${currentLoc.room.name}` : `${worldShortName}漫步中`}
