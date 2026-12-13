@@ -397,6 +397,7 @@ class PromptComposer:
         worldbook_engine: Any = None,
         memory_retriever: Any = None,
         wardrobe_service: Any = None,
+        tv_service: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -407,6 +408,7 @@ class PromptComposer:
         self.worldbook_engine = worldbook_engine
         self.memory_retriever = memory_retriever
         self.wardrobe_service = wardrobe_service
+        self.tv_service = tv_service
         self._last_schedule_fp_by_char: dict[str, str] = {}
 
     async def build(
@@ -423,6 +425,7 @@ class PromptComposer:
         now_utc: datetime | None = None,
         voice_directive: str | dict[str, Any] | None = None,
         group_members: Sequence[str | dict[str, Any]] | None = None,
+        ephemeral_images: list[dict[str, str]] | None = None,
     ) -> ComposedPrompt:
         char_row = await self.db.fetchone(
             "SELECT * FROM characters WHERE id = ?",
@@ -845,6 +848,7 @@ class PromptComposer:
                         room_key=effective_room_key or None,
                         group_members=group_members,
                         world_name=world_name,
+                        active_world_id=active_world_id,
                     )
                     if on_demand_tl:
                         on_demand_timeline_text = on_demand_tl
@@ -982,6 +986,51 @@ class PromptComposer:
                 slot_manifests.append(entry_meta)
 
         final_recalled_memory_ids = _dedupe_int_ids(final_recalled_memory_ids)
+
+        # Attach transient TV live frame(s) strictly in memory (NEVER persisted to DB or static_prefix).
+        if ephemeral_images:
+            ephemeral_parts: list[dict[str, Any]] = []
+            first_caption = ""
+            for raw_img in ephemeral_images:
+                if not isinstance(raw_img, dict):
+                    continue
+                data_uri = str(raw_img.get("data_uri") or raw_img.get("url") or "").strip()
+                if not data_uri:
+                    continue
+                if not first_caption:
+                    first_caption = str(raw_img.get("caption") or "").strip()
+                ephemeral_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": data_uri},
+                    }
+                )
+            if ephemeral_parts:
+                if messages and messages[-1].get("role") == "user":
+                    last_msg = dict(messages[-1])
+                    last_content = last_msg.get("content", "")
+                    if isinstance(last_content, list):
+                        last_msg["content"] = [*last_content, *ephemeral_parts]
+                    else:
+                        parts: list[dict[str, Any]] = []
+                        if str(last_content or ""):
+                            parts.append({"type": "text", "text": str(last_content)})
+                        parts.extend(ephemeral_parts)
+                        last_msg["content"] = parts
+                    messages[-1] = last_msg
+                else:
+                    cue_text = (
+                        first_caption
+                        if (first_caption and "电视" in first_caption)
+                        else (f"[电视实时画面] {first_caption}" if first_caption else "[电视实时画面]")
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": [{"type": "text", "text": cue_text}, *ephemeral_parts],
+                        }
+                    )
+                vision_stats["ephemeral_tv_images"] = len(ephemeral_parts)
 
         # Append constant <voice> tool spec to static_prefix tail (byte-stable across turns for KV-Cache).
         static_blocks.append(VOICE_TOOL_STATIC_SPEC)
@@ -1466,6 +1515,7 @@ class PromptComposer:
         room_key: str | None = None,
         group_members: Sequence[str | dict[str, Any]] | None = None,
         world_name: str = "潮汐小镇",
+        active_world_id: str | None = None,
     ) -> tuple[str, str]:
         resolved_now_utc = effective_now_utc or now_utc or datetime.now(timezone.utc)
         current_dt = resolved_now_utc.astimezone(local_tz)
@@ -1680,6 +1730,38 @@ class PromptComposer:
                     lines.append(mood_line)
             except Exception as exc:
                 logger.warning("State prompt formatting failed for %s: %s", character_id, exc)
+
+        if self.tv_service is not None:
+            target_room_id = (
+                (active_loc["room_id"] if active_loc else None)
+                if channel == "in_person"
+                else (char_loc["room_id"] if char_loc else None)
+            )
+            if target_room_id:
+                try:
+                    build_tv_fn = getattr(self.tv_service, "build_room_live_state", None)
+                    if callable(build_tv_fn):
+                        tv_live_res = build_tv_fn(
+                            world_id=active_world_id or BUILTIN_TIDE_TOWN_WORLD_ID,
+                            room_id=target_room_id,
+                            channel=channel,
+                        )
+                        tv_live_text = (
+                            await tv_live_res if inspect.isawaitable(tv_live_res) else tv_live_res
+                        )
+                        if isinstance(tv_live_text, str) and tv_live_text.strip():
+                            clean_tv_live = tv_live_text.strip()
+                            extra_norm = " ".join((extra_text or "").split())
+                            tv_norm = " ".join(clean_tv_live.split())
+                            if not extra_norm or tv_norm not in extra_norm:
+                                lines.append(clean_tv_live)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "TV live state rendering failed for char=%s room=%s: %s",
+                        character_id,
+                        target_room_id,
+                        exc,
+                    )
 
         if extra_text and extra_text.strip():
             lines.append(extra_text)

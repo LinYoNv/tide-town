@@ -42,12 +42,22 @@ import {
   Search,
   Volume2,
   ImagePlus,
+  Tv,
 } from 'lucide-react';
+import {
+  getCachedTvConfig,
+  getTvConfigCached,
+  getTvSession,
+  openTv,
+  subscribeTvConfig,
+  syncTvState,
+} from '../api/tv';
 import {
   ChatMessageBubble,
   type AudioAssetReadyMeta,
   type GenerateImageRequestMode,
 } from '../components/chat/ChatMessageBubble';
+import { TvPlayerPanel } from '../components/chat/TvPlayerPanel';
 import {
   ChatComposer,
   compressImageFilesForUpload,
@@ -100,6 +110,7 @@ import {
   isTestOnlyProactivePush,
   registerActivePhoneRoom,
 } from '../lib/proactiveBridge';
+import type { TvConfigResponse, TvRoomSession } from '../lib/tvTypes';
 import type {
   Character,
   CharacterTransit,
@@ -133,11 +144,19 @@ const TIMELINE_PAGE_SIZE = 50;
 const MAX_JUMP_FETCH_PAGES = 4;
 const NEAR_BOTTOM_THRESHOLD_PX = DEFAULT_NEAR_BOTTOM_THRESHOLD_PX;
 const AUTOPLAY_VOICE_STORAGE_KEY = 'rp_town_chat_autoplay_voice';
+const TV_PRE_SEND_SYNC_TIMEOUT_MS = 180;
 const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D4E]';
 const EMPTY_TRANSITS: CharacterTransit[] = [];
 const EMPTY_CHARS: Character[] = [];
 const EMPTY_IDS: string[] = [];
+
+function readIsMobileViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(max-width: 1023px)').matches;
+}
 
 function readStoredAutoPlayVoice(): boolean {
   try {
@@ -503,6 +522,20 @@ function readTrimmedString(val: unknown): string | undefined {
   if (typeof val !== 'string') return undefined;
   const trimmed = val.trim();
   return trimmed ? trimmed : undefined;
+}
+
+function extractTvSessionFromWs(raw: Record<string, unknown>): TvRoomSession | null {
+  const inner = unwrapWsPayload(raw);
+  const candidate =
+    inner.session && typeof inner.session === 'object' && !Array.isArray(inner.session)
+      ? (inner.session as Record<string, unknown>)
+      : inner;
+  const roomIdVal = readTrimmedString(candidate.room_id);
+  const worldIdVal = readTrimmedString(candidate.world_id);
+  if (!roomIdVal || !worldIdVal || typeof candidate.is_open !== 'boolean') {
+    return null;
+  }
+  return candidate as unknown as TvRoomSession;
 }
 
 function parseTimestampMs(iso?: string | null): number | null {
@@ -1426,7 +1459,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const characters = useAppStore((s) => s.characters);
   const userRoomId = useAppStore((s) => s.userRoomId);
   const systemConfig = useAppStore((s) => s.systemConfig);
+  const authStatus = useAppStore((s) => s.authStatus);
   const activeWorld = useAppStore((s) => s.activeWorld);
+  const activeWorldId = activeWorld?.id ?? null;
   const worldName = activeWorld?.name || '潮汐小镇';
   const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
   const movedNotice = useAppStore((s) => s.movedNotice);
@@ -1674,6 +1709,28 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [pendingWearNowMap, setPendingWearNowMap] = useState<Record<string, boolean>>({});
   const [busyPendingGiftId, setBusyPendingGiftId] = useState<string | null>(null);
 
+  // Optional TV extension state (strictly gated to in_person configured TV room)
+  const [tvConfigResp, setTvConfigResp] = useState<TvConfigResponse | null>(() =>
+    getCachedTvConfig(),
+  );
+  const [tvSession, setTvSession] = useState<TvRoomSession | null>(null);
+  const [tvPanelOpen, setTvPanelOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(readIsMobileViewport);
+
+  const tvConfig = tvConfigResp?.config ?? null;
+  const tvWorldMatches =
+    !activeWorldId || !tvConfigResp || tvConfigResp.active_world_id === activeWorldId;
+  const isTvRoom = Boolean(
+    mode === 'in_person' &&
+      roomId &&
+      tvConfig?.enabled === true &&
+      tvConfigResp?.active_room_valid &&
+      tvConfigResp.active_room_id === roomId &&
+      tvWorldMatches,
+  );
+  const tvTargetWorldId = activeWorldId ?? tvConfigResp?.active_world_id ?? null;
+  const showTvPanel = isTvRoom && tvPanelOpen && Boolean(roomId);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const composerHandleRef = useRef<ChatComposerHandle | null>(null);
@@ -1714,6 +1771,21 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   modeRef.current = mode;
   const activeRoomKeyRef = useRef(roomKey);
   activeRoomKeyRef.current = roomKey;
+  const tvTimeReportRef = useRef<
+    (() => { currentTimeSec: number; isPlaying: boolean; subtitleExcerpt: string | null }) | null
+  >(null);
+  const tvSessionRef = useRef<TvRoomSession | null>(tvSession);
+  tvSessionRef.current = tvSession;
+  const isTvRoomRef = useRef(isTvRoom);
+  isTvRoomRef.current = isTvRoom;
+  const tvTargetWorldIdRef = useRef<string | null>(tvTargetWorldId);
+  tvTargetWorldIdRef.current = tvTargetWorldId;
+  const activeTvTargetKeyRef = useRef('');
+  activeTvTargetKeyRef.current = isTvRoom && roomId ? `${tvTargetWorldId ?? ''}:${roomId}` : '';
+  const tvOpeningRef = useRef(false);
+  const tvSessionMutationSeqRef = useRef(0);
+  const tvPanelUserToggledRef = useRef(false);
+  const lastSentTvSubtitleRef = useRef<string | null>(null);
   const proactiveRefreshSeqRef = useRef(0);
   const phoneReadAckSeqByRoomRef = useRef<Map<string, number>>(new Map());
   const pendingUnseqPhoneCharReplyRef = useRef(false);
@@ -4242,6 +4314,142 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     );
   }, [fetchCharacterOutfit, loadWardrobeForChar]);
 
+  // Responsive viewport matchMedia listener for TV split/stacked layout
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mql = window.matchMedia('(max-width: 1023px)');
+    const handleChange = (ev: MediaQueryListEvent) => {
+      setIsMobileViewport(ev.matches);
+    };
+    setIsMobileViewport(mql.matches);
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleChange);
+      return () => mql.removeEventListener('change', handleChange);
+    }
+    mql.addListener(handleChange);
+    return () => mql.removeListener(handleChange);
+  }, []);
+
+  // Subscribe to TV config updates & lazily warm cache (only for in-person rooms, never blocks chat)
+  useEffect(() => {
+    const unsub = subscribeTvConfig((next) => {
+      setTvConfigResp(next);
+    });
+    if (mode !== 'in_person' || authStatus !== 'authenticated') {
+      return unsub;
+    }
+    let cancelled = false;
+    void getTvConfigCached({ expectedWorldId: activeWorldId })
+      .then((res) => {
+        if (!cancelled) setTvConfigResp(res);
+      })
+      .catch((err) => {
+        console.warn('[ChatRoomPage] getTvConfigCached failed:', err);
+      });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [mode, authStatus, activeWorldId]);
+
+  // Hydrate TV room session & subscribe to real-time `tv.state_updated` WS events ONLY in active TV room
+  useEffect(() => {
+    tvPanelUserToggledRef.current = false;
+    lastSentTvSubtitleRef.current = null;
+    tvOpeningRef.current = false;
+    setTvSession(null);
+    setTvPanelOpen(false);
+
+    if (!isTvRoom || !roomId || authStatus !== 'authenticated') {
+      tvTimeReportRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    const expectedRoomId = roomId;
+    const expectedWorldId = tvTargetWorldId;
+    const fetchStartSeq = tvSessionMutationSeqRef.current;
+
+    const unsubscribeTvWs = townWs.subscribeTypes(['tv.state_updated'], (msg) => {
+      if (cancelled) return;
+      const incoming = extractTvSessionFromWs(msg);
+      if (!incoming) return;
+      if (incoming.room_id !== expectedRoomId) return;
+      if (expectedWorldId && incoming.world_id !== expectedWorldId) return;
+      tvSessionMutationSeqRef.current += 1;
+      setTvSession(incoming);
+    });
+
+    void getTvSession(expectedRoomId, expectedWorldId ?? undefined)
+      .then((sess) => {
+        if (cancelled) return;
+        if (tvSessionMutationSeqRef.current === fetchStartSeq) {
+          setTvSession(sess);
+        }
+        if (sess.is_open && !tvPanelUserToggledRef.current) {
+          setTvPanelOpen(true);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.warn('[ChatRoomPage] getTvSession failed:', expectedRoomId, err);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      unsubscribeTvWs();
+    };
+  }, [isTvRoom, roomId, tvTargetWorldId, authStatus]);
+
+  const handleTvSessionChange = useCallback((next: TvRoomSession) => {
+    tvSessionMutationSeqRef.current += 1;
+    setTvSession(next);
+  }, []);
+
+  const handleCloseTvPanel = useCallback(() => {
+    tvPanelUserToggledRef.current = true;
+    setTvPanelOpen(false);
+  }, []);
+
+  const handleToggleTvPanel = useCallback(async () => {
+    if (!isTvRoom || !roomId) return;
+    setHeaderMoreOpen(false);
+    tvPanelUserToggledRef.current = true;
+
+    if (tvPanelOpen) {
+      setTvPanelOpen(false);
+      return;
+    }
+
+    setTvPanelOpen(true);
+    if (tvSessionRef.current?.is_open || tvOpeningRef.current) {
+      return;
+    }
+
+    const targetKey = activeTvTargetKeyRef.current;
+    const targetWorldId = tvTargetWorldIdRef.current;
+    tvOpeningRef.current = true;
+    try {
+      const opened = await openTv(roomId, targetWorldId ?? undefined);
+      if (activeTvTargetKeyRef.current === targetKey) {
+        tvSessionMutationSeqRef.current += 1;
+        setTvSession(opened);
+      }
+    } catch (err) {
+      if (activeTvTargetKeyRef.current === targetKey) {
+        console.warn('[ChatRoomPage] openTv failed:', err);
+        pushApiError(err, '打开房间电视失败');
+      }
+    } finally {
+      if (activeTvTargetKeyRef.current === targetKey) {
+        tvOpeningRef.current = false;
+      }
+    }
+  }, [isTvRoom, roomId, tvPanelOpen, pushApiError]);
+
   const handleGoToCharacter = async (char: Character) => {
     if (!char.room_id || movingToCharId) return;
     setMovingToCharId(char.id);
@@ -5492,6 +5700,59 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       hasActiveSseRef.current = true;
 
       try {
+        if (isTvRoomRef.current && tvSessionRef.current?.is_open && roomId && tvTimeReportRef.current) {
+          try {
+            const snap = tvTimeReportRef.current();
+            const currentSess = tvSessionRef.current;
+            const timeDiff = Math.abs(snap.currentTimeSec - (currentSess.current_time_sec ?? 0));
+            const playingChanged = snap.isPlaying !== Boolean(currentSess.is_playing);
+            const subtitleTrimmed = snap.subtitleExcerpt?.trim() || null;
+            const subtitleChanged =
+              Boolean(subtitleTrimmed) && subtitleTrimmed !== lastSentTvSubtitleRef.current;
+
+            if (timeDiff >= 0.5 || playingChanged || subtitleChanged) {
+              lastSentTvSubtitleRef.current = subtitleTrimmed;
+              const targetKey = activeTvTargetKeyRef.current;
+              const syncPromise = syncTvState({
+                room_id: roomId,
+                world_id: tvTargetWorldIdRef.current ?? undefined,
+                current_time_sec: snap.currentTimeSec,
+                is_playing: snap.isPlaying,
+                subtitle_excerpt: subtitleTrimmed,
+                user_typing: true,
+              })
+                .then((updated) => {
+                  if (activeTvTargetKeyRef.current === targetKey) {
+                    handleTvSessionChange(updated);
+                  }
+                })
+                .catch((err) => {
+                  console.warn('[ChatRoomPage] pre-send syncTvState failed:', err);
+                });
+
+              let timerId: number | null = null;
+              await Promise.race([
+                syncPromise,
+                new Promise<void>((resolve) => {
+                  timerId = window.setTimeout(resolve, TV_PRE_SEND_SYNC_TIMEOUT_MS);
+                }),
+              ]);
+              if (timerId !== null) {
+                window.clearTimeout(timerId);
+              }
+            }
+          } catch (err) {
+            console.warn('[ChatRoomPage] pre-send TV snapshot read failed:', err);
+          }
+          if (
+            session.detached ||
+            session.userStopped ||
+            activeRoomKeyRef.current !== session.roomKey
+          ) {
+            return;
+          }
+        }
+
         await api.sendChatStream(
           {
             channel: mode,
@@ -5555,6 +5816,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       applyStreamError,
       applyStreamDone,
       syncLatestRoomStateSilent,
+      handleTvSessionChange,
     ],
   );
 
@@ -5916,6 +6178,46 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {isTvRoom && (
+              <button
+                type="button"
+                data-testid="chat-tv-toggle"
+                aria-pressed={tvPanelOpen}
+                aria-label={
+                  tvPanelOpen
+                    ? '收起电视面板'
+                    : tvSession?.is_open
+                      ? '展开电视面板（电视开着）'
+                      : '打开房间电视'
+                }
+                title={
+                  tvPanelOpen
+                    ? '收起电视面板（保持电视开启）'
+                    : tvSession?.is_open
+                      ? '展开电视面板（电视开着）'
+                      : '打开房间电视'
+                }
+                onClick={() => void handleToggleTvPanel()}
+                className={`relative min-w-9 min-h-9 px-2 sm:px-2.5 py-2 inline-flex items-center justify-center gap-1 rounded-xl border transition-colors cursor-pointer ${FOCUS_RING} ${
+                  tvPanelOpen
+                    ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#B35B3D]'
+                    : tvSession?.is_open
+                      ? 'bg-[#FDF4EE] hover:bg-[#FCEEE8] border-[#E8B8A2] text-[#B35B3D]'
+                      : 'bg-[#FAF7F2] hover:bg-[#FCEEE8] border-[#E8E0D5] text-[#6E6259] hover:text-[#B35B3D]'
+                }`}
+              >
+                <Tv className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline text-xs font-medium whitespace-nowrap">电视</span>
+                {tvSession?.is_open && !tvPanelOpen && (
+                  <span
+                    data-testid="chat-tv-open-indicator"
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#C86D4E] ring-2 ring-[#FDF4EE]"
+                  />
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               data-testid="chat-search-toggle"
@@ -6347,6 +6649,33 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         )}
       </header>
 
+      {/* Main Workspace Area: stable wrapper preserves messageListRef, ResizeObserver, audio & composer across TV toggles */}
+      <div
+        className={
+          showTvPanel
+            ? 'flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden'
+            : 'flex-1 min-h-0 flex flex-col overflow-hidden'
+        }
+      >
+        {showTvPanel && roomId && (
+          <div
+            data-testid="chat-tv-pane"
+            className="shrink-0 max-w-full max-h-[54dvh] overflow-y-auto border-b border-[#E8E0D5]/80 px-2.5 pt-2 pb-2 lg:max-h-none lg:w-[430px] xl:w-[480px] lg:border-b-0 lg:border-r lg:p-3"
+          >
+            <TvPlayerPanel
+              roomId={roomId}
+              worldId={tvTargetWorldId ?? undefined}
+              session={tvSession}
+              config={tvConfig}
+              isMobile={isMobileViewport}
+              onSessionChange={handleTvSessionChange}
+              onClosePanel={handleCloseTvPanel}
+              onTimeReportRef={tvTimeReportRef}
+            />
+          </div>
+        )}
+
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col">
       {/* 3A Auto-Gift Added Undo Micro-Banner */}
       {giftUndoBanners.length > 0 && (
         <div className="shrink-0">
@@ -7353,6 +7682,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           />
         </div>
       </footer>
+        </div>
+      </div>
 
       {/* Shared Native <dialog> Outfit Quick Popover */}
       <OutfitQuickPopover

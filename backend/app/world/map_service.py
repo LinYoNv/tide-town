@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -866,11 +867,31 @@ class MapService:
         settings: Settings,
         ws_hub: Any = None,
         transit_service: Any = None,
+        tv_service: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
         self.ws_hub = ws_hub
         self.transit_service = transit_service
+        self.tv_service = tv_service
+
+    async def _notify_tv_room_removed(self, world_id: str, room_id: str) -> None:
+        if self.tv_service is None:
+            return
+        hook = getattr(self.tv_service, "on_room_removed", None)
+        if not callable(hook):
+            return
+        try:
+            res = hook(world_id, room_id)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "MapService tv_service.on_room_removed failed (world_id=%s, room_id=%s): %r",
+                world_id,
+                room_id,
+                exc,
+            )
 
     async def _broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
         if self.ws_hub is None:
@@ -1612,6 +1633,10 @@ class MapService:
         )
         assert updated_row is not None
         place = _row_to_place(updated_row, self.settings)
+        if validated.get("enabled") == 0 and self.tv_service is not None:
+            place_rooms = await self.db.fetchall("SELECT id FROM rooms WHERE place_id = ?", (place_id,))
+            for pr in place_rooms:
+                await self._notify_tv_room_removed(place["world_id"], str(pr["id"]))
         await self._broadcast(
             "map.updated",
             {"action": "place_updated", "world_id": place["world_id"], "place_id": place_id, "place": place},
@@ -1815,6 +1840,8 @@ class MapService:
             await self._cleanup_unreferenced_asset(old_cover_asset)
         for aid in old_room_assets:
             await self._cleanup_unreferenced_asset(aid)
+        for deleted_rid in deleted_room_ids:
+            await self._notify_tv_room_removed(place_wid, deleted_rid)
 
         await self._broadcast(
             "map.updated",
@@ -2158,6 +2185,8 @@ class MapService:
         assert updated_row is not None
         room = _row_to_room(updated_row, target_floors)
         room["bg_image_url"] = self._resolve_room_bg_url(room["id"], room["bg_image_url"], world_id=target_wid)
+        if validated.get("enabled") == 0:
+            await self._notify_tv_room_removed(target_wid, room_id)
         await self._broadcast(
             "map.updated",
             {"action": "room_updated", "world_id": target_wid, "room_id": room_id, "place_id": room["place_id"], "room": room},
@@ -2196,6 +2225,8 @@ class MapService:
 
         if old_bg_asset:
             await self._cleanup_unreferenced_asset(old_bg_asset)
+
+        await self._notify_tv_room_removed(place_wid, room_id)
 
         await self._broadcast(
             "map.updated",

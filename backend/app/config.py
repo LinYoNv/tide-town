@@ -150,6 +150,10 @@ class Settings:
     def releases_dir(self) -> Path:
         return self.data_dir / "releases"
 
+    @property
+    def tv_cache_dir(self) -> Path:
+        return self.data_dir / "tv-cache"
+
     def ensure_data_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -164,6 +168,7 @@ class Settings:
             self.character_assets_dir,
             self.user_assets_dir,
             self.releases_dir,
+            self.tv_cache_dir,
         ):
             private_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             try:

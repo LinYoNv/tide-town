@@ -966,6 +966,79 @@ class LLMClient:
             provider_key_name=resolved_key.provider_key_name,
         )
 
+    async def resolve_explicit_route(
+        self,
+        provider_id: str,
+        provider_key_id: str | None,
+        model_id: str,
+        *,
+        purpose: str = "utility_default",
+    ) -> ResolvedRoute:
+        """Resolve an explicit (provider_id, provider_key_id, model_id) chat route with strict validation."""
+        clean_provider_id = str(provider_id or "").strip()
+        clean_model_id = str(model_id or "").strip()
+        clean_key_id = (
+            provider_key_id.strip()
+            if isinstance(provider_key_id, str) and provider_key_id.strip()
+            else None
+        )
+        if not clean_provider_id or not clean_model_id:
+            raise AppError(
+                "ERR_MODEL_ROUTE_UNCONFIGURED",
+                f"显式模型路由 '{purpose}' 缺少供应商或模型 ID",
+                status_code=400,
+                detail={"purpose": purpose, "provider_id": clean_provider_id, "model_id": clean_model_id},
+            )
+
+        prov_row = await self.db.fetchone("SELECT * FROM providers WHERE id = ?", (clean_provider_id,))
+        if prov_row is None or not prov_row["enabled"]:
+            raise AppError(
+                "ERR_MODEL_ROUTE_UNCONFIGURED",
+                f"显式路由指向的供应商 '{clean_provider_id}' 不存在或已禁用",
+                status_code=400,
+                detail={"purpose": purpose, "provider_id": clean_provider_id},
+            )
+
+        protocol = str(prov_row["protocol"] or "").strip()
+        if protocol not in ("openai_chat", "openai_responses", "gemini_native"):
+            raise AppError(
+                "ERR_UNSUPPORTED_PROTOCOL",
+                f"显式路由不支持供应商协议: {protocol}",
+                status_code=400,
+                detail={"purpose": purpose, "provider_id": clean_provider_id, "protocol": protocol},
+            )
+
+        resolved_key = await resolve_provider_key(
+            self.db,
+            self.secrets,
+            prov_row,
+            purpose=purpose,
+            model_id=clean_model_id,
+            requested_key_id=clean_key_id,
+            strict=True,
+        )
+        assert resolved_key is not None  # strict=True raises on decryption failure
+
+        provider_dict: dict[str, Any] = {
+            "id": prov_row["id"],
+            "name": prov_row["name"],
+            "protocol": protocol,
+            "base_url": prov_row["base_url"],
+            "api_key": resolved_key.api_key,
+            "provider_key_id": resolved_key.provider_key_id,
+            "provider_key_name": resolved_key.provider_key_name,
+            "is_aether_tunnel": bool(prov_row["is_aether_tunnel"]),
+            "extra_headers": _parse_json_dict(prov_row["extra_headers_json"]),
+            "enabled": bool(prov_row["enabled"]),
+        }
+        return ResolvedRoute(
+            provider=provider_dict,
+            model_id=clean_model_id,
+            params={},
+            provider_key_id=resolved_key.provider_key_id,
+            provider_key_name=resolved_key.provider_key_name,
+        )
+
     async def resolve_fallback_route(
         self,
         purpose: str,
@@ -1464,7 +1537,7 @@ class LLMClient:
         state.wire_request = wire_request
 
         filter_english_cot = False
-        if provider["is_aether_tunnel"]:
+        if provider.get("is_aether_tunnel"):
             cfg_flag = await self.db.get_config("aether_filter_english_cot", True)
             filter_english_cot = bool(cfg_flag)
 
@@ -2019,17 +2092,22 @@ class LLMClient:
         cancel_event: asyncio.Event | None = None,
         disable_thinking: bool | None = None,
         allow_fallback: bool = True,
+        route_override: ResolvedRoute | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
-        primary_route = await self.resolve_route(purpose)
+        if route_override is not None:
+            primary_route = route_override
+            fallback_route = None
+        else:
+            primary_route = await self.resolve_route(purpose)
+            fallback_route = (
+                await self.resolve_fallback_route(purpose, primary_route)
+                if allow_fallback
+                else None
+            )
+
         merged_params = dict(primary_route.params)
         if params:
             merged_params.update(params)
-
-        fallback_route = (
-            await self.resolve_fallback_route(purpose, primary_route)
-            if allow_fallback
-            else None
-        )
 
         primary_trace_id = f"tr_{uuid.uuid4().hex[:16]}"
         primary_start_mono = time.monotonic()
@@ -2322,6 +2400,7 @@ class LLMClient:
         cancel_event: asyncio.Event | None = None,
         disable_thinking: bool | None = None,
         allow_fallback: bool = True,
+        route_override: ResolvedRoute | None = None,
     ) -> LLMResult:
         final_result: LLMResult | None = None
         async for chunk in self.stream_chat(
@@ -2334,6 +2413,7 @@ class LLMClient:
             cancel_event=cancel_event,
             disable_thinking=disable_thinking,
             allow_fallback=allow_fallback,
+            route_override=route_override,
         ):
             if chunk.kind == "done" and chunk.result is not None:
                 final_result = chunk.result

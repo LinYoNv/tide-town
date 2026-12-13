@@ -42,6 +42,7 @@ from app.image_gen.chat_image import (
     resolve_chat_image_target,
 )
 from app.prompt.composer import ComposedPrompt, PromptComposer, format_voice_directive
+from app.world.map_service import get_active_world_id
 from app.world.rest_gate import DEFAULT_ASLEEP_NOTICE, is_emergency_message
 
 logger = logging.getLogger(__name__)
@@ -401,6 +402,7 @@ class TurnOrchestrator:
         wardrobe_service: Any = None,
         image_gen_service: Any = None,
         transit_service: Any = None,
+        tv_service: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -419,6 +421,7 @@ class TurnOrchestrator:
         self.wardrobe_service = wardrobe_service
         self.image_gen_service = image_gen_service
         self.transit_service = transit_service
+        self.tv_service = tv_service
 
         self._room_turns: dict[str, _ActiveTurn] = {}
         self._room_turn_counter: dict[str, int] = {}
@@ -430,6 +433,95 @@ class TurnOrchestrator:
         self._voice_meta_lock: asyncio.Lock = asyncio.Lock()
         self.post_turn_hook_timeout_s: float = DEFAULT_POST_TURN_HOOK_TIMEOUT_S
         self.post_turn_summary_timeout_s: float = DEFAULT_POST_TURN_SUMMARY_TIMEOUT_S
+
+    def set_tv_service(self, tv_service: Any) -> None:
+        """Bind or update the optional TvService instance."""
+        self.tv_service = tv_service
+
+    async def _notify_tv_user_activity(self, *, channel: str, room_id: str | None) -> None:
+        """Lock-free instant cancellation of any pending/running TV auto-comment before acquiring room lock."""
+        if channel != "in_person" or not room_id or self.tv_service is None:
+            return
+        notify_fn = getattr(self.tv_service, "notify_user_activity", None)
+        if not callable(notify_fn):
+            return
+        try:
+            active_wid = await get_active_world_id(self.db)
+            notify_fn(active_wid, room_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("tv_service.notify_user_activity failed (room_id=%s): %s", room_id, exc)
+
+    async def _resolve_active_tv_tag(
+        self,
+        *,
+        channel: str,
+        room_id: str | None,
+        world_id: str | None = None,
+    ) -> dict[str, str] | None:
+        if channel != "in_person" or not room_id or self.tv_service is None:
+            return None
+        get_tag_fn = getattr(self.tv_service, "get_active_tv_tag", None)
+        if not callable(get_tag_fn):
+            return None
+        try:
+            wid = world_id or await get_active_world_id(self.db)
+            res = get_tag_fn(wid, room_id)
+            tag = await res if inspect.isawaitable(res) else res
+            return tag if isinstance(tag, dict) else None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("tv_service.get_active_tv_tag failed (room_id=%s): %s", room_id, exc)
+            return None
+
+    async def _resolve_ephemeral_tv_images(
+        self,
+        *,
+        channel: str,
+        room_id: str | None,
+        world_id: str | None = None,
+    ) -> list[dict[str, str]]:
+        if channel != "in_person" or not room_id or self.tv_service is None:
+            return []
+        get_frame_fn = getattr(self.tv_service, "get_ephemeral_frame_for_chat", None)
+        if not callable(get_frame_fn):
+            return []
+        try:
+            wid = world_id or await get_active_world_id(self.db)
+            res = get_frame_fn(wid, room_id)
+            frames = await res if inspect.isawaitable(res) else res
+            return list(frames) if isinstance(frames, list) else []
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "tv_service.get_ephemeral_frame_for_chat failed (room_id=%s): %s",
+                room_id,
+                exc,
+            )
+            return []
+
+    async def _persist_tv_message_tag(
+        self,
+        message_id: int | None,
+        tv_tag: dict[str, str] | None,
+    ) -> None:
+        """Idempotently persist tv_message_tags for W1/W2 third-party video memory isolation."""
+        if message_id is None or not isinstance(tv_tag, dict):
+            return
+        world_id = str(tv_tag.get("world_id") or "").strip()
+        room_id = str(tv_tag.get("room_id") or "").strip()
+        if not world_id or not room_id:
+            return
+        tv_title = str(tv_tag.get("tv_title") or "")
+        source_kind = str(tv_tag.get("source_kind") or "")
+        try:
+            await self.db.execute_write(
+                """
+                INSERT OR IGNORE INTO tv_message_tags
+                  (message_id, world_id, room_id, tv_title, source_kind, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (int(message_id), world_id, room_id, tv_title, source_kind, utc_now_iso()),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed persisting tv_message_tags for message_id=%s: %s", message_id, exc)
 
     # ------------------------------------------------------------------
     # Background run lifecycle, active draft inspection & explicit stop
@@ -2813,6 +2905,10 @@ class TurnOrchestrator:
         if not clean_room_id and channel == "in_person" and room_key.startswith("room:"):
             clean_room_id = room_key[len("room:") :].strip()
 
+        # Lock-free instant cancellation of any pending/running TV auto-comment BEFORE room lock acquisition.
+        if channel == "in_person" and clean_room_id:
+            await self._notify_tv_user_activity(channel=channel, room_id=clean_room_id)
+
         # Fallback early arrival for direct TurnOrchestrator callers (idempotent if HTTP route already ran it).
         # Phone messages intentionally do NOT cut short a character's active walk.
         if (
@@ -2916,6 +3012,13 @@ class TurnOrchestrator:
             reply_to_message_id=reply_to_message_id,
             bump_epoch_for=speaker_targets,
         )
+        if channel == "in_person" and clean_room_id:
+            user_tv_tag = await self._resolve_active_tv_tag(
+                channel=channel,
+                room_id=clean_room_id,
+            )
+            if user_tv_tag is not None:
+                await self._persist_tv_message_tag(int(user_msg["id"]), user_tv_tag)
         user_reply_to: dict[str, Any] | None = user_msg.get("reply_to")
 
         # Record deferred phone unread cursors AFTER user_msg has an assigned seq.
@@ -3659,6 +3762,219 @@ class TurnOrchestrator:
             )
             return _result("failed", f"exception:{exc}")
 
+    async def run_tv_companion_turn(
+        self,
+        *,
+        world_id: str,
+        room_id: str,
+        trigger_context: str,
+        is_auto: bool = False,
+        max_speakers: int = 1,
+        cancel_event: asyncio.Event | None = None,
+        tv_tag: dict[str, str] | None = None,
+        ephemeral_images: list[dict[str, str]] | None = None,
+        user_note: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a watch-together companion reaction turn with strict active-world, sleep isolation,
+        non-blocking auto lock check, single-frame billing cap, and instant cancellation."""
+        clean_world_id = str(world_id or "").strip()
+        clean_room_id = str(room_id or "").strip()
+        if not clean_room_id:
+            return {"status": "skipped", "reason": "invalid_room", "speakers": []}
+
+        active_world_id = await get_active_world_id(self.db)
+        if clean_world_id and clean_world_id != active_world_id:
+            logger.info(
+                "TV companion turn skipped (inactive_world): target_world=%s active_world=%s room=%s",
+                clean_world_id,
+                active_world_id,
+                clean_room_id,
+            )
+            return {"status": "skipped", "reason": "inactive_world", "speakers": []}
+
+        room_row = await self.db.fetchone(
+            """
+            SELECT r.id, r.enabled AS room_enabled, tp.enabled AS place_enabled
+            FROM rooms r
+            JOIN town_places tp ON tp.id = r.place_id
+            WHERE r.id = ? AND tp.world_id = ?
+            """,
+            (clean_room_id, active_world_id),
+        )
+        if room_row is None or not (bool(room_row["room_enabled"]) and bool(room_row["place_enabled"])):
+            logger.info(
+                "TV companion turn skipped (room_not_in_active_world): world=%s room=%s",
+                active_world_id,
+                clean_room_id,
+            )
+            return {"status": "skipped", "reason": "room_not_in_active_world", "speakers": []}
+
+        if cancel_event is not None and cancel_event.is_set():
+            return {"status": "skipped", "reason": "cancelled", "speakers": []}
+
+        room_key = f"room:{clean_room_id}"
+        present_char_ids = await self.resolve_in_person_room_char_ids(
+            room_id=clean_room_id,
+            room_key=room_key,
+            requested_char_ids=[],
+        )
+        # Pass empty content to sleep isolation so video titles/subtitles can NEVER falsely wake sleeping residents.
+        visible_char_ids, awake_char_ids, _ = await self._evaluate_in_person_sleep_isolation(
+            room_id=clean_room_id,
+            room_key=room_key,
+            present_char_ids=present_char_ids,
+            content="",
+        )
+        if not awake_char_ids:
+            logger.info(
+                "TV companion turn skipped (no_awake_residents): world=%s room=%s present=%s",
+                active_world_id,
+                clean_room_id,
+                present_char_ids,
+            )
+            return {"status": "skipped", "reason": "no_awake_residents", "speakers": []}
+
+        lock = self._get_room_lock(room_key)
+        if is_auto and lock.locked():
+            logger.info(
+                "Auto TV companion turn skipped because room_lock is busy: room_key=%s",
+                room_key,
+            )
+            return {"status": "skipped", "reason": "room_busy", "speakers": []}
+
+        effective_cancel = cancel_event if cancel_event is not None else asyncio.Event()
+        eff_max_speakers = max(1, int(max_speakers or 1))
+        clean_note = str(user_note or "").strip()
+        clean_trigger = str(trigger_context or "").strip()
+
+        async with lock:
+            if effective_cancel.is_set():
+                return {"status": "skipped", "reason": "cancelled", "speakers": []}
+
+            if await get_active_world_id(self.db) != active_world_id:
+                return {"status": "skipped", "reason": "inactive_world", "speakers": []}
+
+            present_char_ids = await self.resolve_in_person_room_char_ids(
+                room_id=clean_room_id,
+                room_key=room_key,
+                requested_char_ids=[],
+            )
+            visible_char_ids, awake_char_ids, _ = await self._evaluate_in_person_sleep_isolation(
+                room_id=clean_room_id,
+                room_key=room_key,
+                present_char_ids=present_char_ids,
+                content="",
+            )
+            if not awake_char_ids:
+                return {"status": "skipped", "reason": "no_awake_residents", "speakers": []}
+
+            awake_set = set(awake_char_ids)
+            selected_targets: list[str]
+            if self.air_coordinator is not None:
+                decide_kwargs: dict[str, Any] = {
+                    "room_key": room_key,
+                    "user_message": clean_note,
+                    "present_characters": list(awake_char_ids),
+                }
+                if _accepts_kwarg(self.air_coordinator.decide_speakers, "trigger_context"):
+                    decide_kwargs["trigger_context"] = clean_trigger
+                if _accepts_kwarg(self.air_coordinator.decide_speakers, "cancel_event"):
+                    decide_kwargs["cancel_event"] = effective_cancel
+                decision = await self.air_coordinator.decide_speakers(**decide_kwargs)
+
+                if decision.level == "cancelled" or effective_cancel.is_set():
+                    return {"status": "skipped", "reason": "cancelled", "speakers": []}
+
+                selected_targets = [
+                    cid for cid in (decision.targets or []) if cid in awake_set
+                ][:eff_max_speakers]
+                if not selected_targets:
+                    if is_auto:
+                        return {"status": "skipped", "reason": "air_silent", "speakers": []}
+                    selected_targets = awake_char_ids[:1]
+            else:
+                selected_targets = awake_char_ids[:eff_max_speakers]
+
+            if effective_cancel.is_set():
+                return {"status": "skipped", "reason": "cancelled", "speakers": []}
+
+            effective_tv_tag = tv_tag or await self._resolve_active_tv_tag(
+                channel="in_person",
+                room_id=clean_room_id,
+                world_id=active_world_id,
+            )
+            tv_extra_dynamic: dict[str, str] | None = (
+                {"live_state": clean_trigger} if clean_trigger else None
+            )
+
+            run = _RoomGenerationRun(
+                run_id=f"run_{uuid.uuid4().hex[:12]}",
+                room_key=room_key,
+                channel="in_person",
+                kind="tv_companion",
+                cancel_event=effective_cancel,
+            )
+            self._room_runs.setdefault(room_key, []).append(run)
+
+            spoken_ids: list[str] = []
+            saved_message_ids: list[int] = []
+            aborted_any = False
+
+            try:
+                for speaker_idx, char_id in enumerate(selected_targets):
+                    if effective_cancel.is_set():
+                        aborted_any = True
+                        break
+                    # Strictly pass ephemeral_images ONLY to the first speaker (speaker_idx == 0).
+                    speaker_images = (
+                        list(ephemeral_images)
+                        if (speaker_idx == 0 and ephemeral_images)
+                        else None
+                    )
+                    outcome: dict[str, Any] = {}
+                    async for evt in self._execute_single_character_turn(
+                        char_id=char_id,
+                        channel="in_person",
+                        room_key=room_key,
+                        room_id=clean_room_id,
+                        visible_char_ids=list(visible_char_ids),
+                        extra_dynamic=tv_extra_dynamic,
+                        cancel_event=effective_cancel,
+                        cancel_reason_getter=lambda: run.cancel_reason or "tv_companion_cancelled",
+                        is_followup=False,
+                        outcome=outcome,
+                        trigger_message_id=None,
+                        merged_from_superseded=False,
+                        ephemeral_images=speaker_images,
+                        tv_tag=effective_tv_tag,
+                        is_tv_companion=True,
+                        tv_user_note=clean_note,
+                    ):
+                        await self._emit_run_event(run, evt)
+
+                    if outcome.get("aborted"):
+                        aborted_any = True
+                        break
+                    saved_msg = outcome.get("saved_msg")
+                    if not outcome.get("silent") and isinstance(saved_msg, dict) and saved_msg.get("id") is not None:
+                        spoken_ids.append(char_id)
+                        saved_message_ids.append(int(saved_msg["id"]))
+            finally:
+                await self._finalize_run(run)
+
+            if spoken_ids:
+                res: dict[str, Any] = {
+                    "status": "triggered",
+                    "speakers": spoken_ids,
+                    "message_ids": saved_message_ids,
+                }
+                if aborted_any:
+                    res["reason"] = "cancelled_partial"
+                return res
+            if aborted_any or effective_cancel.is_set():
+                return {"status": "skipped", "reason": "cancelled", "speakers": []}
+            return {"status": "skipped", "reason": "all_silent", "speakers": []}
+
     # ------------------------------------------------------------------
     # Multi-character response scheduling (serial default / parallel opt-in)
     # ------------------------------------------------------------------
@@ -3677,13 +3993,20 @@ class TurnOrchestrator:
         outcomes: list[dict[str, Any]],
         trigger_message_id: int | None = None,
         merged_from_superseded: bool = False,
+        first_speaker_ephemeral_images: list[dict[str, str]] | None = None,
+        tv_tag: dict[str, str] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Launch all target characters concurrently and interleave their stream events via a shared queue."""
         event_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         per_char_outcomes: dict[str, dict[str, Any]] = {cid: {} for cid in targets}
 
-        async def _worker(cid: str) -> None:
+        async def _worker(cid: str, speaker_idx: int) -> None:
             outcome = per_char_outcomes[cid]
+            speaker_images = (
+                list(first_speaker_ephemeral_images)
+                if (speaker_idx == 0 and first_speaker_ephemeral_images)
+                else None
+            )
             try:
                 async for evt in self._execute_single_character_turn(
                     char_id=cid,
@@ -3698,6 +4021,8 @@ class TurnOrchestrator:
                     outcome=outcome,
                     trigger_message_id=trigger_message_id,
                     merged_from_superseded=merged_from_superseded,
+                    ephemeral_images=speaker_images,
+                    tv_tag=tv_tag,
                 ):
                     await event_queue.put(("event", evt))
             except asyncio.CancelledError:
@@ -3720,7 +4045,7 @@ class TurnOrchestrator:
             finally:
                 await event_queue.put(("worker_done", cid))
 
-        tasks = [asyncio.create_task(_worker(cid)) for cid in targets]
+        tasks = [asyncio.create_task(_worker(cid, idx)) for idx, cid in enumerate(targets)]
         remaining = len(tasks)
         emitted_cancel_notice = False
 
@@ -3769,6 +4094,17 @@ class TurnOrchestrator:
     ) -> AsyncIterator[dict[str, Any]]:
         deduped_visible = _dedupe_str_ids(list(visible_char_ids))
         deduped_targets = _dedupe_str_ids(list(target_char_ids))
+        effective_room_id = room_id.strip() if isinstance(room_id, str) else ""
+        if not effective_room_id and channel == "in_person" and room_key.startswith("room:"):
+            effective_room_id = room_key[len("room:") :].strip()
+        turn_tv_tag = await self._resolve_active_tv_tag(
+            channel=channel,
+            room_id=effective_room_id or None,
+        )
+        turn_ephemeral_images = await self._resolve_ephemeral_tv_images(
+            channel=channel,
+            room_id=effective_room_id or None,
+        )
         reply_mode = await self._get_multi_char_reply_mode()
         air_active = (
             use_air_coordinator
@@ -3817,6 +4153,8 @@ class TurnOrchestrator:
                     outcomes=outcomes,
                     trigger_message_id=trigger_message_id,
                     merged_from_superseded=merged_from_superseded,
+                    first_speaker_ephemeral_images=turn_ephemeral_images or None,
+                    tv_tag=turn_tv_tag,
                 ):
                     yield evt
                 if cancel_event is not None and cancel_event.is_set():
@@ -3841,8 +4179,13 @@ class TurnOrchestrator:
                 return
 
             seq_outcomes: list[dict[str, Any]] = []
-            for char_id in targets:
+            for speaker_idx, char_id in enumerate(targets):
                 outcome: dict[str, Any] = {}
+                speaker_images = (
+                    list(turn_ephemeral_images)
+                    if (speaker_idx == 0 and turn_ephemeral_images)
+                    else None
+                )
                 async for evt in self._execute_single_character_turn(
                     char_id=char_id,
                     channel=channel,
@@ -3856,6 +4199,8 @@ class TurnOrchestrator:
                     outcome=outcome,
                     trigger_message_id=trigger_message_id,
                     merged_from_superseded=merged_from_superseded,
+                    ephemeral_images=speaker_images,
+                    tv_tag=turn_tv_tag,
                 ):
                     yield evt
                 if outcome.get("aborted"):
@@ -3951,6 +4296,8 @@ class TurnOrchestrator:
                 outcomes=initial_outcomes,
                 trigger_message_id=trigger_message_id,
                 merged_from_superseded=merged_from_superseded,
+                first_speaker_ephemeral_images=turn_ephemeral_images or None,
+                tv_tag=turn_tv_tag,
             ):
                 yield evt
             if cancel_event is not None and cancel_event.is_set():
@@ -3961,8 +4308,13 @@ class TurnOrchestrator:
                 await self.air_coordinator.build_shared_blackboard(room_key, deduped_targets)
         else:
             # Strictly sequential execution: speaker #2 sees speaker #1's complete persisted reply.
-            for char_id in decision.targets:
+            for speaker_idx, char_id in enumerate(decision.targets):
                 outcome = {}
+                speaker_images = (
+                    list(turn_ephemeral_images)
+                    if (speaker_idx == 0 and turn_ephemeral_images)
+                    else None
+                )
                 async for evt in self._execute_single_character_turn(
                     char_id=char_id,
                     channel=channel,
@@ -3976,6 +4328,8 @@ class TurnOrchestrator:
                     outcome=outcome,
                     trigger_message_id=trigger_message_id,
                     merged_from_superseded=merged_from_superseded,
+                    ephemeral_images=speaker_images,
+                    tv_tag=turn_tv_tag,
                 ):
                     yield evt
                 if outcome.get("aborted"):
@@ -4184,6 +4538,7 @@ class TurnOrchestrator:
                             outcome=followup_outcome,
                             trigger_message_id=trigger_message_id,
                             merged_from_superseded=merged_from_superseded,
+                            tv_tag=turn_tv_tag,
                         ):
                             yield evt
 
@@ -4302,6 +4657,7 @@ class TurnOrchestrator:
                         outcome=followup_outcome,
                         trigger_message_id=trigger_message_id,
                         merged_from_superseded=merged_from_superseded,
+                        tv_tag=turn_tv_tag,
                     ):
                         yield evt
 
@@ -4364,6 +4720,10 @@ class TurnOrchestrator:
         trigger_message_id: int | None = None,
         merged_from_superseded: bool = False,
         followup_style: str | None = None,
+        ephemeral_images: list[dict[str, str]] | None = None,
+        tv_tag: dict[str, str] | None = None,
+        is_tv_companion: bool = False,
+        tv_user_note: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream, persist, and schedule post-turn hooks for a single character turn."""
         draft_id = f"draft_{uuid.uuid4().hex[:10]}"
@@ -4429,14 +4789,19 @@ class TurnOrchestrator:
         yield start_evt
 
         # Resolve triggering user text once so 0ms voice intent detection & cooldown gate inform dynamic_tail.
-        latest_user_text, latest_user_msg_id, latest_user_attachments = (
-            await self._resolve_trigger_user_context(
-                char_id=char_id,
-                room_key=room_key,
-                trigger_message_id=trigger_message_id,
-                merged_from_superseded=merged_from_superseded,
+        if is_tv_companion:
+            latest_user_text = str(tv_user_note or "").strip()
+            latest_user_msg_id = None
+            latest_user_attachments = []
+        else:
+            latest_user_text, latest_user_msg_id, latest_user_attachments = (
+                await self._resolve_trigger_user_context(
+                    char_id=char_id,
+                    room_key=room_key,
+                    trigger_message_id=trigger_message_id,
+                    merged_from_superseded=merged_from_superseded,
+                )
             )
-        )
         tts_cfg = await self._load_tts_voice_config()
         voice_prohibited = bool(latest_user_text and is_voice_prohibited_request(latest_user_text))
         explicit_req = (
@@ -4498,7 +4863,19 @@ class TurnOrchestrator:
                 build_kwargs["voice_directive"] = voice_directive
             if room_key == "phone:group" and _accepts_kwarg(self.prompt_composer.build, "group_members"):
                 build_kwargs["group_members"] = list(visible_char_ids)
+            if ephemeral_images and _accepts_kwarg(self.prompt_composer.build, "ephemeral_images"):
+                build_kwargs["ephemeral_images"] = list(ephemeral_images)
             composed = await self.prompt_composer.build(**build_kwargs)
+            if is_tv_companion and (
+                not composed.messages or composed.messages[-1].get("role") != "user"
+            ):
+                note_clean = str(tv_user_note or "").strip()
+                cue_text = (
+                    f"[电视伴看] {note_clean}"
+                    if note_clean
+                    else "[电视伴看] 请结合此刻正在一起看的电视画面与进度，自然简短地聊一句或吐槽一句。"
+                )
+                composed.messages.append({"role": "user", "content": cue_text})
         except AppError as exc:
             logger.error("Prompt composition failed for character_id=%s: %s", char_id, exc.message)
             outcome["aborted"] = True
@@ -4960,6 +5337,8 @@ class TurnOrchestrator:
             raw_reasoning=full_raw_reasoning,
             trace_id=trace_id,
         )
+        if tv_tag is not None:
+            await self._persist_tv_message_tag(int(saved_msg["id"]), tv_tag)
         if voice_plan is not None:
             voice_meta: dict[str, Any] = {
                 "voice_text": voice_plan["voice_text"],

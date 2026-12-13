@@ -33,6 +33,7 @@ from app.api import providers as providers_api
 from app.api import schedule as schedule_api
 from app.api import system as system_api
 from app.api import tts as tts_api
+from app.api.tv import router as tv_router
 from app.api import wardrobe as wardrobe_api
 from app.api import worldbook as worldbook_api
 from app.api import worlds as worlds_api
@@ -56,6 +57,7 @@ from app.prompt.composer import PromptComposer
 from app.realtime.ws_hub import WSHub
 from app.runtime import AppContainer
 from app.tts.cache import TTSCacheService
+from app.tv.service import TvService
 from app.world.background_life import BackgroundLifeScheduler
 from app.world.calendar_context import CalendarContextService, get_calendar_context
 from app.world.map_service import MapService
@@ -651,6 +653,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings=cfg,
             http_client=shared_http_client,
         )
+        tv_service = TvService(
+            db=db,
+            settings=cfg,
+            secrets=secrets,
+            llm_client=llm_client,
+            ws_hub=ws_hub,
+            http_client=shared_http_client,
+        )
 
         timeline_service = TimelineService(db=db, settings=cfg)
         transit_service = CharacterTransitService(
@@ -661,16 +671,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         map_kwargs: dict[str, Any] = {"db": db, "settings": cfg, "ws_hub": ws_hub}
         if _accepts_kwarg(MapService, "transit_service"):
             map_kwargs["transit_service"] = transit_service
+        if _accepts_kwarg(MapService, "tv_service"):
+            map_kwargs["tv_service"] = tv_service
         map_service = MapService(**map_kwargs)
         if getattr(map_service, "transit_service", None) is None:
             setattr(map_service, "transit_service", transit_service)
-        world_service = WorldService(
-            db=db,
-            settings=cfg,
-            map_service=map_service,
-            ws_hub=ws_hub,
-            transit_service=transit_service,
-        )
+        if getattr(map_service, "tv_service", None) is None:
+            setattr(map_service, "tv_service", tv_service)
+        world_kwargs: dict[str, Any] = {
+            "db": db,
+            "settings": cfg,
+            "map_service": map_service,
+            "ws_hub": ws_hub,
+            "transit_service": transit_service,
+        }
+        if _accepts_kwarg(WorldService, "tv_service"):
+            world_kwargs["tv_service"] = tv_service
+        world_service = WorldService(**world_kwargs)
+        if getattr(world_service, "tv_service", None) is None:
+            setattr(world_service, "tv_service", tv_service)
         calendar_context = CalendarContextService(db=db, settings=cfg)
         state_service = StateService(db=db, settings=cfg)
         rest_gate = RestGate(db=db, settings=cfg)
@@ -779,7 +798,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         if _accepts_kwarg(PromptComposer, "wardrobe_service"):
             composer_kwargs["wardrobe_service"] = wardrobe_service
+        if _accepts_kwarg(PromptComposer, "tv_service"):
+            composer_kwargs["tv_service"] = tv_service
         prompt_composer = PromptComposer(**composer_kwargs)
+        if getattr(prompt_composer, "tv_service", None) is None:
+            setattr(prompt_composer, "tv_service", tv_service)
 
         orchestrator_kwargs: dict[str, Any] = {
             "db": db,
@@ -803,9 +826,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             orchestrator_kwargs["image_gen_service"] = image_gen_service
         if _accepts_kwarg(TurnOrchestrator, "transit_service"):
             orchestrator_kwargs["transit_service"] = transit_service
+        if _accepts_kwarg(TurnOrchestrator, "tv_service"):
+            orchestrator_kwargs["tv_service"] = tv_service
         turn_orchestrator = TurnOrchestrator(**orchestrator_kwargs)
         if getattr(turn_orchestrator, "transit_service", None) is None:
             setattr(turn_orchestrator, "transit_service", transit_service)
+        if getattr(turn_orchestrator, "tv_service", None) is None:
+            setattr(turn_orchestrator, "tv_service", tv_service)
+        tv_service.turn_orchestrator = turn_orchestrator
 
         bg_kwargs: dict[str, Any] = {
             "db": db,
@@ -885,9 +913,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             push_dispatcher=push_dispatcher,
             wardrobe_service=wardrobe_service,
             image_gen_service=image_gen_service,
+            tv_service=tv_service,
         )
         setattr(app.state.container, "world_service", world_service)
         app.state.world_service = world_service
+        app.state.tv_service = tv_service
 
         ops_interval_s = int(
             os.environ.get(
@@ -910,7 +940,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ops_maintenance.start()
 
         logger.info(
-            "潮汐小镇 · Tide Town backend started (version=%s, data_dir=%s, backstage=%s, tts=%s, proactive=%s, wardrobe=%s, image_gen=%s)",
+            "潮汐小镇 · Tide Town backend started (version=%s, data_dir=%s, backstage=%s, tts=%s, proactive=%s, wardrobe=%s, image_gen=%s, tv=%s)",
             APP_VERSION,
             cfg.data_dir,
             backstage_service is not None,
@@ -918,12 +948,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             proactive_engine is not None,
             wardrobe_service is not None,
             image_gen_service is not None,
+            tv_service is not None,
         )
         try:
             yield
         finally:
             await ops_maintenance.stop()
             await background_life.stop()
+            tv_close_fn = getattr(tv_service, "aclose", None)
+            if callable(tv_close_fn):
+                await tv_close_fn()
             flush_fn = getattr(turn_orchestrator, "flush_post_turn_tasks", None)
             if callable(flush_fn):
                 await flush_fn(timeout=5.0)
@@ -1019,6 +1053,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(wardrobe_api.router)
     app.include_router(image_gen_api.router)
     app.include_router(app_release_api.router)
+    app.include_router(tv_router)
 
     # SPA static assets + History API fallback
     dist_dir = cfg.frontend_dist_dir.resolve()

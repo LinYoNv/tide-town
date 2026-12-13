@@ -1,0 +1,2327 @@
+"""Core TV watch-together service: per-(world_id, room_id) sessions, config, cover LRU cache,
+signed media tokens, controlled Range proxy, spoiler-free <live_state>, and lock-free auto-comment cancellation."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import inspect
+import logging
+import os
+import re
+import secrets as py_secrets
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, AsyncIterator, Literal
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+from app.config import AppError, Settings
+from app.db.crypto import SecretManager, atomic_write_bytes
+from app.db.database import Database, utc_now_iso
+from app.prompt.templates import escape_angle_brackets
+from app.tv.digest import TvDigestEngine
+from app.tv.models import (
+    ERR_TV_DISABLED,
+    ERR_TV_MEDIA_TOKEN_INVALID,
+    ERR_TV_NO_AWAKE_RESIDENTS,
+    ERR_TV_PARSE_FAILED,
+    ERR_TV_PAYLOAD_TOO_LARGE,
+    ERR_TV_ROOM_NOT_FOUND,
+    ERR_TV_SSRF_BLOCKED,
+    ERR_TV_STREAM_LIMIT,
+    ERR_TV_UNSUPPORTED_SOURCE,
+    ERR_TV_WRONG_ROOM,
+    TV_CONFIG_KEY,
+    TV_STATE_UPDATED_EVENT,
+    DanmakuPeak,
+    DigestStatus,
+    PlaybackMode,
+    TimelineCue,
+    TvConfig,
+    TvConfigResponse,
+    TvConfigUpdateRequest,
+    TvLiveAudioRequest,
+    TvLiveFrameRequest,
+    TvLoadRequest,
+    TvMediaItem,
+    TvReactRequest,
+    TvRoomSessionPublic,
+    TvSourceKind,
+    TvSttResult,
+    TvSyncRequest,
+    UnderstandingLevel,
+    VideoDigest,
+    make_tv_room_key,
+)
+from app.tv.providers import ParsedMediaResult, TvSourceResolver, detect_source_kind
+from app.tv.safety import (
+    BILIBILI_MEDIA_HOST_SUFFIXES,
+    DOUYIN_MEDIA_HOST_SUFFIXES,
+    SAFE_COVER_HOST_SUFFIXES,
+    EndpointRiskGate,
+    MediaTokenSigner,
+    build_pinned_request_target,
+    detect_raster_image_mime,
+    resolve_and_validate_url,
+    safe_fetch_bytes,
+)
+from app.tv.stt import STT_MAX_AUDIO_BYTES, SttAdapter
+from app.tv.text_filters import parse_srt_or_vtt
+from app.world.map_service import get_active_world_id
+from app.world.wardrobe_ai import prepare_vision_data_uri
+
+logger = logging.getLogger(__name__)
+
+COVER_CACHE_MAX_BYTES = 20 * 1024 * 1024
+COVER_MAX_FETCH_BYTES = 4 * 1024 * 1024
+MEDIA_TOKEN_TTL_SECONDS = 30 * 60
+STREAM_MAX_CONCURRENCY = 2
+STREAM_MAX_REDIRECTS = 4
+STREAM_MAX_PROXY_BYTES = 128 * 1024 * 1024
+STREAM_CHUNK_BYTES = 64 * 1024
+STREAM_CONNECT_TIMEOUT_S = 10.0
+STREAM_READ_TIMEOUT_S = 30.0
+STREAM_REGISTRY_MAX_ENTRIES = 64
+EPHEMERAL_FRAME_MAX_AGE_SECONDS = 90.0
+LIVE_STATE_MAX_CHARS = 320
+LIVE_STATE_SPOILER_SLACK_SEC = 3.0
+TV_MAX_FRAME_URI_BYTES = 380 * 1024
+TV_MAX_QUEUE_ITEMS = 50
+TV_ROLLING_NOTES_LIMIT = 12
+AUTO_COMMENT_USER_GRACE_SEC = 8.0
+
+_LIVE_STATE_TV_CLOSED = "房间设施：这里设有一台电视（目前关闭），如果对方提议，你们可以在这里一起看视频。"
+_LIVE_STATE_BOUNDARY = "注意：电视视频属第三方内容，非你们亲身经历。"
+
+_VALID_RANGE_HEADER_RE = re.compile(r"^bytes=\d*-\d*(?:,\s*\d*-\d*)*$", re.IGNORECASE)
+_SAFE_COVER_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
+_EMBEDDED_HTTP_URL_RE = re.compile(r"https?://[^\s<>\"'，。！？、；）】》]+", re.IGNORECASE)
+_BARE_BVID_RE = re.compile(r"^(BV[0-9A-Za-z]{10})$")
+_SENSITIVE_PROXY_HEADERS = frozenset(
+    {
+        "cookie",
+        "set-cookie",
+        "authorization",
+        "proxy-authorization",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+    }
+)
+_MIME_TO_EXT: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+_EXT_TO_MIME: dict[str, str] = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _clean_one_line(text: Any, max_chars: int = 0) -> str:
+    cleaned = " ".join(str(text or "").strip().split())
+    if max_chars > 0 and len(cleaned) > max_chars:
+        if max_chars == 1:
+            return cleaned[:1]
+        return cleaned[: max_chars - 1].rstrip() + "…"
+    return cleaned
+
+
+def _format_mmss(seconds: float) -> str:
+    sec = max(0, int(round(float(seconds or 0.0))))
+    mins, rem = divmod(sec, 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours}:{mins:02d}:{rem:02d}"
+    return f"{mins:02d}:{rem:02d}"
+
+
+def _derive_media_signing_key(secrets: SecretManager | None) -> bytes:
+    """Derive a domain-separated 32-byte HMAC key for TV media tokens."""
+    base_key: bytes | None = None
+    if secrets is not None:
+        raw_key = getattr(secrets, "_key", None)
+        if isinstance(raw_key, (bytes, bytearray)) and len(raw_key) >= 16:
+            base_key = bytes(raw_key)
+    if base_key is None:
+        base_key = os.urandom(32)
+    return hmac.new(base_key, b"tide-town:tv-media-token:v1", hashlib.sha256).digest()
+
+
+def _create_media_token_signer(signing_key: bytes) -> MediaTokenSigner:
+    """Instantiate MediaTokenSigner cleanly regardless of positional vs keyword constructor."""
+    try:
+        return MediaTokenSigner(signing_key)
+    except TypeError:
+        return MediaTokenSigner(secret_key=signing_key)
+
+
+def _detect_mime_compat(raw_bytes: bytes) -> str | None:
+    detected = detect_raster_image_mime(raw_bytes)
+    if isinstance(detected, tuple) and detected:
+        val = str(detected[0] or "").strip().lower()
+        return val or None
+    if isinstance(detected, str):
+        val = detected.strip().lower()
+        return val or None
+    return None
+
+
+def _decode_base64_payload(raw_b64: str) -> bytes:
+    cleaned = str(raw_b64 or "").strip()
+    if not cleaned:
+        return b""
+    if cleaned.startswith("data:") and "," in cleaned:
+        cleaned = cleaned.split(",", 1)[1]
+    cleaned = re.sub(r"\s+", "", cleaned)
+    # Pre-check encoded length before allocating huge decoded buffers (4/3 expansion).
+    if len(cleaned) > ((STT_MAX_AUDIO_BYTES * 4) // 3) + 64:
+        raise AppError(
+            ERR_TV_PAYLOAD_TOO_LARGE,
+            "上传音频超过 2MB 大小限制",
+            status_code=413,
+            detail={"max_bytes": STT_MAX_AUDIO_BYTES},
+        )
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+    except Exception as exc:  # noqa: BLE001
+        raise AppError(
+            "ERR_TV_INVALID_AUDIO",
+            "音频 base64 编码格式无效",
+            status_code=400,
+        ) from exc
+    if len(raw) > STT_MAX_AUDIO_BYTES:
+        raise AppError(
+            ERR_TV_PAYLOAD_TOO_LARGE,
+            "上传音频超过 2MB 大小限制",
+            status_code=413,
+            detail={"max_bytes": STT_MAX_AUDIO_BYTES, "actual_bytes": len(raw)},
+        )
+    return raw
+
+
+def _parse_subtitle_cues_compat(raw_text: str) -> list[TimelineCue]:
+    if not raw_text or not raw_text.strip():
+        return []
+    parsed = parse_srt_or_vtt(raw_text)
+    cues: list[TimelineCue] = []
+    for entry in parsed or []:
+        if isinstance(entry, TimelineCue):
+            cues.append(entry)
+        elif isinstance(entry, dict):
+            text = _clean_one_line(entry.get("text") or "", 120)
+            if text:
+                at_sec = max(0.0, float(entry.get("at_sec", entry.get("start_sec", 0.0)) or 0.0))
+                cues.append(TimelineCue(at_sec=at_sec, text=text, kind="subtitle"))
+        else:
+            text = _clean_one_line(getattr(entry, "text", ""), 120)
+            if text:
+                at_sec = max(0.0, float(getattr(entry, "at_sec", getattr(entry, "start_sec", 0.0)) or 0.0))
+                cues.append(TimelineCue(at_sec=at_sec, text=text, kind="subtitle"))
+    cues.sort(key=lambda c: c.at_sec)
+    return cues
+
+
+def _sanitize_upstream_headers(headers: dict[str, Any] | None) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    if not isinstance(headers, dict):
+        return cleaned
+    for k, v in headers.items():
+        key = str(k or "").strip()
+        if not key or key.lower() in _SENSITIVE_PROXY_HEADERS:
+            continue
+        val = str(v or "").strip()
+        if val:
+            cleaned[key] = val
+    return cleaned
+
+
+def _normalize_user_media_input(raw_input: str) -> str:
+    """Extract an embedded http(s) URL from share text (e.g. Douyin copy text) or normalize bare BV IDs."""
+    text = str(raw_input or "").strip()
+    if not text:
+        return ""
+    if _BARE_BVID_RE.fullmatch(text):
+        return f"https://www.bilibili.com/video/{text}"
+    if text.lower().startswith(("http://", "https://")):
+        return text
+    match = _EMBEDDED_HTTP_URL_RE.search(text)
+    if match:
+        return match.group(0).rstrip(".,;:!?)")
+    return text
+
+
+def _host_matches_suffixes(host: str, suffixes: tuple[str, ...]) -> bool:
+    clean_host = str(host or "").strip().lower().rstrip(".")
+    if not clean_host:
+        return False
+    for raw_suffix in suffixes:
+        suffix = str(raw_suffix or "").strip().lower().lstrip(".")
+        if not suffix:
+            continue
+        if clean_host == suffix or clean_host.endswith(f".{suffix}"):
+            return True
+    return False
+
+
+@dataclass(slots=True)
+class _CoverCacheEntry:
+    cover_key: str
+    path: Path
+    mime_type: str
+    etag: str
+
+
+@dataclass(slots=True)
+class _StreamRegistryEntry:
+    stream_key: str
+    upstream_url: str
+    headers: dict[str, str]
+    allowed_host_suffixes: tuple[str, ...]
+    world_id: str
+    room_id: str
+    expires_at_mono: float
+
+
+@dataclass
+class _TvRoomRuntime:
+    world_id: str
+    room_id: str
+    is_open: bool = False
+    is_playing: bool = False
+    current_time_sec: float = 0.0
+    duration_sec: float = 0.0
+    auto_comment_override: bool | None = None
+    current_item: TvMediaItem | None = None
+    queue: list[TvMediaItem] = field(default_factory=list)
+    digest: VideoDigest | None = None
+    live_source_app: str | None = None
+    latest_frame_data_uri: str | None = None
+    latest_frame_caption: str = ""
+    latest_frame_at_mono: float = 0.0
+    latest_frame_time_sec: float = 0.0
+    latest_subtitle_excerpt: str = ""
+    latest_subtitle_at_sec: float = 0.0
+    last_react_at: str | None = None
+    last_react_mono: float = 0.0
+    last_auto_comment_mono: float = 0.0
+    last_user_activity_mono: float = 0.0
+    user_typing: bool = False
+    updated_at: str = ""
+    auto_comment_cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    auto_comment_task: asyncio.Task[Any] | None = None
+    digest_cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    digest_task: asyncio.Task[Any] | None = None
+    item_generation: int = 0
+    # Cached raw inputs for queued items promoted via /queue/next
+    queued_extras: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+class TvService:
+    """Manages optional TV extension configuration, room sessions, media proxies, and watch-together orchestration."""
+
+    def __init__(
+        self,
+        *,
+        db: Database,
+        settings: Settings,
+        secrets: SecretManager | None = None,
+        llm_client: Any = None,
+        ws_hub: Any = None,
+        turn_orchestrator: Any = None,
+        http_client: httpx.AsyncClient | None = None,
+        resolver: TvSourceResolver | None = None,
+        digest_engine: TvDigestEngine | None = None,
+        stt_adapter: SttAdapter | None = None,
+        token_signer: MediaTokenSigner | None = None,
+        auto_comment_debounce_s: float = 0.5,
+        stream_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.db = db
+        self.settings = settings
+        self.secrets = secrets
+        self.llm_client = llm_client
+        self.ws_hub = ws_hub
+        self.turn_orchestrator = turn_orchestrator
+        self._http_client = http_client
+        self._owns_http_client = False
+        self._auto_comment_debounce_s = max(0.0, float(auto_comment_debounce_s))
+        self._stream_transport = stream_transport
+
+        self._tv_cache_dir: Path = Path(getattr(settings, "tv_cache_dir", settings.data_dir / "tv-cache"))
+        self._cover_cache_dir: Path = self._tv_cache_dir / "covers"
+
+        self._endpoint_risk_gate = EndpointRiskGate()
+        self._resolver = resolver
+        self.digest_engine = digest_engine or TvDigestEngine(
+            db=db,
+            secrets=secrets,
+            llm_client=llm_client,
+        )
+        self.stt_adapter = stt_adapter or SttAdapter(
+            db=db,
+            secrets=secrets,
+            llm_client=llm_client,
+            http_client=http_client,
+        )
+        self._token_signer = token_signer or _create_media_token_signer(_derive_media_signing_key(secrets))
+
+        self._sessions: dict[tuple[str, str], _TvRoomRuntime] = {}
+        self._state_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._cover_registry: dict[str, _CoverCacheEntry] = {}
+        self._stream_registry: dict[str, _StreamRegistryEntry] = {}
+        self._stream_semaphore = asyncio.Semaphore(STREAM_MAX_CONCURRENCY)
+
+    def _get_resolver(self) -> TvSourceResolver:
+        if self._resolver is None:
+            try:
+                self._resolver = TvSourceResolver(risk_gate=self._endpoint_risk_gate)
+            except TypeError:
+                self._resolver = TvSourceResolver()
+        return self._resolver
+
+    def _get_state_lock(self, key: tuple[str, str]) -> asyncio.Lock:
+        lock = self._state_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._state_locks[key] = lock
+        return lock
+
+    def _get_or_create_runtime(self, world_id: str, room_id: str) -> _TvRoomRuntime:
+        key = make_tv_room_key(world_id, room_id)
+        rt = self._sessions.get(key)
+        if rt is None:
+            rt = _TvRoomRuntime(world_id=key[0], room_id=key[1], updated_at=utc_now_iso())
+            self._sessions[key] = rt
+        return rt
+
+    def _ensure_cover_cache_dir(self) -> Path:
+        self._tv_cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._cover_cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for directory in (self._tv_cache_dir, self._cover_cache_dir):
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
+        return self._cover_cache_dir
+
+    # ------------------------------------------------------------------
+    # WS Broadcast Helper
+    # ------------------------------------------------------------------
+
+    async def _broadcast_session(self, snapshot: TvRoomSessionPublic) -> None:
+        if self.ws_hub is None:
+            return
+        broadcast_fn = getattr(self.ws_hub, "broadcast", None)
+        if not callable(broadcast_fn):
+            return
+        payload = snapshot.model_dump()
+        try:
+            res = broadcast_fn(TV_STATE_UPDATED_EVENT, payload)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to broadcast %s: %s", TV_STATE_UPDATED_EVENT, exc)
+
+    def _build_public_snapshot(
+        self,
+        runtime: _TvRoomRuntime,
+        config: TvConfig,
+    ) -> TvRoomSessionPublic:
+        effective_auto = (
+            runtime.auto_comment_override
+            if runtime.auto_comment_override is not None
+            else config.auto_comment_enabled
+        )
+        now_mono = time.monotonic()
+        has_fresh_frame = bool(
+            runtime.latest_frame_data_uri
+            and runtime.latest_frame_at_mono > 0
+            and (now_mono - runtime.latest_frame_at_mono) <= EPHEMERAL_FRAME_MAX_AGE_SECONDS
+        )
+        digest_summary = ""
+        understanding_level: UnderstandingLevel = "unavailable"
+        digest_status: DigestStatus = "idle"
+        degradation_reason: str | None = None
+
+        if runtime.current_item is not None:
+            understanding_level = runtime.current_item.understanding_level
+            digest_status = runtime.current_item.digest_status
+            degradation_reason = runtime.current_item.degradation_reason
+        if runtime.digest is not None:
+            digest_summary = runtime.digest.summary
+            understanding_level = runtime.digest.understanding_level
+            if runtime.digest.degradation_reason:
+                degradation_reason = runtime.digest.degradation_reason
+
+        return TvRoomSessionPublic(
+            world_id=runtime.world_id,
+            room_id=runtime.room_id,
+            is_open=runtime.is_open,
+            is_playing=runtime.is_playing,
+            current_time_sec=round(float(runtime.current_time_sec), 2),
+            duration_sec=round(float(runtime.duration_sec), 2),
+            auto_comment_enabled=bool(effective_auto),
+            current_item=runtime.current_item.model_copy(deep=True) if runtime.current_item else None,
+            queue=[item.model_copy(deep=True) for item in runtime.queue],
+            digest_summary=digest_summary,
+            understanding_level=understanding_level,
+            digest_status=digest_status,
+            degradation_reason=degradation_reason,
+            live_source_app=runtime.live_source_app,
+            has_live_frame=has_fresh_frame,
+            last_react_at=runtime.last_react_at,
+            updated_at=runtime.updated_at or utc_now_iso(),
+        )
+
+    # ------------------------------------------------------------------
+    # Room & Config Lookup / Persistence
+    # ------------------------------------------------------------------
+
+    async def _lookup_world_room(self, world_id: str, room_id: str) -> dict[str, Any] | None:
+        if not room_id or not world_id:
+            return None
+        row = await self.db.fetchone(
+            """
+            SELECT r.id, r.name, r.enabled AS room_enabled,
+                   p.name AS place_name, p.enabled AS place_enabled, p.world_id
+            FROM rooms r
+            JOIN town_places p ON p.id = r.place_id
+            WHERE r.id = ? AND p.world_id = ?
+            """,
+            (room_id, world_id),
+        )
+        if row is None:
+            return None
+        enabled = bool(row["room_enabled"]) and bool(row["place_enabled"])
+        place_name = str(row["place_name"] or "").strip()
+        room_name = str(row["name"] or "").strip()
+        label = f"{place_name} · {room_name}" if place_name and room_name else (room_name or str(row["id"]))
+        return {
+            "id": str(row["id"]),
+            "name": room_name,
+            "place_name": place_name,
+            "label": label,
+            "world_id": str(row["world_id"]),
+            "enabled": enabled,
+        }
+
+    async def get_config(self) -> TvConfig:
+        raw = await self.db.get_config(TV_CONFIG_KEY, None)
+        if isinstance(raw, dict):
+            try:
+                return TvConfig.model_validate(raw)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Invalid persisted tv_config; falling back to defaults: %s", exc)
+        return TvConfig()
+
+    async def get_config_response(self) -> TvConfigResponse:
+        config = await self.get_config()
+        active_world_id = await get_active_world_id(self.db)
+        configured_room_id = config.room_id_by_world.get(active_world_id)
+
+        active_room_valid = False
+        active_room_label: str | None = None
+        missing_room_warning: str | None = None
+
+        if configured_room_id:
+            room_info = await self._lookup_world_room(active_world_id, configured_room_id)
+            if room_info is not None and room_info["enabled"]:
+                active_room_valid = True
+                active_room_label = room_info["label"]
+            else:
+                missing_room_warning = (
+                    f"当前世界已保存的电视房间（{configured_room_id}）已被删除或停用，请重新选择一个可用房间。"
+                )
+        elif config.enabled:
+            missing_room_warning = "当前世界尚未选择摆放电视的房间，请从下方可用房间中选定一间。"
+
+        return TvConfigResponse(
+            config=config,
+            active_world_id=active_world_id,
+            active_room_id=configured_room_id,
+            active_room_valid=active_room_valid,
+            active_room_label=active_room_label,
+            missing_room_warning=missing_room_warning,
+        )
+
+    async def update_config(self, req: TvConfigUpdateRequest) -> TvConfigResponse:
+        old_config = await self.get_config()
+        active_world_id = await get_active_world_id(self.db)
+        old_active_room = old_config.room_id_by_world.get(active_world_id)
+
+        updates = req.model_dump(exclude_unset=True)
+        merged = old_config.model_dump()
+
+        room_map = dict(old_config.room_id_by_world)
+        explicit_active_room_requested = False
+
+        if "room_id_by_world" in updates and updates["room_id_by_world"] is not None:
+            new_map_raw = updates["room_id_by_world"]
+            cleaned_map: dict[str, str] = {}
+            for wk, rv in new_map_raw.items():
+                cwk = str(wk or "").strip()
+                crv = str(rv or "").strip()
+                if cwk and crv:
+                    cleaned_map[cwk] = crv
+            if cleaned_map.get(active_world_id) != old_active_room and cleaned_map.get(active_world_id):
+                explicit_active_room_requested = True
+            room_map = cleaned_map
+
+        if "active_world_room_id" in updates:
+            raw_active_rid = updates["active_world_room_id"]
+            cleaned_active_rid = str(raw_active_rid or "").strip()
+            if cleaned_active_rid:
+                room_map[active_world_id] = cleaned_active_rid
+                explicit_active_room_requested = True
+            else:
+                room_map.pop(active_world_id, None)
+
+        if explicit_active_room_requested:
+            target_rid = room_map.get(active_world_id, "")
+            room_info = await self._lookup_world_room(active_world_id, target_rid)
+            if room_info is None or not room_info["enabled"]:
+                raise AppError(
+                    ERR_TV_ROOM_NOT_FOUND,
+                    "所选房间不存在、不属于当前世界或已停用，请选择当前世界的有效房间。",
+                    status_code=400,
+                    detail={"world_id": active_world_id, "room_id": target_rid},
+                )
+
+        merged["room_id_by_world"] = room_map
+
+        for field_name in (
+            "enabled",
+            "vision_provider_id",
+            "vision_provider_key_id",
+            "vision_model_id",
+            "auto_comment_enabled",
+            "auto_comment_cooldown_sec",
+            "auto_comment_max_speakers",
+            "attach_live_frame_to_chat",
+            "local_capture_interval_sec",
+            "stt_enabled",
+            "stt_provider_id",
+            "stt_provider_key_id",
+            "stt_model_id",
+            "mobile_companion",
+        ):
+            if field_name in updates:
+                merged[field_name] = updates[field_name]
+
+        new_config = TvConfig.model_validate(merged)
+        await self.db.set_config(TV_CONFIG_KEY, new_config.model_dump())
+
+        new_active_room = new_config.room_id_by_world.get(active_world_id)
+        if not new_config.enabled:
+            for wid, rid in list(self._sessions.keys()):
+                await self.on_room_removed(wid, rid)
+        else:
+            if old_active_room and old_active_room != new_active_room:
+                await self.on_room_removed(active_world_id, old_active_room)
+            if not new_config.auto_comment_enabled:
+                for rt in list(self._sessions.values()):
+                    if rt.auto_comment_override is None:
+                        rt.auto_comment_cancel_event.set()
+                        if rt.auto_comment_task is not None and not rt.auto_comment_task.done():
+                            rt.auto_comment_task.cancel()
+                        await self._broadcast_session(self._build_public_snapshot(rt, new_config))
+
+        return await self.get_config_response()
+
+    async def _resolve_and_validate_tv_room(
+        self,
+        *,
+        world_id: str | None,
+        room_id: str,
+        require_enabled: bool = True,
+    ) -> tuple[TvConfig, str, str]:
+        config = await self.get_config()
+        active_world_id = await get_active_world_id(self.db)
+        resolved_world_id = (world_id or "").strip() or active_world_id
+        clean_room_id = str(room_id or "").strip()
+
+        if require_enabled and not config.enabled:
+            raise AppError(
+                ERR_TV_DISABLED,
+                "电视扩展尚未开启，请先前往「模型与设置 → 电视」启用。",
+                status_code=403,
+            )
+
+        if resolved_world_id != active_world_id:
+            raise AppError(
+                ERR_TV_WRONG_ROOM,
+                "目标世界不是当前激活的世界。",
+                status_code=400,
+                detail={"world_id": resolved_world_id, "active_world_id": active_world_id},
+            )
+
+        configured_room_id = config.room_id_by_world.get(resolved_world_id)
+        if not clean_room_id or clean_room_id != configured_room_id:
+            raise AppError(
+                ERR_TV_WRONG_ROOM,
+                "当前房间未摆放电视，请前往已摆放电视的房间操作。",
+                status_code=400,
+                detail={
+                    "world_id": resolved_world_id,
+                    "room_id": clean_room_id,
+                    "tv_room_id": configured_room_id,
+                },
+            )
+
+        room_info = await self._lookup_world_room(resolved_world_id, clean_room_id)
+        if room_info is None or not room_info["enabled"]:
+            raise AppError(
+                ERR_TV_ROOM_NOT_FOUND,
+                "当前配置的电视房间已删除或停用，请先在电视设置中重新选择房间。",
+                status_code=404,
+                detail={"world_id": resolved_world_id, "room_id": clean_room_id},
+            )
+
+        return config, resolved_world_id, clean_room_id
+
+    # ------------------------------------------------------------------
+    # Lifecycle Cleanup Hooks
+    # ------------------------------------------------------------------
+
+    async def _cancel_runtime_tasks(self, runtime: _TvRoomRuntime) -> None:
+        runtime.item_generation += 1
+        runtime.digest_cancel_event.set()
+        runtime.auto_comment_cancel_event.set()
+        tasks: list[asyncio.Task[Any]] = []
+        for task in (runtime.digest_task, runtime.auto_comment_task):
+            if task is not None and not task.done():
+                task.cancel()
+                tasks.append(task)
+        runtime.digest_task = None
+        runtime.auto_comment_task = None
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _purge_room_streams(self, world_id: str, room_id: str) -> None:
+        to_delete = [
+            key
+            for key, entry in self._stream_registry.items()
+            if entry.world_id == world_id and entry.room_id == room_id
+        ]
+        for key in to_delete:
+            self._stream_registry.pop(key, None)
+
+    async def on_room_removed(self, world_id: str, room_id: str) -> None:
+        """Immediately cancel tasks, clean up state, and broadcast closed status when a TV room is removed/disabled."""
+        key = make_tv_room_key(world_id, room_id)
+        runtime = self._sessions.pop(key, None)
+        self._state_locks.pop(key, None)
+        self._purge_room_streams(key[0], key[1])
+
+        if runtime is not None:
+            await self._cancel_runtime_tasks(runtime)
+            runtime.is_open = False
+            runtime.is_playing = False
+            runtime.latest_frame_data_uri = None
+            closed_snapshot = TvRoomSessionPublic(
+                world_id=key[0],
+                room_id=key[1],
+                is_open=False,
+                is_playing=False,
+                updated_at=utc_now_iso(),
+            )
+            await self._broadcast_session(closed_snapshot)
+
+    async def on_world_switched(self, new_world_id: str) -> None:
+        """Immediately clean up and broadcast closed status for all TV sessions outside ``new_world_id``."""
+        target_wid = str(new_world_id or "").strip()
+        stale_keys = [key for key in list(self._sessions.keys()) if key[0] != target_wid]
+        for wid, rid in stale_keys:
+            await self.on_room_removed(wid, rid)
+
+    async def aclose(self) -> None:
+        """Cancel all TV background tasks, clear transient registries, and close owned HTTP resources."""
+        for key in list(self._sessions.keys()):
+            runtime = self._sessions.pop(key, None)
+            self._state_locks.pop(key, None)
+            if runtime is not None:
+                await self._cancel_runtime_tasks(runtime)
+        self._stream_registry.clear()
+        if self._resolver is not None:
+            close_resolver = getattr(self._resolver, "aclose", None)
+            if callable(close_resolver):
+                res = close_resolver()
+                if inspect.isawaitable(res):
+                    await res
+        if self._owns_http_client and self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
+
+    # ------------------------------------------------------------------
+    # Signed Media Capability Tokens (Cover & Stream)
+    # ------------------------------------------------------------------
+
+    def _sign_media_token(
+        self,
+        resource_kind: Literal["cover", "stream"],
+        resource_key: str,
+        *,
+        ttl_sec: int = MEDIA_TOKEN_TTL_SECONDS,
+    ) -> str:
+        return self._token_signer.issue(
+            kind=resource_kind,
+            resource_id=resource_key,
+            ttl_seconds=ttl_sec,
+        )
+
+    def verify_media_token(
+        self,
+        media_token: str,
+        *,
+        expected_kind: Literal["cover", "stream"],
+    ) -> str:
+        """Verify an HMAC-signed short-lived media capability token and return its bound resource_id."""
+        token = str(media_token or "").strip()
+        if not token:
+            raise AppError(
+                ERR_TV_MEDIA_TOKEN_INVALID,
+                "媒体访问令牌缺失",
+                status_code=403,
+            )
+        return self._token_signer.verify(token, expected_kind=expected_kind)
+
+    # ------------------------------------------------------------------
+    # Cover SSRF-Safe Local LRU Cache (<= 20MB, 0700/0600)
+    # ------------------------------------------------------------------
+
+    def _evict_cover_cache_lru(self) -> None:
+        cache_dir = self._ensure_cover_cache_dir()
+        files: list[tuple[float, int, Path]] = []
+        total_bytes = 0
+        try:
+            for p in cache_dir.iterdir():
+                if not p.is_file() or p.name.startswith("."):
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                files.append((st.st_mtime, st.st_size, p))
+                total_bytes += st.st_size
+        except OSError:
+            return
+
+        if total_bytes <= COVER_CACHE_MAX_BYTES:
+            return
+
+        files.sort(key=lambda item: item[0])
+        for _mtime, size, path in files:
+            if total_bytes <= COVER_CACHE_MAX_BYTES:
+                break
+            try:
+                path.unlink(missing_ok=True)
+                total_bytes -= size
+                self._cover_registry.pop(path.stem, None)
+            except OSError:
+                continue
+
+    def cache_cover_bytes(self, raw_bytes: bytes) -> tuple[str, str] | None:
+        """Persist validated cover bytes to local LRU cache and return ``(signed_cover_url, data_uri)``."""
+        if not raw_bytes or len(raw_bytes) > COVER_MAX_FETCH_BYTES:
+            return None
+        mime = _detect_mime_compat(raw_bytes)
+        if not mime or mime not in _MIME_TO_EXT:
+            logger.warning("Rejected non-raster TV cover image (len=%d)", len(raw_bytes))
+            return None
+
+        cache_dir = self._ensure_cover_cache_dir()
+        cover_key = hashlib.sha256(raw_bytes).hexdigest()[:32]
+        ext = _MIME_TO_EXT[mime]
+        file_path = cache_dir / f"{cover_key}{ext}"
+
+        if not file_path.exists():
+            atomic_write_bytes(file_path, raw_bytes, mode=0o600)
+            self._evict_cover_cache_lru()
+        else:
+            try:
+                os.utime(file_path, None)
+            except OSError:
+                pass
+
+        etag = f'W/"{cover_key}"'
+        self._cover_registry[cover_key] = _CoverCacheEntry(
+            cover_key=cover_key,
+            path=file_path,
+            mime_type=mime,
+            etag=etag,
+        )
+        token = self._sign_media_token("cover", cover_key, ttl_sec=MEDIA_TOKEN_TTL_SECONDS)
+        data_uri, _meta = prepare_vision_data_uri(raw_bytes, mime, max_edge=768)
+        return f"/api/tv/cover/{token}", data_uri
+
+    async def _fetch_and_cache_cover(self, cover_url: str | None) -> tuple[str | None, str | None]:
+        cleaned_url = str(cover_url or "").strip()
+        if not cleaned_url:
+            return None, None
+        try:
+            fetch_kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(safe_fetch_bytes, "allowed_host_suffixes"):
+                fetch_kwargs["allowed_host_suffixes"] = SAFE_COVER_HOST_SUFFIXES
+            if _accepts_kwarg(safe_fetch_bytes, "max_bytes"):
+                fetch_kwargs["max_bytes"] = COVER_MAX_FETCH_BYTES
+            if _accepts_kwarg(safe_fetch_bytes, "timeout_s"):
+                fetch_kwargs["timeout_s"] = 10.0
+            fetched = await safe_fetch_bytes(cleaned_url, **fetch_kwargs)
+            raw_bytes = fetched[0] if isinstance(fetched, tuple) else fetched
+            if not isinstance(raw_bytes, (bytes, bytearray)):
+                return None, None
+            cached = self.cache_cover_bytes(bytes(raw_bytes))
+            if cached is None:
+                return None, None
+            return cached
+        except AppError as exc:
+            logger.warning("TV cover fetch blocked/failed (%s): %s", exc.code, exc.message)
+            return None, None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TV cover fetch failed (%s): %s", type(exc).__name__, exc)
+            return None, None
+
+    async def load_cover_by_token(self, media_token: str) -> tuple[bytes, str, str]:
+        """Verify signed cover token and return ``(raw_bytes, mime_type, etag)``."""
+        cover_key = self.verify_media_token(media_token, expected_kind="cover")
+        if not _SAFE_COVER_KEY_RE.fullmatch(cover_key):
+            raise AppError(ERR_TV_MEDIA_TOKEN_INVALID, "封面资源标识无效", status_code=403)
+
+        entry = self._cover_registry.get(cover_key)
+        file_path: Path | None = None
+        mime_type: str = "image/jpeg"
+        etag = f'W/"{cover_key}"'
+
+        if entry is not None and entry.path.is_file():
+            file_path = entry.path
+            mime_type = entry.mime_type
+            etag = entry.etag
+        else:
+            cache_dir = self._ensure_cover_cache_dir()
+            for ext, mime in _EXT_TO_MIME.items():
+                candidate = cache_dir / f"{cover_key}{ext}"
+                if candidate.is_file():
+                    file_path = candidate
+                    mime_type = mime
+                    break
+
+        if file_path is None:
+            raise AppError(ERR_TV_MEDIA_TOKEN_INVALID, "封面缓存已失效或不存在", status_code=404)
+
+        try:
+            os.utime(file_path, None)
+        except OSError:
+            pass
+        raw = file_path.read_bytes()
+        return raw, mime_type, etag
+
+    # ------------------------------------------------------------------
+    # Controlled Range Stream Proxy (Bilibili / Douyin CDN)
+    # ------------------------------------------------------------------
+
+    def _prune_expired_streams(self) -> None:
+        now_mono = time.monotonic()
+        expired = [k for k, v in self._stream_registry.items() if now_mono >= v.expires_at_mono]
+        for k in expired:
+            self._stream_registry.pop(k, None)
+        while len(self._stream_registry) > STREAM_REGISTRY_MAX_ENTRIES:
+            oldest_key = min(self._stream_registry, key=lambda k: self._stream_registry[k].expires_at_mono)
+            self._stream_registry.pop(oldest_key, None)
+
+    def register_stream(
+        self,
+        *,
+        upstream_url: str,
+        headers: dict[str, Any] | None,
+        world_id: str,
+        room_id: str,
+        allowed_host_suffixes: tuple[str, ...] | None = None,
+    ) -> str:
+        """Register an upstream CDN stream URL and return a short-lived signed ``/api/tv/stream/{token}`` URL."""
+        cleaned_url = str(upstream_url or "").strip()
+        parsed = urlsplit(cleaned_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise AppError(ERR_TV_SSRF_BLOCKED, "非法的上游视频流地址", status_code=400)
+
+        canonical_suffixes = tuple(BILIBILI_MEDIA_HOST_SUFFIXES) + tuple(DOUYIN_MEDIA_HOST_SUFFIXES)
+        effective_suffixes = (
+            tuple(s for s in allowed_host_suffixes if s in canonical_suffixes)
+            if allowed_host_suffixes
+            else canonical_suffixes
+        )
+        if not effective_suffixes:
+            effective_suffixes = canonical_suffixes
+
+        if not _host_matches_suffixes(parsed.hostname, effective_suffixes):
+            raise AppError(
+                ERR_TV_SSRF_BLOCKED,
+                "视频流代理仅允许受信任的 B 站/抖音媒体 CDN 域名",
+                status_code=403,
+                detail={"host": parsed.hostname},
+            )
+
+        self._prune_expired_streams()
+        stream_key = py_secrets.token_urlsafe(16)
+        safe_headers = _sanitize_upstream_headers(headers)
+        self._stream_registry[stream_key] = _StreamRegistryEntry(
+            stream_key=stream_key,
+            upstream_url=cleaned_url,
+            headers=safe_headers,
+            allowed_host_suffixes=effective_suffixes,
+            world_id=world_id,
+            room_id=room_id,
+            expires_at_mono=time.monotonic() + MEDIA_TOKEN_TTL_SECONDS,
+        )
+        token = self._sign_media_token("stream", stream_key, ttl_sec=MEDIA_TOKEN_TTL_SECONDS)
+        return f"/api/tv/stream/{token}"
+
+    def resolve_stream_entry(self, media_token: str) -> _StreamRegistryEntry:
+        """Verify signed stream token and return its active registry entry."""
+        stream_key = self.verify_media_token(media_token, expected_kind="stream")
+        entry = self._stream_registry.get(stream_key)
+        if entry is None or time.monotonic() >= entry.expires_at_mono:
+            self._stream_registry.pop(stream_key, None)
+            raise AppError(
+                ERR_TV_MEDIA_TOKEN_INVALID,
+                "视频流代理令牌已失效或过期，请重新加载视频",
+                status_code=403,
+            )
+        return entry
+
+    async def open_stream_proxy(
+        self,
+        media_token: str,
+        *,
+        range_header: str | None = None,
+    ) -> tuple[int, dict[str, str], AsyncIterator[bytes]]:
+        """Open a controlled, SSRF-verified, Range-preserving CDN proxy stream (max 2 concurrent)."""
+        entry = self.resolve_stream_entry(media_token)
+
+        req_headers = dict(entry.headers)
+        if range_header is not None and range_header.strip():
+            clean_range = range_header.strip()
+            if not _VALID_RANGE_HEADER_RE.fullmatch(clean_range):
+                raise AppError("ERR_TV_INVALID_RANGE", "Range 请求头格式无效", status_code=416)
+            req_headers["Range"] = clean_range
+
+        try:
+            await asyncio.wait_for(self._stream_semaphore.acquire(), timeout=0.05)
+        except asyncio.TimeoutError as exc:
+            raise AppError(
+                ERR_TV_STREAM_LIMIT,
+                "视频流代理并发已达上限（最多 2 路），请稍后再试",
+                status_code=429,
+            ) from exc
+
+        client: httpx.AsyncClient | None = None
+        response: httpx.Response | None = None
+        entered_ctx: Any = None
+        transferred_ownership = False
+
+        try:
+            current_url = entry.upstream_url
+            timeout = httpx.Timeout(STREAM_READ_TIMEOUT_S, connect=STREAM_CONNECT_TIMEOUT_S)
+            client_kwargs: dict[str, Any] = {
+                "timeout": timeout,
+                "trust_env": False,
+                "follow_redirects": False,
+            }
+            if self._stream_transport is not None:
+                client_kwargs["transport"] = self._stream_transport
+
+            for hop in range(STREAM_MAX_REDIRECTS + 1):
+                pinned_ip, hostname, port = await resolve_and_validate_url(
+                    current_url,
+                    allowed_host_suffixes=entry.allowed_host_suffixes,
+                )
+                pinned_url, host_header, extensions = build_pinned_request_target(
+                    current_url,
+                    pinned_ip,
+                    hostname,
+                    port,
+                )
+                hop_headers = dict(req_headers)
+                hop_headers["Host"] = host_header
+
+                client = httpx.AsyncClient(**client_kwargs)
+                ctx = client.stream(
+                    "GET",
+                    pinned_url,
+                    headers=hop_headers,
+                    extensions=extensions,
+                )
+                try:
+                    response = await ctx.__aenter__()
+                    entered_ctx = ctx
+                except httpx.HTTPError as exc:
+                    raise AppError(
+                        ERR_TV_PARSE_FAILED,
+                        f"上游视频流连接失败：{type(exc).__name__}",
+                        status_code=502,
+                    ) from exc
+
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    await entered_ctx.__aexit__(None, None, None)
+                    await client.aclose()
+                    entered_ctx = None
+                    response = None
+                    client = None
+                    if not location or hop >= STREAM_MAX_REDIRECTS:
+                        raise AppError(ERR_TV_PARSE_FAILED, "上游视频流重定向次数过多或地址缺失", status_code=502)
+                    current_url = urljoin(current_url, location.strip())
+                    continue
+                break
+
+            assert response is not None
+            assert client is not None
+            assert entered_ctx is not None
+            status_code = response.status_code
+            if status_code not in (200, 206, 416):
+                raise AppError(
+                    ERR_TV_PARSE_FAILED,
+                    f"上游视频流返回 HTTP {status_code}",
+                    status_code=502,
+                    detail={"upstream_status": status_code},
+                )
+
+            out_headers: dict[str, str] = {
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "private, no-store",
+            }
+            for hdr in ("content-type", "content-length", "content-range"):
+                val = response.headers.get(hdr)
+                if val:
+                    out_headers[hdr.title()] = val
+            out_headers.setdefault("Content-Type", "video/mp4")
+
+            active_client = client
+            active_ctx = entered_ctx
+            active_resp = response
+            sem = self._stream_semaphore
+
+            async def _body_iter() -> AsyncIterator[bytes]:
+                sent = 0
+                try:
+                    async for chunk in active_resp.aiter_bytes(chunk_size=STREAM_CHUNK_BYTES):
+                        if not chunk:
+                            continue
+                        remaining = STREAM_MAX_PROXY_BYTES - sent
+                        if remaining <= 0:
+                            break
+                        if len(chunk) > remaining:
+                            yield chunk[:remaining]
+                            break
+                        sent += len(chunk)
+                        yield chunk
+                finally:
+                    try:
+                        await active_ctx.__aexit__(None, None, None)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        await active_client.aclose()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    sem.release()
+
+            transferred_ownership = True
+            return status_code, out_headers, _body_iter()
+        finally:
+            if not transferred_ownership:
+                if entered_ctx is not None:
+                    try:
+                        await entered_ctx.__aexit__(None, None, None)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if client is not None:
+                    try:
+                        await client.aclose()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._stream_semaphore.release()
+
+    # ------------------------------------------------------------------
+    # Prompt Injection Helpers (<live_state>, Ephemeral Frame, Active Tag)
+    # ------------------------------------------------------------------
+
+    async def is_tv_room(self, *, world_id: str, room_id: str | None) -> bool:
+        """Return True iff the TV extension is enabled and ``room_id`` is this world's TV room."""
+        clean_room = str(room_id or "").strip()
+        if not clean_room:
+            return False
+        config = await self.get_config()
+        if not config.enabled:
+            return False
+        resolved_wid = str(world_id or "").strip() or await get_active_world_id(self.db)
+        return config.room_id_by_world.get(resolved_wid) == clean_room
+
+    async def build_room_live_state(
+        self,
+        *,
+        world_id: str,
+        room_id: str | None,
+        channel: str = "in_person",
+    ) -> str:
+        """Render spoiler-free TV live state (strictly <= 320 chars, no blank lines, escaped '<'/'>')."""
+        if channel != "in_person" or not room_id:
+            return ""
+        clean_room = str(room_id).strip()
+        if not clean_room:
+            return ""
+
+        config = await self.get_config()
+        if not config.enabled:
+            return ""
+
+        resolved_wid = str(world_id or "").strip() or await get_active_world_id(self.db)
+        if config.room_id_by_world.get(resolved_wid) != clean_room:
+            return ""
+
+        runtime = self._sessions.get(make_tv_room_key(resolved_wid, clean_room))
+        if runtime is None or not runtime.is_open:
+            return _LIVE_STATE_TV_CLOSED
+
+        if runtime.current_item is None:
+            return f"房间设施：电视已打开，暂未选择视频。\n{_LIVE_STATE_BOUNDARY}"
+
+        cutoff = float(runtime.current_time_sec) + LIVE_STATE_SPOILER_SLACK_SEC
+        play_state = "播放中" if runtime.is_playing else "已暂停"
+        ts_str = _format_mmss(runtime.current_time_sec)
+        if runtime.duration_sec > 0:
+            ts_str = f"{ts_str}/{_format_mmss(runtime.duration_sec)}"
+
+        safe_title = escape_angle_brackets(_clean_one_line(runtime.current_item.title, 44))
+        app_part = ""
+        if runtime.live_source_app:
+            safe_app = escape_angle_brackets(_clean_one_line(runtime.live_source_app, 18))
+            app_part = f"[{safe_app}]"
+        header = f"电视（{play_state} {ts_str}）：正在一起看{app_part}《{safe_title}》"
+
+        # Strictly select ONLY cues at_sec <= current_time_sec + 3.0 (anti-spoiler invariant).
+        snippets: list[str] = []
+        digest = runtime.digest
+        if digest is not None:
+            live_past = [c for c in digest.recent_live_notes if float(c.at_sec) <= cutoff and c.text.strip()]
+            if live_past:
+                latest_live = max(live_past, key=lambda c: c.at_sec)
+                snippets.append(f"画面：{escape_angle_brackets(_clean_one_line(latest_live.text, 76))}")
+
+            audio_past = [c for c in digest.recent_audio_notes if float(c.at_sec) <= cutoff and c.text.strip()]
+            if audio_past:
+                latest_audio = max(audio_past, key=lambda c: c.at_sec)
+                snippets.append(f"原声：{escape_angle_brackets(_clean_one_line(latest_audio.text, 56))}")
+
+            timeline_past = [c for c in digest.timeline if float(c.at_sec) <= cutoff and c.text.strip()]
+            if timeline_past and len(snippets) < 2:
+                latest_tl = max(timeline_past, key=lambda c: c.at_sec)
+                snippets.append(f"剧情：{escape_angle_brackets(_clean_one_line(latest_tl.text, 64))}")
+
+            subtitle_past = [c for c in digest.subtitle_cues if float(c.at_sec) <= cutoff and c.text.strip()]
+            if subtitle_past and len(snippets) < 2:
+                latest_sub = max(subtitle_past, key=lambda c: c.at_sec)
+                snippets.append(f"台词：{escape_angle_brackets(_clean_one_line(latest_sub.text, 56))}")
+
+            danmaku_past = [
+                p for p in digest.danmaku_peaks if float(p.start_sec) <= cutoff and p.highlights
+            ]
+            if danmaku_past and len(snippets) < 2:
+                latest_dm = max(danmaku_past, key=lambda p: p.start_sec)
+                hi_text = " / ".join(_clean_one_line(h, 20) for h in latest_dm.highlights[:2] if h)
+                if hi_text:
+                    snippets.append(f"弹幕高能：{escape_angle_brackets(hi_text)}")
+
+            # Only fall back to brief general digest summary when no timestamped cues exist at all.
+            has_any_timestamped = bool(
+                digest.recent_live_notes
+                or digest.recent_audio_notes
+                or digest.timeline
+                or digest.subtitle_cues
+                or digest.danmaku_peaks
+            )
+            if not snippets and digest.summary and not has_any_timestamped:
+                snippets.append(f"梗概：{escape_angle_brackets(_clean_one_line(digest.summary, 90))}")
+
+        if not snippets and runtime.latest_subtitle_excerpt and runtime.latest_subtitle_at_sec <= cutoff:
+            snippets.append(f"台词：{escape_angle_brackets(_clean_one_line(runtime.latest_subtitle_excerpt, 64))}")
+
+        # Compose with strict <= 320 char hard budget while ALWAYS preserving the boundary line.
+        boundary = _LIVE_STATE_BOUNDARY
+        available = LIVE_STATE_MAX_CHARS - len(boundary) - 1  # -1 for newline before boundary
+
+        header_capped = _clean_one_line(header, min(len(header), max(24, available)))
+        lines = [header_capped]
+        used = len(header_capped)
+
+        for snippet in snippets[:2]:
+            remaining = available - used - 1  # -1 for joining newline
+            if remaining < 12:
+                break
+            fitted = _clean_one_line(snippet, remaining)
+            if fitted:
+                lines.append(fitted)
+                used += 1 + len(fitted)
+
+        lines.append(boundary)
+        result = "\n".join(line for line in lines if line.strip())
+        if len(result) > LIVE_STATE_MAX_CHARS:
+            # Defensive final guard: trim top lines while keeping boundary intact.
+            prefix_budget = LIVE_STATE_MAX_CHARS - len(boundary) - 1
+            trimmed_prefix = _clean_one_line(lines[0], max(1, prefix_budget))
+            result = f"{trimmed_prefix}\n{boundary}"
+        return result
+
+    async def get_ephemeral_frame_for_chat(
+        self,
+        world_id: str,
+        room_id: str | None,
+    ) -> list[dict[str, str]]:
+        """Return 1 fresh ephemeral live frame (<=90s) ONLY when ``attach_live_frame_to_chat`` is enabled."""
+        if not room_id:
+            return []
+        config = await self.get_config()
+        if not config.enabled or not config.attach_live_frame_to_chat:
+            return []
+        resolved_wid = str(world_id or "").strip() or await get_active_world_id(self.db)
+        clean_room = str(room_id).strip()
+        if config.room_id_by_world.get(resolved_wid) != clean_room:
+            return []
+        runtime = self._sessions.get(make_tv_room_key(resolved_wid, clean_room))
+        if runtime is None or not runtime.is_open or not runtime.latest_frame_data_uri:
+            return []
+        if (time.monotonic() - runtime.latest_frame_at_mono) > EPHEMERAL_FRAME_MAX_AGE_SECONDS:
+            return []
+        title = runtime.current_item.title if runtime.current_item else "电视实时画面"
+        caption = runtime.latest_frame_caption or f"当前电视画面（{title}）"
+        return [{"data_uri": runtime.latest_frame_data_uri, "caption": caption}]
+
+    async def get_active_tv_tag(
+        self,
+        world_id: str,
+        room_id: str | None,
+    ) -> dict[str, str] | None:
+        """Return active TV source tag for ``tv_message_tags`` persistence when TV is open with media."""
+        if not room_id:
+            return None
+        config = await self.get_config()
+        if not config.enabled:
+            return None
+        resolved_wid = str(world_id or "").strip() or await get_active_world_id(self.db)
+        clean_room = str(room_id).strip()
+        if config.room_id_by_world.get(resolved_wid) != clean_room:
+            return None
+        runtime = self._sessions.get(make_tv_room_key(resolved_wid, clean_room))
+        if runtime is None or not runtime.is_open or runtime.current_item is None:
+            return None
+        return {
+            "world_id": runtime.world_id,
+            "room_id": runtime.room_id,
+            "tv_title": runtime.current_item.title,
+            "source_kind": runtime.current_item.source_kind,
+        }
+
+    # ------------------------------------------------------------------
+    # Lock-Free Instant User-Activity Cancellation
+    # ------------------------------------------------------------------
+
+    def notify_user_activity(self, world_id: str, room_id: str) -> None:
+        """Lock-free instant cancellation of any pending/running auto-comment when the user speaks or types."""
+        key = make_tv_room_key(world_id, room_id)
+        runtime = self._sessions.get(key)
+        if runtime is None:
+            return
+        runtime.last_user_activity_mono = time.monotonic()
+        runtime.auto_comment_cancel_event.set()
+        task = runtime.auto_comment_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    # ------------------------------------------------------------------
+    # Session & Playback Operations
+    # ------------------------------------------------------------------
+
+    async def get_session(
+        self,
+        *,
+        room_id: str,
+        world_id: str | None = None,
+    ) -> TvRoomSessionPublic:
+        config = await self.get_config()
+        active_world_id = await get_active_world_id(self.db)
+        resolved_wid = (world_id or "").strip() or active_world_id
+        clean_room = str(room_id or "").strip()
+        runtime = self._sessions.get(make_tv_room_key(resolved_wid, clean_room))
+        if runtime is None or not config.enabled or config.room_id_by_world.get(resolved_wid) != clean_room:
+            return TvRoomSessionPublic(
+                world_id=resolved_wid,
+                room_id=clean_room,
+                is_open=False,
+                is_playing=False,
+                auto_comment_enabled=config.auto_comment_enabled,
+                updated_at=utc_now_iso(),
+            )
+        return self._build_public_snapshot(runtime, config)
+
+    async def open_tv(
+        self,
+        *,
+        room_id: str,
+        world_id: str | None = None,
+    ) -> TvRoomSessionPublic:
+        config, resolved_wid, clean_room = await self._resolve_and_validate_tv_room(
+            world_id=world_id,
+            room_id=room_id,
+        )
+        key = make_tv_room_key(resolved_wid, clean_room)
+        async with self._get_state_lock(key):
+            runtime = self._get_or_create_runtime(resolved_wid, clean_room)
+            runtime.is_open = True
+            runtime.updated_at = utc_now_iso()
+            snapshot = self._build_public_snapshot(runtime, config)
+        await self._broadcast_session(snapshot)
+        return snapshot
+
+    async def close_tv(
+        self,
+        *,
+        room_id: str,
+        world_id: str | None = None,
+    ) -> TvRoomSessionPublic:
+        config = await self.get_config()
+        active_world_id = await get_active_world_id(self.db)
+        resolved_wid = (world_id or "").strip() or active_world_id
+        clean_room = str(room_id or "").strip()
+        key = make_tv_room_key(resolved_wid, clean_room)
+        runtime = self._sessions.get(key)
+        if runtime is not None:
+            await self._cancel_runtime_tasks(runtime)
+            async with self._get_state_lock(key):
+                runtime.is_open = False
+                runtime.is_playing = False
+                runtime.latest_frame_data_uri = None
+                runtime.latest_frame_caption = ""
+                runtime.latest_frame_at_mono = 0.0
+                runtime.live_source_app = None
+                runtime.updated_at = utc_now_iso()
+                snapshot = self._build_public_snapshot(runtime, config)
+            self._purge_room_streams(resolved_wid, clean_room)
+        else:
+            snapshot = TvRoomSessionPublic(
+                world_id=resolved_wid,
+                room_id=clean_room,
+                is_open=False,
+                is_playing=False,
+                auto_comment_enabled=config.auto_comment_enabled,
+                updated_at=utc_now_iso(),
+            )
+        await self._broadcast_session(snapshot)
+        return snapshot
+
+    async def _prepare_media_item(
+        self,
+        req: TvLoadRequest,
+        *,
+        world_id: str,
+        room_id: str,
+    ) -> tuple[TvMediaItem, dict[str, Any]]:
+        """Resolve external or local media outside any room lock; return (item, digest_inputs)."""
+        item_id = f"tv_{uuid.uuid4().hex[:12]}"
+        now_iso = utc_now_iso()
+        url_cleaned = _normalize_user_media_input(req.url)
+        source_kind: TvSourceKind | None = req.source_kind
+
+        if source_kind is None:
+            if url_cleaned:
+                detected = detect_source_kind(url_cleaned)
+                source_kind = detected if detected else "direct_url"
+            else:
+                source_kind = "local"
+
+        if source_kind == "local":
+            subtitle_cues = _parse_subtitle_cues_compat(req.subtitle_text or "")
+            understanding: UnderstandingLevel = "text_only" if subtitle_cues else "metadata_only"
+            item = TvMediaItem(
+                item_id=item_id,
+                source_kind="local",
+                source_url="",
+                external_id=item_id,
+                title=_clean_one_line(req.title, 120) or "本地视频",
+                duration_sec=max(0.0, float(req.duration_sec or 0.0)),
+                playback_mode="local_blob",
+                understanding_level=understanding,
+                digest_status="analyzing" if subtitle_cues else "ready",
+                degradation_reason=(
+                    None if subtitle_cues else "本地视频等待画面抽帧或外挂字幕以增强理解"
+                ),
+                added_at=now_iso,
+            )
+            return item, {
+                "subtitle_cues": subtitle_cues,
+                "danmaku_peaks": [],
+                "danmaku_summary": "",
+                "cover_data_uri": None,
+                "run_digest": bool(subtitle_cues),
+            }
+
+        if source_kind == "screen_share":
+            app_label = _clean_one_line(req.app_label or "", 40) or None
+            default_title = f"{app_label} 同屏伴刷" if app_label else "标签页同屏伴刷"
+            item = TvMediaItem(
+                item_id=item_id,
+                source_kind="screen_share",
+                source_url=url_cleaned,
+                external_id=item_id,
+                title=_clean_one_line(req.title, 120) or default_title,
+                duration_sec=0.0,
+                playback_mode="screen_share",
+                understanding_level="vision_live",
+                digest_status="ready",
+                degradation_reason=None,
+                added_at=now_iso,
+            )
+            return item, {
+                "subtitle_cues": [],
+                "danmaku_peaks": [],
+                "danmaku_summary": "",
+                "cover_data_uri": None,
+                "run_digest": False,
+                "app_label": app_label,
+            }
+
+        if not url_cleaned:
+            raise AppError(
+                ERR_TV_UNSUPPORTED_SOURCE,
+                "请提供有效的视频链接（B 站 / 抖音 / 视频直链）",
+                status_code=400,
+            )
+
+        resolver = self._get_resolver()
+        forced_kind: TvSourceKind | None = req.source_kind if req.source_kind in ("bilibili", "douyin", "direct_url") else None
+        parsed: ParsedMediaResult = await resolver.resolve_url(url_cleaned, forced_kind=forced_kind)
+
+        signed_cover_url, cover_data_uri = await self._fetch_and_cache_cover(parsed.raw_cover_url)
+
+        playback_mode: PlaybackMode = parsed.playback_mode
+        playback_url: str | None = parsed.direct_playback_url
+        iframe_url: str | None = parsed.iframe_url
+        stream_upstream_url: str | None = parsed.upstream_stream_url
+        stream_headers: dict[str, str] = dict(parsed.upstream_stream_headers or {})
+        degradation_reason: str | None = parsed.degradation_reason
+
+        if playback_mode == "proxy_video" and stream_upstream_url:
+            try:
+                allowed_suffixes = (
+                    tuple(BILIBILI_MEDIA_HOST_SUFFIXES)
+                    if parsed.source_kind == "bilibili"
+                    else tuple(DOUYIN_MEDIA_HOST_SUFFIXES)
+                )
+                playback_url = self.register_stream(
+                    upstream_url=stream_upstream_url,
+                    headers=stream_headers,
+                    world_id=world_id,
+                    room_id=room_id,
+                    allowed_host_suffixes=allowed_suffixes,
+                )
+            except AppError as exc:
+                logger.warning("Failed to register TV stream proxy (%s): %s", exc.code, exc.message)
+                if iframe_url:
+                    playback_mode = "bilibili_iframe"
+                    playback_url = None
+                    degradation_reason = f"代理流域名校验未通过，已降级为官方内嵌播放（{exc.message}）"
+                else:
+                    playback_mode = "metadata_only"
+                    playback_url = None
+                    degradation_reason = f"代理流不可用，仅保留视频元信息（{exc.message}）"
+
+        parsed_subtitles: list[TimelineCue] = list(parsed.subtitle_cues or [])
+        if not parsed_subtitles and req.subtitle_text:
+            parsed_subtitles = _parse_subtitle_cues_compat(req.subtitle_text)
+        danmaku_peaks: list[DanmakuPeak] = list(parsed.danmaku_peaks or [])
+        danmaku_summary: str = str(parsed.danmaku_summary or "")
+
+        resolved_title = (
+            _clean_one_line(parsed.title, 120)
+            or _clean_one_line(req.title, 120)
+            or "未命名视频"
+        )
+        resolved_duration = max(
+            0.0,
+            float(parsed.duration_sec or req.duration_sec or 0.0),
+        )
+        resolved_source_kind: TvSourceKind = parsed.source_kind
+        initial_understanding: UnderstandingLevel = (
+            "vision_and_text"
+            if cover_data_uri and (parsed_subtitles or danmaku_peaks)
+            else ("text_only" if (parsed_subtitles or danmaku_peaks) else "metadata_only")
+        )
+
+        item = TvMediaItem(
+            item_id=item_id,
+            source_kind=resolved_source_kind,
+            source_url=str(parsed.source_url or url_cleaned),
+            external_id=str(parsed.external_id or item_id),
+            title=resolved_title,
+            author=_clean_one_line(parsed.author, 80),
+            description=str(parsed.description or ""),
+            duration_sec=resolved_duration,
+            cover_url=signed_cover_url,
+            playback_mode=playback_mode,
+            playback_url=playback_url,
+            iframe_url=iframe_url,
+            understanding_level=initial_understanding,
+            digest_status="analyzing",
+            degradation_reason=degradation_reason,
+            added_at=now_iso,
+        )
+        return item, {
+            "subtitle_cues": parsed_subtitles,
+            "danmaku_peaks": danmaku_peaks,
+            "danmaku_summary": danmaku_summary,
+            "cover_data_uri": cover_data_uri,
+            "run_digest": True,
+        }
+
+    async def _activate_item(
+        self,
+        runtime: _TvRoomRuntime,
+        item: TvMediaItem,
+        extras: dict[str, Any],
+        config: TvConfig,
+    ) -> TvRoomSessionPublic:
+        """Activate ``item`` as current playback item, cancel stale tasks, and launch async digest."""
+        key = make_tv_room_key(runtime.world_id, runtime.room_id)
+        await self._cancel_runtime_tasks(runtime)
+
+        subtitle_cues: list[TimelineCue] = list(extras.get("subtitle_cues") or [])
+        danmaku_peaks: list[DanmakuPeak] = list(extras.get("danmaku_peaks") or [])
+        danmaku_summary: str = str(extras.get("danmaku_summary") or "")
+        cover_data_uri: str | None = extras.get("cover_data_uri")
+        run_digest = bool(extras.get("run_digest", False))
+        app_label = extras.get("app_label")
+
+        async with self._get_state_lock(key):
+            runtime.item_generation += 1
+            generation = runtime.item_generation
+            runtime.is_open = True
+            runtime.current_item = item
+            runtime.current_time_sec = 0.0
+            runtime.duration_sec = item.duration_sec
+            runtime.is_playing = item.playback_mode != "metadata_only"
+            runtime.latest_frame_data_uri = None
+            runtime.latest_frame_caption = ""
+            runtime.latest_frame_at_mono = 0.0
+            runtime.latest_subtitle_excerpt = ""
+            runtime.latest_subtitle_at_sec = 0.0
+            runtime.live_source_app = app_label if item.source_kind == "screen_share" else None
+            runtime.digest = VideoDigest(
+                summary=_clean_one_line(item.description or item.title, 160),
+                danmaku_peaks=danmaku_peaks,
+                danmaku_summary=danmaku_summary,
+                subtitle_cues=subtitle_cues,
+                understanding_level=item.understanding_level,
+                degradation_reason=item.degradation_reason,
+                cacheable=False,
+                updated_at=utc_now_iso(),
+            )
+            runtime.digest_cancel_event = asyncio.Event()
+            runtime.auto_comment_cancel_event = asyncio.Event()
+            runtime.updated_at = utc_now_iso()
+            snapshot = self._build_public_snapshot(runtime, config)
+
+            if run_digest:
+                cancel_ev = runtime.digest_cancel_event
+                runtime.digest_task = asyncio.create_task(
+                    self._run_media_digest_background(
+                        key=key,
+                        generation=generation,
+                        item=item.model_copy(deep=True),
+                        subtitle_cues=subtitle_cues,
+                        danmaku_peaks=danmaku_peaks,
+                        danmaku_summary=danmaku_summary,
+                        cover_data_uri=cover_data_uri,
+                        config=config,
+                        cancel_event=cancel_ev,
+                    ),
+                    name=f"tv-digest-{key[0]}-{key[1]}",
+                )
+
+        await self._broadcast_session(snapshot)
+        return snapshot
+
+    async def _run_media_digest_background(
+        self,
+        *,
+        key: tuple[str, str],
+        generation: int,
+        item: TvMediaItem,
+        subtitle_cues: list[TimelineCue],
+        danmaku_peaks: list[DanmakuPeak],
+        danmaku_summary: str,
+        cover_data_uri: str | None,
+        config: TvConfig,
+        cancel_event: asyncio.Event,
+    ) -> None:
+        try:
+            digest = await self.digest_engine.build_media_digest(
+                item,
+                subtitle_cues=subtitle_cues,
+                danmaku_peaks=danmaku_peaks,
+                danmaku_summary=danmaku_summary,
+                cover_data_uri=cover_data_uri,
+                config=config,
+                cancel_event=cancel_event,
+            )
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Background TV digest failed for %s: %s", item.item_id, exc)
+            digest = VideoDigest(
+                summary=_clean_one_line(item.description or item.title, 160),
+                danmaku_peaks=danmaku_peaks,
+                danmaku_summary=danmaku_summary,
+                subtitle_cues=subtitle_cues,
+                understanding_level="metadata_only",
+                degradation_reason=f"视频理解任务异常（{type(exc).__name__}），仅保留基础元信息",
+                cacheable=False,
+                updated_at=utc_now_iso(),
+            )
+
+        runtime = self._sessions.get(key)
+        if runtime is None:
+            return
+
+        snapshot: TvRoomSessionPublic | None = None
+        async with self._get_state_lock(key):
+            if runtime.item_generation != generation or runtime.current_item is None:
+                return
+            if runtime.current_item.item_id != item.item_id:
+                return
+            # Preserve any live notes/audio notes captured while digest was running!
+            if runtime.digest is not None:
+                digest.recent_live_notes = list(runtime.digest.recent_live_notes)
+                digest.recent_audio_notes = list(runtime.digest.recent_audio_notes)
+            runtime.digest = digest
+            runtime.current_item.understanding_level = digest.understanding_level
+            runtime.current_item.digest_status = (
+                "degraded"
+                if digest.understanding_level in ("metadata_only", "unavailable")
+                or digest.degradation_reason
+                else "ready"
+            )
+            if digest.degradation_reason:
+                runtime.current_item.degradation_reason = digest.degradation_reason
+            runtime.updated_at = utc_now_iso()
+            latest_cfg = await self.get_config()
+            snapshot = self._build_public_snapshot(runtime, latest_cfg)
+
+        if snapshot is not None:
+            await self._broadcast_session(snapshot)
+
+    async def load_media(
+        self,
+        req: TvLoadRequest,
+        *,
+        force_enqueue: bool = False,
+    ) -> TvRoomSessionPublic:
+        """Load a media source immediately or append it to the room queue."""
+        config, resolved_wid, clean_room = await self._resolve_and_validate_tv_room(
+            world_id=req.world_id,
+            room_id=req.room_id,
+        )
+        item, extras = await self._prepare_media_item(req, world_id=resolved_wid, room_id=clean_room)
+        key = make_tv_room_key(resolved_wid, clean_room)
+        runtime = self._get_or_create_runtime(resolved_wid, clean_room)
+
+        if req.enqueue_only or force_enqueue:
+            should_activate = False
+            async with self._get_state_lock(key):
+                runtime.is_open = True
+                if runtime.current_item is None:
+                    should_activate = True
+                else:
+                    if len(runtime.queue) >= TV_MAX_QUEUE_ITEMS:
+                        raise AppError(
+                            "ERR_TV_QUEUE_FULL",
+                            f"片单已达上限（最多 {TV_MAX_QUEUE_ITEMS} 条），请先清理部分待播项目。",
+                            status_code=400,
+                        )
+                    runtime.queue.append(item)
+                    runtime.queued_extras[item.item_id] = extras
+                    runtime.updated_at = utc_now_iso()
+                    snapshot = self._build_public_snapshot(runtime, config)
+            if should_activate:
+                return await self._activate_item(runtime, item, extras, config)
+            await self._broadcast_session(snapshot)
+            return snapshot
+
+        return await self._activate_item(runtime, item, extras, config)
+
+    async def remove_queue_item(
+        self,
+        *,
+        item_id: str,
+        room_id: str,
+        world_id: str | None = None,
+    ) -> TvRoomSessionPublic:
+        config, resolved_wid, clean_room = await self._resolve_and_validate_tv_room(
+            world_id=world_id,
+            room_id=room_id,
+        )
+        key = make_tv_room_key(resolved_wid, clean_room)
+        async with self._get_state_lock(key):
+            runtime = self._get_or_create_runtime(resolved_wid, clean_room)
+            runtime.queue = [it for it in runtime.queue if it.item_id != item_id]
+            runtime.queued_extras.pop(item_id, None)
+            runtime.updated_at = utc_now_iso()
+            snapshot = self._build_public_snapshot(runtime, config)
+        await self._broadcast_session(snapshot)
+        return snapshot
+
+    async def next_queue_item(
+        self,
+        *,
+        room_id: str,
+        world_id: str | None = None,
+    ) -> TvRoomSessionPublic:
+        config, resolved_wid, clean_room = await self._resolve_and_validate_tv_room(
+            world_id=world_id,
+            room_id=room_id,
+        )
+        key = make_tv_room_key(resolved_wid, clean_room)
+        runtime = self._get_or_create_runtime(resolved_wid, clean_room)
+
+        next_item: TvMediaItem | None = None
+        next_extras: dict[str, Any] = {}
+        async with self._get_state_lock(key):
+            if runtime.queue:
+                next_item = runtime.queue.pop(0)
+                next_extras = runtime.queued_extras.pop(next_item.item_id, {})
+
+        if next_item is not None:
+            return await self._activate_item(runtime, next_item, next_extras, config)
+
+        await self._cancel_runtime_tasks(runtime)
+        async with self._get_state_lock(key):
+            runtime.current_item = None
+            runtime.digest = None
+            runtime.is_playing = False
+            runtime.current_time_sec = 0.0
+            runtime.duration_sec = 0.0
+            runtime.latest_frame_data_uri = None
+            runtime.updated_at = utc_now_iso()
+            snapshot = self._build_public_snapshot(runtime, config)
+        await self._broadcast_session(snapshot)
+        return snapshot
+
+    async def sync_state(self, req: TvSyncRequest) -> TvRoomSessionPublic:
+        config, resolved_wid, clean_room = await self._resolve_and_validate_tv_room(
+            world_id=req.world_id,
+            room_id=req.room_id,
+        )
+        if req.user_typing:
+            self.notify_user_activity(resolved_wid, clean_room)
+
+        key = make_tv_room_key(resolved_wid, clean_room)
+        async with self._get_state_lock(key):
+            runtime = self._get_or_create_runtime(resolved_wid, clean_room)
+            runtime.is_open = True
+            runtime.current_time_sec = max(0.0, float(req.current_time_sec))
+            if req.duration_sec is not None:
+                runtime.duration_sec = max(0.0, float(req.duration_sec))
+                if runtime.current_item is not None:
+                    runtime.current_item.duration_sec = runtime.duration_sec
+            runtime.is_playing = bool(req.is_playing)
+            runtime.user_typing = bool(req.user_typing)
+            if req.auto_comment_override is not None:
+                runtime.auto_comment_override = bool(req.auto_comment_override)
+                if not req.auto_comment_override:
+                    runtime.auto_comment_cancel_event.set()
+                    if runtime.auto_comment_task is not None and not runtime.auto_comment_task.done():
+                        runtime.auto_comment_task.cancel()
+
+            if req.subtitle_excerpt is not None:
+                excerpt = _clean_one_line(req.subtitle_excerpt, 120)
+                if excerpt:
+                    runtime.latest_subtitle_excerpt = excerpt
+                    runtime.latest_subtitle_at_sec = runtime.current_time_sec
+                    if runtime.digest is not None:
+                        last_sub = runtime.digest.subtitle_cues[-1].text if runtime.digest.subtitle_cues else ""
+                        if last_sub != excerpt:
+                            runtime.digest.subtitle_cues.append(
+                                TimelineCue(
+                                    at_sec=runtime.current_time_sec,
+                                    text=excerpt,
+                                    kind="subtitle",
+                                )
+                            )
+                            if len(runtime.digest.subtitle_cues) > 200:
+                                runtime.digest.subtitle_cues = runtime.digest.subtitle_cues[-200:]
+
+            runtime.updated_at = utc_now_iso()
+            snapshot = self._build_public_snapshot(runtime, config)
+
+        await self._broadcast_session(snapshot)
+        if runtime.is_playing and not req.user_typing:
+            self._maybe_schedule_auto_comment(runtime, config)
+        return snapshot
+
+    # ------------------------------------------------------------------
+    # Live Frame & Live Audio Ingestion
+    # ------------------------------------------------------------------
+
+    async def ingest_live_frame(self, req: TvLiveFrameRequest) -> TvRoomSessionPublic:
+        """Ingest a live frame or 2x2 contact sheet, run shared VLM digest OUTSIDE room lock, and update state."""
+        config, resolved_wid, clean_room = await self._resolve_and_validate_tv_room(
+            world_id=req.world_id,
+            room_id=req.room_id,
+        )
+        if len(req.image_data_uri.encode("utf-8")) > TV_MAX_FRAME_URI_BYTES:
+            raise AppError(
+                ERR_TV_PAYLOAD_TOO_LARGE,
+                "上传的视频画面帧超过 380KB 限制，请降低清晰度后重试",
+                status_code=413,
+                detail={"max_bytes": TV_MAX_FRAME_URI_BYTES},
+            )
+
+        key = make_tv_room_key(resolved_wid, clean_room)
+        async with self._get_state_lock(key):
+            runtime = self._get_or_create_runtime(resolved_wid, clean_room)
+            runtime.is_open = True
+            runtime.current_time_sec = max(0.0, float(req.current_time_sec))
+            runtime.latest_frame_data_uri = req.image_data_uri
+            runtime.latest_frame_at_mono = time.monotonic()
+            runtime.latest_frame_time_sec = runtime.current_time_sec
+            if req.app_label:
+                runtime.live_source_app = _clean_one_line(req.app_label, 40)
+            if runtime.current_item is None:
+                is_screen = req.source_mode in ("screen_share", "android_screen")
+                app_title = f"{runtime.live_source_app} 实时伴刷" if runtime.live_source_app else "实时画面伴刷"
+                runtime.current_item = TvMediaItem(
+                    item_id=f"tv_live_{uuid.uuid4().hex[:8]}",
+                    source_kind="screen_share" if is_screen else "local",
+                    title=app_title if is_screen else "本地视频",
+                    playback_mode="screen_share" if is_screen else "local_blob",
+                    understanding_level="vision_live",
+                    digest_status="analyzing",
+                    added_at=utc_now_iso(),
+                )
+                runtime.is_playing = True
+            if runtime.digest is None:
+                runtime.digest = VideoDigest(
+                    understanding_level="vision_live",
+                    updated_at=utc_now_iso(),
+                )
+            prev_notes = list(runtime.digest.recent_live_notes[-3:])
+            title = runtime.current_item.title
+            app_label = runtime.live_source_app
+            generation = runtime.item_generation
+
+        # Run VLM outside any room lock!
+        note, level, degrade_reason = await self.digest_engine.digest_live_frame(
+            image_data_uri=req.image_data_uri,
+            current_time_sec=req.current_time_sec,
+            prev_notes=prev_notes,
+            title=title,
+            app_label=app_label,
+            subtitle_excerpt=req.subtitle_excerpt,
+            config=config,
+        )
+
+        async with self._get_state_lock(key):
+            runtime = self._get_or_create_runtime(resolved_wid, clean_room)
+            if runtime.item_generation == generation:
+                if runtime.digest is None:
+                    runtime.digest = VideoDigest(updated_at=utc_now_iso())
+                if note:
+                    runtime.latest_frame_caption = note
+                    runtime.digest.recent_live_notes.append(
+                        TimelineCue(at_sec=max(0.0, float(req.current_time_sec)), text=note, kind="live")
+                    )
+                    if len(runtime.digest.recent_live_notes) > TV_ROLLING_NOTES_LIMIT:
+                        runtime.digest.recent_live_notes = runtime.digest.recent_live_notes[-TV_ROLLING_NOTES_LIMIT:]
+                    runtime.digest.summary = note
+                    runtime.digest.understanding_level = level
+                    runtime.digest.degradation_reason = degrade_reason
+                else:
+                    runtime.digest.degradation_reason = degrade_reason
+                    if not runtime.digest.recent_live_notes and runtime.digest.understanding_level == "unavailable":
+                        runtime.digest.understanding_level = level
+                runtime.digest.updated_at = utc_now_iso()
+                if runtime.current_item is not None:
+                    if note:
+                        runtime.current_item.understanding_level = level
+                        runtime.current_item.digest_status = "ready"
+                        runtime.current_item.degradation_reason = degrade_reason
+                    else:
+                        runtime.current_item.digest_status = "degraded"
+                        runtime.current_item.degradation_reason = degrade_reason
+                runtime.updated_at = utc_now_iso()
+            snapshot = self._build_public_snapshot(runtime, config)
+
+        await self._broadcast_session(snapshot)
+
+        if req.request_react:
+            react_res = await self.trigger_react(
+                TvReactRequest(
+                    room_id=clean_room,
+                    world_id=resolved_wid,
+                    current_time_sec=req.current_time_sec,
+                    subtitle_excerpt=req.subtitle_excerpt,
+                ),
+                is_auto=False,
+            )
+            sess_data = react_res.get("session")
+            if isinstance(sess_data, dict):
+                return TvRoomSessionPublic.model_validate(sess_data)
+            return snapshot
+
+        if note:
+            self._maybe_schedule_auto_comment(runtime, config)
+        return snapshot
+
+    async def ingest_live_audio(self, req: TvLiveAudioRequest) -> dict[str, Any]:
+        """Decode <=2MB audio clip, run independent SttAdapter outside room lock, and append transcript."""
+        config, resolved_wid, clean_room = await self._resolve_and_validate_tv_room(
+            world_id=req.world_id,
+            room_id=req.room_id,
+        )
+        audio_bytes = _decode_base64_payload(req.audio_base64)
+
+        stt_res: TvSttResult = await self.stt_adapter.transcribe(
+            audio_bytes=audio_bytes,
+            mime_type=req.mime_type,
+            config=config,
+        )
+
+        key = make_tv_room_key(resolved_wid, clean_room)
+        snapshot: TvRoomSessionPublic | None = None
+        if stt_res.status == "ok" and stt_res.text:
+            async with self._get_state_lock(key):
+                runtime = self._get_or_create_runtime(resolved_wid, clean_room)
+                runtime.is_open = True
+                runtime.current_time_sec = max(0.0, float(req.current_time_sec))
+                if req.app_label:
+                    runtime.live_source_app = _clean_one_line(req.app_label, 40)
+                if runtime.digest is None:
+                    runtime.digest = VideoDigest(
+                        understanding_level="text_only",
+                        updated_at=utc_now_iso(),
+                    )
+                runtime.digest.recent_audio_notes.append(
+                    TimelineCue(
+                        at_sec=max(0.0, float(req.current_time_sec)),
+                        text=_clean_one_line(stt_res.text, 120),
+                        kind="audio",
+                    )
+                )
+                if len(runtime.digest.recent_audio_notes) > TV_ROLLING_NOTES_LIMIT:
+                    runtime.digest.recent_audio_notes = runtime.digest.recent_audio_notes[-TV_ROLLING_NOTES_LIMIT:]
+                runtime.digest.updated_at = utc_now_iso()
+                runtime.updated_at = utc_now_iso()
+                snapshot = self._build_public_snapshot(runtime, config)
+            await self._broadcast_session(snapshot)
+        else:
+            snapshot = await self.get_session(room_id=clean_room, world_id=resolved_wid)
+
+        payload = stt_res.model_dump()
+        if snapshot is not None:
+            payload["session"] = snapshot.model_dump()
+        return payload
+
+    # ------------------------------------------------------------------
+    # Companion React & Auto-Comment Scheduler (Lock-Free VLM & Cancel)
+    # ------------------------------------------------------------------
+
+    async def _list_awake_residents(self, room_id: str) -> list[dict[str, str]]:
+        rows = await self.db.fetchall(
+            """
+            SELECT c.id, c.name
+            FROM characters c
+            JOIN character_states cs ON cs.character_id = c.id
+            WHERE c.enabled = 1
+              AND cs.room_id = ?
+              AND COALESCE(cs.sleep_state, 'awake') != 'asleep'
+            ORDER BY c.sort_order ASC, c.id ASC
+            """,
+            (room_id,),
+        )
+        return [{"id": str(r["id"]), "name": str(r["name"] or "")} for r in rows]
+
+    def _maybe_schedule_auto_comment(self, runtime: _TvRoomRuntime, config: TvConfig) -> None:
+        effective_auto = (
+            runtime.auto_comment_override
+            if runtime.auto_comment_override is not None
+            else config.auto_comment_enabled
+        )
+        if not effective_auto or not runtime.is_open or not runtime.is_playing or runtime.user_typing:
+            return
+        if runtime.current_item is None:
+            return
+        if runtime.auto_comment_task is not None and not runtime.auto_comment_task.done():
+            return
+
+        now_mono = time.monotonic()
+        cooldown = float(config.auto_comment_cooldown_sec)
+        if runtime.last_auto_comment_mono > 0 and (now_mono - runtime.last_auto_comment_mono) < cooldown:
+            return
+        if runtime.last_react_mono > 0 and (now_mono - runtime.last_react_mono) < cooldown:
+            return
+        if runtime.last_user_activity_mono > 0 and (now_mono - runtime.last_user_activity_mono) < AUTO_COMMENT_USER_GRACE_SEC:
+            return
+
+        cancel_event = asyncio.Event()
+        runtime.auto_comment_cancel_event = cancel_event
+        generation = runtime.item_generation
+        world_id = runtime.world_id
+        room_id = runtime.room_id
+        runtime.auto_comment_task = asyncio.create_task(
+            self._run_auto_comment_task(
+                world_id=world_id,
+                room_id=room_id,
+                generation=generation,
+                cancel_event=cancel_event,
+            ),
+            name=f"tv-auto-comment-{world_id}-{room_id}",
+        )
+
+    async def _run_auto_comment_task(
+        self,
+        *,
+        world_id: str,
+        room_id: str,
+        generation: int,
+        cancel_event: asyncio.Event,
+    ) -> None:
+        try:
+            if self._auto_comment_debounce_s > 0:
+                try:
+                    await asyncio.wait_for(cancel_event.wait(), timeout=self._auto_comment_debounce_s)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+
+            if cancel_event.is_set():
+                return
+
+            runtime = self._sessions.get(make_tv_room_key(world_id, room_id))
+            if runtime is None or runtime.item_generation != generation or not runtime.is_open:
+                return
+
+            await self.trigger_react(
+                TvReactRequest(
+                    room_id=room_id,
+                    world_id=world_id,
+                    current_time_sec=runtime.current_time_sec,
+                ),
+                is_auto=True,
+                cancel_event=cancel_event,
+            )
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Auto TV comment task failed (%s/%s): %s", world_id, room_id, exc)
+
+    async def trigger_react(
+        self,
+        req: TvReactRequest,
+        *,
+        is_auto: bool = False,
+        cancel_event: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
+        """Trigger resident watch-together reaction AFTER any VLM frame understanding finishes (never holding room lock)."""
+        config, resolved_wid, clean_room = await self._resolve_and_validate_tv_room(
+            world_id=req.world_id,
+            room_id=req.room_id,
+        )
+        key = make_tv_room_key(resolved_wid, clean_room)
+        runtime = self._get_or_create_runtime(resolved_wid, clean_room)
+
+        if req.current_time_sec is not None:
+            async with self._get_state_lock(key):
+                runtime.current_time_sec = max(0.0, float(req.current_time_sec))
+
+        # Step 1: If a fresh frame was attached with "看这幕", complete VLM understanding FIRST (outside any lock).
+        if req.image_data_uri:
+            if len(req.image_data_uri.encode("utf-8")) > TV_MAX_FRAME_URI_BYTES:
+                raise AppError(
+                    ERR_TV_PAYLOAD_TOO_LARGE,
+                    "上传的视频画面帧超过 380KB 限制",
+                    status_code=413,
+                    detail={"max_bytes": TV_MAX_FRAME_URI_BYTES},
+                )
+            async with self._get_state_lock(key):
+                runtime.is_open = True
+                runtime.latest_frame_data_uri = req.image_data_uri
+                runtime.latest_frame_at_mono = time.monotonic()
+                runtime.latest_frame_time_sec = runtime.current_time_sec
+                prev_notes = list(runtime.digest.recent_live_notes[-3:]) if runtime.digest else []
+                title = runtime.current_item.title if runtime.current_item else "正在观看的视频"
+                app_label = runtime.live_source_app
+                cur_sec = runtime.current_time_sec
+
+            note, level, degrade_reason = await self.digest_engine.digest_live_frame(
+                image_data_uri=req.image_data_uri,
+                current_time_sec=cur_sec,
+                prev_notes=prev_notes,
+                title=title,
+                app_label=app_label,
+                subtitle_excerpt=req.subtitle_excerpt,
+                config=config,
+                cancel_event=cancel_event,
+            )
+
+            async with self._get_state_lock(key):
+                if runtime.digest is None:
+                    runtime.digest = VideoDigest(updated_at=utc_now_iso())
+                if note:
+                    runtime.latest_frame_caption = note
+                    runtime.digest.recent_live_notes.append(
+                        TimelineCue(at_sec=cur_sec, text=note, kind="live")
+                    )
+                    if len(runtime.digest.recent_live_notes) > TV_ROLLING_NOTES_LIMIT:
+                        runtime.digest.recent_live_notes = runtime.digest.recent_live_notes[-TV_ROLLING_NOTES_LIMIT:]
+                    runtime.digest.summary = note
+                    runtime.digest.understanding_level = level
+                    runtime.digest.degradation_reason = degrade_reason
+                elif degrade_reason:
+                    runtime.digest.degradation_reason = degrade_reason
+                if runtime.current_item is not None and note:
+                    runtime.current_item.understanding_level = level
+                    runtime.current_item.digest_status = "ready"
+                runtime.updated_at = utc_now_iso()
+
+        if cancel_event is not None and cancel_event.is_set():
+            snapshot = self._build_public_snapshot(runtime, config)
+            return {
+                "status": "skipped",
+                "reason": "用户正在互动，已自动取消本次伴看发言",
+                "session": snapshot.model_dump(),
+                "speakers": [],
+            }
+
+        # Step 2: Ensure at least one awake resident is in the room (asleep residents strictly isolated).
+        awake = await self._list_awake_residents(clean_room)
+        if not awake:
+            snapshot = self._build_public_snapshot(runtime, config)
+            return {
+                "status": "skipped",
+                "reason": "当前房间没有清醒的居民，可以先「约她一起」过来一起看哦。",
+                "error_code": ERR_TV_NO_AWAKE_RESIDENTS,
+                "session": snapshot.model_dump(),
+                "speakers": [],
+            }
+
+        # Step 3: Build explicit non-user trigger context (spoiler-free) and invoke TurnOrchestrator.
+        live_scene = await self.build_room_live_state(
+            world_id=resolved_wid,
+            room_id=clean_room,
+            channel="in_person",
+        )
+        title = runtime.current_item.title if runtime.current_item else "电视画面"
+        ts_label = _format_mmss(runtime.current_time_sec)
+        user_note = _clean_one_line(req.note, 120)
+        trigger_parts = [f"[电视伴看] 正在一起看《{title}》（{ts_label}）"]
+        if live_scene:
+            trigger_parts.append(live_scene.replace("\n", " "))
+        if user_note:
+            trigger_parts.append(f"用户刚才顺口说：{user_note}")
+        trigger_context = "；".join(trigger_parts)
+
+        run_fn = getattr(self.turn_orchestrator, "run_tv_companion_turn", None)
+        if not callable(run_fn):
+            snapshot = self._build_public_snapshot(runtime, config)
+            return {
+                "status": "skipped",
+                "reason": "伴看对话编排器尚未就绪",
+                "session": snapshot.model_dump(),
+                "speakers": [],
+            }
+
+        tv_tag = await self.get_active_tv_tag(resolved_wid, clean_room)
+        ephemeral_images = await self.get_ephemeral_frame_for_chat(resolved_wid, clean_room)
+        max_speakers = config.auto_comment_max_speakers if is_auto else max(1, config.auto_comment_max_speakers)
+
+        call_kwargs: dict[str, Any] = {
+            "world_id": resolved_wid,
+            "room_id": clean_room,
+            "trigger_context": trigger_context,
+            "is_auto": is_auto,
+            "max_speakers": max_speakers,
+            "cancel_event": cancel_event,
+            "tv_tag": tv_tag,
+            "ephemeral_images": ephemeral_images,
+            "user_note": user_note,
+        }
+        filtered_kwargs = {k: v for k, v in call_kwargs.items() if _accepts_kwarg(run_fn, k)}
+
+        try:
+            turn_result = await run_fn(**filtered_kwargs)
+        except asyncio.CancelledError:
+            snapshot = self._build_public_snapshot(runtime, config)
+            return {
+                "status": "skipped",
+                "reason": "伴看发言已被取消",
+                "session": snapshot.model_dump(),
+                "speakers": [],
+            }
+
+        speakers: list[str] = []
+        status_str = "triggered"
+        reason: str | None = None
+        if isinstance(turn_result, dict):
+            raw_speakers = turn_result.get("speakers")
+            if isinstance(raw_speakers, list):
+                speakers = [str(s) for s in raw_speakers if str(s).strip()]
+            raw_status = str(turn_result.get("status") or "").strip().lower()
+            if raw_status in ("triggered", "skipped"):
+                status_str = raw_status
+            elif not speakers and turn_result.get("skipped"):
+                status_str = "skipped"
+            if turn_result.get("reason"):
+                reason = str(turn_result["reason"])
+        elif isinstance(turn_result, list):
+            speakers = [str(s) for s in turn_result if str(s).strip()]
+            if not speakers:
+                status_str = "skipped"
+
+        now_mono = time.monotonic()
+        async with self._get_state_lock(key):
+            if status_str == "triggered":
+                runtime.last_react_at = utc_now_iso()
+                runtime.last_react_mono = now_mono
+                if is_auto:
+                    runtime.last_auto_comment_mono = now_mono
+            runtime.updated_at = utc_now_iso()
+            snapshot = self._build_public_snapshot(runtime, config)
+
+        await self._broadcast_session(snapshot)
+        return {
+            "status": status_str,
+            "reason": reason,
+            "session": snapshot.model_dump(),
+            "speakers": speakers,
+        }

@@ -811,17 +811,37 @@ class WorldService:
         map_service: MapService | None = None,
         ws_hub: Any = None,
         transit_service: Any = None,
+        tv_service: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
         self.ws_hub = ws_hub
         self.transit_service = transit_service
+        self.tv_service = tv_service
         self.map_service = map_service or MapService(
             db=db,
             settings=settings,
             ws_hub=ws_hub,
             transit_service=transit_service,
+            tv_service=tv_service,
         )
+
+    async def _notify_tv_world_switched(self, new_world_id: str) -> None:
+        if self.tv_service is None:
+            return
+        hook = getattr(self.tv_service, "on_world_switched", None)
+        if not callable(hook):
+            return
+        try:
+            res = hook(new_world_id)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "WorldService tv_service.on_world_switched failed (world_id=%s): %r",
+                new_world_id,
+                exc,
+            )
 
     @staticmethod
     def get_world_pack_schema() -> dict[str, Any]:
@@ -1632,6 +1652,9 @@ class WorldService:
                     "DELETE FROM schedule_slots WHERE local_date >= ? AND locked_by_user = 0",
                     (today_str,),
                 )
+
+        # Step 4.5: Immediately clean up any TV sessions belonging to other worlds
+        await self._notify_tv_world_switched(world_id)
 
         # Step 5: Broadcast world.switched event
         full_world = await self.get_world(world_id, include_places=True)

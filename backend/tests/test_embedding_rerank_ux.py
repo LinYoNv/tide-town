@@ -952,7 +952,7 @@ async def _build_legacy_v10_db(db_path: Path, secrets: SecretManager) -> None:
 
 @pytest.mark.asyncio
 async def test_schema_v10_to_v11_providers_rebuild_is_lossless_and_idempotent(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 11
+    assert SCHEMA_VERSION >= 11
     cfg = Settings(data_dir=tmp_path / "data")
     cfg.ensure_data_dirs()
     secrets = SecretManager(cfg.secret_path)

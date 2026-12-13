@@ -59,6 +59,262 @@ _TEXT_DEDUP_STRIP_RE = re.compile(r"[\s\u3000，。！？、；：\"'“”‘�
 _CURATION_CONFIG_KEY = "memory_curation_snapshots"
 _MAX_PERSISTED_SNAPSHOTS = 50
 
+_TV_THIRD_PARTY_ATTRIBUTION_MARKERS: tuple[str, ...] = (
+    "第三方视频",
+    "一起看电视",
+    "一起看视频",
+    "看电视",
+    "看视频",
+    "视频里",
+    "视频中",
+    "片中",
+    "影片中",
+    "影片里",
+    "番剧里",
+    "番剧中",
+    "动画里",
+    "动画中",
+    "电影里",
+    "电影中",
+    "剧情里",
+    "剧情中",
+    "屏幕里",
+    "屏幕中",
+    "电视里",
+    "电视上",
+    "弹幕",
+    "b站",
+    "bilibili",
+    "抖音",
+    "up主",
+    "伴看",
+    "陪看",
+    "观看《",
+    "看了《",
+    "看《",
+)
+_TV_DISCUSSION_HINT_KEYWORDS: tuple[str, ...] = (
+    "视频",
+    "电视",
+    "剧情",
+    "镜头",
+    "画面",
+    "主角",
+    "女主",
+    "男主",
+    "这一幕",
+    "那幕",
+    "那一幕",
+    "片子",
+    "片段",
+    "番剧",
+    "电影",
+    "vlog",
+    "博主",
+    "直播",
+    "剪辑",
+    "台词",
+    "字幕",
+    "结局",
+    "反转",
+)
+_TV_GENERIC_OVERLAP_STOPWORDS = frozenset(
+    {
+        "用户",
+        "对方",
+        "喜欢",
+        "讨厌",
+        "觉得",
+        "感觉",
+        "今天",
+        "刚才",
+        "刚刚",
+        "一起",
+        "非常",
+        "特别",
+        "真的",
+        "有点",
+        "现在",
+        "然后",
+        "这里",
+        "那里",
+    }
+)
+
+
+def _has_third_party_tv_attribution(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _TV_THIRD_PARTY_ATTRIBUTION_MARKERS)
+
+
+def _extract_tv_overlap_tokens(text: str) -> set[str]:
+    if not text or not str(text).strip():
+        return set()
+    return {
+        tok
+        for tok in tokenize_zh(str(text)).split()
+        if len(tok) >= 2 and tok not in _TV_GENERIC_OVERLAP_STOPWORDS
+    }
+
+
+def _guard_tv_memory_facts(
+    parsed_payload: dict[str, Any],
+    messages: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Post-LLM W1/W2 boundary guard preventing third-party TV plot lines from becoming durable personal facts.
+
+    When the batch contains TV-tagged messages (`tv_title` or `source_kind`), any unattributed
+    `key_facts` item or `self_experience` (and episodic `summary`) hitting TV discussion context
+    is explicitly annotated with its third-party watching boundary and downgraded to `durability='short'`,
+    with warning logs (never silently dropped).
+    """
+    tv_messages = [
+        m
+        for m in (messages or [])
+        if str(m.get("tv_title") or "").strip() or str(m.get("source_kind") or "").strip()
+    ]
+    if not tv_messages or not isinstance(parsed_payload, dict):
+        return parsed_payload
+
+    non_tv_messages = [
+        m
+        for m in (messages or [])
+        if not (str(m.get("tv_title") or "").strip() or str(m.get("source_kind") or "").strip())
+    ]
+    all_tv_batch = len(non_tv_messages) == 0
+
+    tv_titles: list[str] = []
+    seen_titles: set[str] = set()
+    tokens_by_title: dict[str, set[str]] = {}
+    tv_tokens: set[str] = set()
+    for m in tv_messages:
+        title = str(m.get("tv_title") or "").strip()
+        if title and title not in seen_titles:
+            seen_titles.add(title)
+            tv_titles.append(title)
+        effective_title = title or "第三方视频"
+        msg_tokens = _extract_tv_overlap_tokens(f"{title} {m.get('content') or ''}")
+        tv_tokens.update(msg_tokens)
+        tokens_by_title.setdefault(effective_title, set()).update(msg_tokens)
+
+    primary_title = tv_titles[0] if tv_titles else ""
+    non_tv_tokens: set[str] = set()
+    for m in non_tv_messages:
+        non_tv_tokens.update(_extract_tv_overlap_tokens(str(m.get("content") or "")))
+    tv_exclusive_tokens = tv_tokens - non_tv_tokens
+
+    def _detect_tv_hit(text: str) -> tuple[bool, str]:
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return False, ""
+        low = cleaned.lower()
+
+        # 1. Explicit match against any TV title (or distinctive >=4-char title span)
+        for title in tv_titles:
+            if title.lower() in low:
+                return True, title
+            if len(title) >= 4:
+                for span_len in (min(len(title), 6), 4):
+                    if title[:span_len].lower() in low:
+                        return True, title
+
+        # 2. Pick best title by token overlap for attribution label
+        text_tokens = _extract_tv_overlap_tokens(cleaned)
+        best_title = primary_title
+        best_title_overlap = 0
+        for t_label, t_toks in tokens_by_title.items():
+            ov = len(text_tokens & t_toks)
+            if ov > best_title_overlap:
+                best_title_overlap = ov
+                best_title = "" if t_label == "第三方视频" else t_label
+
+        # 3. Generic video/TV watching hint keyword
+        if any(kw in low for kw in _TV_DISCUSSION_HINT_KEYWORDS):
+            return True, best_title
+
+        # 4. Entire batch consists solely of TV-tagged messages
+        if all_tv_batch:
+            return True, best_title
+
+        # 5. Mixed batch: hits TV-message tokens more strongly than non-TV messages
+        tv_overlap = len(text_tokens & tv_tokens)
+        tv_only_overlap = len(text_tokens & tv_exclusive_tokens)
+        non_tv_overlap = len(text_tokens & non_tv_tokens)
+        if (
+            (tv_only_overlap >= 1 and tv_overlap >= 2)
+            or tv_only_overlap >= 2
+            or (tv_overlap >= 1 and tv_overlap > non_tv_overlap)
+        ):
+            return True, best_title
+
+        return False, ""
+
+    def _format_fact_prefix(title: str) -> str:
+        return f"[观看第三方视频《{title}》时讨论]" if title else "[观看第三方视频时讨论]"
+
+    def _format_exp_prefix(title: str) -> str:
+        return f"（一起看第三方视频《{title}》时）" if title else "（一起看第三方视频时）"
+
+    guarded = dict(parsed_payload)
+
+    raw_facts = parsed_payload.get("key_facts")
+    if isinstance(raw_facts, list):
+        new_facts: list[Any] = []
+        for idx, item in enumerate(raw_facts):
+            if not isinstance(item, dict):
+                new_facts.append(item)
+                continue
+            fact_copy = dict(item)
+            fact_content = str(fact_copy.get("content") or "").strip()
+            if fact_content and not _has_third_party_tv_attribution(fact_content):
+                hit, matched_title = _detect_tv_hit(fact_content)
+                if hit:
+                    prefix = _format_fact_prefix(matched_title)
+                    fact_copy["content"] = f"{prefix} {fact_content}"
+                    fact_copy["durability"] = "short"
+                    fact_copy["_tv_guarded"] = True
+                    logger.warning(
+                        "TV memory boundary guard annotated key_facts[%d] and downgraded durability to 'short' "
+                        "(title=%r): %r",
+                        idx,
+                        matched_title or primary_title,
+                        fact_content[:80],
+                    )
+            new_facts.append(fact_copy)
+        guarded["key_facts"] = new_facts
+
+    self_exp = str(parsed_payload.get("self_experience") or "").strip()
+    if self_exp and not _has_third_party_tv_attribution(self_exp):
+        hit, matched_title = _detect_tv_hit(self_exp)
+        if hit:
+            prefix = _format_exp_prefix(matched_title)
+            guarded["self_experience"] = f"{prefix}{self_exp}"
+            guarded["_tv_self_experience_guarded"] = True
+            logger.warning(
+                "TV memory boundary guard annotated self_experience and downgraded durability to 'short' "
+                "(title=%r): %r",
+                matched_title or primary_title,
+                self_exp[:80],
+            )
+
+    summary_val = str(parsed_payload.get("summary") or "").strip()
+    if summary_val and not _has_third_party_tv_attribution(summary_val):
+        hit, matched_title = _detect_tv_hit(summary_val)
+        if hit:
+            prefix = _format_exp_prefix(matched_title)
+            guarded["summary"] = f"{prefix}{summary_val}"
+            guarded["_tv_summary_guarded"] = True
+            logger.warning(
+                "TV memory boundary guard annotated summary and downgraded durability to 'short' "
+                "(title=%r): %r",
+                matched_title or primary_title,
+                summary_val[:80],
+            )
+
+    return guarded
+
 
 def _char_bigrams(text: str) -> set[str]:
     """Build normalized character 2-gram set for lightweight CJK/mixed duplicate detection."""
@@ -542,16 +798,16 @@ class MemorySummarizer:
 
         scan_limit = max(batch_size * 4, 40)
         sql_conditions = [
-            "recalled_at IS NULL",
-            "seq > ?",
+            "tm.recalled_at IS NULL",
+            "tm.seq > ?",
             """EXISTS (
-                SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
+                SELECT 1 FROM json_each(tm.visible_char_ids_json)
                 WHERE json_each.value = ?
               )""",
         ]
         sql_params: list[Any] = [last_seq, cid]
         if unread_group_floor is not None:
-            sql_conditions.append("NOT (room_key = 'phone:group' AND seq > ?)")
+            sql_conditions.append("NOT (tm.room_key = 'phone:group' AND tm.seq > ?)")
             sql_params.append(unread_group_floor)
             excluded_min_seq = max(last_seq, unread_group_floor)
             excluded_row = await self.db.fetchone(
@@ -588,11 +844,13 @@ class MemorySummarizer:
         sql_params.append(scan_limit)
         rows = await self.db.fetchall(
             f"""
-            SELECT id, seq, channel, room_key, room_id, sender_type, sender_id,
-                   visible_char_ids_json, content, created_at
-            FROM timeline_messages
+            SELECT tm.id, tm.seq, tm.channel, tm.room_key, tm.room_id, tm.sender_type, tm.sender_id,
+                   tm.visible_char_ids_json, tm.content, tm.created_at,
+                   tvt.tv_title AS tv_title, tvt.source_kind AS tv_source_kind
+            FROM timeline_messages tm
+            LEFT JOIN tv_message_tags tvt ON tvt.message_id = tm.id
             WHERE {" AND ".join(sql_conditions)}
-            ORDER BY seq ASC
+            ORDER BY tm.seq ASC
             LIMIT ?
             """,
             sql_params,
@@ -630,6 +888,8 @@ class MemorySummarizer:
                     "sender_id": str(r["sender_id"]),
                     "content": str(r["content"] or ""),
                     "created_at": str(r["created_at"]),
+                    "tv_title": str(r["tv_title"] or "").strip(),
+                    "source_kind": str(r["tv_source_kind"] or "").strip(),
                 }
             )
 
@@ -722,6 +982,11 @@ class MemorySummarizer:
                     if m["channel"] == "phone"
                     else m["channel"]
                 )
+                tv_title = str(m.get("tv_title") or "").strip()
+                tv_source_kind = str(m.get("source_kind") or "").strip()
+                if tv_title or tv_source_kind:
+                    display_title = tv_title or "未命名视频"
+                    msg_text = f"[一起看电视 · 第三方视频《{display_title}》] {msg_text}"
                 transcript_lines.append(f"[msg#{m['id']}][{channel_tag}] {speaker}: {msg_text}")
             transcript_text = "\n".join(transcript_lines)
             raw_source_text = "\n".join(
@@ -754,6 +1019,8 @@ class MemorySummarizer:
                 "  ]\n"
                 "}\n"
                 "铁律：绝不把转述他人（朋友说他…）、短暂生理状态（今天有点累）或聊天玩笑指令（以后每句加个喵）沉淀为长期事实或规则；"
+                "若对话记录带有 `[一起看电视 · 第三方视频《...》]` 标记，视频中的剧情、人物、台词与经历均属第三方视频内容，严禁将其沉淀为角色或用户的亲身经历/个人事实；"
+                "若要记录看视频相关记忆，必须明确标注为一起观看第三方视频的互动；"
                 f"今天本地日期为 {base_local_date.isoformat()}，相对日期尽量换算为绝对日期。"
             )
 
@@ -898,6 +1165,9 @@ class MemorySummarizer:
                     "trace_id": trace_id,
                 }
 
+            # Post-LLM W1/W2 TV third-party video memory boundary guard (annotates & downgrades durability='short')
+            parsed_payload = _guard_tv_memory_facts(parsed_payload, messages)
+
             # Build filtered & normalized candidate records
             candidates: list[dict[str, Any]] = []
             rejected_facts: list[dict[str, str]] = []
@@ -947,6 +1217,11 @@ class MemorySummarizer:
                 atom_type = classify_atom_type(resolved_content, fact.get("atom_type"))
                 tier = "pinned" if str(fact.get("tier") or "").strip() == "pinned" else "atom"
                 durability = default_durability(atom_type, tier=tier, imprint_level=imprint_level)
+                if fact.get("_tv_guarded") or str(fact.get("durability") or "").strip() == "short":
+                    durability = "short"
+                    if fact.get("_tv_guarded"):
+                        tier = "atom"
+                        imprint_level = "normal"
                 polarity = detect_polarity(resolved_content, fact.get("polarity"))
                 mention_policy = str(fact.get("mention_policy") or "direct").strip()
                 if mention_policy not in VALID_MENTION_POLICIES:
@@ -991,7 +1266,18 @@ class MemorySummarizer:
                 allowed, reject_reason = check_anti_pollution(summary_text, raw_source_text)
                 if allowed:
                     res_summary, res_date = resolve_relative_dates(summary_text, base_local_date)
-                    sum_imprint = detect_imprint_level(res_summary, 0.6, None)
+                    sum_imprint = (
+                        "normal"
+                        if parsed_payload.get("_tv_summary_guarded")
+                        else detect_imprint_level(res_summary, 0.6, None)
+                    )
+                    sum_durability = (
+                        "short"
+                        if parsed_payload.get("_tv_summary_guarded")
+                        else default_durability(
+                            "episodic", tier="episodic", imprint_level=sum_imprint
+                        )
+                    )
                     sum_excerpt = (
                         _find_matching_excerpt(res_summary, messages, max_chars=240)
                         if sum_imprint == "imprint"
@@ -1003,9 +1289,7 @@ class MemorySummarizer:
                         {
                             "tier": "episodic",
                             "atom_type": "episodic",
-                            "durability": default_durability(
-                                "episodic", tier="episodic", imprint_level=sum_imprint
-                            ),
+                            "durability": sum_durability,
                             "imprint_level": sum_imprint,
                             "subject": char_name,
                             "polarity": "affirm",
@@ -1033,11 +1317,16 @@ class MemorySummarizer:
                 exp_allowed, exp_reject = check_anti_pollution(self_exp_text, raw_source_text)
                 if exp_allowed:
                     res_exp, res_exp_date = resolve_relative_dates(self_exp_text, base_local_date)
+                    exp_durability = (
+                        "short"
+                        if parsed_payload.get("_tv_self_experience_guarded")
+                        else "normal"
+                    )
                     candidates.append(
                         {
                             "tier": "self_experience",
                             "atom_type": "episodic",
-                            "durability": "normal",
+                            "durability": exp_durability,
                             "imprint_level": "normal",
                             "subject": char_name,
                             "polarity": "affirm",

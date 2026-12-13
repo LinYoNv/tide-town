@@ -1,6 +1,8 @@
-import { useState } from 'react';
-import { Flame, KeyRound, Loader2, Lock, MapPin, MessageCircle, Sparkles } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Flame, KeyRound, Loader2, Lock, MapPin, MessageCircle, Sparkles, Tv } from 'lucide-react';
+import { getCachedTvConfig, getTvConfigCached, subscribeTvConfig } from '../api/tv';
 import { buildApiUrl } from '../lib/api';
+import type { TvConfigResponse } from '../lib/tvTypes';
 import type { PlaceRoomDetail, Room, TimeOfDay, TownMapPlace } from '../lib/types';
 import { getWorldThemeMeta } from '../lib/worldThemes';
 import { useAppStore } from '../stores/appStore';
@@ -239,10 +241,45 @@ export function PlaceRoomsView({
   onMoveOnly,
 }: PlaceRoomsViewProps) {
   const [failedImgUrls, setFailedImgUrls] = useState<Record<string, boolean>>({});
+  const authStatus = useAppStore((s) => s.authStatus);
   const activeWorld = useAppStore((s) => s.activeWorld);
   const resolvedHomePlaceId = homePlaceId ?? activeWorld?.home_place_id ?? null;
   const userBedroomRoomId = activeWorld?.user_bedroom_room_id ?? null;
   const isDarkTheme = getWorldThemeMeta(activeWorld?.theme_key).isDark;
+
+  const [tvConfigRes, setTvConfigRes] = useState<TvConfigResponse | null>(() => getCachedTvConfig());
+  const worldIdForTv = activeWorld?.id ?? place.world_id ?? null;
+
+  useEffect(() => {
+    const unsub = subscribeTvConfig((next) => {
+      setTvConfigRes(next);
+    });
+    if (authStatus !== 'authenticated') {
+      return unsub;
+    }
+    let cancelled = false;
+    void getTvConfigCached({ expectedWorldId: worldIdForTv })
+      .then((res) => {
+        if (!cancelled) setTvConfigRes(res);
+      })
+      .catch(() => {
+        // Silent ignore so TV extension never blocks map rendering
+      });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [authStatus, worldIdForTv]);
+
+  const tvRoomId = (() => {
+    if (authStatus !== 'authenticated' || !tvConfigRes?.config.enabled) return null;
+    const targetWorldId = worldIdForTv || tvConfigRes.active_world_id;
+    if (targetWorldId === tvConfigRes.active_world_id) {
+      if (!tvConfigRes.active_room_valid) return null;
+      return tvConfigRes.active_room_id;
+    }
+    return tvConfigRes.config.room_id_by_world[targetWorldId] ?? null;
+  })();
 
   const sortedRooms = [...rooms]
     .filter((r) => r.enabled !== false)
@@ -308,6 +345,22 @@ export function PlaceRoomsView({
                 </span>
               )}
               <h3 className="text-[15px] font-bold truncate">{room.name}</h3>
+              {tvRoomId === room.id && (
+                <span
+                  data-testid={`room-tv-badge-${room.id}`}
+                  title="已放置电视"
+                  aria-label="已放置电视"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+                  style={{
+                    backgroundColor: 'var(--t-accent-soft)',
+                    border: '1px solid var(--t-line)',
+                    color: 'var(--t-accent)',
+                  }}
+                >
+                  <Tv className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                  <span>电视</span>
+                </span>
+              )}
               {floorLabel && (
                 <span
                   data-testid={`room-floor-badge-${room.id}`}

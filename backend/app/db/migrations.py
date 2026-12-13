@@ -7,10 +7,11 @@ import secrets as py_secrets
 from typing import Any
 
 from app.db.database import Database, utc_now_iso
+from app.tv.models import DEFAULT_TV_CONFIG, TV_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 BUILTIN_TIDE_TOWN_WORLD_ID = "tide_town"
 BUILTIN_TIDE_TOWN_META: dict[str, Any] = {
@@ -594,6 +595,17 @@ CREATE TABLE IF NOT EXISTS character_world_profiles (
   PRIMARY KEY (character_id, world_id)
 );
 CREATE INDEX IF NOT EXISTS idx_char_world_profiles_world ON character_world_profiles(world_id);
+
+-- 30. 电视伴看消息来源标记表（W1/W2 第三方视频记忆隔离）
+CREATE TABLE IF NOT EXISTS tv_message_tags (
+  message_id          INTEGER PRIMARY KEY REFERENCES timeline_messages(id) ON DELETE CASCADE,
+  world_id            TEXT NOT NULL,
+  room_id             TEXT NOT NULL,
+  tv_title            TEXT NOT NULL DEFAULT '',
+  source_kind         TEXT NOT NULL DEFAULT '',
+  created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tv_message_tags_room ON tv_message_tags(world_id, room_id, created_at);
 """
 
 DEFAULT_TIDE_TOWN_DAY_PROMPT: str = (
@@ -903,6 +915,7 @@ DEFAULT_SYSTEM_CONFIG: dict[str, Any] = {
     "air_followup_mode": "judge",
     "important_dates": [],
     "holiday_overrides": {},
+    TV_CONFIG_KEY: DEFAULT_TV_CONFIG,
 }
 
 
@@ -1951,8 +1964,27 @@ async def _rebuild_providers_for_v11(conn: Any) -> None:
         await conn.execute("PRAGMA foreign_keys = ON")
 
 
+async def _migrate_v11_to_v12(conn: Any) -> None:
+    """Idempotent v11 -> v12 upgrade: create tv_message_tags association table for TV watch-together memory isolation."""
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tv_message_tags (
+          message_id          INTEGER PRIMARY KEY REFERENCES timeline_messages(id) ON DELETE CASCADE,
+          world_id            TEXT NOT NULL,
+          room_id             TEXT NOT NULL,
+          tv_title            TEXT NOT NULL DEFAULT '',
+          source_kind         TEXT NOT NULL DEFAULT '',
+          created_at          TEXT NOT NULL
+        )
+        """
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tv_message_tags_room ON tv_message_tags(world_id, room_id, created_at)"
+    )
+
+
 async def run_migrations(db: Database) -> None:
-    """Idempotently initialize all business tables + FTS5 + triggers + v2..v11 upgrades + defaults."""
+    """Idempotently initialize all business tables + FTS5 + triggers + v2..v12 upgrades + defaults."""
     now = utc_now_iso()
     async with db._write_lock:
         await db.conn.executescript(SCHEMA_SQL)
@@ -2056,6 +2088,9 @@ async def run_migrations(db: Database) -> None:
 
         # Idempotent v9 -> v10 upgrade: multi-world architecture, semantic room roles, profile backfill
         await _migrate_v9_to_v10(conn, now, v10_applied=v10_applied)
+
+        # Idempotent v11 -> v12 upgrade: tv_message_tags association table for W1/W2 TV memory boundary
+        await _migrate_v11_to_v12(conn)
 
         for version in range(1, SCHEMA_VERSION + 1):
             await conn.execute(

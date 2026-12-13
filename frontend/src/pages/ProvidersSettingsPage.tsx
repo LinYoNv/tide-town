@@ -43,6 +43,7 @@ import {
   Info,
   RotateCcw,
   ArrowRight,
+  Tv,
 } from 'lucide-react';
 import { api, buildApiUrl } from '../lib/api';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
@@ -90,6 +91,11 @@ const ImageGenSettingsPanel = lazy(() =>
 const WorldSettingsPanel = lazy(() =>
   import('../components/settings/WorldSettingsPanel').then((m) => ({
     default: m.WorldSettingsPanel,
+  })),
+);
+const TvSettingsPanel = lazy(() =>
+  import('../components/settings/TvSettingsPanel').then((m) => ({
+    default: m.TvSettingsPanel,
   })),
 );
 
@@ -303,7 +309,7 @@ function SettingsPanelFallback({ label }: { label: string }) {
   );
 }
 
-type SettingsTab = 'providers' | 'profile' | 'voice-proactive' | 'image-gen' | 'world';
+type SettingsTab = 'providers' | 'profile' | 'voice-proactive' | 'image-gen' | 'world' | 'tv';
 
 function parseSettingsTab(raw: string | null): SettingsTab | null {
   if (
@@ -311,7 +317,8 @@ function parseSettingsTab(raw: string | null): SettingsTab | null {
     raw === 'providers' ||
     raw === 'voice-proactive' ||
     raw === 'image-gen' ||
-    raw === 'world'
+    raw === 'world' ||
+    raw === 'tv'
   ) {
     return raw;
   }
@@ -593,7 +600,10 @@ export function ProvidersSettingsPage() {
   }, [isLegacyCharactersRedirect, navigate, rawTabParam, rawWizardParam, searchParams, setSearchParams]);
 
   useEffect(() => {
-    if (prevSettingsTabRef.current !== null && prevSettingsTabRef.current !== activeTab) {
+    const shouldScroll =
+      (prevSettingsTabRef.current === null && activeTab !== 'providers') ||
+      (prevSettingsTabRef.current !== null && prevSettingsTabRef.current !== activeTab);
+    if (shouldScroll) {
       const selectedEl = settingsTabListRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
       scrollTabIntoView(selectedEl ?? null);
     }
@@ -2056,11 +2066,11 @@ export function ProvidersSettingsPage() {
             <span>模型与小镇设置</span>
           </h1>
           <p className="text-xs sm:text-sm text-[#6E6259] mt-1">
-            管理独立模型供应商与多 Key 分组、模型分配、我的资料、语音推送、生图引擎与多世界地图
+            管理独立模型供应商与多 Key 分组、模型分配、我的资料、语音推送、生图引擎、多世界地图与电视扩展
           </p>
         </div>
 
-        {/* 5 Segmented Tabs (Single-Row Accessible Tablist) */}
+        {/* 6 Segmented Tabs (Single-Row Accessible Tablist) */}
         <div
           ref={settingsTabListRef}
           role="tablist"
@@ -2167,6 +2177,26 @@ export function ProvidersSettingsPage() {
           >
             <Globe2 className="w-3.5 h-3.5 text-[#5E836D]" aria-hidden="true" />
             <span>世界与地图</span>
+          </button>
+
+          <button
+            id={`${settingsTabIdPrefix}-tv`}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'tv'}
+            tabIndex={HAS_NATIVE_FOCUSGROUP ? undefined : activeTab === 'tv' ? 0 : -1}
+            data-testid="settings-tab-tv"
+            onClick={() => handleTabChange('tv')}
+            onFocus={(e) => scrollTabIntoView(e.currentTarget)}
+            {...(activeTab === 'tv' ? ({ focusgroupstart: '' } as Record<string, unknown>) : {})}
+            className={`tide-tab shrink-0 min-h-[44px] inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
+              activeTab === 'tv'
+                ? 'bg-white text-[#2C2520] shadow-xs'
+                : 'text-[#6E6259] hover:text-[#2C2520]'
+            }`}
+          >
+            <Tv className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />
+            <span>电视</span>
           </button>
         </div>
       </div>
@@ -4367,6 +4397,17 @@ export function ProvidersSettingsPage() {
               onAutoOpenWizardConsumed={() => setAutoOpenWorldWizard(false)}
               onGoToImageGenTab={() => handleTabChange('image-gen')}
             />
+          </Suspense>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 6: OPTIONAL TV EXTENSION                                          */}
+      {/* ===================================================================== */}
+      {activeTab === 'tv' && (
+        <div role="tabpanel" aria-labelledby={`${settingsTabIdPrefix}-tv`}>
+          <Suspense fallback={<SettingsPanelFallback label="正在加载电视扩展配置…" />}>
+            <TvSettingsPanel onGoToProvidersTab={() => handleTabChange('providers')} />
           </Suspense>
         </div>
       )}

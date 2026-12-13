@@ -47,3 +47,5 @@ class AppContainer:
     wardrobe_service: Any = None
     # Image generation engine service
     image_gen_service: Any = None
+    # Optional TV watch-together service
+    tv_service: Any = None

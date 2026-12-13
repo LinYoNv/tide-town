@@ -898,6 +898,7 @@ def _build_judge_prompts(
     reply_to: dict[str, Any] | None = None,
     quoted_profile: CharacterProfile | None = None,
     profiles: Sequence[CharacterProfile] | None = None,
+    trigger_context: str | None = None,
 ) -> tuple[str, str]:
     """Build compact, deterministic system + user prompts for air_judge_a / air_judge_b."""
     present_count = len(profiles) if profiles is not None else len(blackboard.participants)
@@ -913,8 +914,17 @@ def _build_judge_prompts(
             f"或明显需要全员表态时，可选最多 {present_count} 位（全部在场角色）。"
         )
 
+    clean_trigger = str(trigger_context or "").strip()
+    if clean_trigger:
+        lead = (
+            "你是多人聊天室的「读空气」发言裁判。请根据在场角色信息、最近共享黑板与本轮触发语境"
+            "（以【本轮触发语境】为主，切勿误把更早的历史消息当成本轮触发），"
+        )
+    else:
+        lead = "你是多人聊天室的「读空气」发言裁判。请根据在场角色信息、最近共享黑板与用户最新消息，"
+
     system_prompt = (
-        "你是多人聊天室的「读空气」发言裁判。请根据在场角色信息、最近共享黑板与用户最新消息，"
+        f"{lead}"
         f"{selection_rule}\n"
         "严格要求：\n"
         "1. 只输出一个合法 JSON 对象，禁止输出任何多余文字或解释。\n"
@@ -941,7 +951,12 @@ def _build_judge_prompts(
     ]
     if reply_signal:
         sections.append(reply_signal)
-    sections.append("【最新用户消息】\n" + latest_text)
+    if clean_trigger:
+        sections.append("【本轮触发语境】\n" + clean_trigger)
+        if user_message.strip() and user_message.strip() not in clean_trigger:
+            sections.append("【附带用户备注】\n" + user_message.strip())
+    else:
+        sections.append("【最新用户消息】\n" + latest_text)
     user_prompt = "\n\n".join(sections)
     return system_prompt, user_prompt
 
@@ -1702,6 +1717,7 @@ class AirCoordinator:
         reply_to: dict[str, Any] | None = None,
         quoted_profile: CharacterProfile | None = None,
         cancel_event: asyncio.Event | None = None,
+        trigger_context: str | None = None,
     ) -> AirDecision:
         """Run concurrent race across air_judge_a / air_judge_b with FIRST_COMPLETED & fallback."""
         start_mono = time.monotonic()
@@ -1743,12 +1759,14 @@ class AirCoordinator:
                 fallback_used=True,
             )
 
+        clean_trigger = str(trigger_context or "").strip()
         system_prompt, user_prompt = _build_judge_prompts(
             blackboard=blackboard,
             user_message=user_message,
             reply_to=reply_to,
             quoted_profile=quoted_profile,
             profiles=profiles,
+            trigger_context=clean_trigger or None,
         )
 
         base_manifest: dict[str, Any] = {
@@ -1771,6 +1789,8 @@ class AirCoordinator:
                 },
             ],
         }
+        if clean_trigger:
+            base_manifest["trigger_context"] = clean_trigger
 
         tasks: dict[asyncio.Task[Any], tuple[str, asyncio.Event]] = {}
         for purpose in purposes:
@@ -2007,6 +2027,7 @@ class AirCoordinator:
         now_utc: datetime | None = None,
         reply_to: dict[str, Any] | None = None,
         cancel_event: asyncio.Event | None = None,
+        trigger_context: str | None = None,
     ) -> AirDecision:
         """Execute the 5-level speaker selection funnel (with single-character 0-cost bypass)."""
         deduped_ids = _dedupe_preserve_order(
@@ -2058,8 +2079,11 @@ class AirCoordinator:
                 ),
             )
 
+        clean_trigger = str(trigger_context or "").strip()
+        effective_message = clean_trigger if clean_trigger else user_message
+
         # Level 1 (0ms): Explicit @name / @alias ordered by '@' appearance index.
-        at_hits = match_explicit_mentions(user_message, profiles)
+        at_hits = match_explicit_mentions(effective_message, profiles)
         if at_hits:
             targets = [cid for _, cid, _ in at_hits]
             matched_terms = [term for _, _, term in at_hits]
@@ -2078,7 +2102,7 @@ class AirCoordinator:
 
         # Level 2 (0ms): Configurable group wake words -> all present characters by sort_order.
         wake_words = await self._load_group_wake_words(group_wake_words)
-        group_word = match_group_wake_words(user_message, wake_words)
+        group_word = match_group_wake_words(effective_message, wake_words)
         if group_word is not None:
             return self._log_decision(
                 room_key=room_key,
@@ -2094,7 +2118,7 @@ class AirCoordinator:
             )
 
         # Level 3 (0ms): Data-driven name/alias mentions strictly ordered by earliest char index.
-        alias_hits = match_alias_mentions(user_message, profiles)
+        alias_hits = match_alias_mentions(effective_message, profiles)
         if alias_hits:
             targets = [cid for _, cid, _ in alias_hits]
             matched_terms = [term for _, _, term in alias_hits]
@@ -2150,6 +2174,7 @@ class AirCoordinator:
             reply_to=reply_to,
             quoted_profile=quoted_profile,
             cancel_event=cancel_event,
+            trigger_context=clean_trigger or None,
         )
         return self._log_decision(
             room_key=room_key,
