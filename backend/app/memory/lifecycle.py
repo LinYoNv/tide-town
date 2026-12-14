@@ -301,7 +301,7 @@ async def _llm_condense_cluster(
             messages=[{"role": "user", "content": user_prompt}],
             manifest={"source": "nightly_memory_consolidation", "character_id": character_id, "fragment_count": len(cluster)},
             character_id=character_id,
-            params={"temperature": 0.2, "max_tokens": 256},
+            params={"temperature": 0.2, "disable_thinking": True},
         )
         parsed = _extract_json_object(res.content)
         if not parsed:

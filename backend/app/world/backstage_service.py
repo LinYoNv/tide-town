@@ -1246,7 +1246,7 @@ class BackstageService:
                     "prior_recaps_count": len(today_sessions),
                 },
                 character_id=None,
-                params={"temperature": 0.75, "max_tokens": 600 if participant_count >= 3 else 500},
+                params={"temperature": 0.75},
             )
         except Exception as exc:
             logger.warning("Backstage theater LLM call failed (room=%s): %s", selected_room_id, exc)
@@ -1805,7 +1805,7 @@ class BackstageService:
                         "diary_date": target_date,
                     },
                     character_id=character_id,
-                    params={"temperature": 0.6, "max_tokens": 450},
+                    params={"temperature": 0.6},
                 )
                 if first_res.trace_id:
                     trace_ids.append(first_res.trace_id)
@@ -1848,7 +1848,7 @@ class BackstageService:
                                 "qa_issues": initial_issues,
                             },
                             character_id=character_id,
-                            params={"temperature": 0.5, "max_tokens": 450},
+                            params={"temperature": 0.5},
                         )
                         if second_res.trace_id:
                             trace_ids.append(second_res.trace_id)

@@ -2073,7 +2073,7 @@ class MemoryRetriever:
                 "messages": [{"role": "user", "content": query_text}],
                 "manifest": {"source": "strong_recall_query_rewrite", "character_id": character_id},
                 "character_id": character_id,
-                "params": {"temperature": 0.0, "max_tokens": 48, "timeout_s": 2.8},
+                "params": {"temperature": 0.0, "timeout_s": 2.8, "disable_thinking": True},
             }
             try:
                 sig = inspect.signature(self.llm_client.complete)

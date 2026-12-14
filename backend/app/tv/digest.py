@@ -756,7 +756,7 @@ class TvDigestEngine:
                         system_prompt=_MEDIA_DIGEST_SYSTEM_PROMPT,
                         messages=messages,
                         manifest={"source": "tv_media_digest", "mode": "vision_and_text", "item_id": item.item_id},
-                        params={"temperature": 0.2, "max_tokens": 700, "timeout_s": 45.0},
+                        params={"temperature": 0.2, "timeout_s": 45.0},
                         cancel_event=cancel_event,
                     )
                 except asyncio.CancelledError:
@@ -832,7 +832,7 @@ class TvDigestEngine:
                         system_prompt=_MEDIA_DIGEST_SYSTEM_PROMPT,
                         messages=text_messages,
                         manifest={"source": "tv_media_digest", "mode": "text_only", "item_id": item.item_id},
-                        params={"temperature": 0.2, "max_tokens": 600, "timeout_s": 35.0},
+                        params={"temperature": 0.2, "timeout_s": 35.0},
                         cancel_event=cancel_event,
                     )
                 except asyncio.CancelledError:
@@ -966,7 +966,7 @@ class TvDigestEngine:
                     system_prompt=_LIVE_FRAME_SYSTEM_PROMPT,
                     messages=messages,
                     manifest={"source": "tv_live_frame", "at_sec": round(float(current_time_sec), 1)},
-                    params={"temperature": 0.2, "max_tokens": 220, "timeout_s": 30.0},
+                    params={"temperature": 0.2, "timeout_s": 30.0},
                     cancel_event=cancel_event,
                 )
             except asyncio.CancelledError:

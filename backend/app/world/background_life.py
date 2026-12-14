@@ -608,7 +608,6 @@ class BackgroundLifeScheduler:
                         character_id=char_id,
                         params={
                             "temperature": 0.75,
-                            "max_tokens": 120,
                             "timeout_s": DEFAULT_PROACTIVE_DRAFT_TIMEOUT_SECONDS,
                         },
                     ),

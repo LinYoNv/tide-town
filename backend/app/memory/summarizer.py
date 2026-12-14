@@ -572,6 +572,41 @@ def _validate_curation_payload(raw_text: str) -> tuple[dict[str, Any] | None, li
     return parsed, []
 
 
+def _extract_reasoning_text(llm_res: Any) -> str:
+    """Return non-empty reasoning/thought trace from an LLMResult or stub if present."""
+    for attr in ("raw_reasoning", "thought_content", "thought"):
+        text = str(getattr(llm_res, attr, "") or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _build_structured_llm_params(
+    *,
+    temperature: float,
+    clear_output_limit: bool = False,
+) -> dict[str, Any]:
+    """Build params for structured memory JSON calls without hardcoded small max_tokens.
+
+    - Leaves `max_tokens`/`max_output_tokens` unset on initial calls so each model uses
+      its native output ceiling while still honoring manual route `params_json` overrides.
+    - Passes `disable_thinking=True` so `LLMClient` applies protocol-native thinking
+      suppression (with automatic 400/422 fallback and caching) while staying compatible
+      with test stubs accepting `complete(..., params=...)`.
+    - On empty-content retry (`clear_output_limit=True`), sets `max_tokens=None` and
+      `max_output_tokens=None` so `LLMClient._build_request_with_meta` omits route-level
+      output caps that may have been exhausted by reasoning tokens.
+    """
+    params: dict[str, Any] = {
+        "temperature": temperature,
+        "disable_thinking": True,
+    }
+    if clear_output_limit:
+        params["max_tokens"] = None
+        params["max_output_tokens"] = None
+    return params
+
+
 class MemorySummarizer:
     """Async per-character memory batch summarizer, one-sentence curator with undo, and hard delete."""
 
@@ -1035,6 +1070,7 @@ class MemorySummarizer:
             last_errors: list[str] = []
             retries = 0
             trace_id = ""
+            clear_output_limit = False
 
             for attempt in range(2):
                 fence_ok, abort_reason = await self._check_recall_fence(
@@ -1065,7 +1101,10 @@ class MemorySummarizer:
                             "attempt": attempt + 1,
                         },
                         character_id=cid,
-                        params={"temperature": 0.2, "max_tokens": 1200},
+                        params=_build_structured_llm_params(
+                            temperature=0.2,
+                            clear_output_limit=clear_output_limit,
+                        ),
                         cancel_event=effective_cancel,
                     )
                 except asyncio.CancelledError:
@@ -1104,6 +1143,20 @@ class MemorySummarizer:
                     break
 
                 last_errors = errs
+                empty_reply = not raw_reply.strip()
+                reasoning_text = _extract_reasoning_text(llm_res)
+                if empty_reply:
+                    logger.warning(
+                        "Summarizer received empty content (attempt %d/2, char=%s, trace_id=%s, "
+                        "has_reasoning=%s, reasoning_chars=%d): may be truncated by route-configured "
+                        "max_tokens exhausted during thinking%s",
+                        attempt + 1,
+                        cid,
+                        trace_id,
+                        bool(reasoning_text),
+                        len(reasoning_text),
+                        "; retrying with max_tokens/max_output_tokens cleared" if attempt == 0 else "",
+                    )
                 logger.warning(
                     "Summarizer validation failed (attempt %d/2) for char=%s: %s",
                     attempt + 1,
@@ -1112,7 +1165,8 @@ class MemorySummarizer:
                 )
                 if attempt == 0:
                     retries = 1
-                    llm_messages.append({"role": "assistant", "content": raw_reply or "(empty)"})
+                    clear_output_limit = empty_reply
+                    llm_messages.append({"role": "assistant", "content": raw_reply if raw_reply.strip() else "(empty)"})
                     llm_messages.append(
                         {
                             "role": "user",
@@ -1901,6 +1955,7 @@ class MemorySummarizer:
         parsed_plan: dict[str, Any] | None = None
         last_errs: list[str] = []
         trace_id = ""
+        clear_output_limit = False
         for attempt in range(2):
             llm_res = await self.llm_client.complete(
                 purpose="memory_summarizer",
@@ -1913,7 +1968,10 @@ class MemorySummarizer:
                     "attempt": attempt + 1,
                 },
                 character_id=cid,
-                params={"temperature": 0.1, "max_tokens": 600},
+                params=_build_structured_llm_params(
+                    temperature=0.1,
+                    clear_output_limit=clear_output_limit,
+                ),
             )
             trace_id = str(getattr(llm_res, "trace_id", "") or "")
             raw_reply = str(getattr(llm_res, "content", "") or "")
@@ -1922,9 +1980,24 @@ class MemorySummarizer:
                 parsed_plan = parsed
                 break
             last_errs = errs
+            empty_reply = not raw_reply.strip()
+            reasoning_text = _extract_reasoning_text(llm_res)
+            if empty_reply:
+                logger.warning(
+                    "Curation received empty content (attempt %d/2, char=%s, trace_id=%s, "
+                    "has_reasoning=%s, reasoning_chars=%d): may be truncated by route-configured "
+                    "max_tokens exhausted during thinking%s",
+                    attempt + 1,
+                    cid,
+                    trace_id,
+                    bool(reasoning_text),
+                    len(reasoning_text),
+                    "; retrying with max_tokens/max_output_tokens cleared" if attempt == 0 else "",
+                )
             logger.warning("Curation JSON validation failed (attempt %d/2) for char=%s: %s", attempt + 1, cid, errs)
             if attempt == 0:
-                llm_messages.append({"role": "assistant", "content": raw_reply or "(empty)"})
+                clear_output_limit = empty_reply
+                llm_messages.append({"role": "assistant", "content": raw_reply if raw_reply.strip() else "(empty)"})
                 llm_messages.append(
                     {
                         "role": "user",

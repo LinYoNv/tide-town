@@ -148,6 +148,8 @@ _WORLD_CONCEPT_MAX_CHARS = 2000
 _PLACE_COUNT_MIN = 2
 _PLACE_COUNT_MAX = 8
 _WORLD_PROMPT_MAX_CHARS = 1200
+# Retained for backward-compatible imports; omitted from default LLM params so
+# thinking models use their native output ceiling unless configured on the route.
 _WORLD_PLAN_MAX_TOKENS = 3500
 _WORLD_PLAN_TEMPERATURE = 0.7
 _MAX_NEGATIVE_PROMPT_CHARS = 7900
@@ -1475,7 +1477,6 @@ async def _call_planner_llm(
         }
         if _accepts_kwarg(llm_client.complete, "params"):
             kwargs["params"] = {
-                "max_tokens": _WORLD_PLAN_MAX_TOKENS,
                 "temperature": _WORLD_PLAN_TEMPERATURE,
             }
         try:

@@ -527,7 +527,6 @@ class SttAdapter:
                     "manifest": {"source": "tv_stt", "mime_type": clean_mime},
                     "params": {
                         "temperature": 0.0,
-                        "max_tokens": 256,
                         "timeout_s": self._timeout_s,
                     },
                     "cancel_event": cancel_event,
@@ -632,7 +631,7 @@ class SttAdapter:
                     ],
                 }
             ],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+            "generationConfig": {"temperature": 0.0},
         }
 
         req_timeout = httpx.Timeout(self._timeout_s, connect=STT_CONNECT_TIMEOUT_S)

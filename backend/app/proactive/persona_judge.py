@@ -15,7 +15,7 @@ from app.config import Settings
 logger = logging.getLogger(__name__)
 
 DEFAULT_PERSONA_JUDGE_MIN_SCORE = 70
-DEFAULT_PERSONA_JUDGE_MAX_TOKENS = 160
+DEFAULT_PERSONA_JUDGE_MAX_TOKENS: int | None = None
 DEFAULT_PERSONA_JUDGE_TIMEOUT_SECONDS = 25.0
 MIN_PERSONA_JUDGE_TIMEOUT_SECONDS = 0.05
 MAX_PERSONA_JUDGE_TIMEOUT_SECONDS = 120.0
@@ -344,13 +344,17 @@ class PersonaJudge:
         settings: Settings,
         *,
         min_score: int = DEFAULT_PERSONA_JUDGE_MIN_SCORE,
-        max_tokens: int = DEFAULT_PERSONA_JUDGE_MAX_TOKENS,
+        max_tokens: int | None = DEFAULT_PERSONA_JUDGE_MAX_TOKENS,
         timeout_seconds: float | None = None,
     ) -> None:
         self.llm_client = llm_client
         self.settings = settings
         self.min_score = max(0, min(100, int(min_score)))
-        self.max_tokens = max(32, min(512, int(max_tokens)))
+        if max_tokens is None or isinstance(max_tokens, bool):
+            self.max_tokens: int | None = None
+        else:
+            parsed_max_tokens = int(max_tokens)
+            self.max_tokens = max(32, parsed_max_tokens) if parsed_max_tokens > 0 else None
         self._default_timeout_seconds = _resolve_default_timeout_seconds(settings)
         if timeout_seconds is not None:
             self.timeout_seconds = max(MIN_PERSONA_JUDGE_TIMEOUT_SECONDS, float(timeout_seconds))
@@ -510,6 +514,14 @@ class PersonaJudge:
             "recent_proactive_count": recent_count,
         }
 
+        judge_params: dict[str, Any] = {
+            "temperature": 0.0,
+            "timeout_s": effective_timeout,
+            "disable_thinking": True,
+        }
+        if self.max_tokens is not None:
+            judge_params["max_tokens"] = self.max_tokens
+
         try:
             llm_result = await asyncio.wait_for(
                 self.llm_client.complete(
@@ -518,11 +530,7 @@ class PersonaJudge:
                     messages=[{"role": "user", "content": user_payload}],
                     manifest=manifest,
                     character_id=character_id,
-                    params={
-                        "temperature": 0.0,
-                        "max_tokens": self.max_tokens,
-                        "timeout_s": effective_timeout,
-                    },
+                    params=judge_params,
                 ),
                 timeout=effective_timeout,
             )
