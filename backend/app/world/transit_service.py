@@ -18,7 +18,7 @@ import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_WORLD_ID, DEFAULT_FALLBACK_FLOORS, DEFAULT_PLACE_FLOORS
@@ -642,14 +642,76 @@ class CharacterTransitService:
     async def arrive_immediately_for_room(self, room_id: str) -> list[dict[str, Any]]:
         return [evt for cid in [c for c, tr in list(self._active.items()) if tr.to_geo["room_id"] == room_id] if (evt := await self.arrive_immediately(cid)) is not None]
 
-    async def cancel_walk(self, character_id: str) -> None:
-        old_task, walk_id = None, None
+    async def cancel_walk(
+        self,
+        character_id: str,
+        *,
+        reason: str = "cancelled",
+        broadcast: bool = True,
+    ) -> dict[str, Any] | None:
+        old: _ActiveTransit | None = None
+        old_task: asyncio.Task[None] | None = None
         async with self._get_lock(character_id):
-            if (old := self._active.pop(character_id, None)) is not None:
-                old_task, walk_id = old.task, old.walk_id
+            old = self._active.pop(character_id, None)
+            if old is not None:
+                old_task = old.task
+                if old_task is not None and old_task is not asyncio.current_task() and not old_task.done():
+                    old_task.cancel()
         await _cancel_and_await(old_task)
-        if walk_id is not None:
-            logger.info("Character walk cancelled: char=%s walk_id=%s", character_id, walk_id)
+        if old is None:
+            return None
+        payload: dict[str, Any] = {
+            "character_id": character_id,
+            "character_name": old.character_name,
+            "walk_id": old.walk_id,
+            "from_room_id": old.from_meta[0],
+            "to_room_id": old.to_geo["room_id"],
+            "source": old.source,
+            "reason": reason,
+        }
+        logger.info(
+            "Character walk cancelled: char=%s (%s) %s -> %s source=%s reason=%s walk_id=%s",
+            character_id,
+            old.character_name,
+            old.from_meta[0],
+            old.to_geo["room_id"],
+            old.source,
+            reason,
+            old.walk_id,
+        )
+        if broadcast:
+            await self._broadcast("character.walk_cancelled", payload)
+        return payload
+
+    async def cancel_departures_from_room(
+        self,
+        room_id: str,
+        *,
+        sources: Iterable[str] = ("user_interaction",),
+        reason: str = "in_person_chat_retained",
+    ) -> list[dict[str, Any]]:
+        """Cancel active walks departing ``room_id`` whose source is in ``sources``."""
+        clean_room_id = str(room_id or "").strip()
+        if not clean_room_id:
+            return []
+        allowed_sources = {str(s).strip() for s in sources if str(s or "").strip()}
+        if not allowed_sources:
+            return []
+        now = _utc_now()
+        candidates = [
+            cid
+            for cid, tr in list(self._active.items())
+            if self._is_transit_active(tr, now)
+            and tr.from_meta[0] == clean_room_id
+            and tr.to_geo["room_id"] != clean_room_id
+            and tr.source in allowed_sources
+        ]
+        cancelled: list[dict[str, Any]] = []
+        for cid in candidates:
+            evt = await self.cancel_walk(cid, reason=reason, broadcast=True)
+            if evt is not None:
+                cancelled.append(evt)
+        return cancelled
 
     async def cancel_all_transits(self) -> int:
         """Cancel all active in-flight walking transits (used on atomic world switch without stopping service)."""

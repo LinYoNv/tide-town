@@ -593,6 +593,7 @@ export interface CharacterMovedNotice {
   to_place_name?: string;
   to_room_name?: string;
   reason?: string;
+  walk_id?: string;
   is_walking?: boolean;
   via_walk?: boolean;
   arrive_at?: string;

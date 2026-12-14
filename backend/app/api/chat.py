@@ -1763,26 +1763,32 @@ async def send_chat_message(
         clean_room_id = body.room_key[len("room:") :].strip()
 
     transit_service = getattr(container, "transit_service", None)
-    # Only in-person room chat triggers early arrival ("pushing the door open");
+    # Only in-person room chat triggers early arrival ("pushing the door open") and
+    # retention of characters departing due to an earlier user_interaction revision;
     # phone messages intentionally let walking characters keep walking while replying.
     if (
         body.channel == "in_person"
         and clean_room_id
-        and transit_service is not None
         and (body.content != "" or bool(body.attachment_ids))
     ):
-        arrive_fn = getattr(transit_service, "arrive_immediately_for_room", None)
-        if callable(arrive_fn):
-            arrived = await arrive_fn(clean_room_id)
-            arrived_ids = _extract_arrived_char_ids(arrived)
-            if arrived_ids:
-                logger.info(
-                    "Early-arrived %d walking character(s) into room_id=%s before in_person chat send: %s",
-                    len(arrived_ids),
-                    clean_room_id,
-                    arrived_ids,
-                )
-                visible_char_ids = _merge_visible_char_ids(visible_char_ids, arrived_ids)
+        if transit_service is not None:
+            arrive_fn = getattr(transit_service, "arrive_immediately_for_room", None)
+            if callable(arrive_fn):
+                arrived = await arrive_fn(clean_room_id)
+                arrived_ids = _extract_arrived_char_ids(arrived)
+                if arrived_ids:
+                    logger.info(
+                        "Early-arrived %d walking character(s) into room_id=%s before in_person chat send: %s",
+                        len(arrived_ids),
+                        clean_room_id,
+                        arrived_ids,
+                    )
+                    visible_char_ids = _merge_visible_char_ids(visible_char_ids, arrived_ids)
+        retain_fn = getattr(orchestrator, "retain_departing_room_characters", None)
+        if callable(retain_fn):
+            retained_ids = await retain_fn(clean_room_id)
+            if retained_ids:
+                visible_char_ids = _merge_visible_char_ids(visible_char_ids, retained_ids)
 
     # Never blindly trust client-supplied visible_char_ids for in_person rooms: verify against
     # authoritative characters & character_states before opening SSE (sleep isolation & wake-up

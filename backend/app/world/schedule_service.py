@@ -25,7 +25,7 @@ import random
 import re
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -549,13 +549,57 @@ def _match_schedule_revision_trigger(
     return None
 
 
+_INNER_MONOLOGUE_BLOCK_RE = re.compile(r"【[^【】]*】")
+
+_COMPANION_USER_ACTIVITY_PHRASES: tuple[str, ...] = (
+    "和用户一起",
+    "与用户一起",
+    "跟用户一起",
+    "陪用户",
+    "被用户抱",
+    "被抱下楼",
+    "被抱去",
+    "一起下楼",
+    "一起上楼",
+    "一起去",
+    "一起回",
+)
+
+
+def strip_inner_monologue_blocks(text: str) -> str:
+    """Strip character inner-monologue blocks wrapped in 【...】 (up to 16 passes for nested brackets)."""
+    if not isinstance(text, str) or not text:
+        return ""
+    current = text
+    for _ in range(16):
+        updated = _INNER_MONOLOGUE_BLOCK_RE.sub("", current)
+        if updated == current:
+            break
+        current = updated
+    return current.strip()
+
+
+def _is_companion_with_user_revision(companions: Sequence[str], activity: str) -> bool:
+    """Return True if a revision implies moving or acting together with the user."""
+    for comp in companions or ():
+        if str(comp or "").strip().lower() == "user":
+            return True
+    act = str(activity or "").strip()
+    if not act:
+        return False
+    return any(phrase in act for phrase in _COMPANION_USER_ACTIVITY_PHRASES)
+
+
 def _match_reply_schedule_revision_trigger(
     reply_content: str,
     place_room_names: Iterable[str] = (),
 ) -> str | None:
     """0ms trigger detector for character replies (requires explicit intent or movement+place)."""
+    cleaned_reply = strip_inner_monologue_blocks(reply_content)
+    if not cleaned_reply:
+        return None
     return _match_schedule_revision_trigger(
-        reply_content,
+        cleaned_reply,
         place_room_names,
         allow_bare_place_names=False,
     )
@@ -2812,6 +2856,20 @@ class ScheduleService:
             return {}
         return _parse_json_dict(row["value_json"])
 
+    async def _read_config_str_in_conn(self, conn: Any, key: str) -> str:
+        row = await _conn_fetchone(
+            conn,
+            "SELECT value_json FROM system_config WHERE key = ?",
+            (key,),
+        )
+        if row is None or not row["value_json"]:
+            return ""
+        try:
+            val = json.loads(row["value_json"])
+        except Exception:  # noqa: BLE001
+            val = row["value_json"]
+        return str(val).strip() if isinstance(val, str) and val.strip() else ""
+
     async def _write_config_dict_in_conn(
         self, conn: Any, key: str, value: dict[str, Any], now_iso: str, max_entries: int = 60
     ) -> None:
@@ -4591,8 +4649,16 @@ class ScheduleService:
         reply_message_id: int | None = None,
         expected_epoch: int | None = None,
         now: datetime | None = None,
+        channel: str | None = None,
+        current_room_id: str | None = None,
     ) -> dict[str, Any]:
         """Run the 4-gate interactive schedule revision pipeline with minute-level sub-slots and safety fences."""
+        normalized_channel = str(channel).strip().lower() if isinstance(channel, str) and channel.strip() else None
+        explicit_room_id = (
+            str(current_room_id).strip()
+            if isinstance(current_room_id, str) and current_room_id.strip()
+            else None
+        )
         valid_rooms = await self._load_valid_rooms()
         place_room_names = _build_place_room_match_names(valid_rooms)
 
@@ -4779,15 +4845,21 @@ class ScheduleService:
         for m in visible_recent:
             stype = str(m.get("sender_type") or "")
             sid = str(m.get("sender_id") or "")
+            raw_content = str(m.get("content") or "")
             if stype == "user":
                 speaker = "用户"
+                display_content = raw_content
             elif stype == "system_event":
                 speaker = "系统事件"
+                display_content = raw_content
             elif stype == "character":
                 speaker = char_name_map.get(sid) or sid or "同伴角色"
+                stripped_content = strip_inner_monologue_blocks(raw_content)
+                display_content = stripped_content if stripped_content else raw_content
             else:
                 speaker = sid or "未知"
-            dialogue_lines.append(f"{speaker}: {m['content']}")
+                display_content = raw_content
+            dialogue_lines.append(f"{speaker}: {display_content}")
 
         has_recent_user_text = any(
             str(m.get("sender_type") or "") == "user" and user_text in str(m.get("content") or "")
@@ -4797,14 +4869,62 @@ class ScheduleService:
             dialogue_lines.append(f"用户: {user_text}")
 
         if effective_reply:
+            stripped_effective_reply = strip_inner_monologue_blocks(effective_reply)
+            display_effective_reply = stripped_effective_reply if stripped_effective_reply else effective_reply
             has_recent_reply = any(
                 str(m.get("sender_type") or "") == "character"
                 and str(m.get("sender_id") or "") == character_id
-                and effective_reply[:40] in str(m.get("content") or "")
+                and (
+                    effective_reply[:40] in str(m.get("content") or "")
+                    or display_effective_reply[:40]
+                    in (
+                        strip_inner_monologue_blocks(str(m.get("content") or ""))
+                        or str(m.get("content") or "")
+                    )
+                )
                 for m in visible_recent[-3:]
             )
             if not has_recent_reply:
-                dialogue_lines.append(f"{char_name}: {effective_reply}")
+                dialogue_lines.append(f"{char_name}: {display_effective_reply}")
+
+        pre_state_row = await self.db.fetchone(
+            "SELECT room_id FROM character_states WHERE character_id = ?",
+            (character_id,),
+        )
+        char_current_room_id = (
+            str(pre_state_row["room_id"]).strip()
+            if pre_state_row is not None and pre_state_row["room_id"]
+            else ""
+        )
+        if explicit_room_id:
+            user_room_id = explicit_room_id
+        else:
+            raw_user_room = await self.db.get_config("user_room_id")
+            user_room_id = str(raw_user_room).strip() if isinstance(raw_user_room, str) and raw_user_room.strip() else ""
+        same_room_in_person = (
+            normalized_channel == "in_person"
+            and bool(char_current_room_id)
+            and char_current_room_id == user_room_id
+        )
+
+        def _fmt_room_label(rid: str) -> str:
+            if not rid:
+                return "未知房间"
+            info = valid_rooms.get(rid)
+            if info:
+                return f"{info['place_name']} · {info['room_name']}（room_id={rid}）"
+            return f"{rid}（room_id={rid}）"
+
+        if normalized_channel == "in_person":
+            channel_desc = (
+                "当面同房聊（用户与目标角色此刻正在同一房间面对面相处）"
+                if same_room_in_person
+                else "当面聊（跨房）"
+            )
+        elif normalized_channel == "phone":
+            channel_desc = "手机聊天"
+        else:
+            channel_desc = "互动聊天（未指定通道）"
 
         slot_lines = [
             f"- {r['local_date']} {format_slot_time_label(int(r['hour']), int(r['start_minute'] or 0), int(r['duration_minutes'] or 60))} "
@@ -4840,9 +4960,14 @@ class ScheduleService:
             '"start_minute": 0, "duration_minutes": 60, "room_id": "合法room_id", '
             '"activity": "改写后的活动", "companion_with": ["user"], "reason": "改写原因"}]}\n'
             "规则：\n"
-            "1. 【立即生效规则】若双方约定「现在/立刻/马上/这就去/飞奔回来/过来找你/去某地」等当下立刻发生的行动："
+            "1. 【立即生效与同房留人规则】严格区分两类情形：\n"
+            "   (a) 已实际起身行动、明确立刻独自离开（如「我去厨房给你热牛奶」「我先回房拿东西」），或手机聊天中约好立刻前往某地："
             "必须修改当前小时（hour 等于当前小时），输出 \"timing\": \"now\"（以及 start_minute 等于当前15分钟刻度起点、"
-            "duration_minutes 为剩余时长或具体分钟数），立即生效，绝不要拖延到下一整点！\n"
+            "duration_minutes 为剩余时长或具体分钟数），立即生效，绝不要拖延到下一整点。\n"
+            "   (b) 仍在提议、商量、撒娇赖着、讨条件等用户先动作（如腿软要抱下去、不抱不走、再赖一会儿）："
+            "严禁输出 \"timing\": \"now\" 立即换房；若无其他明确未来行程，返回 should_revise: false。\n"
+            "   (c) 当面同房聊中涉及「和用户一起去/要用户带过去/抱下去」（companion_with 含 \"user\"）时，"
+            "严禁把当前正在进行的时段改到别的房间把角色单方面拉走，仅可改写下一整点或未来子时段计划。\n"
             "2. 【精确子时段规则】若约定稍后具体时刻（如 14:30 / 半小时后 / 下午3点），输出 \"timing\": \"scheduled\"，"
             "并指定对应 hour、start_minute（仅允许 0/15/30/45）与 duration_minutes（仅允许 15/30/45/60，且 start_minute + duration_minutes <= 60）。"
             "若活动跨整点，拆为多个小时条目；整点常规安排可设 start_minute=0, duration_minutes=60。\n"
@@ -4853,10 +4978,18 @@ class ScheduleService:
             f"{overnight_rule}"
             "7. 若对话并未改变任何行程或穿搭，返回 {\"should_revise\": false, \"revisions\": []}。"
         )
+        location_context_lines = [
+            f"当前通道：{channel_desc}",
+            f"目标角色当前所在房间：{_fmt_room_label(char_current_room_id)}",
+        ]
+        if user_room_id:
+            location_context_lines.append(f"用户当前所在房间：{_fmt_room_label(user_room_id)}")
         user_prompt = (
             f"当前目标角色：{char_name}（id={character_id}）\n"
             f"当前本地时间：{today_str} {current_hour:02d}:{current_minute:02d}"
             f"（当前15分钟刻度：{current_hour:02d}:{current_bucket_start:02d}，本小时剩余 {remaining_in_hour} 分钟）\n"
+            + "\n".join(location_context_lines)
+            + "\n"
             f"最近对话：\n" + "\n".join(dialogue_lines) + "\n\n"
             f"当前及后续未锁定日程：\n" + ("\n".join(slot_lines) if slot_lines else "（暂无已排槽位）") + "\n\n"
             f"合法房间列表：\n" + "\n".join(room_lines)
@@ -4869,6 +5002,10 @@ class ScheduleService:
             "current_hour": current_hour,
             "current_minute": current_minute,
             "current_bucket_start": current_bucket_start,
+            "channel": normalized_channel,
+            "current_room_id": explicit_room_id,
+            "char_current_room_id": char_current_room_id or None,
+            "same_room_in_person": same_room_in_person,
             "expected_epoch": expected_epoch,
             "trigger_message_id": trigger_message_id,
             "reply_message_id": reply_message_id,
@@ -4961,6 +5098,21 @@ class ScheduleService:
                 (character_id,),
             )
             current_epoch = int(state_row["input_epoch"]) if state_row is not None else 0
+            tx_char_room_id = (
+                str(state_row["room_id"]).strip()
+                if state_row is not None and state_row["room_id"]
+                else ""
+            )
+            tx_user_room_id = explicit_room_id or await self._read_config_str_in_conn(conn, "user_room_id")
+            is_in_person_same_room = (
+                normalized_channel == "in_person"
+                and bool(tx_char_room_id)
+                and tx_char_room_id == tx_user_room_id
+            )
+            guard_dt = _resolve_local_dt(tz, None) if now is None else local_dt
+            guard_date = guard_dt.strftime("%Y-%m-%d")
+            guard_hour = guard_dt.hour
+            guard_bucket = floor_quarter_minute(guard_dt.minute)
 
             if trigger_message_id is not None:
                 trig_now = await _conn_fetchone(
@@ -5343,6 +5495,51 @@ class ScheduleService:
                 companions = [str(x) for x in comp_raw] if isinstance(comp_raw, list) else []
                 reason_text = str(rev.get("reason") or "聊天互动实时调整").strip()
 
+                # Fence 5: Plan B hard guard — during same-room in-person chat, never unilaterally
+                # move the character away from the current room for an active sub-slot when the
+                # revision indicates moving/acting together with the user.
+                covers_pre_llm_bucket = (
+                    slot_date == today_str
+                    and hour == current_hour
+                    and start_minute <= current_bucket_start < target_end_min
+                )
+                covers_commit_bucket = (
+                    slot_date == guard_date
+                    and hour == guard_hour
+                    and start_minute <= guard_bucket < target_end_min
+                )
+                if (
+                    is_in_person_same_room
+                    and new_room_id != tx_char_room_id
+                    and _is_companion_with_user_revision(companions, new_activity)
+                    and (covers_pre_llm_bucket or covers_commit_bucket)
+                ):
+                    logger.info(
+                        "schedule_revisor blocked in-person companion unilateral departure: "
+                        "character_id=%s date=%s hour=%d range=%02d..%02d from_room=%s to_room=%s "
+                        "companions=%s activity=%r",
+                        character_id,
+                        slot_date,
+                        hour,
+                        start_minute,
+                        target_end_min,
+                        tx_char_room_id,
+                        new_room_id,
+                        companions,
+                        new_activity,
+                    )
+                    skipped.append(
+                        {
+                            "local_date": slot_date,
+                            "hour": hour,
+                            "start_minute": start_minute,
+                            "duration_minutes": duration_minutes,
+                            "room_id": new_room_id,
+                            "reason": "in_person_companion_no_unilateral_departure",
+                        }
+                    )
+                    continue
+
                 upsert_res = await self.upsert_hour_segment(
                     conn,
                     character_id,
@@ -5454,7 +5651,7 @@ class ScheduleService:
             # When now is None (live runtime), re-sample current local clock so an LLM call spanning a
             # 15-minute/hour boundary (e.g. 14:14:56 -> 14:15:02) never writes back an already-ended sub-slot.
             if written_slot_reasons:
-                commit_dt = _resolve_local_dt(tz, None) if now is None else local_dt
+                commit_dt = guard_dt
                 commit_date = commit_dt.strftime("%Y-%m-%d")
                 commit_hour = commit_dt.hour
                 commit_minute = commit_dt.minute
@@ -5761,6 +5958,208 @@ class ScheduleService:
             "daily_outfit": outfit_updated,
             "trace_id": trace_id,
         }
+
+    async def retain_character_in_room_for_active_slot(
+        self,
+        character_id: str,
+        room_id: str,
+        *,
+        only_if_source: str = "user_interaction",
+        now: datetime | None = None,
+    ) -> bool:
+        """Revert the currently active unlocked sub-slot back to ``room_id`` after cancelling a departure walk.
+
+        Only mutates the active sub-slot when ``locked_by_user == 0``, ``source == only_if_source``,
+        and its ``room_id`` currently differs from ``room_id`` so subsequent minute_sync ticks do not
+        re-trigger a departure walk.
+        """
+        clean_room_id = str(room_id or "").strip()
+        if not character_id or not clean_room_id:
+            return False
+
+        valid_rooms = await self._load_valid_rooms()
+        if clean_room_id not in valid_rooms:
+            logger.warning(
+                "retain_character_in_room_for_active_slot skipped (invalid room_id): char=%s room_id=%r",
+                character_id,
+                clean_room_id,
+            )
+            return False
+
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        current_hour = local_dt.hour
+        current_minute = local_dt.minute
+        now_iso = utc_now_iso()
+
+        updated_slot_dict: dict[str, Any] | None = None
+        char_name = character_id
+        old_room_id = ""
+        restored_activity = ""
+        restore_source = ""
+
+        async with self.db.write_transaction() as conn:
+            active_slot = await get_active_slot_for_time(
+                conn, character_id, today_str, current_hour, current_minute
+            )
+            if active_slot is None:
+                logger.info(
+                    "retain_character_in_room_for_active_slot skipped (no active slot): "
+                    "char=%s date=%s time=%02d:%02d room_id=%s",
+                    character_id,
+                    today_str,
+                    current_hour,
+                    current_minute,
+                    clean_room_id,
+                )
+                return False
+
+            slot_id = int(active_slot["id"])
+            slot_hour = int(active_slot["hour"])
+            slot_sm = int(active_slot["start_minute"] or 0)
+            slot_dm = int(active_slot["duration_minutes"] or 60)
+            slot_locked = int(active_slot["locked_by_user"] or 0)
+            slot_source = str(active_slot["source"] or "")
+            old_room_id = str(active_slot["room_id"] or "").strip()
+
+            if slot_locked != 0 or slot_source != only_if_source or old_room_id == clean_room_id:
+                logger.info(
+                    "retain_character_in_room_for_active_slot skipped: char=%s slot_id=%d "
+                    "locked=%d source=%s expected_source=%s slot_room=%s target_room=%s",
+                    character_id,
+                    slot_id,
+                    slot_locked,
+                    slot_source,
+                    only_if_source,
+                    old_room_id,
+                    clean_room_id,
+                )
+                return False
+
+            char_row = await _conn_fetchone(
+                conn,
+                "SELECT id, name FROM characters WHERE id = ?",
+                (character_id,),
+            )
+            if char_row is not None and char_row["name"]:
+                char_name = str(char_row["name"])
+
+            restored_activity = str(active_slot["activity"] or "")
+            restored_detail = str(active_slot["detail_note"] or "")
+            restore_source = "keep_slot_activity"
+
+            rev_row = await _conn_fetchone(
+                conn,
+                """
+                SELECT before_json
+                FROM schedule_revisions
+                WHERE character_id = ?
+                  AND local_date = ?
+                  AND hour = ?
+                  AND start_minute = ?
+                  AND trigger_type = 'user_interaction'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (character_id, today_str, slot_hour, slot_sm),
+            )
+            before_obj = _parse_json_dict(rev_row["before_json"]) if rev_row is not None else {}
+            matched_before: dict[str, Any] | None = None
+            if (
+                str(before_obj.get("room_id") or "").strip() == clean_room_id
+                and str(before_obj.get("activity") or "").strip()
+            ):
+                matched_before = before_obj
+            elif isinstance(before_obj.get("segments"), list):
+                slot_end = slot_sm + slot_dm
+                for seg in before_obj["segments"]:
+                    if not isinstance(seg, dict):
+                        continue
+                    seg_sm = int(seg.get("start_minute") or 0)
+                    seg_dm = int(seg.get("duration_minutes") or 60)
+                    if (
+                        seg_sm < slot_end
+                        and slot_sm < (seg_sm + seg_dm)
+                        and str(seg.get("room_id") or "").strip() == clean_room_id
+                        and str(seg.get("activity") or "").strip()
+                    ):
+                        matched_before = seg
+                        break
+
+            if matched_before is not None:
+                restored_activity = str(matched_before["activity"]).strip()
+                if "detail_note" in matched_before and matched_before["detail_note"] is not None:
+                    restored_detail = str(matched_before["detail_note"])
+                restore_source = "revision_before"
+            else:
+                state_row = await _conn_fetchone(
+                    conn,
+                    "SELECT activity_text FROM character_states WHERE character_id = ?",
+                    (character_id,),
+                )
+                state_activity = (
+                    str(state_row["activity_text"]).strip()
+                    if state_row is not None and state_row["activity_text"]
+                    else ""
+                )
+                if state_activity:
+                    restored_activity = state_activity
+                    restore_source = "character_states"
+
+            await conn.execute(
+                """
+                UPDATE schedule_slots
+                SET room_id = ?, activity = ?, detail_note = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (clean_room_id, restored_activity, restored_detail, now_iso, slot_id),
+            )
+
+            updated_slot_dict = {
+                "id": slot_id,
+                "hour": slot_hour,
+                "start_minute": slot_sm,
+                "duration_minutes": slot_dm,
+                "room_id": clean_room_id,
+                "activity": restored_activity,
+                "detail_note": restored_detail,
+            }
+
+        assert updated_slot_dict is not None
+        logger.info(
+            "Retained character in room for active slot: char=%s date=%s hour=%d range=%02d..%02d "
+            "slot_id=%d room=%s->%s activity=%r restore_source=%s",
+            character_id,
+            today_str,
+            updated_slot_dict["hour"],
+            updated_slot_dict["start_minute"],
+            updated_slot_dict["start_minute"] + updated_slot_dict["duration_minutes"],
+            updated_slot_dict["id"],
+            old_room_id,
+            clean_room_id,
+            restored_activity,
+            restore_source,
+        )
+        changed_slots = [self._build_changed_slot_item(updated_slot_dict, valid_rooms)]
+        summary = _build_schedule_update_summary(changed_slots)
+        await self._broadcast(
+            "schedule.updated",
+            {
+                "character_id": character_id,
+                "character_name": char_name,
+                "date": today_str,
+                "local_date": today_str,
+                "hour": updated_slot_dict["hour"],
+                "slot_id": updated_slot_dict["id"],
+                "source": "in_person_chat_retained",
+                "trigger_type": "in_person_chat_retained",
+                "reason": "in_person_chat_retained",
+                "summary": summary,
+                "changed_slots": changed_slots,
+            },
+        )
+        return True
 
     # ---- 3. Query, Manual Split/Merge, Slot Patch & Revision Audit ----
 

@@ -17,6 +17,10 @@ import {
 } from './lib/nativePush';
 import { installGlobalProactivePushBridge } from './lib/proactiveBridge';
 import { isStaleTownEventTs } from './lib/townEventHelpers';
+import {
+  parseWalkCancelledPayload,
+  shouldClearMovedNoticeOnWalkCancelled,
+} from './lib/transitNotice';
 import { townWs } from './lib/ws';
 import { useAppStore } from './stores/appStore';
 
@@ -173,12 +177,29 @@ function AppShell() {
             to_place_id: transit.to_place_id || undefined,
             to_place_name: transit.to_place_name || undefined,
             reason: typeof msg.reason === 'string' && msg.reason ? msg.reason : undefined,
+            walk_id: transit.walk_id || undefined,
             is_walking: true,
             arrive_at: transit.arrive_at,
             duration_ms: transit.duration_ms,
             hops: transit.hops,
             timestamp: Date.now(),
           });
+          break;
+        }
+        case 'character.walk_cancelled': {
+          const parsed = parseWalkCancelledPayload(msg);
+          if (!parsed) {
+            console.warn('[transit] ignored invalid walk_cancelled payload:', {
+              character_id: msg.character_id,
+              walk_id: msg.walk_id,
+            });
+            break;
+          }
+          clearCharacterTransit(parsed.characterId);
+          if (shouldClearMovedNoticeOnWalkCancelled(useAppStore.getState().movedNotice, parsed)) {
+            setMovedNotice(null);
+          }
+          void refreshWorld();
           break;
         }
         case 'character.moved': {
@@ -202,6 +223,10 @@ function AppShell() {
               typeof msg.hops === 'number' && Number.isFinite(msg.hops)
                 ? Math.round(msg.hops)
                 : undefined;
+            const walkId =
+              typeof msg.walk_id === 'string' && msg.walk_id.trim()
+                ? msg.walk_id.trim()
+                : undefined;
             setMovedNotice({
               character_id: charId,
               character_name: charName,
@@ -218,6 +243,7 @@ function AppShell() {
               to_place_name: typeof msg.to_place_name === 'string' ? msg.to_place_name : undefined,
               to_room_name: typeof msg.to_room_name === 'string' ? msg.to_room_name : undefined,
               reason: typeof msg.reason === 'string' ? msg.reason : undefined,
+              walk_id: walkId,
               is_walking: false,
               via_walk: typeof msg.via_walk === 'boolean' ? msg.via_walk : undefined,
               hops: hopsVal,

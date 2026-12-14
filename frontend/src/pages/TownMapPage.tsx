@@ -545,6 +545,7 @@ export function TownMapPage() {
     const unsub = townWs.subscribeTypes(
       [
         'character.moved',
+        'character.walk_cancelled',
         'user.moved',
         'map.updated',
         'world.switched',

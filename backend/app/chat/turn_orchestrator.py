@@ -1355,6 +1355,17 @@ class TurnOrchestrator:
                 revise_kwargs["reply_content"] = schedule_reply_content
             if _accepts_kwarg(revise_fn, "reply_message_id"):
                 revise_kwargs["reply_message_id"] = reply_message_id
+            if channel and _accepts_kwarg(revise_fn, "channel"):
+                revise_kwargs["channel"] = channel
+            if (
+                channel == "in_person"
+                and isinstance(room_key, str)
+                and room_key.startswith("room:")
+                and _accepts_kwarg(revise_fn, "current_room_id")
+            ):
+                in_person_room_id = room_key[len("room:") :].strip()
+                if in_person_room_id:
+                    revise_kwargs["current_room_id"] = in_person_room_id
             res = await revise_fn(char_id, user_text, **revise_kwargs)
             if isinstance(res, dict):
                 if res.get("revised"):
@@ -3027,6 +3038,66 @@ class TurnOrchestrator:
             },
         )
 
+    async def retain_departing_room_characters(self, room_id: str) -> list[str]:
+        """Cancel active user_interaction walks departing ``room_id`` and retain their active slots in-room."""
+        clean_room_id = room_id.strip() if isinstance(room_id, str) else ""
+        if not clean_room_id or self.transit_service is None:
+            return []
+
+        cancel_fn = getattr(self.transit_service, "cancel_departures_from_room", None)
+        if not callable(cancel_fn):
+            return []
+
+        cancelled = await cancel_fn(
+            clean_room_id,
+            sources=("user_interaction",),
+            reason="in_person_chat_retained",
+        )
+        retained_ids = _dedupe_str_ids(
+            [
+                str(evt.get("character_id") or "").strip()
+                for evt in (cancelled or ())
+                if isinstance(evt, dict)
+            ]
+        )
+        if not retained_ids:
+            return []
+
+        retain_slot_fn = (
+            getattr(self.schedule_service, "retain_character_in_room_for_active_slot", None)
+            if self.schedule_service is not None
+            else None
+        )
+        reverted_slot_ids: list[str] = []
+        if callable(retain_slot_fn):
+            for cid in retained_ids:
+                try:
+                    did_retain = await retain_slot_fn(
+                        cid,
+                        clean_room_id,
+                        only_if_source="user_interaction",
+                    )
+                    if did_retain:
+                        reverted_slot_ids.append(cid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to retain active schedule slot in room_id=%s for char=%s after walk cancel: %s",
+                        clean_room_id,
+                        cid,
+                        exc,
+                        exc_info=True,
+                    )
+
+        logger.info(
+            "Retained %d departing character(s) in room_id=%s on in-person chat continuation: "
+            "cancelled_walks=%s reverted_slots=%s",
+            len(retained_ids),
+            clean_room_id,
+            retained_ids,
+            reverted_slot_ids,
+        )
+        return retained_ids
+
     # ------------------------------------------------------------------
     # Public decoupled entrypoints: start_send_turn / start_regenerate
     # + backwards-compatible async-iterator wrappers send_turn / regenerate_message
@@ -3065,32 +3136,36 @@ class TurnOrchestrator:
         if channel == "in_person" and clean_room_id:
             await self._notify_tv_user_activity(channel=channel, room_id=clean_room_id)
 
-        # Fallback early arrival for direct TurnOrchestrator callers (idempotent if HTTP route already ran it).
-        # Phone messages intentionally do NOT cut short a character's active walk.
+        # Fallback early arrival & departing-walk retention for direct TurnOrchestrator callers
+        # (idempotent if HTTP route already ran them).
+        # Phone messages intentionally do NOT cut short or cancel a character's active walk.
         if (
             channel == "in_person"
             and clean_room_id
-            and self.transit_service is not None
             and (content != "" or bool(attachments))
         ):
-            arrive_fn = getattr(self.transit_service, "arrive_immediately_for_room", None)
-            if callable(arrive_fn):
-                arrived = await arrive_fn(clean_room_id)
-                arrived_ids = _dedupe_str_ids(
-                    [
-                        str(evt.get("character_id") or "").strip()
-                        for evt in (arrived or ())
-                        if isinstance(evt, dict)
-                    ]
-                )
-                if arrived_ids:
-                    logger.info(
-                        "Early-arrived %d walking character(s) into room_id=%s in start_send_turn: %s",
-                        len(arrived_ids),
-                        clean_room_id,
-                        arrived_ids,
+            if self.transit_service is not None:
+                arrive_fn = getattr(self.transit_service, "arrive_immediately_for_room", None)
+                if callable(arrive_fn):
+                    arrived = await arrive_fn(clean_room_id)
+                    arrived_ids = _dedupe_str_ids(
+                        [
+                            str(evt.get("character_id") or "").strip()
+                            for evt in (arrived or ())
+                            if isinstance(evt, dict)
+                        ]
                     )
-                    visible_char_ids = _dedupe_str_ids([*visible_char_ids, *arrived_ids])
+                    if arrived_ids:
+                        logger.info(
+                            "Early-arrived %d walking character(s) into room_id=%s in start_send_turn: %s",
+                            len(arrived_ids),
+                            clean_room_id,
+                            arrived_ids,
+                        )
+                        visible_char_ids = _dedupe_str_ids([*visible_char_ids, *arrived_ids])
+            retained_ids = await self.retain_departing_room_characters(clean_room_id)
+            if retained_ids:
+                visible_char_ids = _dedupe_str_ids([*visible_char_ids, *retained_ids])
 
         if channel == "in_person" and (content != "" or bool(attachments)):
             visible_char_ids = await self.resolve_in_person_room_char_ids(
