@@ -14,6 +14,7 @@ import {
   isSlotNow,
   isSlotPast,
   pickCurrentAndNextSlot,
+  resolveSlotSleepBadge,
   shiftDateStr,
 } from './scheduleHelpers.ts';
 
@@ -116,11 +117,72 @@ test('classifySlotMood prioritizes sleep keywords over outing and defaults to ho
   // Non-sleep outing vs home
   assert.equal(classifySlotMood('喝手冲咖啡', 'cafe'), 'outing');
   assert.equal(classifySlotMood('散步看夕阳', 'park'), 'outing');
+  assert.equal(classifySlotMood('准备睡觉', 'home'), 'home');
+  assert.equal(classifySlotMood('洗漱准备上床睡觉', 'home'), 'home');
+  assert.equal(classifySlotMood('准备去睡觉', 'hotel'), 'outing');
   assert.equal(classifySlotMood('睡前护肤看书', 'home'), 'home');
+  assert.equal(classifySlotMood('睡前看书再睡觉', 'home'), 'home');
   assert.equal(classifySlotMood('刚睡醒伸懒腰', 'home'), 'home');
+  assert.equal(classifySlotMood('失眠睡不着听雨', 'home'), 'home');
   assert.equal(classifySlotMood('整理书桌', null), 'home');
   assert.equal(classifySlotMood('整理书桌', 'HOME'), 'home');
   assert.equal(classifySlotMood('', ''), 'home');
+});
+
+test('classifySlotMood respects authoritative sleepState over text heuristics and keeps homePlaceId fallback', () => {
+  // Authoritative asleep always wins regardless of activity text or outing place
+  assert.equal(classifySlotMood('在书房听白噪音', 'cafe', 'asleep'), 'sleep');
+  assert.equal(classifySlotMood('准备睡觉', 'home', 'asleep'), 'sleep');
+
+  // Authoritative drowsy / awake NEVER misclassifies as sleep even if text contains sleep words
+  assert.equal(classifySlotMood('在卧室睡觉', 'home', 'drowsy'), 'home');
+  assert.equal(classifySlotMood('准备睡觉', 'home', 'drowsy'), 'home');
+  assert.equal(classifySlotMood('午睡半小时', 'cafe', 'drowsy'), 'outing');
+  assert.equal(classifySlotMood('深度睡眠中', 'home', 'awake'), 'home');
+  assert.equal(classifySlotMood('午睡', 'park', 'awake'), 'outing');
+
+  // Legacy 3rd-arg homePlaceId remains backwards-compatible
+  assert.equal(classifySlotMood('整理书桌', 'villa', 'villa'), 'home');
+  assert.equal(classifySlotMood('喝咖啡', 'cafe', 'villa'), 'outing');
+  assert.equal(classifySlotMood('准备睡觉', 'villa', 'drowsy', 'villa'), 'home');
+});
+
+test('resolveSlotSleepBadge prioritizes authoritative sleep_state, then is_sleep, then safe fallback', () => {
+  // Authoritative sleep_state wins over both activity text and is_sleep
+  assert.equal(
+    resolveSlotSleepBadge({ activity: '喝咖啡', sleep_state: 'asleep', is_sleep: false }),
+    'asleep',
+  );
+  assert.equal(
+    resolveSlotSleepBadge({ activity: '在卧室睡觉', sleep_state: 'drowsy', is_sleep: true }),
+    'drowsy',
+  );
+  assert.equal(
+    resolveSlotSleepBadge({ activity: '在卧室睡觉', sleep_state: 'awake', is_sleep: true }),
+    null,
+  );
+  assert.equal(
+    resolveSlotSleepBadge({ activity: '准备睡觉', sleep_state: 'awake', is_sleep: false }),
+    null,
+  );
+
+  // Secondary priority: is_sleep when sleep_state is omitted
+  assert.equal(resolveSlotSleepBadge({ activity: '闭目养神', is_sleep: true }), 'asleep');
+  assert.equal(resolveSlotSleepBadge({ activity: '在卧室睡觉', is_sleep: false }), null);
+
+  // Safe text fallback when both sleep_state and is_sleep are absent
+  assert.equal(resolveSlotSleepBadge({ activity: '在卧室熟睡' }), 'asleep');
+  assert.equal(resolveSlotSleepBadge({ activity: '午睡半小时' }), 'asleep');
+  assert.equal(resolveSlotSleepBadge({ activity: '准备睡觉' }), 'drowsy');
+  assert.equal(resolveSlotSleepBadge({ activity: '洗漱准备上床睡觉' }), 'drowsy');
+  assert.equal(resolveSlotSleepBadge({ activity: '睡前护肤看书' }), 'drowsy');
+  assert.equal(resolveSlotSleepBadge({ activity: '有点犯困打哈欠' }), 'drowsy');
+
+  // Non-sleep / non-drowsy activities must return null (no false positives)
+  assert.equal(resolveSlotSleepBadge({ activity: '刚睡醒伸懒腰' }), null);
+  assert.equal(resolveSlotSleepBadge({ activity: '喝手冲咖啡' }), null);
+  assert.equal(resolveSlotSleepBadge({ activity: '一起解决困难' }), null);
+  assert.equal(resolveSlotSleepBadge({ activity: '' }), null);
 });
 
 test('getTimePeriod covers all 24 hours across 5 storybook periods', () => {

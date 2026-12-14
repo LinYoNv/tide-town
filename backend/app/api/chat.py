@@ -55,6 +55,13 @@ class ChatStopRequest(BaseModel):
     room_key: str
 
 
+class WakeInPersonRequest(BaseModel):
+    room_id: str
+    room_key: str | None = None
+    character_ids: list[str] | None = None
+    message_id: int | None = None
+
+
 class RecallRequest(BaseModel):
     recall_pair: bool = True
 
@@ -1635,6 +1642,30 @@ async def stop_chat_generation(
         )
     orchestrator = _get_orchestrator(request)
     return await orchestrator.stop_room_generation(cleaned)
+
+
+@router.post("/chat/wake-in-person")
+async def wake_in_person_room(
+    body: WakeInPersonRequest,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Manually wake sleeping character(s) in an in-person room and optionally replay a deferred message."""
+    clean_room_id = body.room_id.strip()
+    if not clean_room_id:
+        raise AppError(
+            "ERR_INVALID_ROOM_ID",
+            "room_id 不能为空",
+            status_code=400,
+        )
+    resolved_room_key = (body.room_key or "").strip() or f"room:{clean_room_id}"
+    orchestrator = _get_orchestrator(request)
+    return await orchestrator.wake_in_person_room(
+        room_id=clean_room_id,
+        room_key=resolved_room_key,
+        character_ids=body.character_ids,
+        message_id=body.message_id,
+    )
 
 
 @router.post("/chat/uploads")

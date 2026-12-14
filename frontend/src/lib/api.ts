@@ -93,6 +93,7 @@ import type {
   ScheduleSlot,
   ScheduleSlotPatchPayload,
   ScheduleSplitHourPayload,
+  SleepState,
   StopChatGenerationResponse,
   SystemConfig,
   SystemConfigPatch,
@@ -110,6 +111,8 @@ import type {
   UserRefImageDeleteResponse,
   UserRefImageMutationResponse,
   UserRefImageUploadOptions,
+  WakeInPersonRoomPayload,
+  WakeInPersonRoomResponse,
   WardrobeImageStyle,
   WardrobeItem,
   WorldbookDroppedItem,
@@ -1890,6 +1893,15 @@ export function formatScheduleTimeLabel(
   return `${hh}:${String(sm).padStart(2, '0')}–${endStr}`;
 }
 
+function normalizeOptionalSleepState(val: unknown): SleepState | undefined {
+  if (typeof val !== 'string') return undefined;
+  const normalized = val.trim().toLowerCase();
+  if (normalized === 'awake' || normalized === 'drowsy' || normalized === 'asleep') {
+    return normalized;
+  }
+  return undefined;
+}
+
 function normalizeScheduleSlot(raw: Record<string, unknown>): ScheduleSlot {
   const companion = safeParseJson<string[]>(
     raw.companion_with ?? raw.companion_with_json,
@@ -1901,6 +1913,14 @@ function normalizeScheduleSlot(raw: Record<string, unknown>): ScheduleSlot {
   const endMinute = Math.min(60, startMinute + durationMinutes);
   const rawLabel = typeof raw.time_label === 'string' ? raw.time_label.trim() : '';
   const timeLabel = rawLabel || formatScheduleTimeLabel(hour, startMinute, durationMinutes);
+  const sleepState = normalizeOptionalSleepState(raw.sleep_state);
+  const rawIsSleep = asOptionalNullableBoolean(raw.is_sleep);
+  const isSleep =
+    typeof rawIsSleep === 'boolean'
+      ? rawIsSleep
+      : sleepState !== undefined
+        ? sleepState === 'asleep'
+        : undefined;
   return {
     id: Number(raw.id ?? 0),
     character_id: String(raw.character_id ?? ''),
@@ -1918,6 +1938,8 @@ function normalizeScheduleSlot(raw: Record<string, unknown>): ScheduleSlot {
     detail_note: typeof raw.detail_note === 'string' ? raw.detail_note : '',
     companion_with: Array.isArray(companion) ? companion : [],
     status: typeof raw.status === 'string' ? raw.status : 'planned',
+    ...(sleepState !== undefined ? { sleep_state: sleepState } : {}),
+    ...(isSleep !== undefined ? { is_sleep: isSleep } : {}),
     execution_receipt:
       typeof raw.execution_receipt === 'string' ? raw.execution_receipt : null,
     source: typeof raw.source === 'string' ? raw.source : 'daily_gen',
@@ -2931,6 +2953,33 @@ function normalizeChatSearchResultItem(raw: Record<string, unknown>): ChatSearch
     content: typeof raw.content === 'string' ? raw.content : '',
     created_at: String(raw.created_at ?? ''),
     bookmarked: Boolean(raw.bookmarked),
+  };
+}
+
+export async function wakeInPersonRoom(
+  payload: WakeInPersonRoomPayload,
+): Promise<WakeInPersonRoomResponse> {
+  const body: Record<string, unknown> = {
+    room_id: payload.room_id,
+  };
+  if (payload.room_key) body.room_key = payload.room_key;
+  if (Array.isArray(payload.character_ids) && payload.character_ids.length > 0) {
+    body.character_ids = payload.character_ids;
+  }
+  if (payload.message_id !== undefined) {
+    body.message_id = payload.message_id;
+  }
+  const raw = await apiRequest<Record<string, unknown>>('/api/chat/wake-in-person', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  return {
+    ok: obj.ok === undefined ? true : Boolean(obj.ok),
+    woken_character_ids: asStringArray(obj.woken_character_ids),
+    replied: Boolean(obj.replied),
+    run_id: typeof obj.run_id === 'string' && obj.run_id.trim() ? obj.run_id.trim() : null,
+    message_id: asOptionalNumber(obj.message_id) ?? null,
   };
 }
 
@@ -3951,6 +4000,7 @@ export const api = {
   },
 
   searchChatMessages,
+  wakeInPersonRoom,
   getPhoneSummaries,
   markPhoneRead,
   bookmarkMessage,

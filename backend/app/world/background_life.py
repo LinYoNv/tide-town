@@ -52,8 +52,12 @@ from app.proactive.engine import (
 )
 from app.world import schedule_service as _schedule_service
 from app.world.schedule_service import (
+    DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES,
+    MANUAL_WAKE_HOLD_CONFIG_KEY,
     ScheduleService,
     _build_schedule_update_summary,
+    _conn_fetchall,
+    _conn_fetchone,
     _extract_persona_profile,
     _is_moderation_refusal,
     _parse_json_dict,
@@ -72,6 +76,46 @@ from app.world.schedule_service import (
 logger = logging.getLogger(__name__)
 
 _PROACTIVE_BLOCKED_SLEEP_STATES: frozenset[str] = frozenset({"asleep", "drowsy"})
+
+_SLEEP_ANTI_CLOSING_RE = re.compile(
+    r"(?:别|不要|不准|不许|还没|没|不想|睡不着|别直接|差点|醒醒|醒了没|睡了吗|睡着了吗|再聊|陪我聊|别关灯|还早)"
+    r"|[？?]"
+)
+_SLEEP_CLOSING_RE = re.compile(
+    r"(?:"
+    r"晚安(?:啦|呀|哦|呢|安|咯|好梦|吧)?"
+    r"|做个好梦|好梦(?:呀|啦|哦)?"
+    r"|(?:那我|我先|我也|咱们|我们|一起|那就|关灯|熄灯|闭上眼|闭眼|躺好|盖好被子)?(?:先)?(?:去)?(?:睡觉|睡了|睡啦|睡吧|入睡|安睡)(?:了|啦|吧|哦|呀)?"
+    r"|已经(?:睡着|入睡|熟睡)了"
+    r")"
+)
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_sleep_closing_message(text: str) -> bool:
+    """Return True only when an in-person message clearly expresses going to sleep / goodnight closing."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if _SLEEP_ANTI_CLOSING_RE.search(raw):
+        return False
+    return bool(_SLEEP_CLOSING_RE.search(raw))
 
 
 def _infer_slot_sleep_state(hour: int, activity: str, detail_note: str = "") -> str:
@@ -2083,6 +2127,122 @@ class BackgroundLifeScheduler:
             )
             return []
 
+    async def _evaluate_in_person_asleep_guard(
+        self,
+        conn: Any,
+        *,
+        char_id: str,
+        target_room_id: str | None,
+        reference_utc: datetime,
+        protect_minutes: int | None = None,
+    ) -> tuple[bool, str, str]:
+        """Guard awake/drowsy characters against abrupt minute_sync -> asleep during active in-person chat or manual wake."""
+        if protect_minutes is None:
+            cfg_row = await _conn_fetchone(
+                conn,
+                "SELECT value_json FROM system_config WHERE key = ?",
+                ("in_person_sleep_protect_minutes",),
+            )
+            resolved_minutes = DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES
+            if cfg_row is not None and cfg_row["value_json"]:
+                try:
+                    parsed_min = json.loads(cfg_row["value_json"])
+                    if isinstance(parsed_min, (int, float)) and not isinstance(parsed_min, bool):
+                        resolved_minutes = max(0, min(120, int(parsed_min)))
+                except Exception:  # noqa: BLE001
+                    resolved_minutes = DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES
+        else:
+            resolved_minutes = max(0, min(120, int(protect_minutes)))
+
+        if resolved_minutes <= 0:
+            return False, "drowsy", "guard_disabled"
+
+        state_row = await _conn_fetchone(
+            conn,
+            "SELECT room_id, sleep_state FROM character_states WHERE character_id = ?",
+            (char_id,),
+        )
+        if state_row is None:
+            return False, "drowsy", "no_existing_state"
+        old_sleep_state = str(state_row["sleep_state"] or "awake").strip().lower()
+        if old_sleep_state == "asleep":
+            return False, "drowsy", "already_asleep"
+
+        old_room_id = str(state_row["room_id"] or "").strip() or None
+        check_room_id = (target_room_id or "").strip() or old_room_id
+        protect_seconds = float(resolved_minutes * 60)
+
+        recent_msgs: list[tuple[Any, datetime]] = []
+        if check_room_id:
+            room_key = f"room:{check_room_id}"
+            msg_rows = await _conn_fetchall(
+                conn,
+                """
+                SELECT id, seq, sender_type, sender_id, content, created_at
+                FROM timeline_messages
+                WHERE channel = 'in_person'
+                  AND room_key = ?
+                  AND sender_type IN ('user', 'character')
+                  AND recalled_at IS NULL
+                  AND EXISTS (
+                    SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
+                    WHERE value = ?
+                  )
+                ORDER BY seq DESC
+                LIMIT 10
+                """,
+                (room_key, char_id),
+            )
+            for row in msg_rows:
+                msg_dt = _parse_iso_utc(row["created_at"])
+                if msg_dt is None:
+                    continue
+                elapsed_s = (reference_utc - msg_dt).total_seconds()
+                if -60.0 <= elapsed_s <= protect_seconds:
+                    recent_msgs.append((row, msg_dt))
+
+        # 1. Explicit user wake hold (manual button or in-person wake keyword within protect_minutes)
+        wake_cfg_row = await _conn_fetchone(
+            conn,
+            "SELECT value_json FROM system_config WHERE key = ?",
+            (MANUAL_WAKE_HOLD_CONFIG_KEY,),
+        )
+        wake_map = _parse_json_dict(wake_cfg_row["value_json"]) if wake_cfg_row is not None else {}
+        wake_dt = _parse_iso_utc(wake_map.get(char_id))
+        if wake_dt is not None:
+            wake_elapsed_s = (reference_utc - wake_dt).total_seconds()
+            if -60.0 <= wake_elapsed_s <= protect_seconds:
+                if recent_msgs:
+                    latest_row, latest_dt = recent_msgs[0]
+                    if latest_dt > wake_dt and _is_sleep_closing_message(str(latest_row["content"] or "")):
+                        logger.info(
+                            "Allowing slot asleep after manual wake for char=%s in room=%s: "
+                            "subsequent in-person message reached sleep closing (msg_id=%s)",
+                            char_id,
+                            check_room_id,
+                            latest_row["id"],
+                        )
+                        return False, "drowsy", "sleep_closing_after_wake"
+                return True, "awake", f"manual_wake_hold({int(max(0.0, wake_elapsed_s))}s)"
+
+        # 2. Recent same-room in-person user interaction within protect_minutes
+        has_recent_user_msg = any(str(row["sender_type"]) == "user" for row, _ in recent_msgs)
+        if has_recent_user_msg and recent_msgs:
+            latest_row, latest_dt = recent_msgs[0]
+            if _is_sleep_closing_message(str(latest_row["content"] or "")):
+                logger.info(
+                    "Allowing slot asleep for char=%s in room=%s: "
+                    "latest in-person message reached sleep closing (msg_id=%s)",
+                    char_id,
+                    check_room_id,
+                    latest_row["id"],
+                )
+                return False, "drowsy", "sleep_closing_reached"
+            latest_elapsed_s = int(max(0.0, (reference_utc - latest_dt).total_seconds()))
+            return True, "drowsy", f"recent_in_person_hot_chat({latest_elapsed_s}s,msg_id={latest_row['id']})"
+
+        return False, "drowsy", "no_recent_in_person_chat"
+
     async def _sync_active_slots_for_minute(
         self,
         *,
@@ -2096,12 +2256,18 @@ class BackgroundLifeScheduler:
         broadcast_wakeup: bool = True,
         warn_on_missing: bool = False,
         on_arrived_factory: Callable[[Any, dict[str, Any], dict[str, Any]], Any] | None = None,
+        reference_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Pure-SQLite minute-boundary slot progression and live character_states sync.
 
         Shared single source of truth for both `run_minute_sync_tick()` and `run_tick()`.
         Zero LLM calls; broadcasts WS updates strictly when state actually changes.
         """
+        effective_ref_utc = (
+            reference_utc.astimezone(timezone.utc)
+            if reference_utc is not None
+            else datetime.now(timezone.utc)
+        )
         advanced_slots: list[dict[str, Any]] = []
         moved_events: list[dict[str, Any]] = []
         walking_events: list[dict[str, Any]] = []
@@ -2189,6 +2355,25 @@ class BackgroundLifeScheduler:
                         active_transit.get("walk_id"),
                     )
                 else:
+                    preserve_awake = False
+                    target_preserved_sleep = "drowsy"
+                    preserve_reason: str | None = None
+                    raw_slot_sleep = _infer_slot_sleep_state(
+                        current_hour,
+                        str(active_slot["activity"] or ""),
+                        str(active_slot["detail_note"] or ""),
+                    )
+                    if raw_slot_sleep == "asleep":
+                        (
+                            preserve_awake,
+                            target_preserved_sleep,
+                            preserve_reason,
+                        ) = await self._evaluate_in_person_asleep_guard(
+                            conn,
+                            char_id=char_id,
+                            target_room_id=active_room_id,
+                            reference_utc=effective_ref_utc,
+                        )
                     # Atomically sync character_states via shared schedule_service primitive
                     sync_diff = await sync_character_state_from_slot(
                         conn,
@@ -2196,6 +2381,9 @@ class BackgroundLifeScheduler:
                         active_slot,
                         now_iso=now_iso,
                         defer_room_move=walk_enabled,
+                        preserve_awake_from_asleep=preserve_awake,
+                        target_preserved_sleep=target_preserved_sleep,
+                        preserve_reason=preserve_reason,
                     )
 
             slot_start_minute = int(active_slot["start_minute"] or 0)
@@ -2440,6 +2628,7 @@ class BackgroundLifeScheduler:
             move_reason="minute_sync",
             broadcast_wakeup=True,
             warn_on_missing=False,
+            reference_utc=local_dt.astimezone(timezone.utc),
         )
         return {
             "local_date": sync_res["local_date"],
@@ -2519,6 +2708,7 @@ class BackgroundLifeScheduler:
             broadcast_wakeup=False,
             warn_on_missing=True,
             on_arrived_factory=on_arrived_factory,
+            reference_utc=local_dt.astimezone(timezone.utc),
         )
         advanced_slots = sync_res["advanced_slots"]
         moved_events = sync_res["moved_characters"]

@@ -39,6 +39,8 @@ import {
   isSlotFutureOrCurrent,
   isSlotNow,
   isSlotPast,
+  resolveSlotSleepBadge,
+  type SlotSleepBadgeKind,
   type TimePeriodKey,
 } from './scheduleHelpers';
 
@@ -232,6 +234,7 @@ interface SlotRowContentProps {
   canInvite: boolean;
   isRevised: boolean;
   isSleep: boolean;
+  sleepBadge: SlotSleepBadgeKind;
   characterId: string;
   characterName: string;
   characterRoomId?: string | null;
@@ -257,6 +260,7 @@ function SlotRowContent({
   canInvite,
   isRevised,
   isSleep,
+  sleepBadge,
   characterId,
   characterName,
   characterRoomId,
@@ -286,6 +290,9 @@ function SlotRowContent({
   const revisedBadgeTestId = isSubSlot
     ? `schedule-subslot-revised-badge-${coord}`
     : `schedule-revised-badge-${slot.hour}`;
+  const sleepBadgeTestId = isSubSlot
+    ? `schedule-subslot-sleep-badge-${coord}`
+    : `schedule-sleep-badge-${slot.hour}`;
 
   return (
     <div className="min-w-0 flex-1">
@@ -351,10 +358,30 @@ function SlotRowContent({
               </span>
             )}
 
-            {isSleep && !isNow && (
-              <span className="inline-flex items-center gap-0.5 text-[11px] text-[#607494]">
-                <Moon className="w-3 h-3 shrink-0" aria-hidden="true" />
-                <span>睡眠</span>
+            {sleepBadge === 'asleep' && (
+              <span
+                data-testid={sleepBadgeTestId}
+                data-sleep-badge="asleep"
+                title="当前时段正在熟睡"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E9EFF7] border border-[#C8D7EA] text-[#354E6E] text-[10px] font-semibold shrink-0"
+              >
+                <Moon className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                <span>熟睡</span>
+              </span>
+            )}
+
+            {sleepBadge === 'drowsy' && (
+              <span
+                data-testid={sleepBadgeTestId}
+                data-sleep-badge="drowsy"
+                title="有些犯困或准备休息，发消息仍可正常聊天"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F4EFF7] border border-[#DFD4E7] text-[#68537A] text-[10px] font-medium shrink-0"
+              >
+                <span
+                  aria-hidden="true"
+                  className="w-1.5 h-1.5 rounded-full bg-[#927AA6] shrink-0"
+                />
+                <span>准备睡 / 犯困</span>
               </span>
             )}
 
@@ -751,8 +778,9 @@ export function ScheduleTimelineView({
                     const slot = group.slots[0];
                     const isNow = isSlotNow(slot, nowMinutes, isToday);
                     const isPast = isSlotPast(slot, nowMinutes, isToday);
-                    const mood = classifySlotMood(slot.activity, slot.place_id);
-                    const isSleep = mood === 'sleep';
+                    const mood = classifySlotMood(slot.activity, slot.place_id, slot.sleep_state);
+                    const sleepBadge = resolveSlotSleepBadge(slot);
+                    const isSleep = sleepBadge === 'asleep';
                     const hasUserDate = slot.companion_with.includes('user');
                     const canInvite = isSlotFutureOrCurrent(
                       slot,
@@ -779,6 +807,9 @@ export function ScheduleTimelineView({
                     } else if (isSleep) {
                       cardCls =
                         'bg-[#F4F6FB]/90 border-[#DDE4F0] hover:border-[#C8D4E6]';
+                    } else if (sleepBadge === 'drowsy') {
+                      cardCls =
+                        'bg-[#FCF9FE] border-[#E5DCEC] hover:border-[#D4C5DF]';
                     } else if (mood === 'outing') {
                       cardCls =
                         'bg-white border-[#E4DDD1] hover:border-[#C7D8CD]';
@@ -829,6 +860,7 @@ export function ScheduleTimelineView({
                             canInvite={canInvite}
                             isRevised={isRevised}
                             isSleep={isSleep}
+                            sleepBadge={sleepBadge}
                             characterId={characterId}
                             characterName={characterName}
                             characterRoomId={characterRoomId}
@@ -853,7 +885,7 @@ export function ScheduleTimelineView({
                     s.companion_with.includes('user'),
                   );
                   const allSleep = group.slots.every(
-                    (s) => classifySlotMood(s.activity, s.place_id) === 'sleep',
+                    (s) => resolveSlotSleepBadge(s) === 'asleep',
                   );
 
                   let containerCls = 'bg-[#FFFDFA] border-[#E8E0D5]';
@@ -912,8 +944,13 @@ export function ScheduleTimelineView({
                         {group.slots.map((slot) => {
                           const isNow = isSlotNow(slot, nowMinutes, isToday);
                           const isPast = isSlotPast(slot, nowMinutes, isToday);
-                          const mood = classifySlotMood(slot.activity, slot.place_id);
-                          const isSleep = mood === 'sleep';
+                          const mood = classifySlotMood(
+                            slot.activity,
+                            slot.place_id,
+                            slot.sleep_state,
+                          );
+                          const sleepBadge = resolveSlotSleepBadge(slot);
+                          const isSleep = sleepBadge === 'asleep';
                           const hasUserDate = slot.companion_with.includes('user');
                           const canInvite = isSlotFutureOrCurrent(
                             slot,
@@ -952,7 +989,11 @@ export function ScheduleTimelineView({
                                       ? 'bg-[#D9912E] border-[#FFFBF6]'
                                       : isSleep
                                         ? 'bg-[#9CB0CD] border-[#F4F6FB]'
-                                        : 'bg-[#D6C7B5] border-[#FFFDFA]'
+                                        : sleepBadge === 'drowsy'
+                                          ? 'bg-[#B09BC2] border-[#FCF9FE]'
+                                          : mood === 'outing'
+                                            ? 'bg-[#6C987C] border-[#FFFDFA]'
+                                            : 'bg-[#D6C7B5] border-[#FFFDFA]'
                                 }`}
                               />
 
@@ -972,6 +1013,7 @@ export function ScheduleTimelineView({
                                   canInvite={canInvite}
                                   isRevised={isSubSlotRevised}
                                   isSleep={isSleep}
+                                  sleepBadge={sleepBadge}
                                   characterId={characterId}
                                   characterName={characterName}
                                   characterRoomId={characterRoomId}

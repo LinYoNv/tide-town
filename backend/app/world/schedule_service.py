@@ -319,6 +319,8 @@ _MOTIF_STOPWORDS = frozenset(
 )
 
 _VALID_SLEEP_STATES = frozenset({"asleep", "drowsy", "awake"})
+MANUAL_WAKE_HOLD_CONFIG_KEY = "in_person_manual_wake_timestamps"
+DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES: int = 20
 
 # Non-sleep compounds containing '睡'/'眠'/'休'/'困' that must never trigger sleep/drowsy.
 _SLEEP_FALSE_POSITIVE_RE = re.compile(
@@ -398,7 +400,7 @@ _AWAKE_ACTIVITY_KEYWORDS: tuple[str, ...] = (
     "喝茶", "喝咖啡", "喝热饮", "喝奶茶", "喝可可", "下午茶",
     # Exercise, outings, socializing, chores
     "散步", "慢跑", "跑步", "晨跑", "夜跑", "运动", "健身", "瑜伽", "骑行",
-    "出门", "逛街", "购物", "买菜", "采风", "聊天", "闲聊",
+    "出门", "逛街", "购物", "买菜", "采风", "聊天", "闲聊", "聊会儿", "聊会", "陪聊",
     "打扫", "大扫除", "做家务", "洗衣服", "晾衣服", "做手工", "插花", "园艺",
     "整理房间", "整理桌面", "收拾房间", "收拾东西", "整理小物", "整理随身", "规划今日",
 )
@@ -426,14 +428,30 @@ _DROWSY_KEYWORDS: tuple[str, ...] = (
     "犯困", "困倦", "发困", "好困", "很困", "有点困", "略困", "困了", "困得",
     "倦意", "睡意", "打哈欠", "哈欠", "眼皮打架", "昏昏欲睡", "睡眼惺忪",
     "迷迷糊糊", "半梦半醒", "赖床", "赖在床上", "赖在被窝",
+    "钻进被窝", "窝在被窝", "盖好被子", "暖被窝",
     "熄灯准备", "关灯准备",
 )
 
-# Late-night (hour <= 7 or hour >= 22) soft rest fallback -> 'asleep' only when
-# no awake, drowsy, or explicit insomnia/anti-sleep signal is present.
+# Intimate / companion awake interaction cues: NEVER override an explicit active-sleep term
+# (e.g. "依偎着一起入睡" still classifies as 'asleep'), but when no explicit sleep term is present,
+# they block late-night soft fallbacks so cozy cuddling/companionship never locks the character asleep.
+_COMPANION_INTERACTION_KEYWORDS: tuple[str, ...] = (
+    "依偎", "贴贴", "撒娇", "抱抱", "搂抱", "腻歪",
+    "赖在怀里", "窝在怀里", "取暖", "哄着",
+    "说悄悄话", "陪对方", "陪用户", "陪你",
+)
+
+# Late-night (hour <= 7 or hour >= 22) unambiguous lights-out bedtime fallback -> 'asleep'
+# only when no awake, drowsy, companion interaction, or explicit insomnia/anti-sleep signal is present.
 _ASLEEP_NIGHT_FALLBACK_KEYWORDS: tuple[str, ...] = (
-    "休息", "歇息", "安歇", "歇下", "熄灯", "关灯躺下", "卧床",
-    "钻进被窝", "窝在被窝", "盖好被子", "好梦", "睡",
+    "熄灯安睡", "熄灯入睡", "熄灯睡觉", "熄灯躺下", "熄灯就寝",
+    "关灯安睡", "关灯入睡", "关灯睡觉", "关灯躺下", "关灯就寝",
+    "安歇", "歇下",
+)
+
+# Late-night (hour <= 7 or hour >= 22) soft rest cues -> 'drowsy' (never hard-lock 'asleep').
+_DROWSY_NIGHT_REST_KEYWORDS: tuple[str, ...] = (
+    "休息", "歇息", "卧床", "熄灯",
 )
 
 
@@ -627,6 +645,10 @@ def serialize_slot_row(
         raw_comp = _row_get(row, "companion_with", [])
     companions = [str(x) for x in _parse_json_list(raw_comp)]
 
+    activity_val = str(_row_get(row, "activity", ""))
+    detail_val = str(_row_get(row, "detail_note", "") or "")
+    slot_sleep_state = infer_sleep_state(h, activity_val, detail_val)
+
     data: dict[str, Any] = {
         "id": int(_row_get(row, "id", 0)),
         "character_id": str(_row_get(row, "character_id", "")),
@@ -640,8 +662,10 @@ def serialize_slot_row(
         "room_name": str(_row_get(row, "room_name", "") or ""),
         "place_id": str(_row_get(row, "place_id", "") or ""),
         "place_name": str(_row_get(row, "place_name", "") or ""),
-        "activity": str(_row_get(row, "activity", "")),
-        "detail_note": str(_row_get(row, "detail_note", "") or ""),
+        "activity": activity_val,
+        "detail_note": detail_val,
+        "sleep_state": slot_sleep_state,
+        "is_sleep": slot_sleep_state == "asleep",
         "companion_with": companions,
         "status": str(_row_get(row, "status", "planned")),
         "execution_receipt": _row_get(row, "execution_receipt", None),
@@ -700,6 +724,9 @@ async def sync_character_state_from_slot(
     now_iso: str | None = None,
     activity_basis: str | None = None,
     defer_room_move: bool = False,
+    preserve_awake_from_asleep: bool = False,
+    target_preserved_sleep: str = "drowsy",
+    preserve_reason: str | None = None,
 ) -> dict[str, Any]:
     """Atomically sync character_states (room_id, activity_text, sleep_state, activity_basis, updated_at) from a slot.
 
@@ -712,6 +739,11 @@ async def sync_character_state_from_slot(
     keeps ``character_states.room_id`` at ``old_room_id`` (avoiding premature teleportation) while
     immediately syncing ``sleep_state`` and ``updated_at``, and marks ``deferred_walk=True`` so callers
     can launch a smooth walking transit via ``CharacterTransitService.start_walk``.
+
+    When ``preserve_awake_from_asleep=True`` and the slot infers ``'asleep'`` while the character
+    is currently ``'awake'`` or ``'drowsy'``, softens the transition to ``'drowsy'`` (or preserves
+    ``'awake'`` when ``old_sleep_state == 'awake'`` and ``target_preserved_sleep == 'awake'``) so
+    active in-person chats or explicit user wake-ups are never abruptly locked asleep.
     """
     hour = int(_row_get(slot, "hour", 0))
     raw_room_id = _row_get(slot, "room_id", None)
@@ -737,6 +769,31 @@ async def sync_character_state_from_slot(
     old_activity = str(state_row["activity_text"] or "") if state_row is not None else ""
     old_sleep_state = str(state_row["sleep_state"] or "awake") if state_row is not None else "awake"
     old_basis = str(state_row["activity_basis"] or "planned") if state_row is not None else "planned"
+
+    sleep_preserved = False
+    if (
+        preserve_awake_from_asleep
+        and new_sleep_state == "asleep"
+        and state_row is not None
+        and old_sleep_state in ("awake", "drowsy")
+    ):
+        desired_preserved = str(target_preserved_sleep or "drowsy").strip().lower()
+        if old_sleep_state == "awake" and desired_preserved == "awake":
+            new_sleep_state = "awake"
+        else:
+            new_sleep_state = "drowsy"
+        sleep_preserved = True
+        logger.info(
+            "Preserved sleep_state=%s instead of slot 'asleep' during state sync: "
+            "character_id=%s old_sleep_state=%s target=%s reason=%s hour=%d activity=%r",
+            new_sleep_state,
+            character_id,
+            old_sleep_state,
+            desired_preserved,
+            preserve_reason or "preserve_awake_from_asleep",
+            hour,
+            new_activity,
+        )
 
     room_changed = old_room_id != new_room_id
     sleep_changed = old_sleep_state != new_sleep_state
@@ -792,6 +849,7 @@ async def sync_character_state_from_slot(
         "sleep_changed": sleep_changed,
         "old_sleep_state": old_sleep_state,
         "new_sleep_state": new_sleep_state,
+        "sleep_preserved": sleep_preserved,
         "woke_up": old_sleep_state == "asleep" and new_sleep_state in ("drowsy", "awake"),
         "activity_changed": activity_changed,
         "old_activity_text": old_activity,
@@ -893,12 +951,22 @@ def _classify_sleep_text(raw_text: str, *, is_night_hour: bool) -> tuple[str | N
     if has_groggy_unwoken or has_pre_sleep or any(kw in sleep_scan for kw in _DROWSY_KEYWORDS):
         return "drowsy", "drowsy"
 
+    if any(kw in awake_scan for kw in _COMPANION_INTERACTION_KEYWORDS):
+        return "awake", "companion"
+
     if (
         is_night_hour
         and not has_explicit_not_asleep
         and any(kw in asleep_scan for kw in _ASLEEP_NIGHT_FALLBACK_KEYWORDS)
     ):
         return "asleep", "night_fallback"
+
+    if (
+        is_night_hour
+        and not has_explicit_not_asleep
+        and any(kw in sleep_scan for kw in _DROWSY_NIGHT_REST_KEYWORDS)
+    ):
+        return "drowsy", "night_rest"
 
     return None, "neutral"
 
@@ -2795,6 +2863,11 @@ class ScheduleService:
         room_meta = (valid_rooms or {}).get(str(rid or "")) or {}
         room_name = str(slot.get("room_name") or room_meta.get("room_name") or "")
         place_name = str(slot.get("place_name") or room_meta.get("place_name") or "")
+        act_val = str(slot.get("activity") or "")
+        note_val = str(slot.get("detail_note") or "")
+        slot_sleep_state = str(slot.get("sleep_state") or "").strip().lower()
+        if slot_sleep_state not in _VALID_SLEEP_STATES:
+            slot_sleep_state = infer_sleep_state(h, act_val, note_val)
         return {
             "slot_id": int(slot["id"]) if slot.get("id") is not None else None,
             "hour": h,
@@ -2804,7 +2877,9 @@ class ScheduleService:
             "room_id": rid,
             "room_name": room_name,
             "place_name": place_name,
-            "activity": str(slot.get("activity") or ""),
+            "activity": act_val,
+            "sleep_state": slot_sleep_state,
+            "is_sleep": slot_sleep_state == "asleep",
         }
 
     @staticmethod

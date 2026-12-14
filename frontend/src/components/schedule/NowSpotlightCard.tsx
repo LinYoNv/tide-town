@@ -32,6 +32,8 @@ import {
   isSlotNow,
   isSlotPast,
   pickCurrentAndNextSlot,
+  resolveSlotSleepBadge,
+  type SlotSleepBadgeKind,
   type TimePeriodKey,
 } from './scheduleHelpers';
 
@@ -140,7 +142,7 @@ export function NowSpotlightCard({
     for (const s of slots) {
       if (s.companion_with.includes('user')) userDates += 1;
       if (s.locked_by_user) locked += 1;
-      if (!firstActiveSlot && classifySlotMood(s.activity, s.place_id) !== 'sleep') {
+      if (!firstActiveSlot && classifySlotMood(s.activity, s.place_id, s.sleep_state) !== 'sleep') {
         firstActiveSlot = s;
       }
     }
@@ -187,10 +189,14 @@ export function NowSpotlightCard({
   }, [slots.length, slotsByHour, isToday, currentHour]);
 
   const isWalking = isToday && Boolean(character.transit);
-  const isDrowsy = isToday && character.sleep_state === 'drowsy';
-  const currentSlotMood = currentSlot
-    ? classifySlotMood(currentSlot.activity, currentSlot.place_id)
-    : null;
+  const currentSleepBadge: SlotSleepBadgeKind = useMemo(() => {
+    if (!isToday) return null;
+    if (currentSlot) return resolveSlotSleepBadge(currentSlot);
+    if (character.sleep_state === 'asleep' || character.sleep_state === 'drowsy') {
+      return character.sleep_state;
+    }
+    return null;
+  }, [isToday, currentSlot, character.sleep_state]);
   const currentSlotHasUserDate = Boolean(
     currentSlot && currentSlot.companion_with.includes('user'),
   );
@@ -324,12 +330,6 @@ export function NowSpotlightCard({
                 {character.name}
               </h2>
               {statusBadge}
-              {isDrowsy && (
-                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[#EEF2F8] border border-[#D4DFEE] text-[#4E6482] text-[10px] font-medium">
-                  <Moon className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                  <span>略显困倦</span>
-                </span>
-              )}
             </div>
             {character.mood_whisper?.trim() && (
               <p className="text-[11px] text-[#7D6E62] truncate">
@@ -393,10 +393,30 @@ export function NowSpotlightCard({
                 </span>
               )}
 
-              {currentSlotMood === 'sleep' && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#ECF0F8] border border-[#D4DFEE] text-[#4E6482] text-[10px] font-semibold">
+              {currentSleepBadge === 'asleep' && (
+                <span
+                  data-testid="spotlight-sleep-badge"
+                  data-sleep-badge="asleep"
+                  title="此刻正在熟睡"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E9EFF7] border border-[#C8D7EA] text-[#354E6E] text-[10px] font-semibold shrink-0"
+                >
                   <Moon className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                  <span>休息中</span>
+                  <span>熟睡</span>
+                </span>
+              )}
+
+              {currentSleepBadge === 'drowsy' && (
+                <span
+                  data-testid="spotlight-sleep-badge"
+                  data-sleep-badge="drowsy"
+                  title="有些犯困或准备休息，发消息仍可正常聊天"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F4EFF7] border border-[#DFD4E7] text-[#68537A] text-[10px] font-medium shrink-0"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="w-1.5 h-1.5 rounded-full bg-[#927AA6] shrink-0"
+                  />
+                  <span>准备睡 / 犯困</span>
                 </span>
               )}
             </div>
@@ -715,8 +735,13 @@ export function NowSpotlightCard({
                 s.companion_with.includes('user'),
               );
               const primaryMood = hasSlots
-                ? classifySlotMood(hourSlots[0].activity, hourSlots[0].place_id)
+                ? classifySlotMood(
+                    hourSlots[0].activity,
+                    hourSlots[0].place_id,
+                    hourSlots[0].sleep_state,
+                  )
                 : null;
+              const primarySleepBadge = hasSlots ? resolveSlotSleepBadge(hourSlots[0]) : null;
               const primaryActivity = hourSlots[0]?.activity ?? '';
 
               let cellTone = 'bg-[#F5F0E8] border-[#E8E0D5] text-[#9A8E83]';
@@ -726,9 +751,12 @@ export function NowSpotlightCard({
               } else if (hasUserDate) {
                 cellTone =
                   'bg-[#FEF1D6] hover:bg-[#FDE4B4] border-[#E4B865] text-[#8E5612] font-semibold';
-              } else if (primaryMood === 'sleep') {
+              } else if (primarySleepBadge === 'asleep') {
                 cellTone =
-                  'bg-[#EEF2F8] hover:bg-[#E1E8F3] border-[#D5DFEE] text-[#5B6E8C]';
+                  'bg-[#E9EFF7] hover:bg-[#DCE6F3] border-[#C8D7EA] text-[#354E6E]';
+              } else if (primarySleepBadge === 'drowsy') {
+                cellTone =
+                  'bg-[#F4EFF7] hover:bg-[#EAE1F1] border-[#DFD4E7] text-[#68537A]';
               } else if (primaryMood === 'outing') {
                 cellTone =
                   'bg-[#EDF5EF] hover:bg-[#DCECE1] border-[#CBE0D1] text-[#355A44]';
@@ -739,6 +767,8 @@ export function NowSpotlightCard({
 
               const ariaDescParts = [formatHourMinute(hour, 0)];
               if (primaryActivity) ariaDescParts.push(primaryActivity);
+              if (primarySleepBadge === 'asleep') ariaDescParts.push('熟睡');
+              else if (primarySleepBadge === 'drowsy') ariaDescParts.push('准备睡 / 犯困');
               if (isHourNow) ariaDescParts.push('此刻');
               if (hasUserDate) ariaDescParts.push(`和${userBadgeName}约好了`);
 
@@ -788,9 +818,16 @@ export function NowSpotlightCard({
             <span className="inline-flex items-center gap-1">
               <span
                 aria-hidden="true"
-                className="w-2 h-2 rounded-xs bg-[#EEF2F8] border border-[#D5DFEE]"
+                className="w-2 h-2 rounded-xs bg-[#F4EFF7] border border-[#DFD4E7]"
               />
-              <span>睡眠</span>
+              <span>犯困</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span
+                aria-hidden="true"
+                className="w-2 h-2 rounded-xs bg-[#E9EFF7] border border-[#C8D7EA]"
+              />
+              <span>熟睡</span>
             </span>
           </div>
         </div>

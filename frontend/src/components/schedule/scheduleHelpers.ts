@@ -1,6 +1,10 @@
+import type { ScheduleSlot, SleepState } from '../../lib/types';
+
 export type TimePeriodKey = 'dawn' | 'morning' | 'afternoon' | 'evening' | 'night';
 
 export type SlotMoodKind = 'sleep' | 'outing' | 'home';
+
+export type SlotSleepBadgeKind = 'asleep' | 'drowsy' | null;
 
 export interface PeriodMeta {
   key: TimePeriodKey;
@@ -42,7 +46,33 @@ const PERIOD_ORDER: readonly TimePeriodKey[] = [
 ];
 
 const SLEEP_ACTIVITY_RE =
-  /(睡觉|睡眠|午睡|补眠|安睡|入睡|熟睡|小睡|补觉|睡午觉|酣睡|沉睡|浅眠|就寝)|\b(sleep|sleeping|asleep|nap|napping)\b/i;
+  /(睡觉|睡眠|午睡|补眠|安睡|入睡|熟睡|小睡|补觉|睡午觉|酣睡|沉睡|浅眠|就寝|睡着)|\b(sleep|sleeping|asleep|nap|napping)\b/i;
+
+const NOT_ASLEEP_ACTIVITY_RE =
+  /(?:准备|打算|正要|快要|将要|即将)[^，。；、,.;]{0,6}(?:睡觉|睡眠|入睡|就寝|午睡|小睡|补觉|补眠|睡)|睡前|还没睡|没睡着|睡不着|失眠|睡醒|刚醒|醒来|起床|\b(?:before\s+sleep|ready\s+(?:for|to)\s+sleep|about\s+to\s+sleep|preparing\s+(?:for|to)\s+sleep|can'?t\s+sleep|wake\s*up|woke\s*up|waking\s*up)\b/i;
+
+const DROWSY_ACTIVITY_RE =
+  /(?:准备|打算|正要|快要|将要|即将)[^，。；、,.;]{0,6}(?:睡觉|睡眠|入睡|就寝|午睡|小睡|补觉|补眠|睡)|睡前|犯困|微困|略困|有点困|好困|很困|困倦|困意|睡意|困了|发困|打哈欠|想睡|\b(?:drowsy|sleepy|yawning|bedtime|wind(?:ing)?\s+down|ready\s+(?:for|to)\s+sleep|before\s+sleep)\b/i;
+
+function normalizeKnownSleepState(val?: string | null): SleepState | null {
+  if (typeof val !== 'string') return null;
+  const normalized = val.trim().toLowerCase();
+  if (normalized === 'asleep' || normalized === 'drowsy' || normalized === 'awake') {
+    return normalized;
+  }
+  return null;
+}
+
+function isFallbackSleepActivity(text: string): boolean {
+  if (!text) return false;
+  if (NOT_ASLEEP_ACTIVITY_RE.test(text)) return false;
+  return SLEEP_ACTIVITY_RE.test(text);
+}
+
+function isFallbackDrowsyActivity(text: string): boolean {
+  if (!text) return false;
+  return DROWSY_ACTIVITY_RE.test(text);
+}
 
 function parseIsoDateParts(dateStr: string): { year: number; month: number; day: number } | null {
   const match = ISO_DATE_RE.exec(dateStr);
@@ -195,18 +225,62 @@ export function isRoomScheduleExcluded(room?: {
   return room.auto_schedule_excluded === true || room.room_role === 'private_excluded';
 }
 
-/** Classify a schedule slot into visual mood category (`sleep` / `outing` / `home`). */
+/**
+ * Resolve the authoritative sleep badge (`'asleep'` / `'drowsy'` / `null`) for a schedule slot.
+ * Prefers backend `sleep_state`, then `is_sleep`, and only falls back to safe activity matching
+ * when both backend fields are absent.
+ */
+export function resolveSlotSleepBadge(
+  slot: Pick<ScheduleSlot, 'activity' | 'sleep_state' | 'is_sleep'>,
+): SlotSleepBadgeKind {
+  const authoritative = normalizeKnownSleepState(slot.sleep_state);
+  if (authoritative === 'asleep') return 'asleep';
+  if (authoritative === 'drowsy') return 'drowsy';
+  if (authoritative === 'awake') return null;
+
+  if (slot.is_sleep === true) return 'asleep';
+
+  const text = (slot.activity ?? '').trim();
+  if (!text) return null;
+  if (slot.is_sleep !== false && isFallbackSleepActivity(text)) {
+    return 'asleep';
+  }
+  if (isFallbackDrowsyActivity(text)) {
+    return 'drowsy';
+  }
+  return null;
+}
+
+/**
+ * Classify a schedule slot into visual mood category (`sleep` / `outing` / `home`).
+ * When authoritative `sleepState` (`'awake' | 'drowsy' | 'asleep'`) is provided, it is the single
+ * source of truth; legacy callers passing a non-sleep-state `homePlaceId` as the 3rd arg remain supported.
+ */
 export function classifySlotMood(
   activityText?: string | null,
   placeId?: string | null,
+  sleepState?: SleepState | string | null,
   homePlaceId?: string | null,
 ): SlotMoodKind {
-  const text = (activityText ?? '').trim();
-  if (text && SLEEP_ACTIVITY_RE.test(text)) {
+  const authoritativeSleep = normalizeKnownSleepState(sleepState);
+  const resolvedHomePlaceId =
+    homePlaceId !== undefined
+      ? homePlaceId
+      : authoritativeSleep !== null
+        ? undefined
+        : sleepState;
+
+  if (authoritativeSleep === 'asleep') {
     return 'sleep';
   }
+  if (authoritativeSleep === null) {
+    const text = (activityText ?? '').trim();
+    if (text && isFallbackSleepActivity(text)) {
+      return 'sleep';
+    }
+  }
   const normalizedPlace = (placeId ?? '').trim().toLowerCase();
-  const normalizedHome = (homePlaceId ?? '').trim().toLowerCase() || 'home';
+  const normalizedHome = (resolvedHomePlaceId ?? '').trim().toLowerCase() || 'home';
   if (normalizedPlace && normalizedPlace !== normalizedHome) {
     return 'outing';
   }

@@ -841,6 +841,8 @@ export interface ScheduleSlot {
   detail_note: string;
   companion_with: string[];
   status: ScheduleSlotStatus | string;
+  sleep_state?: SleepState;
+  is_sleep?: boolean;
   execution_receipt?: string | null;
   source: ScheduleSlotSource | string;
   locked_by_user: boolean;
@@ -1224,6 +1226,21 @@ export interface StopChatGenerationResponse {
   room_key?: string;
   stopped_count?: number;
   [key: string]: unknown;
+}
+
+export interface WakeInPersonRoomPayload {
+  room_id: string;
+  room_key?: string;
+  character_ids?: string[];
+  message_id?: number | null;
+}
+
+export interface WakeInPersonRoomResponse {
+  ok: boolean;
+  woken_character_ids: string[];
+  replied: boolean;
+  run_id?: string | null;
+  message_id?: number | null;
 }
 
 // --- Wardrobe & Daily Outfit Types ---

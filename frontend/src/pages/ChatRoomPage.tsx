@@ -74,6 +74,7 @@ import {
   normalizeChatAttachment,
   normalizeCurrentOutfit,
   normalizeMessageReplyTo,
+  wakeInPersonRoom,
   type SseEvent,
 } from '../lib/api';
 import {
@@ -185,11 +186,13 @@ interface AsleepNoticeItem {
   characterId?: string;
   charName: string;
   customText: string | null;
+  messageId?: number;
 }
 
 function normalizeAsleepNoticeItem(
   data: Record<string, unknown>,
   charMap: Map<string, Character>,
+  fallbackMessageId?: number | null,
 ): AsleepNoticeItem {
   const cid = readTrimmedString(data.character_id);
   const charName =
@@ -209,11 +212,20 @@ function normalizeAsleepNoticeItem(
         ? `${charName}${rawText.slice(1)}`
         : rawText;
   }
+  const parsedMessageId = parsePositiveInt(data.message_id);
+  const resolvedMessageId =
+    parsedMessageId ??
+    (typeof fallbackMessageId === 'number' &&
+    Number.isInteger(fallbackMessageId) &&
+    fallbackMessageId > 0
+      ? fallbackMessageId
+      : undefined);
   return {
     key: cid || charName || rawText || 'asleep',
     characterId: cid,
     charName,
     customText,
+    messageId: resolvedMessageId,
   };
 }
 
@@ -1671,6 +1683,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [submittingSend, setSubmittingSend] = useState(false);
   const [airStatus, setAirStatus] = useState<string | null>(null);
   const [asleepNotices, setAsleepNotices] = useState<AsleepNoticeItem[]>([]);
+  const [wakingInPerson, setWakingInPerson] = useState(false);
+  const [wakeError, setWakeError] = useState<string | null>(null);
   const asleepNoticeLines = useMemo(
     () => formatAsleepNoticeLines(asleepNotices, isGroup),
     [asleepNotices, isGroup],
@@ -1772,6 +1786,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   modeRef.current = mode;
   const activeRoomKeyRef = useRef(roomKey);
   activeRoomKeyRef.current = roomKey;
+  const wakingInPersonRef = useRef(false);
+  const completedWsRunIdsRef = useRef<Set<string>>(new Set());
   const tvTimeReportRef = useRef<(() => TvTimeReportSnapshot) | null>(null);
   const tvSessionRef = useRef<TvRoomSession | null>(tvSession);
   tvSessionRef.current = tvSession;
@@ -2922,6 +2938,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           break;
         }
         case 'chat.done': {
+          if (evtRunId) {
+            if (completedWsRunIdsRef.current.size >= 32) {
+              completedWsRunIdsRef.current.clear();
+            }
+            completedWsRunIdsRef.current.add(evtRunId);
+          }
           if (evtRunId && activeWsRunIdRef.current && evtRunId !== activeWsRunIdRef.current) {
             return;
           }
@@ -3130,6 +3152,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     setStreamError(null);
     setUploadError(null);
     setAsleepNotices([]);
+    wakingInPersonRef.current = false;
+    setWakingInPerson(false);
+    setWakeError(null);
+    completedWsRunIdsRef.current.clear();
     setCuratedBadges([]);
     clearScheduleBannerTimers();
     scheduleBannerHoverRef.current = false;
@@ -5526,7 +5552,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           break;
         }
         case 'defer_asleep': {
-          const item = normalizeAsleepNoticeItem(d, charMapRef.current);
+          const item = normalizeAsleepNoticeItem(d, charMapRef.current, savedUserMsgId);
+          setWakeError(null);
           setAsleepNotices((prev) => {
             const idx = prev.findIndex((existing) => existing.key === item.key);
             if (idx >= 0) {
@@ -5583,6 +5610,126 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     busyMsgId === null &&
     (isGroup ||
       (mode === 'in_person' && (presentChars.length >= 2 || visibleCharIds.length >= 2)));
+
+  const handleWakeInPerson = useCallback(async () => {
+    if (modeRef.current !== 'in_person') return;
+    if (wakingInPersonRef.current) return;
+    const targetRoomId = roomIdRef.current?.trim();
+    const targetRoomKey = activeRoomKeyRef.current;
+    if (!targetRoomId) {
+      const msg = '当前房间信息缺失，暂时无法叫醒她';
+      setWakeError(msg);
+      pushToast({ type: 'error', message: msg });
+      return;
+    }
+
+    const noticeCharIds = Array.from(
+      new Set(
+        asleepNotices
+          .map((item) => item.characterId?.trim())
+          .filter((id): id is string => Boolean(id)),
+      ),
+    );
+    const fallbackAsleepIds = presentChars
+      .filter((c) => c.sleep_state === 'asleep')
+      .map((c) => c.id);
+    const asleepCharIds = noticeCharIds.length > 0 ? noticeCharIds : fallbackAsleepIds;
+
+    let latestDeferredMsgId: number | null = null;
+    for (const item of asleepNotices) {
+      if (
+        typeof item.messageId === 'number' &&
+        Number.isInteger(item.messageId) &&
+        item.messageId > 0 &&
+        (latestDeferredMsgId === null || item.messageId > latestDeferredMsgId)
+      ) {
+        latestDeferredMsgId = item.messageId;
+      }
+    }
+
+    wakingInPersonRef.current = true;
+    stoppingRef.current = false;
+    setWakingInPerson(true);
+    setWakeError(null);
+
+    try {
+      const res = await wakeInPersonRoom({
+        room_id: targetRoomId,
+        room_key: targetRoomKey,
+        character_ids: asleepCharIds.length > 0 ? asleepCharIds : undefined,
+        message_id: latestDeferredMsgId,
+      });
+
+      if (!res.ok) {
+        const msg = '叫醒操作未生效，请稍后重试';
+        if (activeRoomKeyRef.current === targetRoomKey) {
+          setWakeError(msg);
+        }
+        pushToast({ type: 'error', message: msg });
+        return;
+      }
+
+      const wokenIds =
+        res.woken_character_ids.length > 0 ? res.woken_character_ids : asleepCharIds;
+      if (wokenIds.length > 0) {
+        const wokenSet = new Set(wokenIds);
+        useAppStore.setState((prev) => {
+          let changed = false;
+          const nextCharacters = prev.characters.map((ch) => {
+            if (wokenSet.has(ch.id) && ch.sleep_state !== 'awake') {
+              changed = true;
+              return { ...ch, sleep_state: 'awake' as const };
+            }
+            return ch;
+          });
+          return changed ? { characters: nextCharacters } : prev;
+        });
+      }
+
+      if (activeRoomKeyRef.current !== targetRoomKey) {
+        return;
+      }
+
+      setAsleepNotices([]);
+      setWakeError(null);
+
+      const alreadyCompletedRun = Boolean(
+        res.run_id && completedWsRunIdsRef.current.has(res.run_id),
+      );
+      if (res.replied && !alreadyCompletedRun && !streamDraftsRef.current.hasActiveDrafts()) {
+        if (res.run_id) {
+          activeWsRunIdRef.current = res.run_id;
+        }
+        setSending(true);
+        const wokenNames = wokenIds
+          .map((id) => charMapRef.current.get(id)?.name)
+          .filter((name): name is string => Boolean(name));
+        setAirStatus(
+          wokenNames.length > 0
+            ? `${wokenNames.join('、')} 刚醒来，正在回应…`
+            : '刚醒来，正在回应…',
+        );
+      }
+
+      void refreshWorld();
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : '叫醒失败，请稍后重试';
+      if (activeRoomKeyRef.current === targetRoomKey) {
+        setWakeError(msg);
+      }
+      pushApiError(err, '叫醒失败，请稍后重试');
+    } finally {
+      wakingInPersonRef.current = false;
+      if (activeRoomKeyRef.current === targetRoomKey) {
+        setWakingInPerson(false);
+      }
+    }
+  }, [asleepNotices, presentChars, pushApiError, pushToast, refreshWorld]);
 
   const handleStopGeneration = useCallback(async () => {
     const targetRoomKey = activeRoomKeyRef.current;
@@ -5657,6 +5804,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       setStreamError(null);
       setUploadError(null);
       setAsleepNotices([]);
+      setWakeError(null);
       setAirStatus(null);
       setSending(true);
 
@@ -7434,24 +7582,61 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             <div
               data-testid="chat-asleep-notice"
               role="status"
-              className="flex items-center justify-between gap-2.5 px-4 py-2.5 rounded-2xl bg-[#EEF2F7] border border-[#D4DFEC] text-xs text-[#3F536B]"
+              className="rounded-2xl bg-[#EEF2F7] border border-[#D4DFEC] px-3.5 sm:px-4 py-2.5 text-xs text-[#3F536B] space-y-2 min-w-0"
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <Moon className="w-4 h-4 text-[#6B84A6] shrink-0" aria-hidden="true" />
-                <div className="min-w-0 space-y-0.5 leading-relaxed">
-                  {asleepNoticeLines.map((line) => (
-                    <p key={line}>{line}</p>
-                  ))}
+              <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 min-w-0">
+                <div className="flex items-start sm:items-center gap-2 min-w-0 flex-1 basis-[200px]">
+                  <Moon className="w-4 h-4 text-[#6B84A6] shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
+                  <div className="min-w-0 space-y-0.5 leading-relaxed break-words">
+                    {asleepNoticeLines.map((line) => (
+                      <p key={line}>{line}</p>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-1.5 shrink-0 ml-auto">
+                  {mode === 'in_person' && (
+                    <button
+                      type="button"
+                      data-testid="chat-wake-in-person-btn"
+                      disabled={wakingInPerson}
+                      aria-busy={wakingInPerson || undefined}
+                      onClick={() => void handleWakeInPerson()}
+                      className={`min-h-8 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFFDFA] hover:bg-[#B85E40] border border-[#DFB6A3] hover:border-[#B85E40] text-[#A85337] hover:text-white text-xs font-semibold shadow-2xs motion-safe:transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${FOCUS_RING}`}
+                    >
+                      {wakingInPerson ? (
+                        <Loader2
+                          className="w-3.5 h-3.5 shrink-0 motion-safe:animate-spin"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Sun className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{wakingInPerson ? '叫醒中…' : '轻轻叫醒她'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAsleepNotices([]);
+                      setWakeError(null);
+                    }}
+                    aria-label="关闭睡眠提示"
+                    className={`min-w-7 min-h-7 inline-flex items-center justify-center p-1 rounded-md opacity-65 hover:opacity-100 shrink-0 cursor-pointer ${FOCUS_RING}`}
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setAsleepNotices([])}
-                aria-label="关闭睡眠提示"
-                className={`min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md opacity-60 hover:opacity-100 shrink-0 cursor-pointer ${FOCUS_RING}`}
-              >
-                <X className="w-3.5 h-3.5" aria-hidden="true" />
-              </button>
+              {wakeError && (
+                <div
+                  data-testid="chat-wake-error"
+                  role="alert"
+                  className="flex items-center gap-1.5 pt-1.5 border-t border-[#D4DFEC]/80 text-[11px] text-[#A83832] leading-snug break-words"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>{wakeError}</span>
+                </div>
+              )}
             </div>
           )}
 

@@ -9,6 +9,7 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Callable
 
 from app.chat.air_coordinator import (
@@ -44,6 +45,7 @@ from app.image_gen.chat_image import (
 from app.prompt.composer import ComposedPrompt, PromptComposer, format_voice_directive
 from app.world.map_service import get_active_world_id
 from app.world.rest_gate import DEFAULT_ASLEEP_NOTICE, is_emergency_message
+from app.world.schedule_service import MANUAL_WAKE_HOLD_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -99,12 +101,53 @@ _DEFAULT_MULTI_CHAR_REPLY_MODE = "serial"
 
 _IN_PERSON_ASLEEP_DEFAULT_NOTICE = "她正在熟睡，没有吵醒她"
 
+# Explicit "do not wake / don't disturb" guard: prevents waking when user explicitly intends not to disturb
+# (emergencies still override this guard because is_emergency_message runs first).
+_IN_PERSON_DO_NOT_WAKE_RE = re.compile(
+    r"(?:别|不要|不用|先别|别去|不|不想|不能|免得|怕|防止|千万别|可别)"
+    r"(?:吵醒|叫醒|弄醒|惊醒|闹醒|摇醒|拍醒|推醒|晃醒|喊醒|打扰)"
+    r"|轻手轻脚[^，。！？；\n]{0,12}(?:不|别|免得|怕)?(?:吵醒|打扰|惊动|盖好被子|拉好被角)"
+    r"|让(?:她|他|它|你)[^，。！？；\n]{0,4}(?:睡吧|继续睡|再睡|多睡|好好睡|安稳睡|熟睡)"
+)
+
 # 0ms in-person wake/emergency keyword detector (complements rest_gate.is_emergency_message).
-# Negative lookbehinds guard against phrases like "别叫醒她" / "还没起床" / "心疼".
+# Negative lookbehinds guard against phrases like "别叫醒她" / "还没起床" / "看起来" / "心疼".
 _IN_PERSON_WAKE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:醒醒|快醒醒|别睡了)"),
-    re.compile(r"(?<!没)(?<!不)(?<!别)起床"),
-    re.compile(r"(?<!别)(?<!不要)(?<!不用)(?<!先别)(?<!别去)(?:叫醒|摇醒|拍醒|推醒|晃醒|喊醒|弄醒)"),
+    # Natural calling / checking awake status
+    re.compile(r"(?:醒醒|快醒醒|喂喂|醒了没|醒了吗|醒没醒|睡了吗|睡着了吗|睡没睡|还在睡吗|真睡着了吗)"),
+    # Preventing from falling asleep directly
+    re.compile(
+        r"(?:别(?:直接|这么快|马上|立刻|就)?睡着(?!凉)"
+        r"|别(?:直接|这么快|马上|立刻|就)?睡(?:了|啊|嘛|呀|哦|吧)?(?!太晚|过头|冷|着凉|姿|衣)"
+        r"|不要睡(?:了|着|啊|嘛)?)"
+    ),
+    # Getting up ("起床" / natural "起来" without matching compound verbs like "看起来"/"盖起来")
+    re.compile(r"(?<!没)(?<!不)(?<!别)(?<!未)起床"),
+    re.compile(
+        r"(?:(?:^|[，,。！!？?；;\s(（【「])(?:快|赶紧|赶快|你)?起来(?!不)"
+        r"|(?:快|赶紧|赶快)起来"
+        r"|(?<!没)(?<!不)(?<!别)(?<!未)(?<!看)(?<!听)(?<!想)(?<!说)(?<!盖)(?<!拉)(?<!收)(?<!藏)(?<!放)(?<!叠)(?<!裹)(?<!卷)(?<!缩)(?<!蜷)起来(?:吧|啦|呀|嘛|哦|咯|啊|！|!))"
+    ),
+    # Explicit wake-up / physical touch cues
+    re.compile(
+        r"(?<!别)(?<!不要)(?<!不用)(?<!先别)(?<!别去)(?<!没)(?<!不)"
+        r"(?:叫醒|摇醒|拍醒|推醒|晃醒|喊醒|弄醒|蹭醒|亲醒|吻醒)"
+    ),
+    re.compile(
+        r"(?<!别)(?<!不要)(?<!不用)(?<!先别)(?<!别去)(?<!没)(?<!不)"
+        r"(?:捏(?:捏)?(?:你|她|他|你的|她的|他的|一下|一捏|了捏)?脸(?:蛋|颊)?"
+        r"|捏脸蛋"
+        r"|戳戳"
+        r"|戳(?:了戳|一戳)?(?:你|她|他)?(?:的)?(?:脸(?:蛋|颊)?|腰|胳膊|肩膀|鼻尖|鼻子|额头)"
+        r"|戳(?:你|她|他)"
+        r"|拍(?:醒|拍你|拍她|拍他|了拍你|了拍她)"
+        r"|推(?:醒|推你|推她|推他|了推你|了推她)"
+        r"|摇(?:醒|摇你|摇她|摇他|了摇你|了摇她)"
+        r"|晃(?:醒|晃你|晃她|晃他|了晃你|了晃她)"
+        r"|吻(?:你|她|他|了你|了她|上你|上她|住你|住她)"
+        r"|抱(?:起来|醒|你起来|她起来))"
+    ),
+    # Urgent / physical discomfort cues
     re.compile(r"(?:紧急|救命|出事|不舒服|(?<!心)疼|医院)"),
 )
 
@@ -116,7 +159,26 @@ def is_in_person_wake_message(text: str) -> bool:
         return False
     if is_emergency_message(raw):
         return True
+    if _IN_PERSON_DO_NOT_WAKE_RE.search(raw):
+        return False
     return any(pat.search(raw) for pat in _IN_PERSON_WAKE_PATTERNS)
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def _parse_str_list_json(raw: Any) -> list[str]:
@@ -2516,38 +2578,120 @@ class TurnOrchestrator:
                 exc,
             )
 
-    async def _wake_in_person_characters(self, char_ids: list[str]) -> None:
-        """Transition sleeping character(s) to awake on explicit in-person wake or emergency."""
+    async def _record_manual_wake_timestamps(
+        self,
+        char_ids: list[str],
+        *,
+        now_iso: str,
+    ) -> None:
+        """Persist recent in-person manual/keyword wake timestamps in system_config (anti-60s re-sleep)."""
         clean = _dedupe_str_ids(list(char_ids))
         if not clean:
             return
+        now_dt = _parse_iso_utc(now_iso) or datetime.now(timezone.utc)
+        cutoff_dt = now_dt - timedelta(hours=24)
+        try:
+            async with self.db.write_transaction() as conn:
+                async with conn.execute(
+                    "SELECT value_json FROM system_config WHERE key = ?",
+                    (MANUAL_WAKE_HOLD_CONFIG_KEY,),
+                ) as cur:
+                    row = await cur.fetchone()
+                current: dict[str, str] = {}
+                if row is not None and row["value_json"]:
+                    try:
+                        parsed = json.loads(row["value_json"])
+                        if isinstance(parsed, dict):
+                            for k, v in parsed.items():
+                                k_str = str(k or "").strip()
+                                v_str = str(v or "").strip()
+                                parsed_dt = _parse_iso_utc(v_str)
+                                if k_str and parsed_dt is not None and parsed_dt >= cutoff_dt:
+                                    current[k_str] = v_str
+                    except (TypeError, ValueError):
+                        current = {}
+                for cid in clean:
+                    current[cid] = now_iso
+                await conn.execute(
+                    """
+                    INSERT INTO system_config (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                      value_json = excluded.value_json,
+                      updated_at = excluded.updated_at
+                    """,
+                    (MANUAL_WAKE_HOLD_CONFIG_KEY, json.dumps(current, ensure_ascii=False), now_iso),
+                )
+            logger.info(
+                "Recorded in-person manual wake hold timestamp(s) for char_ids=%s at %s",
+                clean,
+                now_iso,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed recording manual wake hold timestamps for char_ids=%s: %s",
+                clean,
+                exc,
+            )
+
+    async def _wake_in_person_characters(
+        self,
+        char_ids: list[str],
+        *,
+        room_id: str | None = None,
+        source: str = "in_person_wake",
+        now_iso: str | None = None,
+    ) -> list[str]:
+        """Transition sleeping character(s) to awake on explicit in-person wake or emergency."""
+        clean = _dedupe_str_ids(list(char_ids))
+        if not clean:
+            return []
         set_sleep_fn = (
             getattr(self.rest_gate, "set_sleep_state", None)
             if self.rest_gate is not None
             else None
         )
-        now = utc_now_iso()
+        now = now_iso or utc_now_iso()
+        char_names = await self._load_character_names(clean)
         for cid in clean:
+            updated = False
             if callable(set_sleep_fn):
                 try:
                     res = set_sleep_fn(cid, "awake")
                     if inspect.isawaitable(res):
                         await res
-                    continue
+                    updated = True
                 except Exception as exc:
                     logger.warning(
                         "rest_gate.set_sleep_state failed while waking char=%s in_person (%s); falling back to DB update",
                         cid,
                         exc,
                     )
-            await self.db.execute_write(
-                """
-                UPDATE character_states
-                SET sleep_state = 'awake', updated_at = ?
-                WHERE character_id = ?
-                """,
-                (now, cid),
-            )
+            if not updated:
+                await self.db.execute_write(
+                    """
+                    UPDATE character_states
+                    SET sleep_state = 'awake', updated_at = ?
+                    WHERE character_id = ?
+                    """,
+                    (now, cid),
+                )
+        await self._record_manual_wake_timestamps(clean, now_iso=now)
+        for cid in clean:
+            payload: dict[str, Any] = {
+                "character_id": cid,
+                "character_name": char_names.get(cid, ""),
+                "sleep_state": "awake",
+                "unread_count": 0,
+                "unread_rooms": [],
+                "unread_messages": [],
+                "catching_up": False,
+                "source": source,
+            }
+            if room_id:
+                payload["room_id"] = room_id
+            await self._broadcast_ws("character.woke_up", payload)
+        return clean
 
     async def resolve_in_person_room_char_ids(
         self,
@@ -2711,7 +2855,11 @@ class TurnOrchestrator:
                     if _matches_character_mention(content, c, unique_suffixes)
                 ]
                 to_wake = named_asleep if (named_asleep and not emergency and len(asleep_infos) > 1) else asleep_ids
-                await self._wake_in_person_characters(to_wake)
+                await self._wake_in_person_characters(
+                    to_wake,
+                    room_id=room_id,
+                    source="in_person_emergency" if emergency else "in_person_wake",
+                )
                 skipped_asleep = [cid for cid in asleep_ids if cid not in to_wake]
                 logger.info(
                     "In-person %s woke solo sleeping character(s)=%s in room_key=%s (room_id=%s, remaining_asleep=%s)",
@@ -2748,7 +2896,11 @@ class TurnOrchestrator:
         woken_ids: list[str] = []
         if emergency:
             woken_ids = list(asleep_ids)
-            await self._wake_in_person_characters(woken_ids)
+            await self._wake_in_person_characters(
+                woken_ids,
+                room_id=room_id,
+                source="in_person_emergency",
+            )
             logger.info(
                 "In-person emergency woke sleeping character(s)=%s alongside awake=%s in room_key=%s (room_id=%s)",
                 woken_ids,
@@ -2764,7 +2916,11 @@ class TurnOrchestrator:
             ]
             if named_asleep:
                 woken_ids = named_asleep
-                await self._wake_in_person_characters(woken_ids)
+                await self._wake_in_person_characters(
+                    woken_ids,
+                    room_id=room_id,
+                    source="in_person_wake",
+                )
                 logger.info(
                     "In-person explicit wake intent named & woke sleeping character(s)=%s in mixed room_key=%s (room_id=%s)",
                     woken_ids,
@@ -3054,6 +3210,7 @@ class TurnOrchestrator:
                 "type": "defer_asleep",
                 "character_id": item["character_id"],
                 "notice": item["notice"],
+                "message_id": user_msg["id"],
             }
             if item.get("character_name"):
                 defer_evt["character_name"] = item["character_name"]
@@ -3269,6 +3426,351 @@ class TurnOrchestrator:
         )
         async for evt in self.iter_run_events(run, queue):
             yield evt
+
+    async def wake_in_person_room(
+        self,
+        *,
+        room_id: str,
+        room_key: str | None = None,
+        character_ids: list[str] | None = None,
+        message_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Manually wake sleeping character(s) in an in-person room, reveal deferred user message, and stream reply via WS."""
+        clean_room_id = str(room_id or "").strip()
+        clean_room_key = str(room_key or "").strip()
+        if not clean_room_id and clean_room_key.startswith("room:"):
+            clean_room_id = clean_room_key[len("room:") :].strip()
+        if not clean_room_key and clean_room_id:
+            clean_room_key = f"room:{clean_room_id}"
+
+        if not clean_room_id:
+            raise AppError(
+                "ERR_INVALID_ROOM_ID",
+                "room_id 不能为空",
+                status_code=400,
+            )
+        expected_room_key = f"room:{clean_room_id}"
+        if not clean_room_key.startswith("room:") or clean_room_key != expected_room_key:
+            raise AppError(
+                "ERR_INVALID_ROOM_KEY",
+                "无效的面对面房间会话标识",
+                status_code=400,
+                detail={"room_id": clean_room_id, "room_key": clean_room_key},
+            )
+
+        rows = await self.db.fetchall(
+            """
+            SELECT c.id, COALESCE(cs.sleep_state, 'awake') AS sleep_state
+            FROM characters c
+            JOIN character_states cs ON cs.character_id = c.id
+            WHERE c.enabled = 1 AND cs.room_id = ?
+            ORDER BY c.sort_order ASC, c.id ASC
+            """,
+            (clean_room_id,),
+        )
+        get_transit = (
+            getattr(self.transit_service, "get_transit", None)
+            if self.transit_service is not None
+            else None
+        )
+        present_ids: list[str] = []
+        asleep_present: list[str] = []
+        for row in rows:
+            cid = str(row["id"] or "").strip()
+            if not cid:
+                continue
+            if callable(get_transit):
+                active_transit = get_transit(cid)
+                if (
+                    isinstance(active_transit, dict)
+                    and active_transit.get("to_room_id") != clean_room_id
+                ):
+                    continue
+            present_ids.append(cid)
+            if str(row["sleep_state"] or "awake").strip().lower() == "asleep":
+                asleep_present.append(cid)
+
+        requested_ids = _dedupe_str_ids(list(character_ids)) if character_ids else []
+        if requested_ids:
+            req_set = set(requested_ids)
+            to_wake = [cid for cid in asleep_present if cid in req_set]
+        else:
+            to_wake = list(asleep_present)
+
+        if not to_wake:
+            logger.info(
+                "wake_in_person_room found no sleeping character to wake: "
+                "room_id=%s room_key=%s requested=%s present=%s asleep=%s",
+                clean_room_id,
+                clean_room_key,
+                requested_ids,
+                present_ids,
+                asleep_present,
+            )
+            return {
+                "ok": True,
+                "woken_character_ids": [],
+                "replied": False,
+                "run_id": None,
+                "message_id": None,
+            }
+
+        await self._wake_in_person_characters(
+            to_wake,
+            room_id=clean_room_id,
+            source="manual_wake",
+        )
+        logger.info(
+            "wake_in_person_room woke character(s)=%s in room_id=%s room_key=%s",
+            to_wake,
+            clean_room_id,
+            clean_room_key,
+        )
+
+        # Resolve target deferred user message (explicit message_id or latest unseen within 10 minutes).
+        resolved_msg_row: Any = None
+        if message_id is not None:
+            cand = await self.db.fetchone(
+                """
+                SELECT id, seq, room_key, room_id, channel, sender_type,
+                       content, visible_char_ids_json, reply_to_message_id, recalled_at, created_at
+                FROM timeline_messages
+                WHERE id = ?
+                """,
+                (int(message_id),),
+            )
+            if cand is None:
+                logger.info(
+                    "wake_in_person_room ignored missing message_id=%s for room_key=%s",
+                    message_id,
+                    clean_room_key,
+                )
+            elif cand["recalled_at"] is not None:
+                logger.info(
+                    "wake_in_person_room ignored recalled message_id=%s for room_key=%s",
+                    message_id,
+                    clean_room_key,
+                )
+            elif str(cand["room_key"] or "") != clean_room_key:
+                logger.info(
+                    "wake_in_person_room rejected cross-room message_id=%s (msg_room_key=%s != %s)",
+                    message_id,
+                    cand["room_key"],
+                    clean_room_key,
+                )
+            elif str(cand["sender_type"] or "") != "user":
+                logger.info(
+                    "wake_in_person_room ignored non-user message_id=%s (sender_type=%s)",
+                    message_id,
+                    cand["sender_type"],
+                )
+            else:
+                resolved_msg_row = cand
+        else:
+            cutoff_dt = datetime.now(timezone.utc) - timedelta(minutes=10)
+            candidates = await self.db.fetchall(
+                """
+                SELECT id, seq, room_key, room_id, channel, sender_type,
+                       content, visible_char_ids_json, reply_to_message_id, recalled_at, created_at
+                FROM timeline_messages
+                WHERE room_key = ?
+                  AND sender_type = 'user'
+                  AND recalled_at IS NULL
+                ORDER BY seq DESC
+                LIMIT 20
+                """,
+                (clean_room_key,),
+            )
+            for cand in candidates:
+                created_dt = _parse_iso_utc(cand["created_at"])
+                if created_dt is None or created_dt < cutoff_dt:
+                    continue
+                existing_vis = set(_parse_str_list_json(cand["visible_char_ids_json"]))
+                if any(cid not in existing_vis for cid in to_wake):
+                    resolved_msg_row = cand
+                    break
+
+        if resolved_msg_row is None:
+            logger.info(
+                "wake_in_person_room woke %s in room_key=%s without triggering reply (no eligible recent user message)",
+                to_wake,
+                clean_room_key,
+            )
+            return {
+                "ok": True,
+                "woken_character_ids": to_wake,
+                "replied": False,
+                "run_id": None,
+                "message_id": None,
+            }
+
+        resolved_msg_id = int(resolved_msg_row["id"])
+        existing_vis_list = _parse_str_list_json(resolved_msg_row["visible_char_ids_json"])
+        updated_vis_list = _dedupe_str_ids([*existing_vis_list, *to_wake])
+        updated_vis_json = json.dumps(updated_vis_list, ensure_ascii=False)
+
+        async with self.db.write_transaction() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE timeline_messages
+                SET visible_char_ids_json = ?
+                WHERE id = ? AND room_key = ? AND recalled_at IS NULL
+                """,
+                (updated_vis_json, resolved_msg_id, clean_room_key),
+            )
+            rowcount = int(cur.rowcount or 0)
+
+        if rowcount <= 0:
+            logger.info(
+                "wake_in_person_room skipped reply: message_id=%d disappeared or recalled before visibility patch",
+                resolved_msg_id,
+            )
+            return {
+                "ok": True,
+                "woken_character_ids": to_wake,
+                "replied": False,
+                "run_id": None,
+                "message_id": None,
+            }
+
+        await self.timeline_service.bump_input_epoch(to_wake)
+        user_content = str(resolved_msg_row["content"] or "")
+        await self._notify_proactive_user_message(to_wake, user_content)
+
+        full_msg = await self.timeline_service.get_message(resolved_msg_id)
+        user_reply_to: dict[str, Any] | None = (
+            full_msg.get("reply_to") if isinstance(full_msg, dict) else None
+        )
+
+        # Keep reply visibility aligned with all currently awake/drowsy characters in the room
+        # (including newly woken `to_wake`, while preserving isolation for any remaining asleep char).
+        remaining_asleep = set(asleep_present) - set(to_wake)
+        reply_visible_ids = _dedupe_str_ids(
+            [cid for cid in present_ids if cid not in remaining_asleep] + list(to_wake)
+        )
+
+        run = _RoomGenerationRun(
+            run_id=f"run_{uuid.uuid4().hex[:12]}",
+            room_key=clean_room_key,
+            channel="in_person",
+            kind="wake_in_person",
+        )
+        self._room_runs.setdefault(clean_room_key, []).append(run)
+        prev_turn, current_turn = self._register_room_turn(clean_room_key, run)
+
+        async def _bg() -> None:
+            try:
+                if prev_turn is not None:
+                    await prev_turn.done_event.wait()
+
+                if current_turn.cancel_event.is_set():
+                    if run.cancel_reason == "stopped_by_user":
+                        await self._emit_run_event(
+                            run,
+                            {"type": "stopped", "room_key": clean_room_key, "reason": "stopped_by_user"},
+                        )
+                        await self._emit_run_event(
+                            run,
+                            {"type": "done", "room_key": clean_room_key, "stopped": True},
+                        )
+                    else:
+                        await self._emit_run_event(
+                            run,
+                            {
+                                "type": "superseded",
+                                "reason": run.cancel_reason or "interrupted_by_new_message",
+                            },
+                        )
+                    return
+
+                lock = self._get_room_lock(clean_room_key)
+                async with lock:
+                    if run.cancel_event.is_set():
+                        if run.cancel_reason == "stopped_by_user":
+                            await self._emit_run_event(
+                                run,
+                                {"type": "stopped", "room_key": clean_room_key, "reason": "stopped_by_user"},
+                            )
+                            await self._emit_run_event(
+                                run,
+                                {"type": "done", "room_key": clean_room_key, "stopped": True},
+                            )
+                        else:
+                            await self._emit_run_event(
+                                run,
+                                {"type": "superseded", "reason": "interrupted_by_new_message"},
+                            )
+                        return
+
+                    async for event in self._run_character_responses(
+                        channel="in_person",
+                        room_key=clean_room_key,
+                        room_id=clean_room_id,
+                        visible_char_ids=reply_visible_ids,
+                        target_char_ids=list(to_wake),
+                        extra_dynamic=None,
+                        cancel_event=run.cancel_event,
+                        cancel_reason_getter=lambda: run.cancel_reason,
+                        use_air_coordinator=True,
+                        user_content=user_content,
+                        reply_to=user_reply_to,
+                        trigger_message_id=resolved_msg_id,
+                    ):
+                        await self._emit_run_event(run, event)
+            except asyncio.CancelledError:
+                logger.info(
+                    "Background wake_in_person task cancelled: room_key=%s run_id=%s reason=%s",
+                    clean_room_key,
+                    run.run_id,
+                    run.cancel_reason,
+                )
+                run.stopped = True
+            except AppError as exc:
+                await self._emit_run_event(
+                    run,
+                    {
+                        "type": "error",
+                        "code": exc.code,
+                        "message": exc.message,
+                        "detail": exc.detail,
+                    },
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Unhandled error in background wake_in_person_room: room_key=%s run_id=%s",
+                    clean_room_key,
+                    run.run_id,
+                )
+                await self._emit_run_event(
+                    run,
+                    {
+                        "type": "error",
+                        "code": "ERR_CHAT_TURN_FAILED",
+                        "message": f"叫醒后回复生成失败：{exc}",
+                    },
+                )
+            finally:
+                self._finish_room_turn(clean_room_key, current_turn)
+                await self._finalize_run(run)
+
+        task = asyncio.create_task(_bg())
+        run.task = task
+        self._background_runs.add(task)
+        task.add_done_callback(self._background_runs.discard)
+        logger.info(
+            "wake_in_person_room launched async reply run_id=%s for room_key=%s woken=%s message_id=%d",
+            run.run_id,
+            clean_room_key,
+            to_wake,
+            resolved_msg_id,
+        )
+        return {
+            "ok": True,
+            "woken_character_ids": to_wake,
+            "replied": True,
+            "run_id": run.run_id,
+            "message_id": resolved_msg_id,
+        }
 
     async def start_regenerate(
         self,
