@@ -795,7 +795,32 @@ async def invite_character_schedule(
                     if (body.activity is not None and body.activity.strip())
                     else str(base_slot["activity"] or "一起相处")
                 )
-                final_detail = body.detail_note if body.detail_note is not None else str(base_slot["detail_note"] or "")
+                base_detail = str(base_slot["detail_note"] or "")
+                base_room_or_activity_changed = (
+                    resolved_room_id != base_slot["room_id"]
+                    or final_activity != str(base_slot["activity"] or "")
+                )
+                if body.detail_note is not None:
+                    final_detail = body.detail_note
+                elif base_room_or_activity_changed:
+                    final_detail = ""
+                    if base_detail.strip():
+                        logger.info(
+                            "invite_to_schedule cleared stale detail_note on room/activity change: "
+                            "character_id=%s date=%s hour=%d range=%02d..%02d room=%s->%s activity=%r->%r old_detail=%r",
+                            char_id,
+                            target_date,
+                            body.hour,
+                            target_sm,
+                            target_sm + target_dm,
+                            base_slot["room_id"],
+                            resolved_room_id,
+                            str(base_slot["activity"] or ""),
+                            final_activity,
+                            base_detail.strip()[:40],
+                        )
+                else:
+                    final_detail = base_detail
                 fallback_fields: dict[str, Any] | None = None
             else:
                 resolved_room_id = await _resolve_fallback_room_id(db, char_id, requested_room_id)

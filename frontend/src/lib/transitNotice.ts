@@ -1,5 +1,29 @@
 import type { CharacterMovedNotice } from './types';
 
+const MOVE_NOTICE_REASON_LABELS: ReadonlyMap<string, string> = new Map([
+  ['minute_sync', '按日程安排'],
+  ['schedule', '按日程安排'],
+  ['daily_regen', '按日程安排'],
+  ['user_interaction', '按对话约定'],
+  ['manual', '按你的安排'],
+  ['manual_invite', '按你的安排'],
+  ['in_person_chat_hold', '继续陪你聊天'],
+]);
+
+/**
+ * Format `CharacterMovedNotice.reason` for display in the chat-room follow banner.
+ *
+ * - Maps internal backend source enums (case-insensitive, trimmed) to natural Chinese labels.
+ * - Preserves non-enum natural language reasons trimmed as-is.
+ * - Returns `''` for empty, whitespace-only, or non-string inputs.
+ */
+export function formatMoveNoticeReason(reason?: string | null): string {
+  if (typeof reason !== 'string') return '';
+  const trimmed = reason.trim();
+  if (!trimmed) return '';
+  return MOVE_NOTICE_REASON_LABELS.get(trimmed.toLowerCase()) ?? trimmed;
+}
+
 export interface WalkCancelledPayload {
   characterId: string;
   walkId?: string;

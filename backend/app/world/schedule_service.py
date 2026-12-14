@@ -4958,7 +4958,8 @@ class ScheduleService:
             '{"should_revise": true/false, "daily_outfit": "可选，仅当角色确实换上了另一套不同衣服时填写<=80字；仅提及当前已穿衣服时务必留空或省略", '
             '"revisions": [{"local_date": "YYYY-MM-DD", "hour": 14, "timing": "now或scheduled", '
             '"start_minute": 0, "duration_minutes": 60, "room_id": "合法room_id", '
-            '"activity": "改写后的活动", "companion_with": ["user"], "reason": "改写原因"}]}\n'
+            '"activity": "改写后的活动", "detail_note": "与改写后活动一致的简短补充细节（<=40字，无补充留空字符串）", '
+            '"companion_with": ["user"], "reason": "改写原因"}]}\n'
             "规则：\n"
             "1. 【立即生效与同房留人规则】严格区分两类情形：\n"
             "   (a) 已实际起身行动、明确立刻独自离开（如「我去厨房给你热牛奶」「我先回房拿东西」），或手机聊天中约好立刻前往某地："
@@ -4976,7 +4977,8 @@ class ScheduleService:
             f"5. 多角色同场对话时，请严格核对每条发言的真实说话人；仅当约定明确涉及当前目标角色「{char_name}」"
             f"（或明确包含所有在场角色）时才输出改写，切勿把仅针对其他同伴的约定套用到「{char_name}」身上。\n"
             f"{overnight_rule}"
-            "7. 若对话并未改变任何行程或穿搭，返回 {\"should_revise\": false, \"revisions\": []}。"
+            "7. 改写房间或活动时，请同步更新与改写后活动一致的简短 detail_note（<=40字）或留空字符串 \"\"，切勿沿用旧活动细节。\n"
+            "8. 若对话并未改变任何行程或穿搭，返回 {\"should_revise\": false, \"revisions\": []}。"
         )
         location_context_lines = [
             f"当前通道：{channel_desc}",
@@ -5486,11 +5488,47 @@ class ScheduleService:
                         if primary_existing is not None
                         else f"在{valid_rooms[new_room_id]['room_name']}活动"
                     )
-                new_detail = str(
-                    rev.get("detail_note")
-                    if rev.get("detail_note") is not None
-                    else (primary_existing["detail_note"] if primary_existing is not None else "")
-                ).strip()
+                old_room_id = (
+                    str(primary_existing["room_id"] or "").strip()
+                    if primary_existing is not None
+                    else ""
+                )
+                old_activity = (
+                    str(primary_existing["activity"] or "").strip()
+                    if primary_existing is not None
+                    else ""
+                )
+                old_detail = (
+                    str(primary_existing["detail_note"] or "").strip()
+                    if primary_existing is not None
+                    else ""
+                )
+                room_or_activity_changed = (
+                    (primary_existing is None)
+                    or (new_room_id != old_room_id)
+                    or (new_activity != old_activity)
+                )
+                if rev.get("detail_note") is not None:
+                    new_detail = _truncate_clean(str(rev.get("detail_note") or ""), 120)
+                elif room_or_activity_changed:
+                    new_detail = ""
+                    if old_detail:
+                        logger.info(
+                            "schedule_revisor cleared stale detail_note on room/activity change: "
+                            "character_id=%s date=%s hour=%d range=%02d..%02d room=%s->%s activity=%r->%r old_detail=%r",
+                            character_id,
+                            slot_date,
+                            hour,
+                            start_minute,
+                            target_end_min,
+                            old_room_id,
+                            new_room_id,
+                            old_activity,
+                            new_activity,
+                            _truncate_clean(old_detail, 40),
+                        )
+                else:
+                    new_detail = old_detail
                 comp_raw = rev.get("companion_with")
                 companions = [str(x) for x in comp_raw] if isinstance(comp_raw, list) else []
                 reason_text = str(rev.get("reason") or "聊天互动实时调整").strip()
@@ -6847,9 +6885,31 @@ class ScheduleService:
                 raise AppError("ERR_INVALID_ACTIVITY", "日程活动描述不能为空", status_code=400)
             new_activity = cand_act
 
-        new_detail = str(existing["detail_note"] or "")
+        existing_detail = str(existing["detail_note"] or "")
+        room_or_activity_changed = (
+            new_room_id != existing["room_id"]
+            or new_activity != existing["activity"]
+        )
         if "detail_note" in patch_data and patch_data["detail_note"] is not None:
             new_detail = str(patch_data["detail_note"])
+        elif room_or_activity_changed:
+            new_detail = ""
+            if existing_detail.strip():
+                logger.info(
+                    "patch_slot cleared stale detail_note on room/activity change: "
+                    "slot_id=%d character_id=%s date=%s hour=%d room=%s->%s activity=%r->%r old_detail=%r",
+                    slot_id,
+                    character_id,
+                    existing["local_date"],
+                    slot_hour,
+                    existing["room_id"],
+                    new_room_id,
+                    existing["activity"],
+                    new_activity,
+                    _truncate_clean(existing_detail, 40),
+                )
+        else:
+            new_detail = existing_detail
 
         new_companions = _parse_json_list(existing["companion_with_json"])
         if "companion_with" in patch_data and patch_data["companion_with"] is not None:

@@ -65,6 +65,8 @@ from app.world.schedule_service import (
     _resolve_home_place_id,
     _resolve_local_dt,
     _resolve_user_bedroom_room_id,
+    _row_get,
+    floor_quarter_minute,
     format_slot_time_label,
     get_active_slot_for_time,
     is_sleep_slot,
@@ -116,6 +118,36 @@ def _is_sleep_closing_message(text: str) -> bool:
     if _SLEEP_ANTI_CLOSING_RE.search(raw):
         return False
     return bool(_SLEEP_CLOSING_RE.search(raw))
+
+
+DEFAULT_IN_PERSON_ROOM_PROTECT_MINUTES: int = 20
+
+_ROOM_DEPARTURE_RETENTION_RE = re.compile(
+    r"(?:"
+    r"(?:先)?(?:别|不要|不许|不准|不想|不让(?:你|你们)?|舍不得)(?:先)?(?:走|回|散|去忙|忙|离开|去睡|睡|去休息|说?再见|说?晚安|说?拜拜)"
+    r"|陪我再待|再陪我待|再陪我|陪我待一?会儿?|陪我一?会儿?"
+    r"|再留一?会儿?|再待一?会儿?|多留一?会儿?|多待一?会儿?|留下来"
+    r")"
+)
+_ROOM_DEPARTURE_CLOSING_RE = re.compile(
+    r"(?:"
+    r"先散了|先散吧|散了吧|散场|解散"
+    r"|各自回房|各自回去|回去吧|回房吧|回房间吧|回自己房间"
+    r"|去忙吧|去忙你的|忙你的去"
+    r"|我先走了|先走了|拜拜|再见"
+    r"|晚安|早点睡|去睡吧|去休息吧"
+    r")"
+)
+
+
+def _is_room_departure_closing_message(text: str) -> bool:
+    """Return True only when an in-person message clearly expresses parting/dismissal without retention cues."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if _ROOM_DEPARTURE_RETENTION_RE.search(raw):
+        return False
+    return bool(_ROOM_DEPARTURE_CLOSING_RE.search(raw))
 
 
 def _infer_slot_sleep_state(hour: int, activity: str, detail_note: str = "") -> str:
@@ -2242,6 +2274,155 @@ class BackgroundLifeScheduler:
 
         return False, "drowsy", "no_recent_in_person_chat"
 
+    async def _evaluate_in_person_room_hold_guard(
+        self,
+        conn: Any,
+        *,
+        char_id: str,
+        old_room_id: str | None,
+        target_room_id: str | None,
+        active_slot: Any,
+        reference_utc: datetime,
+        protect_minutes: int | None = None,
+    ) -> tuple[bool, str]:
+        """Hold character in current room during active same-room in-person chat instead of abrupt hour-boundary departure."""
+        if protect_minutes is not None:
+            resolved_minutes = max(0, min(120, int(protect_minutes)))
+        else:
+            resolved_minutes = DEFAULT_IN_PERSON_ROOM_PROTECT_MINUTES
+            for cfg_key in ("in_person_room_protect_minutes", "in_person_sleep_protect_minutes"):
+                cfg_row = await _conn_fetchone(
+                    conn,
+                    "SELECT value_json FROM system_config WHERE key = ?",
+                    (cfg_key,),
+                )
+                if cfg_row is None or not cfg_row["value_json"]:
+                    continue
+                try:
+                    parsed_min = json.loads(cfg_row["value_json"])
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(parsed_min, (int, float)) and not isinstance(parsed_min, bool):
+                    resolved_minutes = max(0, min(120, int(parsed_min)))
+                    break
+
+        if resolved_minutes <= 0:
+            return False, "guard_disabled"
+
+        clean_old = str(old_room_id or "").strip()
+        clean_target = str(target_room_id or "").strip()
+        if not clean_old or not clean_target or clean_old == clean_target:
+            return False, "same_or_missing_room"
+
+        locked_flag = int(_row_get(active_slot, "locked_by_user", 0) or 0)
+        slot_source = str(_row_get(active_slot, "source", "") or "").strip()
+        if locked_flag == 1 or slot_source in ("manual", "manual_invite", "manual_override"):
+            logger.info(
+                "Allowing room departure for char=%s from room=%s to=%s: "
+                "slot locked or manual (locked_by_user=%d source=%s)",
+                char_id,
+                clean_old,
+                clean_target,
+                locked_flag,
+                slot_source,
+            )
+            return False, "locked_or_manual_slot"
+
+        user_room_row = await _conn_fetchone(
+            conn,
+            "SELECT value_json FROM system_config WHERE key = ?",
+            ("user_room_id",),
+        )
+        user_room_id = ""
+        if user_room_row is not None and user_room_row["value_json"]:
+            try:
+                parsed_ur = json.loads(user_room_row["value_json"])
+                if isinstance(parsed_ur, str):
+                    user_room_id = parsed_ur.strip()
+            except Exception:  # noqa: BLE001
+                user_room_id = str(user_room_row["value_json"]).strip().strip('"')
+        if not user_room_id or user_room_id != clean_old:
+            logger.info(
+                "Allowing room departure for char=%s from room=%s to=%s: "
+                "user_room_id=%r no longer matches current room",
+                char_id,
+                clean_old,
+                clean_target,
+                user_room_id or None,
+            )
+            return False, "user_left_room"
+
+        protect_seconds = float(resolved_minutes * 60)
+        room_key = f"room:{clean_old}"
+        msg_rows = await _conn_fetchall(
+            conn,
+            """
+            SELECT id, seq, sender_type, sender_id, content, created_at
+            FROM timeline_messages
+            WHERE channel = 'in_person'
+              AND room_key = ?
+              AND sender_type IN ('user', 'character')
+              AND recalled_at IS NULL
+              AND EXISTS (
+                SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
+                WHERE value = ?
+              )
+            ORDER BY seq DESC
+            LIMIT 10
+            """,
+            (room_key, char_id),
+        )
+        recent_msgs: list[tuple[Any, datetime]] = []
+        for row in msg_rows:
+            msg_dt = _parse_iso_utc(row["created_at"])
+            if msg_dt is None:
+                continue
+            elapsed_s = (reference_utc - msg_dt).total_seconds()
+            if -60.0 <= elapsed_s <= protect_seconds:
+                recent_msgs.append((row, msg_dt))
+
+        recent_user_msgs = [(row, dt) for row, dt in recent_msgs if str(row["sender_type"]) == "user"]
+        if recent_user_msgs and recent_msgs:
+            latest_row, latest_dt = recent_msgs[0]
+            latest_content = str(latest_row["content"] or "")
+            if _is_room_departure_closing_message(latest_content):
+                logger.info(
+                    "Allowing room departure for char=%s from room=%s to=%s: "
+                    "latest in-person message reached departure closing (msg_id=%s)",
+                    char_id,
+                    clean_old,
+                    clean_target,
+                    latest_row["id"],
+                )
+                return False, "departure_closing_reached"
+            if (
+                str(latest_row["sender_type"]) == "character"
+                and not _ROOM_DEPARTURE_RETENTION_RE.search(latest_content)
+            ):
+                latest_user_row, _ = recent_user_msgs[0]
+                if _is_room_departure_closing_message(str(latest_user_row["content"] or "")):
+                    logger.info(
+                        "Allowing room departure for char=%s from room=%s to=%s: "
+                        "latest user in-person message reached departure closing (msg_id=%s)",
+                        char_id,
+                        clean_old,
+                        clean_target,
+                        latest_user_row["id"],
+                    )
+                    return False, "departure_closing_reached"
+            elapsed_s = int(max(0.0, (reference_utc - latest_dt).total_seconds()))
+            return True, f"recent_in_person_hot_chat({elapsed_s}s,msg_id={latest_row['id']})"
+
+        logger.info(
+            "Allowing room departure for char=%s from room=%s to=%s: "
+            "no recent in-person user chat within %d min",
+            char_id,
+            clean_old,
+            clean_target,
+            resolved_minutes,
+        )
+        return False, "no_recent_in_person_chat"
+
     async def _sync_active_slots_for_minute(
         self,
         *,
@@ -2283,6 +2464,9 @@ class BackgroundLifeScheduler:
             char_name = str(char["name"])
             active_transit: dict[str, Any] | None = None
             skipped_for_active_walk = False
+            skipped_for_room_hold = False
+            room_hold_extended = False
+            held_room_id: str | None = None
             sync_diff: dict[str, Any] | None = None
 
             async with self.db.write_transaction() as conn:
@@ -2321,17 +2505,10 @@ class BackgroundLifeScheduler:
                     )
                     continue
 
-                # 3. Advance active slot strictly planned -> in_progress (preserve modified/completed)
                 old_status = str(active_slot["status"])
                 new_status = old_status
-                if old_status == "planned":
-                    new_status = "in_progress"
-                    await conn.execute(
-                        "UPDATE schedule_slots SET status = 'in_progress', updated_at = ? WHERE id = ?",
-                        (now_iso, int(active_slot["id"])),
-                    )
 
-                # 4. Anti-race guard: if the character is already walking toward this exact active slot's
+                # 3. Anti-race guard: if the character is already walking toward this exact active slot's
                 #    room_id, NEVER prematurely teleport character_states.room_id or restart her walk!
                 active_room_id = str(active_slot["room_id"]).strip() if active_slot["room_id"] else None
                 active_transit = (
@@ -2344,6 +2521,12 @@ class BackgroundLifeScheduler:
                     and active_room_id
                     and active_transit.get("to_room_id") == active_room_id
                 ):
+                    if old_status == "planned":
+                        new_status = "in_progress"
+                        await conn.execute(
+                            "UPDATE schedule_slots SET status = 'in_progress', updated_at = ? WHERE id = ?",
+                            (now_iso, int(active_slot["id"])),
+                        )
                     skipped_for_active_walk = True
                     logger.info(
                         "%s skipped room sync for character already walking to active slot destination: "
@@ -2354,43 +2537,144 @@ class BackgroundLifeScheduler:
                         active_transit.get("walk_id"),
                     )
                 else:
-                    preserve_awake = False
-                    target_preserved_sleep = "drowsy"
-                    preserve_reason: str | None = None
-                    raw_slot_sleep = _infer_slot_sleep_state(
-                        current_hour,
-                        str(active_slot["activity"] or ""),
-                        str(active_slot["detail_note"] or ""),
+                    # 4. Plan B in-person room-hold guard: during active same-room in-person chat,
+                    #    extend only the current 15-min sub-slot in-room so hour boundaries never
+                    #    yank characters away while keeping the rest of the hour's plan untouched.
+                    state_room_row = await _conn_fetchone(
+                        conn,
+                        "SELECT room_id FROM character_states WHERE character_id = ?",
+                        (char_id,),
                     )
-                    if raw_slot_sleep == "asleep":
-                        (
-                            preserve_awake,
-                            target_preserved_sleep,
-                            preserve_reason,
-                        ) = await self._evaluate_in_person_asleep_guard(
+                    old_room_id = (
+                        str(state_room_row["room_id"]).strip()
+                        if (state_room_row is not None and state_room_row["room_id"])
+                        else None
+                    )
+                    hold_in_room = False
+                    hold_reason = ""
+                    if old_room_id and active_room_id and old_room_id != active_room_id:
+                        hold_in_room, hold_reason = await self._evaluate_in_person_room_hold_guard(
                             conn,
                             char_id=char_id,
+                            old_room_id=old_room_id,
                             target_room_id=active_room_id,
+                            active_slot=active_slot,
                             reference_utc=effective_ref_utc,
                         )
-                    # Atomically sync character_states via shared schedule_service primitive
-                    sync_diff = await sync_character_state_from_slot(
-                        conn,
-                        char_id,
-                        active_slot,
-                        now_iso=now_iso,
-                        defer_room_move=walk_enabled,
-                        preserve_awake_from_asleep=preserve_awake,
-                        target_preserved_sleep=target_preserved_sleep,
-                        preserve_reason=preserve_reason,
-                    )
+
+                    if hold_in_room and old_room_id:
+                        held_room_id = old_room_id
+                        planned_room_id = active_room_id
+                        hold_extended = False
+                        if self.schedule_service is not None and callable(
+                            getattr(self.schedule_service, "upsert_hour_segment", None)
+                        ):
+                            hold_bucket = floor_quarter_minute(current_minute)
+                            hold_duration = 15
+                            old_room_name = str(
+                                valid_rooms.get(old_room_id, {}).get("room_name") or ""
+                            ).strip()
+                            hold_activity = (
+                                f"继续留在{old_room_name}陪你聊天"
+                                if old_room_name
+                                else "继续留在这里陪你聊天"
+                            )
+                            upsert_res = await self.schedule_service.upsert_hour_segment(
+                                conn,
+                                char_id,
+                                today_str,
+                                current_hour,
+                                hold_bucket,
+                                hold_duration,
+                                {
+                                    "room_id": old_room_id,
+                                    "activity": hold_activity,
+                                    "detail_note": "",
+                                    "companion_with": ["user"],
+                                    "status": "in_progress",
+                                    "execution_receipt": None,
+                                    "source": "in_person_chat_hold",
+                                    "locked_by_user": 0,
+                                },
+                                respect_locked=True,
+                                now_iso=now_iso,
+                            )
+                            hold_extended = bool(upsert_res.get("written"))
+
+                        logger.info(
+                            "%s held character in room during active in-person chat: "
+                            "char=%s room=%s planned_to=%s reason=%s extend_subslot=%s",
+                            move_reason,
+                            char_id,
+                            old_room_id,
+                            planned_room_id,
+                            hold_reason,
+                            hold_extended,
+                        )
+                        if hold_extended:
+                            reloaded_slot = await get_active_slot_for_time(
+                                conn, char_id, today_str, current_hour, current_minute
+                            )
+                            if reloaded_slot is not None:
+                                active_slot = reloaded_slot
+                                active_room_id = (
+                                    str(active_slot["room_id"]).strip()
+                                    if active_slot["room_id"]
+                                    else old_room_id
+                                )
+                                new_status = str(active_slot["status"])
+                                room_hold_extended = True
+                            else:
+                                skipped_for_room_hold = True
+                        else:
+                            skipped_for_room_hold = True
+                    else:
+                        # Advance active slot strictly planned -> in_progress (preserve modified/completed)
+                        if old_status == "planned":
+                            new_status = "in_progress"
+                            await conn.execute(
+                                "UPDATE schedule_slots SET status = 'in_progress', updated_at = ? WHERE id = ?",
+                                (now_iso, int(active_slot["id"])),
+                            )
+
+                    if not skipped_for_room_hold:
+                        preserve_awake = False
+                        target_preserved_sleep = "drowsy"
+                        preserve_reason: str | None = None
+                        raw_slot_sleep = _infer_slot_sleep_state(
+                            current_hour,
+                            str(active_slot["activity"] or ""),
+                            str(active_slot["detail_note"] or ""),
+                        )
+                        if raw_slot_sleep == "asleep":
+                            (
+                                preserve_awake,
+                                target_preserved_sleep,
+                                preserve_reason,
+                            ) = await self._evaluate_in_person_asleep_guard(
+                                conn,
+                                char_id=char_id,
+                                target_room_id=active_room_id,
+                                reference_utc=effective_ref_utc,
+                            )
+                        # Atomically sync character_states via shared schedule_service primitive
+                        sync_diff = await sync_character_state_from_slot(
+                            conn,
+                            char_id,
+                            active_slot,
+                            now_iso=now_iso,
+                            defer_room_move=walk_enabled,
+                            preserve_awake_from_asleep=preserve_awake,
+                            target_preserved_sleep=target_preserved_sleep,
+                            preserve_reason=preserve_reason,
+                        )
 
             slot_start_minute = int(active_slot["start_minute"] or 0)
             slot_duration_minutes = int(active_slot["duration_minutes"] or 60)
             slot_time_label = format_slot_time_label(
                 current_hour, slot_start_minute, slot_duration_minutes
             )
-            if skipped_for_active_walk or sync_diff is None:
+            if skipped_for_active_walk or skipped_for_room_hold or sync_diff is None:
                 active_act = str(active_slot["activity"] or "")
                 active_note = str(active_slot["detail_note"] or "")
                 advanced_slots.append(
@@ -2403,7 +2687,7 @@ class BackgroundLifeScheduler:
                         "time_label": slot_time_label,
                         "old_status": old_status,
                         "new_status": new_status,
-                        "room_id": active_room_id,
+                        "room_id": held_room_id if skipped_for_room_hold else active_room_id,
                         "activity": active_act,
                         "detail_note": active_note,
                         "sleep_state": _infer_slot_sleep_state(current_hour, active_act, active_note),
@@ -2426,7 +2710,7 @@ class BackgroundLifeScheduler:
                 "activity": sync_diff["new_activity_text"],
                 "detail_note": str(active_slot["detail_note"] or ""),
                 "sleep_state": sync_diff["new_sleep_state"],
-                "changed": bool(sync_diff["changed"]),
+                "changed": bool(sync_diff["changed"] or room_hold_extended),
                 "completed_past_slots": completed_past_count,
             }
             advanced_slots.append(slot_entry)
@@ -2451,7 +2735,7 @@ class BackgroundLifeScheduler:
                 woke_up_targets.append((char_id, char_name))
                 woke_up_sleep_states[char_id] = str(sync_diff.get("new_sleep_state") or "awake")
 
-            if sync_diff["changed"]:
+            if sync_diff["changed"] or room_hold_extended:
                 serialized_slot = serialize_slot_row(active_slot)
                 serialized_slot["status"] = new_status
                 changed_slots_payload = [
@@ -2464,7 +2748,7 @@ class BackgroundLifeScheduler:
                         "date": today_str,
                         "local_date": today_str,
                         "hour": current_hour,
-                        "source": "minute_sync",
+                        "source": "in_person_chat_hold" if room_hold_extended else "minute_sync",
                         "summary": _build_schedule_update_summary(changed_slots_payload),
                         "changed_slots": changed_slots_payload,
                     }

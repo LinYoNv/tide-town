@@ -204,7 +204,7 @@ CREATE TABLE IF NOT EXISTS schedule_slots (
   companion_with_json   TEXT NOT NULL DEFAULT '[]',
   status                TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned', 'in_progress', 'completed', 'modified', 'skipped')),
   execution_receipt     TEXT,
-  source                TEXT NOT NULL DEFAULT 'daily_gen' CHECK (source IN ('daily_gen', 'user_interaction', 'peer_interaction', 'manual', 'manual_override', 'fallback')),
+  source                TEXT NOT NULL DEFAULT 'daily_gen' CHECK (source IN ('daily_gen', 'user_interaction', 'peer_interaction', 'manual', 'manual_override', 'fallback', 'in_person_chat_hold')),
   locked_by_user        INTEGER NOT NULL DEFAULT 0,
   updated_at            TEXT NOT NULL,
   CHECK (start_minute + duration_minutes <= 60),
@@ -1234,6 +1234,7 @@ async def _upgrade_v6(conn: Any) -> None:
         or "unique(character_id, local_date, hour, start_minute)" not in ss_sql_norm
         or "'fallback'" not in ss_sql
         or "'manual_override'" not in ss_sql
+        or "'in_person_chat_hold'" not in ss_sql
     )
     if needs_ss_rebuild:
         logger.info("v6 migration: rebuilding schedule_slots for 15-minute sub-hour segments")
@@ -1253,7 +1254,7 @@ async def _upgrade_v6(conn: Any) -> None:
               companion_with_json   TEXT NOT NULL DEFAULT '[]',
               status                TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned', 'in_progress', 'completed', 'modified', 'skipped')),
               execution_receipt     TEXT,
-              source                TEXT NOT NULL DEFAULT 'daily_gen' CHECK (source IN ('daily_gen', 'user_interaction', 'peer_interaction', 'manual', 'manual_override', 'fallback')),
+              source                TEXT NOT NULL DEFAULT 'daily_gen' CHECK (source IN ('daily_gen', 'user_interaction', 'peer_interaction', 'manual', 'manual_override', 'fallback', 'in_person_chat_hold')),
               locked_by_user        INTEGER NOT NULL DEFAULT 0,
               updated_at            TEXT NOT NULL,
               CHECK (start_minute + duration_minutes <= 60),

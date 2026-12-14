@@ -111,6 +111,7 @@ import {
   isTestOnlyProactivePush,
   registerActivePhoneRoom,
 } from '../lib/proactiveBridge';
+import { formatMoveNoticeReason } from '../lib/transitNotice';
 import type { TvConfigResponse, TvRoomSession } from '../lib/tvTypes';
 import type {
   Character,
@@ -6913,6 +6914,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           const toPlaceLabel = movedNotice.to_place_name || targetMeta?.place.name || worldName;
           const toRoomLabel = movedNotice.to_room_name || targetMeta?.room.name || movedNotice.to_room_id;
           const targetLabel = `${toPlaceLabel} · ${toRoomLabel}`;
+          const displayMoveReason = formatMoveNoticeReason(movedNotice?.reason);
           const walkSec = followNoticeIsWalking
             ? computeTransitRemainingSec(
                 followNoticeArriveAt,
@@ -6937,7 +6939,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                 <span className="min-w-0 break-words leading-snug tabular-nums">
                   {followNoticeIsWalking
                     ? `${movedNotice.character_name} 正走向 ${targetLabel}（约 ${walkSec} 秒）...`
-                    : `${movedNotice.character_name}刚起身去了 ${targetLabel}${movedNotice.reason ? `（${movedNotice.reason}）` : ''}`}
+                    : `${movedNotice.character_name}刚起身去了 ${targetLabel}${displayMoveReason ? `（${displayMoveReason}）` : ''}`}
                 </span>
               </div>
               <div className="flex items-center gap-1.5 shrink-0 ml-auto">

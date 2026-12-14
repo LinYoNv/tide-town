@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  formatMoveNoticeReason,
   parseWalkCancelledPayload,
   shouldClearMovedNoticeOnWalkCancelled,
 } from './transitNotice.ts';
@@ -174,4 +175,45 @@ test('shouldClearMovedNoticeOnWalkCancelled preserves arrived notice (is_walking
     ),
     false,
   );
+});
+
+test('formatMoveNoticeReason maps internal source enums case-insensitively and trims whitespace', () => {
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ['minute_sync', '按日程安排'],
+    ['  MINUTE_SYNC  ', '按日程安排'],
+    ['schedule', '按日程安排'],
+    ['\tSchedule\n', '按日程安排'],
+    ['daily_regen', '按日程安排'],
+    [' Daily_Regen ', '按日程安排'],
+    ['user_interaction', '按对话约定'],
+    ['  USER_INTERACTION  ', '按对话约定'],
+    ['manual', '按你的安排'],
+    [' Manual ', '按你的安排'],
+    ['manual_invite', '按你的安排'],
+    ['  MANUAL_INVITE\t', '按你的安排'],
+    ['in_person_chat_hold', '继续陪你聊天'],
+    [' In_Person_Chat_Hold ', '继续陪你聊天'],
+  ];
+
+  for (const [input, expected] of cases) {
+    assert.equal(formatMoveNoticeReason(input), expected, `unexpected label for ${JSON.stringify(input)}`);
+  }
+});
+
+test('formatMoveNoticeReason returns empty string for empty, blank, nullish, or non-string inputs', () => {
+  assert.equal(formatMoveNoticeReason(), '');
+  assert.equal(formatMoveNoticeReason(undefined), '');
+  assert.equal(formatMoveNoticeReason(null), '');
+  assert.equal(formatMoveNoticeReason(''), '');
+  assert.equal(formatMoveNoticeReason('   \t\n  '), '');
+  assert.equal(formatMoveNoticeReason(123 as unknown as string), '');
+  assert.equal(formatMoveNoticeReason({} as unknown as string), '');
+});
+
+test('formatMoveNoticeReason preserves trimmed non-enum natural language reasons', () => {
+  assert.equal(formatMoveNoticeReason('想去咖啡馆看会儿书'), '想去咖啡馆看会儿书');
+  assert.equal(formatMoveNoticeReason('  去拿刚烤好的吐司  '), '去拿刚烤好的吐司');
+  assert.equal(formatMoveNoticeReason('  去 Cafe 买拿铁  '), '去 Cafe 买拿铁');
+  assert.equal(formatMoveNoticeReason('toString'), 'toString');
+  assert.equal(formatMoveNoticeReason('constructor'), 'constructor');
 });
