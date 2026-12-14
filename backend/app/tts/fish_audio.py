@@ -284,12 +284,24 @@ class FishAudioTTSProvider(TTSProvider):
         model_id = headers["model"]
 
         effective_proxy, proxy_desc = self._resolve_effective_proxy()
-        timeout = httpx.Timeout(self.timeout_seconds, connect=self.connect_timeout_seconds)
+        timeout = httpx.Timeout(
+            self.timeout_seconds,
+            connect=self.connect_timeout_seconds,
+            pool=min(5.0, self.timeout_seconds),
+        )
 
-        owns_client = self._external_client is None
-        if self._external_client is not None:
-            client = self._external_client
+        external_client = self._external_client
+        use_external = external_client is not None and not getattr(
+            external_client, "is_closed", False
+        )
+        owns_client = not use_external
+        if use_external and external_client is not None:
+            client = external_client
         else:
+            if external_client is not None:
+                logger.warning(
+                    "FishAudioTTSProvider external http_client is closed; falling back to temporary client"
+                )
             client_kwargs: dict[str, Any] = {
                 "timeout": timeout,
                 "trust_env": False,
@@ -305,7 +317,13 @@ class FishAudioTTSProvider(TTSProvider):
             for attempt in range(1, max_attempts + 1):
                 received_first_byte = False
                 try:
-                    async with client.stream("POST", url, headers=headers, json=payload) as response:
+                    async with client.stream(
+                        "POST",
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=timeout,
+                    ) as response:
                         status_code = response.status_code
 
                         if status_code == 200:

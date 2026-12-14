@@ -25,7 +25,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -726,6 +726,39 @@ def _parse_rerank_scores(payload: Any, *, doc_count: int) -> dict[int, float] | 
     return scores or None
 
 
+EMBEDDING_HTTP_MAX_CONNECTIONS = 24
+EMBEDDING_HTTP_MAX_KEEPALIVE_CONNECTIONS = 12
+EMBEDDING_HTTP_KEEPALIVE_EXPIRY_S = 30.0
+EMBEDDING_POOL_CONNECT_ERROR_RECYCLE_THRESHOLD = 3
+
+
+def build_embedding_http_client() -> httpx.AsyncClient:
+    """Create an isolated httpx.AsyncClient pool dedicated to embedding/rerank traffic."""
+    return httpx.AsyncClient(
+        limits=httpx.Limits(
+            max_connections=EMBEDDING_HTTP_MAX_CONNECTIONS,
+            max_keepalive_connections=EMBEDDING_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+            keepalive_expiry=EMBEDDING_HTTP_KEEPALIVE_EXPIRY_S,
+        ),
+        timeout=httpx.Timeout(10.0, connect=5.0, pool=3.0),
+    )
+
+
+def _build_request_timeout(
+    eff_timeout: float,
+    *,
+    connect_cap: float,
+    pool_cap: float = 3.0,
+) -> httpx.Timeout:
+    """Build per-request httpx.Timeout with bounded connect and pool wait limits."""
+    safe = max(0.5, float(eff_timeout))
+    return httpx.Timeout(
+        safe,
+        connect=min(connect_cap, safe),
+        pool=min(pool_cap, safe),
+    )
+
+
 class EmbeddingClient:
     """Explicit-route HTTP client for `/embeddings` and optional `/rerank`.
 
@@ -746,6 +779,8 @@ class EmbeddingClient:
         secrets: Any | None = None,
         wire_inspector: Any | None = None,
         http_client: httpx.AsyncClient | None = None,
+        owns_http_client: bool = False,
+        http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -753,6 +788,158 @@ class EmbeddingClient:
         self.secrets = secrets or getattr(llm_client, "secrets", None)
         self.wire_inspector = wire_inspector or getattr(llm_client, "wire_inspector", None)
         self._http_client = http_client or getattr(llm_client, "_http_client", None)
+        self._owns_http_client = bool(owns_http_client)
+        self._http_client_factory = http_client_factory
+        self._pool_lock = asyncio.Lock()
+        self._consecutive_connect_errors = 0
+
+    async def aclose(self) -> None:
+        """Close the dedicated HTTP client pool when owned by this EmbeddingClient."""
+        if not self._owns_http_client:
+            return
+        async with self._pool_lock:
+            client = self._http_client
+            if client is None or getattr(client, "is_closed", False):
+                return
+            self._http_client = None
+            self._consecutive_connect_errors = 0
+        await client.aclose()
+
+    async def _recycle_owned_http_client(
+        self,
+        *,
+        failed_client: httpx.AsyncClient,
+        reason: str,
+    ) -> httpx.AsyncClient | None:
+        """Replace an unhealthy owned HTTP pool once under lock and close the stale pool."""
+        if not self._owns_http_client or self._http_client_factory is None:
+            return None
+        stale_client: httpx.AsyncClient | None = None
+        async with self._pool_lock:
+            if self._http_client is failed_client:
+                new_client = self._http_client_factory()
+                self._http_client = new_client
+                self._consecutive_connect_errors = 0
+                stale_client = failed_client
+                logger.warning(
+                    "Recycled dedicated embedding HTTP pool (reason=%s)",
+                    reason,
+                )
+            else:
+                new_client = self._http_client
+                if new_client is not None and getattr(new_client, "is_closed", False):
+                    new_client = None
+        if stale_client is not None and not getattr(stale_client, "is_closed", False):
+            try:
+                await stale_client.aclose()
+            except Exception as close_exc:
+                logger.debug(
+                    "Ignoring error while closing stale embedding HTTP pool (reason=%s): %s",
+                    reason,
+                    close_exc,
+                )
+        return new_client
+
+    async def _record_connect_error_and_maybe_recycle(
+        self,
+        *,
+        failed_client: httpx.AsyncClient,
+        exc: Exception,
+        url: str,
+    ) -> None:
+        if not self._owns_http_client or self._http_client_factory is None:
+            return
+        should_recycle = False
+        error_count = 0
+        async with self._pool_lock:
+            if self._http_client is not failed_client:
+                return
+            self._consecutive_connect_errors += 1
+            error_count = self._consecutive_connect_errors
+            if error_count >= EMBEDDING_POOL_CONNECT_ERROR_RECYCLE_THRESHOLD:
+                should_recycle = True
+        if should_recycle:
+            logger.warning(
+                "Embedding HTTP pool reached %d consecutive %s errors (url=%s); triggering pool recycle",
+                error_count,
+                type(exc).__name__,
+                redact_url_secrets(url),
+            )
+            await self._recycle_owned_http_client(
+                failed_client=failed_client,
+                reason=type(exc).__name__,
+            )
+
+    async def _post_json(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        req_timeout: httpx.Timeout,
+        proxy_url: str | None,
+    ) -> httpx.Response:
+        """Execute a JSON POST with explicit per-request timeout and owned-pool self-healing."""
+        owned_client: httpx.AsyncClient | None = None
+        try:
+            client, owned_client = self._acquire_http_client(
+                timeout=req_timeout,
+                proxy_url=proxy_url,
+            )
+            using_managed_pool = owned_client is None and self._owns_http_client
+            can_recycle_pool = using_managed_pool and self._http_client_factory is not None
+            try:
+                resp = await client.post(url, headers=headers, json=body, timeout=req_timeout)
+                if using_managed_pool and self._http_client is client:
+                    self._consecutive_connect_errors = 0
+                return resp
+            except httpx.PoolTimeout:
+                if not can_recycle_pool:
+                    raise
+                logger.warning(
+                    "Embedding HTTP pool PoolTimeout (url=%s); recycling pool and retrying once",
+                    redact_url_secrets(url),
+                )
+                fresh_client = await self._recycle_owned_http_client(
+                    failed_client=client,
+                    reason="PoolTimeout",
+                )
+                if fresh_client is None:
+                    raise
+                try:
+                    resp = await fresh_client.post(
+                        url,
+                        headers=headers,
+                        json=body,
+                        timeout=req_timeout,
+                    )
+                except httpx.PoolTimeout:
+                    logger.warning(
+                        "Embedding HTTP pool retry after recycle still hit PoolTimeout (url=%s); degrading",
+                        redact_url_secrets(url),
+                    )
+                    raise
+                except (httpx.ConnectError, httpx.ConnectTimeout) as retry_exc:
+                    await self._record_connect_error_and_maybe_recycle(
+                        failed_client=fresh_client,
+                        exc=retry_exc,
+                        url=url,
+                    )
+                    raise
+                if self._http_client is fresh_client:
+                    self._consecutive_connect_errors = 0
+                return resp
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                if can_recycle_pool:
+                    await self._record_connect_error_and_maybe_recycle(
+                        failed_client=client,
+                        exc=exc,
+                        url=url,
+                    )
+                raise
+        finally:
+            if owned_client is not None:
+                await owned_client.aclose()
 
     async def _resolve_provider_for_purpose_detailed(
         self,
@@ -1012,7 +1199,9 @@ class EmbeddingClient:
             return None
 
         provider, model_id, route_params = resolved
-        eff_timeout = float(route_params.get("timeout_s", timeout_s))
+        raw_timeout = route_params.get("timeout_s")
+        eff_timeout = float(timeout_s if raw_timeout is None else raw_timeout)
+        req_timeout = _build_request_timeout(eff_timeout, connect_cap=5.0, pool_cap=3.0)
         url, headers, body = self._build_embedding_request(provider, model_id, clean_texts, route_params)
 
         wire_req = {
@@ -1022,13 +1211,15 @@ class EmbeddingClient:
             "body": {"model": model_id, "input_count": len(clean_texts)},
         }
         start = time.monotonic()
-        client, owned_client = self._acquire_http_client(
-            timeout=httpx.Timeout(eff_timeout, connect=min(5.0, eff_timeout)),
-            proxy_url=provider.get("proxy_url"),
-        )
 
         try:
-            resp = await client.post(url, headers=headers, json=body)
+            resp = await self._post_json(
+                url,
+                headers=headers,
+                body=body,
+                req_timeout=req_timeout,
+                proxy_url=provider.get("proxy_url"),
+            )
             latency_ms = int((time.monotonic() - start) * 1000)
             if resp.status_code != 200:
                 logger.warning(
@@ -1086,9 +1277,6 @@ class EmbeddingClient:
                 status="error",
             )
             return None
-        finally:
-            if owned_client is not None:
-                await owned_client.aclose()
 
     async def embed_text(
         self,
@@ -1121,7 +1309,9 @@ class EmbeddingClient:
             return None
 
         provider, model_id, route_params = resolved
-        eff_timeout = float(route_params.get("timeout_s", timeout_s))
+        raw_timeout = route_params.get("timeout_s")
+        eff_timeout = float(timeout_s if raw_timeout is None else raw_timeout)
+        req_timeout = _build_request_timeout(eff_timeout, connect_cap=3.0, pool_cap=3.0)
         url, headers, body = self._build_rerank_request(
             provider, model_id, query, documents, top_n=top_n
         )
@@ -1132,13 +1322,15 @@ class EmbeddingClient:
             "body": {"model": model_id, "document_count": len(documents)},
         }
         start = time.monotonic()
-        client, owned_client = self._acquire_http_client(
-            timeout=httpx.Timeout(eff_timeout, connect=min(3.0, eff_timeout)),
-            proxy_url=provider.get("proxy_url"),
-        )
 
         try:
-            resp = await client.post(url, headers=headers, json=body)
+            resp = await self._post_json(
+                url,
+                headers=headers,
+                body=body,
+                req_timeout=req_timeout,
+                proxy_url=provider.get("proxy_url"),
+            )
             latency_ms = int((time.monotonic() - start) * 1000)
             if resp.status_code != 200:
                 logger.warning("Rerank upstream returned HTTP %d; skipping rerank", resp.status_code)
@@ -1173,9 +1365,6 @@ class EmbeddingClient:
         except Exception as exc:
             logger.warning("Rerank call failed (%s: %s); skipping rerank", type(exc).__name__, exc)
             return None
-        finally:
-            if owned_client is not None:
-                await owned_client.aclose()
 
     async def test_embedding(
         self,
@@ -1208,18 +1397,20 @@ class EmbeddingClient:
 
         provider, eff_model_id, route_params = resolved
         eff_timeout = max(1.0, float(timeout_s))
+        req_timeout = _build_request_timeout(eff_timeout, connect_cap=5.0, pool_cap=3.0)
         url, headers, body = self._build_embedding_request(
             provider, eff_model_id, [self._EMBEDDING_TEST_TEXT], route_params
         )
         safe_url = redact_url_secrets(url)
         start = time.monotonic()
-        owned_client: httpx.AsyncClient | None = None
         try:
-            client, owned_client = self._acquire_http_client(
-                timeout=httpx.Timeout(eff_timeout, connect=min(5.0, eff_timeout)),
+            resp = await self._post_json(
+                url,
+                headers=headers,
+                body=body,
+                req_timeout=req_timeout,
                 proxy_url=provider.get("proxy_url"),
             )
-            resp = await client.post(url, headers=headers, json=body)
             latency_ms = int((time.monotonic() - start) * 1000)
             if resp.status_code != 200:
                 detail = _extract_upstream_error_detail(resp)
@@ -1298,9 +1489,6 @@ class EmbeddingClient:
                 "message": None,
                 "error": f"请求失败（{type(exc).__name__}）: {_sanitize_error_text(str(exc))}",
             }
-        finally:
-            if owned_client is not None:
-                await owned_client.aclose()
 
     async def test_rerank(
         self,
@@ -1334,19 +1522,21 @@ class EmbeddingClient:
 
         provider, eff_model_id, _route_params = resolved
         eff_timeout = max(1.0, float(timeout_s))
+        req_timeout = _build_request_timeout(eff_timeout, connect_cap=3.0, pool_cap=3.0)
         docs = list(self._RERANK_TEST_DOCS)
         url, headers, body = self._build_rerank_request(
             provider, eff_model_id, self._RERANK_TEST_QUERY, docs, top_n=len(docs)
         )
         safe_url = redact_url_secrets(url)
         start = time.monotonic()
-        owned_client: httpx.AsyncClient | None = None
         try:
-            client, owned_client = self._acquire_http_client(
-                timeout=httpx.Timeout(eff_timeout, connect=min(3.0, eff_timeout)),
+            resp = await self._post_json(
+                url,
+                headers=headers,
+                body=body,
+                req_timeout=req_timeout,
                 proxy_url=provider.get("proxy_url"),
             )
-            resp = await client.post(url, headers=headers, json=body)
             latency_ms = int((time.monotonic() - start) * 1000)
             if resp.status_code != 200:
                 detail = _extract_upstream_error_detail(resp)
@@ -1432,9 +1622,6 @@ class EmbeddingClient:
                 "message": None,
                 "error": f"请求失败（{type(exc).__name__}）: {_sanitize_error_text(str(exc))}",
             }
-        finally:
-            if owned_client is not None:
-                await owned_client.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -1462,6 +1649,10 @@ class MemoryRetriever:
             llm_client=llm_client,
         )
         self.vector_store = vector_store or VectorStore(db=db)
+
+    async def aclose(self) -> None:
+        """Close owned HTTP resources held by `embedding_client`."""
+        await self.embedding_client.aclose()
 
     async def embed_text(
         self,

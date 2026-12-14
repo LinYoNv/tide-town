@@ -497,13 +497,20 @@ class NtfyWebhookChannel:
             if timeout_seconds is not None
             else self._timeout_seconds
         )
+        req_timeout = httpx.Timeout(
+            effective_timeout,
+            connect=min(5.0, effective_timeout),
+            pool=min(3.0, effective_timeout),
+        )
 
         owned_client: httpx.AsyncClient | None = None
         client = self._http_client
-        if client is None:
-            owned_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(effective_timeout, connect=min(5.0, effective_timeout))
-            )
+        if client is None or getattr(client, "is_closed", False):
+            if client is not None:
+                logger.warning(
+                    "NtfyWebhookChannel shared http_client is closed; falling back to temporary client"
+                )
+            owned_client = httpx.AsyncClient(timeout=req_timeout)
             client = owned_client
 
         try:
@@ -511,6 +518,7 @@ class NtfyWebhookChannel:
                 url,
                 headers=headers,
                 content=summary_body.encode("utf-8"),
+                timeout=req_timeout,
             )
             if 200 <= resp.status_code < 300:
                 return NtfySendResult(ok=True, status_code=resp.status_code)

@@ -48,7 +48,11 @@ from app.db.migrations import run_migrations
 from app.image_gen.service import ImageGenService
 from app.llm.client import LLMClient
 from app.llm.wire_inspector import WireInspector
-from app.memory.retriever import MemoryRetriever
+from app.memory.retriever import (
+    EmbeddingClient,
+    MemoryRetriever,
+    build_embedding_http_client,
+)
 from app.memory.summarizer import MemorySummarizer
 from app.proactive.dispatcher import PushDispatcher
 from app.proactive.engine import ProactiveEngine
@@ -78,6 +82,7 @@ logger = logging.getLogger(__name__)
 
 SHARED_HTTP_MAX_CONNECTIONS = 64
 SHARED_HTTP_MAX_KEEPALIVE_CONNECTIONS = 24
+SHARED_HTTP_KEEPALIVE_EXPIRY_S = 30.0
 DEFAULT_OPS_MAINTENANCE_CHECK_INTERVAL_S = 3600
 DEFAULT_OPS_NIGHTLY_HOUR = 4
 DEFAULT_MINUTE_SYNC_INTERVAL_S = 60
@@ -643,6 +648,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             limits=httpx.Limits(
                 max_connections=SHARED_HTTP_MAX_CONNECTIONS,
                 max_keepalive_connections=SHARED_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+                keepalive_expiry=SHARED_HTTP_KEEPALIVE_EXPIRY_S,
             ),
             timeout=httpx.Timeout(120.0, connect=10.0),
         )
@@ -721,10 +727,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         # M3 services: Worldbook, Character-Isolated Long-Term Memory, AirCoordinator, optional BackstageService
         worldbook_engine = WorldbookEngine(db=db, settings=cfg)
+        embedding_client = EmbeddingClient(
+            db=db,
+            settings=cfg,
+            llm_client=llm_client,
+            http_client=build_embedding_http_client(),
+            owns_http_client=True,
+            http_client_factory=build_embedding_http_client,
+        )
         memory_retriever = MemoryRetriever(
             db=db,
             settings=cfg,
             llm_client=llm_client,
+            embedding_client=embedding_client,
         )
         memory_summarizer = MemorySummarizer(
             db=db,
@@ -963,6 +978,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await flush_fn(timeout=5.0)
             active_transit = getattr(app.state.container, "transit_service", None) or transit_service
             await active_transit.stop()
+            retriever_close_fn = getattr(memory_retriever, "aclose", None)
+            if callable(retriever_close_fn):
+                try:
+                    await retriever_close_fn()
+                except Exception as exc:
+                    logger.warning("Failed to close memory_retriever HTTP pool cleanly: %s", exc)
             close_fn = getattr(llm_client, "aclose", None)
             if callable(close_fn):
                 await close_fn()
