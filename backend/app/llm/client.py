@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
 import uuid
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -63,7 +64,14 @@ _DATA_URI_EXTRACT_RE = re.compile(
     re.DOTALL,
 )
 _INTERNAL_PARAM_KEYS = frozenset(
-    {"timeout_s", "connect_timeout_s", "stream", "disable_thinking", "gemini_disable_safety"}
+    {
+        "timeout_s",
+        "connect_timeout_s",
+        "first_token_timeout_s",
+        "stream",
+        "disable_thinking",
+        "gemini_disable_safety",
+    }
 )
 _CROSS_PROTOCOL_COMMON_PARAM_KEYS = frozenset(
     {
@@ -73,12 +81,17 @@ _CROSS_PROTOCOL_COMMON_PARAM_KEYS = frozenset(
         "stop",
         "timeout_s",
         "connect_timeout_s",
+        "first_token_timeout_s",
         "disable_thinking",
         "stream",
     }
 )
 _FALLBACK_FORBIDDEN_PURPOSES = frozenset({"embedding", "rerank"})
 DEFAULT_PRIMARY_RETRY_BACKOFF_S: float = 0.6
+DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S: float = 30.0
+_TIMEOUT_NETWORK_ERROR_TYPES = frozenset(
+    {"ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout", "TimeoutException"}
+)
 _OPEN_THOUGHT_TAGS: tuple[tuple[str, str], ...] = (
     ("<thought>", "</thought>"),
     ("<think>", "</think>"),
@@ -288,12 +301,125 @@ def _extract_error_status(exc: AppError) -> int | None:
     return exc.status_code
 
 
+class _FirstTokenTimeout(Exception):
+    """Internal sentinel raised exclusively when the first-token deadline expires."""
+
+
+@asynccontextmanager
+async def _abort_on_cancel_event(cancel_event: asyncio.Event | None) -> AsyncIterator[None]:
+    """Abort an awaited I/O operation immediately when ``cancel_event`` fires.
+
+    Executes the wrapped block in the current asyncio Task so anyio/httpcore cancel
+    scopes stay balanced, and restores task cancellation counts via ``uncancel()``
+    before raising a fresh ``asyncio.CancelledError``.
+    """
+    if cancel_event is None:
+        yield
+        return
+    if cancel_event.is_set():
+        raise asyncio.CancelledError("LLM call cancelled by cancel_event")
+
+    owner = asyncio.current_task()
+    if owner is None:
+        yield
+        return
+
+    triggered = False
+    finished = False
+    handled_cancel = False
+
+    async def _watch() -> None:
+        nonlocal triggered
+        await cancel_event.wait()
+        if not finished and not owner.done():
+            triggered = True
+            owner.cancel()
+
+    watcher = asyncio.create_task(_watch())
+    try:
+        yield
+        finished = True
+    except asyncio.CancelledError:
+        finished = True
+        if triggered:
+            handled_cancel = True
+            owner.uncancel()
+            raise asyncio.CancelledError("LLM call cancelled by cancel_event") from None
+        raise
+    except BaseException:
+        finished = True
+        raise
+    finally:
+        if not watcher.done():
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+        elif triggered and not handled_cancel:
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                owner.uncancel()
+                raise asyncio.CancelledError("LLM call cancelled by cancel_event") from None
+
+
+def _resolve_first_token_timeout_s(
+    purpose: str,
+    effective_params: dict[str, Any],
+) -> float | None:
+    """Resolve effective first-token timeout in seconds (``None`` means disabled).
+
+    - When ``"first_token_timeout_s"`` is present:
+      - ``None``, empty string, ``bool``, non-numeric, or non-finite values fall back to default.
+      - Values ``<= 0`` explicitly disable the first-token timeout (returns ``None``).
+      - Positive finite numbers return that float value.
+    - When absent: defaults to ``DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S`` (30s) for
+      ``purpose == "chat_main"``, and ``None`` for all other routes.
+    """
+    default_val: float | None = (
+        DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S if purpose == "chat_main" else None
+    )
+    if "first_token_timeout_s" not in effective_params:
+        return default_val
+
+    val = effective_params.get("first_token_timeout_s")
+    if val is None or isinstance(val, bool):
+        return default_val
+    if isinstance(val, str) and not val.strip():
+        return default_val
+
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return default_val
+    if not math.isfinite(parsed):
+        return default_val
+    if parsed <= 0:
+        return None
+    return parsed
+
+
+def _is_timeout_app_error(exc: AppError) -> bool:
+    """Return True if ``exc`` represents a first-token timeout or httpx transport timeout."""
+    if exc.code == "ERR_UPSTREAM_FIRST_TOKEN_TIMEOUT":
+        return True
+    if exc.code == "ERR_UPSTREAM_NETWORK":
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        return str(detail.get("error_type") or "") in _TIMEOUT_NETWORK_ERROR_TYPES
+    return False
+
+
 def _is_primary_transient_retryable(exc: AppError) -> bool:
     """Return True iff primary error qualifies for 1 short-backoff same-route retry before fallback.
 
-    HTTP 429 and 401/403/404 strictly return False (0 same-endpoint retries -> immediate fallback).
-    Timeouts, network/stream disconnects, HTTP 408/5xx, and HTTP 200 pseudo-success errors return True.
+    HTTP 429, 401/403/404, and all timeouts (first-token or httpx transport timeouts) strictly
+    return False (0 same-route retries -> immediate fallback to avoid double-waiting).
+    Fast transient errors (non-timeout network disconnects, HTTP 408/5xx, and HTTP 200
+    pseudo-success errors) return True.
     """
+    if _is_timeout_app_error(exc):
+        return False
     if exc.code == "ERR_UPSTREAM_RATE_LIMITED" or exc.status_code == 429:
         return False
     if exc.code in ("ERR_UPSTREAM_NETWORK", "ERR_PSEUDO_SUCCESS_ERROR"):
@@ -1516,6 +1642,12 @@ class LLMClient:
         stream_flag = bool(effective_params.get("stream", True))
         timeout_s = float(effective_params.get("timeout_s", 120.0))
         connect_timeout_s = float(effective_params.get("connect_timeout_s", 15.0))
+        first_token_timeout_s = _resolve_first_token_timeout_s(purpose, effective_params)
+        eff_connect_timeout_s = (
+            min(connect_timeout_s, first_token_timeout_s)
+            if first_token_timeout_s is not None
+            else connect_timeout_s
+        )
 
         url, headers, body, injected_disable_thinking = self._build_request_with_meta(
             provider=provider,
@@ -1584,7 +1716,7 @@ class LLMClient:
         thought_filter = _ThoughtStreamFilter(enabled=filter_english_cot)
         prefix_buffer = _PseudoErrorPrefixBuffer()
 
-        req_timeout = httpx.Timeout(timeout_s, connect=connect_timeout_s)
+        req_timeout = httpx.Timeout(timeout_s, connect=eff_connect_timeout_s)
         owned_client: httpx.AsyncClient | None = None
         client = self._http_client
         if client is None or client.is_closed:
@@ -1594,6 +1726,20 @@ class LLMClient:
         attempt_body = body
         attempt_injected = injected_disable_thinking
         pending_thinking_cache_key: tuple[str, str, str, str] | None = None
+
+        got_first_token = False
+        first_token_ms: int | None = None
+        ft_deadline: float | None = (
+            (time.monotonic() + first_token_timeout_s)
+            if first_token_timeout_s is not None
+            else None
+        )
+
+        def _mark_first_token() -> None:
+            nonlocal got_first_token, first_token_ms
+            if not got_first_token:
+                got_first_token = True
+                first_token_ms = int((time.monotonic() - attempt_start) * 1000)
 
         try:
             async with AsyncExitStack() as stack:
@@ -1607,11 +1753,28 @@ class LLMClient:
                     }
                     state.wire_request = wire_request
                     attempt_stack = AsyncExitStack()
-                    resp = await attempt_stack.enter_async_context(
-                        client.stream(
+                    try:
+                        stream_cm = client.stream(
                             "POST", url, headers=headers, json=attempt_body, timeout=req_timeout
                         )
-                    )
+                        if ft_deadline is not None:
+                            remaining = ft_deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise _FirstTokenTimeout()
+                            try:
+                                async with _abort_on_cancel_event(cancel_event):
+                                    resp = await asyncio.wait_for(
+                                        attempt_stack.enter_async_context(stream_cm),
+                                        timeout=remaining,
+                                    )
+                            except asyncio.TimeoutError as exc:
+                                raise _FirstTokenTimeout() from exc
+                        else:
+                            async with _abort_on_cancel_event(cancel_event):
+                                resp = await attempt_stack.enter_async_context(stream_cm)
+                    except BaseException:
+                        await attempt_stack.aclose()
+                        raise
                     if resp.status_code in (400, 422) and attempt_injected:
                         try:
                             raw_err = await resp.aread()
@@ -1651,6 +1814,11 @@ class LLMClient:
                             raise asyncio.CancelledError(
                                 "LLM call cancelled before disable_thinking fallback retry"
                             )
+                        ft_deadline = (
+                            (time.monotonic() + first_token_timeout_s)
+                            if first_token_timeout_s is not None
+                            else None
+                        )
                         continue
 
                     stack.push_async_callback(attempt_stack.aclose)
@@ -1744,7 +1912,8 @@ class LLMClient:
                 stream_error: str | None = None
                 pseudo_preview: str = ""
 
-                async for raw_chunk in response.aiter_bytes():
+                byte_iter = response.aiter_bytes().__aiter__()
+                while True:
                     if cancel_event is not None and cancel_event.is_set():
                         latency_ms = int((time.monotonic() - attempt_start) * 1000)
                         await _record(
@@ -1758,6 +1927,25 @@ class LLMClient:
                         )
                         state.aborted_recorded = True
                         raise asyncio.CancelledError("LLM stream cancelled by cancel_event")
+
+                    try:
+                        if not got_first_token and ft_deadline is not None:
+                            remaining = ft_deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise _FirstTokenTimeout()
+                            try:
+                                async with _abort_on_cancel_event(cancel_event):
+                                    raw_chunk = await asyncio.wait_for(
+                                        byte_iter.__anext__(),
+                                        timeout=remaining,
+                                    )
+                            except asyncio.TimeoutError as exc:
+                                raise _FirstTokenTimeout() from exc
+                        else:
+                            async with _abort_on_cancel_event(cancel_event):
+                                raw_chunk = await byte_iter.__anext__()
+                    except StopAsyncIteration:
+                        break
 
                     decoded = decoder.decode(raw_chunk, final=False)
                     if not decoded:
@@ -1807,6 +1995,12 @@ class LLMClient:
                                 raw_thought_parts=raw_thought_parts,
                                 content_parts=content_parts,
                             )
+                            if not got_first_token and pseudo_err is None:
+                                if any(
+                                    ch.kind in ("thought", "content") and bool(ch.delta.strip())
+                                    for ch in out_chunks
+                                ) or any(bool(text.strip()) for _k, text in extracted):
+                                    _mark_first_token()
                             for ch in out_chunks:
                                 state.emitted_any = True
                                 yield ch
@@ -2003,6 +2197,8 @@ class LLMClient:
                     )
 
                 full_raw_thought = "".join(raw_thought_parts)
+                if not got_first_token and (full_content.strip() or full_raw_thought.strip()):
+                    _mark_first_token()
                 display_thought, raw_reasoning = split_english_cot(
                     full_raw_thought, enabled=filter_english_cot
                 )
@@ -2023,18 +2219,18 @@ class LLMClient:
                     fallback_from_trace_id=fallback_from_trace_id,
                 )
 
-                await _record(
-                    "ok",
-                    {
-                        "status_code": 200,
-                        "latency_ms": latency_ms,
-                        "retries": total_retries,
-                        "usage": usage,
-                        "content_chars": len(full_content),
-                        "thought_chars": len(display_thought),
-                        "raw_reasoning": raw_reasoning,
-                    },
-                )
+                ok_meta: dict[str, Any] = {
+                    "status_code": 200,
+                    "latency_ms": latency_ms,
+                    "retries": total_retries,
+                    "usage": usage,
+                    "content_chars": len(full_content),
+                    "thought_chars": len(display_thought),
+                    "raw_reasoning": raw_reasoning,
+                }
+                if first_token_ms is not None:
+                    ok_meta["first_token_ms"] = first_token_ms
+                await _record("ok", ok_meta)
                 yield LLMStreamChunk(kind="done", result=result)
 
         except asyncio.CancelledError:
@@ -2055,6 +2251,31 @@ class LLMClient:
                 except Exception:
                     pass
             raise
+        except _FirstTokenTimeout as exc:
+            latency_ms = int((time.monotonic() - attempt_start) * 1000)
+            total_retries = prior_retries + retries_done
+            limit_s = first_token_timeout_s if first_token_timeout_s is not None else 0.0
+            err_meta = {
+                "latency_ms": latency_ms,
+                "retries": total_retries,
+                "error": f"FirstTokenTimeout: >{limit_s:g}s without first token",
+                "timeout_stage": "first_token",
+                "first_token_timeout_s": limit_s,
+            }
+            state.error_meta = err_meta
+            if record_trace_on_error:
+                await _record("error", err_meta)
+            raise AppError(
+                "ERR_UPSTREAM_FIRST_TOKEN_TIMEOUT",
+                f"上游模型首字生成超时（>{limit_s:g}s 未开始输出）",
+                status_code=504,
+                detail={
+                    "trace_id": trace_id,
+                    "first_token_timeout_s": limit_s,
+                    "timeout_stage": "first_token",
+                    "error_type": "FirstTokenTimeout",
+                },
+            ) from exc
         except AppError:
             raise
         except httpx.HTTPError as exc:
@@ -2111,33 +2332,127 @@ class LLMClient:
 
         primary_trace_id = f"tr_{uuid.uuid4().hex[:16]}"
         primary_start_mono = time.monotonic()
+        primary_provider = primary_route.provider
 
-        # When no valid fallback target is configured, preserve exact legacy 0-retry behavior.
-        if fallback_route is None:
-            single_state = _AttemptState()
-            async for chunk in self._stream_single_attempt(
-                purpose=purpose,
-                resolved_route=primary_route,
-                system_prompt=system_prompt,
-                messages=messages,
-                manifest=manifest,
-                character_id=character_id,
-                effective_params=merged_params,
-                cancel_event=cancel_event,
-                disable_thinking=disable_thinking,
+        async def _record_primary_aborted(
+            wire_request: dict[str, Any],
+            retries_used: int,
+            *,
+            shield: bool = False,
+        ) -> None:
+            coro = self.wire_inspector.record_trace(
                 trace_id=primary_trace_id,
-                state=single_state,
-                record_trace_on_error=True,
-                start_mono=primary_start_mono,
-            ):
-                yield chunk
+                purpose=purpose,
+                character_id=character_id,
+                provider_id=primary_provider["id"],
+                model_id=primary_route.model_id,
+                manifest=manifest,
+                wire_request=wire_request,
+                response_meta={
+                    "aborted": True,
+                    "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
+                    "retries": retries_used,
+                },
+                status="aborted",
+            )
+            if shield:
+                try:
+                    await asyncio.shield(coro)
+                except Exception:
+                    pass
+            else:
+                await coro
+
+        # When no valid fallback target is configured:
+        # - Preserve exact 0-retry behavior for HTTP 5xx, 429, httpx network/timeout errors, etc.
+        # - Policy 2A: on ERR_UPSTREAM_FIRST_TOKEN_TIMEOUT (when not cancelled), run cancellable
+        #   backoff and retry primary ONCE (total 2 attempts).
+        if fallback_route is None:
+            for attempt_idx in range(2):
+                single_state = _AttemptState()
+                try:
+                    async for chunk in self._stream_single_attempt(
+                        purpose=purpose,
+                        resolved_route=primary_route,
+                        system_prompt=system_prompt,
+                        messages=messages,
+                        manifest=manifest,
+                        character_id=character_id,
+                        effective_params=merged_params,
+                        cancel_event=cancel_event,
+                        disable_thinking=disable_thinking,
+                        trace_id=primary_trace_id,
+                        state=single_state,
+                        prior_retries=attempt_idx,
+                        record_trace_on_error=False,
+                        start_mono=primary_start_mono,
+                    ):
+                        yield chunk
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except AppError as exc:
+                    retries_used = attempt_idx + single_state.retries_done
+                    if cancel_event is not None and cancel_event.is_set():
+                        await _record_primary_aborted(single_state.wire_request, retries_used)
+                        raise asyncio.CancelledError("LLM call cancelled after primary failure")
+
+                    if attempt_idx == 0 and exc.code == "ERR_UPSTREAM_FIRST_TOKEN_TIMEOUT":
+                        ft_limit_raw = (exc.detail or {}).get("first_token_timeout_s")
+                        ft_limit = float(ft_limit_raw) if isinstance(ft_limit_raw, (int, float)) else 0.0
+                        logger.warning(
+                            "Primary LLM route hit first-token timeout without fallback "
+                            "(purpose=%s, provider=%s, model=%s, limit=%.1fs); "
+                            "retrying primary once after %.2fs backoff",
+                            purpose,
+                            primary_provider["id"],
+                            primary_route.model_id,
+                            ft_limit,
+                            self.primary_retry_backoff_s,
+                        )
+                        try:
+                            cancelled_sleep = await _sleep_cancellable(
+                                self.primary_retry_backoff_s, cancel_event
+                            )
+                        except asyncio.CancelledError:
+                            await _record_primary_aborted(
+                                single_state.wire_request, retries_used, shield=True
+                            )
+                            raise
+                        if cancelled_sleep:
+                            await _record_primary_aborted(single_state.wire_request, retries_used)
+                            raise asyncio.CancelledError(
+                                "LLM call cancelled during first-token timeout retry backoff"
+                            )
+                        continue
+
+                    err_meta: dict[str, Any] = {
+                        **(single_state.error_meta or {}),
+                        "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
+                        "retries": retries_used,
+                    }
+                    if single_state.thinking_fallback_used:
+                        err_meta.setdefault("thinking_param_fallback", True)
+                    await self.wire_inspector.record_trace(
+                        trace_id=primary_trace_id,
+                        purpose=purpose,
+                        character_id=character_id,
+                        provider_id=primary_provider["id"],
+                        model_id=primary_route.model_id,
+                        manifest=manifest,
+                        wire_request=single_state.wire_request,
+                        response_meta=err_meta,
+                        status="error",
+                    )
+                    raise
             return
 
         # Fallback target is active:
-        # - Primary transient error (timeout/network/5xx/408/HTTP 200 pseudo-error): 0.6s backoff + 1 same-route retry
-        # - Primary HTTP 429 or 401/403/404 (non-transient): strictly 0 same-route retry -> immediate fallback
+        # - Primary fast transient error (non-timeout network/5xx/408/HTTP 200 pseudo-error):
+        #   short backoff + 1 same-route retry before fallback
+        # - Primary timeouts (first-token or httpx ReadTimeout/ConnectTimeout/...), HTTP 429,
+        #   and 401/403/404: strictly 0 same-route retry -> immediate fallback
         # - CancelledError / cancel_event: strictly never retry or fallback
-        primary_provider = primary_route.provider
         fallback_provider = fallback_route.provider
         last_primary_err: AppError | None = None
         last_primary_state = _AttemptState()
@@ -2175,21 +2490,7 @@ class LLMClient:
                 primary_retries_used = attempt_idx + state.retries_done
 
                 if cancel_event is not None and cancel_event.is_set():
-                    await self.wire_inspector.record_trace(
-                        trace_id=primary_trace_id,
-                        purpose=purpose,
-                        character_id=character_id,
-                        provider_id=primary_provider["id"],
-                        model_id=primary_route.model_id,
-                        manifest=manifest,
-                        wire_request=last_primary_state.wire_request,
-                        response_meta={
-                            "aborted": True,
-                            "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
-                            "retries": primary_retries_used,
-                        },
-                        status="aborted",
-                    )
+                    await _record_primary_aborted(last_primary_state.wire_request, primary_retries_used)
                     raise asyncio.CancelledError("LLM call cancelled after primary failure")
 
                 if attempt_idx == 0 and _is_primary_transient_retryable(exc):
@@ -2208,43 +2509,12 @@ class LLMClient:
                             self.primary_retry_backoff_s, cancel_event
                         )
                     except asyncio.CancelledError:
-                        try:
-                            await asyncio.shield(
-                                self.wire_inspector.record_trace(
-                                    trace_id=primary_trace_id,
-                                    purpose=purpose,
-                                    character_id=character_id,
-                                    provider_id=primary_provider["id"],
-                                    model_id=primary_route.model_id,
-                                    manifest=manifest,
-                                    wire_request=last_primary_state.wire_request,
-                                    response_meta={
-                                        "aborted": True,
-                                        "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
-                                        "retries": primary_retries_used,
-                                    },
-                                    status="aborted",
-                                )
-                            )
-                        except Exception:
-                            pass
+                        await _record_primary_aborted(
+                            last_primary_state.wire_request, primary_retries_used, shield=True
+                        )
                         raise
                     if cancelled_sleep:
-                        await self.wire_inspector.record_trace(
-                            trace_id=primary_trace_id,
-                            purpose=purpose,
-                            character_id=character_id,
-                            provider_id=primary_provider["id"],
-                            model_id=primary_route.model_id,
-                            manifest=manifest,
-                            wire_request=last_primary_state.wire_request,
-                            response_meta={
-                                "aborted": True,
-                                "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
-                                "retries": primary_retries_used,
-                            },
-                            status="aborted",
-                        )
+                        await _record_primary_aborted(last_primary_state.wire_request, primary_retries_used)
                         raise asyncio.CancelledError("LLM call cancelled during primary retry backoff")
 
                     if primary_emitted_any:
@@ -2266,21 +2536,7 @@ class LLMClient:
 
         assert last_primary_err is not None
         if cancel_event is not None and cancel_event.is_set():
-            await self.wire_inspector.record_trace(
-                trace_id=primary_trace_id,
-                purpose=purpose,
-                character_id=character_id,
-                provider_id=primary_provider["id"],
-                model_id=primary_route.model_id,
-                manifest=manifest,
-                wire_request=last_primary_state.wire_request,
-                response_meta={
-                    "aborted": True,
-                    "latency_ms": int((time.monotonic() - primary_start_mono) * 1000),
-                    "retries": primary_retries_used,
-                },
-                status="aborted",
-            )
+            await _record_primary_aborted(last_primary_state.wire_request, primary_retries_used)
             raise asyncio.CancelledError("LLM call cancelled before fallback dispatch")
 
         primary_error_code = last_primary_err.code

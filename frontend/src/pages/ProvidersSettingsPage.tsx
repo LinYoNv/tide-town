@@ -44,6 +44,7 @@ import {
   RotateCcw,
   ArrowRight,
   Tv,
+  Clock,
 } from 'lucide-react';
 import { api, buildApiUrl } from '../lib/api';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
@@ -77,6 +78,14 @@ import {
   resolveSingleOwnerWriteTarget,
   type ModelCapability,
 } from '../lib/providerProtocolHelpers';
+import {
+  DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S,
+  MAX_FIRST_TOKEN_TIMEOUT_S,
+  applyFirstTokenTimeoutToParams,
+  isFirstTokenTimeoutDirty,
+  readFirstTokenTimeoutInput,
+  validateFirstTokenTimeoutInput,
+} from '../lib/routeTimeoutConfig';
 
 const TtsProactiveSettingsPanel = lazy(() =>
   import('../components/TtsProactiveSettingsPanel').then((m) => ({
@@ -634,6 +643,12 @@ export function ProvidersSettingsPage() {
   const [savedRoutesMap, setSavedRoutesMap] = useState<Record<ModelPurpose, ModelRoute>>(
     createInitialRoutesMap,
   );
+  const [chatMainFirstTokenTimeoutInput, setChatMainFirstTokenTimeoutInput] = useState<string>(
+    String(DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S),
+  );
+  const [chatMainTimeoutBadInput, setChatMainTimeoutBadInput] = useState(false);
+  const [chatMainTimeoutTouched, setChatMainTimeoutTouched] = useState(false);
+  const chatMainFirstTokenTimeoutInputRef = useRef<HTMLInputElement | null>(null);
   const [loadingProviders, setLoadingProviders] = useState(() => initialTab === 'providers');
   const providersLoadedRef = useRef(false);
   const providersFetchingRef = useRef(false);
@@ -672,14 +687,30 @@ export function ProvidersSettingsPage() {
     }
     setRoutesMap(next);
     setSavedRoutesMap(next);
+    setChatMainFirstTokenTimeoutInput(readFirstTokenTimeoutInput(next.chat_main?.params));
+    setChatMainTimeoutBadInput(false);
+    setChatMainTimeoutTouched(false);
   }, []);
+
+  const chatMainTimeoutValidation = useMemo(
+    () =>
+      chatMainTimeoutBadInput
+        ? validateFirstTokenTimeoutInput('invalid')
+        : validateFirstTokenTimeoutInput(chatMainFirstTokenTimeoutInput),
+    [chatMainFirstTokenTimeoutInput, chatMainTimeoutBadInput],
+  );
 
   const routesDirty = useMemo(
     () =>
       ALL_PURPOSES.some(
         (p) => normalizeRouteForDirtyCheck(routesMap[p]) !== normalizeRouteForDirtyCheck(savedRoutesMap[p]),
+      ) ||
+      isFirstTokenTimeoutDirty(
+        savedRoutesMap.chat_main?.params,
+        chatMainFirstTokenTimeoutInput,
+        chatMainTimeoutBadInput,
       ),
-    [routesMap, savedRoutesMap],
+    [routesMap, savedRoutesMap, chatMainFirstTokenTimeoutInput, chatMainTimeoutBadInput],
   );
 
   const loadProvidersAndRoutes = useCallback(async () => {
@@ -1371,6 +1402,13 @@ export function ProvidersSettingsPage() {
     return null;
   };
 
+  const validateRouteParams = (): string | null => {
+    if (!chatMainTimeoutValidation.ok) {
+      return chatMainTimeoutValidation.error;
+    }
+    return null;
+  };
+
   const buildRoutesPayload = (): ModelRoute[] =>
     ALL_PURPOSES.map((p) => {
       const r = routesMap[p];
@@ -1397,6 +1435,12 @@ export function ProvidersSettingsPage() {
             ? r.fallback_provider_key_id
             : null;
 
+      const baseParams = r?.params ?? {};
+      const nextParams =
+        p === 'chat_main' && chatMainTimeoutValidation.ok
+          ? applyFirstTokenTimeoutToParams(baseParams, chatMainTimeoutValidation.value)
+          : baseParams;
+
       return {
         purpose: p,
         provider_id: pid,
@@ -1405,7 +1449,7 @@ export function ProvidersSettingsPage() {
         fallback_provider_id: fbPid,
         fallback_provider_key_id: validFbKeyId,
         fallback_model_id: fbMid,
-        params: r?.params ?? {},
+        params: nextParams,
       };
     });
 
@@ -1413,6 +1457,13 @@ export function ProvidersSettingsPage() {
     const validationErr = validateFallbackRoutes();
     if (validationErr) {
       pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: validationErr });
+      return;
+    }
+    const paramsErr = validateRouteParams();
+    if (paramsErr) {
+      setChatMainTimeoutTouched(true);
+      chatMainFirstTokenTimeoutInputRef.current?.focus();
+      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: paramsErr });
       return;
     }
     setSavingRoutes(true);
@@ -1440,6 +1491,13 @@ export function ProvidersSettingsPage() {
     const validationErr = validateFallbackRoutes();
     if (validationErr) {
       pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: validationErr });
+      return;
+    }
+    const paramsErr = validateRouteParams();
+    if (paramsErr) {
+      setChatMainTimeoutTouched(true);
+      chatMainFirstTokenTimeoutInputRef.current?.focus();
+      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: paramsErr });
       return;
     }
     setApplyingUtility(true);
@@ -3126,6 +3184,23 @@ export function ProvidersSettingsPage() {
                 utilityRoute,
                 providerById,
               );
+              const chatMainTimeoutHintId = 'chat-main-first-token-timeout-hint';
+              const chatMainTimeoutErrorId = 'chat-main-first-token-timeout-error';
+              const showChatMainTimeoutError =
+                chatMainTimeoutTouched && !chatMainTimeoutValidation.ok;
+              const chatMainTimeoutDescribedBy = showChatMainTimeoutError
+                ? `${chatMainTimeoutHintId} ${chatMainTimeoutErrorId}`
+                : chatMainTimeoutHintId;
+              const isChatMainTimeoutDisabled =
+                chatMainTimeoutValidation.ok && chatMainTimeoutValidation.value === 0;
+              const isChatMainTimeoutDefault =
+                chatMainTimeoutValidation.ok &&
+                (chatMainTimeoutValidation.value === undefined ||
+                  chatMainTimeoutValidation.value === DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S);
+              const showChatMainTimeoutReset =
+                chatMainTimeoutBadInput ||
+                chatMainFirstTokenTimeoutInput.trim() !==
+                  String(DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S);
 
               return (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -3147,6 +3222,98 @@ export function ProvidersSettingsPage() {
                       </div>
 
                       {renderRouteSelectors('chat_main', true)}
+
+                      <div className="rounded-xl bg-[#FAF7F2] border border-[#EFE8DC] p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <label
+                              htmlFor="chat-main-first-token-timeout"
+                              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#2C2520] cursor-pointer"
+                            >
+                              <Clock
+                                className="w-3.5 h-3.5 text-[#C86D4E] shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span>首字生成超时</span>
+                            </label>
+                            {isChatMainTimeoutDisabled && (
+                              <span className="px-2 py-0.5 rounded-full bg-[#EFE9DF] border border-[#DFD5C7] text-[#5C5149] text-[10px] font-medium">
+                                已关闭
+                              </span>
+                            )}
+                            {isChatMainTimeoutDefault && (
+                              <span className="px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#E8BFA9] text-[#B35B3D] text-[10px] font-medium">
+                                默认 {DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S}s
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <input
+                              ref={chatMainFirstTokenTimeoutInputRef}
+                              id="chat-main-first-token-timeout"
+                              name="chat_main_first_token_timeout_s"
+                              data-testid="route-first-token-timeout-chat_main"
+                              type="number"
+                              inputMode="numeric"
+                              autoComplete="off"
+                              min={0}
+                              max={MAX_FIRST_TOKEN_TIMEOUT_S}
+                              step={5}
+                              value={chatMainFirstTokenTimeoutInput}
+                              aria-invalid={showChatMainTimeoutError ? 'true' : 'false'}
+                              aria-describedby={chatMainTimeoutDescribedBy}
+                              onChange={(e) => {
+                                setChatMainFirstTokenTimeoutInput(e.target.value);
+                                setChatMainTimeoutBadInput(e.target.validity.badInput);
+                              }}
+                              onBlur={() => setChatMainTimeoutTouched(true)}
+                              className={`w-20 min-h-[34px] pointer-coarse:min-h-11 px-2.5 py-1 rounded-lg bg-white border text-xs font-mono text-[#2C2520] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] ${
+                                showChatMainTimeoutError
+                                  ? 'border-[#A63530] bg-[#FEF5F4] focus:border-[#A63530]'
+                                  : 'border-[#E8E0D5] focus:border-[#C86D4E]'
+                              }`}
+                            />
+                            <span className="text-xs text-[#6E6259]">秒</span>
+                            {showChatMainTimeoutReset && (
+                              <button
+                                type="button"
+                                data-testid="route-first-token-timeout-reset-chat_main"
+                                aria-label="重置默认首字生成超时"
+                                onClick={() => {
+                                  setChatMainFirstTokenTimeoutInput(
+                                    String(DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S),
+                                  );
+                                  setChatMainTimeoutBadInput(false);
+                                  setChatMainTimeoutTouched(false);
+                                }}
+                                className="min-h-[30px] pointer-coarse:min-h-11 px-2 py-1 rounded-lg bg-white hover:bg-[#F5EFE6] border border-[#E4D8C8] text-[11px] font-medium text-[#6E6259] hover:text-[#2C2520] motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+                              >
+                                重置默认
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <p
+                          id={chatMainTimeoutHintId}
+                          className="text-[11px] text-[#6E6259] leading-relaxed"
+                        >
+                          默认 30 秒（填 0 关闭）。超过该时间仍未开始生成（含思考或正文），配了回退模型将直接切换，未配回退时原线路重试 1 次。
+                        </p>
+
+                        {showChatMainTimeoutError && !chatMainTimeoutValidation.ok && (
+                          <p
+                            id={chatMainTimeoutErrorId}
+                            role="alert"
+                            data-testid="route-first-token-timeout-error-chat_main"
+                            className="flex items-center gap-1.5 text-[11px] text-[#A63530] leading-relaxed"
+                          >
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>{chatMainTimeoutValidation.error}</span>
+                          </p>
+                        )}
+                      </div>
                     </div>
 
                     {/* Chat Main Optional Fallback Slot */}
@@ -3171,7 +3338,7 @@ export function ProvidersSettingsPage() {
                             )}
                           </div>
                           <p className="text-[11px] text-[#6E6259] leading-relaxed">
-                            主模型报错重试后仍失败时，自动切换此备用模型重新生成（流式中途断流也会自动清空半截气泡重来）
+                            主模型报错或首字超时未开始生成时，自动切换此备用模型重新生成（流式中途断流也会自动清空半截气泡重来）
                           </p>
                         </div>
 

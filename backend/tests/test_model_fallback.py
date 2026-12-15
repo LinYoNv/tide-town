@@ -9,7 +9,7 @@ Covers:
    cleanup without orphaned `fallback_model_id`). Guarded with `@_SKIP_WITHOUT_FASTAPI`.
 3. Retry -> fallback strategy in `LLMClient`:
    - Zero-regression 0-retry behavior when no fallback is configured (5xx / 429 / timeout).
-   - Transient primary failures (HTTP 502, ReadTimeout, HTTP 200 pseudo-success) retry once
+   - Transient primary failures (HTTP 502, ConnectError, HTTP 200 pseudo-success) retry once
      on primary then switch to fallback (`primary=2, fallback=1, total=3`), and short-circuit
      if the primary retry succeeds (`primary=2, fallback=0`).
    - Bare HTTP 429, 401, and 403 strictly perform 0 primary retries and switch immediately
@@ -938,7 +938,7 @@ async def test_no_fallback_configured_preserves_zero_regression_behavior(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure_mode", ["http_502", "timeout", "pseudo_success"])
+@pytest.mark.parametrize("failure_mode", ["http_502", "connect_error", "pseudo_success"])
 async def test_primary_transient_errors_retry_once_then_switch_to_fallback(
     tmp_path: Path,
     failure_mode: str,
@@ -951,8 +951,8 @@ async def test_primary_transient_errors_retry_once_then_switch_to_fallback(
             counts["primary"] += 1
             if failure_mode == "http_502":
                 return httpx.Response(502, text="Upstream 502 Bad Gateway")
-            if failure_mode == "timeout":
-                raise httpx.ReadTimeout("primary read timeout", request=request)
+            if failure_mode == "connect_error":
+                raise httpx.ConnectError("primary connect error", request=request)
             return httpx.Response(
                 200,
                 headers={"Content-Type": "text/event-stream"},

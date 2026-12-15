@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import secrets as py_secrets
 from typing import Any, Literal
 
@@ -468,6 +469,44 @@ def _validate_route_protocols(
                 )
 
 
+def _validate_and_normalize_route_params(
+    purpose: str,
+    raw_params: dict[str, Any] | None,
+) -> dict[str, Any]:
+    params = dict(raw_params or {})
+    if "first_token_timeout_s" in params and params["first_token_timeout_s"] is not None:
+        raw_ft = params["first_token_timeout_s"]
+        invalid = False
+        parsed_ft = 0.0
+        if isinstance(raw_ft, bool):
+            invalid = True
+        else:
+            try:
+                parsed_ft = float(raw_ft)
+            except (TypeError, ValueError):
+                invalid = True
+            else:
+                if not math.isfinite(parsed_ft):
+                    invalid = True
+                elif parsed_ft < 0 or (0 < parsed_ft < 5) or parsed_ft > 300:
+                    invalid = True
+        if invalid:
+            safe_val = str(raw_ft) if (isinstance(raw_ft, float) and not math.isfinite(raw_ft)) else raw_ft
+            raise AppError(
+                "ERR_VALIDATION",
+                "首字生成超时需为 0（关闭）或 5~300 秒之间的数字",
+                status_code=400,
+                detail={"purpose": purpose, "field": "first_token_timeout_s", "value": safe_val},
+            )
+        if parsed_ft == 0:
+            params["first_token_timeout_s"] = 0
+        elif parsed_ft.is_integer():
+            params["first_token_timeout_s"] = int(parsed_ft)
+        else:
+            params["first_token_timeout_s"] = parsed_ft
+    return params
+
+
 def _validate_and_normalize_route_items(
     items: list[ModelRouteItemUpdate],
 ) -> list[dict[str, Any]]:
@@ -527,6 +566,8 @@ def _validate_and_normalize_route_items(
                     },
                 )
 
+        normalized_params = _validate_and_normalize_route_params(item.purpose, item.params)
+
         normalized.append(
             {
                 "purpose": item.purpose,
@@ -537,7 +578,7 @@ def _validate_and_normalize_route_items(
                 "fallback_provider_id": fb_pid,
                 "fallback_provider_key_id": fb_pkid,
                 "fallback_model_id": fb_mid,
-                "params": item.params or {},
+                "params": normalized_params,
             }
         )
     return normalized
