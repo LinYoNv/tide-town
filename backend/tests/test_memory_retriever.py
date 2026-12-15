@@ -409,11 +409,15 @@ async def test_m3_07_embedding_degradation_and_dimension_switch_reindex(
         assert "原话印象" in r_unconf.relevant_memories_text
         _assert_clean_prompt_text(r_unconf)
 
-        # Configure embedding route -> mock HTTP 503 -> graceful degradation, zero exception
+        # Configure embedding route + persist active 4-dim vector so HTTP 503 & ReadTimeout exercise active bucket
         await _configure_route(
             db, secrets, purpose="embedding", provider_id="p_emb",
             base_url="https://emb.example.test/v1", model_id="bge-m3-v1"
         )
+        vec_4 = normalize_vector([1.0, 0.0, 0.0, 0.0])
+        assert vec_4 is not None
+        await retriever.vector_store.persist_vector(db, "char_a", m1, "bge-m3-v1", vec_4)
+
         with respx.mock(assert_all_called=True) as mock:
             mock.post("https://emb.example.test/v1/embeddings").mock(
                 return_value=httpx.Response(503, text="upstream overloaded")
@@ -431,10 +435,7 @@ async def test_m3_07_embedding_degradation_and_dimension_switch_reindex(
         assert r_timeout.degraded_to_fts is True
         assert m1 in r_timeout.recalled_ids
 
-        # Dimension switch safety: store 4-dim vectors under bge-m3-v1, then switch to 6-dim bge-m3-v2
-        vec_4 = normalize_vector([1.0, 0.0, 0.0, 0.0])
-        assert vec_4 is not None
-        await retriever.vector_store.persist_vector(db, "char_a", m1, "bge-m3-v1", vec_4)
+        # Dimension switch safety: verify 4-dim bucket under bge-m3-v1, then switch to 6-dim bge-m3-v2
 
         # Verify max_similarity for summarizer >=0.92 dedup
         best_id, best_sim = retriever.vector_store.max_similarity("char_a", "bge-m3-v1", [0.99, 0.01, 0.0, 0.0])

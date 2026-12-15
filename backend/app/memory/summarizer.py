@@ -765,6 +765,75 @@ class MemorySummarizer:
             logger.warning("Embedding failed during memory write (continuing with FTS5 only): %s", exc)
             return None
 
+    async def _embed_candidates_batch(
+        self,
+        texts: list[str],
+        *,
+        character_id: str | None = None,
+    ) -> list[tuple[str, np.ndarray] | None]:
+        """Embed a batch of candidate texts while preserving exact 1-to-1 positional alignment.
+
+        Uses ``retriever.embed_texts`` in a single call when >= 2 non-empty texts are present
+        (never falling back to N sequential single calls if the batch call fails or returns
+        ``None``), and delegates to ``_embed_candidate`` for single-item writes or legacy stubs.
+        """
+        results: list[tuple[str, np.ndarray] | None] = [None] * len(texts)
+        if self.retriever is None or not texts:
+            return results
+
+        non_empty: list[tuple[int, str]] = []
+        for idx, raw_text in enumerate(texts):
+            cleaned = str(raw_text or "").strip()
+            if cleaned:
+                non_empty.append((idx, cleaned))
+
+        if not non_empty:
+            return results
+
+        batch_fn = getattr(self.retriever, "embed_texts", None)
+        if len(non_empty) >= 2 and callable(batch_fn):
+            batch_inputs = [t for _, t in non_empty]
+            try:
+                try:
+                    res = await batch_fn(batch_inputs, character_id=character_id)
+                except TypeError as exc:
+                    if "character_id" not in str(exc):
+                        raise
+                    res = await batch_fn(batch_inputs)
+                if res is None:
+                    return [None] * len(texts)
+                model_id, vecs = res
+                if vecs is None or len(vecs) != len(non_empty):
+                    logger.warning(
+                        "Batch embedding returned mismatched vector count during memory write "
+                        "(expected=%d got=%s); continuing with FTS5 only",
+                        len(non_empty),
+                        len(vecs) if vecs is not None else None,
+                    )
+                    return [None] * len(texts)
+                eff_model_id = str(model_id)
+                for (orig_idx, _), vec in zip(non_empty, vecs):
+                    if vec is None:
+                        continue
+                    try:
+                        arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+                    except (TypeError, ValueError):
+                        continue
+                    if arr.size == 0 or not np.all(np.isfinite(arr)):
+                        continue
+                    norm = float(np.linalg.norm(arr))
+                    if not np.isfinite(norm) or norm <= 1e-12:
+                        continue
+                    results[orig_idx] = (eff_model_id, arr / norm)
+                return results
+            except Exception as exc:
+                logger.warning("Batch embedding failed during memory write (continuing with FTS5 only): %s", exc)
+                return [None] * len(texts)
+
+        for orig_idx, text in non_empty:
+            results[orig_idx] = await self._embed_candidate(text, character_id=character_id)
+        return results
+
     async def _max_bucket_similarity(
         self,
         character_id: str,
@@ -1400,14 +1469,18 @@ class MemorySummarizer:
                         exp_reject,
                     )
 
-            # Compute embeddings & cosine >= 0.92 dedup; when embedding is unavailable (emb is None),
+            # Compute embeddings in one batch & cosine >= 0.92 dedup; when embedding is unavailable (emb is None),
             # fall back to lightweight character 2-gram Jaccard >= 0.72 dedup to prevent repeated writes.
+            candidate_embeddings = await self._embed_candidates_batch(
+                [c["content"] for c in candidates],
+                character_id=cid,
+            )
             batch_vecs: list[tuple[str, np.ndarray, int]] = []  # (model_id, vec, candidate_idx)
             existing_text_records: list[tuple[int, str, str, set[str]]] | None = None
             batch_texts: list[tuple[str, str, set[str], int]] = []  # (tier, polarity, bigrams, idx)
 
             for idx, cand in enumerate(candidates):
-                emb = await self._embed_candidate(cand["content"], character_id=cid)
+                emb = candidate_embeddings[idx]
                 cand["embedding"] = emb
                 cand["merge_target_id"] = None
                 cand["skip_in_batch_dup"] = False
@@ -2025,14 +2098,22 @@ class MemorySummarizer:
                 "trace_id": trace_id,
             }
 
-        # Pre-compute embeddings for new memories in supersede/add_pinned
+        # Pre-compute embeddings for new memories in supersede/add_pinned in one batch
         op_embeddings: dict[int, tuple[str, np.ndarray] | None] = {}
+        op_embed_targets: list[tuple[int, str]] = []
         for idx, op in enumerate(operations):
             action = str(op.get("action") or "").strip()
             if action in ("supersede", "add_pinned"):
                 new_txt = str(op.get("new_content") or op.get("content") or cleaned_input).strip()
                 res_txt, _ = resolve_relative_dates(new_txt, base_local_date)
-                op_embeddings[idx] = await self._embed_candidate(res_txt, character_id=cid)
+                op_embed_targets.append((idx, res_txt))
+        if op_embed_targets:
+            embedded_ops = await self._embed_candidates_batch(
+                [txt for _, txt in op_embed_targets],
+                character_id=cid,
+            )
+            for (idx, _), emb in zip(op_embed_targets, embedded_ops):
+                op_embeddings[idx] = emb
 
         now_iso = utc_now_iso()
         before_rows: dict[int, dict[str, Any]] = {}

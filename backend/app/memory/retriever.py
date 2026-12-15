@@ -17,15 +17,17 @@ Design guarantees:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
 import re
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
-from typing import Any, Callable, Sequence
+from typing import Any, Awaitable, Callable, Sequence, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -731,6 +733,76 @@ EMBEDDING_HTTP_MAX_KEEPALIVE_CONNECTIONS = 12
 EMBEDDING_HTTP_KEEPALIVE_EXPIRY_S = 30.0
 EMBEDDING_POOL_CONNECT_ERROR_RECYCLE_THRESHOLD = 3
 
+EMBEDDING_QUERY_CACHE_TTL_S = 300.0
+EMBEDDING_QUERY_CACHE_MAX_SIZE = 128
+RERANK_CACHE_TTL_S = 120.0
+RERANK_CACHE_MAX_SIZE = 128
+
+_FLIGHT_CANCELLED = object()
+_CacheT = TypeVar("_CacheT")
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return True if callable `fn` accepts keyword argument `name` (explicitly or via **kwargs)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    param = sig.parameters.get(name)
+    if param is not None and param.kind != inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+class _BoundedTTLCache:
+    """Bounded TTL + LRU in-memory cache with injectable monotonic clock."""
+
+    __slots__ = ("_clock", "_entries", "_max_size", "_ttl_s")
+
+    def __init__(
+        self,
+        *,
+        max_size: int,
+        ttl_s: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_size = max(0, int(max_size))
+        self._ttl_s = max(0.0, float(ttl_s))
+        self._clock = clock
+        self._entries: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
+
+    def get(self, key: Any) -> Any | None:
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        expires_at, value = entry
+        if self._clock() >= expires_at:
+            self._entries.pop(key, None)
+            return None
+        self._entries.move_to_end(key)
+        return value
+
+    def set(self, key: Any, value: Any) -> None:
+        if self._max_size <= 0 or self._ttl_s <= 0.0:
+            self._entries.pop(key, None)
+            return
+        now = self._clock()
+        expires_at = now + self._ttl_s
+        self._entries[key] = (expires_at, value)
+        self._entries.move_to_end(key)
+        if len(self._entries) > self._max_size:
+            expired_keys = [k for k, (exp, _) in self._entries.items() if now >= exp]
+            for exp_key in expired_keys:
+                self._entries.pop(exp_key, None)
+            while len(self._entries) > self._max_size:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
 
 def build_embedding_http_client() -> httpx.AsyncClient:
     """Create an isolated httpx.AsyncClient pool dedicated to embedding/rerank traffic."""
@@ -781,6 +853,11 @@ class EmbeddingClient:
         http_client: httpx.AsyncClient | None = None,
         owns_http_client: bool = False,
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        query_embed_cache_ttl_s: float = EMBEDDING_QUERY_CACHE_TTL_S,
+        query_embed_cache_max_size: int = EMBEDDING_QUERY_CACHE_MAX_SIZE,
+        rerank_cache_ttl_s: float = RERANK_CACHE_TTL_S,
+        rerank_cache_max_size: int = RERANK_CACHE_MAX_SIZE,
+        cache_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -792,6 +869,78 @@ class EmbeddingClient:
         self._http_client_factory = http_client_factory
         self._pool_lock = asyncio.Lock()
         self._consecutive_connect_errors = 0
+        self._cache_epoch = 0
+        self._query_embed_cache = _BoundedTTLCache(
+            max_size=query_embed_cache_max_size,
+            ttl_s=query_embed_cache_ttl_s,
+            clock=cache_clock,
+        )
+        self._rerank_cache = _BoundedTTLCache(
+            max_size=rerank_cache_max_size,
+            ttl_s=rerank_cache_ttl_s,
+            clock=cache_clock,
+        )
+        self._inflight_query_embeds: dict[tuple[Any, ...], asyncio.Future[Any]] = {}
+        self._inflight_reranks: dict[tuple[Any, ...], asyncio.Future[Any]] = {}
+
+    def clear_caches(self) -> None:
+        """Clear in-memory query embedding and rerank TTL caches."""
+        self._cache_epoch += 1
+        self._query_embed_cache.clear()
+        self._rerank_cache.clear()
+
+    async def _run_cached_singleflight(
+        self,
+        *,
+        cache: _BoundedTTLCache,
+        inflight: dict[tuple[Any, ...], asyncio.Future[Any]],
+        key: tuple[Any, ...],
+        fetch_fn: Callable[[], Awaitable[_CacheT | None]],
+        copy_fn: Callable[[_CacheT], _CacheT],
+        label: str,
+    ) -> _CacheT | None:
+        """Read-through bounded TTL cache with in-flight singleflight coalescing.
+
+        - Never caches `None` or errors.
+        - Never calls `Future.set_exception`, avoiding unretrieved Future warnings.
+        - Waiter cancellation never disrupts the leader or sibling waiters.
+        - Leader cancellation signals waiters via `_FLIGHT_CANCELLED` so one cleanly retries.
+        """
+        while True:
+            cached = cache.get(key)
+            if cached is not None:
+                logger.debug("Cache hit for %s", label)
+                return copy_fn(cached)
+
+            existing = inflight.get(key)
+            if existing is not None:
+                shared = await asyncio.shield(existing)
+                if shared is _FLIGHT_CANCELLED:
+                    continue
+                if shared is None:
+                    return None
+                logger.debug("Coalesced in-flight %s request", label)
+                return copy_fn(shared)
+
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[Any] = loop.create_future()
+            inflight[key] = fut
+            start_epoch = self._cache_epoch
+            flight_value: Any = None
+            try:
+                result = await fetch_fn()
+                flight_value = result
+                if result is not None and self._cache_epoch == start_epoch:
+                    cache.set(key, copy_fn(result))
+                return copy_fn(result) if result is not None else None
+            except asyncio.CancelledError:
+                flight_value = _FLIGHT_CANCELLED
+                raise
+            finally:
+                if inflight.get(key) is fut:
+                    inflight.pop(key, None)
+                if not fut.done():
+                    fut.set_result(flight_value)
 
     async def aclose(self) -> None:
         """Close the dedicated HTTP client pool when owned by this EmbeddingClient."""
@@ -1181,23 +1330,14 @@ class EmbeddingClient:
                     headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
-    async def embed_texts(
+    async def _embed_texts_resolved(
         self,
-        texts: list[str],
+        clean_texts: list[str],
         *,
+        resolved: tuple[dict[str, Any], str, dict[str, Any]],
         character_id: str | None = None,
         timeout_s: float = 10.0,
     ) -> tuple[str, list[np.ndarray]] | None:
-        """Call `/embeddings` (or Gemini `batchEmbedContents`). Returns `(model_id, vectors)` or None."""
-        clean_texts = [str(t or "").strip() for t in texts]
-        if not clean_texts or any(not t for t in clean_texts):
-            return None
-
-        resolved = await self._resolve_exact_route("embedding")
-        if resolved is None:
-            logger.warning("Embedding route not configured or provider disabled; degrading to FTS5")
-            return None
-
         provider, model_id, route_params = resolved
         raw_timeout = route_params.get("timeout_s")
         eff_timeout = float(timeout_s if raw_timeout is None else raw_timeout)
@@ -1278,36 +1418,95 @@ class EmbeddingClient:
             )
             return None
 
+    async def embed_texts(
+        self,
+        texts: list[str],
+        *,
+        character_id: str | None = None,
+        timeout_s: float = 10.0,
+    ) -> tuple[str, list[np.ndarray]] | None:
+        """Call `/embeddings` (or Gemini `batchEmbedContents`). Returns `(model_id, vectors)` or None."""
+        clean_texts = [str(t or "").strip() for t in texts]
+        if not clean_texts or any(not t for t in clean_texts):
+            return None
+
+        resolved = await self._resolve_exact_route("embedding")
+        if resolved is None:
+            logger.warning("Embedding route not configured or provider disabled; degrading to FTS5")
+            return None
+
+        return await self._embed_texts_resolved(
+            clean_texts,
+            resolved=resolved,
+            character_id=character_id,
+            timeout_s=timeout_s,
+        )
+
     async def embed_text(
         self,
         text: str,
         *,
         character_id: str | None = None,
         timeout_s: float = 10.0,
+        use_cache: bool = False,
     ) -> tuple[str, np.ndarray] | None:
-        res = await self.embed_texts([text], character_id=character_id, timeout_s=timeout_s)
-        if res is None:
-            return None
-        model_id, vecs = res
-        return model_id, vecs[0]
+        if not use_cache:
+            res = await self.embed_texts([text], character_id=character_id, timeout_s=timeout_s)
+            if res is None:
+                return None
+            model_id, vecs = res
+            return model_id, vecs[0]
 
-    async def rerank(
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            return None
+
+        resolved = await self._resolve_exact_route("embedding")
+        if resolved is None:
+            logger.warning("Embedding route not configured or provider disabled; degrading to FTS5")
+            return None
+
+        provider, model_id, route_params = resolved
+        cache_key = (
+            provider["id"],
+            provider["base_url"],
+            provider["protocol"],
+            model_id,
+            json.dumps(route_params, sort_keys=True, ensure_ascii=False),
+            clean_text,
+        )
+
+        async def _fetch() -> tuple[str, np.ndarray] | None:
+            res = await self._embed_texts_resolved(
+                [clean_text],
+                resolved=resolved,
+                character_id=character_id,
+                timeout_s=timeout_s,
+            )
+            if res is None:
+                return None
+            res_model_id, vecs = res
+            return res_model_id, vecs[0]
+
+        return await self._run_cached_singleflight(
+            cache=self._query_embed_cache,
+            inflight=self._inflight_query_embeds,
+            key=cache_key,
+            fetch_fn=_fetch,
+            copy_fn=lambda pair: (pair[0], pair[1].copy()),
+            label="query_embedding",
+        )
+
+    async def _rerank_resolved(
         self,
         query: str,
         documents: list[str],
         *,
+        resolved: tuple[dict[str, Any], str, dict[str, Any]],
         character_id: str | None = None,
         top_n: int | None = None,
         timeout_s: float = 5.0,
     ) -> dict[int, float] | None:
-        """Optional `/rerank` scoring. Returns `{doc_index: score_0_to_1}` or None."""
-        if not query.strip() or not documents:
-            return None
-
-        resolved = await self._resolve_exact_route("rerank")
-        if resolved is None:
-            return None
-
         provider, model_id, route_params = resolved
         raw_timeout = route_params.get("timeout_s")
         eff_timeout = float(timeout_s if raw_timeout is None else raw_timeout)
@@ -1365,6 +1564,69 @@ class EmbeddingClient:
         except Exception as exc:
             logger.warning("Rerank call failed (%s: %s); skipping rerank", type(exc).__name__, exc)
             return None
+
+    async def rerank(
+        self,
+        query: str,
+        documents: list[str],
+        *,
+        character_id: str | None = None,
+        top_n: int | None = None,
+        timeout_s: float = 5.0,
+        use_cache: bool = False,
+    ) -> dict[int, float] | None:
+        """Optional `/rerank` scoring. Returns `{doc_index: score_0_to_1}` or None."""
+        clean_query = str(query or "").strip()
+        if not clean_query or not documents:
+            return None
+
+        resolved = await self._resolve_exact_route("rerank")
+        if resolved is None:
+            return None
+
+        if not use_cache:
+            return await self._rerank_resolved(
+                query,
+                documents,
+                resolved=resolved,
+                character_id=character_id,
+                top_n=top_n,
+                timeout_s=timeout_s,
+            )
+
+        provider, model_id, route_params = resolved
+        docs_digest = hashlib.sha256(
+            json.dumps([clean_query, list(documents)], ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        cache_key = (
+            character_id or "",
+            provider["id"],
+            provider["base_url"],
+            provider["protocol"],
+            model_id,
+            json.dumps(route_params, sort_keys=True, ensure_ascii=False),
+            top_n,
+            docs_digest,
+        )
+
+        async def _fetch() -> dict[int, float] | None:
+            return await self._rerank_resolved(
+                query,
+                documents,
+                resolved=resolved,
+                character_id=character_id,
+                top_n=top_n,
+                timeout_s=timeout_s,
+            )
+
+        return await self._run_cached_singleflight(
+            cache=self._rerank_cache,
+            inflight=self._inflight_reranks,
+            key=cache_key,
+            fetch_fn=_fetch,
+            copy_fn=dict,
+            label="rerank",
+        )
 
     async def test_embedding(
         self,
@@ -1654,6 +1916,12 @@ class MemoryRetriever:
         """Close owned HTTP resources held by `embedding_client`."""
         await self.embedding_client.aclose()
 
+    def clear_caches(self) -> None:
+        """Clear in-memory embedding and rerank TTL caches if supported by `embedding_client`."""
+        clear_fn = getattr(self.embedding_client, "clear_caches", None)
+        if callable(clear_fn):
+            clear_fn()
+
     async def embed_text(
         self,
         text: str,
@@ -1662,6 +1930,78 @@ class MemoryRetriever:
     ) -> tuple[str, np.ndarray] | None:
         """Expose embedding helper for `summarizer.py` reuse."""
         return await self.embedding_client.embed_text(text, character_id=character_id)
+
+    async def embed_texts(
+        self,
+        texts: list[str],
+        *,
+        character_id: str | None = None,
+        batch_size: int = 32,
+    ) -> tuple[str, list[np.ndarray]] | None:
+        """Chunked batch embedding wrapper for `summarizer.py` and batch callers."""
+        if not texts:
+            return None
+        clean_texts = [str(t or "").strip() for t in texts]
+        if any(not t for t in clean_texts):
+            return None
+
+        step = max(1, int(batch_size))
+        all_vectors: list[np.ndarray] = []
+        resolved_model_id: str | None = None
+
+        for start in range(0, len(clean_texts), step):
+            chunk = clean_texts[start : start + step]
+            res = await self.embedding_client.embed_texts(chunk, character_id=character_id)
+            if res is None:
+                return None
+            model_id, vectors = res
+            if not model_id or len(vectors) != len(chunk):
+                return None
+            if resolved_model_id is None:
+                resolved_model_id = model_id
+            elif model_id != resolved_model_id:
+                logger.warning(
+                    "Embedding model_id changed mid-batch (%s -> %s) for char=%s; aborting batch",
+                    resolved_model_id,
+                    model_id,
+                    character_id,
+                )
+                return None
+            all_vectors.extend(vectors)
+
+        if resolved_model_id is None or len(all_vectors) != len(clean_texts):
+            return None
+        return resolved_model_id, all_vectors
+
+    async def _call_embed_text(
+        self,
+        text: str,
+        *,
+        character_id: str | None = None,
+        use_cache: bool = False,
+    ) -> tuple[str, np.ndarray] | None:
+        embed_fn = self.embedding_client.embed_text
+        if _accepts_kwarg(embed_fn, "use_cache"):
+            return await embed_fn(text, character_id=character_id, use_cache=use_cache)
+        return await embed_fn(text, character_id=character_id)
+
+    async def _call_rerank(
+        self,
+        query: str,
+        documents: list[str],
+        *,
+        character_id: str | None = None,
+        use_cache: bool = False,
+    ) -> dict[int, float] | None:
+        rerank_fn = self.embedding_client.rerank
+        if _accepts_kwarg(rerank_fn, "use_cache"):
+            return await rerank_fn(
+                query,
+                documents,
+                character_id=character_id,
+                use_cache=use_cache,
+            )
+        return await rerank_fn(query, documents, character_id=character_id)
 
     async def ensure_vectors_loaded(self, character_id: str, *, force: bool = False) -> int:
         return await self.vector_store.load_character(self.db, character_id, force=force)
@@ -2264,6 +2604,7 @@ class MemoryRetriever:
         max_chars: int = 1800,
         include_briefing: bool = True,
         prev_user_text: str | None = None,
+        use_cache: bool = True,
     ) -> MemoryRecallResult:
         """Execute pure read-only hybrid recall for `character_id`.
 
@@ -2405,7 +2746,19 @@ class MemoryRetriever:
                     fts_scores[int(row["id"])] = f_score
 
             # Channel 2: Dense VectorStore (bucketed by character_id, model_id, dim)
-            emb_res = await self.embedding_client.embed_text(query_text, character_id=character_id)
+            vec_count = await self.ensure_vectors_loaded(character_id)
+            if vec_count == 0:
+                logger.debug(
+                    "Skipping query embedding for char=%s: no active vectors loaded",
+                    character_id,
+                )
+                emb_res = None
+            else:
+                emb_res = await self._call_embed_text(
+                    query_text,
+                    character_id=character_id,
+                    use_cache=use_cache,
+                )
             if emb_res is None:
                 degraded_to_fts = True
                 # When degraded to FTS5 and current utterance is very short (<=8 chars),
@@ -2425,7 +2778,6 @@ class MemoryRetriever:
                                 fts_scores[mid] = max(fts_scores.get(mid, 0.0), round(f_score * 0.85, 4))
             else:
                 emb_model_id, query_vec = emb_res
-                await self.ensure_vectors_loaded(character_id)
                 vec_hits = self.vector_store.search(character_id, emb_model_id, query_vec, top_k=30)
                 if not vec_hits and self.vector_store.has_other_dim_buckets(
                     character_id, emb_model_id, int(query_vec.shape[0])
@@ -2573,7 +2925,12 @@ class MemoryRetriever:
         if len(display_ids) >= 2:
             pre_sorted = sorted(display_ids, key=lambda i: fused_rel.get(i, 0.0), reverse=True)[:20]
             docs = [str(cand_rows[i]["content"] or "") for i in pre_sorted]
-            rr = await self.embedding_client.rerank(query_text, docs, character_id=character_id)
+            rr = await self._call_rerank(
+                query_text,
+                docs,
+                character_id=character_id,
+                use_cache=use_cache,
+            )
             if rr:
                 for doc_idx, score_val in rr.items():
                     mid = pre_sorted[doc_idx]

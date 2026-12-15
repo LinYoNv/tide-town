@@ -7,6 +7,7 @@ batch summarization, and embedding reindexing.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import sqlite3
@@ -547,12 +548,21 @@ async def recall_test_memories(
 
     retriever = _get_memory_retriever(request)
     eff_max_chars = body.max_chars if body.max_chars is not None else 1800
-    result = await retriever.recall(
-        cid,
-        body.query,
-        max_chars=eff_max_chars,
-        include_briefing=body.include_briefing,
-    )
+    recall_kwargs: dict[str, Any] = {
+        "max_chars": eff_max_chars,
+        "include_briefing": body.include_briefing,
+    }
+    try:
+        recall_sig = inspect.signature(retriever.recall)
+        use_cache_param = recall_sig.parameters.get("use_cache")
+        if (
+            use_cache_param is not None
+            and use_cache_param.kind != inspect.Parameter.POSITIONAL_ONLY
+        ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in recall_sig.parameters.values()):
+            recall_kwargs["use_cache"] = False
+    except (TypeError, ValueError):
+        pass
+    result = await retriever.recall(cid, body.query, **recall_kwargs)
 
     if hasattr(result, "to_dict") and callable(result.to_dict):
         payload = dict(result.to_dict())
