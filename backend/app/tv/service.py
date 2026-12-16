@@ -25,6 +25,7 @@ from app.config import AppError, Settings
 from app.db.crypto import SecretManager, atomic_write_bytes
 from app.db.database import Database, utc_now_iso
 from app.prompt.templates import escape_angle_brackets
+from app.world.rest_gate import is_sleep_gate_enabled
 from app.tv.digest import TvDigestEngine
 from app.tv.models import (
     ERR_TV_DISABLED,
@@ -2413,18 +2414,44 @@ class TvService:
     # ------------------------------------------------------------------
 
     async def _list_awake_residents(self, room_id: str) -> list[dict[str, str]]:
+        sleep_gate_on = await is_sleep_gate_enabled(self.db)
+        if sleep_gate_on:
+            rows = await self.db.fetchall(
+                """
+                SELECT c.id, c.name
+                FROM characters c
+                JOIN character_states cs ON cs.character_id = c.id
+                WHERE c.enabled = 1
+                  AND cs.room_id = ?
+                  AND COALESCE(cs.sleep_state, 'awake') != 'asleep'
+                ORDER BY c.sort_order ASC, c.id ASC
+                """,
+                (room_id,),
+            )
+            return [{"id": str(r["id"]), "name": str(r["name"] or "")} for r in rows]
+
         rows = await self.db.fetchall(
             """
-            SELECT c.id, c.name
+            SELECT c.id, c.name, COALESCE(cs.sleep_state, 'awake') AS sleep_state
             FROM characters c
             JOIN character_states cs ON cs.character_id = c.id
             WHERE c.enabled = 1
               AND cs.room_id = ?
-              AND COALESCE(cs.sleep_state, 'awake') != 'asleep'
             ORDER BY c.sort_order ASC, c.id ASC
             """,
             (room_id,),
         )
+        included_asleep = [
+            str(r["id"])
+            for r in rows
+            if str(r["sleep_state"] or "awake").strip().lower() == "asleep"
+        ]
+        if included_asleep:
+            logger.info(
+                "TV watch-together included asleep resident(s)=%s in room=%s because sleep_gate_enabled=False",
+                included_asleep,
+                room_id,
+            )
         return [{"id": str(r["id"]), "name": str(r["name"] or "")} for r in rows]
 
     def _maybe_schedule_auto_comment(self, runtime: _TvRoomRuntime, config: TvConfig) -> None:

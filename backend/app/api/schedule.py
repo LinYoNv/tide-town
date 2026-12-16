@@ -22,6 +22,9 @@ from app.world.schedule_service import (
     VALID_DURATION_MINUTES,
     VALID_START_MINUTES,
     ScheduleService,
+    _collect_overlapping_peer_detach_specs,
+    _load_character_identity_index,
+    _normalize_companion_tokens,
     floor_quarter_minute,
     format_slot_time_label,
     load_active_world_meta,
@@ -604,6 +607,7 @@ async def invite_character_schedule(
         requested_room_id = cand_room
 
     svc = _get_schedule_service(request)
+    identity_index = await _load_character_identity_index(db)
     transit_svc = container.transit_service
     walk_enabled = bool(transit_svc is not None and transit_svc.is_enabled())
     transit_payload: dict[str, Any] | None = None
@@ -672,8 +676,35 @@ async def invite_character_schedule(
                 },
             )
 
-        cur_companions = _parse_companions_json(target_slot_row["companion_with_json"])
-        merged_companions = _normalize_companions([*cur_companions, "user"])
+        old_room_id = str(target_slot_row["room_id"]).strip() if target_slot_row["room_id"] else None
+        old_companions = _parse_companions_json(target_slot_row["companion_with_json"])
+        old_start_minute = slot_sm
+        old_duration_minutes = slot_dm
+        target_room_id_resolved = requested_room_id if requested_room_id is not None else old_room_id
+        if target_room_id_resolved != old_room_id:
+            merged_companions = ["user"]
+            if old_companions:
+                logger.info(
+                    "invite_character_schedule stripped stale companions on room change (slot_id): "
+                    "char=%s slot_id=%d date=%s %02d:%02d..%02d room=%s->%s old_companions=%s",
+                    char_id,
+                    int(target_slot_row["id"]),
+                    target_date,
+                    body.hour,
+                    old_start_minute,
+                    old_start_minute + old_duration_minutes,
+                    old_room_id,
+                    target_room_id_resolved,
+                    old_companions,
+                )
+        else:
+            merged_companions = _normalize_companions(
+                _normalize_companion_tokens(
+                    [*old_companions, "user"],
+                    identity_index,
+                    self_char_id=char_id,
+                )
+            )
         patch_data: dict[str, Any] = {
             "companion_with": merged_companions,
             "locked_by_user": True,
@@ -686,8 +717,8 @@ async def invite_character_schedule(
         if body.detail_note is not None:
             patch_data["detail_note"] = body.detail_note
 
-        # patch_slot atomically syncs character_states (incl. sleep_state) when covering (now.hour, now.minute)
-        # and broadcasts rich schedule.updated + character.moved + character.woke_up.
+        # patch_slot atomically syncs character_states (incl. sleep_state) when covering (now.hour, now.minute),
+        # broadcasts rich schedule.updated + character.moved + character.woke_up, and cascades peer detach when needed.
         updated_slot = await svc.patch_slot(int(target_slot_row["id"]), patch_data, now=local_now)
     else:
         # Path 2: No slot_id -> resolve target [target_sm, target_sm + target_dm)
@@ -759,8 +790,35 @@ async def invite_character_schedule(
         )
 
         if exact_match is not None:
-            cur_companions = _parse_companions_json(exact_match["companion_with_json"])
-            merged_companions = _normalize_companions([*cur_companions, "user"])
+            old_room_id = str(exact_match["room_id"]).strip() if exact_match["room_id"] else None
+            old_companions = _parse_companions_json(exact_match["companion_with_json"])
+            old_start_minute = int(exact_match["start_minute"] or 0)
+            old_duration_minutes = int(exact_match["duration_minutes"] or 60)
+            target_room_id_resolved = requested_room_id if requested_room_id is not None else old_room_id
+            if target_room_id_resolved != old_room_id:
+                merged_companions = ["user"]
+                if old_companions:
+                    logger.info(
+                        "invite_character_schedule stripped stale companions on room change (exact_match): "
+                        "char=%s slot_id=%d date=%s %02d:%02d..%02d room=%s->%s old_companions=%s",
+                        char_id,
+                        int(exact_match["id"]),
+                        target_date,
+                        body.hour,
+                        old_start_minute,
+                        old_start_minute + old_duration_minutes,
+                        old_room_id,
+                        target_room_id_resolved,
+                        old_companions,
+                    )
+            else:
+                merged_companions = _normalize_companions(
+                    _normalize_companion_tokens(
+                        [*old_companions, "user"],
+                        identity_index,
+                        self_char_id=char_id,
+                    )
+                )
             patch_data = {
                 "companion_with": merged_companions,
                 "locked_by_user": True,
@@ -785,11 +843,38 @@ async def invite_character_schedule(
             )
 
             if base_slot is not None:
-                resolved_room_id = requested_room_id if requested_room_id is not None else base_slot["room_id"]
+                old_room_id = str(base_slot["room_id"]).strip() if base_slot["room_id"] else None
+                old_companions = _parse_companions_json(base_slot["companion_with_json"])
+                old_start_minute = int(base_slot["start_minute"] or 0)
+                old_duration_minutes = int(base_slot["duration_minutes"] or 60)
+                resolved_room_id = requested_room_id if requested_room_id is not None else old_room_id
                 if resolved_room_id is None:
                     resolved_room_id = await _resolve_fallback_room_id(db, char_id, None)
-                cur_companions = _parse_companions_json(base_slot["companion_with_json"])
-                companions = _normalize_companions([*cur_companions, "user"])
+                if resolved_room_id != old_room_id:
+                    companions = ["user"]
+                    if old_companions:
+                        logger.info(
+                            "invite_character_schedule stripped stale companions on room change (split_upsert): "
+                            "char=%s date=%s %02d:%02d..%02d (base %02d..%02d) room=%s->%s old_companions=%s",
+                            char_id,
+                            target_date,
+                            body.hour,
+                            target_sm,
+                            target_sm + target_dm,
+                            old_start_minute,
+                            old_start_minute + old_duration_minutes,
+                            old_room_id,
+                            resolved_room_id,
+                            old_companions,
+                        )
+                else:
+                    companions = _normalize_companions(
+                        _normalize_companion_tokens(
+                            [*old_companions, "user"],
+                            identity_index,
+                            self_char_id=char_id,
+                        )
+                    )
                 final_activity = (
                     body.activity.strip()
                     if (body.activity is not None and body.activity.strip())
@@ -884,6 +969,7 @@ async def invite_character_schedule(
             moved_event: dict[str, Any] | None = None
             woke_up_sleep_state: str | None = None
             written_slot_id = 0
+            invite_detach_specs: list[dict[str, Any]] = []
 
             async with db.write_transaction() as conn:
                 upsert_res = await svc.upsert_hour_segment(
@@ -908,6 +994,16 @@ async def invite_character_schedule(
                 written_slot_id = int(target_seg["id"])
 
                 before_segs = upsert_res.get("before_segments") or []
+                invite_detach_specs = _collect_overlapping_peer_detach_specs(
+                    before_segs,
+                    written_segs,
+                    local_date=target_date,
+                    hour=body.hour,
+                    new_room_id=resolved_room_id,
+                    new_companions=companions,
+                    identity_index=identity_index,
+                    self_char_id=char_id,
+                )
                 if len(before_segs) == 1:
                     before_obj: dict[str, Any] = _build_slot_snapshot(before_segs[0])
                 elif before_segs:
@@ -1111,6 +1207,20 @@ async def invite_character_schedule(
                         sleep_state=woke_up_sleep_state,
                     )
                     await _broadcast_ws(container.ws_hub, "character.woke_up", payload)
+            for detach_spec in invite_detach_specs:
+                await svc.detach_departed_companion_from_peers(
+                    departed_char_id=char_id,
+                    local_date=detach_spec["local_date"],
+                    hour=detach_spec["hour"],
+                    start_minute=detach_spec["start_minute"],
+                    duration_minutes=detach_spec["duration_minutes"],
+                    old_room_id=detach_spec["old_room_id"],
+                    new_room_id=detach_spec["new_room_id"],
+                    old_companions=detach_spec["old_companions"],
+                    new_companions=detach_spec["new_companions"],
+                    now=local_now,
+                    trigger_source="schedule_invite",
+                )
 
     # Build contextual suggested opener for seamless jump to in-person chat or phone DM.
     slot_sm = int(updated_slot.get("start_minute") or 0)

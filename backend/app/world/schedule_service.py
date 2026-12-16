@@ -36,6 +36,11 @@ from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.world import wardrobe_store
 from app.world.calendar_context import get_local_now
 from app.world.map_service import get_active_world_id
+from app.world.rest_gate import (
+    DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES,
+    MANUAL_WAKE_HOLD_CONFIG_KEY,
+    has_active_wake_or_hot_chat_hold,
+)
 
 try:
     import jieba
@@ -319,8 +324,6 @@ _MOTIF_STOPWORDS = frozenset(
 )
 
 _VALID_SLEEP_STATES = frozenset({"asleep", "drowsy", "awake"})
-MANUAL_WAKE_HOLD_CONFIG_KEY = "in_person_manual_wake_timestamps"
-DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES: int = 20
 
 # Non-sleep compounds containing '睡'/'眠'/'休'/'困' that must never trigger sleep/drowsy.
 _SLEEP_FALSE_POSITIVE_RE = re.compile(
@@ -669,6 +672,528 @@ async def _conn_fetchall(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> l
         return list(await conn.fetchall(sql, params))
     async with conn.execute(sql, params) as cur:
         return list(await cur.fetchall())
+
+
+# ---------------------------------------------------------------------------
+# Companion Identity Normalization & Peer Detach Helpers
+# ---------------------------------------------------------------------------
+
+DEFAULT_PEER_REWRITE_TIMEOUT_SECONDS: float = 20.0
+_ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_SOLO_FRAGMENT_FALLBACK_ACTS: frozenset[str] = frozenset(
+    {
+        "聊天",
+        "闲聊",
+        "谈心",
+        "说话",
+        "聊聊",
+        "说说话",
+        "见面",
+        "碰面",
+        "汇合",
+        "会合",
+        "约会",
+        "相处",
+        "一起相处",
+        "一起",
+        "一块",
+        "一块儿",
+        "一同",
+        "共同",
+        "待着",
+        "待会儿",
+        "待一会",
+        "玩",
+        "玩耍",
+        "逛",
+        "陪伴",
+        "陪着",
+        "同行",
+    }
+)
+
+
+async def _load_character_identity_index(db_or_conn: Any) -> dict[str, Any]:
+    """Load character identity index (id, name, unique aliases) for companion normalization & peer matching.
+
+    Rules:
+    - Exact ``id`` (case-insensitive fallback) always maps canonically to itself.
+    - ``name`` maps to ``id`` when unique across characters (never collides with another character's id/name).
+    - ``alias`` (from ``characters.aliases_json``) maps to ``id`` only when unique across all characters
+      and not colliding with another character's ``id`` or ``name`` (or ``"user"``).
+    - Colliding names/aliases are recorded in ``ambiguous_tokens`` and excluded from unique lookup.
+    """
+    rows = await _conn_fetchall(
+        db_or_conn,
+        "SELECT id, name, aliases_json FROM characters ORDER BY sort_order ASC, id ASC",
+    )
+    by_id: dict[str, dict[str, Any]] = {}
+    id_lower_to_id: dict[str, str] = {}
+    name_owners: dict[str, set[str]] = {}
+    alias_owners: dict[str, set[str]] = {}
+    raw_aliases_by_id: dict[str, list[str]] = {}
+
+    for row in rows:
+        cid = str(_row_get(row, "id", "") or "").strip()
+        if not cid:
+            continue
+        name = str(_row_get(row, "name", "") or "").strip()
+        raw_aliases = _parse_json_list(_row_get(row, "aliases_json", "[]"))
+        aliases: list[str] = []
+        seen_a: set[str] = set()
+        for item in raw_aliases:
+            if not isinstance(item, str):
+                continue
+            tok = item.strip()
+            if not tok:
+                continue
+            tok_low = tok.lower()
+            if tok_low == "user" or tok_low in seen_a:
+                continue
+            seen_a.add(tok_low)
+            aliases.append(tok)
+
+        by_id[cid] = {
+            "id": cid,
+            "name": name,
+            "aliases": aliases,
+            "unique_aliases": [],
+            "match_tokens": [],
+        }
+        id_lower_to_id[cid.lower()] = cid
+        if name and name.lower() != "user":
+            name_owners.setdefault(name.lower(), set()).add(cid)
+        raw_aliases_by_id[cid] = aliases
+        for alias in aliases:
+            alias_owners.setdefault(alias.lower(), set()).add(cid)
+
+    token_to_id: dict[str, str] = {}
+    ambiguous_tokens: set[str] = set()
+
+    # 1. Exact IDs have highest precedence
+    for cid_low, cid in id_lower_to_id.items():
+        token_to_id[cid_low] = cid
+
+    # 2. Unique names
+    for name_low, owners in name_owners.items():
+        if len(owners) > 1:
+            ambiguous_tokens.add(name_low)
+            logger.debug(
+                "companion identity index skipped colliding character name=%r owners=%s",
+                name_low,
+                sorted(owners),
+            )
+            continue
+        if name_low in id_lower_to_id:
+            continue
+        owner_cid = next(iter(owners))
+        token_to_id[name_low] = owner_cid
+
+    # 3. Unique aliases (must not collide across multiple characters or another character's id/name)
+    for cid, aliases in raw_aliases_by_id.items():
+        unique_aliases: list[str] = []
+        for alias in aliases:
+            a_low = alias.lower()
+            if a_low == "user":
+                continue
+            if a_low in id_lower_to_id and id_lower_to_id[a_low] != cid:
+                ambiguous_tokens.add(a_low)
+                logger.debug(
+                    "companion identity index skipped alias colliding with another character id: alias=%r char=%s",
+                    alias,
+                    cid,
+                )
+                continue
+            n_owners = name_owners.get(a_low)
+            if n_owners is not None and n_owners != {cid}:
+                ambiguous_tokens.add(a_low)
+                logger.debug(
+                    "companion identity index skipped alias colliding with another character name: alias=%r char=%s owners=%s",
+                    alias,
+                    cid,
+                    sorted(n_owners),
+                )
+                continue
+            a_owners = alias_owners.get(a_low, set())
+            if len(a_owners) > 1:
+                ambiguous_tokens.add(a_low)
+                logger.debug(
+                    "companion identity index skipped colliding alias=%r owners=%s",
+                    alias,
+                    sorted(a_owners),
+                )
+                continue
+            unique_aliases.append(alias)
+            token_to_id.setdefault(a_low, cid)
+
+        info = by_id[cid]
+        info["unique_aliases"] = unique_aliases
+
+        # Text match tokens: unique name (len >= 2) + unique aliases (len >= 2), longest-first
+        match_tokens: list[str] = []
+        seen_mt: set[str] = set()
+        cand_name = info["name"]
+        if cand_name and len(cand_name) >= 2 and cand_name.lower() not in ambiguous_tokens:
+            match_tokens.append(cand_name)
+            seen_mt.add(cand_name.lower())
+        for ua in unique_aliases:
+            if len(ua) >= 2 and ua.lower() not in seen_mt:
+                match_tokens.append(ua)
+                seen_mt.add(ua.lower())
+        match_tokens.sort(key=len, reverse=True)
+        info["match_tokens"] = match_tokens
+
+    return {
+        "by_id": by_id,
+        "id_lower_to_id": id_lower_to_id,
+        "token_to_id": token_to_id,
+        "ambiguous_tokens": ambiguous_tokens,
+    }
+
+
+def _resolve_companion_token(raw_token: Any, identity_index: dict[str, Any]) -> str:
+    """Resolve a single companion token to 'user', canonical character_id, or preserved custom string."""
+    if not isinstance(raw_token, str):
+        raw_token = str(raw_token or "")
+    tok = raw_token.strip()
+    if not tok:
+        return ""
+    tok_low = tok.lower()
+    if tok_low == "user":
+        return "user"
+    by_id = identity_index.get("by_id") or {}
+    if tok in by_id:
+        return tok
+    id_lower_to_id = identity_index.get("id_lower_to_id") or {}
+    if tok_low in id_lower_to_id:
+        return str(id_lower_to_id[tok_low])
+    token_to_id = identity_index.get("token_to_id") or {}
+    if tok_low in token_to_id:
+        return str(token_to_id[tok_low])
+    return tok
+
+
+def _normalize_companion_tokens(
+    raw_companions: Any,
+    identity_index: dict[str, Any],
+    *,
+    self_char_id: str | None = None,
+) -> list[str]:
+    """Normalize companion_with entries into canonical character IDs while preserving 'user' and custom strings.
+
+    - Keeps ``"user"`` verbatim.
+    - Maps matching character ``id`` / unique ``name`` / unique ``alias`` to canonical ``character_id``.
+    - Leaves colliding/ambiguous aliases unmapped (preserved verbatim, avoiding mis-binding).
+    - Drops ``self_char_id`` to prevent self-companion loops.
+    - Preserves unknown custom strings, deduplicated in original order.
+    """
+    if raw_companions is None:
+        return []
+    if isinstance(raw_companions, str):
+        items: list[Any] = _parse_json_list(raw_companions)
+    elif isinstance(raw_companions, (list, tuple)):
+        items = list(raw_companions)
+    else:
+        return []
+
+    clean_self = str(self_char_id).strip() if self_char_id else None
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item is None:
+            continue
+        resolved = _resolve_companion_token(item, identity_index)
+        if not resolved:
+            continue
+        if clean_self and resolved == clean_self:
+            logger.debug(
+                "_normalize_companion_tokens dropped self-reference token=%r for self_char_id=%s",
+                item,
+                clean_self,
+            )
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            result.append(resolved)
+    return result
+
+
+def _companion_tokens_contain_character(
+    raw_companions: Any,
+    target_char_id: str,
+    identity_index: dict[str, Any],
+) -> bool:
+    """Return True iff raw_companions contains target_char_id (via id, unique name, or unique alias)."""
+    clean_target = str(target_char_id or "").strip()
+    if not clean_target:
+        return False
+    normalized = _normalize_companion_tokens(raw_companions, identity_index)
+    return clean_target in normalized
+
+
+def _remove_character_from_companions(
+    raw_companions: Any,
+    departed_char_id: str,
+    identity_index: dict[str, Any],
+    *,
+    self_char_id: str | None = None,
+) -> tuple[list[str], bool]:
+    """Remove all tokens resolving to departed_char_id and normalize remaining companions."""
+    clean_departed = str(departed_char_id or "").strip()
+    if raw_companions is None:
+        return [], False
+    items = _parse_json_list(raw_companions) if isinstance(raw_companions, str) else list(raw_companions)
+    clean_self = str(self_char_id).strip() if self_char_id else None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    removed = False
+    for item in items:
+        if item is None:
+            continue
+        resolved = _resolve_companion_token(item, identity_index)
+        if not resolved:
+            continue
+        if clean_departed and resolved == clean_departed:
+            removed = True
+            continue
+        if clean_self and resolved == clean_self:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            cleaned.append(resolved)
+    return cleaned, removed
+
+
+def _get_character_text_match_tokens(character_id: str, identity_index: dict[str, Any]) -> list[str]:
+    """Return length-descending text match tokens (unique name >=2 chars + unique aliases >=2 chars)."""
+    info = (identity_index.get("by_id") or {}).get(character_id)
+    if not info:
+        return []
+    return list(info.get("match_tokens") or [])
+
+
+def _compile_token_pattern(token: str) -> re.Pattern[str]:
+    if _ASCII_TOKEN_RE.match(token):
+        return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", re.IGNORECASE)
+    return re.compile(re.escape(token))
+
+
+def _text_mentions_any_token(text: str, tokens: Sequence[str]) -> bool:
+    if not text or not tokens:
+        return False
+    for tok in tokens:
+        if not tok or len(tok) < 2:
+            continue
+        if _ASCII_TOKEN_RE.match(tok):
+            if _compile_token_pattern(tok).search(text):
+                return True
+        elif tok in text:
+            return True
+    return False
+
+
+def _strip_departed_companion_text(
+    activity: str,
+    detail_note: str,
+    tokens: Sequence[str],
+    *,
+    room_name: str = "",
+) -> tuple[str, str]:
+    """Deterministic Step 1 cleanup removing references to a departed companion from activity & detail_note.
+
+    Guarantees:
+    - Never returns an empty activity (falls back to a natural solo activity in ``room_name``).
+    - Returned activity and detail_note never retain any token from ``tokens``.
+    - Clears ``detail_note`` when strongly bound to the departed companion.
+    """
+    valid_tokens = sorted(
+        {str(t).strip() for t in tokens if isinstance(t, str) and len(t.strip()) >= 2},
+        key=len,
+        reverse=True,
+    )
+    fallback_activity = (
+        f"独自在{room_name.strip()}休息片刻"
+        if room_name and room_name.strip()
+        else "独自在房间休息片刻"
+    )
+    orig_act = str(activity or "").strip()
+    orig_detail = str(detail_note or "").strip()
+
+    if not valid_tokens:
+        return (orig_act or fallback_activity), orig_detail
+
+    tok_alternatives = [
+        (rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])" if _ASCII_TOKEN_RE.match(t) else re.escape(t))
+        for t in valid_tokens
+    ]
+    tok_group = "(?:" + "|".join(tok_alternatives) + ")"
+
+    # --- Clean activity ---
+    if not _text_mentions_any_token(orig_act, valid_tokens):
+        cleaned_act = orig_act or fallback_activity
+    else:
+        cleaned = orig_act
+        # 1. Preserve peer co-companions in lists: "和苏晴、米娅一起" -> "和米娅一起", "和米娅、苏晴一起" -> "和米娅一起"
+        cleaned = re.sub(
+            rf"(?<=[和跟与同陪拉约找携]){tok_group}\s*(?:[、]|以及|还有)\s*",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            rf"\s*(?:[、]|以及|还有)\s*{tok_group}",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        # 2. Strip companion preposition/verb phrases: "和B一起 / 跟B / 与B / 陪B / 偶遇B / 拉着B"
+        cleaned = re.sub(
+            rf"(?:正在|正|继续|顺便|约好)?(?:和|跟|与|同|陪着?|拉着?|约着?|找|叫上|带上|携|偶遇|碰见|遇到)\s*{tok_group}\s*(?:一起|一块儿?|一同|共同|并肩|顺便|并|边走边)?",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        # 3. If token still remains (e.g., "等B过来，先看书" or "给B泡茶"), drop clauses mentioning B
+        if _text_mentions_any_token(cleaned, valid_tokens):
+            clauses = [c.strip() for c in re.split(r"[，,；;。！？!?\n]+", cleaned) if c.strip()]
+            kept_clauses = [c for c in clauses if not _text_mentions_any_token(c, valid_tokens)]
+            cleaned = "，".join(kept_clauses)
+
+        # 4. Polish residual glue words & punctuation
+        cleaned = re.sub(
+            r"^(?:一起|一块儿?|一同|共同|并肩|并且|并|顺便|继续|的|地|着|[，,、；;。：:\s])+",
+            "",
+            cleaned,
+        )
+        cleaned = re.sub(r"(?:[，,、；;：:\s]|以及|还有|和|跟|与)+$", "", cleaned)
+        cleaned = re.sub(r"[，,、；;]{2,}", "，", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+
+        # Remove dangling "一起/一块/一同" when no remaining companion preposition exists
+        if cleaned and not re.search(r"[和跟与同陪]", cleaned):
+            cleaned = re.sub(r"(?:一起|一块儿?|一同|共同|并肩)", "", cleaned).strip()
+            cleaned = re.sub(r"^[，,、；;。：:\s]+|[，,、；;：:\s]+$", "", cleaned)
+
+        core = re.sub(r"[\s，,。；;、！？!?:：\-—~～·()（）【】「」]+", "", cleaned)
+        has_other_companion_hint = bool(re.search(r"[和跟与同陪]", cleaned))
+        if (
+            not cleaned
+            or len(core) < 2
+            or _text_mentions_any_token(cleaned, valid_tokens)
+            or (not has_other_companion_hint and core in _SOLO_FRAGMENT_FALLBACK_ACTS)
+        ):
+            cleaned_act = fallback_activity
+        else:
+            cleaned_act = _truncate_clean(cleaned, 60) or fallback_activity
+
+    # --- Clean detail_note ---
+    if not orig_detail or not _text_mentions_any_token(orig_detail, valid_tokens):
+        cleaned_detail = orig_detail
+    else:
+        clauses = [c.strip() for c in re.split(r"[。！？!?;；\n]+", orig_detail) if c.strip()]
+        kept = [c for c in clauses if not _text_mentions_any_token(c, valid_tokens)]
+        joined = "；".join(kept).strip()
+        detail_core = re.sub(r"[\s，,。；;、！？!?:：\-—~～·()（）【】「」]+", "", joined)
+        if not joined or len(detail_core) < 4 or _text_mentions_any_token(joined, valid_tokens):
+            cleaned_detail = ""
+        else:
+            cleaned_detail = _truncate_clean(joined, 120)
+
+    return cleaned_act, cleaned_detail
+
+
+def _split_interval_into_hour_windows(
+    local_date: str,
+    hour: int,
+    start_minute: int,
+    duration_minutes: int,
+) -> list[tuple[str, int, int, int]]:
+    """Split an arbitrary (local_date, hour, start_minute, duration_minutes) into per-hour [sm, sm+dm) windows."""
+    if duration_minutes <= 0:
+        return []
+    base_date = date.fromisoformat(local_date)
+    total_start = int(hour) * 60 + int(start_minute)
+    total_end = total_start + int(duration_minutes)
+    windows: list[tuple[str, int, int, int]] = []
+    cursor = total_start
+    while cursor < total_end:
+        day_offset, min_in_day = divmod(cursor, 1440)
+        win_hour, win_sm = divmod(min_in_day, 60)
+        next_hour_boundary = ((cursor // 60) + 1) * 60
+        seg_end = min(total_end, next_hour_boundary)
+        win_dm = seg_end - cursor
+        if win_dm > 0:
+            win_date = (base_date + timedelta(days=day_offset)).isoformat()
+            windows.append((win_date, win_hour, win_sm, win_dm))
+        cursor = seg_end
+    return windows
+
+
+def _collect_overlapping_peer_detach_specs(
+    before_segs: Sequence[dict[str, Any]],
+    written_segs: Sequence[dict[str, Any]],
+    *,
+    local_date: str,
+    hour: int,
+    new_room_id: str | None,
+    new_companions: Sequence[str],
+    identity_index: dict[str, Any],
+    self_char_id: str,
+) -> list[dict[str, Any]]:
+    """Build per-overlap peer detach specs from upsert_hour_segment before/written segments."""
+    clean_new_room = str(new_room_id).strip() if new_room_id else None
+    new_comp_norm = _normalize_companion_tokens(new_companions, identity_index, self_char_id=self_char_id)
+    new_peer_set = {tok for tok in new_comp_norm if tok != "user"}
+    specs: list[dict[str, Any]] = []
+
+    for wseg in written_segs:
+        w_sm = int(wseg.get("start_minute") or 0)
+        w_dm = int(wseg.get("duration_minutes") or 60)
+        w_end = w_sm + w_dm
+        matched_any_before = False
+        for bseg in before_segs:
+            b_sm = int(bseg.get("start_minute") or 0)
+            b_dm = int(bseg.get("duration_minutes") or 60)
+            b_end = b_sm + b_dm
+            ov_sm = max(w_sm, b_sm)
+            ov_end = min(w_end, b_end)
+            if ov_end <= ov_sm:
+                continue
+            matched_any_before = True
+            b_old_room = str(bseg.get("room_id")).strip() if bseg.get("room_id") else None
+            raw_b_comp = bseg.get("companion_with_json")
+            if raw_b_comp is None:
+                raw_b_comp = bseg.get("companion_with", [])
+            b_old_comps = _normalize_companion_tokens(raw_b_comp, identity_index, self_char_id=self_char_id)
+            old_peer_set = {tok for tok in b_old_comps if tok != "user"}
+            removed_peers = old_peer_set - new_peer_set
+            if b_old_room != clean_new_room or removed_peers:
+                specs.append(
+                    {
+                        "local_date": local_date,
+                        "hour": int(hour),
+                        "start_minute": ov_sm,
+                        "duration_minutes": ov_end - ov_sm,
+                        "old_room_id": b_old_room,
+                        "new_room_id": clean_new_room,
+                        "old_companions": b_old_comps,
+                        "new_companions": new_comp_norm,
+                    }
+                )
+        if not matched_any_before and clean_new_room is not None:
+            specs.append(
+                {
+                    "local_date": local_date,
+                    "hour": int(hour),
+                    "start_minute": w_sm,
+                    "duration_minutes": w_dm,
+                    "old_room_id": None,
+                    "new_room_id": clean_new_room,
+                    "old_companions": [],
+                    "new_companions": new_comp_norm,
+                }
+            )
+    return specs
 
 
 def serialize_slot_row(
@@ -2494,6 +3019,35 @@ class ScheduleService:
         self.transit_service = transit_service
         self.rest_gate = rest_gate
         self.on_character_woke_up = on_character_woke_up
+        self._peer_rewrite_tasks: set[asyncio.Task[Any]] = set()
+        self.peer_rewrite_timeout_seconds: float = DEFAULT_PEER_REWRITE_TIMEOUT_SECONDS
+
+    async def wait_peer_rewrite_tasks(self, timeout: float | None = 30.0) -> None:
+        """Await all currently scheduled Step 2 peer-rewrite background tasks (graceful shutdown / tests)."""
+        deadline = (asyncio.get_running_loop().time() + float(timeout)) if timeout is not None else None
+        while self._peer_rewrite_tasks:
+            pending_batch = list(self._peer_rewrite_tasks)
+            if deadline is None:
+                await asyncio.gather(*pending_batch, return_exceptions=True)
+            else:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    logger.warning(
+                        "wait_peer_rewrite_tasks timed out with %d task(s) still pending",
+                        len(pending_batch),
+                    )
+                    break
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*pending_batch, return_exceptions=True),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "wait_peer_rewrite_tasks timed out with %d task(s) still pending",
+                        len(self._peer_rewrite_tasks),
+                    )
+                    break
 
     def set_wakeup_callback(self, callback: Any) -> None:
         """Register an async/sync wakeup handler (typically BackgroundLifeScheduler.handle_external_wakeup)."""
@@ -4350,6 +4904,7 @@ class ScheduleService:
         woke_up_triggered = False
 
         async with self.db.write_transaction() as conn:
+            identity_index = await _load_character_identity_index(conn)
             for h in range(24):
                 existing_segs = existing_by_hour.get(h)
                 if h in locked_hours:
@@ -4398,7 +4953,13 @@ class ScheduleService:
                     )
                     slot["room_id"] = corrected_rid
                 slot_source = "fallback" if (fallback_used or h in missing_hours_set) else "daily_gen"
-                comp_json = json.dumps(slot["companion_with"], ensure_ascii=False)
+                normalized_companions = _normalize_companion_tokens(
+                    slot.get("companion_with"),
+                    identity_index,
+                    self_char_id=character_id,
+                )
+                slot["companion_with"] = normalized_companions
+                comp_json = json.dumps(normalized_companions, ensure_ascii=False)
 
                 # Clear any existing unlocked sub-slots in this hour and insert one clean full-hour [0, 60) slot
                 await conn.execute(
@@ -5259,6 +5820,8 @@ class ScheduleService:
 
             written_slot_reasons: dict[int, str] = {}
             written_date_hours: set[tuple[str, int]] = set()
+            identity_index = await _load_character_identity_index(conn)
+            peer_detach_specs: list[dict[str, Any]] = []
 
             for rev in raw_revisions:
                 if not isinstance(rev, dict) or "hour" not in rev:
@@ -5530,7 +6093,11 @@ class ScheduleService:
                 else:
                     new_detail = old_detail
                 comp_raw = rev.get("companion_with")
-                companions = [str(x) for x in comp_raw] if isinstance(comp_raw, list) else []
+                companions = _normalize_companion_tokens(
+                    comp_raw if isinstance(comp_raw, list) else [],
+                    identity_index,
+                    self_char_id=character_id,
+                )
                 reason_text = str(rev.get("reason") or "聊天互动实时调整").strip()
 
                 # Fence 5: Plan B hard guard — during same-room in-person chat, never unilaterally
@@ -5611,6 +6178,18 @@ class ScheduleService:
                     continue
 
                 before_segs = upsert_res["before_segments"]
+                peer_detach_specs.extend(
+                    _collect_overlapping_peer_detach_specs(
+                        before_segs,
+                        upsert_res["written_segments"],
+                        local_date=slot_date,
+                        hour=hour,
+                        new_room_id=new_room_id,
+                        new_companions=companions,
+                        identity_index=identity_index,
+                        self_char_id=character_id,
+                    )
+                )
                 if before_segs:
                     primary_before = before_segs[0]
                     before_obj: dict[str, Any] = {
@@ -5699,12 +6278,28 @@ class ScheduleService:
                     )
                     active_slot_id = int(active_slot["id"]) if active_slot is not None else None
                     if active_slot is not None and active_slot_id in written_slot_reasons:
+                        ref_utc = (
+                            commit_dt.astimezone(timezone.utc)
+                            if commit_dt.tzinfo is not None
+                            else commit_dt.replace(tzinfo=timezone.utc)
+                        )
+                        held, hold_reason = await has_active_wake_or_hot_chat_hold(
+                            conn,
+                            character_id,
+                            room_id=None,
+                            reference_utc=ref_utc,
+                        )
                         sync_diff = await sync_character_state_from_slot(
                             conn,
                             character_id,
                             active_slot,
                             now_iso=now_iso,
                             defer_room_move=walk_enabled,
+                            preserve_awake_from_asleep=held,
+                            target_preserved_sleep=(
+                                "awake" if hold_reason == "manual_wake_hold" else "drowsy"
+                            ),
+                            preserve_reason=hold_reason or None,
                         )
                         logger.info(
                             "schedule_revisor synced active sub-slot immediately: char=%s date=%s time=%02d:%02d "
@@ -5985,6 +6580,20 @@ class ScheduleService:
                 sync_diff=sync_diff,
                 source="user_interaction",
             )
+        for detach_spec in peer_detach_specs:
+            await self.detach_departed_companion_from_peers(
+                departed_char_id=character_id,
+                local_date=detach_spec["local_date"],
+                hour=detach_spec["hour"],
+                start_minute=detach_spec["start_minute"],
+                duration_minutes=detach_spec["duration_minutes"],
+                old_room_id=detach_spec["old_room_id"],
+                new_room_id=detach_spec["new_room_id"],
+                old_companions=detach_spec["old_companions"],
+                new_companions=detach_spec["new_companions"],
+                now=local_dt,
+                trigger_source="user_interaction",
+            )
 
         return {
             "revised": revised,
@@ -6036,6 +6645,8 @@ class ScheduleService:
         old_room_id = ""
         restored_activity = ""
         restore_source = ""
+        aborted_companions: list[str] = []
+        retained_companions: list[str] = []
 
         async with self.db.write_transaction() as conn:
             active_slot = await get_active_slot_for_time(
@@ -6082,6 +6693,61 @@ class ScheduleService:
             )
             if char_row is not None and char_row["name"]:
                 char_name = str(char_row["name"])
+
+            identity_index = await _load_character_identity_index(conn)
+            aborted_companions = _normalize_companion_tokens(
+                _parse_json_list(active_slot["companion_with_json"]),
+                identity_index,
+                self_char_id=character_id,
+            )
+            known_peer_ids = [
+                tok
+                for tok in aborted_companions
+                if tok != "user" and tok in (identity_index.get("by_id") or {})
+            ]
+            peer_state_rooms: dict[str, str | None] = {}
+            if known_peer_ids:
+                placeholders = ",".join("?" for _ in known_peer_ids)
+                peer_state_rows = await _conn_fetchall(
+                    conn,
+                    f"SELECT character_id, room_id FROM character_states WHERE character_id IN ({placeholders})",
+                    tuple(known_peer_ids),
+                )
+                for psr in peer_state_rows:
+                    peer_state_rooms[str(psr["character_id"])] = (
+                        str(psr["room_id"]).strip() if psr["room_id"] else None
+                    )
+
+            dropped_companions: list[str] = []
+            for tok in aborted_companions:
+                if tok == "user":
+                    retained_companions.append("user")
+                    continue
+                if tok in (identity_index.get("by_id") or {}):
+                    peer_room = peer_state_rooms.get(tok)
+                    if peer_room is None:
+                        peer_active = await get_active_slot_for_time(
+                            conn, tok, today_str, slot_hour, current_minute
+                        )
+                        if peer_active is not None and peer_active["room_id"]:
+                            peer_room = str(peer_active["room_id"]).strip()
+                    if peer_room == clean_room_id:
+                        retained_companions.append(tok)
+                    else:
+                        dropped_companions.append(tok)
+                else:
+                    dropped_companions.append(tok)
+            if dropped_companions:
+                logger.info(
+                    "retain_character_in_room_for_active_slot pruned off-room companions: "
+                    "char=%s slot_id=%d aborted_room=%s retained_room=%s dropped=%s kept=%s",
+                    character_id,
+                    slot_id,
+                    old_room_id,
+                    clean_room_id,
+                    dropped_companions,
+                    retained_companions,
+                )
 
             restored_activity = str(active_slot["activity"] or "")
             restored_detail = str(active_slot["detail_note"] or "")
@@ -6148,10 +6814,17 @@ class ScheduleService:
             await conn.execute(
                 """
                 UPDATE schedule_slots
-                SET room_id = ?, activity = ?, detail_note = ?, updated_at = ?
+                SET room_id = ?, activity = ?, detail_note = ?, companion_with_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (clean_room_id, restored_activity, restored_detail, now_iso, slot_id),
+                (
+                    clean_room_id,
+                    restored_activity,
+                    restored_detail,
+                    json.dumps(retained_companions, ensure_ascii=False),
+                    now_iso,
+                    slot_id,
+                ),
             )
 
             updated_slot_dict = {
@@ -6162,6 +6835,7 @@ class ScheduleService:
                 "room_id": clean_room_id,
                 "activity": restored_activity,
                 "detail_note": restored_detail,
+                "companion_with": retained_companions,
             }
 
         assert updated_slot_dict is not None
@@ -6197,7 +6871,922 @@ class ScheduleService:
                 "changed_slots": changed_slots,
             },
         )
+        await self.detach_departed_companion_from_peers(
+            departed_char_id=character_id,
+            local_date=today_str,
+            hour=updated_slot_dict["hour"],
+            start_minute=updated_slot_dict["start_minute"],
+            duration_minutes=updated_slot_dict["duration_minutes"],
+            old_room_id=old_room_id or None,
+            new_room_id=clean_room_id,
+            old_companions=aborted_companions,
+            new_companions=retained_companions,
+            now=local_dt,
+            trigger_source="in_person_chat_retained",
+        )
         return True
+
+    # ---- 2b. Peer Companion Detach Cascade (Step 1 Sync + Step 2 Async LLM Rewrite) ----
+
+    async def detach_departed_companion_from_peers(
+        self,
+        *,
+        departed_char_id: str,
+        local_date: str,
+        hour: int,
+        start_minute: int = 0,
+        duration_minutes: int = 60,
+        old_room_id: str | None = None,
+        new_room_id: str | None = None,
+        old_companions: Sequence[str] | None = None,
+        new_companions: Sequence[str] | None = None,
+        now: datetime | None = None,
+        trigger_source: str = "peer_interaction",
+    ) -> list[dict[str, Any]]:
+        """Cascade-detach a departed companion B from affected peers C (Step 1 sync + Step 2 async LLM).
+
+        Step 1 (0ms synchronous):
+        - Queries peer slots overlapping ``(local_date, hour, start_minute, duration_minutes)``.
+        - Hard-skips ``locked_by_user == 1``, ``status in ('completed', 'skipped')``, and
+          ``C.room_id == new_room_id`` (never breaks up companions who remain in the same room).
+        - Matches peers satisfying (a) C.companion_with contains B, (b) B's old_companions
+          contained C in old_room_id, or (c) C in old_room_id mentions B's name (>=2 chars) or
+          unique alias in activity/detail_note.
+        - Splits only the overlapping sub-interval via ``upsert_hour_segment`` when partially covered,
+          otherwise updates in place; removes B from companion_with, deterministically cleans B text,
+          writes ``schedule_revisions`` (``trigger_type='peer_interaction'``), updates active
+          ``character_states.activity_text`` WITHOUT ever touching ``sleep_state``, and broadcasts
+          C's ``schedule.updated``.
+
+        Step 2 (non-blocking background task):
+        - For affected slots whose original activity/detail_note actually mentioned B, launches an
+          async rewrite task via ``purpose='schedule_revisor'`` with ``disable_thinking=True`` and
+          optimistic concurrency checks.
+        """
+        clean_departed = str(departed_char_id or "").strip()
+        clean_date = str(local_date or "").strip()
+        if not clean_departed or not _DATE_RE.match(clean_date) or int(duration_minutes) <= 0:
+            logger.debug(
+                "detach_departed_companion_from_peers skipped (invalid args): char=%r date=%r hour=%r sm=%r dm=%r",
+                departed_char_id,
+                local_date,
+                hour,
+                start_minute,
+                duration_minutes,
+            )
+            return []
+
+        clean_old_room = str(old_room_id).strip() if old_room_id else None
+        clean_new_room = str(new_room_id).strip() if new_room_id else None
+
+        identity_index = await _load_character_identity_index(self.db)
+        old_comp_norm = _normalize_companion_tokens(
+            list(old_companions or []),
+            identity_index,
+            self_char_id=clean_departed,
+        )
+        new_comp_norm = _normalize_companion_tokens(
+            list(new_companions or []),
+            identity_index,
+            self_char_id=clean_departed,
+        )
+        old_peer_ids = {tok for tok in old_comp_norm if tok != "user"}
+        new_peer_ids = {tok for tok in new_comp_norm if tok != "user"}
+        removed_peer_ids = old_peer_ids - new_peer_ids
+
+        if clean_old_room == clean_new_room and not removed_peer_ids:
+            logger.debug(
+                "detach_departed_companion_from_peers skipped (same room and no removed peers): "
+                "char=%s date=%s hour=%d room=%s source=%s",
+                clean_departed,
+                clean_date,
+                int(hour),
+                clean_new_room,
+                trigger_source,
+            )
+            return []
+
+        windows = _split_interval_into_hour_windows(
+            clean_date,
+            int(hour),
+            int(start_minute),
+            int(duration_minutes),
+        )
+        if not windows:
+            return []
+
+        valid_rooms = await self._load_valid_rooms()
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        current_hour = local_dt.hour
+        current_minute = local_dt.minute
+
+        by_id = identity_index.get("by_id") or {}
+        b_info = by_id.get(clean_departed) or {}
+        b_name = str(b_info.get("name") or clean_departed)
+        b_match_tokens = _get_character_text_match_tokens(clean_departed, identity_index)
+        detach_reason = f"同伴{b_name}临时改约离开，已自动转为独自安排"
+        now_iso = utc_now_iso()
+
+        detached_records: list[dict[str, Any]] = []
+        broadcast_batches: dict[tuple[str, str], dict[str, Any]] = {}
+
+        async with self.db.write_transaction() as conn:
+            for win_date, win_hour, win_sm, win_dm in windows:
+                win_end = win_sm + win_dm
+                peer_rows = await _conn_fetchall(
+                    conn,
+                    """
+                    SELECT *
+                    FROM schedule_slots
+                    WHERE local_date = ?
+                      AND hour = ?
+                      AND character_id != ?
+                      AND start_minute < ?
+                      AND (start_minute + duration_minutes) > ?
+                    ORDER BY character_id ASC, start_minute ASC, id ASC
+                    """,
+                    (win_date, win_hour, clean_departed, win_end, win_sm),
+                )
+                for row in peer_rows:
+                    c_slot_id = int(row["id"])
+                    c_char_id = str(row["character_id"])
+                    c_status = str(row["status"] or "planned")
+                    c_locked = int(row["locked_by_user"] or 0)
+                    c_room_id = str(row["room_id"]).strip() if row["room_id"] else None
+                    c_sm = int(row["start_minute"] or 0)
+                    c_dm = int(row["duration_minutes"] or 60)
+                    c_end = c_sm + c_dm
+
+                    if c_locked == 1:
+                        logger.info(
+                            "detach_departed_companion_from_peers skipped locked peer slot: "
+                            "departed=%s peer=%s slot_id=%d date=%s %02d:%02d..%02d",
+                            clean_departed,
+                            c_char_id,
+                            c_slot_id,
+                            win_date,
+                            win_hour,
+                            c_sm,
+                            c_end,
+                        )
+                        continue
+                    if c_status in ("completed", "skipped"):
+                        logger.info(
+                            "detach_departed_companion_from_peers skipped terminal peer slot: "
+                            "departed=%s peer=%s slot_id=%d status=%s date=%s %02d:%02d..%02d",
+                            clean_departed,
+                            c_char_id,
+                            c_slot_id,
+                            c_status,
+                            win_date,
+                            win_hour,
+                            c_sm,
+                            c_end,
+                        )
+                        continue
+                    if clean_new_room is not None and c_room_id == clean_new_room:
+                        logger.info(
+                            "detach_departed_companion_from_peers skipped same-room peer (guard): "
+                            "departed=%s peer=%s slot_id=%d room=%s date=%s %02d:%02d..%02d",
+                            clean_departed,
+                            c_char_id,
+                            c_slot_id,
+                            c_room_id,
+                            win_date,
+                            win_hour,
+                            c_sm,
+                            c_end,
+                        )
+                        continue
+
+                    c_raw_comps = _parse_json_list(row["companion_with_json"])
+                    c_activity = str(row["activity"] or "")
+                    c_detail = str(row["detail_note"] or "")
+
+                    match_a = _companion_tokens_contain_character(
+                        c_raw_comps, clean_departed, identity_index
+                    )
+                    match_b = bool(
+                        clean_old_room
+                        and c_room_id == clean_old_room
+                        and c_char_id in old_peer_ids
+                    )
+                    orig_mentions_b = _text_mentions_any_token(
+                        c_activity, b_match_tokens
+                    ) or _text_mentions_any_token(c_detail, b_match_tokens)
+                    match_c = bool(
+                        clean_old_room
+                        and c_room_id == clean_old_room
+                        and orig_mentions_b
+                    )
+
+                    if not (match_a or match_b or match_c):
+                        logger.debug(
+                            "detach_departed_companion_from_peers skipped unrelated peer slot: "
+                            "departed=%s peer=%s slot_id=%d room=%s old_room=%s",
+                            clean_departed,
+                            c_char_id,
+                            c_slot_id,
+                            c_room_id,
+                            clean_old_room,
+                        )
+                        continue
+
+                    cleaned_companions, removed_from_comp = _remove_character_from_companions(
+                        c_raw_comps,
+                        clean_departed,
+                        identity_index,
+                        self_char_id=c_char_id,
+                    )
+                    if not removed_from_comp and not orig_mentions_b:
+                        logger.debug(
+                            "detach_departed_companion_from_peers no-op (peer slot has neither companion link nor text mention): "
+                            "departed=%s peer=%s slot_id=%d match=(%s,%s,%s)",
+                            clean_departed,
+                            c_char_id,
+                            c_slot_id,
+                            match_a,
+                            match_b,
+                            match_c,
+                        )
+                        continue
+
+                    room_meta = valid_rooms.get(c_room_id or "") or {}
+                    c_room_name = str(room_meta.get("room_name") or "")
+                    c_place_name = str(room_meta.get("place_name") or "")
+                    if orig_mentions_b:
+                        step1_activity, step1_detail = _strip_departed_companion_text(
+                            c_activity,
+                            c_detail,
+                            b_match_tokens,
+                            room_name=c_room_name,
+                        )
+                    else:
+                        step1_activity = c_activity
+                        step1_detail = c_detail
+
+                    ov_sm = max(c_sm, win_sm)
+                    ov_end = min(c_end, win_end)
+                    # Snap to 15-min grid safely inside [c_sm, c_end]
+                    ov_sm = max(c_sm, floor_quarter_minute(ov_sm))
+                    ov_end = min(c_end, ((ov_end + 14) // 15) * 15)
+                    ov_dm = ov_end - ov_sm
+                    if ov_dm <= 0:
+                        continue
+
+                    new_status = "in_progress" if c_status == "in_progress" else "modified"
+                    is_full_cover = (ov_sm == c_sm and ov_dm == c_dm)
+                    before_snapshot = {
+                        "start_minute": c_sm,
+                        "duration_minutes": c_dm,
+                        "room_id": c_room_id,
+                        "activity": c_activity,
+                        "detail_note": c_detail,
+                        "companion_with": [str(x) for x in c_raw_comps],
+                        "status": c_status,
+                        "source": str(row["source"] or "daily_gen"),
+                    }
+
+                    written_targets: list[dict[str, Any]] = []
+                    if is_full_cover:
+                        await conn.execute(
+                            """
+                            UPDATE schedule_slots
+                            SET activity = ?, detail_note = ?, companion_with_json = ?,
+                                status = ?, source = 'peer_interaction', updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                step1_activity,
+                                step1_detail,
+                                json.dumps(cleaned_companions, ensure_ascii=False),
+                                new_status,
+                                now_iso,
+                                c_slot_id,
+                            ),
+                        )
+                        written_targets.append(
+                            {
+                                "id": c_slot_id,
+                                "hour": win_hour,
+                                "start_minute": c_sm,
+                                "duration_minutes": c_dm,
+                                "room_id": c_room_id,
+                                "activity": step1_activity,
+                                "detail_note": step1_detail,
+                                "companion_with": cleaned_companions,
+                                "status": new_status,
+                                "source": "peer_interaction",
+                                "updated_at": now_iso,
+                            }
+                        )
+                    else:
+                        upsert_res = await self.upsert_hour_segment(
+                            conn,
+                            c_char_id,
+                            win_date,
+                            win_hour,
+                            ov_sm,
+                            ov_dm,
+                            {
+                                "room_id": c_room_id,
+                                "activity": step1_activity,
+                                "detail_note": step1_detail,
+                                "companion_with": cleaned_companions,
+                                "status": new_status,
+                                "execution_receipt": row["execution_receipt"],
+                                "source": "peer_interaction",
+                                "locked_by_user": 0,
+                            },
+                            respect_locked=True,
+                            now_iso=now_iso,
+                        )
+                        if not upsert_res.get("written"):
+                            logger.info(
+                                "detach_departed_companion_from_peers partial upsert skipped: "
+                                "departed=%s peer=%s date=%s %02d:%02d..%02d reason=%s",
+                                clean_departed,
+                                c_char_id,
+                                win_date,
+                                win_hour,
+                                ov_sm,
+                                ov_end,
+                                upsert_res.get("skipped_reason"),
+                            )
+                            continue
+                        for wseg in upsert_res.get("written_segments") or []:
+                            written_targets.append(
+                                {
+                                    "id": int(wseg["id"]),
+                                    "hour": win_hour,
+                                    "start_minute": int(wseg["start_minute"]),
+                                    "duration_minutes": int(wseg["duration_minutes"]),
+                                    "room_id": wseg["room_id"],
+                                    "activity": str(wseg["activity"]),
+                                    "detail_note": str(wseg["detail_note"] or ""),
+                                    "companion_with": list(cleaned_companions),
+                                    "status": str(wseg["status"]),
+                                    "source": "peer_interaction",
+                                    "updated_at": str(wseg["updated_at"] or now_iso),
+                                }
+                            )
+
+                    c_char_info = by_id.get(c_char_id) or {}
+                    c_char_name = str(c_char_info.get("name") or c_char_id)
+
+                    for wt in written_targets:
+                        wt_id = int(wt["id"])
+                        wt_sm = int(wt["start_minute"])
+                        wt_dm = int(wt["duration_minutes"])
+                        wt_updated_at = str(wt["updated_at"])
+                        after_snapshot = {
+                            "start_minute": wt_sm,
+                            "duration_minutes": wt_dm,
+                            "room_id": wt["room_id"],
+                            "activity": wt["activity"],
+                            "detail_note": wt["detail_note"],
+                            "companion_with": list(cleaned_companions),
+                            "status": wt["status"],
+                            "source": "peer_interaction",
+                        }
+                        await conn.execute(
+                            """
+                            INSERT INTO schedule_revisions (
+                              character_id, local_date, hour, start_minute, duration_minutes,
+                              before_json, after_json, reason, trigger_type, trigger_message_id, trace_id, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'peer_interaction', NULL, NULL, ?)
+                            """,
+                            (
+                                c_char_id,
+                                win_date,
+                                win_hour,
+                                wt_sm,
+                                wt_dm,
+                                json.dumps(before_snapshot, ensure_ascii=False),
+                                json.dumps(after_snapshot, ensure_ascii=False),
+                                detach_reason,
+                                now_iso,
+                            ),
+                        )
+
+                        # If active right now, sync ONLY character_states.activity_text (NEVER touch sleep_state!)
+                        is_active_now = (
+                            win_date == today_str
+                            and win_hour == current_hour
+                            and wt_sm <= current_minute < (wt_sm + wt_dm)
+                        )
+                        if is_active_now:
+                            await conn.execute(
+                                """
+                                UPDATE character_states
+                                SET activity_text = ?, updated_at = ?
+                                WHERE character_id = ?
+                                """,
+                                (wt["activity"], now_iso, c_char_id),
+                            )
+
+                        rec = {
+                            "slot_id": wt_id,
+                            "character_id": c_char_id,
+                            "character_name": c_char_name,
+                            "local_date": win_date,
+                            "hour": win_hour,
+                            "start_minute": wt_sm,
+                            "duration_minutes": wt_dm,
+                            "room_id": wt["room_id"],
+                            "room_name": c_room_name,
+                            "place_name": c_place_name,
+                            "orig_activity": c_activity,
+                            "orig_detail_note": c_detail,
+                            "activity": wt["activity"],
+                            "detail_note": wt["detail_note"],
+                            "companion_with": list(cleaned_companions),
+                            "status": wt["status"],
+                            "step1_updated_at": wt_updated_at,
+                            "orig_mentions_b": orig_mentions_b,
+                            "is_full_cover": is_full_cover,
+                            "active_synced": is_active_now,
+                            "departed_char_id": clean_departed,
+                            "departed_char_name": b_name,
+                            "match_flags": (match_a, match_b, match_c),
+                        }
+                        detached_records.append(rec)
+
+                        batch_key = (c_char_id, win_date)
+                        batch = broadcast_batches.setdefault(
+                            batch_key,
+                            {
+                                "character_id": c_char_id,
+                                "character_name": c_char_name,
+                                "local_date": win_date,
+                                "changed_slots": [],
+                            },
+                        )
+                        changed_item = self._build_changed_slot_item(
+                            {
+                                "id": wt_id,
+                                "hour": win_hour,
+                                "start_minute": wt_sm,
+                                "duration_minutes": wt_dm,
+                                "room_id": wt["room_id"],
+                                "room_name": c_room_name,
+                                "place_name": c_place_name,
+                                "activity": wt["activity"],
+                                "detail_note": wt["detail_note"],
+                            },
+                            valid_rooms,
+                        )
+                        changed_item["companion_with"] = list(cleaned_companions)
+                        batch["changed_slots"].append(changed_item)
+
+                        logger.info(
+                            "detach_departed_companion_from_peers Step1 detached: "
+                            "departed=%s(%s) peer=%s(%s) slot_id=%d date=%s %02d:%02d..%02d "
+                            "full_cover=%s active_synced=%s mentions_b=%s trigger=%s act=%r->%r",
+                            clean_departed,
+                            b_name,
+                            c_char_id,
+                            c_char_name,
+                            wt_id,
+                            win_date,
+                            win_hour,
+                            wt_sm,
+                            wt_sm + wt_dm,
+                            is_full_cover,
+                            is_active_now,
+                            orig_mentions_b,
+                            trigger_source,
+                            _truncate_clean(c_activity, 30),
+                            _truncate_clean(wt["activity"], 30),
+                        )
+
+        # Broadcast Step 1 schedule.updated for each affected peer
+        for batch in broadcast_batches.values():
+            changed_slots = batch["changed_slots"]
+            if not changed_slots:
+                continue
+            first_item = changed_slots[0]
+            summary = _build_schedule_update_summary(changed_slots)
+            await self._broadcast(
+                "schedule.updated",
+                {
+                    "character_id": batch["character_id"],
+                    "character_name": batch["character_name"],
+                    "date": batch["local_date"],
+                    "local_date": batch["local_date"],
+                    "hour": first_item["hour"],
+                    "slot_id": first_item["slot_id"],
+                    "source": "peer_interaction",
+                    "trigger_type": "peer_interaction",
+                    "reason": detach_reason,
+                    "summary": summary,
+                    "changed_slots": changed_slots,
+                },
+            )
+
+        # Step 2 (non-blocking async LLM polish) ONLY for slots whose original text mentioned B
+        for rec in detached_records:
+            if not rec["orig_mentions_b"]:
+                continue
+            if self.llm_client is None:
+                logger.warning(
+                    "peer_schedule_rewrite skipped (llm_client is not configured); keeping Step 1 text: "
+                    "peer=%s slot_id=%d departed=%s",
+                    rec["character_id"],
+                    rec["slot_id"],
+                    clean_departed,
+                )
+                continue
+            task = asyncio.create_task(
+                self._rewrite_detached_peer_slot_async(
+                    slot_id=int(rec["slot_id"]),
+                    peer_char_id=str(rec["character_id"]),
+                    peer_char_name=str(rec["character_name"]),
+                    local_date=str(rec["local_date"]),
+                    hour=int(rec["hour"]),
+                    start_minute=int(rec["start_minute"]),
+                    duration_minutes=int(rec["duration_minutes"]),
+                    expected_room_id=rec["room_id"],
+                    room_name=str(rec["room_name"]),
+                    place_name=str(rec["place_name"]),
+                    orig_activity=str(rec["orig_activity"]),
+                    orig_detail_note=str(rec["orig_detail_note"]),
+                    step1_activity=str(rec["activity"]),
+                    step1_detail_note=str(rec["detail_note"]),
+                    step1_updated_at=str(rec["step1_updated_at"]),
+                    remaining_companions=list(rec["companion_with"]),
+                    departed_char_id=clean_departed,
+                    departed_char_name=b_name,
+                    forbidden_tokens=list(b_match_tokens),
+                    detach_reason=detach_reason,
+                    valid_rooms=valid_rooms,
+                    identity_index=identity_index,
+                    now=now,
+                ),
+                name=f"peer-detach-rewrite-{rec['character_id']}-{rec['slot_id']}",
+            )
+            self._peer_rewrite_tasks.add(task)
+            task.add_done_callback(self._peer_rewrite_tasks.discard)
+
+        return detached_records
+
+    async def _rewrite_detached_peer_slot_async(
+        self,
+        *,
+        slot_id: int,
+        peer_char_id: str,
+        peer_char_name: str,
+        local_date: str,
+        hour: int,
+        start_minute: int,
+        duration_minutes: int,
+        expected_room_id: str | None,
+        room_name: str,
+        place_name: str,
+        orig_activity: str,
+        orig_detail_note: str,
+        step1_activity: str,
+        step1_detail_note: str,
+        step1_updated_at: str,
+        remaining_companions: list[str],
+        departed_char_id: str,
+        departed_char_name: str,
+        forbidden_tokens: list[str],
+        detach_reason: str,
+        valid_rooms: dict[str, dict[str, Any]],
+        identity_index: dict[str, Any],
+        now: datetime | None = None,
+    ) -> bool:
+        """Step 2 background task: polish a detached peer's single slot with a fast utility LLM call.
+
+        Protected by timeout, forbidden-token validation, and optimistic concurrency checks on
+        ``locked_by_user``, ``status``, ``room_id``, and ``updated_at``. Never modifies ``sleep_state``.
+        """
+        if self.llm_client is None:
+            logger.warning(
+                "peer_schedule_rewrite skipped (llm_client is None): peer=%s slot_id=%d",
+                peer_char_id,
+                slot_id,
+            )
+            return False
+
+        try:
+            short_bio = ""
+            try:
+                crow = await self.db.fetchone(
+                    "SELECT short_bio FROM characters WHERE id = ?",
+                    (peer_char_id,),
+                )
+                if crow is not None and crow["short_bio"]:
+                    short_bio = str(crow["short_bio"]).strip()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("peer_schedule_rewrite short_bio lookup failed for %s: %s", peer_char_id, exc)
+
+            by_id = identity_index.get("by_id") or {}
+            remaining_labels: list[str] = []
+            for comp in remaining_companions:
+                if comp == "user":
+                    remaining_labels.append("用户")
+                elif comp in by_id and by_id[comp].get("name"):
+                    remaining_labels.append(str(by_id[comp]["name"]))
+                else:
+                    remaining_labels.append(str(comp))
+
+            time_label = format_slot_time_label(hour, start_minute, duration_minutes)
+            loc_label = (
+                f"{place_name}·{room_name}"
+                if (place_name and room_name)
+                else (room_name or place_name or str(expected_room_id or "当前房间"))
+            )
+            forbidden_desc = "、".join(forbidden_tokens) if forbidden_tokens else departed_char_name
+            companion_hint = (
+                f"剩余同行者：{'、'.join(remaining_labels)}"
+                if remaining_labels
+                else "剩余同行者：无（转为独自安排）"
+            )
+
+            system_prompt = (
+                "你是小镇日程文案润色助手。同伴临时改约离开后，请仅把目标角色这一条时段自然改写为留在原房间的安排。\n"
+                "严格只输出一个 JSON 对象，格式如下：\n"
+                '{"activity": "简短自然的活动描述(<=24字)", "detail_note": "可选简短细节(<=40字，无补充留空字符串)"}\n'
+                "规则：\n"
+                "1. 不得更换房间或时间段。\n"
+                "2. activity 与 detail_note 中严禁再出现已离开同伴的名字或任何别名。\n"
+                "3. 贴合角色特点与当前地点，保持自然日常；若原安排偏安静/休息/睡眠，保持相近节奏。\n"
+                "4. 若原 detail_note 与离开的同伴强绑定且无需补充，detail_note 输出空字符串 \"\"。"
+            )
+            user_prompt = (
+                f"目标角色：{peer_char_name}（id={peer_char_id}）"
+                + (f"，简介：{short_bio}" if short_bio else "")
+                + "\n"
+                f"时段：{local_date} {time_label}\n"
+                f"所在房间：{loc_label}\n"
+                f"已离开的同伴：{departed_char_name}（严禁再提及：{forbidden_desc}）\n"
+                f"{companion_hint}\n"
+                f"原活动：{orig_activity}\n"
+                f"原细节：{orig_detail_note or '（无）'}\n"
+                f"初步清洗参考：{step1_activity}"
+                + (f"（细节：{step1_detail_note}）" if step1_detail_note else "")
+            )
+            manifest = {
+                "purpose": "schedule_revisor",
+                "sub_purpose": "peer_detach_rewrite",
+                "character_id": peer_char_id,
+                "departed_char_id": departed_char_id,
+                "slot_id": slot_id,
+                "local_date": local_date,
+                "hour": hour,
+                "start_minute": start_minute,
+                "duration_minutes": duration_minutes,
+                "slots": [
+                    {"slot_key": "peer_rewrite_system", "rendered_text": system_prompt},
+                    {"slot_key": "peer_rewrite_input", "rendered_text": user_prompt},
+                ],
+            }
+
+            complete_fn = self.llm_client.complete
+            call_kwargs: dict[str, Any] = {
+                "purpose": "schedule_revisor",
+                "system_prompt": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+                "manifest": manifest,
+                "character_id": peer_char_id,
+            }
+            try:
+                sig = inspect.signature(complete_fn)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if has_var_kw or "disable_thinking" in sig.parameters:
+                    call_kwargs["disable_thinking"] = True
+            except (TypeError, ValueError):
+                call_kwargs["disable_thinking"] = True
+
+            timeout_s = max(0.05, float(self.peer_rewrite_timeout_seconds))
+            llm_res = await asyncio.wait_for(complete_fn(**call_kwargs), timeout=timeout_s)
+            trace_id = getattr(llm_res, "trace_id", None)
+            raw_content = str(getattr(llm_res, "content", "") or "")
+            if _is_moderation_refusal(raw_content):
+                logger.warning(
+                    "peer_schedule_rewrite rejected moderation refusal; keeping Step 1 text: "
+                    "peer=%s slot_id=%d trace_id=%s",
+                    peer_char_id,
+                    slot_id,
+                    trace_id,
+                )
+                return False
+
+            parsed = _extract_json_object(raw_content)
+            rewritten_activity = _truncate_clean(str(parsed.get("activity") or "").strip(), 60)
+            rewritten_detail = _truncate_clean(str(parsed.get("detail_note") or "").strip(), 120)
+
+            if not rewritten_activity:
+                logger.warning(
+                    "peer_schedule_rewrite returned empty activity; keeping Step 1 text: "
+                    "peer=%s slot_id=%d trace_id=%s",
+                    peer_char_id,
+                    slot_id,
+                    trace_id,
+                )
+                return False
+
+            check_tokens = list(forbidden_tokens)
+            if departed_char_name and len(departed_char_name) >= 2 and departed_char_name not in check_tokens:
+                check_tokens.append(departed_char_name)
+            if _text_mentions_any_token(rewritten_activity, check_tokens) or _text_mentions_any_token(
+                rewritten_detail, check_tokens
+            ):
+                logger.warning(
+                    "peer_schedule_rewrite output still mentions departed companion %r; keeping Step 1 text: "
+                    "peer=%s slot_id=%d trace_id=%s act=%r detail=%r",
+                    departed_char_name,
+                    peer_char_id,
+                    slot_id,
+                    trace_id,
+                    _truncate_clean(rewritten_activity, 40),
+                    _truncate_clean(rewritten_detail, 40),
+                )
+                return False
+
+            # Optimistic concurrency validation + write-back
+            tz = await self._get_timezone()
+            commit_dt = _resolve_local_dt(tz, now)
+            commit_date = commit_dt.strftime("%Y-%m-%d")
+            commit_hour = commit_dt.hour
+            commit_minute = commit_dt.minute
+            step2_now_iso = utc_now_iso()
+            written = False
+            final_slot_payload: dict[str, Any] | None = None
+
+            async with self.db.write_transaction() as conn:
+                cur_row = await _conn_fetchone(
+                    conn,
+                    "SELECT * FROM schedule_slots WHERE id = ?",
+                    (slot_id,),
+                )
+                if cur_row is None:
+                    logger.info(
+                        "peer_schedule_rewrite discarded (slot disappeared): peer=%s slot_id=%d trace_id=%s",
+                        peer_char_id,
+                        slot_id,
+                        trace_id,
+                    )
+                    return False
+
+                cur_locked = int(cur_row["locked_by_user"] or 0)
+                cur_status = str(cur_row["status"] or "")
+                cur_room = str(cur_row["room_id"]).strip() if cur_row["room_id"] else None
+                cur_updated_at = str(cur_row["updated_at"] or "")
+
+                if cur_locked != 0:
+                    logger.info(
+                        "peer_schedule_rewrite discarded (slot locked_by_user=1): peer=%s slot_id=%d trace_id=%s",
+                        peer_char_id,
+                        slot_id,
+                        trace_id,
+                    )
+                    return False
+                if cur_status in ("completed", "skipped"):
+                    logger.info(
+                        "peer_schedule_rewrite discarded (terminal status=%s): peer=%s slot_id=%d trace_id=%s",
+                        cur_status,
+                        peer_char_id,
+                        slot_id,
+                        trace_id,
+                    )
+                    return False
+                if cur_room != expected_room_id:
+                    logger.info(
+                        "peer_schedule_rewrite discarded (room changed %s->%s): peer=%s slot_id=%d trace_id=%s",
+                        expected_room_id,
+                        cur_room,
+                        peer_char_id,
+                        slot_id,
+                        trace_id,
+                    )
+                    return False
+                if cur_updated_at != step1_updated_at:
+                    logger.info(
+                        "peer_schedule_rewrite discarded (optimistic lock mismatch updated_at %s != %s): "
+                        "peer=%s slot_id=%d trace_id=%s",
+                        cur_updated_at,
+                        step1_updated_at,
+                        peer_char_id,
+                        slot_id,
+                        trace_id,
+                    )
+                    return False
+
+                upd_cur = await conn.execute(
+                    """
+                    UPDATE schedule_slots
+                    SET activity = ?, detail_note = ?, updated_at = ?
+                    WHERE id = ? AND updated_at = ?
+                    """,
+                    (rewritten_activity, rewritten_detail, step2_now_iso, slot_id, step1_updated_at),
+                )
+                if int(upd_cur.rowcount or 0) != 1:
+                    logger.info(
+                        "peer_schedule_rewrite discarded (concurrent rowcount=%s): peer=%s slot_id=%d trace_id=%s",
+                        upd_cur.rowcount,
+                        peer_char_id,
+                        slot_id,
+                        trace_id,
+                    )
+                    return False
+
+                cur_sm = int(cur_row["start_minute"] or 0)
+                cur_dm = int(cur_row["duration_minutes"] or 60)
+                cur_hour = int(cur_row["hour"])
+                cur_date = str(cur_row["local_date"])
+                is_active_now = (
+                    cur_date == commit_date
+                    and cur_hour == commit_hour
+                    and cur_sm <= commit_minute < (cur_sm + cur_dm)
+                )
+                if is_active_now:
+                    # Strictly update activity_text only — NEVER touch sleep_state!
+                    await conn.execute(
+                        """
+                        UPDATE character_states
+                        SET activity_text = ?, updated_at = ?
+                        WHERE character_id = ?
+                        """,
+                        (rewritten_activity, step2_now_iso, peer_char_id),
+                    )
+                written = True
+                final_slot_payload = {
+                    "id": slot_id,
+                    "hour": cur_hour,
+                    "start_minute": cur_sm,
+                    "duration_minutes": cur_dm,
+                    "room_id": cur_room,
+                    "room_name": room_name,
+                    "place_name": place_name,
+                    "activity": rewritten_activity,
+                    "detail_note": rewritten_detail,
+                    "companion_with": _parse_json_list(cur_row["companion_with_json"]),
+                }
+
+            if written and final_slot_payload is not None:
+                changed_item = self._build_changed_slot_item(final_slot_payload, valid_rooms)
+                changed_item["companion_with"] = [str(x) for x in final_slot_payload["companion_with"]]
+                summary = _build_schedule_update_summary([changed_item])
+                await self._broadcast(
+                    "schedule.updated",
+                    {
+                        "character_id": peer_char_id,
+                        "character_name": peer_char_name,
+                        "date": local_date,
+                        "local_date": local_date,
+                        "hour": final_slot_payload["hour"],
+                        "slot_id": slot_id,
+                        "source": "peer_interaction",
+                        "trigger_type": "peer_interaction",
+                        "reason": detach_reason,
+                        "summary": summary,
+                        "changed_slots": [changed_item],
+                        "trace_id": trace_id,
+                    },
+                )
+                logger.info(
+                    "peer_schedule_rewrite Step2 applied: peer=%s slot_id=%d trace_id=%s act=%r->%r",
+                    peer_char_id,
+                    slot_id,
+                    trace_id,
+                    _truncate_clean(step1_activity, 30),
+                    _truncate_clean(rewritten_activity, 30),
+                )
+                return True
+            return False
+        except asyncio.CancelledError:
+            logger.debug(
+                "peer_schedule_rewrite cancelled: peer=%s slot_id=%d",
+                peer_char_id,
+                slot_id,
+            )
+            return False
+        except asyncio.TimeoutError:
+            logger.warning(
+                "peer_schedule_rewrite timed out after %.1fs; keeping Step 1 text: peer=%s slot_id=%d departed=%s",
+                float(self.peer_rewrite_timeout_seconds),
+                peer_char_id,
+                slot_id,
+                departed_char_id,
+            )
+            return False
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "peer_schedule_rewrite failed; keeping Step 1 text: peer=%s slot_id=%d departed=%s err=%s",
+                peer_char_id,
+                slot_id,
+                departed_char_id,
+                exc,
+            )
+            return False
 
     # ---- 3. Query, Manual Split/Merge, Slot Patch & Revision Audit ----
 
@@ -6911,11 +8500,26 @@ class ScheduleService:
         else:
             new_detail = existing_detail
 
-        new_companions = _parse_json_list(existing["companion_with_json"])
+        identity_index = await _load_character_identity_index(self.db)
+        old_room_id = str(existing["room_id"]).strip() if existing["room_id"] else None
+        raw_old_companions = _parse_json_list(existing["companion_with_json"])
+        old_companions_norm = _normalize_companion_tokens(
+            raw_old_companions,
+            identity_index,
+            self_char_id=character_id,
+        )
+
+        new_companions = [str(x) for x in raw_old_companions]
+        new_companions_norm = list(old_companions_norm)
         if "companion_with" in patch_data and patch_data["companion_with"] is not None:
             if not isinstance(patch_data["companion_with"], list):
                 raise AppError("ERR_INVALID_COMPANION", "companion_with 必须为数组", status_code=400)
-            new_companions = [str(x) for x in patch_data["companion_with"]]
+            new_companions = _normalize_companion_tokens(
+                patch_data["companion_with"],
+                identity_index,
+                self_char_id=character_id,
+            )
+            new_companions_norm = list(new_companions)
 
         new_locked = int(existing["locked_by_user"])
         if "locked_by_user" in patch_data and patch_data["locked_by_user"] is not None:
@@ -7090,6 +8694,25 @@ class ScheduleService:
                 character_name=char_name,
                 sync_diff=sync_diff,
                 source="patch_slot",
+            )
+
+        clean_new_room = str(new_room_id).strip() if new_room_id else None
+        removed_peers = {tok for tok in old_companions_norm if tok != "user"} - {
+            tok for tok in new_companions_norm if tok != "user"
+        }
+        if old_room_id != clean_new_room or removed_peers:
+            await self.detach_departed_companion_from_peers(
+                departed_char_id=character_id,
+                local_date=str(existing["local_date"]),
+                hour=slot_hour,
+                start_minute=slot_sm,
+                duration_minutes=slot_dm,
+                old_room_id=old_room_id,
+                new_room_id=clean_new_room,
+                old_companions=old_companions_norm,
+                new_companions=new_companions_norm,
+                now=local_dt,
+                trigger_source="manual",
             )
 
         return updated_slot

@@ -11,6 +11,7 @@ from typing import Any
 
 from app.config import AppError, Settings
 from app.db.database import Database
+from app.world.rest_gate import is_sleep_gate_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -740,8 +741,10 @@ class StateService:
         segments: list[str] = [f"当前心境：{'，'.join(mood_phrases)}"]
 
         # Only surface qualitative fatigue/rest in explicit care context or genuinely drowsy/asleep state.
-        # Never expose raw energy/mood numbers.
-        if sleep_state == "asleep":
+        # Never expose raw energy/mood numbers; when sleep_gate_enabled=False, avoid injecting contradictory
+        # asleep-isolation status while the character is actively replying.
+        sleep_gate_on = await is_sleep_gate_enabled(self.db)
+        if sleep_state == "asleep" and sleep_gate_on:
             segments.append("作息状态：正在安睡休息")
         elif sleep_state == "drowsy":
             segments.append("作息状态：带着困意，准备歇息")

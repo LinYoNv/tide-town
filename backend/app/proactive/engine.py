@@ -31,6 +31,7 @@ from app.proactive.persona_judge import (
     detect_unverified_self_claim,
 )
 from app.world import schedule_service as _schedule_service
+from app.world.rest_gate import has_active_wake_or_hot_chat_hold
 from app.world.schedule_service import (
     _extract_persona_profile,
     load_character_core_card_brief,
@@ -1181,6 +1182,15 @@ class ProactiveEngine:
             if state_row is not None
             else "awake"
         )
+        current_room_id: str | None = None
+        if state_row is not None:
+            try:
+                raw_room = state_row["room_id"]
+            except (KeyError, IndexError, TypeError):
+                raw_room = None
+            if raw_room:
+                current_room_id = str(raw_room).strip() or None
+
         local_date = local_dt.strftime("%Y-%m-%d")
         active_slot = await get_active_slot_for_time(
             self.db,
@@ -1204,6 +1214,31 @@ class ProactiveEngine:
         slot_blocked = slot_sleep in _PROACTIVE_BLOCKED_SLEEP_STATES
         if not (state_blocked or slot_blocked):
             return None, {}, active_slot
+
+        if state_sleep != "asleep":
+            ref_utc = (
+                local_dt.astimezone(timezone.utc)
+                if local_dt.tzinfo is not None
+                else local_dt.replace(tzinfo=timezone.utc)
+            )
+            held, hold_reason = await has_active_wake_or_hot_chat_hold(
+                self.db,
+                character_id,
+                room_id=current_room_id,
+                reference_utc=ref_utc,
+            )
+            if held:
+                logger.info(
+                    "Proactive sleep gate bypassed block & stale-state overwrite due to active %s: "
+                    "char=%s state_sleep=%s slot_sleep=%s room=%s sync_stale_state=%s",
+                    hold_reason,
+                    character_id,
+                    state_sleep,
+                    slot_sleep,
+                    current_room_id,
+                    sync_stale_state,
+                )
+                return None, {}, active_slot
 
         effective_state = "asleep" if (state_sleep == "asleep" or slot_sleep == "asleep") else "drowsy"
         if state_blocked and slot_blocked:

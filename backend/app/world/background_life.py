@@ -31,7 +31,7 @@ import json
 import logging
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any, Callable
 from urllib.parse import quote
 
@@ -61,6 +61,7 @@ from app.world.schedule_service import (
     _extract_persona_profile,
     _is_moderation_refusal,
     _parse_json_dict,
+    _parse_json_list,
     _resolve_character_bedroom,
     _resolve_home_place_id,
     _resolve_local_dt,
@@ -2467,6 +2468,7 @@ class BackgroundLifeScheduler:
             skipped_for_room_hold = False
             room_hold_extended = False
             held_room_id: str | None = None
+            hold_detach_spec: dict[str, Any] | None = None
             sync_diff: dict[str, Any] | None = None
 
             async with self.db.write_transaction() as conn:
@@ -2571,6 +2573,9 @@ class BackgroundLifeScheduler:
                         ):
                             hold_bucket = floor_quarter_minute(current_minute)
                             hold_duration = 15
+                            planned_companions = [
+                                str(x) for x in _parse_json_list(active_slot["companion_with_json"])
+                            ]
                             old_room_name = str(
                                 valid_rooms.get(old_room_id, {}).get("room_name") or ""
                             ).strip()
@@ -2600,6 +2605,24 @@ class BackgroundLifeScheduler:
                                 now_iso=now_iso,
                             )
                             hold_extended = bool(upsert_res.get("written"))
+                            if hold_extended:
+                                merged_planned_comps: list[str] = list(planned_companions)
+                                for bseg in upsert_res.get("before_segments") or []:
+                                    for tok in _parse_json_list(bseg.get("companion_with_json")):
+                                        s_tok = str(tok)
+                                        if s_tok and s_tok not in merged_planned_comps:
+                                            merged_planned_comps.append(s_tok)
+                                hold_detach_spec = {
+                                    "departed_char_id": char_id,
+                                    "local_date": today_str,
+                                    "hour": current_hour,
+                                    "start_minute": hold_bucket,
+                                    "duration_minutes": hold_duration,
+                                    "old_room_id": planned_room_id,
+                                    "new_room_id": old_room_id,
+                                    "old_companions": merged_planned_comps,
+                                    "new_companions": ["user"],
+                                }
 
                         logger.info(
                             "%s held character in room during active in-person chat: "
@@ -2668,6 +2691,23 @@ class BackgroundLifeScheduler:
                             target_preserved_sleep=target_preserved_sleep,
                             preserve_reason=preserve_reason,
                         )
+
+            if (
+                hold_detach_spec is not None
+                and self.schedule_service is not None
+                and callable(getattr(self.schedule_service, "detach_departed_companion_from_peers", None))
+            ):
+                tz_for_detach = await self.schedule_service._get_timezone()
+                detach_now_dt = datetime.combine(
+                    date.fromisoformat(today_str),
+                    dt_time(current_hour, current_minute),
+                    tzinfo=tz_for_detach,
+                )
+                await self.schedule_service.detach_departed_companion_from_peers(
+                    **hold_detach_spec,
+                    now=detach_now_dt,
+                    trigger_source="in_person_chat_hold",
+                )
 
             slot_start_minute = int(active_slot["start_minute"] or 0)
             slot_duration_minutes = int(active_slot["duration_minutes"] or 60)

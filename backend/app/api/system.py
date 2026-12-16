@@ -20,6 +20,11 @@ from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID, DEFAULT_SYSTEM_CONFIG
 from app.world.calendar_context import get_calendar_context, get_local_now, solar_to_lunar
 from app.world.map_service import get_active_world_id, resolve_room_bg_url
+from app.world.rest_gate import (
+    WAKEUP_PENDING_SCOPE_PREFIX,
+    is_sleep_gate_enabled,
+    parse_bool_config,
+)
 from app.world.state_service import format_mood_whisper
 from app.world.user_assets import (
     USER_APPEARANCE_TAGS_MAX_CHARS,
@@ -496,6 +501,7 @@ async def _load_public_config(db: Database) -> dict[str, Any]:
     if "town_world_prompt" not in stored and world_prompt:
         config["town_world_prompt"] = world_prompt
     config["user_persona"] = _serialize_user_persona(config.get("user_persona"))
+    config["sleep_gate_enabled"] = parse_bool_config(config.get("sleep_gate_enabled"), default=False)
     return config
 
 
@@ -815,7 +821,11 @@ async def update_system_config(
         validated[key] = await _validate_config_entry(container.db, key, value)
 
     now = utc_now_iso()
+    prev_sleep_gate: bool | None = None
+    cleared_wakeup_pending = 0
     async with container.db.write_transaction() as conn:
+        if "sleep_gate_enabled" in validated:
+            prev_sleep_gate = await is_sleep_gate_enabled(conn, default=False)
         if "user_persona" in validated and isinstance(validated["user_persona"], dict):
             latest_persona = await _read_user_persona_tx(conn)
             _preserve_user_persona_ref_fields(validated["user_persona"], latest_persona)
@@ -840,12 +850,28 @@ async def update_system_config(
                 """,
                 (key, json.dumps(value, ensure_ascii=False), now),
             )
+        if "sleep_gate_enabled" in validated and not bool(validated["sleep_gate_enabled"]):
+            cur = await conn.execute(
+                """
+                DELETE FROM character_read_cursors
+                WHERE substr(scope_key, 1, ?) = ?
+                """,
+                (len(WAKEUP_PENDING_SCOPE_PREFIX), WAKEUP_PENDING_SCOPE_PREFIX),
+            )
+            cleared_wakeup_pending = max(0, int(cur.rowcount or 0))
         if "town_world_prompt" in validated:
             active_wid = await get_active_world_id(conn)
             await conn.execute(
                 "UPDATE worlds SET world_prompt = ?, updated_at = ? WHERE id = ?",
                 (validated["town_world_prompt"], now, active_wid),
             )
+
+    if "sleep_gate_enabled" in validated and not bool(validated["sleep_gate_enabled"]):
+        logger.info(
+            "sleep_gate_enabled disabled (%s -> False); cleared %d residual wakeup_pending cursor(s)",
+            prev_sleep_gate,
+            cleared_wakeup_pending,
+        )
 
     return await _load_public_config(container.db)
 

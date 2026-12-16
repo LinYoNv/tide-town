@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Iterable
 
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
@@ -20,6 +20,25 @@ WAKEUP_PENDING_SCOPE_PREFIX: str = "wakeup_pending:"
 PHONE_READ_SCOPE_PREFIX: str = "phone_read:"
 DEFAULT_WAKEUP_MAX_AGE_HOURS: int = 18
 DEFAULT_WAKEUP_LIMIT_PER_ROOM: int = 20
+MANUAL_WAKE_HOLD_CONFIG_KEY: str = "in_person_manual_wake_timestamps"
+DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES: int = 20
+
+_TRUE_STRINGS: frozenset[str] = frozenset({"true", "1", "yes", "on", "y", "t"})
+_FALSE_STRINGS: frozenset[str] = frozenset({"false", "0", "no", "off", "n", "f", "", "none", "null"})
+
+# Matches background_life._is_sleep_closing_message semantics so wake/hot-chat holds expire cleanly on goodnight.
+_SLEEP_ANTI_CLOSING_RE = re.compile(
+    r"(?:别|不要|不准|不许|还没|没|不想|睡不着|别直接|差点|醒醒|醒了没|睡了吗|睡着了吗|再聊|陪我聊|别关灯|还早)"
+    r"|[？?]"
+)
+_SLEEP_CLOSING_RE = re.compile(
+    r"(?:"
+    r"晚安(?:啦|呀|哦|呢|安|咯|好梦|吧)?"
+    r"|做个好梦|好梦(?:呀|啦|哦)?"
+    r"|(?:那我|我先|我也|咱们|我们|一起|那就|关灯|熄灯|闭上眼|闭眼|躺好|盖好被子)?(?:先)?(?:去)?(?:睡觉|睡了|睡啦|睡吧|入睡|安睡)(?:了|啦|吧|哦|呀)?"
+    r"|已经(?:睡着|入睡|熟睡)了"
+    r")"
+)
 
 # 0ms emergency keyword detector: wakes an asleep character immediately.
 _EMERGENCY_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -63,6 +82,329 @@ def _row_to_wakeup_message(row: Any, visible_ids: list[str]) -> dict[str, Any]:
     }
 
 
+def _is_sleep_closing_message(text: str) -> bool:
+    """Return True only when an in-person message clearly expresses going to sleep / goodnight closing."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if _SLEEP_ANTI_CLOSING_RE.search(raw):
+        return False
+    return bool(_SLEEP_CLOSING_RE.search(raw))
+
+
+def _ensure_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    return _ensure_utc(dt).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+async def _db_fetchone(db_or_conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any | None:
+    """Execute a single-row read transparently on either a `Database` or `aiosqlite.Connection`."""
+    if isinstance(db_or_conn, Database) or callable(getattr(db_or_conn, "fetchone", None)):
+        return await db_or_conn.fetchone(sql, params)
+    async with db_or_conn.execute(sql, params) as cur:
+        return await cur.fetchone()
+
+
+async def _db_fetchall(db_or_conn: Any, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
+    """Execute a multi-row read transparently on either a `Database` or `aiosqlite.Connection`."""
+    if isinstance(db_or_conn, Database) or callable(getattr(db_or_conn, "fetchall", None)):
+        return list(await db_or_conn.fetchall(sql, params))
+    async with db_or_conn.execute(sql, params) as cur:
+        return list(await cur.fetchall())
+
+
+def parse_bool_config(raw: Any, default: bool = False) -> bool:
+    """Safely parse boolean system_config values (including stringified 'false'/'0'/'true'/'1')."""
+    if raw is None:
+        return bool(default)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        if isinstance(raw, float) and raw != raw:  # NaN
+            return bool(default)
+        return raw != 0
+    if isinstance(raw, str):
+        normalized = raw.strip().lower()
+        if normalized in _TRUE_STRINGS:
+            return True
+        if normalized in _FALSE_STRINGS:
+            return False
+        logger.warning(
+            "Unrecognized boolean config string %r; falling back to default=%s",
+            raw,
+            bool(default),
+        )
+        return bool(default)
+    logger.warning(
+        "Unexpected boolean config value type=%s (%r); falling back to default=%s",
+        type(raw).__name__,
+        raw,
+        bool(default),
+    )
+    return bool(default)
+
+
+async def is_sleep_gate_enabled(db_or_conn: Any, default: bool = False) -> bool:
+    """Read `system_config['sleep_gate_enabled']` safely from `Database` or `aiosqlite.Connection`."""
+    if db_or_conn is None:
+        return bool(default)
+    row = await _db_fetchone(
+        db_or_conn,
+        "SELECT value_json FROM system_config WHERE key = ?",
+        ("sleep_gate_enabled",),
+    )
+    if row is None:
+        return bool(default)
+    raw_val = row["value_json"]
+    if raw_val is None:
+        return bool(default)
+    if isinstance(raw_val, str):
+        try:
+            parsed = json.loads(raw_val)
+        except (TypeError, ValueError):
+            parsed = raw_val
+    else:
+        parsed = raw_val
+    return parse_bool_config(parsed, default=default)
+
+
+def _extract_wake_hold_timestamp(raw_entry: Any) -> datetime | None:
+    if isinstance(raw_entry, str):
+        return _parse_iso_utc(raw_entry)
+    if isinstance(raw_entry, dict):
+        for field in ("timestamp", "at", "woken_at", "updated_at"):
+            dt = _parse_iso_utc(raw_entry.get(field))
+            if dt is not None:
+                return dt
+    return None
+
+
+async def record_manual_wake_hold(
+    db_or_conn: Any,
+    character_ids: Iterable[str] | str,
+    *,
+    source: str = "manual_wake",
+    reference_utc: datetime | None = None,
+    now_iso: str | None = None,
+) -> list[str]:
+    """Persist wake hold timestamp(s) in `system_config[MANUAL_WAKE_HOLD_CONFIG_KEY]` (anti-60s re-sleep).
+
+    Stores plain UTC ISO string values per character_id so `background_life.py` and shared helpers
+    read the exact same schema. Accepts either `Database` or an open `aiosqlite.Connection`.
+    """
+    raw_list = [character_ids] if isinstance(character_ids, str) else list(character_ids)
+    seen: set[str] = set()
+    clean: list[str] = []
+    for item in raw_list:
+        cid = str(item or "").strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            clean.append(cid)
+    if not clean or db_or_conn is None:
+        return []
+
+    parsed_now = _parse_iso_utc(now_iso) if now_iso else None
+    if parsed_now is not None:
+        now_dt = parsed_now
+        ts_iso = str(now_iso).strip()
+    elif reference_utc is not None:
+        now_dt = _ensure_utc(reference_utc)
+        ts_iso = _format_utc_iso(now_dt)
+    else:
+        now_dt = datetime.now(timezone.utc)
+        ts_iso = _format_utc_iso(now_dt)
+    cutoff_dt = now_dt - timedelta(hours=24)
+
+    async def _write_tx(conn: Any) -> None:
+        async with conn.execute(
+            "SELECT value_json FROM system_config WHERE key = ?",
+            (MANUAL_WAKE_HOLD_CONFIG_KEY,),
+        ) as cur:
+            row = await cur.fetchone()
+        current: dict[str, str] = {}
+        if row is not None and row["value_json"]:
+            try:
+                parsed = json.loads(row["value_json"])
+                if isinstance(parsed, dict):
+                    for k, v in parsed.items():
+                        k_str = str(k or "").strip()
+                        parsed_dt = _extract_wake_hold_timestamp(v)
+                        if k_str and parsed_dt is not None and parsed_dt >= cutoff_dt:
+                            current[k_str] = v.strip() if isinstance(v, str) else _format_utc_iso(parsed_dt)
+            except (TypeError, ValueError):
+                current = {}
+        for cid in clean:
+            current[cid] = ts_iso
+        await conn.execute(
+            """
+            INSERT INTO system_config (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+              value_json = excluded.value_json,
+              updated_at = excluded.updated_at
+            """,
+            (MANUAL_WAKE_HOLD_CONFIG_KEY, json.dumps(current, ensure_ascii=False), ts_iso),
+        )
+
+    if isinstance(db_or_conn, Database):
+        async with db_or_conn.write_transaction() as conn:
+            await _write_tx(conn)
+    else:
+        await _write_tx(db_or_conn)
+
+    logger.info(
+        "Recorded wake hold timestamp(s) for char_ids=%s at %s (source=%s)",
+        clean,
+        ts_iso,
+        source,
+    )
+    return clean
+
+
+async def has_active_wake_or_hot_chat_hold(
+    db_or_conn: Any,
+    character_id: str,
+    *,
+    room_id: str | None = None,
+    reference_utc: datetime | None = None,
+    hold_minutes: int | None = None,
+) -> tuple[bool, str]:
+    """Check whether `character_id` is protected against falling back to `asleep`.
+
+    Accepts either `Database` or `aiosqlite.Connection` (safe inside active transactions, zero circular imports).
+    Checks:
+    1. Active manual/keyword/emergency wake hold in `MANUAL_WAKE_HOLD_CONFIG_KEY` within the protect window
+       without a subsequent in-person sleep-closing message -> `(True, "manual_wake_hold")`;
+    2. Active same-room in-person hot chat with user participation within the protect window
+       without a sleep-closing latest message -> `(True, "in_person_hot_chat")`;
+    3. Otherwise -> `(False, "")`.
+    """
+    cid = str(character_id or "").strip()
+    if not cid or db_or_conn is None:
+        return False, ""
+
+    ref_utc = _ensure_utc(reference_utc)
+
+    if hold_minutes is not None:
+        resolved_minutes = max(0, min(120, int(hold_minutes)))
+    else:
+        resolved_minutes = DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES
+        cfg_row = await _db_fetchone(
+            db_or_conn,
+            "SELECT value_json FROM system_config WHERE key = ?",
+            ("in_person_sleep_protect_minutes",),
+        )
+        if cfg_row is not None and cfg_row["value_json"]:
+            try:
+                parsed_min = json.loads(cfg_row["value_json"])
+                if isinstance(parsed_min, (int, float)) and not isinstance(parsed_min, bool):
+                    resolved_minutes = max(0, min(120, int(parsed_min)))
+            except (TypeError, ValueError):
+                resolved_minutes = DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES
+
+    if resolved_minutes <= 0:
+        return False, ""
+
+    state_row = await _db_fetchone(
+        db_or_conn,
+        "SELECT room_id, sleep_state FROM character_states WHERE character_id = ?",
+        (cid,),
+    )
+    if state_row is not None:
+        current_sleep = str(state_row["sleep_state"] or "awake").strip().lower()
+        if current_sleep == "asleep":
+            return False, ""
+        state_room_id = str(state_row["room_id"] or "").strip() or None
+    else:
+        state_room_id = None
+
+    check_room_id = (str(room_id).strip() if isinstance(room_id, str) else "") or state_room_id
+    protect_seconds = float(resolved_minutes * 60)
+
+    recent_msgs: list[tuple[Any, datetime]] = []
+    if check_room_id:
+        room_key = f"room:{check_room_id}"
+        msg_rows = await _db_fetchall(
+            db_or_conn,
+            """
+            SELECT id, seq, sender_type, sender_id, content, created_at
+            FROM timeline_messages
+            WHERE channel = 'in_person'
+              AND room_key = ?
+              AND sender_type IN ('user', 'character')
+              AND recalled_at IS NULL
+              AND EXISTS (
+                SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
+                WHERE value = ?
+              )
+            ORDER BY seq DESC
+            LIMIT 10
+            """,
+            (room_key, cid),
+        )
+        for row in msg_rows:
+            msg_dt = _parse_iso_utc(row["created_at"])
+            if msg_dt is None:
+                continue
+            elapsed_s = (ref_utc - msg_dt).total_seconds()
+            if -60.0 <= elapsed_s <= protect_seconds:
+                recent_msgs.append((row, msg_dt))
+
+    # 1. Explicit wake hold (manual button, in-person wake/direct call, phone emergency wake, sleep_gate_disabled)
+    wake_cfg_row = await _db_fetchone(
+        db_or_conn,
+        "SELECT value_json FROM system_config WHERE key = ?",
+        (MANUAL_WAKE_HOLD_CONFIG_KEY,),
+    )
+    wake_map: dict[str, Any] = {}
+    if wake_cfg_row is not None and wake_cfg_row["value_json"]:
+        try:
+            parsed_map = json.loads(wake_cfg_row["value_json"])
+            if isinstance(parsed_map, dict):
+                wake_map = parsed_map
+        except (TypeError, ValueError):
+            wake_map = {}
+
+    wake_dt = _extract_wake_hold_timestamp(wake_map.get(cid))
+    if wake_dt is not None:
+        wake_elapsed_s = (ref_utc - wake_dt).total_seconds()
+        if -60.0 <= wake_elapsed_s <= protect_seconds:
+            if recent_msgs:
+                latest_row, latest_dt = recent_msgs[0]
+                if latest_dt > wake_dt and _is_sleep_closing_message(str(latest_row["content"] or "")):
+                    logger.info(
+                        "Wake hold cleared by subsequent sleep closing for char=%s room=%s (msg_id=%s)",
+                        cid,
+                        check_room_id,
+                        latest_row["id"],
+                    )
+                    return False, ""
+            return True, "manual_wake_hold"
+
+    # 2. Recent same-room in-person hot chat with user participation
+    has_recent_user_msg = any(str(row["sender_type"]) == "user" for row, _ in recent_msgs)
+    if has_recent_user_msg and recent_msgs:
+        latest_row, _latest_dt = recent_msgs[0]
+        if _is_sleep_closing_message(str(latest_row["content"] or "")):
+            logger.info(
+                "Hot-chat sleep hold cleared by sleep closing for char=%s room=%s (msg_id=%s)",
+                cid,
+                check_room_id,
+                latest_row["id"],
+            )
+            return False, ""
+        return True, "in_person_hot_chat"
+
+    return False, ""
+
+
 def is_emergency_message(text: str) -> bool:
     """Detect urgent/emergency messages in 0ms without LLM calls."""
     raw = (text or "").strip()
@@ -80,7 +422,7 @@ class RestGate:
 
     async def evaluate_phone_message(self, character_id: str, text: str) -> dict[str, Any]:
         """Evaluate whether a phone message should reply now, wake the character, or defer while asleep."""
-        gate_enabled = bool(await self.db.get_config("sleep_gate_enabled", False))
+        gate_enabled = await is_sleep_gate_enabled(self.db)
         if not gate_enabled:
             return {"action": "reply_now", "reason": "awake_or_disabled"}
 
@@ -103,8 +445,14 @@ class RestGate:
                     """,
                     (now, character_id),
                 )
+                await record_manual_wake_hold(
+                    conn,
+                    [character_id],
+                    source="phone_emergency_wake",
+                    now_iso=now,
+                )
             logger.info(
-                "Emergency keyword woke asleep character_id=%s; transitioning sleep_state -> awake",
+                "Emergency keyword woke asleep character_id=%s; transitioning sleep_state -> awake with wake hold",
                 character_id,
             )
             return {"action": "wake_and_reply", "reason": "emergency_keyword"}

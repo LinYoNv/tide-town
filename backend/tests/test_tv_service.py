@@ -1103,6 +1103,8 @@ async def test_user_activity_cancels_auto_comment_without_deadlock_and_vlm_runs_
     env = await _setup_env(tmp_path, turn_orchestrator=stub_orch, auto_comment_debounce_s=0.25)
     env.service.digest_engine = _TrackingDigestEngine(db=env.db, secrets=env.secrets)
     try:
+        # Explicitly enable real-schedule sleep gate so asleep-resident TV isolation is active.
+        await env.db.set_config("sleep_gate_enabled", True)
         await _seed_resident(env.db, char_id="char_alpha", name="测试居民A", room_id="home_living", sleep_state="awake")
         await _seed_resident(env.db, char_id="char_asleep", name="熟睡居民B", room_id="home_living", sleep_state="asleep")
 

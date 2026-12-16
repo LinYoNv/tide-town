@@ -687,7 +687,27 @@ def test_schedule_companion_patch_and_invite(tmp_path: Path) -> None:
         assert patch_resp.status_code == 200
         assert patch_resp.json()["slot"]["companion_with"] == ["char_b"]
 
-        # POST /api/schedule/invite locks existing future slot & adds 'user'
+        # POST /api/schedule/invite in SAME room locks existing future slot & preserves existing peer + 'user'
+        broadcasts.clear()
+        inv_same = client.post(
+            "/api/schedule/invite",
+            json={
+                "character_id": "char_a",
+                "date": tomorrow,
+                "hour": 15,
+                "activity": "一起翻画册聊天",
+                "room_id": "bookstore_reading",
+            },
+            headers=headers,
+        )
+        assert inv_same.status_code == 200
+        slot_same = inv_same.json()["slot"]
+        assert slot_same["locked_by_user"] is True
+        assert slot_same["room_id"] == "bookstore_reading"
+        assert "user" in slot_same["companion_with"]
+        assert "char_b" in slot_same["companion_with"]
+
+        # POST /api/schedule/invite to a DIFFERENT room strips stale peer 'char_b' (leaving ['user'])
         broadcasts.clear()
         inv1 = client.post(
             "/api/schedule/invite",
@@ -705,8 +725,7 @@ def test_schedule_companion_patch_and_invite(tmp_path: Path) -> None:
         assert inv1_data["ok"] is True
         slot1 = inv1_data["slot"]
         assert slot1["locked_by_user"] is True
-        assert "user" in slot1["companion_with"]
-        assert "char_b" in slot1["companion_with"]
+        assert slot1["companion_with"] == ["user"]
         assert slot1["room_id"] == "cafe_window"
         assert slot1["activity"] == "一起挑书喝下午茶"
         assert "一起挑书喝下午茶" in inv1_data["suggested_opener"]

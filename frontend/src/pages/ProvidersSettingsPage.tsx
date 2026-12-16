@@ -3851,7 +3851,7 @@ export function ProvidersSettingsPage() {
                 </div>
 
                 {/* Real-Schedule Sleep Gate Toggle */}
-                <div className="sm:col-span-2 p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="sm:col-span-2 p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
                   <div className="flex items-start gap-2.5 min-w-0">
                     <div className="w-8 h-8 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] text-[#B35B3D] flex items-center justify-center shrink-0 mt-0.5">
                       <Moon className="w-4 h-4" aria-hidden="true" />
@@ -3874,12 +3874,19 @@ export function ProvidersSettingsPage() {
                           {sleepGateEnabled ? '已开启' : '已关闭'}
                         </span>
                       </div>
-                      <p
+                      <div
                         id={sleepGateDescId}
-                        className="text-[#6E6259] mt-0.5 leading-relaxed"
+                        className="text-[#6E6259] mt-1 space-y-1 leading-relaxed break-words"
                       >
-                        开启后角色入睡时段不会秒回，除非发紧急词，醒来后自动收到未读汇总
-                      </p>
+                        <p>
+                          <span className="font-medium text-[#534A43]">开启后：</span>
+                          角色进入睡眠时段时，手机消息会延迟到醒来后自动汇总（发紧急词可立即叫醒）；当面进入房间也不会贸然打扰，直接点名呼唤或点「轻轻叫醒她」可温柔唤醒。
+                        </p>
+                        <p>
+                          <span className="font-medium text-[#534A43]">关闭后：</span>
+                          手机与当面房间均不受作息门禁拦截，随时可正常聊天互动（角色会自动转醒并响应）。
+                        </p>
+                      </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0 pl-10 sm:pl-0">

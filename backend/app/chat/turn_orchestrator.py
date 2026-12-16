@@ -44,8 +44,12 @@ from app.image_gen.chat_image import (
 )
 from app.prompt.composer import ComposedPrompt, PromptComposer, format_voice_directive
 from app.world.map_service import get_active_world_id
-from app.world.rest_gate import DEFAULT_ASLEEP_NOTICE, is_emergency_message
-from app.world.schedule_service import MANUAL_WAKE_HOLD_CONFIG_KEY
+from app.world.rest_gate import (
+    DEFAULT_ASLEEP_NOTICE,
+    is_emergency_message,
+    is_sleep_gate_enabled,
+    record_manual_wake_hold,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +111,41 @@ _IN_PERSON_DO_NOT_WAKE_RE = re.compile(
     r"(?:别|不要|不用|先别|别去|不|不想|不能|免得|怕|防止|千万别|可别)"
     r"(?:吵醒|叫醒|弄醒|惊醒|闹醒|摇醒|拍醒|推醒|晃醒|喊醒|打扰)"
     r"|轻手轻脚[^，。！？；\n]{0,12}(?:不|别|免得|怕)?(?:吵醒|打扰|惊动|盖好被子|拉好被角)"
-    r"|让(?:她|他|它|你)[^，。！？；\n]{0,4}(?:睡吧|继续睡|再睡|多睡|好好睡|安稳睡|熟睡)"
+    r"|让(?:她|他|它|你|[^\s，,。！!？?；;、]{1,6})[^，。！？；\n]{0,4}(?:睡吧|继续睡|再睡|多睡|好好睡|安稳睡|熟睡|睡会儿|睡一会儿)"
+    r"|嘘[，,。！!~\s]+[^，。！？；\n]{0,12}(?:睡|别吵|小声|安静|轻点)"
+)
+
+# Pure RP narration/action segments wrapped in brackets or asterisks, stripped when isolating spoken calls.
+_ACTION_NARRATION_SEGMENT_RE = re.compile(
+    r"\([^()\n]*\)|（[^（）\n]*）|\*[^*\n]*\*|【[^【】\n]*】"
+)
+
+# Quiet care / passive observation cues that must never trigger direct-name sleep wake (2A).
+_QUIET_SLEEP_CARE_RE = re.compile(
+    r"(?:悄悄|轻手轻脚|轻轻地?|静静地?|默默地?|小声地?|放轻脚步)[^，,。！!？?；;\n]{0,16}"
+    r"(?:看|望|瞧|瞅|盖|掖|拉|关|放|替|帮|给|坐|走|退|离开|贴|摸|拢)"
+    r"|(?:替|帮|给)[^，,。！!？?；;\n]{0,8}(?:盖好?被|掖好?被|拉好?被|拢好?被|关灯|关窗|拉窗帘|放床头)"
+    r"|(?:睡得(?:很|挺|真|正|好)香|睡颜|呼吸均匀|已经睡着了|正在熟睡|在睡觉(?![吗没？?])|睡着了(?![吗没？?]))"
+)
+
+_DIRECT_CALL_LEAD_PREFIX_RE = re.compile(
+    r"^(?:(?:喂|诶|哎|嘿|嗨|哈喽|hello|hi)[，,、~～!！\s]*)+",
+    re.IGNORECASE,
+)
+_DIRECT_CALL_VOCATIVE_END_RE = re.compile(
+    r"^(?:[~～!！?？…\.。啊呀呢嘛啦哦哈\s]*$"
+    r"|[，,、~～!！?？…：:\s]+"
+    r"|(?:在吗|在不在|还在吗|听得见吗|听见了吗|听见没|你|出来|过来|看看|看下|看一眼"
+    r"|吃饭|吃晚饭|吃早饭|吃午饭|早安|早上好|中午好|晚上好|我回来|帮我|陪我|聊|说话|理理我|回我))"
+)
+_DIRECT_CALL_MULTI_SEP_RE = re.compile(r"^(?:[、和跟与,，\s]+)")
+_DIRECT_CALL_TRAILING_END_RE = re.compile(r"^[~～!！?？…\.。啊呀呢嘛啦哦哈\s]*$")
+_DIRECT_CALL_THIRD_PERSON_BEFORE_RE = re.compile(
+    r"(?:看|看了|看了一眼|望|瞧|瞅|帮|替|给|把|让|叫|吵醒|叫醒|打扰|关于|想|念|说|提|趁|怕|等|见|陪|拉好|盖好|掖好)$"
+)
+_DIRECT_CALL_TRAILING_BOUNDARY_RE = re.compile(
+    r"(?:^|[，,、~～!！?？\s]|(?:喂|诶|哎|嘿|嗨|哈喽|hello|hi|在吗|在不在|早安|早上好|晚上好|我回来啦|我回来了|吃晚饭啦|吃饭啦|出来啦))$",
+    re.IGNORECASE,
 )
 
 # 0ms in-person wake/emergency keyword detector (complements rest_gate.is_emergency_message).
@@ -245,6 +283,183 @@ def _matches_character_mention(
         elif tok in raw:
             return True
     return False
+
+
+def _collect_char_call_tokens(
+    char_info: dict[str, Any],
+    unique_suffixes: dict[str, str],
+) -> tuple[list[str], list[str]]:
+    """Return `(standard_tokens, single_char_at_aliases)` sorted longest-first for direct call matching."""
+    cid = str(char_info.get("id") or "")
+    tokens: list[str] = []
+    single_at: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        cleaned = tok.strip()
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            tokens.append(cleaned)
+
+    name = str(char_info.get("name") or "").strip()
+    if name:
+        _add(name)
+    suffix = unique_suffixes.get(cid)
+    if suffix:
+        _add(suffix)
+    for alias in char_info.get("aliases") or ():
+        cleaned = str(alias or "").strip()
+        if len(cleaned) >= 2:
+            _add(cleaned)
+        elif len(cleaned) == 1 and cleaned not in single_at:
+            single_at.append(cleaned)
+
+    tokens.sort(key=len, reverse=True)
+    return tokens, single_at
+
+
+def _match_token_at_start(text: str, tok: str) -> int | None:
+    """If `text` starts with `tok` (word-boundary safe for ASCII), return end index else None."""
+    if tok.isascii():
+        if len(tok) < 2:
+            return None
+        m = re.match(rf"{re.escape(tok)}(?![A-Za-z0-9])", text, re.IGNORECASE)
+        return m.end() if m else None
+    if text.startswith(tok):
+        return len(tok)
+    return None
+
+
+def _match_direct_sleep_name_calls(
+    content: str,
+    asleep_infos: list[dict[str, Any]],
+    unique_suffixes: dict[str, str],
+) -> list[str]:
+    """Detect direct vocal name calls in a pure-asleep room (Scheme 2A) without waking on narration or quiet care.
+
+    Matches direct vocative calls such as `苏晴~`, `苏晴？`, `苏晴！`, `苏晴，在吗`, `喂苏晴`, `@苏晴`.
+    Strictly refuses:
+    - Do-not-wake guards (`别吵醒苏晴`, `嘘，让苏晴继续睡`, etc.);
+    - Pure bracket/asterisk action narration (`(悄悄看了一眼苏晴)`, `*替她拉好被角*`);
+    - Quiet care / passive third-person observations (`悄悄看了一眼苏晴`, `替苏晴掖好被子`, `苏晴昨晚睡挺晚`).
+    Returns the ordered list of directly called sleeping character IDs.
+    """
+    raw = (content or "").strip()
+    if not raw or not asleep_infos:
+        return []
+    if _IN_PERSON_DO_NOT_WAKE_RE.search(raw):
+        return []
+
+    spoken = _ACTION_NARRATION_SEGMENT_RE.sub(" ", raw).strip()
+    if not spoken:
+        return []
+    if _IN_PERSON_DO_NOT_WAKE_RE.search(spoken) or _QUIET_SLEEP_CARE_RE.search(spoken):
+        return []
+
+    tokens_by_cid: dict[str, tuple[list[str], list[str]]] = {
+        str(info["id"]): _collect_char_call_tokens(info, unique_suffixes)
+        for info in asleep_infos
+    }
+
+    # Build a flat (token, cid) list sorted longest-first for parsing multi-name leading vocatives
+    # such as "苏晴、林雪，在吗" or "喂，苏晴~".
+    all_token_pairs: list[tuple[str, str]] = []
+    for info in asleep_infos:
+        cid = str(info["id"])
+        std_tokens, _ = tokens_by_cid[cid]
+        for tok in std_tokens:
+            all_token_pairs.append((tok, cid))
+    all_token_pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    matched_set: set[str] = set()
+
+    # 1. Explicit @mention in spoken text (e.g. "@苏晴 在吗")
+    for info in asleep_infos:
+        cid = str(info["id"])
+        std_tokens, single_at = tokens_by_cid[cid]
+        for tok in std_tokens:
+            if tok.isascii():
+                if len(tok) >= 2 and re.search(
+                    rf"@{re.escape(tok)}(?![A-Za-z0-9])", spoken, re.IGNORECASE
+                ):
+                    matched_set.add(cid)
+                    break
+            elif f"@{tok}" in spoken:
+                matched_set.add(cid)
+                break
+        if cid not in matched_set:
+            for ch_alias in single_at:
+                if f"@{ch_alias}" in spoken:
+                    matched_set.add(cid)
+                    break
+
+    # 2. Leading vocative (single or multi-name, optionally preceded by calling interjection like "喂")
+    call_head = _DIRECT_CALL_LEAD_PREFIX_RE.sub("", spoken).strip()
+    if call_head:
+        pos = 0
+        lead_cids: list[str] = []
+        while pos < len(call_head):
+            sub = call_head[pos:]
+            hit_cid: str | None = None
+            hit_len = 0
+            for tok, cid in all_token_pairs:
+                end_idx = _match_token_at_start(sub, tok)
+                if end_idx is not None:
+                    hit_cid = cid
+                    hit_len = end_idx
+                    break
+            if hit_cid is None:
+                break
+            lead_cids.append(hit_cid)
+            pos += hit_len
+            rest = call_head[pos:]
+            sep_m = _DIRECT_CALL_MULTI_SEP_RE.match(rest)
+            if sep_m:
+                # Only continue consuming if another sleeping character token follows the separator.
+                after_sep = rest[sep_m.end() :]
+                if any(_match_token_at_start(after_sep, tok) is not None for tok, _ in all_token_pairs):
+                    pos += sep_m.end()
+                    continue
+            break
+
+        if lead_cids:
+            remainder = call_head[pos:]
+            if _DIRECT_CALL_VOCATIVE_END_RE.match(remainder):
+                matched_set.update(lead_cids)
+
+    # 3. Trailing vocative (e.g. "在吗，苏晴？", "我回来啦，苏晴~")
+    for info in asleep_infos:
+        cid = str(info["id"])
+        if cid in matched_set:
+            continue
+        std_tokens, _ = tokens_by_cid[cid]
+        for tok in std_tokens:
+            if tok.isascii() and len(tok) < 2:
+                continue
+            flags = re.IGNORECASE if tok.isascii() else 0
+            pattern = (
+                rf"(?<![A-Za-z0-9]){re.escape(tok)}(?![A-Za-z0-9])"
+                if tok.isascii()
+                else re.escape(tok)
+            )
+            for m in re.finditer(pattern, spoken, flags):
+                tail = spoken[m.end() :]
+                if not _DIRECT_CALL_TRAILING_END_RE.match(tail):
+                    continue
+                head_before = spoken[: m.start()]
+                head_stripped = head_before.rstrip()
+                if _DIRECT_CALL_THIRD_PERSON_BEFORE_RE.search(head_stripped):
+                    continue
+                if _DIRECT_CALL_TRAILING_BOUNDARY_RE.search(head_before):
+                    matched_set.add(cid)
+                    break
+            if cid in matched_set:
+                break
+
+    return [str(info["id"]) for info in asleep_infos if str(info["id"]) in matched_set]
 
 # Conservative leading system timestamp/channel prefix regex to strip accidental model echo
 # (e.g. "[14:32 · 手机消息] ", "[05-11 22:15 · 主角的家·客厅当面] "). Never matches [SILENT] or TTS tags.
@@ -2594,49 +2809,18 @@ class TurnOrchestrator:
         char_ids: list[str],
         *,
         now_iso: str,
+        source: str = "in_person_wake",
     ) -> None:
         """Persist recent in-person manual/keyword wake timestamps in system_config (anti-60s re-sleep)."""
         clean = _dedupe_str_ids(list(char_ids))
         if not clean:
             return
-        now_dt = _parse_iso_utc(now_iso) or datetime.now(timezone.utc)
-        cutoff_dt = now_dt - timedelta(hours=24)
         try:
-            async with self.db.write_transaction() as conn:
-                async with conn.execute(
-                    "SELECT value_json FROM system_config WHERE key = ?",
-                    (MANUAL_WAKE_HOLD_CONFIG_KEY,),
-                ) as cur:
-                    row = await cur.fetchone()
-                current: dict[str, str] = {}
-                if row is not None and row["value_json"]:
-                    try:
-                        parsed = json.loads(row["value_json"])
-                        if isinstance(parsed, dict):
-                            for k, v in parsed.items():
-                                k_str = str(k or "").strip()
-                                v_str = str(v or "").strip()
-                                parsed_dt = _parse_iso_utc(v_str)
-                                if k_str and parsed_dt is not None and parsed_dt >= cutoff_dt:
-                                    current[k_str] = v_str
-                    except (TypeError, ValueError):
-                        current = {}
-                for cid in clean:
-                    current[cid] = now_iso
-                await conn.execute(
-                    """
-                    INSERT INTO system_config (key, value_json, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET
-                      value_json = excluded.value_json,
-                      updated_at = excluded.updated_at
-                    """,
-                    (MANUAL_WAKE_HOLD_CONFIG_KEY, json.dumps(current, ensure_ascii=False), now_iso),
-                )
-            logger.info(
-                "Recorded in-person manual wake hold timestamp(s) for char_ids=%s at %s",
+            await record_manual_wake_hold(
+                self.db,
                 clean,
-                now_iso,
+                source=source,
+                now_iso=now_iso,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -2687,7 +2871,7 @@ class TurnOrchestrator:
                     """,
                     (now, cid),
                 )
-        await self._record_manual_wake_timestamps(clean, now_iso=now)
+        await self._record_manual_wake_timestamps(clean, now_iso=now, source=source)
         for cid in clean:
             payload: dict[str, Any] = {
                 "character_id": cid,
@@ -2852,10 +3036,42 @@ class TurnOrchestrator:
         if not asleep_infos:
             return awake_ids, list(awake_ids), []
 
+        asleep_ids = [c["id"] for c in asleep_infos]
+        gate_enabled = await is_sleep_gate_enabled(self.db)
+        if not gate_enabled:
+            await self._wake_in_person_characters(
+                asleep_ids,
+                room_id=room_id,
+                source="sleep_gate_disabled",
+            )
+            logger.info(
+                "In-person sleep gate disabled; woke sleeping character(s)=%s in room_key=%s "
+                "(room_id=%s) and allowed all present=%s",
+                asleep_ids,
+                room_key,
+                room_id,
+                clean_present,
+            )
+            return list(clean_present), list(clean_present), []
+
+        def _build_deferred_notices(infos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            notices: list[dict[str, Any]] = []
+            for info in infos:
+                cname = info["name"]
+                notice_text = f"{cname}正在熟睡，没有吵醒她" if cname else _IN_PERSON_ASLEEP_DEFAULT_NOTICE
+                notices.append(
+                    {
+                        "character_id": info["id"],
+                        "character_name": cname,
+                        "notice": notice_text,
+                        "message": notice_text,
+                    }
+                )
+            return notices
+
         emergency = is_emergency_message(content)
         wake_intent = is_in_person_wake_message(content)
         unique_suffixes = _build_unique_short_suffixes(all_infos)
-        asleep_ids = [c["id"] for c in asleep_infos]
 
         # Case A: Room has ONLY sleeping character(s) (no awake companions)
         if not awake_ids:
@@ -2871,7 +3087,9 @@ class TurnOrchestrator:
                     room_id=room_id,
                     source="in_person_emergency" if emergency else "in_person_wake",
                 )
-                skipped_asleep = [cid for cid in asleep_ids if cid not in to_wake]
+                to_wake_set = set(to_wake)
+                skipped_infos = [info for info in asleep_infos if info["id"] not in to_wake_set]
+                skipped_asleep = [info["id"] for info in skipped_infos]
                 logger.info(
                     "In-person %s woke solo sleeping character(s)=%s in room_key=%s (room_id=%s, remaining_asleep=%s)",
                     "emergency" if emergency else "wake_intent",
@@ -2880,20 +3098,30 @@ class TurnOrchestrator:
                     room_id,
                     skipped_asleep,
                 )
-                return list(to_wake), list(to_wake), []
+                return list(to_wake), list(to_wake), _build_deferred_notices(skipped_infos)
 
-            deferred_notices: list[dict[str, Any]] = []
-            for info in asleep_infos:
-                cname = info["name"]
-                notice_text = f"{cname}正在熟睡，没有吵醒她" if cname else _IN_PERSON_ASLEEP_DEFAULT_NOTICE
-                deferred_notices.append(
-                    {
-                        "character_id": info["id"],
-                        "character_name": cname,
-                        "notice": notice_text,
-                        "message": notice_text,
-                    }
+            # Scheme 2A: Direct vocal name call in a pure-asleep room wakes ONLY the called character(s).
+            direct_called = _match_direct_sleep_name_calls(content, asleep_infos, unique_suffixes)
+            if direct_called:
+                await self._wake_in_person_characters(
+                    direct_called,
+                    room_id=room_id,
+                    source="in_person_direct_call",
                 )
+                called_set = set(direct_called)
+                skipped_infos = [info for info in asleep_infos if info["id"] not in called_set]
+                skipped_asleep = [info["id"] for info in skipped_infos]
+                logger.info(
+                    "In-person direct name call woke sleeping character(s)=%s in solo-asleep room_key=%s "
+                    "(room_id=%s, remaining_asleep=%s)",
+                    direct_called,
+                    room_key,
+                    room_id,
+                    skipped_asleep,
+                )
+                return list(direct_called), list(direct_called), _build_deferred_notices(skipped_infos)
+
+            deferred_notices = _build_deferred_notices(asleep_infos)
             logger.info(
                 "In-person message in solo-asleep room_key=%s (room_id=%s) lacked wake intent; "
                 "deferring without visibility for asleep=%s",
@@ -3212,6 +3440,25 @@ class TurnOrchestrator:
                         }
                     )
                 else:
+                    if gate.get("action") == "wake_and_reply":
+                        await self._broadcast_ws(
+                            "character.woke_up",
+                            {
+                                "character_id": cid,
+                                "character_name": char_names.get(cid, ""),
+                                "sleep_state": "awake",
+                                "unread_count": 0,
+                                "unread_rooms": [],
+                                "unread_messages": [],
+                                "catching_up": False,
+                                "source": "phone_emergency_wake",
+                            },
+                        )
+                        logger.info(
+                            "Broadcast character.woke_up after phone emergency wake: character_id=%s room_key=%s",
+                            cid,
+                            room_key,
+                        )
                     awake_targets.append(cid)
             # Scheme 2A symmetric visibility: in phone:group (and phone:dm), BOTH user messages
             # and awake companion replies keep the full group `message_visible_ids`; only speaker
@@ -3572,38 +3819,76 @@ class TurnOrchestrator:
         else:
             to_wake = list(asleep_present)
 
-        if not to_wake:
+        if to_wake:
+            await self._wake_in_person_characters(
+                to_wake,
+                room_id=clean_room_id,
+                source="manual_wake",
+            )
             logger.info(
-                "wake_in_person_room found no sleeping character to wake: "
-                "room_id=%s room_key=%s requested=%s present=%s asleep=%s",
+                "wake_in_person_room woke character(s)=%s in room_id=%s room_key=%s",
+                to_wake,
                 clean_room_id,
                 clean_room_key,
-                requested_ids,
-                present_ids,
-                asleep_present,
             )
-            return {
-                "ok": True,
-                "woken_character_ids": [],
-                "replied": False,
-                "run_id": None,
-                "message_id": None,
-            }
+            reveal_targets = list(to_wake)
+        else:
+            # Bug E race fix: character may have naturally woken up moments before click while
+            # deferred visible_char_ids_json='[]' messages remain unseen in this room.
+            asleep_set = set(asleep_present)
+            awake_present = [cid for cid in present_ids if cid not in asleep_set]
+            if requested_ids:
+                req_set = set(requested_ids)
+                reveal_targets = [cid for cid in awake_present if cid in req_set]
+            else:
+                reveal_targets = list(awake_present)
+            if not reveal_targets:
+                logger.info(
+                    "wake_in_person_room found no sleeping or awake target character: "
+                    "room_id=%s room_key=%s requested=%s present=%s asleep=%s",
+                    clean_room_id,
+                    clean_room_key,
+                    requested_ids,
+                    present_ids,
+                    asleep_present,
+                )
+                return {
+                    "ok": True,
+                    "woken_character_ids": [],
+                    "replied": False,
+                    "run_id": None,
+                    "message_id": None,
+                    "revealed_message_ids": [],
+                }
 
-        await self._wake_in_person_characters(
-            to_wake,
-            room_id=clean_room_id,
-            source="manual_wake",
+        # Collect all recent (<=10 min) deferred empty-visibility user messages in this room (seq ASC).
+        cutoff_dt = datetime.now(timezone.utc) - timedelta(minutes=10)
+        recent_candidates = await self.db.fetchall(
+            """
+            SELECT id, seq, room_key, room_id, channel, sender_type,
+                   content, visible_char_ids_json, reply_to_message_id, recalled_at, created_at
+            FROM timeline_messages
+            WHERE room_key = ?
+              AND sender_type = 'user'
+              AND recalled_at IS NULL
+            ORDER BY seq DESC
+            LIMIT 30
+            """,
+            (clean_room_key,),
         )
-        logger.info(
-            "wake_in_person_room woke character(s)=%s in room_id=%s room_key=%s",
-            to_wake,
-            clean_room_id,
-            clean_room_key,
-        )
+        recent_in_window: list[Any] = []
+        recent_empty_vis_rows: list[Any] = []
+        for cand in recent_candidates:
+            created_dt = _parse_iso_utc(cand["created_at"])
+            if created_dt is None or created_dt < cutoff_dt:
+                continue
+            recent_in_window.append(cand)
+            if not _parse_str_list_json(cand["visible_char_ids_json"]):
+                recent_empty_vis_rows.append(cand)
+        recent_empty_vis_rows.sort(key=lambda r: int(r["seq"]))
 
-        # Resolve target deferred user message (explicit message_id or latest unseen within 10 minutes).
         resolved_msg_row: Any = None
+        messages_to_reveal: list[Any] = []
         if message_id is not None:
             cand = await self.db.fetchone(
                 """
@@ -3639,36 +3924,69 @@ class TurnOrchestrator:
                     message_id,
                     cand["sender_type"],
                 )
+            elif not to_wake and _parse_str_list_json(cand["visible_char_ids_json"]):
+                logger.info(
+                    "wake_in_person_room skipped already-visible message_id=%s when no character needed waking "
+                    "(room_key=%s)",
+                    message_id,
+                    clean_room_key,
+                )
             else:
                 resolved_msg_row = cand
+                by_id: dict[int, Any] = {int(r["id"]): r for r in recent_empty_vis_rows}
+                by_id[int(cand["id"])] = cand
+                messages_to_reveal = sorted(by_id.values(), key=lambda r: int(r["seq"]))
         else:
-            cutoff_dt = datetime.now(timezone.utc) - timedelta(minutes=10)
-            candidates = await self.db.fetchall(
-                """
-                SELECT id, seq, room_key, room_id, channel, sender_type,
-                       content, visible_char_ids_json, reply_to_message_id, recalled_at, created_at
-                FROM timeline_messages
-                WHERE room_key = ?
-                  AND sender_type = 'user'
-                  AND recalled_at IS NULL
-                ORDER BY seq DESC
-                LIMIT 20
-                """,
-                (clean_room_key,),
-            )
-            for cand in candidates:
-                created_dt = _parse_iso_utc(cand["created_at"])
-                if created_dt is None or created_dt < cutoff_dt:
-                    continue
-                existing_vis = set(_parse_str_list_json(cand["visible_char_ids_json"]))
-                if any(cid not in existing_vis for cid in to_wake):
-                    resolved_msg_row = cand
-                    break
+            if recent_empty_vis_rows:
+                messages_to_reveal = list(recent_empty_vis_rows)
+                resolved_msg_row = messages_to_reveal[-1]
+            elif to_wake:
+                for cand in recent_in_window:
+                    existing_vis = set(_parse_str_list_json(cand["visible_char_ids_json"]))
+                    if any(cid not in existing_vis for cid in to_wake):
+                        resolved_msg_row = cand
+                        messages_to_reveal = [cand]
+                        break
 
-        if resolved_msg_row is None:
+        if resolved_msg_row is None or not messages_to_reveal:
             logger.info(
-                "wake_in_person_room woke %s in room_key=%s without triggering reply (no eligible recent user message)",
+                "wake_in_person_room finished without triggering reply (no eligible deferred user message): "
+                "room_key=%s woken=%s reveal_targets=%s",
+                clean_room_key,
                 to_wake,
+                reveal_targets,
+            )
+            return {
+                "ok": True,
+                "woken_character_ids": to_wake,
+                "replied": False,
+                "run_id": None,
+                "message_id": None,
+                "revealed_message_ids": [],
+            }
+
+        revealed_rows: list[Any] = []
+        async with self.db.write_transaction() as conn:
+            for row in messages_to_reveal:
+                mid = int(row["id"])
+                existing_vis_list = _parse_str_list_json(row["visible_char_ids_json"])
+                updated_vis_list = _dedupe_str_ids([*existing_vis_list, *reveal_targets])
+                updated_vis_json = json.dumps(updated_vis_list, ensure_ascii=False)
+                cur = await conn.execute(
+                    """
+                    UPDATE timeline_messages
+                    SET visible_char_ids_json = ?
+                    WHERE id = ? AND room_key = ? AND recalled_at IS NULL
+                    """,
+                    (updated_vis_json, mid, clean_room_key),
+                )
+                if int(cur.rowcount or 0) > 0:
+                    revealed_rows.append(row)
+
+        if not revealed_rows:
+            logger.info(
+                "wake_in_person_room skipped reply: deferred message(s) disappeared or recalled before visibility patch "
+                "(room_key=%s)",
                 clean_room_key,
             )
             return {
@@ -3677,40 +3995,33 @@ class TurnOrchestrator:
                 "replied": False,
                 "run_id": None,
                 "message_id": None,
+                "revealed_message_ids": [],
             }
 
+        revealed_ids = [int(r["id"]) for r in revealed_rows]
         resolved_msg_id = int(resolved_msg_row["id"])
-        existing_vis_list = _parse_str_list_json(resolved_msg_row["visible_char_ids_json"])
-        updated_vis_list = _dedupe_str_ids([*existing_vis_list, *to_wake])
-        updated_vis_json = json.dumps(updated_vis_list, ensure_ascii=False)
+        if resolved_msg_id not in revealed_ids:
+            resolved_msg_row = revealed_rows[-1]
+            resolved_msg_id = int(resolved_msg_row["id"])
 
-        async with self.db.write_transaction() as conn:
-            cur = await conn.execute(
-                """
-                UPDATE timeline_messages
-                SET visible_char_ids_json = ?
-                WHERE id = ? AND room_key = ? AND recalled_at IS NULL
-                """,
-                (updated_vis_json, resolved_msg_id, clean_room_key),
-            )
-            rowcount = int(cur.rowcount or 0)
+        logger.info(
+            "wake_in_person_room revealed %d deferred user message(s) ids=%s for targets=%s "
+            "in room_key=%s (woken=%s)",
+            len(revealed_ids),
+            revealed_ids,
+            reveal_targets,
+            clean_room_key,
+            to_wake,
+        )
 
-        if rowcount <= 0:
-            logger.info(
-                "wake_in_person_room skipped reply: message_id=%d disappeared or recalled before visibility patch",
-                resolved_msg_id,
-            )
-            return {
-                "ok": True,
-                "woken_character_ids": to_wake,
-                "replied": False,
-                "run_id": None,
-                "message_id": None,
-            }
-
-        await self.timeline_service.bump_input_epoch(to_wake)
-        user_content = str(resolved_msg_row["content"] or "")
-        await self._notify_proactive_user_message(to_wake, user_content)
+        await self.timeline_service.bump_input_epoch(reveal_targets)
+        revealed_texts = [
+            str(r["content"] or "").strip()
+            for r in revealed_rows
+            if str(r["content"] or "").strip()
+        ]
+        user_content = "\n".join(revealed_texts) if revealed_texts else str(resolved_msg_row["content"] or "")
+        await self._notify_proactive_user_message(reveal_targets, user_content)
 
         full_msg = await self.timeline_service.get_message(resolved_msg_id)
         user_reply_to: dict[str, Any] | None = (
@@ -3718,10 +4029,11 @@ class TurnOrchestrator:
         )
 
         # Keep reply visibility aligned with all currently awake/drowsy characters in the room
-        # (including newly woken `to_wake`, while preserving isolation for any remaining asleep char).
+        # (including newly woken `to_wake` and already-awake `reveal_targets`, while preserving isolation
+        # for any remaining asleep char).
         remaining_asleep = set(asleep_present) - set(to_wake)
         reply_visible_ids = _dedupe_str_ids(
-            [cid for cid in present_ids if cid not in remaining_asleep] + list(to_wake)
+            [cid for cid in present_ids if cid not in remaining_asleep] + list(reveal_targets)
         )
 
         run = _RoomGenerationRun(
@@ -3782,7 +4094,7 @@ class TurnOrchestrator:
                         room_key=clean_room_key,
                         room_id=clean_room_id,
                         visible_char_ids=reply_visible_ids,
-                        target_char_ids=list(to_wake),
+                        target_char_ids=list(reveal_targets),
                         extra_dynamic=None,
                         cancel_event=run.cancel_event,
                         cancel_reason_getter=lambda: run.cancel_reason,
@@ -3833,11 +4145,14 @@ class TurnOrchestrator:
         self._background_runs.add(task)
         task.add_done_callback(self._background_runs.discard)
         logger.info(
-            "wake_in_person_room launched async reply run_id=%s for room_key=%s woken=%s message_id=%d",
+            "wake_in_person_room launched async reply run_id=%s for room_key=%s woken=%s targets=%s "
+            "message_id=%d revealed_count=%d",
             run.run_id,
             clean_room_key,
             to_wake,
+            reveal_targets,
             resolved_msg_id,
+            len(revealed_ids),
         )
         return {
             "ok": True,
@@ -3845,6 +4160,7 @@ class TurnOrchestrator:
             "replied": True,
             "run_id": run.run_id,
             "message_id": resolved_msg_id,
+            "revealed_message_ids": revealed_ids,
         }
 
     async def start_regenerate(

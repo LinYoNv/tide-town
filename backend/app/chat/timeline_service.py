@@ -15,6 +15,7 @@ from app.config import AppError, Settings
 from app.db.crypto import atomic_write_bytes
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
+from app.world.rest_gate import is_sleep_gate_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -41,10 +42,18 @@ async def get_unread_sleep_group_floor_seq(
     """Return read floor seq in `phone:group` when `wakeup_pending:phone:group` is active, else None.
 
     Zero-coupling helper reading `character_read_cursors` and `timeline_messages` directly:
+    - Returns `None` when `sleep_gate_enabled` is False (disabled sleep gate never hides group history).
     - Returns `None` if `(character_id, 'wakeup_pending:phone:group')` does not exist.
     - Otherwise returns:
       `max(COALESCE(phone_read:phone:group, 0), COALESCE(MAX(own unrecalled phone:group seq), 0))`.
     """
+    if not await is_sleep_gate_enabled(db):
+        logger.debug(
+            "Skipped unread sleep group floor guard (sleep_gate_enabled=False): character_id=%s",
+            character_id,
+        )
+        return None
+
     pending_row = await db.fetchone(
         """
         SELECT last_seen_seq

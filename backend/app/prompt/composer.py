@@ -38,6 +38,7 @@ from app.prompt.templates import (
 )
 from app.world import wardrobe_store
 from app.world.map_service import get_active_world_id
+from app.world.rest_gate import is_sleep_gate_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -1524,6 +1525,7 @@ class PromptComposer:
         lines: list[str] = [
             f"当前时间：{current_dt.strftime('%Y-%m-%d %H:%M')}（{weekday}）"
         ]
+        sleep_gate_on = await is_sleep_gate_enabled(self.db)
 
         if channel == "in_person":
             loc = active_loc or char_loc or user_loc
@@ -1555,13 +1557,20 @@ class PromptComposer:
                 for p in peers:
                     activity_label = p["activity_text"] or "在场"
                     peer_sleep = str(p["sleep_state"] or "awake").strip()
-                    if peer_sleep == "asleep":
+                    if sleep_gate_on and peer_sleep == "asleep":
                         has_asleep_peer = True
-                    sleep_badge = (
-                        "（正在熟睡）"
-                        if peer_sleep == "asleep"
-                        else ("（迷糊犯困）" if peer_sleep == "drowsy" else "")
-                    )
+                        sleep_badge = "（正在熟睡）"
+                    elif peer_sleep == "drowsy":
+                        sleep_badge = "（迷糊犯困）"
+                    else:
+                        sleep_badge = ""
+                        if not sleep_gate_on and peer_sleep == "asleep" and activity_label in (
+                            "睡觉",
+                            "熟睡",
+                            "正在熟睡",
+                            "在卧室熟睡",
+                        ):
+                            activity_label = "在场"
                     peer_outfit_line = ""
                     try:
                         parsed_peer_outfit = _parse_outfit_json(p["current_outfit_json"])
@@ -1651,7 +1660,7 @@ class PromptComposer:
                     has_asleep_peer = False
                     for peer in group_peers:
                         peer_sleep = peer["sleep_state"]
-                        if peer_sleep == "asleep":
+                        if sleep_gate_on and peer_sleep == "asleep":
                             has_asleep_peer = True
                             peer_entries.append(f"{peer['name']}（正在熟睡）")
                         elif peer_sleep == "drowsy":

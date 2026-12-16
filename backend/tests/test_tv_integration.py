@@ -1027,6 +1027,8 @@ async def test_turn_orchestrator_run_tv_companion_turn_awake_sleep_single_frame_
 ) -> None:
     env = await _build_seeded_env(tmp_path)
     try:
+        # Explicitly enable real-schedule sleep gate so asleep-resident TV isolation is active.
+        await env.db.set_config("sleep_gate_enabled", True)
         await _seed_character(env.db, char_id="char_a", name="林知夏", aliases=["小夏"], room_id="home_living", sleep_state="awake")
         await _seed_character(env.db, char_id="char_b", name="沈清宁", aliases=["清宁"], room_id="home_living", sleep_state="awake")
         await _seed_character(env.db, char_id="char_c", name="周安禾", aliases=["安禾"], room_id="home_living", sleep_state="asleep")
