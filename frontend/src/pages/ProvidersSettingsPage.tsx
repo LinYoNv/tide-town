@@ -29,8 +29,10 @@ import {
   Globe2,
   MapPin,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   AlertCircle,
+  ShieldAlert,
   ShieldCheck,
   Wand2,
   Volume2,
@@ -38,6 +40,7 @@ import {
   Calendar,
   Moon,
   Eye,
+  EyeOff,
   Upload,
   Tag,
   Info,
@@ -45,11 +48,19 @@ import {
   ArrowRight,
   Tv,
   Clock,
+  Database,
+  HardDrive,
+  LogOut,
+  Monitor,
+  RefreshCw,
+  Smartphone,
 } from 'lucide-react';
 import { api, buildApiUrl } from '../lib/api';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
 import type {
   AirFollowupMode,
+  AuthSessionItem,
+  HolidayOverrideValue,
   ImportantDateItem,
   ModelPurpose,
   ModelRoute,
@@ -60,6 +71,7 @@ import type {
   ProviderKeyGroupUpdatePayload,
   ProviderProtocol,
   ProviderUpsertPayload,
+  StorageStatusResponse,
   SystemConfig,
   UserPersona,
 } from '../lib/types';
@@ -284,6 +296,111 @@ function formatImportantDateLabel(item: ImportantDateItem): string {
   return `公历 ${item.month} 月 ${item.day} 日`;
 }
 
+type HolidayDayType = 'workday' | 'holiday' | 'weekend';
+
+interface HolidayOverrideRow {
+  date: string;
+  dayType: HolidayDayType;
+  name: string;
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_HOLIDAY_OVERRIDES = 200;
+
+function normalizeHolidayDayType(raw: unknown): HolidayDayType | null {
+  if (typeof raw !== 'string') return null;
+  const k = raw.trim().toLowerCase();
+  if (k === 'workday' || k === 'holiday' || k === 'weekend') return k;
+  return null;
+}
+
+function parseHolidayOverridesToRows(
+  raw: Record<string, HolidayOverrideValue> | undefined | null,
+): HolidayOverrideRow[] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  const map = new Map<string, HolidayOverrideRow>();
+  for (const [key, val] of Object.entries(raw)) {
+    if (key === 'holidays' && Array.isArray(val)) {
+      for (const d of val) {
+        if (typeof d === 'string' && ISO_DATE_RE.test(d.trim())) {
+          const clean = d.trim();
+          map.set(clean, { date: clean, dayType: 'holiday', name: '' });
+        }
+      }
+      continue;
+    }
+    if (key === 'workdays' && Array.isArray(val)) {
+      for (const d of val) {
+        if (typeof d === 'string' && ISO_DATE_RE.test(d.trim())) {
+          const clean = d.trim();
+          map.set(clean, { date: clean, dayType: 'workday', name: '' });
+        }
+      }
+      continue;
+    }
+    if (!ISO_DATE_RE.test(key.trim())) continue;
+    const cleanDate = key.trim();
+    if (typeof val === 'string') {
+      const dt = normalizeHolidayDayType(val);
+      if (dt) map.set(cleanDate, { date: cleanDate, dayType: dt, name: '' });
+    } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+      const dt = normalizeHolidayDayType(val.day_type);
+      if (dt) {
+        map.set(cleanDate, {
+          date: cleanDate,
+          dayType: dt,
+          name: typeof val.name === 'string' ? val.name : '',
+        });
+      }
+    }
+  }
+  return Array.from(map.values()).toSorted((a, b) => a.date.localeCompare(b.date));
+}
+
+function serializeHolidayOverrideRows(
+  rows: HolidayOverrideRow[],
+): Record<string, HolidayOverrideValue> {
+  const out: Record<string, HolidayOverrideValue> = {};
+  for (const row of rows) {
+    if (!ISO_DATE_RE.test(row.date)) continue;
+    out[row.date] = row.name.trim()
+      ? { day_type: row.dayType, name: row.name }
+      : row.dayType;
+  }
+  return out;
+}
+
+function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatSessionTimestamp(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+const STORAGE_DIR_LABELS: Record<string, string> = {
+  'user-assets': '用户参考图 (user-assets)',
+  'chat-uploads': '聊天上传图 (chat-uploads)',
+  'generated-images': 'AI 生图画廊 (generated-images)',
+  'map-assets': '地图与房间底图 (map-assets)',
+  'character-assets': '角色立绘与头像 (character-assets)',
+  'wardrobe-assets': '衣橱穿搭图 (wardrobe-assets)',
+  'tts-cache': '语音缓存 (tts-cache)',
+};
+
 function serializeImportantDates(items: ImportantDateItem[]): ImportantDateItem[] {
   return items.map((item) => ({
     ...(item.id ? { id: item.id } : {}),
@@ -467,7 +584,8 @@ interface KeyGroupFormState {
 type ProviderDeleteConfirmState =
   | { kind: 'provider'; provider: Provider }
   | { kind: 'key_group'; provider: Provider; group: ProviderKeyGroup }
-  | { kind: 'user_ref_image' };
+  | { kind: 'user_ref_image' }
+  | { kind: 'auth_session'; session: AuthSessionItem };
 
 /** Models shown/edited as "the provider's list" in the provider form (owner-exact for 0/1 groups). */
 function getFormModels(provider: Provider): string[] {
@@ -1533,6 +1651,10 @@ export function ProvidersSettingsPage() {
 
   const userRefFileInputRef = useRef<HTMLInputElement | null>(null);
   const selfPatchedSystemConfigRef = useRef<SystemConfig | null>(null);
+  const hydratedSystemConfigOnceRef = useRef(false);
+  const lastHydratedProfileCfgRef = useRef<SystemConfig | null>(null);
+  const importantDatesRevRef = useRef(0);
+  const holidayRevRef = useRef(0);
   const profileMutationInFlightRef = useRef(false);
 
   const [userName, setUserName] = useState('');
@@ -1570,37 +1692,346 @@ export function ProvidersSettingsPage() {
   const [newDateNote, setNewDateNote] = useState('');
   const [newDateError, setNewDateError] = useState<string | null>(null);
 
+  // Holiday overrides (调休覆盖)
+  const holidayDateInputId = useId();
+  const holidayTypeSelectId = useId();
+  const holidayNameInputId = useId();
+  const [holidayRows, setHolidayRows] = useState<HolidayOverrideRow[]>([]);
+  const [holidayDirty, setHolidayDirty] = useState(false);
+  const [savingHolidays, setSavingHolidays] = useState(false);
+  const [newHolidayDate, setNewHolidayDate] = useState('');
+  const [newHolidayType, setNewHolidayType] = useState<HolidayDayType>('holiday');
+  const [newHolidayName, setNewHolidayName] = useState('');
+  const [holidayError, setHolidayError] = useState<string | null>(null);
+
+  const importantDatesDirtyRef = useRef(importantDatesDirty);
+  importantDatesDirtyRef.current = importantDatesDirty;
+  const holidayDirtyRef = useRef(holidayDirty);
+  holidayDirtyRef.current = holidayDirty;
+  const profileDraftRef = useRef({
+    userName,
+    userDesc,
+    userAppearanceTags,
+    filterEnglishCot,
+    phoneDebounceEnabled,
+    phoneDebounceMs,
+    historyMaxChars,
+    worldbookMaxChars,
+    sleepGateEnabled,
+    multiCharReplyMode,
+    airMaxBotChain,
+    airAllowBanter,
+    airFollowupMode,
+  });
+  profileDraftRef.current = {
+    userName,
+    userDesc,
+    userAppearanceTags,
+    filterEnglishCot,
+    phoneDebounceEnabled,
+    phoneDebounceMs,
+    historyMaxChars,
+    worldbookMaxChars,
+    sleepGateEnabled,
+    multiCharReplyMode,
+    airMaxBotChain,
+    airAllowBanter,
+    airFollowupMode,
+  };
+
+  // C2 Account Security & Sessions
+  const oldPwdId = useId();
+  const newPwdId = useId();
+  const newPwdHintId = useId();
+  const confirmPwdId = useId();
+  const revokeOthersId = useId();
+  const securityCardRef = useRef<HTMLElement | null>(null);
+  const oldPasswordInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [isDefaultPassword, setIsDefaultPassword] = useState(false);
+  const [oldPassword, setOldPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showOldPassword, setShowOldPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [revokeOtherSessions, setRevokeOtherSessions] = useState(true);
+  const [changingPassword, setChangingPassword] = useState(false);
+  const [passwordFormError, setPasswordFormError] = useState<string | null>(null);
+
+  const [authSessions, setAuthSessions] = useState<AuthSessionItem[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
+
+  // C1 Instance Storage & Maintenance Status
+  const [storageStatus, setStorageStatus] = useState<StorageStatusResponse | null>(null);
+  const [loadingStorage, setLoadingStorage] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const me = await api.authMe();
+      setIsDefaultPassword(Boolean(me.is_default_password));
+    } catch {
+      // ignore non-fatal auth status check
+    }
+  }, []);
+
+  const fetchAuthSessions = useCallback(async () => {
+    setLoadingSessions(true);
+    try {
+      const res = await api.listAuthSessions();
+      setAuthSessions(res.sessions);
+    } catch (err) {
+      pushApiError(err, '加载已登录设备列表失败');
+    } finally {
+      setLoadingSessions(false);
+    }
+  }, [pushApiError]);
+
+  const fetchStorageStatus = useCallback(async () => {
+    setLoadingStorage(true);
+    setStorageError(null);
+    try {
+      const res = await api.getStorageStatus();
+      setStorageStatus(res);
+    } catch (err) {
+      setStorageError(err instanceof Error ? err.message : '加载存储状态失败');
+    } finally {
+      setLoadingStorage(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  useEffect(() => {
+    if (activeTab !== 'profile') return;
+    void fetchAuthSessions();
+    void fetchStorageStatus();
+  }, [activeTab, fetchAuthSessions, fetchStorageStatus]);
+
+  const handleJumpToPasswordForm = () => {
+    if (activeTab !== 'profile') {
+      handleTabChange('profile');
+    }
+    window.setTimeout(() => {
+      const reduced =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      securityCardRef.current?.scrollIntoView({
+        behavior: reduced ? 'auto' : 'smooth',
+        block: 'start',
+      });
+      oldPasswordInputRef.current?.focus();
+    }, 80);
+  };
+
+  const handleChangePasswordSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (changingPassword) return;
+    setPasswordFormError(null);
+
+    if (!oldPassword) {
+      setPasswordFormError('请输入当前登录密码');
+      return;
+    }
+    if (newPassword.length < 8) {
+      setPasswordFormError('新密码长度至少需要 8 位');
+      return;
+    }
+    if (newPassword === 'rp-town-dev') {
+      setPasswordFormError('不可继续使用默认弱口令 rp-town-dev');
+      return;
+    }
+    if (newPassword === oldPassword) {
+      setPasswordFormError('新密码不能与当前密码相同');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordFormError('两次输入的新密码不一致');
+      return;
+    }
+
+    setChangingPassword(true);
+    try {
+      const res = await api.changePassword({
+        old_password: oldPassword,
+        new_password: newPassword,
+        revoke_other_sessions: revokeOtherSessions,
+      });
+      setOldPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setShowOldPassword(false);
+      setShowNewPassword(false);
+      setIsDefaultPassword(Boolean(res.is_default_password));
+      await Promise.all([refreshAuthStatus(), fetchAuthSessions()]);
+      const revokedText =
+        typeof res.revoked_sessions_count === 'number' && res.revoked_sessions_count > 0
+          ? `，并已下线 ${res.revoked_sessions_count} 台其他设备`
+          : '';
+      pushToast({
+        type: 'success',
+        message: `登录密码已更新${revokedText}`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '修改密码失败';
+      setPasswordFormError(msg);
+      pushApiError(err, '修改密码失败');
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
+  const executeRevokeAuthSession = async (session: AuthSessionItem) => {
+    if (revokingSessionId) return;
+    setRevokingSessionId(session.id);
+    try {
+      await api.revokeAuthSession(session.id);
+      setAuthSessions((prev) => prev.filter((s) => s.id !== session.id));
+      pushToast({
+        type: 'success',
+        message: `已将设备「${session.device_name || session.device_type}」踢下线`,
+      });
+    } catch (err) {
+      pushApiError(err, '下线设备失败');
+    } finally {
+      setRevokingSessionId(null);
+    }
+  };
+
+  const handleAddHolidayOverride = () => {
+    const cleanDate = newHolidayDate.trim();
+    if (!ISO_DATE_RE.test(cleanDate)) {
+      setHolidayError('请选择有效日期（YYYY-MM-DD）');
+      return;
+    }
+    if (holidayRows.length >= MAX_HOLIDAY_OVERRIDES && !holidayRows.some((r) => r.date === cleanDate)) {
+      setHolidayError(`最多支持配置 ${MAX_HOLIDAY_OVERRIDES} 条节假日调休覆盖`);
+      return;
+    }
+    holidayRevRef.current += 1;
+    setHolidayRows((prev) => {
+      const filtered = prev.filter((r) => r.date !== cleanDate);
+      return [...filtered, { date: cleanDate, dayType: newHolidayType, name: newHolidayName }].toSorted(
+        (a, b) => a.date.localeCompare(b.date),
+      );
+    });
+    setHolidayDirty(true);
+    setNewHolidayDate('');
+    setNewHolidayName('');
+    setHolidayError(null);
+  };
+
+  const handleRemoveHolidayOverride = (date: string) => {
+    holidayRevRef.current += 1;
+    setHolidayRows((prev) => prev.filter((r) => r.date !== date));
+    setHolidayDirty(true);
+  };
+
+  const handleSaveHolidayOverrides = async () => {
+    if (savingHolidays) return;
+    setSavingHolidays(true);
+    const saveRev = holidayRevRef.current;
+    const serialized = serializeHolidayOverrideRows(holidayRows);
+    try {
+      const updatedCfg = await api.updateSystemConfig({
+        holiday_overrides: serialized,
+      });
+      const savedOverrides = updatedCfg.holiday_overrides ?? serialized;
+      const savedRows = parseHolidayOverridesToRows(savedOverrides);
+      const currentCfg = useAppStore.getState().systemConfig;
+      const nextCfg: SystemConfig = currentCfg
+        ? { ...currentCfg, holiday_overrides: savedOverrides }
+        : updatedCfg;
+      selfPatchedSystemConfigRef.current = nextCfg;
+      useAppStore.setState({ systemConfig: nextCfg });
+      if (holidayRevRef.current === saveRev) {
+        setHolidayRows(savedRows);
+        setHolidayDirty(false);
+      }
+      pushToast({
+        type: 'success',
+        message: `节假日调休覆盖已保存（共 ${savedRows.length} 条）`,
+      });
+    } catch (err) {
+      pushApiError(err, '保存节假日调休覆盖失败');
+    } finally {
+      setSavingHolidays(false);
+    }
+  };
+
   useEffect(() => {
     if (!systemConfig) return;
     if (systemConfig === selfPatchedSystemConfigRef.current) {
       return;
     }
     selfPatchedSystemConfigRef.current = null;
-    setUserName(systemConfig.user_persona?.name ?? '');
-    setUserDesc(systemConfig.user_persona?.description ?? '');
-    setUserAppearanceTags(systemConfig.user_persona?.appearance_tags ?? '');
+    const isFirstHydration = !hydratedSystemConfigOnceRef.current;
+    const prevProfileCfg = lastHydratedProfileCfgRef.current;
+    const curDraft = profileDraftRef.current;
+    let isProfileDirty = false;
+    if (!isFirstHydration && prevProfileCfg) {
+      const prevMode: MultiCharReplyMode =
+        prevProfileCfg.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial';
+      const prevRelay = normalizeAirRelayConfig(
+        prevProfileCfg as unknown as Record<string, unknown>,
+      );
+      isProfileDirty =
+        curDraft.userName !== (prevProfileCfg.user_persona?.name ?? '') ||
+        curDraft.userDesc !== (prevProfileCfg.user_persona?.description ?? '') ||
+        curDraft.userAppearanceTags !== (prevProfileCfg.user_persona?.appearance_tags ?? '') ||
+        curDraft.filterEnglishCot !== Boolean(prevProfileCfg.aether_filter_english_cot) ||
+        curDraft.phoneDebounceEnabled !== Boolean(prevProfileCfg.phone_debounce_enabled) ||
+        curDraft.phoneDebounceMs !== Number(prevProfileCfg.phone_debounce_ms ?? 2000) ||
+        curDraft.historyMaxChars !== Number(prevProfileCfg.history_max_chars ?? 12000) ||
+        curDraft.worldbookMaxChars !== Number(prevProfileCfg.worldbook_max_chars ?? 2500) ||
+        curDraft.sleepGateEnabled !== Boolean(prevProfileCfg.sleep_gate_enabled) ||
+        curDraft.multiCharReplyMode !== prevMode ||
+        curDraft.airMaxBotChain !== prevRelay.air_max_bot_chain ||
+        curDraft.airAllowBanter !== prevRelay.air_allow_banter ||
+        curDraft.airFollowupMode !== prevRelay.air_followup_mode;
+    }
+
     setUserRefImageUrl(systemConfig.user_persona?.ref_image_url ?? null);
-    setFilterEnglishCot(Boolean(systemConfig.aether_filter_english_cot));
-    setPhoneDebounceEnabled(Boolean(systemConfig.phone_debounce_enabled));
-    setPhoneDebounceMs(Number(systemConfig.phone_debounce_ms ?? 2000));
-    setHistoryMaxChars(Number(systemConfig.history_max_chars ?? 12000));
-    setWorldbookMaxChars(Number(systemConfig.worldbook_max_chars ?? 2500));
-    setSleepGateEnabled(Boolean(systemConfig.sleep_gate_enabled));
-    setMultiCharReplyMode(
-      systemConfig.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial',
-    );
-    const normalizedRelay = normalizeAirRelayConfig(
-      systemConfig as unknown as Record<string, unknown>,
-    );
-    setAirMaxBotChain(normalizedRelay.air_max_bot_chain);
-    setAirAllowBanter(normalizedRelay.air_allow_banter);
-    setAirFollowupMode(normalizedRelay.air_followup_mode);
-    setImportantDates(
-      Array.isArray(systemConfig.important_dates)
-        ? systemConfig.important_dates.map((item) => ({ ...item }))
-        : [],
-    );
-    setImportantDatesDirty(false);
+    if (!isProfileDirty) {
+      setUserName(systemConfig.user_persona?.name ?? '');
+      setUserDesc(systemConfig.user_persona?.description ?? '');
+      setUserAppearanceTags(systemConfig.user_persona?.appearance_tags ?? '');
+      setFilterEnglishCot(Boolean(systemConfig.aether_filter_english_cot));
+      setPhoneDebounceEnabled(Boolean(systemConfig.phone_debounce_enabled));
+      setPhoneDebounceMs(Number(systemConfig.phone_debounce_ms ?? 2000));
+      setHistoryMaxChars(Number(systemConfig.history_max_chars ?? 12000));
+      setWorldbookMaxChars(Number(systemConfig.worldbook_max_chars ?? 2500));
+      setSleepGateEnabled(Boolean(systemConfig.sleep_gate_enabled));
+      setMultiCharReplyMode(
+        systemConfig.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial',
+      );
+      const normalizedRelay = normalizeAirRelayConfig(
+        systemConfig as unknown as Record<string, unknown>,
+      );
+      setAirMaxBotChain(normalizedRelay.air_max_bot_chain);
+      setAirAllowBanter(normalizedRelay.air_allow_banter);
+      setAirFollowupMode(normalizedRelay.air_followup_mode);
+      lastHydratedProfileCfgRef.current = systemConfig;
+    }
+
+    if (isFirstHydration || !importantDatesDirtyRef.current) {
+      setImportantDates(
+        Array.isArray(systemConfig.important_dates)
+          ? systemConfig.important_dates.map((item) => ({ ...item }))
+          : [],
+      );
+      setImportantDatesDirty(false);
+    }
+
+    if (isFirstHydration || !holidayDirtyRef.current) {
+      setHolidayRows(parseHolidayOverridesToRows(systemConfig.holiday_overrides));
+      setHolidayDirty(false);
+    }
+
+    hydratedSystemConfigOnceRef.current = true;
   }, [systemConfig]);
 
   const handleAddImportantDate = () => {
@@ -1633,6 +2064,7 @@ export function ProvidersSettingsPage() {
       calendar: newDateIsLunar ? 'lunar' : 'solar',
       note: newDateNote,
     };
+    importantDatesRevRef.current += 1;
     setImportantDates((prev) => [...prev, nextItem]);
     setImportantDatesDirty(true);
     setNewDateTitle('');
@@ -1641,21 +2073,36 @@ export function ProvidersSettingsPage() {
   };
 
   const handleRemoveImportantDate = (index: number) => {
+    importantDatesRevRef.current += 1;
     setImportantDates((prev) => prev.filter((_, idx) => idx !== index));
     setImportantDatesDirty(true);
   };
 
   const handleSaveImportantDates = async () => {
+    if (savingImportantDates) return;
     setSavingImportantDates(true);
+    const saveRev = importantDatesRevRef.current;
+    const serialized = serializeImportantDates(importantDates);
     try {
-      await api.updateSystemConfig({
-        important_dates: serializeImportantDates(importantDates),
+      const updatedCfg = await api.updateSystemConfig({
+        important_dates: serialized,
       });
-      await loadBootstrap(true);
-      setImportantDatesDirty(false);
+      const savedDates = Array.isArray(updatedCfg.important_dates)
+        ? updatedCfg.important_dates.map((item) => ({ ...item }))
+        : serialized;
+      const currentCfg = useAppStore.getState().systemConfig;
+      const nextCfg: SystemConfig = currentCfg
+        ? { ...currentCfg, important_dates: savedDates }
+        : updatedCfg;
+      selfPatchedSystemConfigRef.current = nextCfg;
+      useAppStore.setState({ systemConfig: nextCfg });
+      if (importantDatesRevRef.current === saveRev) {
+        setImportantDates(savedDates);
+        setImportantDatesDirty(false);
+      }
       pushToast({
         type: 'success',
-        message: `小镇日历纪念日已保存（共 ${importantDates.length} 条），潮汐晨报与日程将立即感知`,
+        message: `小镇日历纪念日已保存（共 ${savedDates.length} 条），潮汐晨报与日程将立即感知`,
       });
     } catch (err) {
       pushApiError(err, '保存小镇日历纪念日失败');
@@ -1713,6 +2160,20 @@ export function ProvidersSettingsPage() {
       };
       selfPatchedSystemConfigRef.current = nextCfg;
       useAppStore.setState({ systemConfig: nextCfg });
+      if (lastHydratedProfileCfgRef.current) {
+        lastHydratedProfileCfgRef.current = {
+          ...lastHydratedProfileCfgRef.current,
+          user_persona: {
+            ...lastHydratedProfileCfgRef.current.user_persona,
+            ref_image_asset_id: nextPersona.ref_image_asset_id ?? null,
+            ref_image_etag: nextPersona.ref_image_etag ?? null,
+            ref_image_url: nextPersona.ref_image_url ?? null,
+            ...(options?.syncPersistedAppearanceTags
+              ? { appearance_tags: nextPersona.appearance_tags ?? '' }
+              : {}),
+          },
+        };
+      }
       return true;
     },
     [],
@@ -1866,8 +2327,13 @@ export function ProvidersSettingsPage() {
     if (profileFormBusy || profileMutationInFlightRef.current) return;
     profileMutationInFlightRef.current = true;
     setSavingProfile(true);
+    const includeImportantDates = importantDatesDirty;
+    const datesSaveRev = importantDatesRevRef.current;
+    const serializedDates = includeImportantDates
+      ? serializeImportantDates(importantDates)
+      : undefined;
     try {
-      await api.updateSystemConfig({
+      const updatedCfg = await api.updateSystemConfig({
         user_persona: {
           name: userName,
           description: userDesc,
@@ -1883,12 +2349,61 @@ export function ProvidersSettingsPage() {
         air_max_bot_chain: airMaxBotChain,
         air_allow_banter: airAllowBanter,
         air_followup_mode: airFollowupMode,
-        ...(importantDatesDirty
-          ? { important_dates: serializeImportantDates(importantDates) }
-          : {}),
+        ...(includeImportantDates ? { important_dates: serializedDates } : {}),
       });
-      await loadBootstrap(true);
-      setImportantDatesDirty(false);
+      const currentCfg = useAppStore.getState().systemConfig;
+      const nextCfg: SystemConfig = currentCfg
+        ? {
+            ...currentCfg,
+            user_persona: {
+              ...currentCfg.user_persona,
+              ...updatedCfg.user_persona,
+            },
+            aether_filter_english_cot: updatedCfg.aether_filter_english_cot,
+            phone_debounce_enabled: updatedCfg.phone_debounce_enabled,
+            phone_debounce_ms: updatedCfg.phone_debounce_ms,
+            history_max_chars: updatedCfg.history_max_chars,
+            worldbook_max_chars: updatedCfg.worldbook_max_chars,
+            sleep_gate_enabled: updatedCfg.sleep_gate_enabled,
+            multi_char_reply_mode: updatedCfg.multi_char_reply_mode,
+            air_max_bot_chain: updatedCfg.air_max_bot_chain,
+            air_allow_banter: updatedCfg.air_allow_banter,
+            air_followup_mode: updatedCfg.air_followup_mode,
+            ...(includeImportantDates ? { important_dates: updatedCfg.important_dates } : {}),
+          }
+        : updatedCfg;
+      selfPatchedSystemConfigRef.current = nextCfg;
+      useAppStore.setState({ systemConfig: nextCfg });
+
+      setUserName(nextCfg.user_persona?.name ?? '');
+      setUserDesc(nextCfg.user_persona?.description ?? '');
+      setUserAppearanceTags(nextCfg.user_persona?.appearance_tags ?? '');
+      setUserRefImageUrl(nextCfg.user_persona?.ref_image_url ?? null);
+      setFilterEnglishCot(Boolean(nextCfg.aether_filter_english_cot));
+      setPhoneDebounceEnabled(Boolean(nextCfg.phone_debounce_enabled));
+      setPhoneDebounceMs(Number(nextCfg.phone_debounce_ms ?? 2000));
+      setHistoryMaxChars(Number(nextCfg.history_max_chars ?? 12000));
+      setWorldbookMaxChars(Number(nextCfg.worldbook_max_chars ?? 2500));
+      setSleepGateEnabled(Boolean(nextCfg.sleep_gate_enabled));
+      setMultiCharReplyMode(
+        nextCfg.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial',
+      );
+      const normalizedRelay = normalizeAirRelayConfig(
+        nextCfg as unknown as Record<string, unknown>,
+      );
+      setAirMaxBotChain(normalizedRelay.air_max_bot_chain);
+      setAirAllowBanter(normalizedRelay.air_allow_banter);
+      setAirFollowupMode(normalizedRelay.air_followup_mode);
+      lastHydratedProfileCfgRef.current = nextCfg;
+
+      if (includeImportantDates && importantDatesRevRef.current === datesSaveRev) {
+        setImportantDates(
+          Array.isArray(nextCfg.important_dates)
+            ? nextCfg.important_dates.map((item) => ({ ...item }))
+            : [],
+        );
+        setImportantDatesDirty(false);
+      }
       setUserRefNotice(null);
       pushToast({ type: 'success', message: '我的资料与对话偏好已保存' });
     } catch (err) {
@@ -2258,6 +2773,36 @@ export function ProvidersSettingsPage() {
           </button>
         </div>
       </div>
+
+      {/* C2 Default Weak Password Warning Banner */}
+      {isDefaultPassword && (
+        <div
+          role="alert"
+          data-testid="settings-default-password-banner"
+          className="rounded-2xl border border-[#EAB57F] bg-gradient-to-r from-[#FFF6EA] via-[#FFF1DE] to-[#FCEEE8] px-4 py-3.5 shadow-[0_2px_12px_rgba(179,91,61,0.08)] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <ShieldAlert className="w-5 h-5 text-[#C86D4E] shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-xs sm:text-sm font-bold text-[#7C391E]">
+                当前仍在使用默认开发密码 <code className="px-1.5 py-0.5 rounded bg-white/80 font-mono text-[11px]">rp-town-dev</code>
+              </p>
+              <p className="text-[11px] sm:text-xs text-[#8C4D2E] leading-relaxed">
+                若本实例暴露于局域网或公网，建议立即修改为 8 位以上独立强密码并下线陌生设备。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="settings-default-password-jump-btn"
+            onClick={handleJumpToPasswordForm}
+            className="inline-flex items-center justify-center gap-1.5 min-h-9 px-3.5 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-semibold shrink-0 cursor-pointer motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+          >
+            <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>立即修改密码</span>
+          </button>
+        </div>
+      )}
 
       {/* App Version & In-App OTA Update Card (compact, always reachable from Settings top) */}
       <AppUpdateCard compact className="shadow-[0_2px_14px_rgba(44,37,32,0.03)]" />
@@ -4504,6 +5049,564 @@ export function ProvidersSettingsPage() {
                 ))}
               </ul>
             )}
+            {/* B3 Collapsible Statutory Holiday Overrides (holiday_overrides) */}
+            <details
+              data-testid="settings-holiday-overrides-section"
+              className="group rounded-2xl border border-[#EAE2D7] bg-[#FAF7F2]/80"
+            >
+              <summary className="list-none flex flex-wrap items-center justify-between gap-2 px-4 py-3 cursor-pointer select-none rounded-2xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]">
+                <span className="flex flex-wrap items-center gap-2 min-w-0">
+                  <ChevronRight
+                    className="w-4 h-4 text-[#8A7D72] motion-safe:transition-transform group-open:rotate-90 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span className="text-xs sm:text-[13px] font-semibold text-[#2C2520]">
+                    节假日调休覆盖（可选）
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-white border border-[#E6DACB] text-[10.5px] font-mono text-[#6E6259]">
+                    {holidayRows.length} 条
+                  </span>
+                  {holidayDirty && (
+                    <span className="px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#E8BFA9] text-[10.5px] font-medium text-[#B35B3D]">
+                      有未保存变更
+                    </span>
+                  )}
+                </span>
+                <span className="text-[11px] text-[#8A7D72]">
+                  手动指定调休补班日或法定放假日
+                </span>
+              </summary>
+
+              <div className="px-4 pb-4 pt-2.5 border-t border-[#EFE8DC] space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                  <div className="sm:col-span-4 min-w-0">
+                    <label
+                      htmlFor={holidayDateInputId}
+                      className="block text-[11px] font-medium text-[#6E6259] mb-1"
+                    >
+                      日期
+                    </label>
+                    <input
+                      id={holidayDateInputId}
+                      type="date"
+                      data-testid="settings-holiday-date-input"
+                      value={newHolidayDate}
+                      onChange={(e) => {
+                        setNewHolidayDate(e.target.value);
+                        if (holidayError) setHolidayError(null);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-base sm:text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-3 min-w-0">
+                    <label
+                      htmlFor={holidayTypeSelectId}
+                      className="block text-[11px] font-medium text-[#6E6259] mb-1"
+                    >
+                      类型
+                    </label>
+                    <select
+                      id={holidayTypeSelectId}
+                      data-testid="settings-holiday-type-select"
+                      value={newHolidayType}
+                      onChange={(e) => setNewHolidayType(e.target.value as HolidayDayType)}
+                      className="w-full px-2.5 py-2 rounded-xl bg-white border border-[#E8E0D5] text-base sm:text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    >
+                      <option value="holiday">法定节假日 (holiday)</option>
+                      <option value="workday">调休工作日 (workday)</option>
+                      <option value="weekend">周末休息日 (weekend)</option>
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-3 min-w-0">
+                    <label
+                      htmlFor={holidayNameInputId}
+                      className="block text-[11px] font-medium text-[#6E6259] mb-1"
+                    >
+                      名称（可选）
+                    </label>
+                    <input
+                      id={holidayNameInputId}
+                      type="text"
+                      maxLength={40}
+                      data-testid="settings-holiday-name-input"
+                      value={newHolidayName}
+                      onChange={(e) => setNewHolidayName(e.target.value)}
+                      placeholder="例如：国庆调休"
+                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-base sm:text-xs text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <button
+                      type="button"
+                      data-testid="settings-holiday-add-btn"
+                      onClick={handleAddHolidayOverride}
+                      className="w-full inline-flex items-center justify-center gap-1 min-h-9 px-3 py-2 rounded-xl bg-[#5E836D] hover:bg-[#4D6E5A] text-white text-xs font-medium cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4D6E5A]"
+                    >
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>添加</span>
+                    </button>
+                  </div>
+                </div>
+
+                {holidayError && (
+                  <p role="alert" className="text-xs text-[#A63530] flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{holidayError}</span>
+                  </p>
+                )}
+
+                {holidayRows.length === 0 ? (
+                  <p className="text-xs text-[#8A7D72] bg-white/80 rounded-xl border border-dashed border-[#DFD5C7] px-3.5 py-3 text-center">
+                    暂未设置调休覆盖，将自动按常规工作日 / 周末与内置节日推断。
+                  </p>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {holidayRows.map((row) => (
+                      <li
+                        key={row.date}
+                        data-testid={`settings-holiday-item-${row.date}`}
+                        className="rounded-xl bg-white border border-[#EAE2D7] px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="text-xs font-mono font-semibold text-[#2C2520] tabular-nums">
+                            {row.date}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full border text-[10.5px] font-medium ${
+                              row.dayType === 'holiday'
+                                ? 'bg-[#FCEEE8] border-[#F0CEBE] text-[#B35B3D]'
+                                : row.dayType === 'workday'
+                                  ? 'bg-[#FEF4E2] border-[#ECD5A9] text-[#8E5B14]'
+                                  : 'bg-[#EEF5F0] border-[#CFE3D6] text-[#355A44]'
+                            }`}
+                          >
+                            {row.dayType === 'holiday'
+                              ? '节假日'
+                              : row.dayType === 'workday'
+                                ? '调休上班'
+                                : '周末休息'}
+                          </span>
+                          {row.name && (
+                            <span className="text-xs text-[#6E6259] break-words">{row.name}</span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveHolidayOverride(row.date)}
+                          aria-label={`删除 ${row.date} 调休覆盖`}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#E8E0D5] bg-white hover:bg-[#FDF0EF] hover:border-[#F3C4C1] text-[11px] font-medium text-[#A63530] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                        >
+                          <Trash2 className="w-3 h-3" aria-hidden="true" />
+                          <span>删除</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    data-testid="settings-holiday-save-btn"
+                    disabled={savingHolidays}
+                    onClick={() => void handleSaveHolidayOverrides()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                  >
+                    {savingHolidays ? (
+                      <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>保存调休覆盖</span>
+                  </button>
+                </div>
+              </div>
+            </details>
+          </section>
+
+          {/* C2 Account Security & Active Sessions Management Card */}
+          <section
+            ref={securityCardRef}
+            data-testid="settings-security-card"
+            className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-5 shadow-[0_2px_14px_rgba(44,37,32,0.04)]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#F2ECE3]">
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-[#2C2520] flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-[#5E836D] shrink-0" aria-hidden="true" />
+                  <span>账号安全与登录设备</span>
+                </h2>
+                <p className="text-xs text-[#6E6259] mt-0.5">
+                  修改 Web / App 访问密码，并随时查看或下线其他已登录设备
+                </p>
+              </div>
+              {isDefaultPassword && (
+                <span className="px-2.5 py-1 rounded-full bg-[#FFF2E4] border border-[#EAB57F] text-[11px] font-semibold text-[#A14521]">
+                  建议修改默认密码
+                </span>
+              )}
+            </div>
+
+            {/* Password Change Form */}
+            <form
+              onSubmit={(e) => void handleChangePasswordSubmit(e)}
+              data-testid="settings-change-password-form"
+              className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] p-4 space-y-3.5"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="min-w-0">
+                  <label htmlFor={oldPwdId} className="block text-xs font-medium text-[#5A4F47] mb-1">
+                    当前密码
+                  </label>
+                  <div className="relative">
+                    <input
+                      ref={oldPasswordInputRef}
+                      id={oldPwdId}
+                      name="current_password"
+                      type={showOldPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      data-testid="settings-old-password-input"
+                      value={oldPassword}
+                      disabled={changingPassword}
+                      onChange={(e) => {
+                        setOldPassword(e.target.value);
+                        if (passwordFormError) setPasswordFormError(null);
+                      }}
+                      placeholder="输入当前登录密码"
+                      className="w-full pl-3 pr-9 py-2 rounded-xl bg-white border border-[#E8E0D5] text-base sm:text-xs text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    />
+                    <button
+                      type="button"
+                      aria-label={showOldPassword ? '隐藏当前密码' : '显示当前密码'}
+                      aria-pressed={showOldPassword}
+                      onClick={() => setShowOldPassword((v) => !v)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[#8C7F74] hover:text-[#2C2520] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    >
+                      {showOldPassword ? (
+                        <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="min-w-0">
+                  <label htmlFor={newPwdId} className="block text-xs font-medium text-[#5A4F47] mb-1">
+                    新密码
+                  </label>
+                  <div className="relative">
+                    <input
+                      id={newPwdId}
+                      name="new_password"
+                      type={showNewPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      minLength={8}
+                      maxLength={256}
+                      aria-describedby={newPwdHintId}
+                      data-testid="settings-new-password-input"
+                      value={newPassword}
+                      disabled={changingPassword}
+                      onChange={(e) => {
+                        setNewPassword(e.target.value);
+                        if (passwordFormError) setPasswordFormError(null);
+                      }}
+                      placeholder="至少 8 位新密码"
+                      className="w-full pl-3 pr-9 py-2 rounded-xl bg-white border border-[#E8E0D5] text-base sm:text-xs text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    />
+                    <button
+                      type="button"
+                      aria-label={showNewPassword ? '隐藏新密码' : '显示新密码'}
+                      aria-pressed={showNewPassword}
+                      onClick={() => setShowNewPassword((v) => !v)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[#8C7F74] hover:text-[#2C2520] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                    >
+                      {showNewPassword ? (
+                        <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="min-w-0">
+                  <label htmlFor={confirmPwdId} className="block text-xs font-medium text-[#5A4F47] mb-1">
+                    确认新密码
+                  </label>
+                  <input
+                    id={confirmPwdId}
+                    name="confirm_password"
+                    type={showNewPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    minLength={8}
+                    maxLength={256}
+                    data-testid="settings-confirm-password-input"
+                    value={confirmPassword}
+                    disabled={changingPassword}
+                    onChange={(e) => {
+                      setConfirmPassword(e.target.value);
+                      if (passwordFormError) setPasswordFormError(null);
+                    }}
+                    placeholder="再次输入新密码"
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-base sm:text-xs text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                  />
+                </div>
+              </div>
+
+              <p id={newPwdHintId} className="text-[11px] text-[#7D7066]">
+                新密码至少 8 位，不可使用默认密码 <code className="font-mono">rp-town-dev</code>；更新后将立即持久化生效。
+              </p>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+                <label
+                  htmlFor={revokeOthersId}
+                  className="inline-flex items-center gap-2 text-xs text-[#4E443D] cursor-pointer select-none"
+                >
+                  <input
+                    id={revokeOthersId}
+                    type="checkbox"
+                    data-testid="settings-revoke-others-checkbox"
+                    checked={revokeOtherSessions}
+                    disabled={changingPassword}
+                    onChange={(e) => setRevokeOtherSessions(e.target.checked)}
+                    className="w-4 h-4 accent-[#C86D4E] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                  />
+                  <span>同时下线其他已登录设备</span>
+                </label>
+
+                <button
+                  type="submit"
+                  data-testid="settings-change-password-submit"
+                  disabled={changingPassword}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-9 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                >
+                  {changingPassword ? (
+                    <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
+                  ) : (
+                    <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>{changingPassword ? '正在更新…' : '更新密码'}</span>
+                </button>
+              </div>
+
+              {passwordFormError && (
+                <p role="alert" className="flex items-center gap-1.5 text-xs text-[#A63530]">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>{passwordFormError}</span>
+                </p>
+              )}
+            </form>
+
+            {/* Active Sessions List */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-[#5A4F47]">
+                  已登录设备（{authSessions.length}）
+                </h3>
+                <button
+                  type="button"
+                  disabled={loadingSessions}
+                  onClick={() => void fetchAuthSessions()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E8E0D5] bg-[#FAF7F2] hover:bg-[#F2ECE3] text-[11px] font-medium text-[#6E6259] disabled:opacity-50 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${loadingSessions ? 'motion-safe:animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>刷新设备</span>
+                </button>
+              </div>
+
+              {loadingSessions && authSessions.length === 0 ? (
+                <div className="rounded-2xl border border-[#EFE8DC] bg-[#FAF7F2] p-4 flex items-center justify-center gap-2 text-xs text-[#7D7066]">
+                  <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
+                  <span>正在读取已登录设备…</span>
+                </div>
+              ) : authSessions.length === 0 ? (
+                <p className="rounded-2xl border border-dashed border-[#DFD5C7] bg-[#FAF7F2]/60 p-4 text-center text-xs text-[#7D7066]">
+                  暂无活跃会话记录。
+                </p>
+              ) : (
+                <ul data-testid="settings-sessions-list" className="space-y-2">
+                  {authSessions.map((session) => {
+                    const isMobileDev = /android|ios|mobile|app/i.test(session.device_type);
+                    const isRevoking = revokingSessionId === session.id;
+                    return (
+                      <li
+                        key={session.id}
+                        data-testid={`settings-session-item-${session.id}`}
+                        className="rounded-2xl border border-[#EAE2D7] bg-[#FCFBF8] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0"
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <span className="w-8 h-8 rounded-xl bg-[#FAF3EB] border border-[#E8D5C4] text-[#B35B3D] inline-flex items-center justify-center shrink-0 mt-0.5">
+                            {isMobileDev ? (
+                              <Smartphone className="w-4 h-4" aria-hidden="true" />
+                            ) : (
+                              <Monitor className="w-4 h-4" aria-hidden="true" />
+                            )}
+                          </span>
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-semibold text-[#2C2520] break-all">
+                                {session.device_name || '未命名设备'}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-[#F4EFE6] border border-[#E4DACB] text-[10px] font-medium text-[#6E6259]">
+                                {session.device_type || 'web'}
+                              </span>
+                              {session.is_current && (
+                                <span className="px-2 py-0.5 rounded-full bg-[#EEF5F0] border border-[#CFE3D6] text-[10px] font-semibold text-[#355A44]">
+                                  当前设备
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#7D7066] tabular-nums">
+                              最近活跃：{formatSessionTimestamp(session.last_seen_at || session.created_at)}
+                              {session.expires_at ? ` · 有效期至 ${formatSessionTimestamp(session.expires_at)}` : ''}
+                            </p>
+                          </div>
+                        </div>
+
+                        {!session.is_current && (
+                          <button
+                            type="button"
+                            data-testid={`settings-session-revoke-${session.id}`}
+                            disabled={isRevoking}
+                            onClick={() => setDeleteConfirm({ kind: 'auth_session', session })}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#FDF0EF] border border-[#E8E0D5] hover:border-[#F3C4C1] text-[11px] font-medium text-[#A63530] disabled:opacity-50 shrink-0 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                          >
+                            {isRevoking ? (
+                              <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" />
+                            ) : (
+                              <LogOut className="w-3 h-3" aria-hidden="true" />
+                            )}
+                            <span>踢下线</span>
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          </section>
+
+          {/* C1 Instance Storage & Maintenance Status Read-Only Card */}
+          <section
+            data-testid="settings-storage-status-card"
+            className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-4 shadow-[0_2px_14px_rgba(44,37,32,0.04)]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#F2ECE3]">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-semibold text-[#2C2520] flex items-center gap-2">
+                    <HardDrive className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                    <span>实例存储与维护状态</span>
+                  </h2>
+                  {storageStatus && (
+                    <>
+                      <span className="px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] font-mono font-semibold text-[#5A4F47]">
+                        v{storageStatus.app_version || '1.1.0'}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full border text-[11px] font-medium ${
+                          storageStatus.scheduler_running
+                            ? 'bg-[#EEF5F0] border-[#CFE3D6] text-[#355A44]'
+                            : 'bg-[#FEF4E2] border-[#ECD5A9] text-[#8E5B14]'
+                        }`}
+                      >
+                        {storageStatus.scheduler_running ? '后台调度器运行中' : '后台调度器未运行'}
+                      </span>
+                    </>
+                  )}
+                </div>
+                <p className="text-xs text-[#6E6259] mt-0.5">
+                  只读概览当前 SQLite 数据库、WAL 日志与各媒体资产目录（含主角参考图）磁盘占用
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loadingStorage}
+                onClick={() => void fetchStorageStatus()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E8E0D5] bg-[#FAF7F2] hover:bg-[#F2ECE3] text-xs font-medium text-[#5A4F47] disabled:opacity-50 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${loadingStorage ? 'motion-safe:animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>刷新状态</span>
+              </button>
+            </div>
+
+            {storageError ? (
+              <div role="alert" className="rounded-xl bg-[#FDF0EF] border border-[#F0C8C5] px-3.5 py-2.5 text-xs text-[#9E342F]">
+                读取存储状态失败：{storageError}
+              </div>
+            ) : !storageStatus ? (
+              <div className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] p-5 flex items-center justify-center gap-2 text-xs text-[#7D7066]">
+                <Loader2 className="w-4 h-4 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
+                <span>正在统计数据库与媒体存储占用…</span>
+              </div>
+            ) : (
+              <div className="space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE2D7] px-3.5 py-3">
+                    <div className="text-[11px] text-[#7D7066] flex items-center gap-1.5">
+                      <HardDrive className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />
+                      <span>数据总占用</span>
+                    </div>
+                    <div className="mt-1 text-base font-bold text-[#2C2520] tabular-nums">
+                      {formatStorageBytes(storageStatus.total_bytes)}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE2D7] px-3.5 py-3">
+                    <div className="text-[11px] text-[#7D7066] flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 text-[#5E836D]" aria-hidden="true" />
+                      <span>SQLite 主库 (DB)</span>
+                    </div>
+                    <div className="mt-1 text-base font-bold text-[#2C2520] tabular-nums">
+                      {formatStorageBytes(storageStatus.db_size_bytes)}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE2D7] px-3.5 py-3">
+                    <div className="text-[11px] text-[#7D7066] flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 text-[#8A7D72]" aria-hidden="true" />
+                      <span>SQLite WAL 日志</span>
+                    </div>
+                    <div className="mt-1 text-base font-bold text-[#2C2520] tabular-nums">
+                      {formatStorageBytes(storageStatus.wal_size_bytes)}
+                    </div>
+                  </div>
+                </div>
+
+                {storageStatus.media_dirs.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {storageStatus.media_dirs.map((dir) => (
+                      <div
+                        key={dir.name}
+                        data-testid={`settings-storage-dir-${dir.name}`}
+                        className="rounded-xl border border-[#EFE8DC] bg-[#FCFBF8] px-3 py-2.5 flex items-center justify-between gap-2 min-w-0"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[#2C2520] truncate" title={dir.name}>
+                            {STORAGE_DIR_LABELS[dir.name] ?? dir.name}
+                          </div>
+                          <div className="text-[11px] text-[#7D7066] tabular-nums">
+                            {dir.exists ? `${dir.file_count} 个文件` : '目录未创建'}
+                          </div>
+                        </div>
+                        <span className="text-xs font-mono font-semibold text-[#5A4F47] tabular-nums shrink-0">
+                          {formatStorageBytes(dir.bytes)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
           {/* One-Click Jump Card to Unified "World & Map" Tab */}
@@ -4595,7 +5698,9 @@ export function ProvidersSettingsPage() {
               ? `删除 Key 分组「${deleteConfirm.group.name}」`
               : deleteConfirm?.kind === 'user_ref_image'
                 ? '清除主角参考图'
-                : '确认删除'
+                : deleteConfirm?.kind === 'auth_session'
+                  ? `下线设备「${deleteConfirm.session.device_name || deleteConfirm.session.device_type}」`
+                  : '确认删除'
         }
         description={
           deleteConfirm?.kind === 'provider'
@@ -4606,20 +5711,31 @@ export function ProvidersSettingsPage() {
                 : `确定删除供应商「${deleteConfirm.provider.name}」下的 Key 分组「${deleteConfirm.group.name}」吗？引用该分组的模型路由会自动解绑为默认分组。`
               : deleteConfirm?.kind === 'user_ref_image'
                 ? '确定清除当前主角参考图吗？已提取或手动填写的主角外貌特征词会保留，随时可重新上传。'
-                : ''
+                : deleteConfirm?.kind === 'auth_session'
+                  ? '确定强制下线该设备吗？该设备上的登录凭证会立即失效，下次访问需重新输入密码登录。'
+                  : ''
         }
-        confirmLabel={deleteConfirm?.kind === 'user_ref_image' ? '确认清除' : '确认删除'}
+        confirmLabel={
+          deleteConfirm?.kind === 'user_ref_image'
+            ? '确认清除'
+            : deleteConfirm?.kind === 'auth_session'
+              ? '确认踢下线'
+              : '确认删除'
+        }
         cancelLabel="取消"
         danger
         busy={
           deletingProviderId !== null ||
           deletingKeyGroupId !== null ||
+          revokingSessionId !== null ||
           (deleteConfirm?.kind === 'user_ref_image' && profileFormBusy)
         }
         testId={
           deleteConfirm?.kind === 'user_ref_image'
             ? 'user-ref-confirm-dialog'
-            : 'provider-confirm-dialog'
+            : deleteConfirm?.kind === 'auth_session'
+              ? 'session-revoke-confirm-dialog'
+              : 'provider-confirm-dialog'
         }
         cancelTestId={
           deleteConfirm?.kind === 'user_ref_image'
@@ -4629,7 +5745,9 @@ export function ProvidersSettingsPage() {
         confirmTestId={
           deleteConfirm?.kind === 'user_ref_image'
             ? 'user-ref-confirm-ok-btn'
-            : 'provider-confirm-ok-btn'
+            : deleteConfirm?.kind === 'auth_session'
+              ? 'session-revoke-confirm-ok-btn'
+              : 'provider-confirm-ok-btn'
         }
         onCancel={() => setDeleteConfirm(null)}
         onConfirm={() => {
@@ -4640,6 +5758,8 @@ export function ProvidersSettingsPage() {
             void executeDeleteProvider(pending.provider);
           } else if (pending.kind === 'key_group') {
             void executeDeleteKeyGroup(pending.provider, pending.group);
+          } else if (pending.kind === 'auth_session') {
+            void executeRevokeAuthSession(pending.session);
           } else {
             void executeDeleteUserRefImage();
           }

@@ -140,6 +140,11 @@ _STATUTORY_LUNAR_HOLIDAYS: set[tuple[int, int]] = {
 _J2000_UTC = datetime(2000, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 _CST = timezone(timedelta(hours=8))
 _MAX_TAG_LEN = 35
+_DAY_TYPE_CN: dict[str, str] = {
+    "holiday": "节假日",
+    "weekend": "周末",
+    "workday": "工作日",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,24 +338,33 @@ def _resolve_holiday_override(
     return None, None
 
 
-def _match_important_dates(
+def _match_important_dates_detailed(
     target_date: date,
     lunar: LunarDate | None,
     important_dates: Iterable[dict[str, Any]] | None,
-) -> list[str]:
-    """Match configured birthdays/anniversaries (supports solar and lunar entries)."""
+) -> list[dict[str, str]]:
+    """Match configured birthdays/anniversaries (supports solar/lunar, name/title, and note)."""
     if not important_dates:
         return []
 
-    matched: list[str] = []
+    local_date_str = target_date.isoformat()
+    matched: list[dict[str, str]] = []
     for item in important_dates:
         if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or "").strip()
-        if not name:
+            logger.debug("Skipped non-dict important_dates entry: %r", item)
             continue
 
-        cal_kind = str(item.get("calendar") or "solar").strip().lower()
+        raw_title = item.get("title") if item.get("title") is not None else item.get("name")
+        title = str(raw_title or "").strip()
+        if not title:
+            logger.debug("Skipped important_dates entry without title/name: %r", item)
+            continue
+
+        if "is_lunar" in item and isinstance(item["is_lunar"], bool):
+            cal_kind = "lunar" if item["is_lunar"] else "solar"
+        else:
+            cal_kind = str(item.get("calendar") or "solar").strip().lower()
+
         month = item.get("month")
         day = item.get("day")
 
@@ -363,19 +377,200 @@ def _match_important_dates(
                 elif len(parts) == 2:
                     month, day = int(parts[0]), int(parts[1])
             except ValueError:
+                logger.debug("Skipped important_dates entry with invalid date=%r", item.get("date"))
                 continue
 
-        if not isinstance(month, int) or not isinstance(day, int):
+        if (
+            isinstance(month, bool)
+            or isinstance(day, bool)
+            or not isinstance(month, int)
+            or not isinstance(day, int)
+        ):
+            logger.debug("Skipped important_dates entry with invalid month/day: %r", item)
             continue
 
+        is_hit = False
         if cal_kind == "lunar":
             if lunar is not None and not lunar.is_leap and lunar.month == month and lunar.day == day:
-                matched.append(name)
+                is_hit = True
         else:
+            cal_kind = "solar"
             if target_date.month == month and target_date.day == day:
-                matched.append(name)
+                is_hit = True
+
+        if not is_hit:
+            continue
+
+        raw_kind = str(item.get("kind") or "").strip()
+        kind = raw_kind or ("birthday" if "生日" in title else "anniversary")
+        note = " ".join(str(item.get("note") or "").split()).strip()
+        matched.append(
+            {
+                "title": title,
+                "kind": kind,
+                "note": note,
+                "date": local_date_str,
+                "calendar": cal_kind,
+            }
+        )
 
     return matched
+
+
+def _match_important_dates(
+    target_date: date,
+    lunar: LunarDate | None,
+    important_dates: Iterable[dict[str, Any]] | None,
+) -> list[str]:
+    """Match configured birthdays/anniversaries -> list of matched titles (backwards-compatible)."""
+    return [item["title"] for item in _match_important_dates_detailed(target_date, lunar, important_dates)]
+
+
+def _normalize_important_event_entries(cal_ctx: dict[str, Any] | None) -> list[dict[str, str]]:
+    """Extract normalized `{title, kind, note, date}` entries from either `important_event_details` or `important_events`."""
+    if not isinstance(cal_ctx, dict):
+        return []
+
+    raw_details = cal_ctx.get("important_event_details")
+    raw_events = cal_ctx.get("important_events")
+    fallback_date = str(cal_ctx.get("local_date") or cal_ctx.get("date") or "").strip()
+
+    entries: list[dict[str, str]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    def _add_entry(title: str, *, kind: str = "", note: str = "", date_str: str = "") -> None:
+        clean_title = " ".join(title.split()).strip()
+        if not clean_title:
+            return
+        clean_note = " ".join(note.split()).strip()
+        key = (clean_title, clean_note)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        entries.append(
+            {
+                "title": clean_title,
+                "kind": kind.strip() or ("birthday" if "生日" in clean_title else "anniversary"),
+                "note": clean_note,
+                "date": date_str.strip() or fallback_date,
+            }
+        )
+
+    if isinstance(raw_details, list):
+        for item in raw_details:
+            if isinstance(item, dict):
+                t = str(item.get("title") or item.get("name") or "").strip()
+                _add_entry(
+                    t,
+                    kind=str(item.get("kind") or ""),
+                    note=str(item.get("note") or ""),
+                    date_str=str(item.get("date") or ""),
+                )
+            elif isinstance(item, str) and item.strip():
+                _add_entry(item)
+
+    if isinstance(raw_events, list):
+        existing_titles = {e["title"] for e in entries}
+        for item in raw_events:
+            if isinstance(item, dict):
+                t = str(item.get("title") or item.get("name") or "").strip()
+                n = str(item.get("note") or "").strip()
+                if t and (t not in existing_titles or n):
+                    _add_entry(
+                        t,
+                        kind=str(item.get("kind") or ""),
+                        note=n,
+                        date_str=str(item.get("date") or ""),
+                    )
+                    existing_titles.add(t)
+            elif isinstance(item, str) and item.strip():
+                t = " ".join(item.split()).strip()
+                if t and t not in existing_titles:
+                    _add_entry(t)
+                    existing_titles.add(t)
+
+    return entries
+
+
+def _format_important_event_brief(entry: dict[str, str]) -> str:
+    title = str(entry.get("title") or "").strip()
+    note = str(entry.get("note") or "").strip()
+    if not title:
+        return ""
+    if note:
+        return f"{title}（{note}）"
+    return title
+
+
+def build_calendar_summary(cal_ctx: dict[str, Any]) -> str:
+    """Build an authoritative, human-readable Chinese calendar summary integrating day type, festivals, and notes."""
+    if not isinstance(cal_ctx, dict):
+        return ""
+
+    date_str = str(cal_ctx.get("local_date") or cal_ctx.get("date") or "").strip()
+    weekday_cn = str(cal_ctx.get("weekday_cn") or cal_ctx.get("weekday") or "").strip()
+    lunar_text = str(cal_ctx.get("lunar_text") or "").strip()
+    brief_tag = str(cal_ctx.get("brief_tag") or "").strip()
+    raw_day_type = str(cal_ctx.get("day_type") or "").strip()
+    day_type_label = str(cal_ctx.get("day_type_label") or "").strip() or _DAY_TYPE_CN.get(
+        raw_day_type.lower(), raw_day_type
+    )
+    festival = str(cal_ctx.get("festival") or "").strip()
+    solar_term = str(cal_ctx.get("solar_term") or "").strip()
+    season = str(cal_ctx.get("season") or "").strip()
+    event_entries = _normalize_important_event_entries(cal_ctx)
+
+    head_parts = [p for p in (date_str, weekday_cn) if p]
+    if lunar_text:
+        head_parts.append(f"农历{lunar_text}" if not lunar_text.startswith("农历") else lunar_text)
+    head = " ".join(head_parts) if head_parts else brief_tag
+
+    segments: list[str] = [head] if head else []
+    if day_type_label:
+        segments.append(day_type_label)
+    if festival and (not head or festival not in head):
+        segments.append(festival)
+    if (
+        solar_term
+        and solar_term != festival
+        and not (festival and solar_term in festival)
+        and (not head or solar_term not in head)
+    ):
+        segments.append(solar_term)
+    if season and (not head or season not in head):
+        segments.append(season)
+
+    if event_entries:
+        formatted_events = [
+            ev for ev in (_format_important_event_brief(e) for e in event_entries) if ev
+        ]
+        if formatted_events:
+            segments.append("重要日子：" + "；".join(formatted_events))
+
+    return " · ".join(seg for seg in segments if seg).strip()
+
+
+def format_live_important_events_line(
+    cal_ctx: dict[str, Any] | None,
+    *,
+    max_chars: int = 120,
+) -> str:
+    """Render a concise single-line important dates / anniversaries note for <live_state> ('' if none)."""
+    entries = _normalize_important_event_entries(cal_ctx)
+    if not entries or max_chars <= 0:
+        return ""
+
+    formatted = [ev for ev in (_format_important_event_brief(e) for e in entries) if ev]
+    if not formatted:
+        return ""
+
+    line = "今日特别日子：" + "；".join(formatted)
+    line = " ".join(line.split()).strip()
+    if len(line) <= max_chars:
+        return line
+    if max_chars == 1:
+        return line[:1]
+    return line[: max_chars - 1].rstrip("，、；：,. （(") + "…"
 
 
 def _build_brief_tag(
@@ -453,17 +648,25 @@ def get_calendar_context(
         or solar_term == "清明"
     )
 
+    is_natural_weekend = target_date.weekday() >= 5
     if override_day_type is not None:
         day_type = override_day_type
     elif is_statutory_holiday:
         day_type = "holiday"
-    elif target_date.weekday() >= 5:
+    elif is_natural_weekend:
         day_type = "weekend"
     else:
         day_type = "workday"
 
+    day_type_label = _DAY_TYPE_CN.get(day_type, day_type)
+    if override_day_type == "workday" and is_natural_weekend:
+        day_type_label = "工作日（调休补班）"
+    elif override_day_type == "holiday" and not is_natural_weekend and not is_statutory_holiday:
+        day_type_label = "节假日（调休）"
+
     season = _season_cn(target_date.month)
-    important_events = _match_important_dates(target_date, lunar, important_dates)
+    important_event_details = _match_important_dates_detailed(target_date, lunar, important_dates)
+    important_events = [item["title"] for item in important_event_details]
     brief_tag = _build_brief_tag(
         local_date_str=local_date_str,
         weekday_cn=weekday_cn,
@@ -473,10 +676,11 @@ def get_calendar_context(
         important_events=important_events,
     )
 
-    return {
+    ctx: dict[str, Any] = {
         "local_date": local_date_str,
         "weekday_cn": weekday_cn,
         "day_type": day_type,
+        "day_type_label": day_type_label,
         "lunar_text": lunar_text,
         "lunar_year": lunar.year if lunar else None,
         "lunar_month": lunar.month if lunar else None,
@@ -486,8 +690,11 @@ def get_calendar_context(
         "festival": festival,
         "season": season,
         "important_events": important_events,
+        "important_event_details": important_event_details,
         "brief_tag": brief_tag,
     }
+    ctx["summary"] = build_calendar_summary(ctx)
+    return ctx
 
 
 def format_live_calendar_tag(cal_ctx: dict[str, Any], town_weather: str = "") -> str:
@@ -503,21 +710,37 @@ def format_live_calendar_tag(cal_ctx: dict[str, Any], town_weather: str = "") ->
     lunar_text = str(cal_ctx.get("lunar_text") or "").strip()
     festival = str(cal_ctx.get("festival") or "").strip()
     solar_term = str(cal_ctx.get("solar_term") or "").strip()
-    highlight = festival or solar_term
+    highlight_parts: list[str] = []
+    if festival:
+        highlight_parts.append(festival)
+    if solar_term and solar_term != festival and not (festival and solar_term in festival):
+        highlight_parts.append(solar_term)
+    combined_highlight = " ".join(highlight_parts)
+    primary_highlight = festival or solar_term
     short_date = date_str[5:] if len(date_str) == 10 else date_str
 
     candidates = [
         f"{brief} · {weather}" if brief else weather,
-        " ".join(p for p in (date_str, weekday_cn, highlight) if p) + f" · {weather}",
+        " ".join(p for p in (date_str, weekday_cn, combined_highlight) if p) + f" · {weather}",
+        " ".join(p for p in (date_str, weekday_cn, primary_highlight) if p) + f" · {weather}",
         " ".join(p for p in (date_str, weekday_cn, lunar_text) if p) + f" · {weather}",
         " ".join(p for p in (date_str, weekday_cn) if p) + f" · {weather}",
-        " ".join(p for p in (short_date, weekday_cn, highlight) if p) + f" · {weather}",
+        " ".join(p for p in (short_date, weekday_cn, combined_highlight) if p) + f" · {weather}",
+        " ".join(p for p in (short_date, weekday_cn, primary_highlight) if p) + f" · {weather}",
+        " ".join(p for p in (short_date, primary_highlight) if p) + f" · {weather}",
         " ".join(p for p in (short_date, weekday_cn) if p) + f" · {weather}",
     ]
     for cand in candidates:
         cand = cand.strip()
         if len(cand) <= _MAX_TAG_LEN:
             return cand
+
+    # Preserve festival/solar_term even when weather string is unusually long
+    if primary_highlight:
+        prefix = " ".join(p for p in (short_date, primary_highlight) if p) + " · "
+        if len(prefix) + 2 <= _MAX_TAG_LEN:
+            rem = _MAX_TAG_LEN - len(prefix)
+            return f"{prefix}{weather[: rem - 1].rstrip('，、；：,. ')}…"
     return candidates[-1][:_MAX_TAG_LEN]
 
 
@@ -538,6 +761,15 @@ class CalendarContextService:
             important_dates=important_dates if isinstance(important_dates, list) else [],
             holiday_overrides=holiday_overrides if isinstance(holiday_overrides, dict) else {},
         )
+
+    async def get_live_important_events_line(
+        self,
+        now_utc: datetime | None = None,
+        *,
+        max_chars: int = 120,
+    ) -> str:
+        ctx = await self.get_today_context(now_utc=now_utc)
+        return format_live_important_events_line(ctx, max_chars=max_chars)
 
     async def get_live_tag(self, now_utc: datetime | None = None) -> str:
         ctx = await self.get_today_context(now_utc=now_utc)

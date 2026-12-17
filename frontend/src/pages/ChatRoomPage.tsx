@@ -33,6 +33,7 @@ import {
   CloudSun,
   Clock,
   CalendarClock,
+  CalendarDays,
   Shirt,
   Lock,
   Gift,
@@ -41,6 +42,7 @@ import {
   Footprints,
   Search,
   Volume2,
+  Image as ImageIcon,
   ImagePlus,
   Tv,
 } from 'lucide-react';
@@ -53,6 +55,7 @@ import {
   syncTvState,
 } from '../api/tv';
 import {
+  BreathingTypingDots,
   ChatMessageBubble,
   type AudioAssetReadyMeta,
   type GenerateImageRequestMode,
@@ -62,7 +65,9 @@ import {
   ChatComposer,
   compressImageFilesForUpload,
   type ChatComposerHandle,
+  type ChatMentionCandidate,
 } from '../components/chat/ChatComposer';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ImageLightbox } from '../components/ImageLightbox';
 import { OutfitQuickPopover } from '../components/OutfitQuickPopover';
 import { StorybookAvatar } from '../components/StorybookAvatar';
@@ -77,6 +82,17 @@ import {
   wakeInPersonRoom,
   type SseEvent,
 } from '../lib/api';
+import {
+  clearPendingSendDraft,
+  formatStorybookDateBookmark,
+  getLocalDateKey,
+  loadChatDraft,
+  loadPendingSendDraft,
+  mergeRecoveredDraft,
+  savePendingSendDraft,
+  type PendingSendDraft,
+} from '../lib/chatDrafts';
+import { buildHighlightedSnippetParts } from '../lib/chatSearchHighlight';
 import {
   DEFAULT_NEAR_BOTTOM_THRESHOLD_PX,
   PROGRAMMATIC_AUTO_SCROLL_GRACE_MS,
@@ -125,6 +141,7 @@ import type {
   TimeOfDay,
   TimelineMessage,
   TimelineMessageMetadata,
+  TownDigestResponse,
   TownPlace,
   WardrobeItem,
   WardrobePendingGift,
@@ -146,6 +163,7 @@ const TIMELINE_PAGE_SIZE = 50;
 const MAX_JUMP_FETCH_PAGES = 4;
 const NEAR_BOTTOM_THRESHOLD_PX = DEFAULT_NEAR_BOTTOM_THRESHOLD_PX;
 const AUTOPLAY_VOICE_STORAGE_KEY = 'rp_town_chat_autoplay_voice';
+const ROOM_BG_STORAGE_KEY = 'rp_town_chat_room_bg';
 const TV_PRE_SEND_SYNC_TIMEOUT_MS = 180;
 const TV_PRE_SEND_FLUSH_FRAME_TIMEOUT_MS = 280;
 const FOCUS_RING =
@@ -153,6 +171,14 @@ const FOCUS_RING =
 const EMPTY_TRANSITS: CharacterTransit[] = [];
 const EMPTY_CHARS: Character[] = [];
 const EMPTY_IDS: string[] = [];
+const EMPTY_MENTION_CANDIDATES: ChatMentionCandidate[] = [];
+
+const TOD_AMBIENCE_TINT_CLS: Record<TimeOfDay, string> = {
+  morning: 'bg-gradient-to-b from-[#DCEBF7]/32 via-[#EAF3FA]/14 to-transparent',
+  afternoon: 'bg-gradient-to-b from-[#FFF3D8]/24 via-[#FAF0DE]/10 to-transparent',
+  dusk: 'bg-gradient-to-b from-[#F5C596]/30 via-[#F8DCC0]/14 to-transparent',
+  night: 'bg-gradient-to-b from-[#2A3950]/18 via-[#DFB47C]/12 to-transparent',
+};
 
 function readIsMobileViewport(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -167,6 +193,24 @@ function readStoredAutoPlayVoice(): boolean {
   } catch {
     return false;
   }
+}
+
+function readStoredShowRoomBg(): boolean {
+  try {
+    return localStorage.getItem(ROOM_BG_STORAGE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function getMaxPersistedMessageId(list: TimelineMessage[]): number {
+  let maxId = 0;
+  for (const m of list) {
+    if (m.id > maxId && !m.recalled_at) {
+      maxId = m.id;
+    }
+  }
+  return maxId;
 }
 
 interface ChatRoomPageProps {
@@ -352,6 +396,37 @@ function extractMemoryCuratedPayload(raw: Record<string, unknown>): {
 }
 
 
+const PENDING_SEND_UPDATED_EVENT = 'rp-town:pending-send-updated';
+const inFlightSendAttemptIds = new Set<string>();
+
+function notifyPendingSendUpdated(roomKey: string): void {
+  if (typeof window === 'undefined' || !roomKey) return;
+  try {
+    window.dispatchEvent(new CustomEvent(PENDING_SEND_UPDATED_EVENT, { detail: { roomKey } }));
+  } catch {
+    // ignore dispatch errors in restricted runtimes
+  }
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+function revokeAttachmentBlobUrl(att: ChatAttachment | null | undefined): void {
+  const url = att?.url;
+  if (typeof url === 'string' && url.startsWith('blob:') && typeof URL !== 'undefined') {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore revoke errors
+    }
+  }
+}
+
 interface ActiveSseSession {
   roomKey: string;
   controller: AbortController;
@@ -359,6 +434,8 @@ interface ActiveSseSession {
   serverAccepted: boolean;
   userStopped: boolean;
   userSaved: boolean;
+  sendAttemptId?: string;
+  sendRawContent?: string;
   regenerateOriginalMsg?: TimelineMessage;
   replacementSaved?: boolean;
 }
@@ -893,19 +970,42 @@ function parsePersistedMessageFromEvent(
   };
 }
 
+interface AirTypingState {
+  charIds: string[];
+  label: string;
+  kind: 'typing' | 'waking';
+}
+
+function getSituationalTypingPhrase(
+  mode: 'in_person' | 'phone',
+  kind: 'typing' | 'waking' = 'typing',
+): string {
+  if (kind === 'waking') return '揉揉眼睛醒来中…';
+  return mode === 'phone' ? '正在低头打字…' : '正组织语言…';
+}
+
 function formatTypingStatus(
   charIds: Iterable<string>,
   charMap: Map<string, Character>,
-): string | null {
+  mode: 'in_person' | 'phone',
+  kind: 'typing' | 'waking' = 'typing',
+): AirTypingState | null {
+  const uniqueIds: string[] = [];
   const names: string[] = [];
   const seen = new Set<string>();
   for (const cid of charIds) {
     if (!cid || seen.has(cid)) continue;
     seen.add(cid);
+    uniqueIds.push(cid);
     names.push(charMap.get(cid)?.name ?? cid);
   }
-  if (names.length === 0) return null;
-  return `${names.join('、')} 正在输入…`;
+  if (uniqueIds.length === 0) return null;
+  const phrase = getSituationalTypingPhrase(mode, kind);
+  return {
+    charIds: uniqueIds,
+    label: `${names.join('、')} ${phrase}`,
+    kind,
+  };
 }
 
 // --- Room Scene, Outfit Bar & Wardrobe Gift Helpers ---
@@ -1661,19 +1761,37 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+  const [scrolledUpAnchorMaxId, setScrolledUpAnchorMaxId] = useState<number | null>(null);
   const [autoPlayVoice, setAutoPlayVoice] = useState<boolean>(readStoredAutoPlayVoice);
+  const [showRoomBg, setShowRoomBg] = useState<boolean>(readStoredShowRoomBg);
   const [audioPlaySignalByMsgId, setAudioPlaySignalByMsgId] = useState<Record<number, number>>({});
   const [bookmarkedIds, setBookmarkedIds] = useState<Record<number, boolean>>({});
   const [bookmarkBusyByMsgId, setBookmarkBusyByMsgId] = useState<Record<number, boolean>>({});
   const [searchOpen, setSearchOpen] = useState(false);
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [submittedSearchQuery, setSubmittedSearchQuery] = useState('');
   const [searchingRoom, setSearchingRoom] = useState(false);
   const [searchResults, setSearchResults] = useState<ChatSearchResultItem[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchSubmitted, setSearchSubmitted] = useState(false);
-  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
-  const [uploadingCount, setUploadingCount] = useState(0);
+  const [pendingAttachmentsState, setPendingAttachmentsState] = useState<{
+    roomKey: string;
+    items: ChatAttachment[];
+  }>(() => ({ roomKey, items: [] }));
+  const [uploadingState, setUploadingState] = useState<{
+    roomKey: string;
+    count: number;
+  }>(() => ({ roomKey, count: 0 }));
+  const [recoverableDraftState, setRecoverableDraftState] = useState<{
+    roomKey: string;
+    draft: PendingSendDraft | null;
+  }>(() => ({ roomKey, draft: null }));
+  const pendingAttachments =
+    pendingAttachmentsState.roomKey === roomKey ? pendingAttachmentsState.items : [];
+  const uploadingCount = uploadingState.roomKey === roomKey ? uploadingState.count : 0;
+  const recoverableDraft =
+    recoverableDraftState.roomKey === roomKey ? recoverableDraftState.draft : null;
   const [uploadError, setUploadError] = useState<{ code: string; message: string } | null>(null);
   const [streamError, setStreamError] = useState<{
     code: string;
@@ -1682,7 +1800,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   } | null>(null);
   const [sending, setSending] = useState(false);
   const [submittingSend, setSubmittingSend] = useState(false);
-  const [airStatus, setAirStatus] = useState<string | null>(null);
+  const [airStatus, setAirStatus] = useState<AirTypingState | null>(null);
+  const [recentlyWokenCharIds, setRecentlyWokenCharIds] = useState<Record<string, boolean>>({});
   const [asleepNotices, setAsleepNotices] = useState<AsleepNoticeItem[]>([]);
   const [wakingInPerson, setWakingInPerson] = useState(false);
   const [wakeError, setWakeError] = useState<string | null>(null);
@@ -1695,6 +1814,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
   const [defaultExpandThought, setDefaultExpandThought] = useState(false);
   const [busyMsgId, setBusyMsgId] = useState<number | null>(null);
+  const [recallConfirmTarget, setRecallConfirmTarget] = useState<TimelineMessage | null>(null);
   const [generatingImageByMsgId, setGeneratingImageByMsgId] = useState<
     Record<number, GenerateImageRequestMode>
   >({});
@@ -1710,6 +1830,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [outfitOverrides, setOutfitOverrides] = useState<Record<string, CurrentOutfit | null>>({});
   const [townWeather, setTownWeather] = useState<string>('');
   const [weatherLoaded, setWeatherLoaded] = useState<boolean>(false);
+  const [townDigest, setTownDigest] = useState<TownDigestResponse | null>(null);
   const [wardrobeItemsByChar, setWardrobeItemsByChar] = useState<Record<string, WardrobeItem[]>>(
     {},
   );
@@ -1788,6 +1909,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const activeRoomKeyRef = useRef(roomKey);
   activeRoomKeyRef.current = roomKey;
   const wakingInPersonRef = useRef(false);
+  const recentlyWokenCharIdsRef = useRef<Record<string, boolean>>({});
+  recentlyWokenCharIdsRef.current = recentlyWokenCharIds;
+  const lastSeenNearBottomMaxIdRef = useRef<number>(0);
+  const roomSearchSeqRef = useRef<number>(0);
+  const roomUploadGenRef = useRef<number>(0);
+  const sendAttemptSeqRef = useRef<number>(0);
   const completedWsRunIdsRef = useRef<Set<string>>(new Set());
   const tvTimeReportRef = useRef<(() => TvTimeReportSnapshot) | null>(null);
   const tvSessionRef = useRef<TvRoomSession | null>(tvSession);
@@ -1843,6 +1970,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const bookmarkedIdsSetRef = useRef<Set<number>>(new Set());
   const handledHighlightKeyRef = useRef<string | null>(null);
   const appliedPrefillKeyRef = useRef<string | null>(null);
+  const searchComposingRef = useRef<boolean>(false);
   const searchLastCompEndRef = useRef<number | null>(null);
 
   // Voice auto-play sequential queue refs
@@ -1982,9 +2110,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         lastClientHeightRef.current = el.clientHeight;
         return;
       }
+      const effectiveBehavior: ScrollBehavior =
+        behavior === 'smooth' && prefersReducedMotion() ? 'auto' : behavior;
       const now = Date.now();
       const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      if (behavior === 'auto') {
+      if (effectiveBehavior === 'auto') {
         el.scrollTop = el.scrollHeight;
         const landedTop = el.scrollTop;
         programmaticScrollRef.current = {
@@ -2000,7 +2130,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           untilMs: now + PROGRAMMATIC_SMOOTH_SCROLL_GRACE_MS,
         };
         if (typeof el.scrollTo === 'function') {
-          el.scrollTo({ top: el.scrollHeight, behavior });
+          el.scrollTo({ top: el.scrollHeight, behavior: effectiveBehavior });
         } else {
           el.scrollTop = el.scrollHeight;
         }
@@ -2257,8 +2387,15 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   );
 
   const syncTypingAirStatus = useCallback(() => {
+    const activeIds = Array.from(streamDraftsRef.current.getActiveCharacterIds());
+    const hasWoken = activeIds.some((cid) => Boolean(recentlyWokenCharIdsRef.current[cid]));
     setAirStatus(
-      formatTypingStatus(streamDraftsRef.current.getActiveCharacterIds(), charMapRef.current),
+      formatTypingStatus(
+        activeIds,
+        charMapRef.current,
+        modeRef.current,
+        hasWoken ? 'waking' : 'typing',
+      ),
     );
   }, []);
 
@@ -2305,6 +2442,51 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       activeAutoPlayMsgIdRef.current = null;
     }
   }, [autoPlayVoice]);
+
+  // Persist room watercolor ambience backdrop preference
+  useEffect(() => {
+    try {
+      localStorage.setItem(ROOM_BG_STORAGE_KEY, showRoomBg ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [showRoomBg]);
+
+  // Lazily fetch today's town digest in in-person rooms for holiday/anniversary micro-badge & weather fallback
+  useEffect(() => {
+    if (mode !== 'in_person' || authStatus !== 'authenticated') return;
+    let cancelled = false;
+    void api
+      .getTownDigest()
+      .then((res) => {
+        if (cancelled) return;
+        setTownDigest(res);
+        if (res.weather) {
+          setTownWeather((prev) => prev || res.weather);
+          setWeatherLoaded(true);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: empty room scene badge degrades gracefully
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, authStatus, activeWorldId]);
+
+  // Track max persisted message ID seen near bottom so "scroll to bottom" counts only newly arriving tail messages
+  useEffect(() => {
+    if (loadingTimeline || hydratedRoomKeyRef.current !== roomKey) return;
+    const curMaxId = getMaxPersistedMessageId(messages);
+    if (!showScrollBottomBtn) {
+      lastSeenNearBottomMaxIdRef.current = Math.max(lastSeenNearBottomMaxIdRef.current, curMaxId);
+      setScrolledUpAnchorMaxId((prev) => (prev === null ? prev : null));
+    } else {
+      setScrolledUpAnchorMaxId((prev) =>
+        prev !== null ? prev : lastSeenNearBottomMaxIdRef.current || curMaxId,
+      );
+    }
+  }, [loadingTimeline, roomKey, messages, showScrollBottomBtn]);
 
   const buildStreamingDraftStub = useCallback(
     (
@@ -2588,6 +2770,14 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       }
 
       const resolvedCharId = cid || parsed.message.sender_id;
+      if (resolvedCharId && recentlyWokenCharIdsRef.current[resolvedCharId]) {
+        setRecentlyWokenCharIds((prev) => {
+          if (!prev[resolvedCharId]) return prev;
+          const next = { ...prev };
+          delete next[resolvedCharId];
+          return next;
+        });
+      }
       if (realId > 0) {
         persistedCharMsgIdsRef.current.add(realId);
         if (resolvedCharId && !alreadyPersisted && !skipCleanup) {
@@ -2706,6 +2896,14 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             ? prev.filter((item) => item.characterId !== msg.sender_id)
             : prev,
         );
+        if (recentlyWokenCharIdsRef.current[msg.sender_id]) {
+          setRecentlyWokenCharIds((prev) => {
+            if (!prev[msg.sender_id]) return prev;
+            const next = { ...prev };
+            delete next[msg.sender_id];
+            return next;
+          });
+        }
       }
 
       setMessages((prev) => upsertPersistedMessage(prev, parsed, replaceTempId));
@@ -2802,6 +3000,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         stoppingRef.current = false;
       }
       setAirStatus(null);
+      setRecentlyWokenCharIds({});
       if (opts?.clearSending) {
         setSending(false);
       }
@@ -2985,6 +3184,47 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const applyWsChatEventRef = useRef(applyWsChatEvent);
   applyWsChatEventRef.current = applyWsChatEvent;
 
+  const reconcilePendingSendForRoom = useCallback(
+    (targetRoomKey: string) => {
+      if (!targetRoomKey || activeRoomKeyRef.current !== targetRoomKey) return;
+      const pending = loadPendingSendDraft(targetRoomKey);
+      if (!pending) {
+        setRecoverableDraftState({ roomKey: targetRoomKey, draft: null });
+        return;
+      }
+      if (pending.status === 'inflight' && inFlightSendAttemptIds.has(pending.attemptId)) {
+        setRecoverableDraftState({ roomKey: targetRoomKey, draft: null });
+        return;
+      }
+      const currentDraft = composerHandleRef.current?.getText() ?? loadChatDraft(targetRoomKey);
+      if (pending.status === 'failed' && !currentDraft) {
+        composerHandleRef.current?.setText(pending.text);
+        clearPendingSendDraft(targetRoomKey, pending.attemptId);
+        setRecoverableDraftState({ roomKey: targetRoomKey, draft: null });
+        pushToast({ type: 'info', message: '上一条未发出的消息已自动恢复到输入框' });
+        return;
+      }
+      setRecoverableDraftState({ roomKey: targetRoomKey, draft: pending });
+    },
+    [pushToast],
+  );
+
+  // Restore any failed/unconfirmed pending-send draft when entering a room or when an async failure settles
+  useEffect(() => {
+    reconcilePendingSendForRoom(roomKey);
+    if (typeof window === 'undefined') return;
+    const handlePendingUpdated = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ roomKey?: string }>).detail;
+      if (detail?.roomKey === roomKey) {
+        reconcilePendingSendForRoom(roomKey);
+      }
+    };
+    window.addEventListener(PENDING_SEND_UPDATED_EVENT, handlePendingUpdated);
+    return () => {
+      window.removeEventListener(PENDING_SEND_UPDATED_EVENT, handlePendingUpdated);
+    };
+  }, [roomKey, reconcilePendingSendForRoom]);
+
   // Prefill @mention (2-person room shortcut) or ?draft= (SchedulePage "约她一起" shortcut)
   const mentionParam = searchParams.get('mention');
   const draftParam = searchParams.get('draft');
@@ -3074,8 +3314,15 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           if (reconciled.shouldKeepSending) {
             setSending(true);
             setAirStatus(
-              formatTypingStatus(streamDraftsRef.current.getActiveCharacterIds(), charMapRef.current) ??
-                '正在思考…',
+              formatTypingStatus(
+                streamDraftsRef.current.getActiveCharacterIds(),
+                charMapRef.current,
+                modeRef.current,
+              ) ?? {
+                charIds: [],
+                label: getSituationalTypingPhrase(modeRef.current),
+                kind: 'typing',
+              },
             );
           } else {
             setSending(false);
@@ -3136,20 +3383,33 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     pendingAudioByMsgIdRef.current.clear();
     persistedCharMsgIdsRef.current.clear();
     activeSendInFlightSessionRef.current = null;
+    lastSeenNearBottomMaxIdRef.current = 0;
+    roomSearchSeqRef.current += 1;
+    roomUploadGenRef.current += 1;
+    setPendingAttachmentsState((prev) => {
+      prev.items.forEach(revokeAttachmentBlobUrl);
+      return { roomKey, items: [] };
+    });
+    setUploadingState({ roomKey, count: 0 });
     setShowScrollBottomBtn(false);
+    setScrolledUpAnchorMaxId(null);
     setHasMoreHistory(false);
     setLoadingOlder(false);
     setSearchOpen(false);
     setHeaderMoreOpen(false);
     setSearchQuery('');
+    setSubmittedSearchQuery('');
+    setSearchingRoom(false);
     setSearchResults([]);
     setSearchError(null);
     setSearchSubmitted(false);
+    setRecallConfirmTarget(null);
     setAudioPlaySignalByMsgId({});
     setLoadingTimeline(true);
     setSending(false);
     setSubmittingSend(false);
     setAirStatus(null);
+    setRecentlyWokenCharIds({});
     setStreamError(null);
     setUploadError(null);
     setAsleepNotices([]);
@@ -3279,8 +3539,15 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           if (reconciled.shouldKeepSending) {
             setSending(true);
             setAirStatus(
-              formatTypingStatus(streamDraftsRef.current.getActiveCharacterIds(), charMapRef.current) ??
-                '正在思考…',
+              formatTypingStatus(
+                streamDraftsRef.current.getActiveCharacterIds(),
+                charMapRef.current,
+                mode,
+              ) ?? {
+                charIds: [],
+                label: getSituationalTypingPhrase(mode),
+                kind: 'typing',
+              },
             );
           }
         }
@@ -3338,15 +3605,18 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
     return () => {
       cancelled = true;
+      roomUploadGenRef.current += 1;
       unsubscribeChatWs();
       // Detach foreground SSE reader cleanly WITHOUT calling api.stopChatGeneration:
       // backend generation is decoupled and keeps running to DB persistence!
+      // Only abort the client SSE reader once user_saved has been confirmed so an in-flight
+      // send can still clear or preserve its pending-send draft accurately.
       const session = activeSseSessionRef.current;
       if (session) {
         session.detached = true;
         activeSseSessionRef.current = null;
         hasActiveSseRef.current = false;
-        if (session.serverAccepted) {
+        if (session.serverAccepted && session.userSaved) {
           session.controller.abort();
         }
       }
@@ -3854,6 +4124,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       ),
     );
     setReplyTarget((prev) => (prev && recalledIds.has(prev.id) ? null : prev));
+    setRecallConfirmTarget((prev) => (prev && recalledIds.has(prev.id) ? null : prev));
     setHighlightedMessageId((prev) => (prev !== null && recalledIds.has(prev) ? null : prev));
   }, []);
 
@@ -4869,14 +5140,36 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       const fileList = Array.from(files);
       if (fileList.length === 0) return;
 
+      const uploadGen = roomUploadGenRef.current;
+      const originRoomKey = activeRoomKeyRef.current;
+      const isStillOriginRoom = () =>
+        roomUploadGenRef.current === uploadGen && activeRoomKeyRef.current === originRoomKey;
+
       setUploadError(null);
-      setUploadingCount((c) => c + fileList.length);
+      setUploadingState((prev) => ({
+        roomKey: originRoomKey,
+        count: (prev.roomKey === originRoomKey ? prev.count : 0) + fileList.length,
+      }));
 
       for (const file of fileList) {
+        if (!isStillOriginRoom()) {
+          break;
+        }
         try {
           const uploaded = await api.uploadImage(file);
-          setPendingAttachments((prev) => [...prev, uploaded]);
+          if (!isStillOriginRoom()) {
+            revokeAttachmentBlobUrl(uploaded);
+            break;
+          }
+          setPendingAttachmentsState((prev) =>
+            prev.roomKey === originRoomKey
+              ? { roomKey: originRoomKey, items: [...prev.items, uploaded] }
+              : { roomKey: originRoomKey, items: [uploaded] },
+          );
         } catch (err) {
+          if (!isStillOriginRoom()) {
+            break;
+          }
           const code = err instanceof ApiError ? err.code : 'UPLOAD_FAILED';
           const message =
             err instanceof ApiError
@@ -4888,7 +5181,13 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           setUploadError({ code, message: `${file.name}: ${message}` });
           pushToast({ type: 'error', code, message: `图片上传失败 (${file.name})：${message}` });
         } finally {
-          setUploadingCount((c) => Math.max(0, c - 1));
+          if (isStillOriginRoom()) {
+            setUploadingState((prev) =>
+              prev.roomKey === originRoomKey
+                ? { roomKey: originRoomKey, count: Math.max(0, prev.count - 1) }
+                : prev,
+            );
+          }
         }
       }
     },
@@ -4925,7 +5224,15 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     if (blockedSameRoom) return;
     if (e.dataTransfer?.files?.length) {
       const dropped = Array.from(e.dataTransfer.files);
+      const dropGen = roomUploadGenRef.current;
+      const dropRoomKey = activeRoomKeyRef.current;
       void compressImageFilesForUpload(dropped).then((compressed) => {
+        if (
+          roomUploadGenRef.current !== dropGen ||
+          activeRoomKeyRef.current !== dropRoomKey
+        ) {
+          return;
+        }
         if (compressed.length > 0) {
           void handleUploadFiles(compressed);
         }
@@ -5059,10 +5366,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         : Math.max(0, targetOffsetInContainer - (container.clientHeight - targetRect.height) / 2);
     const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
     const clampedTop = Math.min(centeredTop, maxScrollTop);
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const reducedMotion = prefersReducedMotion();
 
     const nearAfterJump = isWithinBottomThreshold(
       container.scrollHeight,
@@ -5073,11 +5377,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     isNearBottomRef.current = nearAfterJump;
     setShowScrollBottomBtn((prev) => (prev === !nearAfterJump ? prev : !nearAfterJump));
     programmaticScrollRef.current = {
-      mode: prefersReducedMotion ? 'auto' : 'smooth',
+      mode: reducedMotion ? 'auto' : 'smooth',
       targetTop: clampedTop,
       untilMs:
         Date.now() +
-        (prefersReducedMotion
+        (reducedMotion
           ? PROGRAMMATIC_AUTO_SCROLL_GRACE_MS
           : PROGRAMMATIC_SMOOTH_SCROLL_GRACE_MS),
     };
@@ -5085,12 +5389,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     if (typeof container.scrollTo === 'function') {
       container.scrollTo({
         top: clampedTop,
-        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        behavior: reducedMotion ? 'auto' : 'smooth',
       });
     } else {
       container.scrollTop = clampedTop;
     }
-    if (prefersReducedMotion || typeof container.scrollTo !== 'function') {
+    if (reducedMotion || typeof container.scrollTo !== 'function') {
       lastScrollTopRef.current = container.scrollTop;
     }
     lastScrollHeightRef.current = container.scrollHeight;
@@ -5281,29 +5585,45 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     }
   };
 
+  const handleClearRoomSearch = useCallback(() => {
+    roomSearchSeqRef.current += 1;
+    setSearchQuery('');
+    setSubmittedSearchQuery('');
+    setSearchResults([]);
+    setSearchError(null);
+    setSearchSubmitted(false);
+    setSearchingRoom(false);
+    searchInputRef.current?.focus();
+  }, []);
+
   const executeRoomSearch = useCallback(
     async (rawQuery: string) => {
       const q = rawQuery.trim();
       if (!q) {
+        roomSearchSeqRef.current += 1;
+        setSubmittedSearchQuery('');
         setSearchResults([]);
         setSearchError(null);
         setSearchSubmitted(false);
+        setSearchingRoom(false);
         return;
       }
       const targetRoomKey = activeRoomKeyRef.current;
+      const seq = ++roomSearchSeqRef.current;
       setSearchingRoom(true);
       setSearchError(null);
       setSearchSubmitted(true);
+      setSubmittedSearchQuery(q);
       try {
         const res = await api.searchChatMessages({ q, room_key: targetRoomKey, limit: 30 });
-        if (activeRoomKeyRef.current !== targetRoomKey) return;
+        if (activeRoomKeyRef.current !== targetRoomKey || seq !== roomSearchSeqRef.current) return;
         setSearchResults(res.items);
       } catch (err) {
-        if (activeRoomKeyRef.current !== targetRoomKey) return;
+        if (activeRoomKeyRef.current !== targetRoomKey || seq !== roomSearchSeqRef.current) return;
         const msg = err instanceof Error ? err.message : '搜索失败，请稍后重试';
         setSearchError(msg);
       } finally {
-        if (activeRoomKeyRef.current === targetRoomKey) {
+        if (activeRoomKeyRef.current === targetRoomKey && seq === roomSearchSeqRef.current) {
           setSearchingRoom(false);
         }
       }
@@ -5317,20 +5637,21 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   };
 
   const handleSearchInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (
+      e.nativeEvent.isComposing ||
+      searchComposingRef.current ||
+      e.keyCode === 229 ||
+      (searchLastCompEndRef.current !== null &&
+        Math.abs(e.timeStamp - searchLastCompEndRef.current) < 50)
+    ) {
+      return;
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
       setSearchOpen(false);
       return;
     }
     if (e.key === 'Enter') {
-      if (
-        e.nativeEvent.isComposing ||
-        e.keyCode === 229 ||
-        (searchLastCompEndRef.current !== null &&
-          Math.abs(e.timeStamp - searchLastCompEndRef.current) < 50)
-      ) {
-        return;
-      }
       e.preventDefault();
       void executeRoomSearch(searchQuery);
     }
@@ -5375,12 +5696,42 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   );
 
   const handleRemovePendingAttachment = useCallback((attId: string) => {
-    setPendingAttachments((prev) => prev.filter((p) => p.id !== attId));
+    const currentRoomKey = activeRoomKeyRef.current;
+    setPendingAttachmentsState((prev) => {
+      if (prev.roomKey !== currentRoomKey) return prev;
+      const targetItem = prev.items.find((p) => p.id === attId);
+      revokeAttachmentBlobUrl(targetItem);
+      return {
+        roomKey: currentRoomKey,
+        items: prev.items.filter((p) => p.id !== attId),
+      };
+    });
   }, []);
+
+  const handleRestoreRecoveredDraft = useCallback(() => {
+    if (!recoverableDraft) return;
+    const currentText = composerHandleRef.current?.getText() ?? loadChatDraft(roomKey);
+    const merged = mergeRecoveredDraft(recoverableDraft.text, currentText);
+    composerHandleRef.current?.setText(merged);
+    composerHandleRef.current?.focus();
+    clearPendingSendDraft(roomKey, recoverableDraft.attemptId);
+    setRecoverableDraftState({ roomKey, draft: null });
+  }, [recoverableDraft, roomKey]);
+
+  const handleDismissRecoveredDraft = useCallback(() => {
+    if (!recoverableDraft) return;
+    clearPendingSendDraft(roomKey, recoverableDraft.attemptId);
+    setRecoverableDraftState({ roomKey, draft: null });
+  }, [recoverableDraft, roomKey]);
 
   const handleScrollToBottomClick = useCallback(() => {
     highlightJumpActiveRef.current = false;
     isNearBottomRef.current = true;
+    lastSeenNearBottomMaxIdRef.current = Math.max(
+      lastSeenNearBottomMaxIdRef.current,
+      getMaxPersistedMessageId(messagesRef.current),
+    );
+    setScrolledUpAnchorMaxId(null);
     setShowScrollBottomBtn(false);
     scrollMessageListToBottom('smooth', { force: true });
   }, [scrollMessageListToBottom]);
@@ -5413,11 +5764,21 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     return (evt: SseEvent) => {
       session.serverAccepted = true;
       releaseSendInFlight(session);
+      if (evt.type === 'user_saved') {
+        session.userSaved = true;
+        if (session.sendAttemptId) {
+          inFlightSendAttemptIds.delete(session.sendAttemptId);
+          clearPendingSendDraft(session.roomKey, session.sendAttemptId);
+          notifyPendingSendUpdated(session.roomKey);
+        }
+      }
       if (session.detached || activeRoomKeyRef.current !== session.roomKey) {
-        // Page navigated away before the first SSE frame arrived: now that the server
-        // has accepted the request and started the decoupled background task, safely
+        // Page navigated away before the first SSE frame arrived: once user_saved is
+        // confirmed (or for regenerate sessions where userSaved starts true), safely
         // close the client SSE reader without mutating UI or cancelling backend!
-        session.controller.abort();
+        if (session.userSaved) {
+          session.controller.abort();
+        }
         return;
       }
 
@@ -5462,10 +5823,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         case 'air_decision': {
           const targets = Array.isArray(d.targets) ? (d.targets as string[]) : [];
           if (targets.length > 0) {
-            const names = targets
-              .map((id) => charMapRef.current.get(id)?.name ?? id)
-              .join('、');
-            setAirStatus(`${names} 正在回应…`);
+            setAirStatus(formatTypingStatus(targets, charMapRef.current, modeRef.current));
           } else {
             setAirStatus(null);
           }
@@ -5702,13 +6060,19 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           activeWsRunIdRef.current = res.run_id;
         }
         setSending(true);
-        const wokenNames = wokenIds
-          .map((id) => charMapRef.current.get(id)?.name)
-          .filter((name): name is string => Boolean(name));
+        if (wokenIds.length > 0) {
+          const nextWoken: Record<string, boolean> = {};
+          for (const cid of wokenIds) {
+            nextWoken[cid] = true;
+          }
+          setRecentlyWokenCharIds(nextWoken);
+        }
         setAirStatus(
-          wokenNames.length > 0
-            ? `${wokenNames.join('、')} 刚醒来，正在回应…`
-            : '刚醒来，正在回应…',
+          formatTypingStatus(wokenIds, charMapRef.current, 'in_person', 'waking') ?? {
+            charIds: wokenIds,
+            label: '揉揉眼睛醒来中…',
+            kind: 'waking',
+          },
         );
       }
 
@@ -5774,12 +6138,34 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   }, [applyStreamDone, pushApiError, pushToast]);
 
   const handleSendText = useCallback(
-    async (rawContent: string) => {
+    (rawContent: string): boolean => {
       if (blockedSameRoom || uploadingCount > 0 || activeSendInFlightSessionRef.current !== null) {
-        return;
+        return false;
       }
-      if (sending && !allowInterruptSend) return;
-      if (!rawContent.trim() && pendingAttachments.length === 0) return;
+      if (sending && !allowInterruptSend) return false;
+      if (!rawContent.trim() && pendingAttachments.length === 0) return false;
+
+      const targetRoomKey = roomKey;
+      const targetMode = mode;
+      const targetRoomId = roomId;
+      const targetVisibleCharIds = visibleCharIds;
+      const sendAttemptId = `${Date.now()}-${++sendAttemptSeqRef.current}`;
+      const hasRawText = rawContent.length > 0;
+
+      // Persist an isolated per-room pending-send snapshot BEFORE the composer clears
+      // its textarea/draft so failed sends or mid-send room switches can never lose text.
+      if (hasRawText) {
+        inFlightSendAttemptIds.add(sendAttemptId);
+        savePendingSendDraft(targetRoomKey, {
+          attemptId: sendAttemptId,
+          text: rawContent,
+          status: 'inflight',
+          savedAt: Date.now(),
+        });
+        setRecoverableDraftState((prev) =>
+          prev.roomKey === targetRoomKey ? { roomKey: targetRoomKey, draft: null } : prev,
+        );
+      }
 
       const prevSession = activeSseSessionRef.current;
       const hadDiscardedStreamingDraft = streamDraftsRef.current.hasActiveDrafts();
@@ -5815,12 +6201,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       const optimisticUserMsg: TimelineMessage = {
         id: optimisticId,
         seq: 0,
-        channel: mode,
-        room_key: roomKey,
-        room_id: mode === 'in_person' ? roomId ?? null : null,
+        channel: targetMode,
+        room_key: targetRoomKey,
+        room_id: targetMode === 'in_person' ? targetRoomId ?? null : null,
         sender_type: 'user',
         sender_id: 'user',
-        visible_char_ids: visibleCharIds,
+        visible_char_ids: targetVisibleCharIds,
         content: rawContent,
         attachments: attachmentsToSend,
         reply_to_message_id: replyToSend?.id ?? null,
@@ -5830,143 +6216,254 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       };
 
       setMessages((prev) => prepareTimelineForInterruptSend(prev, optimisticUserMsg));
-      setPendingAttachments([]);
+      setPendingAttachmentsState((prev) =>
+        prev.roomKey === targetRoomKey ? { roomKey: targetRoomKey, items: [] } : prev,
+      );
       setReplyTarget(null);
 
       const controller = new AbortController();
       const session: ActiveSseSession = {
-        roomKey,
+        roomKey: targetRoomKey,
         controller,
         detached: false,
         serverAccepted: false,
         userStopped: false,
         userSaved: false,
+        sendAttemptId: hasRawText ? sendAttemptId : undefined,
+        sendRawContent: hasRawText ? rawContent : undefined,
       };
       activeSendInFlightSessionRef.current = session;
       setSubmittingSend(true);
       activeSseSessionRef.current = session;
       hasActiveSseRef.current = true;
 
-      try {
-        if (isTvRoomRef.current && tvSessionRef.current?.is_open && roomId && tvTimeReportRef.current) {
-          try {
-            const snap = tvTimeReportRef.current();
-            const currentSess = tvSessionRef.current;
-            const timeDiff = Math.abs(snap.currentTimeSec - (currentSess.current_time_sec ?? 0));
-            const playingChanged = snap.isPlaying !== Boolean(currentSess.is_playing);
-            const subtitleTrimmed = snap.subtitleExcerpt?.trim() || null;
-            const subtitleChanged =
-              Boolean(subtitleTrimmed) && subtitleTrimmed !== lastSentTvSubtitleRef.current;
-
-            if (timeDiff >= 0.5 || playingChanged || subtitleChanged) {
-              lastSentTvSubtitleRef.current = subtitleTrimmed;
-              const targetKey = activeTvTargetKeyRef.current;
-              const syncPromise = syncTvState({
-                room_id: roomId,
-                world_id: tvTargetWorldIdRef.current ?? undefined,
-                current_time_sec: snap.currentTimeSec,
-                is_playing: snap.isPlaying,
-                subtitle_excerpt: subtitleTrimmed,
-                user_typing: true,
-              })
-                .then((updated) => {
-                  if (activeTvTargetKeyRef.current === targetKey) {
-                    handleTvSessionChange(updated);
-                  }
-                })
-                .catch((err) => {
-                  console.warn('[ChatRoomPage] pre-send syncTvState failed:', err);
-                });
-
-              let timerId: number | null = null;
-              await Promise.race([
-                syncPromise,
-                new Promise<void>((resolve) => {
-                  timerId = window.setTimeout(resolve, TV_PRE_SEND_SYNC_TIMEOUT_MS);
-                }),
-              ]);
-              if (timerId !== null) {
-                window.clearTimeout(timerId);
-              }
-            }
-
-            if (
-              snap.isPlaying &&
-              !session.detached &&
-              !session.userStopped &&
-              activeRoomKeyRef.current === session.roomKey
-            ) {
-              const flushPromise = tvTimeReportRef.current?.()?.flushLiveFrameIfStale?.();
-              if (flushPromise) {
-                let flushTimerId: number | null = null;
-                await Promise.race([
-                  flushPromise.catch(() => {}),
-                  new Promise<void>((resolve) => {
-                    flushTimerId = window.setTimeout(resolve, TV_PRE_SEND_FLUSH_FRAME_TIMEOUT_MS);
-                  }),
-                ]);
-                if (flushTimerId !== null) {
-                  window.clearTimeout(flushTimerId);
-                }
-              }
-            }
-          } catch (err) {
-            console.warn('[ChatRoomPage] pre-send TV snapshot read failed:', err);
-          }
-          if (
-            session.detached ||
-            session.userStopped ||
-            activeRoomKeyRef.current !== session.roomKey
-          ) {
-            return;
-          }
+      const preserveUnsavedDraft = (reason: string, isDetachedOrOtherRoom: boolean) => {
+        if (session.userSaved) return;
+        if (session.sendAttemptId) {
+          inFlightSendAttemptIds.delete(session.sendAttemptId);
         }
-
-        await api.sendChatStream(
-          {
-            channel: mode,
-            room_key: roomKey,
-            room_id: mode === 'in_person' ? roomId ?? null : null,
-            content: rawContent,
-            attachment_ids: attachmentsToSend.map((a) => a.id),
-            visible_char_ids: visibleCharIds,
-            reply_to_message_id: replyToSend?.id ?? null,
-          },
-          handleSseEventFactory(optimisticId, session),
-          controller.signal,
-        );
-      } catch (err) {
-        if (session.detached || session.userStopped || activeRoomKeyRef.current !== session.roomKey) {
+        if (isDetachedOrOtherRoom) {
+          if (session.sendAttemptId && session.sendRawContent) {
+            savePendingSendDraft(session.roomKey, {
+              attemptId: session.sendAttemptId,
+              text: session.sendRawContent,
+              status: 'failed',
+              errorMessage: reason,
+              savedAt: Date.now(),
+            });
+            notifyPendingSendUpdated(session.roomKey);
+          }
           return;
         }
-        // Remove unsaved optimistic user message if request failed before user_saved
-        setMessages((prev) => prev.filter((m) => !(m.id === optimisticId && m._pending)));
-        if (!session.userSaved) {
-          composerHandleRef.current?.setText((prev) => (prev ? prev : rawContent));
-          setPendingAttachments(attachmentsToSend);
-          setReplyTarget(replyToSend);
-        }
-        const code = err instanceof ApiError ? err.code : 'SEND_FAILED';
-        const message =
-          err instanceof ApiError
-            ? err.message
-            : err instanceof Error
-              ? err.message
-              : '发送消息失败';
-        applyStreamError({ code, message });
-      } finally {
-        releaseSendInFlight(session);
-        if (activeSseSessionRef.current === session) {
-          activeSseSessionRef.current = null;
-          hasActiveSseRef.current = false;
-        }
-        if (!session.detached && activeRoomKeyRef.current === session.roomKey) {
-          applyStreamDone({ clearSending: true });
-          if (hadDiscardedStreamingDraft) {
-            void syncLatestRoomStateSilent(session.roomKey);
+
+        if (session.sendRawContent) {
+          const currentComposerText = composerHandleRef.current?.getText() ?? '';
+          if (!currentComposerText) {
+            composerHandleRef.current?.setText(session.sendRawContent);
+            if (session.sendAttemptId) {
+              clearPendingSendDraft(session.roomKey, session.sendAttemptId);
+            }
+            setRecoverableDraftState({ roomKey: session.roomKey, draft: null });
+          } else if (session.sendAttemptId) {
+            const failedSnap: PendingSendDraft = {
+              attemptId: session.sendAttemptId,
+              text: session.sendRawContent,
+              status: 'failed',
+              errorMessage: reason,
+              savedAt: Date.now(),
+            };
+            savePendingSendDraft(session.roomKey, failedSnap);
+            setRecoverableDraftState({ roomKey: session.roomKey, draft: failedSnap });
           }
         }
-      }
+        if (attachmentsToSend.length > 0) {
+          setPendingAttachmentsState((prev) => {
+            if (prev.roomKey !== session.roomKey) return prev;
+            if (prev.items.length === 0) {
+              return { roomKey: session.roomKey, items: attachmentsToSend };
+            }
+            const existingIds = new Set(prev.items.map((a) => a.id));
+            const toRestore = attachmentsToSend.filter((a) => !existingIds.has(a.id));
+            return { roomKey: session.roomKey, items: [...toRestore, ...prev.items] };
+          });
+        }
+        if (replyToSend) {
+          setReplyTarget((prev) => prev ?? replyToSend);
+        }
+      };
+
+      void (async () => {
+        try {
+          if (
+            isTvRoomRef.current &&
+            tvSessionRef.current?.is_open &&
+            targetRoomId &&
+            tvTimeReportRef.current
+          ) {
+            try {
+              const snap = tvTimeReportRef.current();
+              const currentSess = tvSessionRef.current;
+              const timeDiff = Math.abs(snap.currentTimeSec - (currentSess.current_time_sec ?? 0));
+              const playingChanged = snap.isPlaying !== Boolean(currentSess.is_playing);
+              const subtitleTrimmed = snap.subtitleExcerpt?.trim() || null;
+              const subtitleChanged =
+                Boolean(subtitleTrimmed) && subtitleTrimmed !== lastSentTvSubtitleRef.current;
+
+              if (timeDiff >= 0.5 || playingChanged || subtitleChanged) {
+                lastSentTvSubtitleRef.current = subtitleTrimmed;
+                const targetKey = activeTvTargetKeyRef.current;
+                const syncPromise = syncTvState({
+                  room_id: targetRoomId,
+                  world_id: tvTargetWorldIdRef.current ?? undefined,
+                  current_time_sec: snap.currentTimeSec,
+                  is_playing: snap.isPlaying,
+                  subtitle_excerpt: subtitleTrimmed,
+                  user_typing: true,
+                })
+                  .then((updated) => {
+                    if (activeTvTargetKeyRef.current === targetKey) {
+                      handleTvSessionChange(updated);
+                    }
+                  })
+                  .catch((err) => {
+                    console.warn('[ChatRoomPage] pre-send syncTvState failed:', err);
+                  });
+
+                let timerId: number | null = null;
+                await Promise.race([
+                  syncPromise,
+                  new Promise<void>((resolve) => {
+                    timerId = window.setTimeout(resolve, TV_PRE_SEND_SYNC_TIMEOUT_MS);
+                  }),
+                ]);
+                if (timerId !== null) {
+                  window.clearTimeout(timerId);
+                }
+              }
+
+              if (
+                snap.isPlaying &&
+                !session.detached &&
+                !session.userStopped &&
+                activeRoomKeyRef.current === session.roomKey
+              ) {
+                const flushPromise = tvTimeReportRef.current?.()?.flushLiveFrameIfStale?.();
+                if (flushPromise) {
+                  let flushTimerId: number | null = null;
+                  await Promise.race([
+                    flushPromise.catch(() => {}),
+                    new Promise<void>((resolve) => {
+                      flushTimerId = window.setTimeout(resolve, TV_PRE_SEND_FLUSH_FRAME_TIMEOUT_MS);
+                    }),
+                  ]);
+                  if (flushTimerId !== null) {
+                    window.clearTimeout(flushTimerId);
+                  }
+                }
+              }
+            } catch (err) {
+              console.warn('[ChatRoomPage] pre-send TV snapshot read failed:', err);
+            }
+            if (
+              session.detached ||
+              session.userStopped ||
+              activeRoomKeyRef.current !== session.roomKey
+            ) {
+              preserveUnsavedDraft(
+                session.userStopped
+                  ? '发送在发出前已中止，已为你保留草稿'
+                  : '切换房间时消息尚未发出，已为你保留草稿',
+                true,
+              );
+              return;
+            }
+          }
+
+          await api.sendChatStream(
+            {
+              channel: targetMode,
+              room_key: targetRoomKey,
+              room_id: targetMode === 'in_person' ? targetRoomId ?? null : null,
+              content: rawContent,
+              attachment_ids: attachmentsToSend.map((a) => a.id),
+              visible_char_ids: targetVisibleCharIds,
+              reply_to_message_id: replyToSend?.id ?? null,
+            },
+            handleSseEventFactory(optimisticId, session),
+            controller.signal,
+          );
+
+          if (!session.userSaved) {
+            const unconfirmedReason = '服务器未确认收到该消息，已为你保留草稿';
+            const detachedOrOther =
+              session.detached ||
+              session.userStopped ||
+              activeRoomKeyRef.current !== session.roomKey;
+            if (!detachedOrOther) {
+              setMessages((prev) => prev.filter((m) => !(m.id === optimisticId && m._pending)));
+              preserveUnsavedDraft(unconfirmedReason, false);
+              applyStreamError({ code: 'SEND_UNCONFIRMED', message: unconfirmedReason });
+            } else {
+              preserveUnsavedDraft(unconfirmedReason, true);
+            }
+          }
+        } catch (err) {
+          const code = err instanceof ApiError ? err.code : 'SEND_FAILED';
+          const message =
+            err instanceof ApiError
+              ? err.message
+              : err instanceof Error
+                ? err.message
+                : '发送消息失败';
+          const detachedOrOther =
+            session.detached ||
+            session.userStopped ||
+            activeRoomKeyRef.current !== session.roomKey;
+
+          if (detachedOrOther) {
+            if (!session.userSaved) {
+              const reason = session.userStopped
+                ? '发送在确认前已中止，如未发出可点击恢复草稿'
+                : message;
+              preserveUnsavedDraft(reason, true);
+              if (!session.userStopped) {
+                pushToast({
+                  type: 'error',
+                  code,
+                  message: session.sendRawContent
+                    ? activeRoomKeyRef.current === session.roomKey
+                      ? `消息发送失败，已为你保留草稿：${message}`
+                      : `消息发送失败，已为原对话保留草稿：${message}`
+                    : `消息发送失败：${message}`,
+                });
+              }
+            }
+            return;
+          }
+
+          // Remove unsaved optimistic user message if request failed before user_saved
+          setMessages((prev) => prev.filter((m) => !(m.id === optimisticId && m._pending)));
+          preserveUnsavedDraft(message, false);
+          applyStreamError({ code, message });
+        } finally {
+          releaseSendInFlight(session);
+          if (session.sendAttemptId) {
+            inFlightSendAttemptIds.delete(session.sendAttemptId);
+          }
+          if (activeSseSessionRef.current === session) {
+            activeSseSessionRef.current = null;
+            hasActiveSseRef.current = false;
+          }
+          if (!session.detached && activeRoomKeyRef.current === session.roomKey) {
+            applyStreamDone({ clearSending: true });
+            if (hadDiscardedStreamingDraft) {
+              void syncLatestRoomStateSilent(session.roomKey);
+            }
+          }
+        }
+      })();
+
+      return true;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
@@ -5986,6 +6483,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       applyStreamDone,
       syncLatestRoomStateSilent,
       handleTvSessionChange,
+      pushToast,
     ],
   );
 
@@ -6027,7 +6525,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     [appendAttachmentToMessage, clearGeneratingImage, pushImageGenErrorOnce],
   );
 
-  const handleRecall = useCallback(
+  const executeRecall = useCallback(
     async (msg: TimelineMessage) => {
       if (msg.id <= 0 || busyMsgId !== null) return;
       setBusyMsgId(msg.id);
@@ -6060,6 +6558,19 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     },
     [applyRecalledIdsToRoomState, busyMsgId, isGroup, mode, pushApiError, pushToast, roomKey, target],
   );
+
+  const handleRequestRecall = useCallback(
+    (msg: TimelineMessage) => {
+      if (msg.id <= 0 || busyMsgId !== null || sending) return;
+      setRecallConfirmTarget(msg);
+    },
+    [busyMsgId, sending],
+  );
+
+  const handleMentionSender = useCallback((name: string) => {
+    if (!name) return;
+    composerHandleRef.current?.appendMention(name);
+  }, []);
 
   const handleRegenerate = useCallback(
     async (msg: TimelineMessage) => {
@@ -6217,6 +6728,78 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       ? '天气待设定'
       : '天气同步中…';
 
+  const composerMentionCandidates = useMemo<ChatMentionCandidate[]>(() => {
+    if (mode === 'phone' && !isGroup) return EMPTY_MENTION_CANDIDATES;
+    const source = mode === 'in_person' ? presentChars : enabledChars;
+    if (source.length === 0) return EMPTY_MENTION_CANDIDATES;
+    return source.map((c) => ({
+      id: c.id,
+      name: c.name,
+      aliases: c.aliases,
+      avatar_url: c.avatar_url,
+      sleep_state: c.sleep_state,
+    }));
+  }, [mode, isGroup, presentChars, enabledChars]);
+
+  const bookmarkNowDate = useMemo(() => {
+    void clockTick;
+    return new Date();
+  }, [clockTick]);
+
+  const todaySpecialBadges = useMemo(() => {
+    if (!townDigest) return [];
+    const items: Array<{ key: string; label: string; title?: string }> = [];
+    const seen = new Set<string>();
+    for (const u of townDigest.upcoming_dates ?? []) {
+      if (u.is_today && u.title?.trim()) {
+        const clean = u.title.trim();
+        if (!seen.has(clean)) {
+          seen.add(clean);
+          items.push({
+            key: `anniv:${u.id || clean}`,
+            label: `今天 · ${clean}`,
+            title: u.note?.trim() ? `${clean}：${u.note.trim()}` : clean,
+          });
+        }
+      }
+    }
+    if (townDigest.festival?.trim()) {
+      const fest = townDigest.festival.trim();
+      if (!seen.has(fest)) {
+        seen.add(fest);
+        items.push({ key: `fest:${fest}`, label: fest, title: `今日节日 · ${fest}` });
+      }
+    }
+    if (townDigest.solar_term?.trim()) {
+      const term = townDigest.solar_term.trim();
+      if (!seen.has(term)) {
+        seen.add(term);
+        items.push({ key: `term:${term}`, label: term, title: `今日节气 · ${term}` });
+      }
+    }
+    return items.slice(0, 2);
+  }, [townDigest]);
+
+  const newMessagesBelowCount = useMemo(() => {
+    if (!showScrollBottomBtn || scrolledUpAnchorMaxId === null) return 0;
+    let count = 0;
+    for (const m of messages) {
+      if (m.id > scrolledUpAnchorMaxId && !m.recalled_at) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [showScrollBottomBtn, scrolledUpAnchorMaxId, messages]);
+
+  const hasActiveStreamingBelow = useMemo(
+    () => Boolean(sending || messages.some((m) => m._streaming)),
+    [sending, messages],
+  );
+
+  const showRoomAmbienceBackdrop = Boolean(
+    mode === 'in_person' && showRoomBg && showRoomBannerArt && roomBannerUrl,
+  );
+
   return (
     <div
       className={`chat-room-root flex flex-col flex-1 h-full w-full min-w-0 min-h-0 overflow-hidden bg-[#FAF7F2] relative ${
@@ -6312,6 +6895,24 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                 >
                   {titleText}
                 </h1>
+                {mode === 'in_person' && (
+                  <span
+                    data-testid="chat-header-ambience-pill"
+                    title={`${TOD_LABELS[effectiveTod]}${clockInfo.timeText ? ` · ${clockInfo.timeText}` : ''}${townWeather ? ` · ${townWeather}` : ''}`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FAF5EC] border border-[#E8DEC9] text-[10.5px] font-medium text-[#6B5D51] shrink min-w-0 max-w-[92px] sm:max-w-[180px]"
+                  >
+                    <TodIcon className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                    <span className="hidden sm:inline shrink-0">{TOD_LABELS[effectiveTod]}</span>
+                    {townWeather ? (
+                      <>
+                        <span className="hidden sm:inline text-[#C9BAA9] shrink-0" aria-hidden="true">·</span>
+                        <span className="truncate">{townWeather}</span>
+                      </>
+                    ) : (
+                      <span className="truncate sm:hidden">{TOD_LABELS[effectiveTod]}</span>
+                    )}
+                  </span>
+                )}
               </div>
 
               {mode === 'phone' && !isGroup && dmChar && (() => {
@@ -6544,6 +7145,52 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                     </span>
                   </button>
 
+                  {mode === 'in_person' && (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={showRoomBg}
+                      data-testid="chat-room-bg-toggle"
+                      onClick={() => setShowRoomBg((v) => !v)}
+                      className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${FOCUS_RING} ${
+                        showRoomBg
+                          ? 'bg-[#FDF4EE] hover:bg-[#FAE9DF]'
+                          : 'hover:bg-[#FAF5EC]'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <ImageIcon
+                          className={`w-4 h-4 shrink-0 mt-0.5 ${
+                            showRoomBg ? 'text-[#C86D4E]' : 'text-[#8C7F74]'
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[#2C2520]">房间氛围底纹</div>
+                          <div className="text-[11px] text-[#8C7F74] leading-snug">
+                            {showRoomBg
+                              ? '已开启 · 消息区顶部柔和水彩底纹'
+                              : '已关闭 · 纯净暖纸对话背景'}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        aria-hidden="true"
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          showRoomBg
+                            ? 'bg-[#C86D4E] border-[#B95F40]'
+                            : 'bg-[#EDE6DC] border-[#DDD2C4]'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-2xs transition-transform ${
+                            showRoomBg ? 'translate-x-[18px]' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  )}
+
                   <div role="separator" className="my-1 border-t border-[#EFE8DC]" />
 
                   {mode === 'phone' && !isGroup && dmChar && (
@@ -6728,16 +7375,49 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                   ref={searchInputRef}
                   id={searchInputId}
                   type="search"
+                  enterKeyHint="search"
                   data-testid="chat-search-input"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setSearchQuery(nextVal);
+                    if (!nextVal.trim() && (searchSubmitted || searchError)) {
+                      roomSearchSeqRef.current += 1;
+                      setSubmittedSearchQuery('');
+                      setSearchResults([]);
+                      setSearchError(null);
+                      setSearchSubmitted(false);
+                      setSearchingRoom(false);
+                    }
+                  }}
                   onKeyDown={handleSearchInputKeyDown}
+                  onCompositionStart={() => {
+                    searchComposingRef.current = true;
+                  }}
                   onCompositionEnd={(e) => {
+                    searchComposingRef.current = false;
                     searchLastCompEndRef.current = e.timeStamp;
                   }}
+                  onBlur={() => {
+                    searchComposingRef.current = false;
+                  }}
                   placeholder="搜索本房间聊天记录…"
-                  className={`w-full pl-8 pr-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E5DACB] text-base sm:text-xs text-[#2C2520] placeholder:text-[#A3978C] ${FOCUS_RING}`}
+                  className={`w-full pl-8 ${
+                    searchQuery || searchSubmitted ? 'pr-8' : 'pr-3'
+                  } py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E5DACB] text-base sm:text-xs text-[#2C2520] placeholder:text-[#A3978C] [&::-webkit-search-cancel-button]:appearance-none ${FOCUS_RING}`}
                 />
+                {(searchQuery || searchSubmitted) && (
+                  <button
+                    type="button"
+                    data-testid="chat-search-clear-btn"
+                    onClick={handleClearRoomSearch}
+                    aria-label="清空搜索词"
+                    title="清空搜索词"
+                    className={`absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 inline-flex items-center justify-center rounded-full text-[#9C8F84] hover:text-[#2C2520] hover:bg-[#ECE3D6] transition-colors cursor-pointer ${FOCUS_RING}`}
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                )}
               </div>
               <button
                 type="submit"
@@ -6748,29 +7428,32 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               </button>
               <button
                 type="button"
+                data-testid="chat-search-close-btn"
                 onClick={() => setSearchOpen(false)}
                 aria-label="关闭搜索栏"
-                className={`p-1.5 rounded-xl text-[#8C7F74] hover:text-[#2C2520] hover:bg-[#F5EFE6] shrink-0 cursor-pointer ${FOCUS_RING}`}
+                title="关闭搜索栏"
+                className={`px-2 py-1.5 inline-flex items-center gap-1 rounded-xl border border-[#E8E0D5] bg-[#FFFDFA] text-[#6E6259] hover:text-[#2C2520] hover:bg-[#F5EFE6] text-xs font-medium shrink-0 transition-colors cursor-pointer ${FOCUS_RING}`}
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">关闭</span>
               </button>
             </form>
 
-            {(searchError || searchSubmitted) && (
+            {(searchError || (searchSubmitted && Boolean(submittedSearchQuery))) && (
               <div
                 data-testid="chat-search-results"
-                className="max-w-3xl mx-auto rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] max-h-48 overflow-y-auto divide-y divide-[#EFE8DC]"
+                className="max-w-3xl mx-auto rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] max-h-48 overflow-y-auto divide-y divide-[#EFE8DC] tide-thin-scrollbar"
               >
                 {searchError ? (
                   <p className="px-3 py-2 text-xs text-[#9E2F2A]">{searchError}</p>
                 ) : searchingRoom ? (
                   <div className="px-3 py-2.5 flex items-center gap-2 text-xs text-[#8C7F74]">
-                    <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" />
-                    <span>正在检索对话…</span>
+                    <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
+                    <span>正在检索包含「{submittedSearchQuery}」的对话…</span>
                   </div>
                 ) : searchResults.length === 0 ? (
                   <p className="px-3 py-2.5 text-xs text-[#8C7F74]">
-                    未找到包含「{searchQuery.trim()}」的消息
+                    未找到包含「{submittedSearchQuery}」的消息
                   </p>
                 ) : (
                   searchResults.map((item) => {
@@ -6780,6 +7463,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                         : item.sender_name ||
                           charMap.get(item.sender_id)?.name ||
                           item.sender_id;
+                    const snippet = buildHighlightedSnippetParts(
+                      item.content,
+                      submittedSearchQuery,
+                      { beforeChars: 28, afterChars: 68 },
+                    );
                     return (
                       <button
                         key={item.id}
@@ -6805,8 +7493,16 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                               : ''}
                           </span>
                         </div>
-                        <p className="text-xs text-[#433A33] line-clamp-2 mt-0.5">
-                          {item.content}
+                        <p className="text-xs text-[#433A33] leading-relaxed break-words line-clamp-2 mt-0.5">
+                          {snippet.prefix}
+                          {snippet.before}
+                          {snippet.match && (
+                            <mark className="bg-[#FCE3D6] text-[#8E3C21] rounded px-0.5 font-semibold">
+                              {snippet.match}
+                            </mark>
+                          )}
+                          {snippet.after}
+                          {snippet.suffix}
                         </p>
                       </button>
                     );
@@ -7096,12 +7792,31 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         </div>
       )}
 
-      {/* Message List + Floating Scroll-to-Bottom Button */}
-      <div className="relative flex-1 min-h-0 flex flex-col">
+      {/* Message List + Watercolor Room Ambience Layer + Floating Scroll-to-Bottom Button */}
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+        {showRoomAmbienceBackdrop && roomBannerUrl && (
+          <div
+            data-testid="chat-room-bg-ambience"
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 h-56 sm:h-64 z-0 overflow-hidden select-none"
+          >
+            <img
+              src={roomBannerUrl}
+              alt=""
+              decoding="async"
+              onError={() =>
+                setFailedBannerUrls((prev) => ({ ...prev, [roomBannerUrl]: true }))
+              }
+              className="w-full h-full object-cover object-center opacity-[0.11] scale-[1.02]"
+            />
+            <div className={`absolute inset-0 ${TOD_AMBIENCE_TINT_CLS[effectiveTod]}`} />
+            <div className="absolute inset-0 bg-gradient-to-b from-transparent via-[#FAF7F2]/55 to-[#FAF7F2]" />
+          </div>
+        )}
         <div
           ref={messageListRef}
           onScroll={handleMessageListScroll}
-          className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-3 sm:px-6 py-4 space-y-4"
+          className="relative z-10 flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-3 sm:px-6 py-4 space-y-4"
         >
           <div ref={messageListContentRef} className="max-w-3xl mx-auto w-full space-y-4">
             {!loadingTimeline && messages.length > 0 && hasMoreHistory && (
@@ -7183,6 +7898,17 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                           <CloudSun className="w-3 h-3 text-[#5E836D] shrink-0" />
                           <span className="truncate">{bannerWeatherLabel}</span>
                         </span>
+                        {todaySpecialBadges.map((badge) => (
+                          <span
+                            key={badge.key}
+                            data-testid="room-scene-today-special-badge"
+                            title={badge.title}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FFF7E2]/92 backdrop-blur-xs border border-[#E9CF8E]/90 text-[11px] font-semibold text-[#8C5B16] shadow-xs max-w-[175px]"
+                          >
+                            <Sparkles className="w-3 h-3 text-[#C78D30] shrink-0" aria-hidden="true" />
+                            <span className="truncate">{badge.label}</span>
+                          </span>
+                        ))}
                       </div>
                     </div>
 
@@ -7481,15 +8207,60 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                 thoughtKey in expandedThoughts
                   ? expandedThoughts[thoughtKey]
                   : defaultExpandThought;
+              const prevDateKey =
+                idx > 0 ? getLocalDateKey(messages[idx - 1]?.created_at, tz) : null;
+              const currDateKey = getLocalDateKey(msg.created_at, tz);
+              const showDateBookmark = Boolean(currDateKey && (idx === 0 || currDateKey !== prevDateKey));
+              const dateBookmarkLabel =
+                showDateBookmark && currDateKey
+                  ? formatStorybookDateBookmark(currDateKey, bookmarkNowDate, tz)
+                  : null;
               const historyGapLabel =
                 idx > 0
                   ? computeHistoryGapBetween(messages[idx - 1]?.created_at, msg.created_at)
                   : null;
+              const showStandaloneHistoryDivider = Boolean(historyGapLabel && !showDateBookmark);
               const msgBadges = badgesByMsgId.get(msg.id) ?? [];
+              const bubbleTypingLabel =
+                !isUser && msg._streaming && recentlyWokenCharIds[msg.sender_id]
+                  ? '揉揉眼睛醒来中…'
+                  : undefined;
 
               return (
                 <Fragment key={msg.id}>
-                  {historyGapLabel && (
+                  {showDateBookmark && dateBookmarkLabel && (
+                    <div
+                      data-testid="chat-date-bookmark"
+                      data-date-key={currDateKey ?? undefined}
+                      role="separator"
+                      aria-label={
+                        historyGapLabel
+                          ? `${dateBookmarkLabel}，距上次对话已过 ${historyGapLabel}`
+                          : dateBookmarkLabel
+                      }
+                      className="flex items-center gap-3 py-1.5 select-none"
+                    >
+                      <span
+                        className="h-px flex-1 bg-gradient-to-r from-transparent via-[#E2D5C3] to-[#D9C7B0]"
+                        aria-hidden="true"
+                      />
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFFDFA] border border-[#E5D7C4] text-[11px] font-medium text-[#756456] shadow-[0_1px_4px_rgba(44,37,32,0.04)] whitespace-nowrap">
+                        <CalendarDays className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                        <span>{dateBookmarkLabel}</span>
+                        {historyGapLabel && (
+                          <span className="text-[10.5px] font-normal text-[#9A897A]">
+                            · 距上次 {historyGapLabel}
+                          </span>
+                        )}
+                      </span>
+                      <span
+                        className="h-px flex-1 bg-gradient-to-l from-transparent via-[#E2D5C3] to-[#D9C7B0]"
+                        aria-hidden="true"
+                      />
+                    </div>
+                  )}
+
+                  {showStandaloneHistoryDivider && historyGapLabel && (
                     <div
                       data-testid="chat-history-divider"
                       role="separator"
@@ -7514,6 +8285,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                   <ChatMessageBubble
                     msg={msg}
                     senderName={senderName}
+                    senderAvatarChar={senderChar ?? null}
+                    onMentionSender={
+                      !isUser && senderChar && !blockedSameRoom ? handleMentionSender : undefined
+                    }
+                    typingLabel={bubbleTypingLabel}
                     isThoughtOpen={isThoughtOpen}
                     onToggleThought={handleToggleThought}
                     generatingMode={generatingImageByMsgId[msg.id]}
@@ -7532,7 +8308,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                     onReply={handleStartReply}
                     onInspectPrompt={handleInspectPrompt}
                     onRegenerate={handleRegenerate}
-                    onRecall={handleRecall}
+                    onRecall={handleRequestRecall}
                     onJumpToMessage={handleJumpToMessage}
                     curatedBadgesNode={
                       msgBadges.length > 0
@@ -7574,9 +8350,36 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           )}
 
           {airStatus && (
-            <div className="flex items-center gap-2 text-xs text-[#8C7F74] pl-1">
-              <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" />
-              <span>{airStatus}</span>
+            <div
+              data-testid="chat-air-typing-status"
+              role="status"
+              aria-live="polite"
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#FFFDFA]/92 border border-[#EAE0D3] text-xs text-[#7D6E62] shadow-[0_1px_4px_rgba(44,37,32,0.04)]"
+            >
+              {airStatus.charIds.length > 0 && (
+                <span className="inline-flex items-center -space-x-1.5 shrink-0">
+                  {airStatus.charIds.slice(0, 3).map((cid) => {
+                    const ch = charMap.get(cid);
+                    return (
+                      <StorybookAvatar
+                        key={cid}
+                        char={
+                          ch ?? {
+                            id: cid,
+                            name: cid,
+                            avatar_url: null,
+                            sleep_state: 'awake',
+                          }
+                        }
+                        size={20}
+                        showMoodDot={false}
+                      />
+                    );
+                  })}
+                </span>
+              )}
+              <BreathingTypingDots />
+              <span className="truncate">{airStatus.label}</span>
             </div>
           )}
 
@@ -7794,19 +8597,79 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           <button
             type="button"
             data-testid="chat-scroll-bottom-btn"
+            data-unread-count={newMessagesBelowCount}
+            aria-label={
+              newMessagesBelowCount > 0
+                ? `回到最新消息（有 ${newMessagesBelowCount} 条新消息）`
+                : hasActiveStreamingBelow
+                  ? '回到最新消息（正在回复中）'
+                  : '回到最新消息'
+            }
             onClick={handleScrollToBottomClick}
-            className={`absolute right-4 sm:right-6 bottom-3 z-20 inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#FFFDFA]/95 hover:bg-[#FCEEE8] border border-[#E6D6C7] text-xs font-semibold text-[#B35B3D] shadow-[0_6px_18px_rgba(44,37,32,0.14)] backdrop-blur-xs transition-colors cursor-pointer ${FOCUS_RING}`}
+            className={`absolute right-4 sm:right-6 bottom-3 z-20 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold shadow-[0_6px_18px_rgba(44,37,32,0.14)] backdrop-blur-xs transition-colors cursor-pointer ${FOCUS_RING} ${
+              newMessagesBelowCount > 0
+                ? 'bg-[#C86D4E] hover:bg-[#B35B3D] border-[#B35B3D] text-white'
+                : 'bg-[#FFFDFA]/95 hover:bg-[#FCEEE8] border-[#E6D6C7] text-[#B35B3D]'
+            }`}
           >
-            <ArrowDown className="w-3.5 h-3.5" />
-            <span>回到最新</span>
+            <ArrowDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="tabular-nums">
+              {newMessagesBelowCount > 0
+                ? `${newMessagesBelowCount} 条新消息`
+                : hasActiveStreamingBelow
+                  ? '正在回复…'
+                  : '回到最新'}
+            </span>
           </button>
         )}
       </div>
 
-      {/* Inline Upload / Stream Error Alert */}
-      {(uploadError || streamError) && (
+      {/* Inline Upload / Stream Error & Recoverable Unsent Draft Alert */}
+      {(uploadError || streamError || recoverableDraft) && (
         <div className="shrink-0 px-3 sm:px-6 pb-2">
           <div className="max-w-3xl mx-auto space-y-2">
+            {recoverableDraft && (
+              <div
+                data-testid="chat-recoverable-draft-banner"
+                role="status"
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-[#FDF6E9] border border-[#E8D2AA] text-xs text-[#6E4410]"
+              >
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <Undo2 className="w-4 h-4 shrink-0 mt-0.5 text-[#9F482D]" aria-hidden="true" />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-semibold">
+                      {recoverableDraft.status === 'failed'
+                        ? '上一条消息未能发出，已为你保留草稿'
+                        : '检测到上次离开前有一条未确认发出的草稿'}
+                      {recoverableDraft.errorMessage ? `（${recoverableDraft.errorMessage}）` : ''}
+                    </div>
+                    <p className="text-[11px] text-[#7D5A2A] line-clamp-2 whitespace-pre-wrap break-words">
+                      {recoverableDraft.text}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                  <button
+                    type="button"
+                    data-testid="chat-recover-draft-btn"
+                    onClick={handleRestoreRecoveredDraft}
+                    title="若输入框已有新内容，将自动换行合并而不覆盖"
+                    className={`px-2.5 py-1 rounded-xl bg-[#9F482D] hover:bg-[#883B23] text-white text-[11px] font-semibold cursor-pointer transition-colors ${FOCUS_RING}`}
+                  >
+                    恢复/合并到输入框
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="chat-dismiss-recovered-draft-btn"
+                    onClick={handleDismissRecoveredDraft}
+                    className={`px-2 py-1 rounded-xl bg-white/80 hover:bg-white border border-[#E2C99A] text-[#6E4410] text-[11px] font-medium cursor-pointer transition-colors ${FOCUS_RING}`}
+                  >
+                    丢弃
+                  </button>
+                </div>
+              </div>
+            )}
+
             {uploadError && (
               <div
                 data-testid="chat-upload-error"
@@ -7864,10 +8727,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         <div className="max-w-3xl mx-auto w-full">
           <ChatComposer
             key={roomKey}
+            roomKey={roomKey}
             mode={mode}
             isGroup={isGroup}
             dmCharName={dmChar?.name}
             dmCharRoomName={dmChar?.room_name}
+            mentionCandidates={composerMentionCandidates}
             blockedSameRoom={blockedSameRoom}
             guardTargetRoomId={guardTargetRoomId}
             onGotoGuardRoom={handleGotoGuardRoom}
@@ -7923,6 +8788,28 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           lockBtn: 'chat-outfit-lock-btn',
           wearItemPrefix: 'chat-outfit-wear-',
           openWardrobeLink: 'chat-outfit-open-wardrobe',
+        }}
+      />
+
+      {/* Shared Native <dialog> Recall Confirmation */}
+      <ConfirmDialog
+        open={recallConfirmTarget !== null}
+        title="撤回这条消息？"
+        description="撤回这条消息将连带撤回本轮问答，操作无法恢复。"
+        confirmLabel="确认撤回"
+        cancelLabel="取消"
+        danger
+        busy={busyMsgId !== null}
+        testId="chat-recall-confirm-dialog"
+        cancelTestId="chat-recall-confirm-cancel"
+        confirmTestId="chat-recall-confirm-ok"
+        onCancel={() => setRecallConfirmTarget(null)}
+        onConfirm={() => {
+          const targetMsg = recallConfirmTarget;
+          setRecallConfirmTarget(null);
+          if (targetMsg) {
+            void executeRecall(targetMsg);
+          }
         }}
       />
 

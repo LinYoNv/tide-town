@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  BookHeart,
   Calendar,
   DoorOpen,
   Download,
@@ -10,6 +11,7 @@ import {
   MapPin,
   MessageCircle,
   MoreHorizontal,
+  Package,
   Trash2,
 } from 'lucide-react';
 import { StorybookAvatar } from '../StorybookAvatar';
@@ -27,11 +29,14 @@ export interface CharacterHeroCardProps {
   onOpenRefDrawer: () => void;
   onEdit: () => void;
   onExport: () => void | Promise<void>;
+  onExportPack?: () => void | Promise<void>;
   onDelete: () => void | Promise<void>;
   onOpenSchedule?: () => void;
+  onOpenBondBook?: () => void;
   activeSection?: 'wardrobe' | 'persona' | 'schedule';
   onPreviewImage?: (payload: CharacterHeroPreviewPayload) => void;
   exporting?: boolean;
+  exportingPack?: boolean;
   deleting?: boolean;
 }
 
@@ -49,16 +54,20 @@ export function CharacterHeroCard({
   onOpenRefDrawer,
   onEdit,
   onExport,
+  onExportPack,
   onDelete,
   onOpenSchedule,
+  onOpenBondBook,
   activeSection,
   onPreviewImage,
   exporting = false,
+  exportingPack = false,
   deleting = false,
 }: CharacterHeroCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [focusFirstMenuItem, setFocusFirstMenuItem] = useState(false);
+  const [moodOpen, setMoodOpen] = useState(false);
 
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -66,6 +75,7 @@ export function CharacterHeroCard({
 
   const moreBtnId = useId();
   const moreMenuId = useId();
+  const moodBubbleId = useId();
 
   useEffect(() => {
     setImgFailed(false);
@@ -74,6 +84,7 @@ export function CharacterHeroCard({
   useEffect(() => {
     setMoreMenuOpen(false);
     setFocusFirstMenuItem(false);
+    setMoodOpen(false);
   }, [character.id]);
 
   // Focus first enabled item when opened via keyboard
@@ -278,17 +289,22 @@ export function CharacterHeroCard({
               )}
 
               {moodWhisper && (
-                <span
+                <button
+                  type="button"
+                  data-testid="character-mood-toggle-btn"
+                  aria-expanded={moodOpen}
+                  aria-controls={moodOpen ? moodBubbleId : undefined}
+                  aria-label={`展开「${character.name}」的此刻心情：${moodWhisper}`}
                   title={moodWhisper}
-                  className="inline-flex items-center gap-1 rounded-full sm:px-2 sm:py-0.5 sm:bg-[#FFF4EC] sm:border sm:border-[#F3D8CC] text-[10px] font-medium text-[#A45035] max-w-[160px] shrink-0"
+                  onClick={() => setMoodOpen((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 bg-[#FFF4EC] hover:bg-[#FCE8DC] border border-[#F3D8CC] text-[10.5px] font-medium text-[#A45035] max-w-[120px] sm:max-w-[180px] min-w-0 shrink-0 cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
                 >
                   <span
                     aria-hidden="true"
-                    className="w-2.5 h-2.5 sm:w-2 sm:h-2 rounded-full bg-[#E08A5E] ring-2 ring-[#FCEEE8] sm:ring-0 shrink-0"
+                    className="w-2 h-2 rounded-full bg-[#E08A5E] shrink-0"
                   />
-                  <span className="hidden sm:inline truncate">{moodWhisper}</span>
-                  <span className="visually-hidden">心情：{moodWhisper}</span>
-                </span>
+                  <span className="truncate">{moodWhisper}</span>
+                </button>
               )}
 
               {!character.enabled && (
@@ -347,6 +363,31 @@ export function CharacterHeroCard({
                     onKeyDown={handleMenuKeyDown}
                     className="absolute right-0 top-full mt-1.5 z-30 min-w-[152px] rounded-2xl bg-[#FFFDFA] border border-[#E6DACB] shadow-[0_10px_28px_rgba(44,37,32,0.14)] p-1.5"
                   >
+                    {onExportPack && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="character-export-pack-btn"
+                        disabled={exportingPack}
+                        aria-busy={exportingPack || undefined}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void onExportPack();
+                        }}
+                        className={`w-full flex items-center gap-2 min-h-9 px-2.5 py-1.5 rounded-xl text-xs font-medium text-[#3E352E] hover:bg-[#FAF5EC] disabled:opacity-50 text-left whitespace-nowrap cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+                      >
+                        {exportingPack ? (
+                          <Loader2
+                            className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E] shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Package className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                        )}
+                        <span>{exportingPack ? '打包中…' : '导出完整角色包 (.zip)'}</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       role="menuitem"
@@ -367,7 +408,7 @@ export function CharacterHeroCard({
                       ) : (
                         <Download className="w-3.5 h-3.5 text-[#5E836D] shrink-0" aria-hidden="true" />
                       )}
-                      <span>{exporting ? '导出中…' : '导出角色卡'}</span>
+                      <span>{exporting ? '导出中…' : '导出 JSON 角色卡'}</span>
                     </button>
 
                     <hr aria-hidden="true" className="my-1 border-[#EFE8DC]" />
@@ -399,6 +440,21 @@ export function CharacterHeroCard({
               </div>
             </div>
           </div>
+
+          {/* Expanded Full Mood Whisper Bubble (Mobile & Desktop friendly) */}
+          {moodWhisper && moodOpen && (
+            <div
+              id={moodBubbleId}
+              data-testid="character-mood-bubble"
+              className="rounded-2xl bg-[#FFF6EF] border border-[#F2D5C5] px-3 py-2 text-xs text-[#6B3B28] leading-relaxed break-words flex items-start gap-2"
+            >
+              <span
+                aria-hidden="true"
+                className="w-2 h-2 rounded-full bg-[#E08A5E] mt-1.5 shrink-0"
+              />
+              <span className="min-w-0 flex-1">{moodWhisper}</span>
+            </div>
+          )}
 
           {/* Short Bio (max 2 lines) */}
           {shortBio && (
@@ -486,6 +542,17 @@ export function CharacterHeroCard({
               <Calendar className={scheduleIconCls} aria-hidden="true" />
               <span>看日程</span>
             </Link>
+          )}
+          {onOpenBondBook && (
+            <button
+              type="button"
+              data-testid="character-bond-book-btn"
+              onClick={onOpenBondBook}
+              className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-9 px-3 sm:px-3.5 py-1.5 rounded-full bg-[#FEF6EB] hover:bg-[#FBEAD3] border border-[#EBD2AD] text-xs font-semibold text-[#8E571B] whitespace-nowrap cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+            >
+              <BookHeart className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
+              <span>温度册</span>
+            </button>
           )}
         </div>
       </div>

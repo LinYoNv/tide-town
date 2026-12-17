@@ -20,6 +20,7 @@ DEFAULT_PERSONA_JUDGE_TIMEOUT_SECONDS = 25.0
 MIN_PERSONA_JUDGE_TIMEOUT_SECONDS = 0.05
 MAX_PERSONA_JUDGE_TIMEOUT_SECONDS = 120.0
 CONSECUTIVE_FAILURE_ALERT_THRESHOLD = 3
+DEFAULT_PERSONA_EXCERPT_MAX_CHARS = 900
 
 
 def _clamp_timeout_seconds(value: Any, fallback: float) -> float:
@@ -470,7 +471,7 @@ class PersonaJudge:
                 source="fail_closed_error",
             )
 
-        persona_snippet = (persona_excerpt or "")[:400]
+        persona_snippet = (persona_excerpt or "")[:DEFAULT_PERSONA_EXCERPT_MAX_CHARS]
         bio_snippet = (short_bio or "")[:160]
         ctx_snippet = (context_summary or "")[:450]
         local_time_snippet = " ".join(str(local_time_text or "").split()).strip()[:40]

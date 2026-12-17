@@ -6,10 +6,10 @@
   --t-ink: #24302b;
   --t-ink-soft: #53635c;
   --t-line: rgba(36, 48, 43, 0.12);
-  --t-accent: #c85a3a;
-  --t-accent-hover: #ad492c;
-  --t-accent-soft: rgba(200, 90, 58, 0.12);
-  --t-accent-btn-bg: #c85a3a;
+  --t-accent: #9f482d;
+  --t-accent-hover: #883b23;
+  --t-accent-soft: rgba(159, 72, 45, 0.12);
+  --t-accent-btn-bg: #9f482d;
   --t-accent-btn-ink: #ffffff;
   --t-me-badge: #2c6e63;
   --t-me-soft: rgba(44, 110, 99, 0.13);
@@ -76,7 +76,8 @@
   --t-ink: #332420;
   --t-ink-soft: #6e534a;
   --t-line: rgba(51, 36, 32, 0.12);
-  --t-accent: #bd4f32;
+  --t-accent: #9f482d;
+  --t-accent-btn-bg: #9f482d;
   --map-sky: #f6c9a8;
   --map-meadow: #d9c8aa;
   --map-hill: #c9b093;
@@ -216,6 +217,215 @@
   will-change: opacity;
 }
 
+.town-bg-layer--night {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.town-bg-layer--night.is-active {
+  opacity: 1;
+}
+
+/* Subtle ambient weather & time-of-day micro-layer (default static; opt-in motion only) */
+.town-ambient-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 2;
+  container-type: size;
+}
+
+.town-rain-drop {
+  position: absolute;
+  top: var(--amb-top, 18%);
+  width: 1.25px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, transparent, rgba(224, 240, 252, 0.56), transparent);
+  transform: rotate(13deg);
+  opacity: 0.24;
+}
+
+.town-snow-flake {
+  position: absolute;
+  top: var(--amb-top, 22%);
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.86) 0%, rgba(235, 246, 255, 0.28) 70%, transparent 100%);
+  opacity: 0.36;
+}
+
+.town-firefly {
+  position: absolute;
+  border-radius: 999px;
+  background: radial-gradient(circle, #fff3bf 0%, rgba(255, 214, 112, 0.56) 48%, transparent 100%);
+  opacity: 0.46;
+}
+
+.town-petal {
+  position: absolute;
+  top: var(--amb-top, 20%);
+  width: 8px;
+  height: 5px;
+  border-radius: 80% 0 80% 0;
+  background: linear-gradient(135deg, rgba(252, 214, 224, 0.82), rgba(240, 174, 192, 0.56));
+  opacity: 0.36;
+  transform: rotate(22deg);
+}
+
+@keyframes townRainFall {
+  0% {
+    opacity: 0;
+    transform: translate3d(4cqw, -22cqh, 0) rotate(13deg);
+  }
+  12% {
+    opacity: 0.52;
+  }
+  84% {
+    opacity: 0.42;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-10cqw, 108cqh, 0) rotate(13deg);
+  }
+}
+
+@keyframes townSnowDrift {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -16cqh, 0);
+  }
+  15% {
+    opacity: 0.68;
+  }
+  50% {
+    transform: translate3d(3.5cqw, 46cqh, 0);
+  }
+  85% {
+    opacity: 0.54;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-2.5cqw, 108cqh, 0);
+  }
+}
+
+@keyframes townFireflyGlow {
+  0%, 100% {
+    opacity: 0.2;
+    transform: translate3d(0, 0, 0) scale(0.88);
+  }
+  45% {
+    opacity: 0.86;
+    transform: translate3d(6px, -7px, 0) scale(1.16);
+  }
+  75% {
+    opacity: 0.42;
+    transform: translate3d(-4px, -3px, 0) scale(0.96);
+  }
+}
+
+@keyframes townPetalFloat {
+  0% {
+    opacity: 0;
+    transform: translate3d(-2cqw, -14cqh, 0) rotate(18deg);
+  }
+  14% {
+    opacity: 0.68;
+  }
+  50% {
+    transform: translate3d(5cqw, 46cqh, 0) rotate(135deg);
+  }
+  86% {
+    opacity: 0.56;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(10cqw, 106cqh, 0) rotate(255deg);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .town-rain-drop {
+    top: 0;
+    animation: townRainFall var(--amb-dur, 1.8s) linear var(--amb-delay, 0s) infinite;
+  }
+
+  .town-snow-flake {
+    top: 0;
+    animation: townSnowDrift var(--amb-dur, 8s) linear var(--amb-delay, 0s) infinite;
+  }
+
+  .town-firefly {
+    animation: townFireflyGlow var(--amb-dur, 5.6s) ease-in-out var(--amb-delay, 0s) infinite;
+  }
+
+  .town-petal {
+    top: 0;
+    animation: townPetalFloat var(--amb-dur, 11s) ease-in-out var(--amb-delay, 0s) infinite;
+  }
+}
+
+/* Warm golden ribbon badge for today's anniversary / festival / solar term */
+.town-ribbon-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.3;
+  background: linear-gradient(135deg, rgba(247, 224, 165, 0.58), rgba(235, 190, 108, 0.36));
+  border: 1px solid rgba(196, 142, 48, 0.46);
+  color: #6E4410;
+  box-shadow: 0 2px 10px rgba(208, 154, 58, 0.16);
+  max-width: 100%;
+}
+
+.town-style-a[data-tod="night"] .town-ribbon-badge,
+html:is(
+    [data-world-theme="cyber_neon"],
+    [data-world-theme="starry_academy"],
+    [data-world-theme="gothic_crimson"]
+  )
+  .town-ribbon-badge {
+  background: linear-gradient(135deg, rgba(232, 182, 92, 0.24), rgba(204, 144, 56, 0.16));
+  border-color: rgba(242, 200, 118, 0.48);
+  color: #FFE7AF;
+  box-shadow: 0 2px 12px rgba(232, 182, 92, 0.18);
+}
+
+/* Living-room fridge sticky note paper styling (multi-world & night adaptive) */
+.fridge-note-paper {
+  position: relative;
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--t-surface-solid) 0%, var(--t-paper) 100%);
+  border: 1px solid var(--t-line);
+  box-shadow: var(--t-shadow-sm);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.fridge-note-paper::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  left: 50%;
+  translate: -50% 0;
+  width: 24px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--t-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--t-accent) 28%, transparent);
+  pointer-events: none;
+}
+
+@media (min-width: 640px) {
+  .town-toolbar-actions.tide-hscroll-fade {
+    mask: none;
+    animation: none;
+  }
+}
+
 .town-art-atmosphere {
   position: absolute;
   inset: 0;
@@ -316,14 +526,26 @@
 .town-me-tag {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   padding: 2px 8px;
   border-radius: 999px;
   background: var(--t-me-soft);
+  border: 1px solid transparent;
   color: var(--t-me-badge);
   font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
+}
+
+.town-me-tag--portal {
+  padding: 3px 9px;
+  text-decoration: none;
+  transition: border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.town-me-tag--portal:hover {
+  border-color: color-mix(in srgb, var(--t-me-badge) 45%, transparent);
+  box-shadow: var(--t-shadow-sm);
 }
 
 .town-char-pill {

@@ -6,25 +6,33 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type SyntheticEvent,
 } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
+  AlertCircle,
   CalendarClock,
+  ChevronRight,
+  FileArchive,
   FileText,
   Loader2,
   MoreHorizontal,
+  Package,
   Plus,
   Shirt,
+  Sparkles,
   Upload,
   Users,
+  X,
 } from 'lucide-react';
 import {
   CharacterFormPanel,
   buildRoomMetaById,
   type CharacterFormFocusRequest,
 } from '../components/CharacterFormPanel';
+import { BondBookModal } from '../components/characters/BondBookModal';
 import {
   CharacterHeroCard,
   type CharacterHeroPreviewPayload,
@@ -41,7 +49,7 @@ import { StorybookAvatar } from '../components/StorybookAvatar';
 import { getLocalTodayStr } from '../components/schedule/scheduleHelpers';
 import { ApiError, api } from '../lib/api';
 import { imageGenApi, type ConfiguredImageGenBackends } from '../lib/imageGenApi';
-import type { Character, CharacterExportBundle, TownPlace } from '../lib/types';
+import type { Character, CharacterImportCardResponse, TownPlace } from '../lib/types';
 import { useAppStore } from '../stores/appStore';
 import { WardrobePage } from './WardrobePage';
 
@@ -57,7 +65,36 @@ const FOCUS_RING_CLS =
 const TAB_FOCUS_RING_CLS =
   'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]';
 const CHARACTER_REF_MAX_BYTES = 10 * 1024 * 1024;
-const CHARACTER_IMPORT_MAX_BYTES = 5 * 1024 * 1024;
+const CHARACTER_IMPORT_MAX_BYTES = 32 * 1024 * 1024;
+
+const IMPORT_FORMAT_LABELS: Record<string, string> = {
+  st_v3: 'SillyTavern v3',
+  st_v2: 'SillyTavern v2',
+  st_v1: 'SillyTavern v1',
+  tide_town_zip: '潮汐完整角色包',
+  tide_town_json: '潮汐角色卡 JSON',
+};
+
+function formatImportCardFormat(sourceFormat: string): string {
+  return IMPORT_FORMAT_LABELS[sourceFormat] ?? sourceFormat;
+}
+
+function formatFileSizeShort(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 function sanitizeDownloadFilename(rawName: string): string {
   const cleaned = rawName.replace(/[\\/:*?"<>|\u0000-\u001F]+/g, '_').trim();
@@ -321,6 +358,583 @@ function CreateCharacterDialog({
   );
 }
 
+interface ImportCharacterDialogProps {
+  open: boolean;
+  importing: boolean;
+  onClose: () => void;
+  onImportFile: (
+    file: File,
+    generateStarter: boolean,
+  ) => Promise<{ ok: boolean; error?: string }>;
+}
+
+/**
+ * Native modal <dialog className="tide-sheet-dialog"> for importing SillyTavern PNG v2/v3,
+ * Tide Town complete .zip packs, or JSON character cards (file drop/pick or JSON paste).
+ */
+function ImportCharacterDialog({
+  open,
+  importing,
+  onClose,
+  onImportFile,
+}: ImportCharacterDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const filePickerRef = useRef<HTMLInputElement | null>(null);
+  const errorAlertRef = useRef<HTMLDivElement | null>(null);
+  const closingByPropRef = useRef(false);
+  const importingRef = useRef(importing);
+  const onCloseRef = useRef(onClose);
+  importingRef.current = importing;
+  onCloseRef.current = onClose;
+
+  const titleId = useId();
+  const starterId = useId();
+  const pasteId = useId();
+
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [pastedJson, setPastedJson] = useState('');
+  const [generateStarter, setGenerateStarter] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setSelectedFile(null);
+      setPastedJson('');
+      setGenerateStarter(false);
+      setIsDragging(false);
+      setLocalError(null);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (localError) {
+      errorAlertRef.current?.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+    }
+  }, [localError]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open && !dialog.open) {
+      dialog.showModal();
+    } else if (!open && dialog.open) {
+      closingByPropRef.current = true;
+      dialog.close('');
+    }
+  }, [open]);
+
+  // Safari fallback for declarative <dialog closedby="any">
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (
+      !dialog ||
+      typeof HTMLDialogElement === 'undefined' ||
+      'closedBy' in HTMLDialogElement.prototype
+    ) {
+      return;
+    }
+    const isOutside = (e: PointerEvent) => {
+      const rect = dialog.getBoundingClientRect();
+      return (
+        e.clientX < rect.left ||
+        e.clientX > rect.right ||
+        e.clientY < rect.top ||
+        e.clientY > rect.bottom
+      );
+    };
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = dialog.open && !importingRef.current && isOutside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (dialog.open && !importingRef.current && pressedOutside && isOutside(e)) {
+        dialog.close('');
+      }
+      pressedOutside = false;
+    };
+    dialog.addEventListener('pointerdown', onPointerDown);
+    dialog.addEventListener('pointerup', onPointerUp);
+    return () => {
+      dialog.removeEventListener('pointerdown', onPointerDown);
+      dialog.removeEventListener('pointerup', onPointerUp);
+    };
+  }, []);
+
+  const handleCancel = (event: SyntheticEvent<HTMLDialogElement>) => {
+    if (importingRef.current) {
+      event.preventDefault();
+    }
+  };
+
+  const handleClose = () => {
+    const dialog = dialogRef.current;
+    if (dialog) dialog.returnValue = '';
+    if (closingByPropRef.current) {
+      closingByPropRef.current = false;
+      return;
+    }
+    onCloseRef.current();
+  };
+
+  const acceptCandidateFile = (file: File | null | undefined) => {
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.png') && !lower.endsWith('.json') && !lower.endsWith('.zip')) {
+      setLocalError('仅支持 .png（SillyTavern v2/v3 角色卡）、.zip（潮汐角色包）或 .json 文件');
+      return;
+    }
+    if (file.size > CHARACTER_IMPORT_MAX_BYTES) {
+      setLocalError('导入文件不能超过 32MB');
+      return;
+    }
+    setLocalError(null);
+    setSelectedFile(file);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setIsDragging(false);
+    if (importing) return;
+    const file = event.dataTransfer.files?.[0];
+    acceptCandidateFile(file);
+  };
+
+  const handleSubmit = async () => {
+    if (importing) return;
+    setLocalError(null);
+
+    let fileToUpload = selectedFile;
+    if (!fileToUpload) {
+      if (!pastedJson.trim()) {
+        setLocalError('请先拖入或选择 .png / .zip / .json 文件，或在下方粘贴 JSON 内容');
+        return;
+      }
+      try {
+        JSON.parse(pastedJson);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'JSON 语法无效';
+        setLocalError(`粘贴的 JSON 解析失败：${msg}`);
+        return;
+      }
+      fileToUpload = new File([pastedJson], 'pasted-character-card.json', {
+        type: 'application/json',
+      });
+    }
+
+    const result = await onImportFile(fileToUpload, generateStarter);
+    if (result.ok) {
+      dialogRef.current?.close('');
+    } else if (result.error) {
+      setLocalError(result.error);
+    }
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      data-testid={open ? 'character-import-dialog' : undefined}
+      aria-labelledby={titleId}
+      onCancel={handleCancel}
+      onClose={handleClose}
+      {...({ closedby: importing ? 'none' : 'any' } as Record<string, string>)}
+      className="tide-sheet-dialog"
+      style={{
+        backgroundColor: '#FFFDFA',
+        borderColor: '#E6D6C7',
+      }}
+    >
+      {open && (
+        <div className="flex flex-col max-h-[86dvh] bg-[#FFFDFA] text-[#2C2520] min-w-0">
+          <header className="px-4 sm:px-6 pt-4 pb-3.5 border-b border-[#EFE7DA] bg-[#FAF6EE] flex items-center justify-between gap-3 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[#FCEEE8] border border-[#F2D3C5] text-[#C86D4E] inline-flex items-center justify-center shrink-0">
+                <Upload className="w-4 h-4" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <h1 id={titleId} className="text-base font-bold text-[#2C2520] truncate">
+                  导入角色卡 / 完整角色包
+                </h1>
+                <p className="text-[11px] text-[#7D7066] truncate">
+                  兼容 SillyTavern PNG v2/v3、潮汐角色包 (.zip) 与 JSON
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={importing}
+              onClick={() => dialogRef.current?.close('')}
+              aria-label="关闭导入弹窗"
+              className={`inline-flex items-center justify-center min-w-8 min-h-8 p-1.5 rounded-xl bg-[#FFFDFA] hover:bg-[#FCEEE8] border border-[#E8E0D5] text-[#6E6259] hover:text-[#B35B3D] disabled:opacity-50 cursor-pointer ${FOCUS_RING_CLS}`}
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </header>
+
+          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-4 tide-thin-scrollbar min-w-0">
+            {/* Hidden Modal Picker */}
+            <input
+              ref={filePickerRef}
+              type="file"
+              accept=".png,.json,.zip,image/png,application/json,application/zip"
+              data-testid="character-import-modal-file-input"
+              onChange={(e) => {
+                acceptCandidateFile(e.target.files?.[0]);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+
+            {/* Drag-and-Drop Zone */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!importing) setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={handleDrop}
+              className={`rounded-2xl border-2 border-dashed p-5 text-center space-y-2.5 motion-safe:transition-colors ${
+                isDragging
+                  ? 'border-[#C86D4E] bg-[#FCEEE8]/70'
+                  : 'border-[#DFD2C0] bg-[#FAF7F2]'
+              }`}
+            >
+              <div className="w-10 h-10 rounded-2xl bg-[#FFFDFA] border border-[#EAE0D0] text-[#C86D4E] mx-auto flex items-center justify-center">
+                <FileArchive className="w-5 h-5" aria-hidden="true" />
+              </div>
+
+              {selectedFile ? (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-bold text-[#2C2520] break-all">{selectedFile.name}</p>
+                  <p className="text-[11px] text-[#7D7066] tabular-nums">
+                    {formatFileSizeShort(selectedFile.size)}
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={importing}
+                      onClick={() => filePickerRef.current?.click()}
+                      className={`px-3 py-1.5 rounded-xl bg-[#FFFDFA] hover:bg-[#F3ECE1] border border-[#E2D6C5] text-xs font-medium text-[#534A43] cursor-pointer ${FOCUS_RING_CLS}`}
+                    >
+                      更换文件
+                    </button>
+                    <button
+                      type="button"
+                      disabled={importing}
+                      onClick={() => {
+                        setSelectedFile(null);
+                        setLocalError(null);
+                      }}
+                      className={`px-3 py-1.5 rounded-xl bg-[#FFFDFA] hover:bg-[#FDF0EF] border border-[#E2D6C5] text-xs font-medium text-[#8C6D58] hover:text-[#A63530] cursor-pointer ${FOCUS_RING_CLS}`}
+                    >
+                      清除
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold text-[#3B322B]">
+                    拖拽角色卡文件到这里，或点击选择文件
+                  </p>
+                  <p className="text-[11px] text-[#8A7D72] leading-relaxed">
+                    支持 <strong className="text-[#5C4E43]">.png</strong>（SillyTavern v2/v3 角色卡，自动提取头像与设定）、
+                    <strong className="text-[#5C4E43]">.zip</strong>（潮汐带图完整角色包）、
+                    <strong className="text-[#5C4E43]">.json</strong>（角色卡 JSON），最大 32MB
+                  </p>
+                  <button
+                    type="button"
+                    disabled={importing}
+                    onClick={() => filePickerRef.current?.click()}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#FFFDFA] hover:bg-[#FCEEE8] border border-[#E2D6C5] hover:border-[#C86D4E] text-xs font-semibold text-[#534A43] hover:text-[#B35B3D] cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />
+                    选择 .png / .zip / .json 文件
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Starter Generation Option */}
+            <label
+              htmlFor={starterId}
+              className="flex items-start gap-2.5 rounded-2xl bg-[#FAF6EE] border border-[#EAE0D0] p-3 cursor-pointer"
+            >
+              <input
+                id={starterId}
+                type="checkbox"
+                checked={generateStarter}
+                disabled={importing}
+                onChange={(e) => setGenerateStarter(e.target.checked)}
+                className={`mt-0.5 w-4 h-4 rounded accent-[#C86D4E] cursor-pointer ${FOCUS_RING_CLS}`}
+              />
+              <span className="min-w-0 flex-1 space-y-0.5">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-[#2C2520]">
+                  <Sparkles className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                  <span>入镇后自动生成初始衣橱</span>
+                </span>
+                <span className="block text-[11px] text-[#7D7066] leading-relaxed">
+                  导入外部角色卡时，可调用已配置的对话模型为她补充更贴合角色风格的基础衣橱服饰（耗时约数秒）。
+                </span>
+              </span>
+            </label>
+
+            {/* Collapsible JSON Paste Compatibility Section */}
+            <details className="group rounded-2xl border border-[#EAE0D0] bg-[#FFFDFA]">
+              <summary
+                className={`list-none flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-semibold text-[#5C4E43] cursor-pointer select-none rounded-2xl ${FOCUS_RING_CLS}`}
+              >
+                <span>或者直接粘贴 JSON 角色卡文本</span>
+                <ChevronRight
+                  className="w-4 h-4 text-[#8A7D72] motion-safe:transition-transform group-open:rotate-90 shrink-0"
+                  aria-hidden="true"
+                />
+              </summary>
+              <div className="px-3.5 pb-3.5 pt-1 space-y-1.5 border-t border-[#F2ECE3]">
+                <label htmlFor={pasteId} className="block text-[11px] text-[#7D7066]">
+                  粘贴潮汐 JSON 或 SillyTavern JSON 文本（若上方已选择文件，优先使用所选文件）
+                </label>
+                <textarea
+                  id={pasteId}
+                  rows={5}
+                  value={pastedJson}
+                  disabled={importing}
+                  onChange={(e) => {
+                    setPastedJson(e.target.value);
+                    if (localError) setLocalError(null);
+                  }}
+                  placeholder='{"character": { "name": "..." }}'
+                  className={`w-full rounded-xl border border-[#E5DACB] bg-[#FAF7F2] px-3 py-2 text-xs font-mono text-[#2C2520] placeholder:text-[#A5988C] resize-y ${FOCUS_RING_CLS}`}
+                />
+              </div>
+            </details>
+
+            {localError && (
+              <div
+                ref={errorAlertRef}
+                role="alert"
+                data-testid="character-import-error"
+                className="flex items-start gap-2 rounded-xl bg-[#FDF0EF] border border-[#F0C8C5] px-3.5 py-2.5 text-xs font-medium text-[#9E342F] break-words leading-relaxed"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#C2413B]" aria-hidden="true" />
+                <span className="min-w-0 flex-1">{localError}</span>
+              </div>
+            )}
+          </div>
+
+          <footer className="px-4 sm:px-6 py-3.5 border-t border-[#EFE7DA] bg-[#FAF6EE] flex flex-wrap items-center justify-end gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={importing}
+              onClick={() => dialogRef.current?.close('')}
+              className={`min-h-9 px-3.5 py-1.5 rounded-xl bg-[#FFFDFA] hover:bg-[#F3ECE1] border border-[#E2D6C5] text-xs font-semibold text-[#534A43] disabled:opacity-50 cursor-pointer ${FOCUS_RING_CLS}`}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              data-testid="character-import-submit-btn"
+              disabled={importing || (!selectedFile && !pastedJson.trim())}
+              aria-busy={importing || undefined}
+              onClick={() => void handleSubmit()}
+              className={`inline-flex items-center gap-1.5 min-h-9 px-4 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-semibold shadow-xs disabled:opacity-50 cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+            >
+              {importing ? (
+                <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+              ) : (
+                <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{importing ? '正在导入…' : '开始导入'}</span>
+            </button>
+          </footer>
+        </div>
+      )}
+    </dialog>
+  );
+}
+
+interface ExportPackDialogProps {
+  character: Character | null;
+  exporting: boolean;
+  onClose: () => void;
+  onConfirm: (character: Character, includeCoreCard: boolean) => Promise<void>;
+}
+
+/**
+ * Native modal <dialog className="tide-confirm-dialog"> for exporting a complete .zip character pack.
+ */
+function ExportPackDialog({
+  character,
+  exporting,
+  onClose,
+  onConfirm,
+}: ExportPackDialogProps) {
+  const open = Boolean(character);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const closingByPropRef = useRef(false);
+  const exportingRef = useRef(exporting);
+  const onCloseRef = useRef(onClose);
+  exportingRef.current = exporting;
+  onCloseRef.current = onClose;
+
+  const titleId = useId();
+  const checkboxId = useId();
+  const [includeCoreCard, setIncludeCoreCard] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setIncludeCoreCard(false);
+    }
+  }, [open, character?.id]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open && !dialog.open) {
+      dialog.showModal();
+    } else if (!open && dialog.open) {
+      closingByPropRef.current = true;
+      dialog.close('');
+    }
+  }, [open]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (
+      !dialog ||
+      typeof HTMLDialogElement === 'undefined' ||
+      'closedBy' in HTMLDialogElement.prototype
+    ) {
+      return;
+    }
+    const isOutside = (e: PointerEvent) => {
+      const rect = dialog.getBoundingClientRect();
+      return (
+        e.clientX < rect.left ||
+        e.clientX > rect.right ||
+        e.clientY < rect.top ||
+        e.clientY > rect.bottom
+      );
+    };
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = dialog.open && !exportingRef.current && isOutside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (dialog.open && !exportingRef.current && pressedOutside && isOutside(e)) {
+        dialog.close('');
+      }
+      pressedOutside = false;
+    };
+    dialog.addEventListener('pointerdown', onPointerDown);
+    dialog.addEventListener('pointerup', onPointerUp);
+    return () => {
+      dialog.removeEventListener('pointerdown', onPointerDown);
+      dialog.removeEventListener('pointerup', onPointerUp);
+    };
+  }, []);
+
+  const handleCancel = (event: SyntheticEvent<HTMLDialogElement>) => {
+    if (exportingRef.current) {
+      event.preventDefault();
+    }
+  };
+
+  const handleClose = () => {
+    const dialog = dialogRef.current;
+    if (dialog) dialog.returnValue = '';
+    if (closingByPropRef.current) {
+      closingByPropRef.current = false;
+      return;
+    }
+    onCloseRef.current();
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      data-testid={open ? 'character-export-pack-dialog' : undefined}
+      aria-labelledby={titleId}
+      onCancel={handleCancel}
+      onClose={handleClose}
+      {...({ closedby: exporting ? 'none' : 'any' } as Record<string, string>)}
+      className="tide-confirm-dialog"
+      style={{
+        backgroundColor: '#FFFDFA',
+        borderColor: '#E6D6C7',
+      }}
+    >
+      {character && (
+        <div className="p-5 sm:p-6 space-y-4 text-[#2C2520]">
+          <div className="flex items-start gap-3">
+            <span className="w-9 h-9 rounded-2xl bg-[#FCEEE8] border border-[#F2D3C5] text-[#C86D4E] inline-flex items-center justify-center shrink-0">
+              <Package className="w-4 h-4" aria-hidden="true" />
+            </span>
+            <div className="min-w-0 space-y-1">
+              <h1 id={titleId} className="text-base font-bold text-[#2C2520] break-words">
+                导出「{character.name}」完整角色包 (.zip)
+              </h1>
+              <p className="text-xs text-[#6E6259] leading-relaxed">
+                将自动打包人设档案、固定作息、头像与立绘参考图以及衣橱服饰清单与穿搭图片，方便在其他实例完整迁移导入。
+              </p>
+            </div>
+          </div>
+
+          <label
+            htmlFor={checkboxId}
+            className="flex items-start gap-2.5 rounded-2xl bg-[#FAF6EE] border border-[#EAE0D0] p-3 cursor-pointer"
+          >
+            <input
+              id={checkboxId}
+              type="checkbox"
+              checked={includeCoreCard}
+              disabled={exporting}
+              onChange={(e) => setIncludeCoreCard(e.target.checked)}
+              className={`mt-0.5 w-4 h-4 rounded accent-[#C86D4E] cursor-pointer ${FOCUS_RING_CLS}`}
+            />
+            <span className="min-w-0 flex-1 space-y-0.5">
+              <span className="block text-xs font-semibold text-[#2C2520]">
+                同时导出私人核心记忆卡
+              </span>
+              <span className="block text-[11px] text-[#7D7066] leading-relaxed">
+                默认不勾选，避免分享给他人时附带个人称呼与相处约定等私密记忆。
+              </span>
+            </span>
+          </label>
+
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={() => dialogRef.current?.close('')}
+              className={`min-h-9 px-3.5 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#F3ECE1] border border-[#E2D6C5] text-xs font-semibold text-[#534A43] disabled:opacity-50 cursor-pointer ${FOCUS_RING_CLS}`}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              data-testid="character-export-pack-confirm-btn"
+              disabled={exporting}
+              aria-busy={exporting || undefined}
+              onClick={async () => {
+                await onConfirm(character, includeCoreCard);
+                dialogRef.current?.close('');
+              }}
+              className={`inline-flex items-center gap-1.5 min-h-9 px-4 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-semibold shadow-xs disabled:opacity-50 cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+            >
+              {exporting ? (
+                <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+              ) : (
+                <Package className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{exporting ? '正在打包…' : '下载 .zip 角色包'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </dialog>
+  );
+}
+
 export function CharactersPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const characters = useAppStore((s) => s.characters);
@@ -364,7 +978,11 @@ export function CharactersPage() {
   const [settingAvatarCharId, setSettingAvatarCharId] = useState<string | null>(null);
   const [deletingRefCharId, setDeletingRefCharId] = useState<string | null>(null);
   const [importingChar, setImportingChar] = useState(false);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [exportingCharId, setExportingCharId] = useState<string | null>(null);
+  const [exportingPackCharId, setExportingPackCharId] = useState<string | null>(null);
+  const [exportPackTarget, setExportPackTarget] = useState<Character | null>(null);
+  const [bondBookOpen, setBondBookOpen] = useState(false);
 
   const personaPanelRef = useRef<HTMLDivElement | null>(null);
   const schedulePanelRef = useRef<HTMLDivElement | null>(null);
@@ -493,6 +1111,7 @@ export function CharactersPage() {
       setPersonaFocusRequest(null);
       setRefDrawerOpen(false);
       setRefDrawerFeedback(null);
+      setBondBookOpen(false);
       if (selectedCharId) {
         const activeTab =
           charTabListRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
@@ -744,60 +1363,48 @@ export function CharactersPage() {
     if (importingChar) return;
     setMobileRosterMenuOpen(false);
     requestLeaveDirtyEdit('导入角色卡', () => {
-      importFileInputRef.current?.click();
+      setImportDialogOpen(true);
     });
   };
 
-  const handleImportCharFile = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file || importingChar) return;
+  const formatImportSuccessMessage = (res: CharacterImportCardResponse): string => {
+    const formatLabel = formatImportCardFormat(res.source_format);
+    const parts: string[] = [`已按 ${formatLabel} 导入角色「${res.character.name}」`];
+    if (res.imported_wardrobe_count > 0) {
+      parts.push(`含 ${res.imported_wardrobe_count} 件衣橱服饰`);
+    }
+    if (res.imported_core_cards_count > 0) {
+      parts.push(`${res.imported_core_cards_count} 张核心卡`);
+    }
+    if (res.starter_generated) {
+      parts.push('并已生成初始衣橱');
+    }
+    return parts.join('，');
+  };
+
+  const executeImportCharacterCard = async (
+    file: File,
+    generateStarter: boolean,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (importingChar) return { ok: false };
     if (file.size > CHARACTER_IMPORT_MAX_BYTES) {
+      const msg = '角色卡导入文件不能超过 32MB';
       pushToast({
         type: 'error',
         code: 'FILE_TOO_LARGE',
-        message: '角色卡 JSON 文件不能超过 5MB',
+        message: msg,
       });
-      return;
+      return { ok: false, error: msg };
     }
     setImportingChar(true);
     try {
-      const rawText = await file.text();
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'JSON 语法无效';
-        pushToast({
-          type: 'error',
-          code: 'INVALID_JSON',
-          message: `角色卡 JSON 解析失败：${msg}`,
-        });
-        return;
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        pushToast({
-          type: 'error',
-          code: 'INVALID_JSON',
-          message: '角色卡文件格式无效：根节点必须为 JSON 对象',
-        });
-        return;
-      }
-      const rec = parsed as Record<string, unknown>;
-      if (!rec.character || typeof rec.character !== 'object' || Array.isArray(rec.character)) {
-        pushToast({
-          type: 'error',
-          code: 'INVALID_JSON',
-          message: '角色卡文件格式无效：缺少 character 对象',
-        });
-        return;
-      }
-      const res = await api.importCharacterBundle(parsed as CharacterExportBundle);
+      const res = await api.importCharacterCard(file, { generateStarter });
       setCreateDirty(false);
       setCreateSaving(false);
       setCreateFormOpen(false);
       setRefDrawerOpen(false);
       setRefDrawerFeedback(null);
+      setBondBookOpen(false);
       setIsEditingPersona(false);
       setEditDirty(false);
       setPersonaFocusRequest(null);
@@ -806,15 +1413,47 @@ export function CharactersPage() {
       syncUrlParams(res.character.id, 'wardrobe');
       pushToast({
         type: 'success',
-        message:
-          res.wardrobe_count > 0
-            ? `已导入角色「${res.character.name}」及 ${res.wardrobe_count} 件衣橱服饰`
-            : `已导入角色「${res.character.name}」`,
+        message: formatImportSuccessMessage(res),
       });
+      if (res.starter_error) {
+        pushToast({
+          type: 'info',
+          message: `角色已入镇，但自动生成初始衣橱未完成：${res.starter_error}`,
+        });
+      }
+      return { ok: true };
     } catch (err) {
+      const errMsg = formatApiErrorText(err, '导入角色卡失败');
       pushApiError(err, '导入角色卡失败');
+      return { ok: false, error: errMsg };
     } finally {
       setImportingChar(false);
+    }
+  };
+
+  const handleImportCharFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    await executeImportCharacterCard(file, false);
+  };
+
+  const handleExportCharacterPack = async (ch: Character, includeCoreCard: boolean) => {
+    if (exportingPackCharId === ch.id) return;
+    setExportingPackCharId(ch.id);
+    try {
+      const { blob, filename } = await api.downloadCharacterExportPack(ch.id, includeCoreCard);
+      triggerBlobDownload(blob, filename || `${sanitizeDownloadFilename(ch.name)}-pack.zip`);
+      pushToast({
+        type: 'success',
+        message: includeCoreCard
+          ? `已导出「${ch.name}」完整角色包（含私人核心卡）`
+          : `已导出「${ch.name}」完整角色包 (.zip)`,
+      });
+    } catch (err) {
+      pushApiError(err, '导出完整角色包失败');
+    } finally {
+      setExportingPackCharId((cur) => (cur === ch.id ? null : cur));
     }
   };
 
@@ -1057,11 +1696,11 @@ export function CharactersPage() {
     >
       <h1 className="visually-hidden">角色管理</h1>
 
-      {/* Shared Hidden JSON Import Input */}
+      {/* Shared Hidden Multi-Format Import Input (.png / .json / .zip) */}
       <input
         ref={importFileInputRef}
         type="file"
-        accept=".json,application/json"
+        accept=".png,.json,.zip,image/png,application/json,application/zip"
         data-testid="character-import-file-input"
         onChange={(e) => void handleImportCharFile(e)}
         className="hidden"
@@ -1321,11 +1960,14 @@ export function CharactersPage() {
                   onOpenRefDrawer={handleOpenRefDrawer}
                   onEdit={() => handleStartEditPersona()}
                   onExport={() => handleExportCharacter(selectedChar)}
+                  onExportPack={() => setExportPackTarget(selectedChar)}
                   onDelete={() => handleDeleteCharacter(selectedChar)}
                   onOpenSchedule={handleOpenScheduleFromHero}
+                  onOpenBondBook={() => setBondBookOpen(true)}
                   activeSection={section}
                   onPreviewImage={(payload) => setLightbox(payload)}
                   exporting={exportingCharId === selectedChar.id}
+                  exportingPack={exportingPackCharId === selectedChar.id}
                   deleting={deletingCharId === selectedChar.id}
                 />
 
@@ -1487,6 +2129,29 @@ export function CharactersPage() {
         confirmTestId="character-confirm-ok-btn"
         onConfirm={handleConfirmDialogConfirm}
         onCancel={handleConfirmDialogCancel}
+      />
+
+      {/* Bond Book Modal ("她眼中的我们" 羁绊温度册) */}
+      <BondBookModal
+        open={bondBookOpen && Boolean(selectedChar)}
+        character={selectedChar}
+        onClose={() => setBondBookOpen(false)}
+      />
+
+      {/* Import Character Card / Pack Dialog (SillyTavern PNG v2/v3, .zip, .json) */}
+      <ImportCharacterDialog
+        open={importDialogOpen}
+        importing={importingChar}
+        onClose={() => setImportDialogOpen(false)}
+        onImportFile={executeImportCharacterCard}
+      />
+
+      {/* Export Complete Character Pack (.zip) Dialog */}
+      <ExportPackDialog
+        character={exportPackTarget}
+        exporting={Boolean(exportPackTarget && exportingPackCharId === exportPackTarget.id)}
+        onClose={() => setExportPackTarget(null)}
+        onConfirm={handleExportCharacterPack}
       />
 
       {/* Full-Screen Reference / Portrait Preview Lightbox */}

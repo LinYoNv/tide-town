@@ -4,10 +4,13 @@ import asyncio
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
 import logging
 import math
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from app.config import AppError, Settings
 from app.db.crypto import generate_base64url_token, hash_password, hash_token, verify_password
@@ -17,9 +20,26 @@ logger = logging.getLogger(__name__)
 
 ADMIN_PASSWORD_CONFIG_KEY = "admin_password_hash"
 DEFAULT_DEV_PASSWORD = "rp-town-dev"
+MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 256
+SESSION_ID_PREFIX = "sess_"
 VALID_DEVICE_TYPES = frozenset({"web", "android_apk"})
 DEFAULT_LAST_SEEN_FLUSH_INTERVAL_SECONDS = 300.0
 _LAST_SEEN_CACHE_MAX_ENTRIES = 4096
+
+
+def derive_session_id(token_hash: str) -> str:
+    """Derive a non-reversible opaque public session ID from a stored token_hash."""
+    digest = hashlib.sha256(f"rp-town:session-id:v1:{token_hash}".encode("utf-8")).hexdigest()[:24]
+    return f"{SESSION_ID_PREFIX}{digest}"
+
+
+def _matches_session_ref(token_hash: str, session_ref: str | None) -> bool:
+    if not session_ref or not isinstance(session_ref, str):
+        return False
+    if session_ref.startswith(SESSION_ID_PREFIX):
+        return hmac.compare_digest(derive_session_id(token_hash), session_ref)
+    return hmac.compare_digest(token_hash, session_ref)
 
 
 def _format_utc(dt: datetime) -> str:
@@ -42,6 +62,10 @@ class AuthSessionInfo:
     device_name: str
     device_type: str
     expires_at: str
+
+    @property
+    def session_id(self) -> str:
+        return derive_session_id(self.token_hash)
 
 
 class SlidingWindowRateLimiter:
@@ -120,6 +144,7 @@ class AuthService:
         self._clock = clock
         self._utc_now = utc_now or (lambda: datetime.now(timezone.utc))
         self._init_lock = asyncio.Lock()
+        self._default_pw_cache: tuple[str, bool] | None = None
         self._last_seen_flush_interval = max(0.0, float(last_seen_flush_interval_seconds))
         self._last_seen_flushed: OrderedDict[str, float] = OrderedDict()
         self.rate_limiter = SlidingWindowRateLimiter(
@@ -136,6 +161,20 @@ class AuthService:
 
     def _forget_last_seen_flushed(self, token_hash: str) -> None:
         self._last_seen_flushed.pop(token_hash, None)
+
+    async def _read_password_hash_in_tx(self, conn: Any) -> str | None:
+        async with conn.execute(
+            "SELECT value_json FROM system_config WHERE key = ?",
+            (ADMIN_PASSWORD_CONFIG_KEY,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        try:
+            value = json.loads(row["value_json"])
+        except (TypeError, ValueError):
+            return None
+        return value if isinstance(value, str) and value else None
 
     async def ensure_password_initialized(self) -> str:
         """Ensure ``system_config.admin_password_hash`` exists and return the scrypt hash."""
@@ -192,12 +231,14 @@ class AuthService:
             )
 
         stored_hash = await self.ensure_password_initialized()
-        if not isinstance(password, str) or not password or not verify_password(password, stored_hash):
+        if (
+            not isinstance(password, str)
+            or not password
+            or not await asyncio.to_thread(verify_password, password, stored_hash)
+        ):
             attempts = self.rate_limiter.record_failure(ip_key)
             logger.warning("Failed login attempt: ip=%s attempts=%d", ip_key, attempts)
             raise AppError("ERR_INVALID_CREDENTIALS", "密码错误", status_code=401)
-
-        self.rate_limiter.reset(ip_key)
 
         normalized_device_name = (device_name or "web").strip()[:64] or "web"
         raw_token = generate_base64url_token(32)
@@ -207,13 +248,24 @@ class AuthService:
         now_iso = _format_utc(now_dt)
         expires_iso = _format_utc(now_dt + timedelta(days=self.settings.session_ttl_days))
 
-        await self.db.execute_write(
-            """
-            INSERT INTO auth_sessions (token_hash, device_name, device_type, created_at, expires_at, last_seen_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (token_hash, normalized_device_name, device_type, now_iso, expires_iso, now_iso),
-        )
+        async with self.db.write_transaction() as conn:
+            current_hash = await self._read_password_hash_in_tx(conn)
+            if current_hash is None or not hmac.compare_digest(current_hash, stored_hash):
+                logger.warning(
+                    "Rejected login session issuance because admin_password_hash changed concurrently: ip=%s",
+                    ip_key,
+                )
+                raise AppError("ERR_INVALID_CREDENTIALS", "密码已变更，请使用新密码重新登录", status_code=401)
+
+            await conn.execute(
+                """
+                INSERT INTO auth_sessions (token_hash, device_name, device_type, created_at, expires_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (token_hash, normalized_device_name, device_type, now_iso, expires_iso, now_iso),
+            )
+
+        self.rate_limiter.reset(ip_key)
         self._mark_last_seen_flushed(token_hash, self._clock())
 
         session_info = AuthSessionInfo(
@@ -298,3 +350,204 @@ class AuthService:
             "DELETE FROM auth_sessions WHERE token_hash = ?",
             (token_hash,),
         )
+
+    async def is_default_password(self) -> bool:
+        """Safely verify whether current admin_password_hash still matches DEFAULT_DEV_PASSWORD."""
+        stored_hash = await self.ensure_password_initialized()
+        cached = self._default_pw_cache
+        if cached is not None and cached[0] == stored_hash:
+            return cached[1]
+        matched = bool(await asyncio.to_thread(verify_password, DEFAULT_DEV_PASSWORD, stored_hash))
+        self._default_pw_cache = (stored_hash, matched)
+        return matched
+
+    async def change_password(
+        self,
+        old_password: str,
+        new_password: str,
+        *,
+        revoke_other_sessions: bool = True,
+        current_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify old password, enforce password strength, update hash, and optionally revoke other sessions."""
+        expected_old_hash = await self.ensure_password_initialized()
+        if (
+            not isinstance(old_password, str)
+            or not old_password
+            or not await asyncio.to_thread(verify_password, old_password, expected_old_hash)
+        ):
+            logger.warning("Rejected password change due to incorrect old password")
+            raise AppError("ERR_INVALID_CREDENTIALS", "当前密码不正确", status_code=400)
+
+        if not isinstance(new_password, str) or len(new_password) < MIN_PASSWORD_LENGTH or not new_password.strip():
+            raise AppError(
+                "ERR_WEAK_PASSWORD",
+                f"新密码长度至少为 {MIN_PASSWORD_LENGTH} 个字符且不能全为空白",
+                status_code=400,
+                detail={"min_length": MIN_PASSWORD_LENGTH},
+            )
+        if len(new_password) > MAX_PASSWORD_LENGTH:
+            raise AppError(
+                "ERR_WEAK_PASSWORD",
+                f"新密码长度不能超过 {MAX_PASSWORD_LENGTH} 个字符",
+                status_code=400,
+                detail={"max_length": MAX_PASSWORD_LENGTH},
+            )
+        if new_password == DEFAULT_DEV_PASSWORD:
+            raise AppError(
+                "ERR_WEAK_PASSWORD",
+                "新密码不能设置为默认开发口令，请设置独立的强密码",
+                status_code=400,
+            )
+        if new_password == old_password:
+            raise AppError(
+                "ERR_PASSWORD_UNCHANGED",
+                "新密码不能与当前密码相同",
+                status_code=400,
+            )
+
+        new_hash = await asyncio.to_thread(hash_password, new_password)
+        now_dt = self._utc_now()
+        now_iso = _format_utc(now_dt)
+        revoked_hashes: list[str] = []
+        active_revoked_count = 0
+
+        async with self.db.write_transaction() as conn:
+            # Optimistic CAS: re-read admin_password_hash inside the write lock to guarantee
+            # linearizable password rotation without holding the SQLite lock during scrypt.
+            current_hash = await self._read_password_hash_in_tx(conn)
+            if current_hash is None or not hmac.compare_digest(current_hash, expected_old_hash):
+                logger.warning(
+                    "Aborted password change due to concurrent admin_password_hash modification (CAS mismatch)"
+                )
+                raise AppError(
+                    "ERR_PASSWORD_CONFLICT",
+                    "密码已被其他并发请求修改，请确认当前密码后重试",
+                    status_code=409,
+                )
+
+            await conn.execute(
+                """
+                INSERT INTO system_config (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (ADMIN_PASSWORD_CONFIG_KEY, json.dumps(new_hash), now_iso),
+            )
+            if revoke_other_sessions:
+                async with conn.execute("SELECT token_hash, expires_at FROM auth_sessions") as cur:
+                    rows = await cur.fetchall()
+                for row in rows:
+                    th = str(row["token_hash"])
+                    if _matches_session_ref(th, current_session_id):
+                        continue
+                    revoked_hashes.append(th)
+                    try:
+                        if _parse_utc(str(row["expires_at"])) > now_dt:
+                            active_revoked_count += 1
+                    except ValueError:
+                        pass
+                for idx in range(0, len(revoked_hashes), 500):
+                    batch = revoked_hashes[idx : idx + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    await conn.execute(
+                        f"DELETE FROM auth_sessions WHERE token_hash IN ({placeholders})",
+                        tuple(batch),
+                    )
+
+        for th in revoked_hashes:
+            self._forget_last_seen_flushed(th)
+        self._default_pw_cache = (new_hash, False)
+        logger.info(
+            "Admin password changed (revoke_other_sessions=%s, active_revoked=%d, total_deleted=%d)",
+            revoke_other_sessions,
+            active_revoked_count,
+            len(revoked_hashes),
+        )
+        return {
+            "ok": True,
+            "revoked_sessions_count": active_revoked_count,
+            "is_default_password": False,
+        }
+
+    async def list_sessions(self, current_session_id: str | None = None) -> list[dict[str, Any]]:
+        """Return active non-expired sessions with opaque IDs (never returns tokens or token hashes)."""
+        now_dt = self._utc_now()
+        rows = await self.db.fetchall(
+            """
+            SELECT token_hash, device_name, device_type, created_at, last_seen_at, expires_at
+            FROM auth_sessions
+            ORDER BY last_seen_at DESC, created_at DESC
+            """
+        )
+        sessions: list[dict[str, Any]] = []
+        for row in rows:
+            token_hash = str(row["token_hash"])
+            expires_at_str = str(row["expires_at"])
+            try:
+                expires_dt = _parse_utc(expires_at_str)
+            except ValueError:
+                logger.warning("Skipped auth_sessions row with invalid expires_at during list_sessions")
+                continue
+            if expires_dt <= now_dt:
+                continue
+            sessions.append(
+                {
+                    "id": derive_session_id(token_hash),
+                    "device_name": str(row["device_name"]),
+                    "device_type": str(row["device_type"]),
+                    "created_at": str(row["created_at"]),
+                    "last_seen_at": str(row["last_seen_at"]),
+                    "expires_at": expires_at_str,
+                    "is_current": _matches_session_ref(token_hash, current_session_id),
+                }
+            )
+        return sessions
+
+    async def revoke_session(
+        self,
+        session_id: str,
+        *,
+        current_session_id: str | None = None,
+    ) -> bool:
+        """Delete an active session by opaque session_id; blocks self-revocation of the current session."""
+        clean_id = session_id.strip() if isinstance(session_id, str) else ""
+        if not clean_id or not clean_id.startswith(SESSION_ID_PREFIX):
+            logger.warning("Rejected invalid session_id format in revoke_session: %r", session_id)
+            return False
+
+        now_dt = self._utc_now()
+        rows = await self.db.fetchall("SELECT token_hash, expires_at FROM auth_sessions")
+        matched_hash: str | None = None
+        for row in rows:
+            th = str(row["token_hash"])
+            if hmac.compare_digest(derive_session_id(th), clean_id):
+                try:
+                    if _parse_utc(str(row["expires_at"])) <= now_dt:
+                        self._forget_last_seen_flushed(th)
+                        await self.db.execute_write("DELETE FROM auth_sessions WHERE token_hash = ?", (th,))
+                        return False
+                except ValueError:
+                    pass
+                matched_hash = th
+                break
+
+        if matched_hash is None:
+            return False
+
+        if _matches_session_ref(matched_hash, current_session_id):
+            logger.warning("Blocked revoking current active session via revoke_session: id=%s", clean_id)
+            raise AppError(
+                "ERR_CANNOT_REVOKE_CURRENT_SESSION",
+                "不能在此处吊销当前正在使用的设备，请使用退出登录",
+                status_code=400,
+                detail={"session_id": clean_id},
+            )
+
+        self._forget_last_seen_flushed(matched_hash)
+        await self.db.execute_write(
+            "DELETE FROM auth_sessions WHERE token_hash = ?",
+            (matched_hash,),
+        )
+        logger.info("Revoked auth session id=%s", clean_id)
+        return True

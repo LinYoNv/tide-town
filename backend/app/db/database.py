@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -10,9 +11,18 @@ from typing import Any, AsyncIterator, Iterable
 
 import aiosqlite
 
+logger = logging.getLogger(__name__)
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _is_in_transaction(conn: aiosqlite.Connection) -> bool:
+    try:
+        return bool(conn.in_transaction)
+    except ValueError:
+        return False
 
 
 class Database:
@@ -50,18 +60,61 @@ class Database:
             raise RuntimeError("Database is not connected")
         return self._conn
 
+    async def _shield_rollback(self, conn: aiosqlite.Connection) -> None:
+        """Guarantee SQLite ROLLBACK completes before releasing `_write_lock`, even on cancellation."""
+
+        async def _do_rollback() -> None:
+            if _is_in_transaction(conn):
+                await conn.execute("ROLLBACK;")
+            else:
+                # Drain the aiosqlite worker queue so any in-flight BEGIN IMMEDIATE that
+                # landed on the worker thread after a CancelledError is also rolled back
+                # (sqlite3.Connection.rollback() is a clean no-op when idle).
+                await conn.rollback()
+
+        rollback_task = asyncio.ensure_future(_do_rollback())
+        pending_cancel: BaseException | None = None
+        rollback_exc: Exception | None = None
+        while not rollback_task.done():
+            try:
+                await asyncio.shield(rollback_task)
+            except asyncio.CancelledError as cancel_exc:
+                pending_cancel = cancel_exc
+            except Exception as exc:
+                rollback_exc = exc
+                break
+
+        if rollback_exc is None and not rollback_task.cancelled():
+            task_exc = rollback_task.exception()
+            if isinstance(task_exc, Exception):
+                rollback_exc = task_exc
+
+        if rollback_exc is not None:
+            if _is_in_transaction(conn):
+                logger.exception(
+                    "SQLite ROLLBACK failed while transaction remained active",
+                    exc_info=rollback_exc,
+                )
+            else:
+                logger.debug(
+                    "SQLite ROLLBACK cleanup ended without active transaction: %r",
+                    rollback_exc,
+                )
+
+        if pending_cancel is not None:
+            raise pending_cancel
+
     @asynccontextmanager
     async def write_transaction(self) -> AsyncIterator[aiosqlite.Connection]:
         async with self._write_lock:
             conn = self.conn
-            await conn.execute("BEGIN IMMEDIATE;")
             try:
+                await conn.execute("BEGIN IMMEDIATE;")
                 yield conn
-            except Exception:
-                await conn.execute("ROLLBACK;")
-                raise
-            else:
                 await conn.execute("COMMIT;")
+            except BaseException:
+                await self._shield_rollback(conn)
+                raise
 
     async def fetchone(self, sql: str, params: Iterable[Any] = ()) -> aiosqlite.Row | None:
         async with self.conn.execute(sql, tuple(params)) as cursor:

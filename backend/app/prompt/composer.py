@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import re
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -48,6 +49,16 @@ _HISTORY_REPLY_EXCERPT_MAX_CHARS: int = 80
 _LEADING_TIME_CHANNEL_PREFIX_RE = re.compile(
     r"^\s*\[(?:(?:\d{2,4}-)?\d{2}-\d{2}\s+)?\d{1,2}:\d{2}\s*[·•]\s*[^\]]{1,32}\]\s*"
 )
+_CARE_ENERGY_CONTEXT_RE = re.compile(
+    r"(?:累不累|累了吗|累不|好累|太累|别太累|累坏|疲惫|疲劳|精力|精神"
+    r"|困不困|困了吗|犯困|打瞌睡|熬夜|没睡好|睡得好|睡得香|睡够"
+    r"|休息|歇一会|歇一会儿|歇歇|早点睡|辛苦|状态|身体怎么样|身体还好|舒不舒服|不舒服)"
+)
+_FRIDGE_NOTES_CONFIG_KEY = "fridge_notes_json"
+_FRIDGE_NOTES_MAX_ITEMS = 3
+_FRIDGE_NOTE_MAX_CHARS = 120
+_IMAGE_FILENAME_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_USER_ENTRY_WINDOW_SECONDS = 180
 
 # Pure-static <voice> tool spec placed in static_prefix (never changes across turns -> preserves KV-Cache).
 VOICE_TOOL_STATIC_SPEC: str = (
@@ -384,6 +395,128 @@ def _parse_outfit_json(raw_json: Any) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) and parsed else None
 
 
+def _should_include_care_context(route_layer: str | None, user_text: str) -> bool:
+    """Enable qualitative energy/fatigue rendering on current_state_guard or care/fatigue cues."""
+    if str(route_layer or "").strip() == "current_state_guard":
+        return True
+    if user_text and _CARE_ENERGY_CONTEXT_RE.search(user_text):
+        return True
+    return False
+
+
+def _format_transit_place(
+    place_name: Any,
+    room_name: Any,
+    *,
+    omit_place: bool = False,
+) -> str:
+    p = str(place_name or "").strip()
+    r = str(room_name or "").strip()
+    if omit_place and r:
+        return r
+    if p and r:
+        return r if p in r else f"{p}·{r}"
+    return r or p or "房间"
+
+
+def _format_today_important_events(
+    cal_ctx: dict[str, Any],
+    configured_dates: list[Any] | None = None,
+) -> list[str]:
+    """Extract concise matched anniversary/important-date labels (with optional note) from calendar context."""
+    note_by_title: dict[str, str] = {}
+    if isinstance(configured_dates, list):
+        for cfg_item in configured_dates:
+            if not isinstance(cfg_item, dict):
+                continue
+            cfg_note = " ".join(str(cfg_item.get("note") or "").split()).strip()
+            if not cfg_note:
+                continue
+            for key in ("title", "name"):
+                t_val = str(cfg_item.get(key) or "").strip()
+                if t_val and t_val not in note_by_title:
+                    note_by_title[t_val] = cfg_note
+
+    details = cal_ctx.get("important_event_details")
+    raw_items = (
+        details
+        if isinstance(details, list) and details
+        else cal_ctx.get("important_events")
+    )
+    if not isinstance(raw_items, list) or not raw_items:
+        return []
+
+    formatted: list[str] = []
+    seen_titles: set[str] = set()
+    for item in raw_items:
+        title = ""
+        note = ""
+        if isinstance(item, dict):
+            title = " ".join(str(item.get("title") or item.get("name") or "").split()).strip()
+            note = " ".join(str(item.get("note") or "").split()).strip()
+        elif isinstance(item, str):
+            title = " ".join(item.split()).strip()
+        if not title or title in seen_titles:
+            continue
+        seen_titles.add(title)
+        if not note:
+            note = note_by_title.get(title, "")
+        if note:
+            if len(note) > 60:
+                note = note[:59].rstrip() + "…"
+            formatted.append(f"{title}（{note}）")
+        else:
+            formatted.append(title)
+    return formatted
+
+
+def _is_image_attachment(att: dict[str, Any]) -> bool:
+    mime = str(att.get("mime") or att.get("mime_type") or "").strip().lower()
+    if mime:
+        return mime.startswith("image/")
+    source = str(att.get("source") or "").strip().lower()
+    mode = str(att.get("mode") or "").strip().lower()
+    kind = str(att.get("kind") or "").strip().lower()
+    if source == "generated" or mode in ("selfie", "scene") or any(
+        tok in kind for tok in ("selfie", "scene", "image", "photo")
+    ):
+        return True
+    for key in ("filename", "url", "path"):
+        val = str(att.get(key) or "").strip().lower().split("?", 1)[0]
+        if val.endswith(_IMAGE_FILENAME_EXTS) or "/image-gen/assets/" in val or "/chat/uploads/" in val:
+            return True
+    return bool(att.get("asset_id") or att.get("id"))
+
+
+def _classify_character_image_kind(att: dict[str, Any]) -> str:
+    meta = att.get("metadata") if isinstance(att.get("metadata"), dict) else {}
+    mode_val = str(att.get("mode") or meta.get("mode") or "").strip().lower()
+    kind_val = str(att.get("kind") or meta.get("kind") or "").strip().lower()
+    if mode_val == "selfie" or "selfie" in kind_val:
+        return "自拍"
+    if mode_val == "scene" or "scene" in kind_val:
+        return "场景图"
+    return "图片"
+
+
+def _format_character_image_footnote(attachments: Any) -> str:
+    """Return a brief non-intrusive Chinese footnote for character messages that carry image attachment(s)."""
+    if not isinstance(attachments, list) or not attachments:
+        return ""
+    labels: list[str] = []
+    for att in attachments:
+        if isinstance(att, dict) and _is_image_attachment(att):
+            labels.append(_classify_character_image_kind(att))
+    if not labels:
+        return ""
+    if len(labels) == 1:
+        return f"（附了一张{labels[0]}）"
+    unique_labels = set(labels)
+    if len(unique_labels) == 1:
+        return f"（附了{len(labels)}张{labels[0]}）"
+    return f"（附了{len(labels)}张图片）"
+
+
 class PromptComposer:
     """Builds transparent, cache-friendly, layered system prompt + messages + manifest."""
 
@@ -399,6 +532,8 @@ class PromptComposer:
         memory_retriever: Any = None,
         wardrobe_service: Any = None,
         tv_service: Any = None,
+        transit_service: Any = None,
+        map_service: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -410,6 +545,8 @@ class PromptComposer:
         self.memory_retriever = memory_retriever
         self.wardrobe_service = wardrobe_service
         self.tv_service = tv_service
+        self.transit_service = transit_service
+        self.map_service = map_service
         self._last_schedule_fp_by_char: dict[str, str] = {}
 
     async def build(
@@ -850,6 +987,13 @@ class PromptComposer:
                         group_members=group_members,
                         world_name=world_name,
                         active_world_id=active_world_id,
+                        memory_route_layer=(
+                            getattr(memory_recall, "route_layer", None)
+                            if memory_recall is not None
+                            else None
+                        ),
+                        raw_hist_rows=raw_hist_rows,
+                        current_user_message=current_user_message,
                     )
                     if on_demand_tl:
                         on_demand_timeline_text = on_demand_tl
@@ -1352,15 +1496,19 @@ class PromptComposer:
             WHERE tm.recalled_at IS NULL
               AND tm.seq > ?
               AND tm.sender_type = 'character'
-              AND tm.sender_id != ?
               AND EXISTS (
                 SELECT 1 FROM json_each(tm.visible_char_ids_json)
                 WHERE json_each.value = ?
               )
               AND (
                 tm.channel = 'backstage'
-                OR (? IS NOT NULL AND tm.room_key = ?)
-                OR (? IS NOT NULL AND tm.room_id = ?)
+                OR (
+                  tm.sender_id != ?
+                  AND (
+                    (? IS NOT NULL AND tm.room_key = ?)
+                    OR (? IS NOT NULL AND tm.room_id = ?)
+                  )
+                )
               )
             ORDER BY tm.seq DESC
             LIMIT 10
@@ -1395,7 +1543,8 @@ class PromptComposer:
                 local_tz,
                 reference_local_date=reference_local_date,
             )
-            peer_name = str(row["sender_name"] or row["sender_id"])
+            is_self_sender = str(row["sender_id"] or "") == character_id
+            peer_name = "我" if is_self_sender else str(row["sender_name"] or row["sender_id"])
             if row["channel"] == "backstage":
                 place_name = str(row["place_name"] or "")
                 room_name = str(row["room_name"] or "")
@@ -1496,6 +1645,162 @@ class PromptComposer:
             for r in rows
         ]
 
+    async def _load_active_fridge_notes(self, now_utc: datetime) -> list[str]:
+        """Load up to 3 non-expired fridge notes from system_config.fridge_notes_json."""
+        try:
+            raw = await self.db.get_config(_FRIDGE_NOTES_CONFIG_KEY, None)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed loading system_config.%s: %s", _FRIDGE_NOTES_CONFIG_KEY, exc)
+            return []
+        if raw is None:
+            return []
+        parsed = raw
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if not cleaned:
+                return []
+            try:
+                parsed = json.loads(cleaned)
+            except (TypeError, ValueError) as exc:
+                logger.warning("Corrupted JSON in system_config.%s: %s", _FRIDGE_NOTES_CONFIG_KEY, exc)
+                return []
+        if not isinstance(parsed, list):
+            logger.warning(
+                "Expected JSON list in system_config.%s, got %s; ignoring",
+                _FRIDGE_NOTES_CONFIG_KEY,
+                type(parsed).__name__,
+            )
+            return []
+
+        now_aware = (
+            now_utc.astimezone(timezone.utc)
+            if now_utc.tzinfo is not None
+            else now_utc.replace(tzinfo=timezone.utc)
+        )
+        notes: list[str] = []
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            exp_dt = _parse_iso_utc_optional(item.get("expires_at"))
+            if exp_dt is None:
+                logger.debug("Skipping fridge note with missing/invalid expires_at: %r", item.get("id"))
+                continue
+            if exp_dt <= now_aware:
+                continue
+            text = " ".join(str(item.get("text") or "").split()).strip()
+            if not text:
+                continue
+            if len(text) > _FRIDGE_NOTE_MAX_CHARS:
+                text = text[: _FRIDGE_NOTE_MAX_CHARS - 1].rstrip() + "…"
+            notes.append(text)
+            if len(notes) >= _FRIDGE_NOTES_MAX_ITEMS:
+                break
+        return notes
+
+    async def _has_room_activity_after_entry(
+        self,
+        room_id: str,
+        entry_ts: float,
+        *,
+        raw_hist_rows: list[dict[str, Any]] | None = None,
+        current_user_message: dict[str, Any] | None = None,
+    ) -> bool:
+        """Return True if the room already has an earlier in-person message newer than the user's room entry."""
+        if entry_ts >= 1_000_000_000.0:
+            entry_utc_ts = float(entry_ts)
+        else:
+            # Support custom stubs returning time.monotonic() values
+            entry_utc_ts = time.time() - max(0.0, time.monotonic() - float(entry_ts))
+
+        room_key = f"room:{room_id}"
+        try:
+            rows = await self.db.fetchall(
+                """
+                SELECT id, sender_type, created_at
+                FROM timeline_messages
+                WHERE recalled_at IS NULL
+                  AND channel = 'in_person'
+                  AND (room_id = ? OR room_key = ?)
+                ORDER BY seq DESC
+                LIMIT 6
+                """,
+                (room_id, room_key),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed checking recent room activity for room_id=%s: %s", room_id, exc)
+            return True
+
+        current_msg_id = (
+            current_user_message.get("id")
+            if isinstance(current_user_message, dict) and current_user_message.get("id") is not None
+            else None
+        )
+        newer_rows: list[Any] = []
+        for row in rows:
+            if current_msg_id is not None and int(row["id"]) == int(current_msg_id):
+                continue
+            dt = _parse_iso_utc_optional(row["created_at"])
+            if dt is not None and dt.timestamp() >= entry_utc_ts:
+                newer_rows.append(row)
+
+        if not newer_rows:
+            return False
+
+        # When caller passes current_user_message separately, any saved DB message newer than entry_ts counts.
+        if current_user_message is not None:
+            return True
+
+        # In real TurnOrchestrator flow, the user's opening message is persisted right before build().
+        # Treat it as the opening turn ONLY when there is no character/system message after entry_ts
+        # and the single newer user message is the trailing message currently being answered.
+        if any(str(r["sender_type"] or "") != "user" for r in newer_rows):
+            return True
+        if len(newer_rows) == 1 and raw_hist_rows:
+            last_hist = raw_hist_rows[-1]
+            if (
+                last_hist.get("sender_type") == "user"
+                and last_hist.get("id") is not None
+                and int(last_hist["id"]) == int(newer_rows[0]["id"])
+            ):
+                return False
+        return True
+
+    async def _resolve_heading_peer_names(
+        self,
+        heading_ids: list[str],
+    ) -> list[str]:
+        """Resolve enabled character display names for characters currently walking toward a room."""
+        clean_ids = [cid for cid in dict.fromkeys(heading_ids) if cid]
+        if not clean_ids:
+            return []
+        name_by_id: dict[str, str] = {}
+        try:
+            ph = ",".join("?" for _ in clean_ids)
+            rows = await self.db.fetchall(
+                f"SELECT id, name FROM characters WHERE enabled = 1 AND id IN ({ph})",
+                tuple(clean_ids),
+            )
+            for row in rows:
+                name_by_id[str(row["id"])] = str(row["name"] or row["id"]).strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed resolving heading character names: %s", exc)
+
+        resolved: list[str] = []
+        for cid in clean_ids:
+            name = name_by_id.get(cid)
+            if not name and self.transit_service is not None:
+                get_tr = getattr(self.transit_service, "get_transit", None)
+                if callable(get_tr):
+                    try:
+                        tr = get_tr(cid)
+                        if isinstance(tr, dict) and tr.get("character_name"):
+                            name = str(tr["character_name"]).strip()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if name:
+                resolved.append(name)
+        return resolved
+
     async def _render_live_state_body(
         self,
         *,
@@ -1517,6 +1822,9 @@ class PromptComposer:
         group_members: Sequence[str | dict[str, Any]] | None = None,
         world_name: str = "潮汐小镇",
         active_world_id: str | None = None,
+        memory_route_layer: str | None = None,
+        raw_hist_rows: list[dict[str, Any]] | None = None,
+        current_user_message: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         resolved_now_utc = effective_now_utc or now_utc or datetime.now(timezone.utc)
         current_dt = resolved_now_utc.astimezone(local_tz)
@@ -1526,12 +1834,36 @@ class PromptComposer:
             f"当前时间：{current_dt.strftime('%Y-%m-%d %H:%M')}（{weekday}）"
         ]
         sleep_gate_on = await is_sleep_gate_enabled(self.db)
+        is_phone_in_transit = False
 
         if channel == "in_person":
             loc = active_loc or char_loc or user_loc
             place_name = loc["place_name"] if loc else world_name
             room_name = loc["room_name"] if loc else "房间"
-            lines.append(f"此刻你与{user_name}正面对面同处「{place_name} · {room_name}」。")
+            target_room_id = loc["room_id"] if loc else None
+            just_entered_clause = ""
+            if target_room_id and self.map_service is not None:
+                get_entry_fn = getattr(self.map_service, "get_recent_user_entry", None)
+                if callable(get_entry_fn):
+                    try:
+                        entry_ts = get_entry_fn(target_room_id, window_seconds=_USER_ENTRY_WINDOW_SECONDS)
+                    except TypeError:
+                        entry_ts = get_entry_fn(target_room_id, _USER_ENTRY_WINDOW_SECONDS)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("MapService.get_recent_user_entry failed: %s", exc)
+                        entry_ts = None
+                    if entry_ts is not None:
+                        has_newer = await self._has_room_activity_after_entry(
+                            target_room_id,
+                            float(entry_ts),
+                            raw_hist_rows=raw_hist_rows,
+                            current_user_message=current_user_message,
+                        )
+                        if not has_newer:
+                            just_entered_clause = f"，{user_name}刚刚推门走进房间"
+            lines.append(
+                f"此刻你与{user_name}正面对面同处「{place_name} · {room_name}」{just_entered_clause}。"
+            )
 
             if loc and loc["place_description"]:
                 lines.append(f"地点环境：{loc['place_description']}")
@@ -1615,20 +1947,113 @@ class PromptComposer:
                     lines.append(f"同房在场人：除你和{user_name}外，还有 {peer_desc}。")
             else:
                 lines.append(f"同房在场人：只有你和{user_name}。")
+
+            if target_room_id and self.transit_service is not None:
+                heading_fn = getattr(self.transit_service, "get_characters_heading_to", None)
+                if callable(heading_fn):
+                    try:
+                        raw_heading = heading_fn(target_room_id) or []
+                        other_heading_ids = [
+                            str(cid).strip()
+                            for cid in raw_heading
+                            if str(cid or "").strip() and str(cid).strip() != character_id
+                        ]
+                        heading_names = await self._resolve_heading_peer_names(other_heading_ids)
+                        if heading_names:
+                            lines.append(f"{'、'.join(heading_names)}正朝这边走来，很快进门。")
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Transit heading lookup failed for room=%s: %s",
+                            target_room_id,
+                            exc,
+                        )
         else:
-            c_place = char_loc["place_name"] if char_loc else world_name
-            c_room = char_loc["room_name"] if char_loc else "自己的位置"
             u_place = user_loc["place_name"] if user_loc else world_name
             u_room = user_loc["room_name"] if user_loc else "另一处房间"
-            lines.append(
-                f"此刻你位于「{c_place} · {c_room}」，{user_name}位于「{u_place} · {u_room}」，"
-                "你们不在同一个房间，正在通过手机发消息联系"
-                "（请保持自然的文字回复与你这头环境的描写，勿描写跨房间直接肢体接触）。"
-            )
-            if char_loc and char_loc["place_description"]:
-                lines.append(f"你所在地点环境：{char_loc['place_description']}")
-            if char_loc and char_loc["room_description"]:
-                lines.append(f"你所在房间环境：{char_loc['room_description']}")
+
+            active_transit: dict[str, Any] | None = None
+            if self.transit_service is not None:
+                get_transit_fn = getattr(self.transit_service, "get_transit", None)
+                if callable(get_transit_fn):
+                    try:
+                        cand_transit = get_transit_fn(character_id)
+                        if isinstance(cand_transit, dict) and (
+                            cand_transit.get("to_room_name") or cand_transit.get("to_place_name")
+                        ):
+                            active_transit = cand_transit
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Transit lookup failed for char=%s: %s", character_id, exc)
+
+            if active_transit is not None:
+                is_phone_in_transit = True
+                same_place = bool(
+                    active_transit.get("from_place_id")
+                    and active_transit.get("from_place_id") == active_transit.get("to_place_id")
+                )
+                from_label = _format_transit_place(
+                    active_transit.get("from_place_name"),
+                    active_transit.get("from_room_name"),
+                    omit_place=same_place,
+                )
+                to_label = _format_transit_place(
+                    active_transit.get("to_place_name"),
+                    active_transit.get("to_room_name"),
+                    omit_place=same_place,
+                )
+                lines.append(
+                    f"你正从{from_label}步行前往{to_label}途中（马上就到），"
+                    f"{user_name}位于「{u_place} · {u_room}」，"
+                    "你们不在同一个房间，正在通过手机发消息联系"
+                    "（请保持自然的文字回复与步行途中的状态，勿描写跨房间直接肢体接触）。"
+                )
+            else:
+                c_place = char_loc["place_name"] if char_loc else world_name
+                c_room = char_loc["room_name"] if char_loc else "自己的位置"
+                lines.append(
+                    f"此刻你位于「{c_place} · {c_room}」，{user_name}位于「{u_place} · {u_room}」，"
+                    "你们不在同一个房间，正在通过手机发消息联系"
+                    "（请保持自然的文字回复与你这头环境的描写，勿描写跨房间直接肢体接触）。"
+                )
+                if char_loc and char_loc["place_description"]:
+                    lines.append(f"你所在地点环境：{char_loc['place_description']}")
+                if char_loc and char_loc["room_description"]:
+                    lines.append(f"你所在房间环境：{char_loc['room_description']}")
+
+                # Strictly report only peers physically sharing THIS character's own room (zero cross-room leak).
+                if char_loc and char_loc["room_id"]:
+                    phone_room_peers = await self.db.fetchall(
+                        """
+                        SELECT c.id, c.name, cs.activity_text, cs.sleep_state
+                        FROM character_states cs
+                        JOIN characters c ON c.id = cs.character_id
+                        WHERE cs.room_id = ? AND c.enabled = 1 AND c.id != ?
+                        ORDER BY c.sort_order ASC, c.id ASC
+                        """,
+                        (char_loc["room_id"], character_id),
+                    )
+                    if phone_room_peers:
+                        room_peer_entries: list[str] = []
+                        for p in phone_room_peers:
+                            peer_sleep = str(p["sleep_state"] or "awake").strip()
+                            activity_label = str(p["activity_text"] or "").strip() or "在场"
+                            if sleep_gate_on and peer_sleep == "asleep":
+                                room_peer_entries.append(f"{p['name']}（正在熟睡）")
+                            elif peer_sleep == "drowsy":
+                                if activity_label in ("在场", "睡觉", "熟睡", "正在熟睡", "迷糊犯困"):
+                                    room_peer_entries.append(f"{p['name']}（迷糊犯困）")
+                                else:
+                                    room_peer_entries.append(f"{p['name']}（迷糊犯困·{activity_label}）")
+                            else:
+                                if not sleep_gate_on and peer_sleep == "asleep" and activity_label in (
+                                    "睡觉",
+                                    "熟睡",
+                                    "正在熟睡",
+                                    "在卧室熟睡",
+                                ):
+                                    activity_label = "在场"
+                                room_peer_entries.append(f"{p['name']}（{activity_label}）")
+                        if room_peer_entries:
+                            lines.append(f"此刻同房同伴：{'、'.join(room_peer_entries)}。")
 
             normalized_rk = str(room_key or "").strip()
             has_other_group_members = bool(
@@ -1679,12 +2104,43 @@ class PromptComposer:
 
         on_demand_timeline = ""
         if self.calendar_service is not None:
+            cal_insert_idx = 1
             try:
                 cal_tag = await self.calendar_service.get_live_tag(now_utc=now_utc)
                 if cal_tag:
-                    lines.insert(1, f"今日历法与天气：{cal_tag}（未被问及时不必刻意报时令）")
+                    lines.insert(cal_insert_idx, f"今日历法与天气：{cal_tag}（未被问及时不必刻意报时令）")
+                    cal_insert_idx += 1
             except Exception as exc:
                 logger.warning("Calendar live tag failed: %s", exc)
+
+            # Guarantee today's anniversaries / important dates appear on their own concise line
+            # and are never clipped away when brief_tag + weather exceeds 35 chars.
+            get_ctx_fn = getattr(self.calendar_service, "get_today_context", None)
+            if callable(get_ctx_fn):
+                try:
+                    try:
+                        cal_ctx_res = get_ctx_fn(now_utc=now_utc)
+                    except TypeError:
+                        cal_ctx_res = get_ctx_fn()
+                    cal_ctx = await cal_ctx_res if inspect.isawaitable(cal_ctx_res) else cal_ctx_res
+                    if isinstance(cal_ctx, dict):
+                        has_details = bool(cal_ctx.get("important_event_details"))
+                        configured_dates: list[Any] | None = None
+                        if not has_details and cal_ctx.get("important_events"):
+                            raw_cfg_dates = await self.db.get_config("important_dates", [])
+                            if isinstance(raw_cfg_dates, list):
+                                configured_dates = raw_cfg_dates
+                        anniversary_items = _format_today_important_events(
+                            cal_ctx,
+                            configured_dates=configured_dates,
+                        )
+                        if anniversary_items:
+                            lines.insert(
+                                cal_insert_idx,
+                                f"今日纪念日/重要日子：{'；'.join(anniversary_items)}（自然提起即可）",
+                            )
+                except Exception as exc:
+                    logger.warning("Calendar anniversary context failed: %s", exc)
 
         self_outfit_line = ""
         try:
@@ -1732,8 +2188,9 @@ class PromptComposer:
 
         if self.state_service is not None:
             try:
+                include_care_ctx = _should_include_care_context(memory_route_layer, latest_user_text)
                 mood_line = await self.state_service.format_state_for_prompt(
-                    character_id, include_care_context=False, now=now_utc
+                    character_id, include_care_context=include_care_ctx, now=now_utc
                 )
                 if mood_line:
                     lines.append(mood_line)
@@ -1744,7 +2201,7 @@ class PromptComposer:
             target_room_id = (
                 (active_loc["room_id"] if active_loc else None)
                 if channel == "in_person"
-                else (char_loc["room_id"] if char_loc else None)
+                else (None if is_phone_in_transit else (char_loc["room_id"] if char_loc else None))
             )
             if target_room_id:
                 try:
@@ -1771,6 +2228,11 @@ class PromptComposer:
                         target_room_id,
                         exc,
                     )
+
+        fridge_notes = await self._load_active_fridge_notes(resolved_now_utc)
+        if fridge_notes:
+            joined_notes = "；".join(f"「{note}」" for note in fridge_notes)
+            lines.append(f"客厅冰箱贴留言（{user_name}留的小纸条）：{joined_notes}")
 
         if extra_text and extra_text.strip():
             lines.append(extra_text)
@@ -1987,7 +2449,19 @@ class PromptComposer:
                         }
                     )
             else:
-                full_text = f"{prefix}{raw_content}"
+                char_img_footnote = (
+                    _format_character_image_footnote(attachments)
+                    if attachments and sender_type == "character"
+                    else ""
+                )
+                body_content = raw_content
+                if char_img_footnote:
+                    body_content = (
+                        f"{body_content}{char_img_footnote}"
+                        if body_content
+                        else char_img_footnote
+                    )
+                full_text = f"{prefix}{body_content}"
                 if quote_line:
                     full_text = f"{quote_line}\n{full_text}"
                 if gap_hint:

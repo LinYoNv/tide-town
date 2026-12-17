@@ -23,6 +23,7 @@ import {
   Star,
 } from 'lucide-react';
 import { AudioBubble } from '../AudioBubble';
+import { StorybookAvatar } from '../StorybookAvatar';
 import {
   MessageContextMenu,
   type MessageContextMenuCloseReason,
@@ -44,7 +45,12 @@ import {
   type MessageMenuTrigger,
 } from '../../lib/chatMessageMenu';
 import type { TtsSynthesizeResponse } from '../../lib/m4Api';
-import type { ChatAttachment, MessageReplyTo, TimelineMessage } from '../../lib/types';
+import type {
+  ChatAttachment,
+  MapCharacterBrief,
+  MessageReplyTo,
+  TimelineMessage,
+} from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
 
 export type GenerateImageRequestMode = 'auto' | 'scene' | 'selfie';
@@ -60,9 +66,82 @@ export interface ChatMessageLightboxPayload {
   caption?: string;
 }
 
+export type ChatBubbleAvatarChar = Pick<
+  MapCharacterBrief,
+  'id' | 'name' | 'avatar_url' | 'sleep_state'
+>;
+
+const BREATHING_DOTS_STYLE_ID = 'tide-breathing-dots-style';
+const BREATHING_DOTS_CSS = `
+@keyframes tideTypingBreath {
+  0%, 80%, 100% {
+    opacity: 0.36;
+    transform: translateY(0) scale(0.88);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2.5px) scale(1.08);
+  }
+}
+.tide-breath-dot {
+  opacity: 0.72;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tide-breath-dot {
+    animation: tideTypingBreath 1.35s ease-in-out infinite;
+  }
+}
+`;
+
+function ensureBreathingDotsStyle(): void {
+  if (typeof document === 'undefined') return;
+  if (document.getElementById(BREATHING_DOTS_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = BREATHING_DOTS_STYLE_ID;
+  style.textContent = BREATHING_DOTS_CSS;
+  document.head.appendChild(style);
+}
+
+/**
+ * Warm terracotta 3-dot breathing wave (compositor-only opacity/transform,
+ * statically rendered under prefers-reduced-motion: reduce).
+ */
+export function BreathingTypingDots({
+  size = 'sm',
+  ariaLabel,
+}: {
+  size?: 'xs' | 'sm';
+  ariaLabel?: string;
+}) {
+  useEffect(() => {
+    ensureBreathingDotsStyle();
+  }, []);
+
+  const dotCls =
+    size === 'xs'
+      ? 'w-1 h-1 rounded-full bg-[#C86D4E] tide-breath-dot'
+      : 'w-1.5 h-1.5 rounded-full bg-[#C86D4E] tide-breath-dot';
+
+  return (
+    <span
+      className="inline-flex items-center gap-1 shrink-0"
+      role={ariaLabel ? 'img' : undefined}
+      aria-label={ariaLabel}
+      aria-hidden={ariaLabel ? undefined : true}
+    >
+      <span className={dotCls} style={{ animationDelay: '0ms' }} />
+      <span className={dotCls} style={{ animationDelay: '180ms' }} />
+      <span className={dotCls} style={{ animationDelay: '360ms' }} />
+    </span>
+  );
+}
+
 export interface ChatMessageBubbleProps {
   msg: TimelineMessage;
   senderName: string;
+  senderAvatarChar?: ChatBubbleAvatarChar | null;
+  onMentionSender?: (name: string) => void;
+  typingLabel?: string;
   isThoughtOpen: boolean;
   onToggleThought: (msgId: number) => void;
   generatingMode?: GenerateImageRequestMode;
@@ -210,7 +289,8 @@ function clearAccidentalTouchSelection(): void {
 
 function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
   const {
-    msg, senderName, isThoughtOpen, onToggleThought, generatingMode, isHighlighted,
+    msg, senderName, senderAvatarChar, onMentionSender, typingLabel,
+    isThoughtOpen, onToggleThought, generatingMode, isHighlighted,
     isBookmarked, bookmarkBusy = false, audioPlaySignal = 0, sending, busyMsgId,
     rowRef, onRegisterRow, onOpenLightbox, onAudioAssetReady, onAudioEnded,
     onGenerateImage, onReply, onToggleBookmark, onInspectPrompt, onRegenerate,
@@ -673,6 +753,17 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     />
   ) : null;
 
+  const resolvedAvatarChar: ChatBubbleAvatarChar | null = !isUser
+    ? senderAvatarChar ?? {
+        id: msg.sender_id || senderName,
+        name: senderName,
+        avatar_url: null,
+        sleep_state: 'awake',
+      }
+    : null;
+  const resolvedTypingLabel =
+    typingLabel?.trim() || (msg.channel === 'phone' ? '正在低头打字…' : '正组织语言…');
+
   return (
     <div
       ref={handleRowRef}
@@ -683,15 +774,35 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
       data-highlighted={isHighlighted ? 'true' : 'false'}
       className={`tide-cv-item flex flex-col min-w-0 transition-all duration-300 ${isUser ? 'items-end' : 'items-start'} ${highlightCls}`}
     >
-      {/* Compact sender metadata header with inline thought chip */}
+      {/* Compact sender metadata header with 20px clickable avatar & inline thought chip */}
       <div
-        className={`flex flex-wrap items-center gap-x-2 gap-y-1 mb-1 px-1 text-[11px] text-[#9C8F84] ${
+        className={`flex flex-wrap items-center gap-x-1.5 gap-y-1 mb-1 px-1 text-[11px] text-[#9C8F84] ${
           isUser ? 'justify-end' : 'justify-start'
         }`}
       >
+        {!isUser && resolvedAvatarChar && (
+          onMentionSender ? (
+            <button
+              type="button"
+              data-testid={`msg-sender-avatar-${msg.id}`}
+              onClick={() => onMentionSender(resolvedAvatarChar.name)}
+              aria-label={`@${resolvedAvatarChar.name}`}
+              title={`点击快捷 @${resolvedAvatarChar.name}`}
+              className={`inline-flex items-center justify-center rounded-full shrink-0 cursor-pointer hover:ring-2 hover:ring-[#C86D4E]/45 motion-safe:transition-shadow ${FOCUS_RING}`}
+            >
+              <StorybookAvatar char={resolvedAvatarChar} size={20} showMoodDot={false} />
+            </button>
+          ) : (
+            <span className="inline-flex items-center justify-center shrink-0">
+              <StorybookAvatar char={resolvedAvatarChar} size={20} showMoodDot={false} />
+            </span>
+          )
+        )}
         <span className="font-medium text-[#6E6259]">{senderName}</span>
         {msg.created_at && <span className="tabular-nums">{formatTime(msg.created_at)}</span>}
-        {msg._streaming && <Loader2 aria-label="正在输入" className="w-3 h-3 motion-safe:animate-spin text-[#C86D4E]" />}
+        {msg._streaming && Boolean(msg.content) && (
+          <BreathingTypingDots size="xs" ariaLabel="正在输入" />
+        )}
         {bookmarked && canOpenMenu && (
           <span
             data-testid="msg-bookmarked-indicator"
@@ -803,9 +914,17 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
           {msg.content ? (
             <div className="whitespace-pre-wrap">{msg.content}</div>
           ) : msg._streaming ? (
-            <span className="inline-flex items-center gap-1.5 text-xs text-[#9C8F84]">
-              <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
-              思考中…
+            <span
+              data-testid="chat-msg-breathing-typing"
+              role="status"
+              aria-live="polite"
+              className="inline-flex items-center gap-2 text-xs text-[#7D6E62]"
+            >
+              {resolvedAvatarChar && (
+                <StorybookAvatar char={resolvedAvatarChar} size={20} showMoodDot={false} />
+              )}
+              <BreathingTypingDots />
+              <span>{resolvedTypingLabel}</span>
             </span>
           ) : null}
         </div>

@@ -34,13 +34,14 @@ from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.world import wardrobe_store
-from app.world.calendar_context import get_local_now
+from app.world.calendar_context import build_calendar_summary, get_calendar_context, get_local_now
 from app.world.map_service import get_active_world_id
 from app.world.rest_gate import (
     DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES,
     MANUAL_WAKE_HOLD_CONFIG_KEY,
     has_active_wake_or_hot_chat_hold,
 )
+from app.world.state_service import CARE_WARMTH_LABEL, format_mood_whisper
 
 try:
     import jieba
@@ -2168,12 +2169,31 @@ def _resolve_local_dt(tz: ZoneInfo, now: datetime | None = None) -> datetime:
     return now.astimezone(tz)
 
 
+def _parse_iso_utc(raw: str | datetime | None) -> datetime | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 def _format_slot_status_tag(status: str, execution_receipt: str | None) -> str:
     receipt = (execution_receipt or "").strip()
     if receipt:
-        return f"[已确认: {receipt}]"
+        return f"[已确认执行: {receipt}]"
     if status == "completed":
-        return "[已确认完成]"
+        return "[已过原计划/未确认执行]"
+    if status == "skipped":
+        return "[已跳过]"
     return "[计划中/未确认执行]"
 
 
@@ -3360,48 +3380,319 @@ class ScheduleService:
             logger.warning("ws_hub.broadcast(%s) failed: %s", event_type, exc)
 
     async def _resolve_calendar_context(self, target_dt: datetime) -> dict[str, Any]:
-        """Use injected calendar_fn if available, otherwise fall back to lightweight local calendar."""
+        """Resolve authoritative calendar context from calendar_fn (or DB-backed local calendar) without letting fallback shadow real fields."""
+        fallback_date = target_dt.strftime("%Y-%m-%d")
+        fallback_weekday = _WEEKDAY_CN[target_dt.weekday()]
+        fallback_season = _season_for_month(target_dt.month)
+        fallback_is_weekend = target_dt.weekday() >= 5
         fallback = {
-            "date": target_dt.strftime("%Y-%m-%d"),
-            "weekday": _WEEKDAY_CN[target_dt.weekday()],
-            "is_weekend": target_dt.weekday() >= 5,
-            "day_type": "周末" if target_dt.weekday() >= 5 else "工作日",
-            "season": _season_for_month(target_dt.month),
-            "summary": f"{target_dt.strftime('%Y-%m-%d')} {_WEEKDAY_CN[target_dt.weekday()]} "
-            f"{'周末' if target_dt.weekday() >= 5 else '工作日'} · {_season_for_month(target_dt.month)}",
+            "date": fallback_date,
+            "local_date": fallback_date,
+            "weekday": fallback_weekday,
+            "weekday_cn": fallback_weekday,
+            "is_weekend": fallback_is_weekend,
+            "day_type": "weekend" if fallback_is_weekend else "workday",
+            "season": fallback_season,
+            "summary": f"{fallback_date} {fallback_weekday} "
+            f"{'周末' if fallback_is_weekend else '工作日'} · {fallback_season}",
         }
+
+        async def _load_db_calendar_configs() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            if self.db is None:
+                return [], {}
+            try:
+                imp = await self.db.get_config("important_dates", [])
+                hov = await self.db.get_config("holiday_overrides", {})
+                return (
+                    imp if isinstance(imp, list) else [],
+                    hov if isinstance(hov, dict) else {},
+                )
+            except Exception as cfg_exc:
+                logger.warning("Failed reading calendar configs from DB: %s", cfg_exc)
+                return [], {}
+
+        res: Any = None
         if self.calendar_fn is None:
+            try:
+                imp_dates, hol_overrides = await _load_db_calendar_configs()
+                res = get_calendar_context(
+                    target_dt,
+                    important_dates=imp_dates,
+                    holiday_overrides=hol_overrides,
+                )
+            except Exception as exc:
+                logger.warning("Local calendar_context failed, using lightweight fallback: %s", exc)
+                return fallback
+        else:
+            try:
+                fn = self.calendar_fn
+                if not callable(fn):
+                    for attr in (
+                        "get_today_context",
+                        "get_context",
+                        "build_context",
+                        "get_calendar_context",
+                        "build_calendar_context",
+                    ):
+                        cand = getattr(fn, attr, None)
+                        if callable(cand):
+                            fn = cand
+                            break
+                if not callable(fn):
+                    logger.warning("calendar_fn=%r is not callable; using lightweight fallback", self.calendar_fn)
+                    return fallback
+
+                if fn is get_calendar_context:
+                    imp_dates, hol_overrides = await _load_db_calendar_configs()
+                    res = get_calendar_context(
+                        target_dt,
+                        important_dates=imp_dates,
+                        holiday_overrides=hol_overrides,
+                    )
+                else:
+                    try:
+                        res = fn(target_dt)
+                    except TypeError:
+                        res = fn(target_dt.date())
+                    if inspect.isawaitable(res):
+                        res = await res
+            except Exception as exc:
+                logger.warning("calendar_fn failed, using local fallback: %s", exc)
+                return fallback
+
+        if isinstance(res, dict):
+            # Populate structural base fields ONLY when absent from real result; never let fallback['summary'] shadow res.
+            base_defaults = {
+                "date": fallback_date,
+                "local_date": fallback_date,
+                "weekday": fallback_weekday,
+                "weekday_cn": fallback_weekday,
+                "season": fallback_season,
+            }
+            merged: dict[str, Any] = dict(base_defaults)
+            merged.update(res)
+            if "date" not in res and res.get("local_date"):
+                merged["date"] = str(res["local_date"])
+            if "local_date" not in res and res.get("date"):
+                merged["local_date"] = str(res["date"])
+            if "weekday" not in res and res.get("weekday_cn"):
+                merged["weekday"] = str(res["weekday_cn"])
+            if "weekday_cn" not in res and res.get("weekday"):
+                merged["weekday_cn"] = str(res["weekday"])
+            if "day_type" not in merged or not merged.get("day_type"):
+                merged["day_type"] = fallback["day_type"]
+            dt_val = str(merged.get("day_type") or "").strip().lower()
+            merged["is_weekend"] = (
+                dt_val in ("weekend", "周末")
+                if "day_type" in res
+                else bool(res.get("is_weekend", fallback_is_weekend))
+            )
+
+            explicit_summary = str(res.get("summary") or "").strip()
+            if explicit_summary:
+                merged["summary"] = explicit_summary
+            else:
+                rebuilt = build_calendar_summary(merged)
+                merged["summary"] = rebuilt or fallback["summary"]
+            return merged
+
+        if isinstance(res, str) and res.strip():
+            fallback["summary"] = res.strip()
             return fallback
 
-        try:
-            fn = self.calendar_fn
-            if not callable(fn):
-                for attr in ("get_context", "build_context", "get_calendar_context", "build_calendar_context"):
-                    cand = getattr(fn, attr, None)
-                    if callable(cand):
-                        fn = cand
-                        break
-            if not callable(fn):
-                return fallback
-
-            try:
-                res = fn(target_dt)
-            except TypeError:
-                res = fn(target_dt.date())
-            if inspect.isawaitable(res):
-                res = await res
-            if isinstance(res, dict):
-                merged = dict(fallback)
-                merged.update(res)
-                if not merged.get("summary"):
-                    merged["summary"] = fallback["summary"]
-                return merged
-            if isinstance(res, str) and res.strip():
-                fallback["summary"] = res.strip()
-                return fallback
-        except Exception as exc:
-            logger.warning("calendar_fn failed, using local fallback: %s", exc)
+        logger.warning("calendar_fn returned unexpected value %r; using lightweight fallback", type(res).__name__)
         return fallback
+
+    async def _load_planner_continuity_context(
+        self,
+        character_id: str,
+        target_date: str,
+        now_utc: datetime,
+    ) -> dict[str, Any]:
+        """Load lightweight continuity context for schedule_planner: yesterday's diary, active planned items, qualitative mood."""
+        result: dict[str, Any] = {
+            "yesterday_diary": "",
+            "active_plans": [],
+            "mood_whisper": "",
+            "is_warm_mood": False,
+        }
+        try:
+            yesterday_str = (date.fromisoformat(target_date) - timedelta(days=1)).isoformat()
+            diary_row = await self.db.fetchone(
+                """
+                SELECT content
+                FROM memories
+                WHERE character_id = ?
+                  AND tier = 'diary'
+                  AND status = 'active'
+                  AND diary_date = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (character_id, yesterday_str),
+            )
+            if diary_row is not None and str(diary_row["content"] or "").strip():
+                result["yesterday_diary"] = _truncate_clean(str(diary_row["content"]), 80)
+        except Exception as exc:
+            logger.warning("Failed loading yesterday diary for planner (char=%s): %s", character_id, exc)
+
+        try:
+            plan_rows = await self.db.fetchall(
+                """
+                SELECT id, content, valid_from, valid_to
+                FROM memories
+                WHERE character_id = ?
+                  AND status = 'active'
+                  AND atom_type = 'planned'
+                ORDER BY importance DESC, created_at DESC, id DESC
+                """,
+                (character_id,),
+            )
+            active_plans: list[str] = []
+            skipped_expired = 0
+            skipped_not_yet_valid = 0
+            for row in plan_rows:
+                raw_vf = str(row["valid_from"] or "").strip()
+                if raw_vf:
+                    if _DATE_RE.fullmatch(raw_vf):
+                        if raw_vf > target_date:
+                            skipped_not_yet_valid += 1
+                            logger.debug(
+                                "Skipped not-yet-valid planned memory id=%s (valid_from=%s > %s) for char=%s",
+                                row["id"],
+                                raw_vf,
+                                target_date,
+                                character_id,
+                            )
+                            continue
+                    else:
+                        vf_dt = _parse_iso_utc(raw_vf)
+                        if vf_dt is not None and vf_dt > now_utc:
+                            skipped_not_yet_valid += 1
+                            logger.debug(
+                                "Skipped not-yet-valid planned memory id=%s (valid_from=%s) for char=%s",
+                                row["id"],
+                                raw_vf,
+                                character_id,
+                            )
+                            continue
+                raw_vt = str(row["valid_to"] or "").strip()
+                if raw_vt:
+                    if _DATE_RE.fullmatch(raw_vt):
+                        if raw_vt < target_date:
+                            skipped_expired += 1
+                            logger.debug(
+                                "Skipped expired planned memory id=%s (valid_to=%s < %s) for char=%s",
+                                row["id"],
+                                raw_vt,
+                                target_date,
+                                character_id,
+                            )
+                            continue
+                    else:
+                        vt_dt = _parse_iso_utc(raw_vt)
+                        if vt_dt is not None and vt_dt <= now_utc:
+                            skipped_expired += 1
+                            logger.debug(
+                                "Skipped expired planned memory id=%s (valid_to=%s) for char=%s",
+                                row["id"],
+                                raw_vt,
+                                character_id,
+                            )
+                            continue
+                text = _truncate_clean(str(row["content"] or ""), 60)
+                if text and text not in active_plans:
+                    active_plans.append(text)
+                if len(active_plans) >= 2:
+                    break
+            if skipped_expired > 0 or skipped_not_yet_valid > 0:
+                logger.info(
+                    "Filtered planned memories for schedule planner (char=%s date=%s): "
+                    "selected=%d skipped_expired=%d skipped_not_yet_valid=%d",
+                    character_id,
+                    target_date,
+                    len(active_plans),
+                    skipped_expired,
+                    skipped_not_yet_valid,
+                )
+            result["active_plans"] = active_plans
+        except Exception as exc:
+            logger.warning("Failed loading planned memories for planner (char=%s): %s", character_id, exc)
+
+        try:
+            st_row = await self.db.fetchone(
+                """
+                SELECT mood_joy, mood_anger, mood_sorrow, mood_fear, conditions_json
+                FROM character_states
+                WHERE character_id = ?
+                """,
+                (character_id,),
+            )
+            if st_row is not None:
+                whisper = format_mood_whisper(st_row, now=now_utc)
+                if whisper:
+                    result["mood_whisper"] = whisper
+
+                joy = float(st_row["mood_joy"] if st_row["mood_joy"] is not None else 6.0)
+                anger = float(st_row["mood_anger"] if st_row["mood_anger"] is not None else 6.0)
+                sorrow = float(st_row["mood_sorrow"] if st_row["mood_sorrow"] is not None else 6.0)
+                fear = float(st_row["mood_fear"] if st_row["mood_fear"] is not None else 6.0)
+
+                has_warm_cond = False
+                for cond in _parse_json_list(st_row["conditions_json"]):
+                    if not isinstance(cond, dict):
+                        continue
+                    label = str(cond.get("label") or "").strip()
+                    if not label:
+                        continue
+                    exp_dt = _parse_iso_utc(cond.get("expires_at"))
+                    if exp_dt is not None and exp_dt <= now_utc:
+                        continue
+                    if label == CARE_WARMTH_LABEL or any(k in label for k in ("回暖", "暖", "照顾")):
+                        has_warm_cond = True
+                        break
+
+                if has_warm_cond or (joy >= 7.0 and max(anger, sorrow, fear) < 7.5):
+                    result["is_warm_mood"] = True
+        except Exception as exc:
+            logger.warning("Failed loading mood state for planner (char=%s): %s", character_id, exc)
+
+        return result
+
+    async def _load_active_fridge_notes(self, now_utc: datetime) -> list[str]:
+        """Read up to 3 non-expired living-room fridge notes from system_config.fridge_notes_json."""
+        try:
+            raw = await self.db.get_config("fridge_notes_json", [])
+        except Exception as exc:
+            logger.warning("Failed reading fridge_notes_json from system_config: %s", exc)
+            return []
+
+        items = _parse_json_list(raw)
+        active: list[str] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                logger.debug("Skipped non-dict fridge_notes_json entry: %r", entry)
+                continue
+            text = _truncate_clean(str(entry.get("text") or ""), 120)
+            if not text:
+                logger.debug("Skipped empty fridge_notes_json entry: %r", entry)
+                continue
+            exp_dt = _parse_iso_utc(entry.get("expires_at"))
+            if exp_dt is None:
+                logger.debug("Skipped fridge note without valid expires_at: id=%r", entry.get("id"))
+                continue
+            if exp_dt <= now_utc:
+                logger.debug(
+                    "Filtered expired fridge note id=%r (expires_at=%s <= now=%s)",
+                    entry.get("id"),
+                    entry.get("expires_at"),
+                    now_utc.isoformat(),
+                )
+                continue
+            active.append(text)
+            if len(active) >= 3:
+                break
+        return active
 
     async def _read_config_dict_in_conn(self, conn: Any, key: str) -> dict[str, Any]:
         async with conn.execute("SELECT value_json FROM system_config WHERE key = ?", (key,)) as cur:
@@ -4079,6 +4370,9 @@ class ScheduleService:
         )
 
         calendar_ctx = await self._resolve_calendar_context(target_dt)
+        now_utc = local_dt.astimezone(timezone.utc)
+        continuity_ctx = await self._load_planner_continuity_context(character_id, target_date, now_utc)
+        fridge_notes = await self._load_active_fridge_notes(now_utc)
         repeat_motifs = await extract_recent_repeat_motifs(self.db, character_id, target_date, days=3)
         persona_profile = "\n".join(part for part in (
             str(char_row.get("short_bio") or "").strip(),
@@ -4278,24 +4572,69 @@ class ScheduleService:
             "睡前准备、犯困或赖床未起请明确写出「睡前/准备睡/犯困/赖床」；起床洗漱、换睡衣或刷手机等清醒活动切勿写成睡眠。"
         )
 
+        has_special_day = bool(
+            calendar_ctx.get("festival")
+            or calendar_ctx.get("important_events")
+            or calendar_ctx.get("important_event_details")
+        )
+        is_warm_mood = bool(continuity_ctx.get("is_warm_mood"))
+        gift_outfit_hint = ""
+        if not outfit_locked and wardrobe_brief_text.strip() and (has_special_day or is_warm_mood):
+            warm_reasons: list[str] = []
+            if has_special_day:
+                warm_reasons.append("今天恰逢节日或特别纪念日")
+            if is_warm_mood:
+                warm_reasons.append("此刻心境偏暖")
+            gift_outfit_hint = (
+                f"穿搭倾向（温和参考，勿违背季节天气）：{'且'.join(warm_reasons)}，"
+                "若衣橱里有合适今日季节的 [你送的礼物] 或心头好，可以优先挑选换上。\n"
+            )
+
         if outfit_locked and locked_outfit_line:
             wardrobe_block = f"今日穿搭（用户已锁定，请保持一致勿改动）：{locked_outfit_line}\n"
         elif wardrobe_brief_text.strip():
             wardrobe_block = (
                 "角色衣橱清单（按今日天气/季节与近3天不重样优先挑选，选中请把精确 id 填入 outfit_item_id）：\n"
                 f"{wardrobe_brief_text}\n"
+                f"{gift_outfit_hint}"
             )
         else:
             wardrobe_block = "角色衣橱清单：（当前衣橱为空，请结合人设、天气与季节自由搭配，outfit_item_id 填 null）\n"
+
+        continuity_lines: list[str] = []
+        if continuity_ctx.get("yesterday_diary"):
+            continuity_lines.append(f"- 昨日日记摘录：{continuity_ctx['yesterday_diary']}")
+        if continuity_ctx.get("active_plans"):
+            continuity_lines.append(f"- 记挂的未过期约定：{'；'.join(continuity_ctx['active_plans'])}")
+        if continuity_ctx.get("mood_whisper"):
+            continuity_lines.append(f"- 当前心境氛围：{continuity_ctx['mood_whisper']}")
+        continuity_block = (
+            "昨日余韵与心愿参考（仅作今日情绪延续与灵感参考，未落实约定请按计划排入，严禁提前虚构已完成结果）：\n"
+            + "\n".join(continuity_lines)
+            + "\n"
+            if continuity_lines
+            else ""
+        )
+
+        fridge_block = (
+            "客厅冰箱上的便签（用户留下的近期小纸条，可自然融入今日安排参考）：\n"
+            + "\n".join(f"- {note}" for note in fridge_notes)
+            + "\n"
+            if fridge_notes
+            else ""
+        )
 
         def _build_planner_user_prompt(
             persona_label: str | None,
             persona_body: str | None,
             *,
             bio_override: str | None = None,
+            include_flavor_context: bool = True,
         ) -> str:
             bio_text = bio_override if bio_override is not None else (char_row.get("short_bio") or "无")
             persona_block = f"{persona_label}：\n{persona_body}\n" if (persona_label and persona_body) else ""
+            flavor_continuity = continuity_block if include_flavor_context else ""
+            flavor_fridge = fridge_block if include_flavor_context else ""
             return (
                 f"角色：{char_row['name']}（id={character_id}）\n"
                 f"专属卧室：{own_bedroom_label}\n"
@@ -4305,6 +4644,8 @@ class ScheduleService:
                 f"日期与历法：{calendar_ctx.get('summary') or target_date}\n"
                 f"已有今日{world_name}天气（如非空可沿用或保持一致）：{existing_weather or '未定'}\n"
                 f"{wardrobe_block}"
+                f"{flavor_continuity}"
+                f"{flavor_fridge}"
                 f"近3天高频复读意象（今日请勿连续复刻）：{repeat_text}\n"
                 f"同伴当日零星动向参考（仅作偶遇灵感，严禁逐小时跟随或照抄）：\n{peer_text}\n"
                 f"合法房间列表（room_id 必须严格匹配）：\n{rooms_text}\n"
@@ -4331,6 +4672,10 @@ class ScheduleService:
             "persona_profile_chars": len(persona_profile),
             "wardrobe_item_count": len(wardrobe_brief_items),
             "outfit_locked": outfit_locked,
+            "has_yesterday_diary": bool(continuity_ctx.get("yesterday_diary")),
+            "active_plans_count": len(continuity_ctx.get("active_plans") or []),
+            "fridge_notes_count": len(fridge_notes),
+            "warm_or_special_day_gift_hint": bool(gift_outfit_hint),
             "slots": [
                 {"slot_key": "planner_system", "rendered_text": system_prompt},
                 {"slot_key": "planner_input", "rendered_text": user_prompt},
@@ -4629,6 +4974,7 @@ class ScheduleService:
                             None,
                             None,
                             bio_override=safe_bio,
+                            include_flavor_context=False,
                         )
                         minimal_manifest = {
                             **manifest,
@@ -8868,6 +9214,8 @@ class ScheduleService:
                 int(s.get("duration_minutes") or 60),
                 str(s["room_id"] or ""),
                 str(s["activity"] or ""),
+                str(s.get("detail_note") or ""),
+                str(s.get("companion_with_json") or ""),
                 str(s["status"] or ""),
                 str(s["execution_receipt"] or ""),
             )
@@ -8889,6 +9237,61 @@ class ScheduleService:
             and not wants_timeline
         )
 
+        identity_index = await _load_character_identity_index(self.db)
+        user_persona_cfg = await self.db.get_config("user_persona", {})
+        raw_user_name = (
+            str(user_persona_cfg.get("name") or "").strip()
+            if isinstance(user_persona_cfg, dict)
+            else ""
+        )
+        user_display_name = raw_user_name if (raw_user_name and raw_user_name != "你") else "用户"
+
+        def _resolve_companion_names(raw_comp: Any) -> list[str]:
+            names: list[str] = []
+            seen: set[str] = set()
+            by_id = identity_index.get("by_id") or {}
+            token_to_id = identity_index.get("token_to_id") or {}
+            for item in _parse_json_list(raw_comp):
+                tok = str(item or "").strip()
+                if not tok:
+                    continue
+                low = tok.lower()
+                if low == "user":
+                    resolved_name = user_display_name
+                else:
+                    cid = tok if tok in by_id else token_to_id.get(low)
+                    if cid is not None:
+                        if cid == character_id:
+                            continue
+                        resolved_name = str(by_id[cid].get("name") or "").strip()
+                        if not resolved_name:
+                            continue
+                    elif low.startswith("char_"):
+                        logger.debug(
+                            "Skipped unresolved internal companion id %r in prompt schedule context for char=%s",
+                            tok,
+                            character_id,
+                        )
+                        continue
+                    else:
+                        resolved_name = tok
+                if resolved_name and resolved_name not in seen:
+                    seen.add(resolved_name)
+                    names.append(resolved_name)
+            return names
+
+        def _format_slot_extras(slot: dict[str, Any]) -> str:
+            extras: list[str] = []
+            act_compact = re.sub(r"\s+", "", str(slot.get("activity") or ""))
+            clean_note = _truncate_clean(str(slot.get("detail_note") or ""), 40)
+            note_compact = re.sub(r"\s+", "", clean_note)
+            if clean_note and note_compact and note_compact not in act_compact:
+                extras.append(clean_note)
+            comp_names = _resolve_companion_names(slot.get("companion_with_json"))
+            if comp_names:
+                extras.append(f"同行：{'、'.join(comp_names)}")
+            return f"（{'；'.join(extras)}）" if extras else ""
+
         # Render live_schedule_text (strictly single-newline, zero blank lines for dynamic-block safety)
         def _loc_label(slot: dict[str, Any]) -> str:
             pname = str(slot.get("place_name") or "").strip()
@@ -8903,7 +9306,10 @@ class ScheduleService:
 
         if cur_slot is not None:
             cur_tag = _format_slot_status_tag(str(cur_slot["status"]), cur_slot.get("execution_receipt"))
-            cur_anchor = f"当前安排({_time_label(cur_slot)})：{_loc_label(cur_slot)} · {cur_slot['activity']} {cur_tag}"
+            cur_extra = _format_slot_extras(cur_slot)
+            cur_anchor = (
+                f"当前安排({_time_label(cur_slot)})：{_loc_label(cur_slot)} · {cur_slot['activity']}{cur_extra} {cur_tag}"
+            )
         elif state_row is not None and state_row["activity_text"]:
             basis_tag = "[已确认]" if state_row["activity_basis"] == "confirmed" else "[计划中/未确认执行]"
             cur_anchor = f"当前安排({current_hour:02d}:00)：{state_row['activity_text']} {basis_tag}"
@@ -8916,9 +9322,10 @@ class ScheduleService:
             lines = [cur_anchor]
             if next3_slots:
                 lines.append("未来3小时日程：")
-                for s in next3_slots:
+                for idx, s in enumerate(next3_slots):
                     tag = _format_slot_status_tag(str(s["status"]), s.get("execution_receipt"))
-                    lines.append(f"- {_time_label(s)} {_loc_label(s)} · {s['activity']} {tag}")
+                    extra = _format_slot_extras(s) if idx == 0 else ""
+                    lines.append(f"- {_time_label(s)} {_loc_label(s)} · {s['activity']}{extra} {tag}")
             live_schedule_text = "\n".join(lines)
 
         # Render on_demand_timeline_text (0 tokens when not asked!)
@@ -8933,25 +9340,53 @@ class ScheduleService:
                     and (int(s.get("start_minute") or 0) + int(s.get("duration_minutes") or 60)) <= current_minute
                 )
             ]
-            # Also gather today's backstage records visible to this character
-            day_start_utc = datetime(local_dt.year, local_dt.month, local_dt.day, tzinfo=tz).astimezone(timezone.utc)
-            day_start_iso = day_start_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            # Also gather today's backstage records visible to this character (with real speaker names)
+            day_start_local = datetime(local_dt.year, local_dt.month, local_dt.day, tzinfo=tz)
+            day_start_iso = day_start_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            day_end_iso = (day_start_local + timedelta(days=1)).astimezone(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.%fZ"
+            )
             backstage_rows = await self.db.fetchall(
                 """
-                SELECT content, visible_char_ids_json, created_at
-                FROM timeline_messages
-                WHERE channel = 'backstage' AND recalled_at IS NULL AND created_at >= ?
-                ORDER BY seq ASC
+                SELECT tm.sender_id, tm.content, tm.visible_char_ids_json, tm.created_at,
+                       c.name AS sender_name, r.name AS room_name
+                FROM timeline_messages tm
+                LEFT JOIN characters c ON c.id = tm.sender_id
+                LEFT JOIN rooms r ON r.id = tm.room_id
+                WHERE tm.channel = 'backstage'
+                  AND tm.recalled_at IS NULL
+                  AND tm.created_at >= ?
+                  AND tm.created_at < ?
+                  AND EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)
+                ORDER BY tm.seq ASC
                 LIMIT 20
                 """,
-                (day_start_iso,),
+                (day_start_iso, day_end_iso, character_id),
             )
+            by_id_map = identity_index.get("by_id") or {}
             backstage_notes: list[str] = []
             for br in backstage_rows:
-                if character_id in _parse_json_list(br["visible_char_ids_json"]):
-                    snippet = _truncate_clean(str(br["content"] or ""), 80)
-                    if snippet:
-                        backstage_notes.append(f"- [幕后发生] {snippet}")
+                if character_id not in _parse_json_list(br["visible_char_ids_json"]):
+                    logger.warning(
+                        "On-demand timeline backstage isolation safeguard blocked row for char=%s",
+                        character_id,
+                    )
+                    continue
+                snippet = _truncate_clean(str(br["content"] or ""), 80)
+                if not snippet:
+                    continue
+                sid = str(br["sender_id"] or "").strip()
+                speaker_name = str(br["sender_name"] or "").strip()
+                if not speaker_name and sid in by_id_map:
+                    speaker_name = str(by_id_map[sid].get("name") or "").strip()
+                if not speaker_name:
+                    speaker_name = "同伴"
+                bs_dt = _parse_iso_utc(br["created_at"])
+                hhmm = bs_dt.astimezone(tz).strftime("%H:%M") if bs_dt is not None else ""
+                room_nm = str(br["room_name"] or "").strip()
+                prefix_parts = [p for p in (hhmm, room_nm) if p]
+                prefix = f"{' '.join(prefix_parts)} · " if prefix_parts else ""
+                backstage_notes.append(f"- [幕后发生] {prefix}{speaker_name}：{snippet}")
 
             if not past_slots and not backstage_notes:
                 on_demand_timeline_text = (
@@ -8959,15 +9394,17 @@ class ScheduleService:
                 )
             else:
                 tl_lines = [
-                    "当日已过时段真实时间线（仅 completed 有回执项表示已确认执行，planned 仅是原计划、不可说成已完成）："
+                    "当日已过时段真实时间线（仅带执行回执的条目代表确实发生，标注为「未确认执行」的条目仅为原计划、严禁说成已完成）："
                 ]
                 for s in past_slots:
                     st = str(s["status"])
                     rcpt = (s.get("execution_receipt") or "").strip()
-                    if st == "completed" and rcpt:
-                        mark = f"[completed/已确认: {rcpt}]"
+                    if rcpt:
+                        mark = f"[{st}/已确认执行: {rcpt}]"
                     elif st == "completed":
-                        mark = "[completed/已确认]"
+                        mark = "[已过原计划/未确认执行]"
+                    elif st == "skipped":
+                        mark = f"[{st}/已跳过]"
                     else:
                         mark = f"[{st}/仅计划未确认执行]"
                     tl_lines.append(f"- {_time_label(s)} {_loc_label(s)} · {s['activity']} {mark}")

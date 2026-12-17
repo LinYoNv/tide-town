@@ -6,7 +6,7 @@
 # to snapshot rp_town.db, verifies PRAGMA integrity_check, bundles app.secret
 # (chmod 600) + SHA-256 manifest into an atomic rp-town-backup-<TS>.tar.gz,
 # packages persistent media asset directories (map-assets, wardrobe-assets,
-# generated-images, uploads, character-assets; excludes rebuildable audio/
+# generated-images, uploads, character-assets, user-assets; excludes rebuildable audio/
 # cache) into a matching-timestamp media-<TS>.tar.gz + .sha256 sidecar, and
 # prunes old archives to strictly retain only the latest N backups (default: 5).
 #
@@ -199,54 +199,23 @@ FINAL_MEDIA_ARCHIVE="${BACKUP_DIR}/media-${STAMP}.tar.gz"
 FINAL_MEDIA_SHA="${FINAL_MEDIA_ARCHIVE}.sha256"
 MEDIA_ARCHIVE_BASENAME="media-${STAMP}.tar.gz"
 
-# Package persistent media directories (explicitly excluding rebuildable audio/ cache)
-MEDIA_CANDIDATE_DIRS=("map-assets" "wardrobe-assets" "generated-images" "uploads" "character-assets")
-PRESENT_MEDIA_DIRS=()
-for mdir in "${MEDIA_CANDIDATE_DIRS[@]}"; do
-  if [[ -d "${DATA_DIR}/${mdir}" ]]; then
-    PRESENT_MEDIA_DIRS+=("$mdir")
-  fi
-done
-
-MEDIA_DIRS_CSV=""
-if (( ${#PRESENT_MEDIA_DIRS[@]} > 0 )); then
-  TMP_MEDIA_ARCHIVE="${BACKUP_DIR}/.${MEDIA_ARCHIVE_BASENAME}.tmp.$$.tar.gz"
-  TMP_MEDIA_SHA="${BACKUP_DIR}/.${MEDIA_ARCHIVE_BASENAME}.sha256.tmp.$$"
-  tar -czf "$TMP_MEDIA_ARCHIVE" -C "$DATA_DIR" "${PRESENT_MEDIA_DIRS[@]}"
-  chmod 600 "$TMP_MEDIA_ARCHIVE"
-  tar -tzf "$TMP_MEDIA_ARCHIVE" >/dev/null
-  MEDIA_DIRS_CSV="$(IFS=,; echo "${PRESENT_MEDIA_DIRS[*]}")"
-fi
-
-"$PYTHON_BIN" - "$SRC_DB" "$SRC_SECRET" "$STAGING_DIR" "$TMP_MEDIA_ARCHIVE" "$MEDIA_ARCHIVE_BASENAME" "$MEDIA_DIRS_CSV" "$TMP_MEDIA_SHA" <<'PYEOF'
+# Step 1: Online consistent SQLite snapshot + integrity_check + master secret FIRST.
+# Taking the SQLite snapshot BEFORE archiving media guarantees that any media file
+# referenced by the snapshotted DB was already written on disk and will be captured
+# in the subsequent media tar (preventing dangling DB references from mid-backup uploads).
+"$PYTHON_BIN" - "$SRC_DB" "$SRC_SECRET" "$STAGING_DIR" <<'PYEOF'
 import base64
-import hashlib
-import json
 import os
 import sqlite3
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 src_db = Path(sys.argv[1])
 src_secret = Path(sys.argv[2])
 staging_dir = Path(sys.argv[3])
-tmp_media_arg = sys.argv[4]
-media_basename = sys.argv[5]
-media_dirs_csv = sys.argv[6]
-tmp_media_sha_arg = sys.argv[7]
 
 dst_db = staging_dir / "rp_town.db"
 dst_secret = staging_dir / "app.secret"
-manifest_path = staging_dir / "backup_manifest.json"
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def write_bytes_strict(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -279,7 +248,7 @@ finally:
 
 os.chmod(dst_db, 0o600)
 
-# 2. Verify snapshot integrity immediately before packaging
+# 2. Verify snapshot integrity immediately before archiving media
 check_conn = sqlite3.connect(str(dst_db))
 try:
     rows = check_conn.execute("PRAGMA integrity_check;").fetchall()
@@ -302,6 +271,72 @@ if not valid_secret:
     raise SystemExit(f"Master secret at {src_secret} has unexpected format/length")
 
 write_bytes_strict(dst_secret, secret_bytes, 0o600)
+PYEOF
+
+# Step 2: Package persistent media directories AFTER DB snapshot (explicitly excluding rebuildable audio/ cache)
+MEDIA_CANDIDATE_DIRS=("map-assets" "wardrobe-assets" "generated-images" "uploads" "character-assets" "user-assets")
+PRESENT_MEDIA_DIRS=()
+for mdir in "${MEDIA_CANDIDATE_DIRS[@]}"; do
+  if [[ -d "${DATA_DIR}/${mdir}" ]]; then
+    PRESENT_MEDIA_DIRS+=("$mdir")
+  fi
+done
+
+MEDIA_DIRS_CSV=""
+if (( ${#PRESENT_MEDIA_DIRS[@]} > 0 )); then
+  TMP_MEDIA_ARCHIVE="${BACKUP_DIR}/.${MEDIA_ARCHIVE_BASENAME}.tmp.$$.tar.gz"
+  TMP_MEDIA_SHA="${BACKUP_DIR}/.${MEDIA_ARCHIVE_BASENAME}.sha256.tmp.$$"
+  tar -czf "$TMP_MEDIA_ARCHIVE" -C "$DATA_DIR" "${PRESENT_MEDIA_DIRS[@]}"
+  chmod 600 "$TMP_MEDIA_ARCHIVE"
+  tar -tzf "$TMP_MEDIA_ARCHIVE" >/dev/null
+  MEDIA_DIRS_CSV="$(IFS=,; echo "${PRESENT_MEDIA_DIRS[*]}")"
+fi
+
+# Step 3: Compute SHA-256 sidecar & write checksum manifest (metadata only, zero plaintext secrets)
+"$PYTHON_BIN" - "$STAGING_DIR" "$TMP_MEDIA_ARCHIVE" "$MEDIA_ARCHIVE_BASENAME" "$MEDIA_DIRS_CSV" "$TMP_MEDIA_SHA" <<'PYEOF'
+import hashlib
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+staging_dir = Path(sys.argv[1])
+tmp_media_arg = sys.argv[2]
+media_basename = sys.argv[3]
+media_dirs_csv = sys.argv[4]
+tmp_media_sha_arg = sys.argv[5]
+
+dst_db = staging_dir / "rp_town.db"
+dst_secret = staging_dir / "app.secret"
+manifest_path = staging_dir / "backup_manifest.json"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_bytes_strict(path: Path, data: bytes, mode: int = 0o600) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), flags, mode)
+    try:
+        view = memoryview(data)
+        written = 0
+        total = len(view)
+        while written < total:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write to {path}: {written}/{total}")
+            written += n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(path, mode)
+
 
 # 4. Compute optional media archive SHA-256 and write .sha256 sidecar
 media_meta = None

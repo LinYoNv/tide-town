@@ -309,70 +309,88 @@ export function MessageContextMenu({
   const sheetPreview = formatMenuPreviewExcerpt(previewText, '选择一条消息操作');
 
   const renderGroups = () =>
-    groups.map((group, groupIdx) => (
-      <Fragment key={group.id}>
-        {groupIdx > 0 && (
+    groups.map((group, groupIdx) => {
+      const isDangerGroup = group.id === 'danger';
+      return (
+        <Fragment key={group.id}>
+          {groupIdx > 0 && (
+            <div
+              role="separator"
+              className={
+                isSheet
+                  ? isDangerGroup
+                    ? 'my-2.5 h-px bg-[#EADFD2]'
+                    : 'my-1.5 h-px bg-[#EFE8DC]'
+                  : 'my-1 h-px bg-[#EFE8DC]'
+              }
+            />
+          )}
           <div
-            role="separator"
-            className={isSheet ? 'my-1.5 h-px bg-[#EFE8DC]' : 'my-1 h-px bg-[#EFE8DC]'}
-          />
-        )}
-        <div role="group" aria-label={group.label} className="space-y-0.5">
-          {group.items.map((item) => {
-            const flatIdx = itemIndexById.get(item.id) ?? -1;
-            const isDanger = item.tone === 'danger';
-            const isActiveHighlight = Boolean(item.active) && !isDanger;
+            role="group"
+            aria-label={group.label}
+            data-menu-group={group.id}
+            className={
+              isSheet && isDangerGroup
+                ? 'space-y-0.5 rounded-2xl bg-[#FDF6F5] border border-[#F3D8D4]/85 p-1'
+                : 'space-y-0.5'
+            }
+          >
+            {group.items.map((item) => {
+              const flatIdx = itemIndexById.get(item.id) ?? -1;
+              const isDanger = item.tone === 'danger';
+              const isActiveHighlight = Boolean(item.active) && !isDanger;
 
-            const toneCls = isDanger
-              ? 'text-[#B53D37] hover:bg-[#FDF0EF] hover:text-[#9E2F2A] active:bg-[#FAE3E1]'
-              : isActiveHighlight
-                ? 'text-[#B35B3D] bg-[#FCEEE8]/55 hover:bg-[#FCEEE8] active:bg-[#F7E0D5]'
-                : 'text-[#3A312B] hover:bg-[#F5EFE6] hover:text-[#2C2520] active:bg-[#ECE3D6]';
+              const toneCls = isDanger
+                ? 'text-[#B53D37] hover:bg-[#FDF0EF] hover:text-[#9E2F2A] active:bg-[#FAE3E1]'
+                : isActiveHighlight
+                  ? 'text-[#B35B3D] bg-[#FCEEE8]/55 hover:bg-[#FCEEE8] active:bg-[#F7E0D5]'
+                  : 'text-[#3A312B] hover:bg-[#F5EFE6] hover:text-[#2C2520] active:bg-[#ECE3D6]';
 
-            const sizeCls = isSheet
-              ? 'min-h-[46px] px-3.5 py-2.5 text-[14px] gap-3 rounded-2xl'
-              : 'min-h-[36px] px-2.5 py-1.5 text-[13px] gap-2.5 rounded-xl';
+              const sizeCls = isSheet
+                ? 'min-h-[46px] px-3.5 py-2.5 text-[14px] gap-3 rounded-xl'
+                : 'min-h-[36px] px-2.5 py-1.5 text-[13px] gap-2.5 rounded-xl';
 
-            const iconSizeCls = isSheet ? 'w-4 h-4' : 'w-3.5 h-3.5';
+              const iconSizeCls = isSheet ? 'w-4 h-4' : 'w-3.5 h-3.5';
 
-            return (
-              <button
-                key={item.id}
-                ref={(el) => {
-                  if (flatIdx >= 0) itemRefs.current[flatIdx] = el;
-                }}
-                type="button"
-                role="menuitem"
-                tabIndex={flatIdx === activeIndex ? 0 : -1}
-                data-testid={item.testId}
-                data-menu-action={item.id}
-                data-active={item.active ? 'true' : 'false'}
-                disabled={item.disabled}
-                aria-disabled={item.disabled || undefined}
-                aria-label={item.ariaLabel}
-                title={item.title}
-                onFocus={() => {
-                  if (flatIdx >= 0) setActiveIndex(flatIdx);
-                }}
-                onMouseEnter={() => {
-                  if (!item.disabled && flatIdx >= 0) setActiveIndex(flatIdx);
-                }}
-                onClick={(evt) => handleItemClick(item, evt)}
-                className={`w-full flex items-center justify-between font-medium text-left transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${sizeCls} ${toneCls} ${FOCUS_RING_INSET}`}
-              >
-                <span className="inline-flex items-center gap-2.5 min-w-0">
-                  {renderItemIcon(item, iconSizeCls)}
-                  <span className="truncate">{item.label}</span>
-                </span>
-                {item.id === 'bookmark' && item.active && (
-                  <span className="text-[10px] font-medium text-[#C86D4E] shrink-0">已收藏</span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </Fragment>
-    ));
+              return (
+                <button
+                  key={item.id}
+                  ref={(el) => {
+                    if (flatIdx >= 0) itemRefs.current[flatIdx] = el;
+                  }}
+                  type="button"
+                  role="menuitem"
+                  tabIndex={flatIdx === activeIndex ? 0 : -1}
+                  data-testid={item.testId}
+                  data-menu-action={item.id}
+                  data-active={item.active ? 'true' : 'false'}
+                  disabled={item.disabled}
+                  aria-disabled={item.disabled || undefined}
+                  aria-label={item.ariaLabel}
+                  title={item.title}
+                  onFocus={() => {
+                    if (flatIdx >= 0) setActiveIndex(flatIdx);
+                  }}
+                  onMouseEnter={() => {
+                    if (!item.disabled && flatIdx >= 0) setActiveIndex(flatIdx);
+                  }}
+                  onClick={(evt) => handleItemClick(item, evt)}
+                  className={`w-full flex items-center justify-between font-medium text-left transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${sizeCls} ${toneCls} ${FOCUS_RING_INSET}`}
+                >
+                  <span className="inline-flex items-center gap-2.5 min-w-0">
+                    {renderItemIcon(item, iconSizeCls)}
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.id === 'bookmark' && item.active && (
+                    <span className="text-[10px] font-medium text-[#C86D4E] shrink-0">已收藏</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </Fragment>
+      );
+    });
 
   const content = isSheet ? (
     <div
@@ -413,18 +431,24 @@ export function MessageContextMenu({
           <div className="text-xs text-[#8E8176] truncate mt-0.5">{sheetPreview}</div>
         </div>
         {renderGroups()}
-        <button
-          type="button"
-          onClick={(evt) => {
-            if (trigger === 'touch' && !sawFreshMenuPointerDownRef.current && evt.detail > 0) {
-              return;
-            }
-            onCloseRef.current('dismiss');
-          }}
-          className={`mt-2.5 w-full min-h-[46px] rounded-2xl bg-[#F4EFE6] hover:bg-[#ECE3D5] active:bg-[#E5DAC8] text-sm font-medium text-[#5C5047] transition-colors cursor-pointer ${FOCUS_RING_INSET}`}
+        <div
+          data-testid="msg-context-menu-cancel-section"
+          className="mt-4 pt-3 border-t-2 border-[#EFE8DC]"
         >
-          取消
-        </button>
+          <button
+            type="button"
+            data-testid="msg-context-menu-cancel"
+            onClick={(evt) => {
+              if (trigger === 'touch' && !sawFreshMenuPointerDownRef.current && evt.detail > 0) {
+                return;
+              }
+              onCloseRef.current('dismiss');
+            }}
+            className={`w-full min-h-[48px] rounded-2xl bg-[#F4EFE6] hover:bg-[#ECE3D5] active:bg-[#E5DAC8] border border-[#E6DACB] text-sm font-medium text-[#534840] transition-colors cursor-pointer ${FOCUS_RING_INSET}`}
+          >
+            取消
+          </button>
+        </div>
       </div>
     </div>
   ) : (

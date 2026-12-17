@@ -446,8 +446,8 @@ async def _close_relay_env(env: dict[str, Any]) -> None:
 
 @pytest.mark.asyncio
 async def test_v1_0_0_version_and_default_relay_config_contract(tmp_path: Path) -> None:
-    """Verify APP_VERSION == '1.0.0', default relay config keys, clamping, and old-DB missing-row fallback."""
-    assert APP_VERSION == "1.0.0"
+    """Verify APP_VERSION == '1.1.0', default relay config keys, clamping, and old-DB missing-row fallback."""
+    assert APP_VERSION == "1.1.0"
     assert DEFAULT_MAX_BOT_CHAIN == 2
     assert MAX_BOT_CHAIN_HARD_LIMIT == 4
     assert DEFAULT_ALLOW_BANTER is True

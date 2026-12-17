@@ -821,6 +821,8 @@ async def test_backstage_theater_daily_diary_and_proactive_context_include_weath
         assert "燕麦针织开衫" in diary_user
 
         # --- Part B: ProactiveEngine context & PersonaJudge prompt ---
+        # User is in another room so char_a in home_living is eligible for phone DM proactive messaging.
+        await db.set_config("user_room_id", "home_my_bedroom")
         await db.set_config("proactive_config", {"enabled": True, "ntfy_enabled": False})
         proactive_llm = StubLLM(
             responses=[

@@ -112,6 +112,8 @@ async def _init_env(
     db = Database(settings.db_path)
     await db.connect()
     await run_migrations(db)
+    # Place user in a different room from char_a ('home_living') so phone DM proactive push is eligible.
+    await db.set_config("user_room_id", "home_my_bedroom")
     secrets = SecretManager(settings.secret_path)
 
     now_iso = utc_now_iso()

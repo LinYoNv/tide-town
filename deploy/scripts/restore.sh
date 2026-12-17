@@ -9,8 +9,8 @@
 # directories (700), cleans stale WAL/SHM files, and re-verifies in place.
 #
 # Usage:
-#   restore.sh --archive FILE [--media-archive FILE] [--target-dir DIR] [--force] [--python BIN]
-#   restore.sh FILE [--media-archive FILE] [--target-dir DIR] [--force] [--python BIN]
+#   restore.sh --archive FILE [--media-archive FILE | --db-only] [--target-dir DIR] [--force] [--python BIN]
+#   restore.sh FILE [--media-archive FILE | --db-only] [--target-dir DIR] [--force] [--python BIN]
 # =============================================================================
 
 set -Eeuo pipefail
@@ -66,6 +66,7 @@ ARCHIVE_PATH=""
 MEDIA_ARCHIVE_PATH=""
 TARGET_DIR="${RP_TOWN_DATA_DIR:-${ENV_DATA_DIR:-${REPO_DIR}/data}}"
 FORCE=0
+DB_ONLY=0
 PYTHON_BIN="${RP_TOWN_PYTHON:-}"
 
 usage() {
@@ -75,7 +76,11 @@ Usage: restore.sh [options] [ARCHIVE_FILE]
 Options:
   --archive FILE        Path to rp-town-backup-*.tar.gz archive (required)
   --media-archive FILE  Optional explicit path to media-*.tar.gz archive
-                        (auto-discovered next to --archive if omitted)
+                        (auto-discovered next to --archive if omitted; required
+                        whenever backup_manifest.json declares one unless --db-only)
+  --db-only             Restore only rp_town.db + app.secret, explicitly skipping
+                        any companion media-*.tar.gz archive declared in manifest
+                        (cannot be combined with --media-archive)
   --target-dir DIR      Target data directory to restore into
                         (default: $RP_TOWN_DATA_DIR, /etc/rp-town/rp-town.env, or <repo>/data)
   --force               Overwrite existing rp_town.db / app.secret / media dirs
@@ -114,6 +119,10 @@ while [[ $# -gt 0 ]]; do
       FORCE=1
       shift
       ;;
+    --db-only)
+      DB_ONLY=1
+      shift
+      ;;
     --python)
       [[ $# -ge 2 ]] || die "--python requires a value"
       PYTHON_BIN="$2"
@@ -143,6 +152,10 @@ done
 [[ -n "$ARCHIVE_PATH" ]] || die "Backup archive path is required (use --archive FILE or --help)"
 [[ -f "$ARCHIVE_PATH" ]] || die "Backup archive not found: ${ARCHIVE_PATH}"
 [[ -r "$ARCHIVE_PATH" ]] || die "Backup archive is not readable: ${ARCHIVE_PATH}"
+
+if (( DB_ONLY == 1 )) && [[ -n "$MEDIA_ARCHIVE_PATH" ]]; then
+  die "--db-only cannot be combined with --media-archive"
+fi
 
 if [[ -n "$MEDIA_ARCHIVE_PATH" ]]; then
   [[ -f "$MEDIA_ARCHIVE_PATH" ]] || die "Media archive not found: ${MEDIA_ARCHIVE_PATH}"
@@ -237,9 +250,9 @@ trap cleanup EXIT
 
 log "Validating and staging archive ${ARCHIVE_PATH}"
 
-# Safe extraction + manifest SHA-256 + optional media archive SHA-256 & safe staging
+# Safe extraction + manifest SHA-256 + companion media archive SHA-256 & safe staging
 # + SQLite integrity_check + master key validation
-"$PYTHON_BIN" - "$ARCHIVE_PATH" "$STAGING_DIR" "$MEDIA_ARCHIVE_PATH" <<'PYEOF'
+"$PYTHON_BIN" - "$ARCHIVE_PATH" "$STAGING_DIR" "$MEDIA_ARCHIVE_PATH" "$DB_ONLY" <<'PYEOF'
 import base64
 import hashlib
 import json
@@ -252,6 +265,7 @@ from pathlib import Path, PurePosixPath
 archive_path = Path(sys.argv[1])
 staging_dir = Path(sys.argv[2])
 explicit_media_arg = sys.argv[3]
+db_only = len(sys.argv) > 4 and sys.argv[4] == "1"
 allowed_names = {"rp_town.db", "app.secret", "backup_manifest.json"}
 allowed_media_roots = {
     "map-assets",
@@ -259,6 +273,7 @@ allowed_media_roots = {
     "generated-images",
     "uploads",
     "character-assets",
+    "user-assets",
 }
 
 
@@ -359,18 +374,40 @@ finally:
 if rows != [("ok",)]:
     raise SystemExit(f"SQLite integrity_check failed on staged DB: {rows!r}")
 
-# Resolve optional companion media-*.tar.gz archive
+# Resolve companion media-*.tar.gz archive (fail closed if manifest declares one that is missing,
+# unless the operator explicitly opted into --db-only).
 media_archive_path = None
 manifest_media = manifest.get("media_archive") if isinstance(manifest.get("media_archive"), dict) else None
-if explicit_media_arg:
+declared_media_name = str(manifest_media.get("filename") or "").strip() if manifest_media else ""
+
+if db_only:
+    if declared_media_name:
+        print(
+            f"[restore WARN] --db-only specified; skipping companion media archive declared in manifest: {declared_media_name}",
+            file=sys.stderr,
+        )
+elif explicit_media_arg:
     media_archive_path = Path(explicit_media_arg)
 else:
     archive_dir = archive_path.parent
-    if manifest_media and manifest_media.get("filename"):
-        cand = archive_dir / str(manifest_media["filename"])
-        if cand.is_file():
-            media_archive_path = cand
-    if media_archive_path is None:
+    if declared_media_name:
+        if (
+            "/" in declared_media_name
+            or "\\" in declared_media_name
+            or declared_media_name in (".", "..")
+            or Path(declared_media_name).name != declared_media_name
+        ):
+            raise SystemExit(f"Unsafe media_archive filename in backup_manifest.json: {declared_media_name!r}")
+        cand = archive_dir / declared_media_name
+        if not cand.is_file():
+            raise SystemExit(
+                f"Manifest declares companion media archive {declared_media_name!r}, "
+                f"but it was not found at {cand}. "
+                f"Place {declared_media_name} next to {archive_path.name}, pass --media-archive FILE, "
+                f"or pass --db-only to explicitly restore only the database and master secret."
+            )
+        media_archive_path = cand
+    else:
         base_name = archive_path.name
         if base_name.startswith("rp-town-backup-") and base_name.endswith(".tar.gz"):
             stamp = base_name[len("rp-town-backup-") : -len(".tar.gz")]
@@ -456,7 +493,7 @@ meta_out = {
 PYEOF
 
 # Prepare target directory and all standard + private media subdirs with 700 permissions
-ALL_DATA_SUBDIRS=("audio" "uploads" "map-assets" "wardrobe-assets" "generated-images" "character-assets")
+ALL_DATA_SUBDIRS=("audio" "uploads" "map-assets" "wardrobe-assets" "generated-images" "character-assets" "user-assets")
 mkdir -p "$TARGET_DIR"
 chmod 700 "$TARGET_DIR"
 for sub in "${ALL_DATA_SUBDIRS[@]}"; do
@@ -478,10 +515,14 @@ mv -f "$TMP_SECRET" "${TARGET_DIR}/app.secret"
 chmod 600 "${TARGET_DIR}/rp_town.db" "${TARGET_DIR}/app.secret"
 
 # Install staged media directories (if a companion media archive was verified & extracted)
-RESTORED_MEDIA_SUMMARY="media=none"
+if (( DB_ONLY == 1 )); then
+  RESTORED_MEDIA_SUMMARY="media=skipped(--db-only)"
+else
+  RESTORED_MEDIA_SUMMARY="media=none"
+fi
 if [[ -d "${STAGING_DIR}/media" ]]; then
   RESTORED_DIRS=()
-  for mdir in "map-assets" "wardrobe-assets" "generated-images" "uploads" "character-assets"; do
+  for mdir in "map-assets" "wardrobe-assets" "generated-images" "uploads" "character-assets" "user-assets"; do
     if [[ -d "${STAGING_DIR}/media/${mdir}" ]]; then
       TMP_MDIR="${TARGET_DIR}/.${mdir}.restore.$$"
       OLD_MDIR="${TARGET_DIR}/.${mdir}.old.$$"

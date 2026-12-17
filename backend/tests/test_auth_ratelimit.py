@@ -95,9 +95,10 @@ async def test_health_public_and_protected_routes_require_auth(tmp_path: Path) -
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             health = await client.get("/api/health")
             assert health.status_code == 200
+            from app.config import APP_VERSION
             assert health.json() == {
                 "status": "ok",
-                "version": "0.1.0",
+                "version": APP_VERSION,
                 "db": "ok",
                 "scheduler": "idle",
             }

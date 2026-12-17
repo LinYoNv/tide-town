@@ -26,6 +26,7 @@ class WSClient:
     client_type: str
     connected_at: str
     last_seen_at: str
+    session_id: str | None = None
 
 
 class WSHub:
@@ -43,7 +44,12 @@ class WSHub:
         self._send_timeout_s = max(0.5, float(send_timeout_s))
         self._max_ack_history = max(10, int(max_ack_history))
 
-    def register(self, websocket: Any, client_type: str = "web") -> WSClient:
+    def register(
+        self,
+        websocket: Any,
+        client_type: str = "web",
+        session_id: str | None = None,
+    ) -> WSClient:
         """Register an accepted WebSocket connection and return its WSClient entry."""
         normalized_type = client_type if client_type in VALID_CLIENT_TYPES else "web"
         if client_type not in VALID_CLIENT_TYPES:
@@ -51,20 +57,97 @@ class WSHub:
                 "Unknown WS client_type=%r; normalizing to 'web'",
                 client_type,
             )
+        normalized_session_id = (
+            session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+        )
         now = utc_now_iso()
         client = WSClient(
             websocket=websocket,
             client_type=normalized_type,
             connected_at=now,
             last_seen_at=now,
+            session_id=normalized_session_id,
         )
         self._clients[websocket] = client
         logger.info(
-            "WS client registered: client_type=%s active=%d",
+            "WS client registered: client_type=%s session_id=%s active=%d",
             normalized_type,
+            normalized_session_id or "-",
             len(self._clients),
         )
         return client
+
+    async def disconnect_sessions(
+        self,
+        *,
+        session_ids: set[str] | None = None,
+        keep_session_id: str | None = None,
+        close_code: int = 4401,
+        reason: str = "session_revoked",
+    ) -> int:
+        """Close and unregister active WebSocket connections matching the session filter.
+
+        - ``session_ids`` only: disconnects clients whose ``session_id`` is in ``session_ids``.
+        - ``keep_session_id`` only: disconnects all clients whose ``session_id != keep_session_id``
+          (including connections without a bound ``session_id``).
+        - Both set: disconnects clients in ``session_ids`` except ``keep_session_id``.
+        - Neither set: no-op returning 0.
+        """
+        normalized_keep = (
+            keep_session_id.strip()
+            if isinstance(keep_session_id, str) and keep_session_id.strip()
+            else None
+        )
+        target_ids: set[str] | None = None
+        if session_ids is not None:
+            target_ids = {s.strip() for s in session_ids if isinstance(s, str) and s.strip()}
+            if not target_ids:
+                return 0
+
+        if target_ids is None and normalized_keep is None:
+            logger.debug("disconnect_sessions called without session_ids or keep_session_id; skipping")
+            return 0
+
+        targets: list[WSClient] = []
+        for client in list(self._clients.values()):
+            if normalized_keep is not None and client.session_id == normalized_keep:
+                continue
+            if target_ids is not None and client.session_id not in target_ids:
+                continue
+            targets.append(client)
+
+        if not targets:
+            return 0
+
+        # Unregister first so revoked sessions cannot receive further broadcasts while closing.
+        for client in targets:
+            self.unregister(client)
+
+        async def _close_client(client: WSClient) -> None:
+            close_fn = getattr(client.websocket, "close", None)
+            if not callable(close_fn):
+                return
+            try:
+                result = close_fn(code=close_code, reason=reason)
+                if inspect.isawaitable(result):
+                    await asyncio.wait_for(result, timeout=self._send_timeout_s)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "WS force-close failed for revoked session (type=%s session_id=%s err=%r)",
+                    client.client_type,
+                    client.session_id or "-",
+                    exc,
+                )
+
+        await asyncio.gather(*(_close_client(c) for c in targets))
+        logger.info(
+            "Disconnected %d WS client(s) (code=%d reason=%s keep_session_id=%s)",
+            len(targets),
+            close_code,
+            reason,
+            normalized_keep or "-",
+        )
+        return len(targets)
 
     def unregister(self, client_or_ws: WSClient | Any) -> None:
         """Remove a WebSocket client idempotently."""

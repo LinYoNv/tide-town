@@ -115,6 +115,8 @@ async def _init_base_db(tmp_path: Path) -> tuple[Settings, Database, SecretManag
     db = Database(settings.db_path)
     await db.connect()
     await run_migrations(db)
+    # Place user in bedroom so proactive phone DMs from chars in home_living/other rooms are not blocked by same-room guard.
+    await db.set_config("user_room_id", "home_my_bedroom")
     secrets = SecretManager(settings.secret_path)
 
     now = utc_now_iso()

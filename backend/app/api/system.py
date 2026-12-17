@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
+import math
+import os
 import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
@@ -15,7 +18,7 @@ from pydantic import BaseModel, ConfigDict
 
 from app.auth.deps import get_container, require_auth
 from app.auth.service import AuthSessionInfo
-from app.config import AppError, Settings
+from app.config import APP_VERSION, AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID, DEFAULT_SYSTEM_CONFIG
 from app.world.calendar_context import get_calendar_context, get_local_now, solar_to_lunar
@@ -131,6 +134,19 @@ class UserExtractTagsRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     overwrite_tags: bool = True
+
+
+class FridgeNoteCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    ttl_hours: int = 24
+
+
+FRIDGE_NOTES_CONFIG_KEY = "fridge_notes_json"
+FRIDGE_NOTES_MAX_COUNT = 3
+FRIDGE_NOTE_MAX_CHARS = 120
+FRIDGE_NOTE_ALLOWED_TTL_HOURS = frozenset({24, 48})
 
 
 def _row_to_room(
@@ -1411,4 +1427,623 @@ async def get_town_digest(
         "weather": weather, "diary_count_today": diary_count, "latest_diary_at": latest_diary_at,
         "backstage_count_today": backstage_count, "backstage_message_count_today": len(backstage_rows),
         "latest_backstage_at": latest_backstage_at, "characters": characters,
+    }
+
+
+# ---------------------------------------------------------------------------
+# C1 Storage Visibility, C3 Readiness & LLM Stats, D5 Fridge Notes
+# ---------------------------------------------------------------------------
+
+
+def _scan_dir_stats(directory: Path) -> tuple[bool, int, int]:
+    """Recursively count regular non-symlink files and total bytes inside a directory."""
+    if not directory.exists() or directory.is_symlink() or not directory.is_dir():
+        return False, 0, 0
+
+    file_count = 0
+    total_bytes = 0
+    stack: list[Path] = [directory]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            file_count += 1
+                            total_bytes += max(0, int(st.st_size))
+                    except OSError as exc:
+                        logger.warning("Skipped unreadable storage entry %s: %s", entry.path, exc)
+        except OSError as exc:
+            logger.warning("Skipped unreadable storage directory %s: %s", current, exc)
+    return True, file_count, total_bytes
+
+
+def _safe_file_size(path: Path) -> int:
+    try:
+        if path.exists() and not path.is_symlink() and path.is_file():
+            return max(0, int(path.stat().st_size))
+    except OSError as exc:
+        logger.warning("Failed reading size of %s: %s", path, exc)
+    return 0
+
+
+def _collect_storage_snapshot(settings: Settings) -> dict[str, Any]:
+    db_size = _safe_file_size(settings.db_path)
+    wal_size = _safe_file_size(settings.data_dir / f"{settings.db_path.name}-wal")
+
+    dir_specs: tuple[tuple[str, Path], ...] = (
+        ("uploads", settings.uploads_dir),
+        ("map-assets", settings.map_assets_dir),
+        ("wardrobe-assets", settings.wardrobe_assets_dir),
+        ("generated-images", settings.generated_images_dir),
+        ("character-assets", settings.character_assets_dir),
+        ("user-assets", settings.user_assets_dir),
+        ("audio", settings.audio_dir),
+        ("tv-cache", settings.tv_cache_dir),
+        ("releases", settings.releases_dir),
+    )
+
+    media_dirs: list[dict[str, Any]] = []
+    media_total_bytes = 0
+    for name, path in dir_specs:
+        exists, file_count, size_bytes = _scan_dir_stats(path)
+        media_total_bytes += size_bytes
+        media_dirs.append(
+            {
+                "name": name,
+                "exists": exists,
+                "file_count": file_count,
+                "bytes": size_bytes,
+            }
+        )
+
+    return {
+        "db_size_bytes": db_size,
+        "wal_size_bytes": wal_size,
+        "media_dirs": media_dirs,
+        "total_bytes": db_size + wal_size + media_total_bytes,
+    }
+
+
+def _is_scheduler_running(request: Request, container: Any) -> bool:
+    if bool(getattr(request.app.state, "scheduler_disabled", False)):
+        return False
+    bg = getattr(container, "background_life", None)
+    if bg is None:
+        return False
+    running_attr = getattr(bg, "is_running", None)
+    if callable(running_attr):
+        try:
+            return bool(running_attr())
+        except Exception:  # noqa: BLE001
+            return False
+    if isinstance(running_attr, bool):
+        return running_attr
+    task = getattr(bg, "_task", None)
+    return bool(task is not None and callable(getattr(task, "done", None)) and not task.done())
+
+
+@router.get("/system/storage-status")
+async def get_system_storage_status(
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Read-only ops overview of SQLite DB/WAL size, per-directory media usage, scheduler state, and version."""
+    container = get_container(request)
+    snapshot = await asyncio.to_thread(_collect_storage_snapshot, container.settings)
+    return {
+        **snapshot,
+        "scheduler_running": _is_scheduler_running(request, container),
+        "app_version": APP_VERSION,
+    }
+
+
+@router.get("/system/readiness")
+async def get_system_readiness(
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Read-only 3-step onboarding readiness check: chat_main route, active characters, and non-default password."""
+    container = get_container(request)
+    db = container.db
+
+    chat_main_row = await db.fetchone(
+        """
+        SELECT mr.provider_id, mr.model_id, mr.provider_key_id, pk.enabled AS key_enabled
+        FROM model_routes mr
+        JOIN providers p ON p.id = mr.provider_id
+        LEFT JOIN provider_keys pk ON pk.id = mr.provider_key_id
+        WHERE mr.purpose = 'chat_main'
+          AND mr.provider_id IS NOT NULL
+          AND mr.model_id IS NOT NULL
+          AND TRIM(mr.model_id) != ''
+          AND p.enabled = 1
+        LIMIT 1
+        """
+    )
+    has_chat_main = bool(
+        chat_main_row is not None
+        and (
+            chat_main_row["provider_key_id"] is None
+            or chat_main_row["key_enabled"] is None
+            or bool(chat_main_row["key_enabled"])
+        )
+    )
+
+    char_row = await db.fetchone("SELECT COUNT(*) AS cnt FROM characters WHERE enabled = 1")
+    active_character_count = int(char_row["cnt"]) if char_row is not None else 0
+
+    auth_service = getattr(container, "auth_service", None)
+    is_default_password = (
+        bool(await auth_service.is_default_password())
+        if auth_service is not None and callable(getattr(auth_service, "is_default_password", None))
+        else False
+    )
+
+    ready = bool(has_chat_main and active_character_count > 0 and not is_default_password)
+    return {
+        "has_chat_main": has_chat_main,
+        "active_character_count": active_character_count,
+        "is_default_password": is_default_password,
+        "ready": ready,
+    }
+
+
+def _safe_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value >= 0:
+            return int(value)
+        return None
+    if isinstance(value, str):
+        try:
+            parsed = float(value.strip())
+            if math.isfinite(parsed) and parsed >= 0:
+                return int(parsed)
+        except ValueError:
+            return None
+    return None
+
+
+def _safe_nonneg_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) and fval >= 0.0 else None
+    if isinstance(value, str):
+        try:
+            fval = float(value.strip())
+            return fval if math.isfinite(fval) and fval >= 0.0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_trace_metrics(raw_meta: Any) -> tuple[float | None, int, int, int]:
+    """Safely parse wire_response_meta JSON -> (latency_ms, prompt_tokens, completion_tokens, cached_tokens)."""
+    meta: dict[str, Any] | None = None
+    if isinstance(raw_meta, dict):
+        meta = raw_meta
+    elif isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, dict):
+                meta = parsed
+        except (TypeError, ValueError):
+            return None, 0, 0, 0
+    if not meta:
+        return None, 0, 0, 0
+
+    latency_ms = _safe_nonneg_float(meta.get("latency_ms"))
+
+    usage = meta.get("usage")
+    if not isinstance(usage, dict):
+        return latency_ms, 0, 0, 0
+
+    raw_usage = usage.get("raw") if isinstance(usage.get("raw"), dict) else {}
+
+    prompt_tokens = 0
+    for cand in (
+        usage.get("prompt_tokens"),
+        usage.get("input_tokens"),
+        raw_usage.get("promptTokenCount"),
+    ):
+        val = _safe_nonneg_int(cand)
+        if val is not None:
+            prompt_tokens = val
+            break
+
+    completion_tokens = 0
+    for cand in (
+        usage.get("completion_tokens"),
+        usage.get("output_tokens"),
+        raw_usage.get("candidatesTokenCount"),
+    ):
+        val = _safe_nonneg_int(cand)
+        if val is not None:
+            completion_tokens = val
+            break
+
+    prompt_details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+    input_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
+    cached_tokens = 0
+    for cand in (
+        prompt_details.get("cached_tokens"),
+        input_details.get("cached_tokens"),
+        usage.get("cached_tokens"),
+        usage.get("prompt_cache_hit_tokens"),
+        usage.get("cache_read_input_tokens"),
+        raw_usage.get("cachedContentTokenCount"),
+        usage.get("cachedContentTokenCount"),
+    ):
+        val = _safe_nonneg_int(cand)
+        if val is not None:
+            cached_tokens = val
+            break
+
+    return latency_ms, prompt_tokens, completion_tokens, cached_tokens
+
+
+def _finalize_llm_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
+    lat_count = int(bucket["latency_count"])
+    avg_latency_ms = round(bucket["latency_sum"] / lat_count, 1) if lat_count > 0 else 0.0
+    prompt_tokens = int(bucket["prompt_tokens"])
+    cached_tokens = int(bucket["cached_tokens"])
+    cache_hit_ratio = round(min(1.0, cached_tokens / prompt_tokens), 4) if prompt_tokens > 0 else 0.0
+    return {
+        "call_count": int(bucket["call_count"]),
+        "error_count": int(bucket["error_count"]),
+        "avg_latency_ms": avg_latency_ms,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": int(bucket["completion_tokens"]),
+        "cached_tokens": cached_tokens,
+        "cache_hit_ratio": cache_hit_ratio,
+    }
+
+
+@router.get("/system/llm-stats")
+async def get_system_llm_stats(
+    request: Request,
+    hours: int = Query(default=24, ge=1, le=168),
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Aggregate read-only per-route and total LLM call statistics from llm_call_traces (zero new tables)."""
+    container = get_container(request)
+    since_dt = datetime.now(timezone.utc) - timedelta(hours=hours)
+    since_iso = since_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    raw_max_rows = await container.db.get_config("trace_max_rows", container.settings.trace_max_rows)
+    if isinstance(raw_max_rows, bool):
+        trace_max_rows = max(1, int(container.settings.trace_max_rows))
+    else:
+        try:
+            trace_max_rows = max(1, int(raw_max_rows))
+        except (TypeError, ValueError):
+            trace_max_rows = max(1, int(container.settings.trace_max_rows))
+
+    raw_max_bytes = await container.db.get_config("trace_max_bytes", container.settings.trace_max_bytes)
+    if isinstance(raw_max_bytes, bool):
+        trace_max_bytes = max(1, int(container.settings.trace_max_bytes))
+    else:
+        try:
+            trace_max_bytes = max(1, int(raw_max_bytes))
+        except (TypeError, ValueError):
+            trace_max_bytes = max(1, int(container.settings.trace_max_bytes))
+
+    retention_row = await container.db.fetchone(
+        """
+        SELECT
+          COUNT(*) AS total_rows,
+          COALESCE(
+            SUM(
+              LENGTH(CAST(manifest_json AS BLOB))
+              + LENGTH(CAST(wire_request_json AS BLOB))
+              + LENGTH(CAST(wire_response_meta AS BLOB))
+            ),
+            0
+          ) AS total_bytes,
+          MIN(created_at) AS oldest_created_at
+        FROM llm_call_traces
+        """
+    )
+    retained_trace_count = int(retention_row["total_rows"] or 0) if retention_row is not None else 0
+    retained_trace_bytes = int(retention_row["total_bytes"] or 0) if retention_row is not None else 0
+    oldest_retained_at = (
+        str(retention_row["oldest_created_at"])
+        if (retention_row is not None and retention_row["oldest_created_at"])
+        else None
+    )
+    oldest_dt = _parse_utc_iso(oldest_retained_at)
+    at_retention_limit = (
+        retained_trace_count >= trace_max_rows
+        or retained_trace_bytes >= trace_max_bytes
+    )
+    may_be_truncated = bool(
+        at_retention_limit
+        and retained_trace_count > 0
+        and (oldest_dt is None or oldest_dt >= since_dt)
+    )
+
+    rows = await container.db.fetchall(
+        """
+        SELECT purpose, status, wire_response_meta
+        FROM llm_call_traces
+        WHERE created_at >= ?
+        """,
+        (since_iso,),
+    )
+
+    def _new_bucket() -> dict[str, Any]:
+        return {
+            "call_count": 0,
+            "error_count": 0,
+            "latency_sum": 0.0,
+            "latency_count": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+        }
+
+    total_bucket = _new_bucket()
+    by_route: dict[str, dict[str, Any]] = {}
+
+    for row in rows:
+        route_name = str(row["purpose"] or "unknown")
+        status = str(row["status"] or "")
+        latency_ms, prompt_tokens, completion_tokens, cached_tokens = _extract_trace_metrics(
+            row["wire_response_meta"]
+        )
+        route_bucket = by_route.setdefault(route_name, _new_bucket())
+        for bucket in (total_bucket, route_bucket):
+            bucket["call_count"] += 1
+            if status == "error":
+                bucket["error_count"] += 1
+            if latency_ms is not None:
+                bucket["latency_sum"] += latency_ms
+                bucket["latency_count"] += 1
+            bucket["prompt_tokens"] += prompt_tokens
+            bucket["completion_tokens"] += completion_tokens
+            bucket["cached_tokens"] += cached_tokens
+
+    routes_out = [
+        {"route_name": route_name, **_finalize_llm_bucket(bucket)}
+        for route_name, bucket in sorted(
+            by_route.items(),
+            key=lambda kv: (-int(kv[1]["call_count"]), kv[0]),
+        )
+    ]
+
+    return {
+        "hours": hours,
+        "since": since_iso,
+        "retained_trace_count": retained_trace_count,
+        "trace_max_rows": trace_max_rows,
+        "may_be_truncated": may_be_truncated,
+        "oldest_retained_at": oldest_retained_at,
+        "total": _finalize_llm_bucket(total_bucket),
+        "routes": routes_out,
+    }
+
+
+def _parse_utc_iso(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _filter_active_fridge_notes(raw: Any, now_utc: datetime) -> tuple[list[dict[str, Any]], bool]:
+    """Filter non-expired fridge notes without altering verbatim note text; returns (active_notes, mutated)."""
+    if raw is None:
+        return [], False
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            logger.warning("Malformed fridge_notes_json in system_config; resetting to empty list")
+            return [], True
+    else:
+        parsed = raw
+
+    if not isinstance(parsed, list):
+        logger.warning("Non-list fridge_notes_json in system_config; resetting to empty list")
+        return [], True
+
+    active: list[dict[str, Any]] = []
+    mutated = False
+    for item in parsed:
+        if not isinstance(item, dict):
+            mutated = True
+            continue
+        note_id = item.get("id")
+        text = item.get("text")
+        expires_at = item.get("expires_at")
+        created_at = item.get("created_at")
+        ttl_hours = item.get("ttl_hours", 24)
+        exp_dt = _parse_utc_iso(expires_at)
+        if (
+            not isinstance(note_id, str)
+            or not note_id.strip()
+            or not isinstance(text, str)
+            or not text.strip()
+            or exp_dt is None
+        ):
+            mutated = True
+            continue
+        if exp_dt <= now_utc:
+            mutated = True
+            continue
+        active.append(
+            {
+                "id": note_id.strip(),
+                "text": text,  # Preserve verbatim original text!
+                "ttl_hours": int(ttl_hours) if isinstance(ttl_hours, int) and not isinstance(ttl_hours, bool) else 24,
+                "created_at": str(created_at or ""),
+                "expires_at": str(expires_at),
+            }
+        )
+    return active, mutated
+
+
+async def _read_fridge_notes_tx(conn: Any, now_utc: datetime) -> tuple[list[dict[str, Any]], bool]:
+    async with conn.execute(
+        "SELECT value_json FROM system_config WHERE key = ?",
+        (FRIDGE_NOTES_CONFIG_KEY,),
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None or not row[0]:
+        return [], False
+    return _filter_active_fridge_notes(row[0], now_utc)
+
+
+async def _write_fridge_notes_tx(conn: Any, notes: list[dict[str, Any]], now_iso: str) -> None:
+    await conn.execute(
+        """
+        INSERT INTO system_config (key, value_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+        """,
+        (FRIDGE_NOTES_CONFIG_KEY, json.dumps(notes, ensure_ascii=False), now_iso),
+    )
+
+
+@router.get("/system/fridge-notes")
+async def list_fridge_notes(
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Return active non-expired living-room fridge notes, pruning expired items automatically."""
+    container = get_container(request)
+    now_utc = datetime.now(timezone.utc)
+    raw = await container.db.get_config(FRIDGE_NOTES_CONFIG_KEY, [])
+    active, mutated = _filter_active_fridge_notes(raw, now_utc)
+    if mutated:
+        now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        async with container.db.write_transaction() as conn:
+            active, tx_mutated = await _read_fridge_notes_tx(conn, now_utc)
+            if tx_mutated:
+                await _write_fridge_notes_tx(conn, active, now_iso)
+    return {
+        "notes": active,
+        "max_count": FRIDGE_NOTES_MAX_COUNT,
+    }
+
+
+@router.post("/system/fridge-notes", status_code=201)
+async def create_fridge_note(
+    body: FridgeNoteCreateRequest,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Stick a new living-room fridge note (max 3 active, <= 120 chars, 24h or 48h TTL, preserves verbatim text)."""
+    if not isinstance(body.text, str) or not body.text.strip():
+        raise AppError("ERR_INVALID_FRIDGE_NOTE", "冰箱贴内容不能为空", status_code=400)
+    if len(body.text) > FRIDGE_NOTE_MAX_CHARS:
+        raise AppError(
+            "ERR_INVALID_FRIDGE_NOTE",
+            f"冰箱贴内容不能超过 {FRIDGE_NOTE_MAX_CHARS} 字",
+            status_code=400,
+            detail={"max_chars": FRIDGE_NOTE_MAX_CHARS, "actual_chars": len(body.text)},
+        )
+    if isinstance(body.ttl_hours, bool) or body.ttl_hours not in FRIDGE_NOTE_ALLOWED_TTL_HOURS:
+        raise AppError(
+            "ERR_INVALID_FRIDGE_NOTE",
+            "冰箱贴保留时长仅支持 24 或 48 小时",
+            status_code=400,
+            detail={"allowed_ttl_hours": sorted(FRIDGE_NOTE_ALLOWED_TTL_HOURS)},
+        )
+
+    container = get_container(request)
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    expires_iso = (now_utc + timedelta(hours=body.ttl_hours)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    new_note: dict[str, Any] = {
+        "id": f"fn_{secrets.token_hex(6)}",
+        "text": body.text,  # Verbatim text, never strip()!
+        "ttl_hours": body.ttl_hours,
+        "created_at": now_iso,
+        "expires_at": expires_iso,
+    }
+
+    async with container.db.write_transaction() as conn:
+        active, mutated = await _read_fridge_notes_tx(conn, now_utc)
+        if len(active) >= FRIDGE_NOTES_MAX_COUNT:
+            if mutated:
+                await _write_fridge_notes_tx(conn, active, now_iso)
+            logger.info("Rejected new fridge note: active limit reached (%d/%d)", len(active), FRIDGE_NOTES_MAX_COUNT)
+            raise AppError(
+                "ERR_FRIDGE_NOTES_FULL",
+                f"冰箱门上最多同时贴 {FRIDGE_NOTES_MAX_COUNT} 张便签，请先撕掉一张旧便签",
+                status_code=400,
+                detail={"max_count": FRIDGE_NOTES_MAX_COUNT, "active_count": len(active)},
+            )
+        active.append(new_note)
+        await _write_fridge_notes_tx(conn, active, now_iso)
+
+    return {
+        "note": new_note,
+        "notes": active,
+        "max_count": FRIDGE_NOTES_MAX_COUNT,
+    }
+
+
+@router.delete("/system/fridge-notes/{note_id}")
+async def delete_fridge_note(
+    note_id: str,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Tear down a living-room fridge note by ID."""
+    clean_id = note_id.strip()
+    if not clean_id:
+        raise AppError("ERR_FRIDGE_NOTE_NOT_FOUND", "便签 ID 不能为空", status_code=404)
+
+    container = get_container(request)
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    found = False
+    remaining: list[dict[str, Any]] = []
+    async with container.db.write_transaction() as conn:
+        active, mutated = await _read_fridge_notes_tx(conn, now_utc)
+        for item in active:
+            if item["id"] == clean_id:
+                found = True
+            else:
+                remaining.append(item)
+        if found or mutated:
+            await _write_fridge_notes_tx(conn, remaining, now_iso)
+
+    if not found:
+        raise AppError(
+            "ERR_FRIDGE_NOTE_NOT_FOUND",
+            f"冰箱贴不存在或已过期：{clean_id}",
+            status_code=404,
+            detail={"note_id": clean_id},
+        )
+
+    return {
+        "ok": True,
+        "deleted_id": clean_id,
+        "notes": remaining,
+        "max_count": FRIDGE_NOTES_MAX_COUNT,
     }

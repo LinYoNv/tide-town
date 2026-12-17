@@ -4,9 +4,11 @@ import {
   useEffect,
   useId,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
+  type FocusEvent,
   type FormEvent,
   type KeyboardEvent,
   type RefObject,
@@ -14,10 +16,20 @@ import {
 import {
   ArrowRight, CornerUpLeft, ImagePlus, Loader2, MapPin, Send, Square, X,
 } from 'lucide-react';
+import { StorybookAvatar } from '../StorybookAvatar';
 import { buildApiUrl } from '../../lib/api';
+import {
+  applyMentionSelection,
+  clearChatDraft,
+  detectActiveMention,
+  filterMentionCandidates,
+  loadChatDraft,
+  saveChatDraft,
+} from '../../lib/chatDrafts';
 import type { ChatAttachment, MessageReplyTo } from '../../lib/types';
 
 export interface ChatComposerHandle {
+  getText: () => string;
   setText: (next: string | ((prev: string) => string)) => void;
   appendMention: (name: string) => void;
   focus: () => void;
@@ -30,11 +42,21 @@ export interface ChatComposerPreviewPayload {
   caption?: string;
 }
 
+export interface ChatMentionCandidate {
+  id: string;
+  name: string;
+  aliases?: string[];
+  avatar_url?: string | null;
+  sleep_state?: string;
+}
+
 export interface ChatComposerProps {
+  roomKey?: string;
   mode: 'in_person' | 'phone';
   isGroup: boolean;
   dmCharName?: string;
   dmCharRoomName?: string | null;
+  mentionCandidates?: ChatMentionCandidate[];
   blockedSameRoom: boolean;
   guardTargetRoomId: string | null;
   onGotoGuardRoom: (roomId: string) => void;
@@ -48,7 +70,7 @@ export interface ChatComposerProps {
   allowInterruptSend?: boolean;
   submittingSend?: boolean;
   onUploadFiles: (files: FileList | File[]) => void;
-  onSendText: (text: string) => void;
+  onSendText: (text: string) => boolean | void;
   onStop: () => void;
   fileInputRef: RefObject<HTMLInputElement | null>;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -174,16 +196,96 @@ export async function compressImageFilesForUpload(files: FileList | File[]): Pro
 
 function ChatComposerImpl(props: ChatComposerProps) {
   const {
-    mode, isGroup, dmCharName, dmCharRoomName, blockedSameRoom, guardTargetRoomId,
-    onGotoGuardRoom, replyTarget, onCancelReply, pendingAttachments,
-    onRemovePendingAttachment, onPreviewAttachment, uploadingCount, sending,
-    allowInterruptSend = false, submittingSend = false,
+    roomKey, mode, isGroup, dmCharName, dmCharRoomName, mentionCandidates,
+    blockedSameRoom, guardTargetRoomId, onGotoGuardRoom, replyTarget, onCancelReply,
+    pendingAttachments, onRemovePendingAttachment, onPreviewAttachment, uploadingCount,
+    sending, allowInterruptSend = false, submittingSend = false,
     onUploadFiles, onSendText, onStop, fileInputRef, textareaRef, composerHandleRef,
   } = props;
 
   const inputId = useId();
-  const [inputText, setInputText] = useState('');
+  const mentionListboxId = useId();
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const [draftState, setDraftState] = useState<{
+    roomKey: string | undefined;
+    text: string;
+  }>(() => ({
+    roomKey,
+    text: roomKey ? loadChatDraft(roomKey) : '',
+  }));
+  const [caretPos, setCaretPos] = useState<number | null>(null);
+  const [dismissedMentionAt, setDismissedMentionAt] = useState<number | null>(null);
+  const [mentionActiveIdx, setMentionActiveIdx] = useState<number>(0);
+  const [draftStorageWarning, setDraftStorageWarning] = useState<boolean>(false);
+  const isComposingRef = useRef<boolean>(false);
   const lastCompositionEndAtRef = useRef<number | null>(null);
+  const mentionOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const mentionKeyboardNavRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+  const activeRoomKeyRef = useRef<string | undefined>(roomKey);
+  activeRoomKeyRef.current = roomKey;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Synchronously align draft state if roomKey ever changes without remounting (never clobbers target room's draft)
+  if (draftState.roomKey !== roomKey) {
+    setDraftState({
+      roomKey,
+      text: roomKey ? loadChatDraft(roomKey) : '',
+    });
+  }
+
+  const inputText = draftState.roomKey === roomKey ? draftState.text : '';
+  const draftTextRef = useRef<string>(inputText);
+  draftTextRef.current = inputText;
+
+  const setInputText = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      if (typeof next !== 'function') {
+        draftTextRef.current = next;
+      }
+      setDraftState((prev) => {
+        const base =
+          prev.roomKey === roomKey ? prev.text : roomKey ? loadChatDraft(roomKey) : '';
+        const nextText = typeof next === 'function' ? next(base) : next;
+        draftTextRef.current = nextText;
+        return { roomKey, text: nextText };
+      });
+    },
+    [roomKey],
+  );
+
+  useEffect(() => {
+    setCaretPos(null);
+    setDismissedMentionAt(null);
+    setMentionActiveIdx(0);
+    setDraftStorageWarning(false);
+    isComposingRef.current = false;
+    mentionKeyboardNavRef.current = false;
+  }, [roomKey]);
+
+  // Persist full verbatim user draft in sessionStorage per roomKey (never .trim(), never silently truncate)
+  useEffect(() => {
+    if (!roomKey || draftState.roomKey !== roomKey) return;
+    if (!draftState.text) {
+      saveChatDraft(roomKey, '');
+      setDraftStorageWarning(false);
+      return;
+    }
+    const saved = saveChatDraft(roomKey, draftState.text);
+    let hasSessionStorage = false;
+    try {
+      hasSessionStorage = typeof window !== 'undefined' && Boolean(window.sessionStorage);
+    } catch {
+      hasSessionStorage = false;
+    }
+    setDraftStorageWarning(!saved && hasSessionStorage);
+  }, [roomKey, draftState]);
 
   const supportsFieldSizingRef = useRef<boolean | null>(null);
   const syncTextareaHeight = useCallback((el: HTMLTextAreaElement | null) => {
@@ -205,19 +307,117 @@ function ChatComposerImpl(props: ChatComposerProps) {
     syncTextareaHeight(textareaRef.current);
   }, [inputText, syncTextareaHeight, textareaRef]);
 
+  const hasMentionCandidates = Boolean(mentionCandidates && mentionCandidates.length > 0);
+  const activeMentionMatch = useMemo(() => {
+    if (!hasMentionCandidates || caretPos === null) return null;
+    return detectActiveMention(inputText, caretPos);
+  }, [hasMentionCandidates, inputText, caretPos]);
+
+  const filteredMentionCandidates = useMemo(() => {
+    if (!activeMentionMatch || !mentionCandidates || mentionCandidates.length === 0) return [];
+    return filterMentionCandidates(mentionCandidates, activeMentionMatch.query);
+  }, [activeMentionMatch, mentionCandidates]);
+
+  useEffect(() => {
+    if (!activeMentionMatch || activeMentionMatch.startIndex !== dismissedMentionAt) {
+      setDismissedMentionAt(null);
+    }
+  }, [activeMentionMatch, dismissedMentionAt]);
+
+  useEffect(() => {
+    setMentionActiveIdx(0);
+  }, [activeMentionMatch?.startIndex, activeMentionMatch?.query]);
+
+  const showMentionPicker = Boolean(
+    activeMentionMatch &&
+      filteredMentionCandidates.length > 0 &&
+      dismissedMentionAt !== activeMentionMatch.startIndex,
+  );
+  const safeMentionActiveIdx =
+    filteredMentionCandidates.length > 0
+      ? Math.min(mentionActiveIdx, filteredMentionCandidates.length - 1)
+      : 0;
+
+  // Keep keyboard-selected mention candidate visible inside the scrollable listbox
+  useEffect(() => {
+    if (!showMentionPicker || !mentionKeyboardNavRef.current) return;
+    mentionKeyboardNavRef.current = false;
+    const activeEl = mentionOptionRefs.current[safeMentionActiveIdx];
+    activeEl?.scrollIntoView?.({ block: 'nearest' });
+  }, [showMentionPicker, safeMentionActiveIdx]);
+
+  // Dismiss mention picker when user taps/clicks outside the composer (iOS-safe, never races option clicks)
+  useEffect(() => {
+    if (!showMentionPicker || typeof document === 'undefined') return;
+    const handleOutsidePointerDown = (evt: PointerEvent) => {
+      const target = evt.target as Node | null;
+      if (target && formRef.current?.contains(target)) return;
+      setCaretPos(null);
+    };
+    document.addEventListener('pointerdown', handleOutsidePointerDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
+    };
+  }, [showMentionPicker]);
+
+  const handleSelectMention = useCallback(
+    (candidate: ChatMentionCandidate) => {
+      if (!activeMentionMatch) return;
+      const { nextText, nextCaret } = applyMentionSelection(
+        inputText,
+        activeMentionMatch,
+        candidate.name,
+      );
+      setInputText(nextText);
+      setCaretPos(nextCaret);
+      setDismissedMentionAt(null);
+      setMentionActiveIdx(0);
+      window.requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus();
+        try {
+          ta.setSelectionRange(nextCaret, nextCaret);
+        } catch {
+          // ignore selection range errors on unsupported inputs
+        }
+      });
+    },
+    [activeMentionMatch, inputText, setInputText, textareaRef],
+  );
+
+  const syncCaretFromTextarea = useCallback((el: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    setCaretPos(typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length);
+  }, []);
+
   useImperativeHandle(
     composerHandleRef,
     () => ({
+      getText: () => draftTextRef.current,
       setText: (next) => {
-        setInputText((prev) => (typeof next === 'function' ? next(prev) : next));
+        setInputText(next);
+        setCaretPos(null);
       },
       appendMention: (name) => {
         const tag = `@${name}`;
-        setInputText((prev) =>
-          prev.includes(tag) ? prev : prev ? `${prev} ${tag} ` : `${tag} `,
-        );
+        setInputText((prev) => {
+          if (prev.includes(tag)) return prev;
+          if (!prev) return `${tag} `;
+          return /\s$/.test(prev) ? `${prev}${tag} ` : `${prev} ${tag} `;
+        });
+        setCaretPos(null);
+        setDismissedMentionAt(null);
         window.requestAnimationFrame(() => {
-          textareaRef.current?.focus();
+          const ta = textareaRef.current;
+          if (!ta) return;
+          ta.focus();
+          try {
+            const end = ta.value.length;
+            ta.setSelectionRange(end, end);
+          } catch {
+            // ignore selection range errors
+          }
         });
       },
       focus: () => {
@@ -225,9 +425,12 @@ function ChatComposerImpl(props: ChatComposerProps) {
       },
       clear: () => {
         setInputText('');
+        setCaretPos(null);
+        setDismissedMentionAt(null);
+        if (roomKey) clearChatDraft(roomKey);
       },
     }),
-    [textareaRef],
+    [roomKey, setInputText, textareaRef],
   );
 
   const hasDraftContent = Boolean(inputText.trim()) || pendingAttachments.length > 0;
@@ -243,31 +446,78 @@ function ChatComposerImpl(props: ChatComposerProps) {
   const triggerSend = useCallback(() => {
     if (!canSend) return;
     const raw = inputText;
+    const accepted = onSendText(raw);
+    if (accepted === false) return;
     setInputText('');
-    onSendText(raw);
-  }, [canSend, inputText, onSendText]);
+    setCaretPos(null);
+    setDismissedMentionAt(null);
+    if (roomKey) clearChatDraft(roomKey);
+  }, [canSend, inputText, onSendText, roomKey, setInputText]);
 
   const handleFormSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     triggerSend();
   };
 
+  const handleFormBlur = (e: FocusEvent<HTMLFormElement>) => {
+    const nextTarget = e.relatedTarget as Node | null;
+    // Ignore null relatedTarget (common on iOS touch tap) so option click is never cancelled before firing;
+    // outside pointer taps are handled cleanly by the document pointerdown listener above.
+    if (!nextTarget || formRef.current?.contains(nextTarget)) return;
+    setCaretPos(null);
+  };
+
+  const isImeComposingEvent = (e: KeyboardEvent<HTMLTextAreaElement>): boolean =>
+    Boolean(
+      e.nativeEvent.isComposing ||
+        isComposingRef.current ||
+        e.keyCode === 229 ||
+        (lastCompositionEndAtRef.current !== null &&
+          Math.abs(e.timeStamp - lastCompositionEndAtRef.current) < 50),
+    );
+
   const handleTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    // IME safety: never intercept picker navigation, Esc, Tab, or Enter while composing
+    if (isImeComposingEvent(e)) {
+      return;
+    }
+
+    if (showMentionPicker && activeMentionMatch) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        mentionKeyboardNavRef.current = true;
+        setMentionActiveIdx((i) => (i + 1) % filteredMentionCandidates.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        mentionKeyboardNavRef.current = true;
+        setMentionActiveIdx(
+          (i) => (i - 1 + filteredMentionCandidates.length) % filteredMentionCandidates.length,
+        );
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissedMentionAt(activeMentionMatch.startIndex);
+        return;
+      }
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+        const chosen = filteredMentionCandidates[safeMentionActiveIdx];
+        if (chosen) {
+          e.preventDefault();
+          handleSelectMention(chosen);
+          return;
+        }
+      }
+    }
+
     if (e.key === 'Escape' && replyTarget) {
       e.preventDefault();
       onCancelReply();
       return;
     }
     if (e.key === 'Enter' && !e.shiftKey) {
-      // IME safety: never submit while composing, on Safari keyCode 229, or within 50ms of compositionend
-      if (
-        e.nativeEvent.isComposing ||
-        e.keyCode === 229 ||
-        (lastCompositionEndAtRef.current !== null &&
-          Math.abs(e.timeStamp - lastCompositionEndAtRef.current) < 50)
-      ) {
-        return;
-      }
       e.preventDefault();
       if (canSend) triggerSend();
     }
@@ -275,7 +525,11 @@ function ChatComposerImpl(props: ChatComposerProps) {
 
   const handleFilesWithCompression = useCallback(
     async (files: FileList | File[]) => {
+      const originRoomKey = activeRoomKeyRef.current;
       const compressed = await compressImageFilesForUpload(files);
+      if (!mountedRef.current || activeRoomKeyRef.current !== originRoomKey) {
+        return;
+      }
       if (compressed.length > 0) {
         onUploadFiles(compressed);
       }
@@ -338,7 +592,86 @@ function ChatComposerImpl(props: ChatComposerProps) {
     : '';
 
   return (
-    <form onSubmit={handleFormSubmit} className="space-y-2.5">
+    <form ref={formRef} onSubmit={handleFormSubmit} onBlur={handleFormBlur} className="relative space-y-2.5">
+      {/* Warm-paper @-mention candidate picker (only when in-room / group candidates match) */}
+      {showMentionPicker && (
+        <div
+          id={mentionListboxId}
+          role="listbox"
+          aria-label="选择要提及的角色"
+          data-testid="chat-mention-picker"
+          className="absolute bottom-full left-0 right-0 mb-2 z-30 rounded-2xl bg-[#FFFDFA] border border-[#E6DCD0] shadow-[0_12px_30px_rgba(44,37,32,0.14)] p-1.5 max-h-52 overflow-y-auto tide-thin-scrollbar"
+        >
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1 text-[10.5px] text-[#948577]">
+            <span>提及角色</span>
+            <span className="hidden sm:inline">↑↓ 选择 · Enter / Tab 插入 · Esc 关闭</span>
+          </div>
+          <div className="space-y-0.5">
+            {filteredMentionCandidates.map((cand, idx) => {
+              const isActive = idx === safeMentionActiveIdx;
+              const isAsleep = cand.sleep_state === 'asleep';
+              const aliasPreview =
+                Array.isArray(cand.aliases) && cand.aliases.length > 0
+                  ? cand.aliases.slice(0, 2).join(' / ')
+                  : '';
+              return (
+                <button
+                  key={cand.id}
+                  ref={(el) => {
+                    mentionOptionRefs.current[idx] = el;
+                  }}
+                  id={`${mentionListboxId}-opt-${idx}`}
+                  type="button"
+                  role="option"
+                  aria-selected={isActive}
+                  data-testid={`chat-mention-option-${cand.id}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                  }}
+                  onPointerDown={(e) => {
+                    if (e.pointerType !== 'touch') e.preventDefault();
+                  }}
+                  onMouseEnter={() => {
+                    mentionKeyboardNavRef.current = false;
+                    setMentionActiveIdx(idx);
+                  }}
+                  onClick={() => handleSelectMention(cand)}
+                  className={`w-full flex items-center justify-between gap-2.5 min-h-[38px] px-2.5 py-1.5 rounded-xl text-left text-xs transition-colors cursor-pointer ${FOCUS_RING} ${
+                    isActive
+                      ? 'bg-[#FCEEE8] text-[#8F3F24] font-semibold'
+                      : 'text-[#3A312B] hover:bg-[#F5EFE6]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <StorybookAvatar
+                      char={{
+                        id: cand.id,
+                        name: cand.name,
+                        avatar_url: cand.avatar_url ?? null,
+                        sleep_state: cand.sleep_state ?? 'awake',
+                      }}
+                      size={22}
+                      showMoodDot={false}
+                    />
+                    <span className="truncate font-medium">@{cand.name}</span>
+                    {aliasPreview && (
+                      <span className="text-[11px] text-[#9A8B7E] truncate font-normal">
+                        ({aliasPreview})
+                      </span>
+                    )}
+                  </span>
+                  {isAsleep && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#EEF2F7] text-[#3F5872] border border-[#D3DFEC] shrink-0 font-normal">
+                      休息中
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Reply quote preview bar (above pending attachments) */}
       {replyTarget && (
         <div
@@ -413,6 +746,16 @@ function ChatComposerImpl(props: ChatComposerProps) {
         </div>
       )}
 
+      {draftStorageWarning && (
+        <p
+          role="status"
+          data-testid="chat-draft-storage-warning"
+          className="px-3 py-1.5 rounded-xl bg-[#FDF6E9] border border-[#EBD5B0] text-[11px] text-[#7D4F16]"
+        >
+          当前草稿超出了浏览器会话缓存空间，切换页面前建议先发送或复制保存。
+        </p>
+      )}
+
       <div className="flex items-end gap-2">
         <input
           ref={fileInputRef}
@@ -456,11 +799,41 @@ function ChatComposerImpl(props: ChatComposerProps) {
           data-testid="chat-input"
           rows={1}
           enterKeyHint="send"
+          aria-autocomplete={hasMentionCandidates ? 'list' : undefined}
+          aria-expanded={showMentionPicker ? true : undefined}
+          aria-controls={showMentionPicker ? mentionListboxId : undefined}
+          aria-activedescendant={
+            showMentionPicker ? `${mentionListboxId}-opt-${safeMentionActiveIdx}` : undefined
+          }
           value={inputText}
-          onChange={(e) => setInputText(e.target.value)}
+          onChange={(e) => {
+            setInputText(e.target.value);
+            syncCaretFromTextarea(e.currentTarget);
+          }}
+          onClick={(e) => syncCaretFromTextarea(e.currentTarget)}
+          onKeyUp={(e) => {
+            if (
+              e.key === 'ArrowLeft' ||
+              e.key === 'ArrowRight' ||
+              e.key === 'Home' ||
+              e.key === 'End' ||
+              e.key === 'Backspace' ||
+              e.key === 'Delete'
+            ) {
+              syncCaretFromTextarea(e.currentTarget);
+            }
+          }}
           onInput={(e) => syncTextareaHeight(e.currentTarget)}
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
           onCompositionEnd={(e) => {
+            isComposingRef.current = false;
             lastCompositionEndAtRef.current = e.timeStamp;
+            syncCaretFromTextarea(e.currentTarget);
+          }}
+          onBlur={() => {
+            isComposingRef.current = false;
           }}
           onKeyDown={handleTextareaKeyDown}
           onPaste={handlePaste}

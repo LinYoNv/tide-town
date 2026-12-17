@@ -10,6 +10,8 @@ import {
 } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  Activity,
+  BarChart3,
   Eye,
   Layers,
   Code2,
@@ -36,6 +38,7 @@ import { api, apiRequest } from '../lib/api';
 import type {
   Character,
   LlmCallTrace,
+  LlmStatsResponse,
   PromptManifest,
   PromptManifestSlot,
   PromptSection,
@@ -207,6 +210,13 @@ function formatTraceTime(iso: string): string {
     minute: '2-digit',
     second: '2-digit',
   });
+}
+
+function formatCompactTokens(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return '0';
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
+  if (val >= 1_000) return `${(val / 1_000).toFixed(1)}k`;
+  return String(Math.round(val));
 }
 
 function formatPurposeLabel(purpose: string): string {
@@ -946,6 +956,15 @@ export function PromptInspectorPage() {
   const [loadingInspect, setLoadingInspect] = useState(true);
   const [loadingTraceDetail, setLoadingTraceDetail] = useState(false);
 
+  // C3 LLM Routing & KV-Cache Aggregate Stats
+  const [statsHours, setStatsHours] = useState<24 | 168>(24);
+  const [llmStats, setLlmStats] = useState<LlmStatsResponse | null>(null);
+  const [statsLoadedHours, setStatsLoadedHours] = useState<24 | 168 | null>(null);
+  const [loadingStats, setLoadingStats] = useState(false);
+  const [statsError, setStatsError] = useState<string | null>(null);
+  const statsSeqRef = useRef(0);
+  const statsLoadedHoursRef = useRef<24 | 168 | null>(null);
+
   const [expandedSlots, setExpandedSlots] = useState<Record<string, boolean>>({});
   const [copiedTarget, setCopiedTarget] = useState<'wire' | 'meta' | null>(null);
 
@@ -1080,6 +1099,42 @@ export function PromptInspectorPage() {
     [initExpandedForTrace, pushApiError],
   );
 
+  const loadLlmStats = useCallback(async (hours: 24 | 168) => {
+    const seq = ++statsSeqRef.current;
+    setLoadingStats(true);
+    setStatsError(null);
+    if (statsLoadedHoursRef.current !== hours) {
+      setLlmStats(null);
+      setStatsLoadedHours(null);
+    }
+    try {
+      const res = await api.getLlmStats(hours);
+      if (seq !== statsSeqRef.current) return;
+      statsLoadedHoursRef.current = hours;
+      setStatsLoadedHours(hours);
+      setLlmStats(res);
+      setStatsError(null);
+    } catch (err) {
+      if (seq !== statsSeqRef.current) return;
+      statsLoadedHoursRef.current = null;
+      setStatsLoadedHours(null);
+      setLlmStats(null);
+      const msg =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : '读取调用统计失败，请稍后重试';
+      setStatsError(msg);
+    } finally {
+      if (seq === statsSeqRef.current) {
+        setLoadingStats(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadLlmStats(statsHours);
+  }, [statsHours, loadLlmStats]);
+
   const loadSlotsData = useCallback(async () => {
     setLoadingSlots(true);
     try {
@@ -1136,6 +1191,7 @@ export function PromptInspectorPage() {
       setSearchParams(nextParams, { replace: true });
     }
     void loadInspectData(null);
+    void loadLlmStats(statsHours);
   };
 
   const handleSwitchTab = (tab: ActiveTab) => {
@@ -1332,6 +1388,182 @@ export function PromptInspectorPage() {
       {/* TAB 1: INSPECTOR */}
       {activeTab === 'inspect' && (
         <div className="space-y-4">
+          {/* C3 LLM Routing & KV-Cache Aggregate Stats Bar */}
+          <section
+            data-testid="prompt-llm-stats-bar"
+            aria-label="LLM 路由调用聚合统计"
+            className="bg-white border border-[#E8E0D5] rounded-3xl p-4 sm:p-5 space-y-3 shadow-[0_2px_14px_rgba(44,37,32,0.04)]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <BarChart3 className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                <h2 className="text-xs sm:text-sm font-semibold text-[#2C2520] truncate">
+                  LLM 路由调用与前缀缓存统计
+                </h2>
+                {loadingStats && (
+                  <Loader2
+                    className="w-3.5 h-3.5 text-[#C86D4E] motion-safe:animate-spin shrink-0"
+                    aria-hidden="true"
+                  />
+                )}
+              </div>
+
+              <div
+                role="group"
+                aria-label="统计时间窗口"
+                className="inline-flex items-center rounded-full border border-[#E4DACB] bg-[#FAF7F2] p-0.5 text-[11px] shrink-0"
+              >
+                <button
+                  type="button"
+                  data-testid="prompt-llm-stats-24h"
+                  aria-pressed={statsHours === 24}
+                  onClick={() => setStatsHours(24)}
+                  className={`px-2.5 py-1 rounded-full font-medium cursor-pointer transition-colors ${FOCUS_RING_CLS} ${
+                    statsHours === 24
+                      ? 'bg-white text-[#B35B3D] shadow-2xs'
+                      : 'text-[#6E6259] hover:text-[#2C2520]'
+                  }`}
+                >
+                  近 24 小时
+                </button>
+                <button
+                  type="button"
+                  data-testid="prompt-llm-stats-7d"
+                  aria-pressed={statsHours === 168}
+                  onClick={() => setStatsHours(168)}
+                  className={`px-2.5 py-1 rounded-full font-medium cursor-pointer transition-colors ${FOCUS_RING_CLS} ${
+                    statsHours === 168
+                      ? 'bg-white text-[#B35B3D] shadow-2xs'
+                      : 'text-[#6E6259] hover:text-[#2C2520]'
+                  }`}
+                >
+                  近 7 天
+                </button>
+              </div>
+            </div>
+
+            {statsError ? (
+              <div
+                role="alert"
+                data-testid="prompt-llm-stats-error"
+                className="rounded-2xl border border-[#F0C8C5] bg-[#FDF0EF] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#9E342F]"
+              >
+                <span className="min-w-0 break-words">
+                  加载{statsHours === 168 ? '近 7 天' : '近 24 小时'}调用统计失败：{statsError}
+                </span>
+                <button
+                  type="button"
+                  data-testid="prompt-llm-stats-retry"
+                  disabled={loadingStats}
+                  onClick={() => void loadLlmStats(statsHours)}
+                  className={`inline-flex items-center gap-1 rounded-xl border border-[#E5B8B5] bg-white hover:bg-[#FAF0EF] disabled:opacity-50 px-3 py-1 text-xs font-semibold text-[#9E342F] shrink-0 cursor-pointer ${FOCUS_RING_CLS}`}
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${loadingStats ? 'motion-safe:animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>重试</span>
+                </button>
+              </div>
+            ) : llmStats && statsLoadedHours === statsHours ? (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] px-3 py-2 min-w-0">
+                    <div className="text-[11px] text-[#7D7066]">总调用 / 异常</div>
+                    <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
+                      <span className="text-base font-bold text-[#2C2520]">
+                        {llmStats.total.call_count}
+                      </span>
+                      <span className="text-[11px] text-[#7D7066]">次</span>
+                      {llmStats.total.error_count > 0 && (
+                        <span className="text-[11px] font-semibold text-[#A63530]">
+                          · 异常 {llmStats.total.error_count}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] px-3 py-2 min-w-0">
+                    <div className="text-[11px] text-[#7D7066]">平均耗时</div>
+                    <div className="mt-0.5 text-base font-bold text-[#2C2520] tabular-nums">
+                      {llmStats.total.call_count > 0
+                        ? `${Math.round(llmStats.total.avg_latency_ms)} ms`
+                        : '—'}
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] px-3 py-2 min-w-0">
+                    <div className="text-[11px] text-[#7D7066]">Prompt / Completion</div>
+                    <div className="mt-0.5 text-sm sm:text-base font-bold text-[#2C2520] tabular-nums truncate">
+                      {formatCompactTokens(llmStats.total.prompt_tokens)}
+                      <span className="text-xs font-normal text-[#9C8F84] mx-1">/</span>
+                      {formatCompactTokens(llmStats.total.completion_tokens)}
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl bg-[#EEF5F0] border border-[#CFE3D6] px-3 py-2 min-w-0">
+                    <div className="text-[11px] text-[#3B6952] flex items-center gap-1">
+                      <Activity className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span className="truncate">KV-Cache 命中率</span>
+                    </div>
+                    <div
+                      title={`已命中缓存 ${llmStats.total.cached_tokens.toLocaleString()} tokens`}
+                      className="mt-0.5 flex items-baseline gap-1.5 tabular-nums"
+                    >
+                      <span className="text-base font-bold text-[#2F6A44]">
+                        {llmStats.total.prompt_tokens > 0
+                          ? `${Math.round(llmStats.total.cache_hit_ratio * 100)}%`
+                          : '—'}
+                      </span>
+                      {llmStats.total.cached_tokens > 0 && (
+                        <span className="text-[10.5px] text-[#456B54] truncate">
+                          ({formatCompactTokens(llmStats.total.cached_tokens)})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {llmStats.routes.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {llmStats.routes.map((r) => {
+                      const pct =
+                        llmStats.total.call_count > 0
+                          ? Math.round((r.call_count / llmStats.total.call_count) * 100)
+                          : 0;
+                      return (
+                        <span
+                          key={r.route_name}
+                          data-testid={`prompt-llm-route-pill-${r.route_name}`}
+                          title={`${r.route_name} · 平均 ${Math.round(r.avg_latency_ms)} ms · 缓存命中 ${Math.round(r.cache_hit_ratio * 100)}%`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FAF7F2] border border-[#E8DFD2] text-[11px] text-[#5A4F47] tabular-nums"
+                        >
+                          <span className="font-semibold text-[#2C2520]">
+                            {formatPurposeLabel(r.route_name)}
+                          </span>
+                          <span>
+                            {r.call_count} 次 ({pct}%)
+                          </span>
+                          {r.error_count > 0 && (
+                            <span className="text-[#A63530] font-semibold">
+                              · 错 {r.error_count}
+                            </span>
+                          )}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            ) : (
+              <p className="text-xs text-[#7D7066]">
+                {loadingStats
+                  ? `正在统计${statsHours === 168 ? '近 7 天' : '近 24 小时'} LLM 路由调用数据…`
+                  : '暂无近期调用统计数据。'}
+              </p>
+            )}
+          </section>
+
           {/* Controls Bar: Purpose filter + Trace selector + Raw toggle */}
           <div className="bg-white border border-[#E8E0D5] rounded-3xl p-4 sm:p-5 space-y-3.5 shadow-[0_2px_14px_rgba(44,37,32,0.04)]">
             {/* Purpose Filter Pills */}

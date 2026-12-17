@@ -41,7 +41,7 @@
 	encode gzip
 
 	request_body {
-		max_size 20MB
+		max_size 68MB
 	}
 
 	header {

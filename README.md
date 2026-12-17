@@ -4,7 +4,7 @@
 
 **一座角色 24 小时自己生活、会串门换装写日记、你随时可以推门加入群聊的自托管私密 AI 伴侣小镇**
 
-[![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-4F46E5?style=flat-square)](CHANGELOG.md)
+[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-4F46E5?style=flat-square)](CHANGELOG.md)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-EA580C?style=flat-square)](LICENSE)
 [![Python 3.12+ / FastAPI](https://img.shields.io/badge/Python%203.12%2B-FastAPI-3776AB?style=flat-square&logo=python&logoColor=white)](backend/pyproject.toml)
 [![React 19 / TypeScript](https://img.shields.io/badge/React%2019-TypeScript%205.8-61DAFB?style=flat-square&logo=react&logoColor=black)](frontend/package.json)
@@ -30,16 +30,16 @@
 
 ## 核心能力全景
 
-| 能力模块 | 核心特性一览（`v1.0.0`） |
+| 能力模块 | 核心特性一览（`v1.1.0`） |
 |---|---|
-| **多角色读空气 & 接力导演裁判** | 解除单轮每人仅发言一次的限制，支持 `A → B → A` 自然回嘴拌嘴（单人上限 2 次，严禁 `A → A` 连发）与 3+ 人同房/手机群聊多轮接梗；`air_judge_a` 负责初始选人、`air_judge_b` 担任 1 秒级极简接力导演裁判（支持与 `0ms` 纯规则模式一键切换）；跨协议自动注入关思考并在不兼容中转上安全降级缓存；支持当面与群聊房间级**随时插话打断**，同一角色多气泡独立渲染。 |
-| **多世界观与双层可编辑地图** | 内置经典「潮汐小镇」并支持创建、导入与原子切换任意多套自定义世界（历史消息、世界书与角色卧室按世界无损隔离），内置 **5 套视觉主题皮肤**（暖纸绘本 / 赛博霓虹 / 水墨国风 / 星轨学院 / 哥特绯红）；支持应用内 **AI 建图与批量补图** 及外部 Agent 标准地图包（`.json`/`.zip`）一键导入；**L1 全景地图**支持四时段氛围光影与坐标拖拽，**L2 建筑多楼层户型**支持自由新增楼层（含 `B1` 秘密空间），缺图自动降级为动态通用简图 SVG 立即可玩。 |
-| **24h 自主作息与生活感** | 后台分钟级调度器（`BackgroundLifeScheduler`）按真实时区自动规划每日 24 小时行程与换装；角色离线同处一室时自发上演**幕后小剧场**（`BackstageService`），夜间自动沉淀第一人称**每日日记**；**睡眠门禁（`RestGate`）**严格隔离当面与手机频道，角色熟睡不出戏，醒来后自动补回未读手机消息并推送通知。 |
-| **五层长期记忆 + 世界书 + KV-Cache** | 按 `character_id` 硬隔离的五层记忆架构（`pinned` 置顶印记 · `atom` 原子事实/偏好/关系 · `episodic` 情节事件 · `self_experience` 主观小经历 · `diary` 日记），结合 `jieba` 分词（保留否定词）、SQLite FTS5 与可选 `numpy` 向量检索/重排（故障平滑降级 FTS5）、防污染门禁与一句话记忆整理（支持撤销）；兼容 **SillyTavern JSON 世界书**导入导出；提示词采用「静态前缀 + 动态尾注」分离优化 KV-Cache，内置 **Prompt Inspector** 与 **Wire Inspector** 实时透视报文。 |
-| **衣橱换装 + 双轨参考图生图** | 支持角色多套服装管理、聊天赠衣自动入柜与随日程自动换装；对话内自拍/场景生图（`auto` / `scene` / `selfie`）支持**角色参考图 + 主角形象参考图**双轨联动，兼容 **NovelAI 原生**、**NovelAI 兼容中转** 与 **OpenAI Image（`gpt-image-1` 等）**，内置 6 套画风预设与可自定义画师槽位。 |
-| **全链路语音 TTS + 私有 `ntfy` 主动推送** | 集成 **Fish Audio** 语音合成（`s2.1-pro` / `s2-pro` / `drama-3` / `speech-1.6`），内置 RP 旁白正则清洗、情绪标签保留与 500MB 本地 LRU 缓存；角色主动联系前经过 **Fail-Closed 人设一致性审查（`PersonaJudge`）**，优先走 Android 原生 OkHttp WebSocket（带 ACK 回执），离线或 20 秒 ACK 超时自动降级至自托管私有 `ntfy`。 |
-| **Android 16 伴侣 App + 2 秒 Web OTA** | 基于 **Capacitor 8（`compileSdk=36` / `targetSdk=36`）** 复用前端静态产物，完整支持 Android 16 强制 Edge-to-Edge 安全区与 `remoteMessaging` 前台推送保活（严格零 `dataSync`）；日常前端更新无需重编 APK，发布增量 ZIP 后 App 内置 `AppUpdater` 校验 SHA-256 与最低原生版本并 2 秒原子热更，异常自动回滚防变砖。 |
-| **安全优先与零锁定开源架构** | 单用户强口令鉴权 + 单 IP 滑窗防爆破限流 + `app.secret` 加密落库 API Key（接口零回显）；仓库零硬编码第三方中转域名、私有 IP 或默认凭据，前端服务地址由 `frontend/.env.local` 或 App 内动态配置，Android 明文主机白名单由 `local.properties`（`rp.cleartextHosts`）构建期注入。 |
+| **多角色读空气 & 接力导演裁判** | 解除单轮每人仅发言一次的限制，支持 `A → B → A` 自然回嘴拌嘴（单人上限 2 次，严禁 `A → A` 连发）与 3+ 人同房/手机群聊多轮接梗；`air_judge_a` / `air_judge_b` 双裁判支持自动关思考降级与 `0ms` 纯规则切换；支持**主/备双模型回退**与 **30 秒首字超时零双等切换**、房间级**随时插话打断**、输入框 `@` 角色联想、切房不丢草稿与撤回二次确认。 |
+| **多世界观、活体地图与温暖质感** | 内置经典「潮汐小镇」并支持创建、AI 建图与导入任意多套自定义世界（历史消息、世界书与回忆录按世界精准隔离），内置 **5 套视觉主题皮肤**；**L1 总览地图**支持昼夜双层平滑 Crossfade、极克制纯 CSS 天气/萤火虫/花瓣微层与全站「当前所在」活体传送门；**L2 多楼层户型**支持自由新增楼层与房间水彩氛围底纹延续进对话；首页内置**客厅冰箱贴（明日小纸条）**与新手开镇引导卡。 |
+| **24h 自主作息、活人感与一起看电视** | 后台分钟级调度器按真实时区、农历/节气/调休与用户纪念日规划 24 小时行程与换装；支持「你送我的那件」穿搭情感回响、步行在途与推门而入空间感知、同伴日程联动解绑、热聊留房与统一**睡眠门禁/轻唤醒**；睡前日记与幕后小剧场支持心境察言观色、金句回流与昨日余韵入次日排班；内置可选**「一起看电视」扩展**（放置任意房间一起刷视频伴看吐槽，播放中自动留房，共看片单自动沉淀进回忆录）。 |
+| **五层长期记忆、温度册与拍立得手账** | 按 `character_id` 硬隔离的五层记忆架构（`pinned` / `atom` / `episodic` / `self_experience` / `diary`），结合 `jieba` 分词、SQLite FTS5 与专用 **`openai_embeddings` / `openai_rerank`** 混合检索（批量写入 + TTL 缓存 + 故障平滑降级）；内置**「她眼中的我们」羁绊温度册**（盘活社交圈图谱与刻骨印记，无冰冷数值条）；**潮汐回忆录**支持金句手账批注编辑、离线内嵌缩略图 HTML 导出、30 天跨月导出与纯本地**拍立得明信片 PNG 一键出图**；**Prompt Inspector** 内置路由耗时与 KV-Cache 命中率统计条。 |
+| **角色生态、衣橱换装与双轨生图** | 支持 **SillyTavern PNG v2/v3 角色卡一键入镇**与**潮汐带图完整角色包（`.zip`）脱敏导入导出**；支持衣橱管理、对话赠衣自动入柜、NAI V5 上身图一致参考闭环与随日程自动换装；对话内自拍/场景生图（`auto` / `scene` / `selfie`）支持**角色参考图 + 主角形象参考图**双轨联动及房间固定场景锚点，兼容 **NovelAI 原生**、**NovelAI 兼容中转** 与 **OpenAI Image**。 |
+| **全链路语音 TTS + 情感主动推送** | 集成 **Fish Audio** 语音合成（`s2.1-pro` / `s2-pro` / `drama-3` / `speech-1.6`），内置 RP 旁白正则清洗与 500MB 本地 LRU 缓存；主动消息支持换房分享、纪念日首醒祝福与低落余韵悄悄记挂，严守同房防撞车与 **Fail-Closed 人设审查（`PersonaJudge`）**，优先走 Android 原生 OkHttp WebSocket（带 ACK 回执），离线或超时自动降级至自托管私有 `ntfy`。 |
+| **Android 16 伴侣 App + 2 秒 Web OTA** | 基于 **Capacitor 8（`compileSdk=36` / `targetSdk=36`）**，适配 Android 16 Edge-to-Edge 安全区与 `remoteMessaging` 前台保活（内置小米/华为/OPPO/vivo/通用 Android 多品牌保活指南，严格零 `dataSync`）；日常前端更新通过 2 秒免重装 Web OTA 原子热更与 SHA-256 校验，异常自动回滚防变砖。 |
+| **安全优先与零锁定开源自托管** | 单用户强口令鉴权 + 单 IP 滑窗防爆破限流 + **页面在线改密、已登录设备管理（同步断开实时 WS）与默认弱口令告警** + `app.secret` 静态加密 API Key；内置只读实例存储面板、SQLite 一致在线备份（含 `user-assets`）与 `68MB` Caddy 世界包支持；仓库零硬编码私有域名、私有 IP 或个人数据。 |
 
 ---
 
@@ -196,7 +196,7 @@ pnpm run dev
 > [!TIP]
 > **关于 `v1.0.0` 极速裁判与自动关思考**：
 > - `air_judge_a` 与 `air_judge_b` 在内部调用时会自动下发跨协议关闭思考参数（OpenAI Responses `reasoning.effort="none"`、OpenAI Chat `reasoning_effort="none"`、Gemini Native `thinkingConfig.thinkingBudget=0`），避免思考模型把 1 秒裁判拖慢到 5–10 秒；若你的中转接口拒收该字段（返回 HTTP 400/422），后端会**自动剥离参数重试并按模型缓存降级**，无需人工干预。
-> - 在 **「设置 → 模型供应方 → 多角色发言控制」** 中可随时热调三项参数（无需重启）：
+> - 在 **「设置 → 我的资料与场景 → 多角色发言控制」** 中可随时热调三项参数（无需重启）：
 >   - **多人互动深度（`air_max_bot_chain`）**：`关闭 (0)` / `安静 (1 跳)` / `自然 (2 跳 · 默认)` / `热闹 (3 跳)`（API 上限 `4`）；
 >   - **允许同伴互相回嘴（`air_allow_banter`）**：默认开启，支持 `A → B → A` 简短回嘴（单人每轮上限 2 次，严禁同人连发）；
 >   - **接力裁决模式（`air_followup_mode`）**：`智能小模型裁判 (judge · 默认)` 或 `纯规则极速 (rule · 0ms 零额外模型调用)`。
@@ -400,7 +400,7 @@ cd android
 
 ```bash
 pnpm --dir frontend run build
-bash mobile/scripts/publish_web_bundle.sh --changelog "v1.0.0 多角色接力与随时插话体验升级"
+bash mobile/scripts/publish_web_bundle.sh --changelog "v1.1.0 活人感巧思、一起看电视、温度册明信片与全链路打磨"
 ```
 
 脚本会将 `frontend/dist` 确定性打包为 `tide-town-web-*.zip` 并原子写入 `${RP_TOWN_DATA_DIR}/releases/web-latest.json`（含 SHA-256 摘要与 `min_native_version_code` 门槛）。App 启动后自动发现新包、执行 Zip Slip/压缩炸弹防御与 SHA-256 校验，2 秒内原子切换至新版前端；若新包初始化异常，`AppUpdaterPlugin` 会在 WebView 挂载前自动回滚至上一安全版本。
@@ -412,7 +412,7 @@ bash mobile/scripts/publish_web_bundle.sh --changelog "v1.0.0 多角色接力与
 <details>
 <summary><strong>1. 多人同房/群聊时觉得接力不够热闹，或者太吵了怎么调？</strong></summary>
 
-进入 **「设置 → 模型供应方 → 多角色发言控制」** 即可实时调节（无需重启）：
+进入 **「设置 → 我的资料与场景 → 多角色发言控制」** 即可实时调节（无需重启）：
 - 想让角色多回嘴接梗：把 **多人互动深度** 设为 `自然 (2 跳)` 或 `热闹 (3 跳)`，并保持 **允许同伴互相回嘴** 开启；
 - 想彻底安静或省 token：设为 `关闭 (0)` 或 `安静 (1 跳)`，或把 **接力裁决模式** 切至 `纯规则极速 (0ms)`；
 - 接力进行中随时可以直接在输入框打字发送插话，后端会立即中止剩余接力跳数并衔接你的新消息。
@@ -463,7 +463,7 @@ bash mobile/scripts/publish_web_bundle.sh --changelog "v1.0.0 多角色接力与
 
 ## 更新日志
 
-完整版本演进与 `v1.0.0` 正式版发布说明请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
+完整版本演进与 `v1.1.0` 正式版发布说明请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 

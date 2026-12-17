@@ -1,28 +1,30 @@
 import {
   useCallback, useEffect, useId, useMemo, useRef, useState,
-  type KeyboardEvent, type MouseEvent,
+  type KeyboardEvent,
 } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
-  ArrowUpRight, BookHeart, BookOpen, Calendar, CalendarClock, ChevronDown, ChevronUp,
-  CloudSun, Download, ExternalLink, ImageOff, Images, Loader2, Quote,
-  RefreshCw, Shirt, Sparkles, Theater, X,
+  ArrowUpRight, BookHeart, BookOpen, Calendar, CalendarClock, Check, ChevronDown, ChevronUp,
+  CloudSun, Download, ExternalLink, Globe, ImageOff, Images, Loader2, Pencil, Quote,
+  RefreshCw, Search, Shirt, Sparkles, Stamp, Theater, Tv, X,
 } from 'lucide-react';
-import { ImageLightbox } from '../components/ImageLightbox';
+import { ImageLightbox, type ImageLightboxItem } from '../components/ImageLightbox';
 import { StorybookAvatar } from '../components/StorybookAvatar';
 import { BackstageTabView, groupBackstageMessages } from '../components/schedule/BackstageTabView';
 import { DiaryTabView, type DiaryFilterMode } from '../components/schedule/DiaryTabView';
 import { DiarySourceDialog, type DiarySourceModalData } from '../components/schedule/ScheduleDialogs';
-import { formatHourMinute, shiftDateStr } from '../components/schedule/scheduleHelpers';
-import { api, buildApiUrl, getStoredToken } from '../lib/api';
+import { formatHourMinute } from '../components/schedule/scheduleHelpers';
+import { api, buildApiUrl } from '../lib/api';
+import { downloadPolaroidPostcard, type PolaroidPostcardInput } from '../lib/polaroidPostcard';
 import type {
   BackgroundTickResult, Character, MemoirBookmarkItem, MemoirDayGroup,
-  MemoirImageItem, MemoirResponse, MemoirSummary, MemoryItem, TimelineMessage,
+  MemoirImageItem, MemoirResponse, MemoirSummary, MemoirTvWatchItem, MemoryItem,
+  MessageBookmarkItem, TimelineMessage, WorldScope,
 } from '../lib/types';
 import { townWs } from '../lib/ws';
 import { findRoomMeta, useAppStore } from '../stores/appStore';
 
-type MemoirTab = 'timeline' | 'backstage' | 'diary';
+type MemoirTab = 'timeline' | 'bookmarks' | 'backstage' | 'diary';
 type RangeMode = 'month' | 'recent30';
 type MemoirImageWithOrigin = MemoirImageItem & { message_id?: number | null; room_key?: string | null };
 
@@ -38,13 +40,39 @@ const PILL = `inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 t
 const HAS_NATIVE_FOCUSGROUP =
   typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'focusGroup');
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const BOOKMARK_NOTE_MAX_CHARS = 500;
+const BOOKMARKS_PAGE_SIZE = 100;
 const IMG_KIND: Record<string, string> = {
   chat_selfie: '自拍', chat_scene: '场景画', wardrobe_ref: '服饰参考',
   character_ref: '角色参考', daily_outfit: '今日穿搭', test: '测试',
 };
+const TV_SOURCE_LABELS: Record<string, string> = {
+  bilibili: 'B站',
+  youtube: 'YouTube',
+  local: '本地影片',
+  url: '在线视频',
+  direct: '直链视频',
+  hls: '流媒体',
+};
+
+function formatTvSourceKind(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  return TV_SOURCE_LABELS[key] || raw || '共看';
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
 
 function parseTabParam(raw: string | null): MemoirTab | null {
-  return raw === 'timeline' || raw === 'backstage' || raw === 'diary' ? raw : null;
+  return raw === 'timeline' || raw === 'bookmarks' || raw === 'backstage' || raw === 'diary' ? raw : null;
 }
 
 function readUrlCharParam(params: URLSearchParams): string | null {
@@ -82,6 +110,39 @@ function sumMemoirDays(days: MemoirDayGroup[]): MemoirSummary {
   const s: MemoirSummary = { diaries: 0, bookmarks: 0, outfits: 0, images: 0, backstage: 0 };
   for (const d of days) { s.diaries += d.diaries.length; s.bookmarks += d.bookmarks.length; s.outfits += d.outfits.length; s.images += d.images.length; s.backstage += d.backstage.length; }
   return s;
+}
+
+function countNoteChars(text: string): number {
+  return Array.from(text).length;
+}
+
+function syncTvWatchlistQuoteNote(
+  list: MemoirTvWatchItem[] | undefined,
+  messageId: number,
+  rawNote: string,
+): MemoirTvWatchItem[] | undefined {
+  if (!list) return list;
+  return list.map((tv) => ({
+    ...tv,
+    bookmarked_quotes: Array.isArray(tv.bookmarked_quotes)
+      ? tv.bookmarked_quotes.map((q) =>
+          q.message_id === messageId ? { ...q, note: rawNote } : q,
+        )
+      : [],
+  }));
+}
+
+function removeTvWatchlistQuote(
+  list: MemoirTvWatchItem[] | undefined,
+  messageId: number,
+): MemoirTvWatchItem[] | undefined {
+  if (!list) return list;
+  return list.map((tv) => ({
+    ...tv,
+    bookmarked_quotes: Array.isArray(tv.bookmarked_quotes)
+      ? tv.bookmarked_quotes.filter((q) => q.message_id !== messageId)
+      : [],
+  }));
 }
 
 function sortDiariesDesc(items: MemoryItem[]): MemoryItem[] {
@@ -134,10 +195,12 @@ function scrollPageToTop() {
 }
 
 function PolaroidTile({
-  src, title, subtitle, originRoute, originTestId, broken, onBroken, onOpen,
+  src, title, subtitle, originRoute, originTestId, broken, postcardBusy,
+  onBroken, onOpen, onExportPostcard,
 }: {
   src: string; title: string; subtitle?: string; originRoute?: string | null;
-  originTestId?: string; broken: boolean; onBroken: () => void; onOpen: () => void;
+  originTestId?: string; broken: boolean; postcardBusy?: boolean;
+  onBroken: () => void; onOpen: () => void; onExportPostcard?: () => void;
 }) {
   return (
     <figure className="rounded-2xl border border-[#E8DFD2] bg-white p-2 pb-2.5 shadow-xs flex flex-col gap-1.5 min-w-0">
@@ -152,11 +215,25 @@ function PolaroidTile({
       </button>
       <figcaption className="px-0.5 flex items-center justify-between gap-1 text-[11px] text-[#5A4F47] min-w-0">
         <span className="truncate font-medium text-[#2C2520]">{title}</span>
-        {originRoute ? (
-          <Link to={originRoute} data-testid={originTestId} aria-label={`原对话（${title}）`} className={`shrink-0 text-[10px] font-medium text-[#B35B3D] hover:underline rounded ${RING}`}>原对话</Link>
-        ) : subtitle ? (
-          <span className="shrink-0 text-[10px] text-[#8C7F74] truncate max-w-[45%]">{subtitle}</span>
-        ) : null}
+        <div className="flex items-center gap-1 shrink-0">
+          {onExportPostcard && (
+            <button
+              type="button"
+              disabled={postcardBusy}
+              onClick={onExportPostcard}
+              aria-label={`导出明信片（${title}）`}
+              title="生成拍立得明信片"
+              className={`inline-flex items-center justify-center w-6 h-6 rounded-md border border-[#EAE0D3] bg-[#FAF7F2] hover:bg-[#FCEEE8] text-[#B35B3D] disabled:opacity-50 cursor-pointer ${RING}`}
+            >
+              {postcardBusy ? <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" /> : <Stamp className="w-3 h-3" aria-hidden="true" />}
+            </button>
+          )}
+          {originRoute ? (
+            <Link to={originRoute} data-testid={originTestId} aria-label={`原对话（${title}）`} className={`shrink-0 text-[10px] font-medium text-[#B35B3D] hover:underline rounded ${RING}`}>原对话</Link>
+          ) : subtitle ? (
+            <span className="shrink-0 text-[10px] text-[#8C7F74] truncate max-w-[68px]">{subtitle}</span>
+          ) : null}
+        </div>
       </figcaption>
     </figure>
   );
@@ -200,33 +277,138 @@ function DiaryCharacterSwitcher({
   );
 }
 
+function BookmarkNoteEditor({
+  messageId,
+  inputId,
+  draft,
+  saving,
+  placeholder,
+  surface,
+  onChange,
+  onCancel,
+  onSave,
+}: {
+  messageId: number;
+  inputId: string;
+  draft: string;
+  saving: boolean;
+  placeholder: string;
+  surface: 'timeline' | 'tab';
+  onChange: (val: string) => void;
+  onCancel: () => void;
+  onSave: () => void;
+}) {
+  const charCount = countNoteChars(draft);
+  const isOverLimit = charCount > BOOKMARK_NOTE_MAX_CHARS;
+  const limitErrorId = `${inputId}-limit-error`;
+  const wrapperCls =
+    surface === 'timeline'
+      ? 'space-y-2 rounded-xl bg-white border border-[#E8D5C4] p-2.5'
+      : 'space-y-2 rounded-xl bg-[#FAF7F2] border border-[#E8D5C4] p-3';
+  const textareaBg = surface === 'timeline' ? 'bg-[#FAF7F2]' : 'bg-white';
+
+  return (
+    <div className={wrapperCls}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label htmlFor={inputId} className="block text-[11px] font-semibold text-[#8A5A3B]">
+          手账批注（留空保存可清除批注）
+        </label>
+        <span
+          data-testid={`memoir-bookmark-note-counter-${messageId}`}
+          className={`text-[11px] tabular-nums font-medium ${
+            isOverLimit ? 'text-[#A63530] font-semibold' : 'text-[#6E594B]'
+          }`}
+        >
+          {charCount} / {BOOKMARK_NOTE_MAX_CHARS}
+        </span>
+      </div>
+      <textarea
+        id={inputId}
+        data-testid={`memoir-bookmark-note-input-${messageId}`}
+        rows={2}
+        value={draft}
+        disabled={saving}
+        aria-invalid={isOverLimit || undefined}
+        aria-describedby={isOverLimit ? limitErrorId : undefined}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className={`w-full rounded-lg border ${
+          isOverLimit ? 'border-[#D9534F]' : 'border-[#E5DACB]'
+        } ${textareaBg} px-2.5 py-1.5 text-base sm:text-xs text-[#2C2520] placeholder:text-[#8C7F74] resize-y ${RING}`}
+      />
+      {isOverLimit && (
+        <p id={limitErrorId} role="alert" className="text-[11px] font-medium text-[#A63530]">
+          手账批注最多 {BOOKMARK_NOTE_MAX_CHARS} 字，当前已超出 {charCount - BOOKMARK_NOTE_MAX_CHARS} 字，请精简后再保存
+        </p>
+      )}
+      <div className="flex flex-wrap items-center justify-end gap-1.5">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={onCancel}
+          className={`px-2.5 py-1 rounded-lg border border-[#E2D6C5] bg-white hover:bg-[#FAF7F2] text-[11px] font-medium text-[#5A4F47] disabled:opacity-50 cursor-pointer ${RING}`}
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          data-testid={`memoir-bookmark-save-note-${messageId}`}
+          disabled={saving || isOverLimit}
+          onClick={onSave}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer ${RING}`}
+        >
+          {saving ? (
+            <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" />
+          ) : (
+            <Check className="w-3 h-3" aria-hidden="true" />
+          )}
+          <span>{saving ? '保存中…' : '保存批注'}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 interface MemoirTimelinePanelProps {
   memoirTitle: string;
+  worldName: string;
   worldShortName: string;
   rangeMode: RangeMode;
   selectedMonth: string;
   memoir: MemoirResponse | null;
   days: MemoirDayGroup[];
+  charMap: Map<string, Character>;
   loading: boolean;
   memoirSettled: boolean;
   loadError: string | null;
   unbookmarkBusy: Record<number, boolean>;
+  editingNoteIds: Record<number, boolean>;
+  noteDraftsByMsgId: Record<number, string>;
+  savingNoteByMsg: Record<number, boolean>;
+  postcardBusyKey: string | null;
   expandedBackstage: Record<string, boolean>;
   brokenImgs: Record<string, boolean>;
   onRetry: () => void;
   onUnbookmark: (bm: MemoirBookmarkItem) => void;
+  onStartEditNote: (messageId: number, currentNote: string) => void;
+  onChangeNoteDraft: (messageId: number, val: string) => void;
+  onCancelEditNote: (messageId: number) => void;
+  onSaveNote: (messageId: number) => void;
+  onExportPostcard: (key: string, input: PolaroidPostcardInput) => void;
   onToggleBackstage: (localDate: string) => void;
   onOpenDiaryFromTimeline: (characterId: string, diaryDate: string) => void;
   onOpenBackstageTab: () => void;
   onImageBroken: (fullUrl: string) => void;
-  onOpenLightbox: (payload: { src: string; alt: string; caption?: string }) => void;
+  onOpenLightboxBySrc: (src: string) => void;
 }
 
 function MemoirTimelinePanel({
-  memoirTitle, worldShortName, rangeMode, selectedMonth, memoir, days,
-  loading, memoirSettled, loadError, unbookmarkBusy, expandedBackstage, brokenImgs,
-  onRetry, onUnbookmark, onToggleBackstage, onOpenDiaryFromTimeline,
-  onOpenBackstageTab, onImageBroken, onOpenLightbox,
+  memoirTitle, worldName, worldShortName, rangeMode, selectedMonth, memoir, days, charMap,
+  loading, memoirSettled, loadError, unbookmarkBusy, editingNoteIds, noteDraftsByMsgId,
+  savingNoteByMsg, postcardBusyKey, expandedBackstage, brokenImgs,
+  onRetry, onUnbookmark, onStartEditNote, onChangeNoteDraft, onCancelEditNote, onSaveNote,
+  onExportPostcard, onToggleBackstage, onOpenDiaryFromTimeline,
+  onOpenBackstageTab, onImageBroken, onOpenLightboxBySrc,
 }: MemoirTimelinePanelProps) {
   return (
     <div className="space-y-5 min-w-0">
@@ -258,6 +440,7 @@ function MemoirTimelinePanel({
             const polaroidOutfits = day.outfits.filter((o) => Boolean(o.image_url));
             const textOutfits = day.outfits.filter((o) => !o.image_url);
             const hasMedia = polaroidOutfits.length > 0 || day.images.length > 0;
+            const tvList = day.tv_watchlist ?? [];
             const backstageOpen = Boolean(expandedBackstage[day.local_date]);
             const backstageId = `memoir-backstage-${day.local_date}`;
 
@@ -297,23 +480,58 @@ function MemoirTimelinePanel({
                     <section className="space-y-2.5">
                       <h3 className="text-xs font-semibold text-[#8A5A3B] flex items-center gap-1.5"><BookOpen className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" /><span>当日角色日记</span></h3>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                        {day.diaries.map((diary) => (
-                          <article key={diary.id} className="rounded-2xl border border-[#EFE2CD] bg-[#FDF9F1] p-3.5 space-y-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.8)]">
-                            <div className="flex items-center justify-between gap-2 text-xs">
-                              <span className="font-semibold text-[#2C2520]">{diary.character_name} 的日记</span>
-                              <button
-                                type="button"
-                                onClick={() => onOpenDiaryFromTimeline(diary.character_id, diary.diary_date || day.local_date)}
-                                aria-label={`日记溯源（${diary.character_name} ${day.local_date}）`}
-                                className={`inline-flex items-center gap-0.5 text-[11px] font-medium text-[#B35B3D] hover:underline rounded cursor-pointer ${RING}`}
-                              >
-                                <span>日记溯源</span>
-                                <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
-                              </button>
-                            </div>
-                            <p className="text-xs sm:text-[13px] text-[#433932] leading-relaxed whitespace-pre-wrap break-words">{diary.content}</p>
-                          </article>
-                        ))}
+                        {day.diaries.map((diary) => {
+                          const diaryPostcardKey = `diary-${diary.id}`;
+                          const diaryChar = charMap.get(diary.character_id);
+                          return (
+                            <article key={diary.id} className="rounded-2xl border border-[#EFE2CD] bg-[#FDF9F1] p-3.5 space-y-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.8)] min-w-0">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                <span className="font-semibold text-[#2C2520]">{diary.character_name} 的日记</span>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    data-testid={`memoir-diary-postcard-${diary.id}`}
+                                    disabled={postcardBusyKey === diaryPostcardKey}
+                                    onClick={() =>
+                                      onExportPostcard(diaryPostcardKey, {
+                                        kind: 'diary',
+                                        title: `${diary.character_name} 的日记`,
+                                        subtitle: day.local_date,
+                                        content: diary.content,
+                                        imageUrl: diaryChar?.avatar_url || diaryChar?.ref_image_url || null,
+                                        dateStr: day.local_date,
+                                        weekdayCn: day.weekday_cn,
+                                        lunarText: day.lunar_text,
+                                        solarTerm: day.solar_term,
+                                        festival: day.festival,
+                                        weather: day.weather,
+                                        worldName,
+                                      })
+                                    }
+                                    className={`inline-flex items-center gap-1 rounded-lg border border-[#E8D5C4] bg-white hover:bg-[#FCEEE8] px-2 py-0.5 text-[11px] font-medium text-[#B35B3D] disabled:opacity-50 cursor-pointer ${RING}`}
+                                  >
+                                    {postcardBusyKey === diaryPostcardKey ? (
+                                      <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <Stamp className="w-3 h-3" aria-hidden="true" />
+                                    )}
+                                    <span>明信片</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenDiaryFromTimeline(diary.character_id, diary.diary_date || day.local_date)}
+                                    aria-label={`日记溯源（${diary.character_name} ${day.local_date}）`}
+                                    className={`inline-flex items-center gap-0.5 text-[11px] font-medium text-[#B35B3D] hover:underline rounded cursor-pointer ${RING}`}
+                                  >
+                                    <span>日记溯源</span>
+                                    <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+                              <p className="text-xs sm:text-[13px] text-[#433932] leading-relaxed whitespace-pre-wrap break-words">{diary.content}</p>
+                            </article>
+                          );
+                        })}
                       </div>
                     </section>
                   )}
@@ -325,13 +543,75 @@ function MemoirTimelinePanel({
                         {day.bookmarks.map((bm) => {
                           const originRoute = roomKeyToHighlightRoute(bm.room_key, bm.message_id);
                           const busy = Boolean(unbookmarkBusy[bm.message_id]);
+                          const isEditingNote = Boolean(editingNoteIds[bm.message_id]);
+                          const currentDraft = noteDraftsByMsgId[bm.message_id] ?? bm.note ?? '';
+                          const savingNote = Boolean(savingNoteByMsg[bm.message_id]);
+                          const quotePostcardKey = `quote-${bm.message_id}`;
+                          const senderChar = charMap.get(bm.sender_id);
                           return (
-                            <li key={bm.id} className="rounded-2xl border border-[#EFE4D8] border-l-4 border-l-[#D48264] bg-[#FFFAF5] px-3.5 py-3 space-y-2">
+                            <li key={bm.id} className="rounded-2xl border border-[#EFE4D8] border-l-4 border-l-[#D48264] bg-[#FFFAF5] px-3.5 py-3 space-y-2 min-w-0">
                               <blockquote className="text-xs sm:text-[13px] text-[#2C2520] leading-relaxed whitespace-pre-wrap break-words">“{bm.content}”</blockquote>
-                              {bm.note && <p className="text-[11px] text-[#8A5A3B] bg-[#FAF0E4]/70 rounded-lg px-2.5 py-1">手账批注：{bm.note}</p>}
+
+                              {isEditingNote ? (
+                                <BookmarkNoteEditor
+                                  messageId={bm.message_id}
+                                  inputId={`memoir-note-input-${bm.message_id}`}
+                                  draft={currentDraft}
+                                  saving={savingNote}
+                                  placeholder="记下那一刻的心情、背景或想对她说的话…"
+                                  surface="timeline"
+                                  onChange={(val) => onChangeNoteDraft(bm.message_id, val)}
+                                  onCancel={() => onCancelEditNote(bm.message_id)}
+                                  onSave={() => onSaveNote(bm.message_id)}
+                                />
+                              ) : bm.note ? (
+                                <p className="text-[11px] text-[#8A5A3B] bg-[#FAF0E4]/70 rounded-lg px-2.5 py-1.5 whitespace-pre-wrap break-words">
+                                  手账批注：{bm.note}
+                                </p>
+                              ) : null}
+
                               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7D7066]">
-                                <span className="truncate">—— {bm.sender_name} · {bm.room_label || bm.room_key} {bm.local_time}</span>
-                                <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="truncate min-w-0">—— {bm.sender_name} · {bm.room_label || bm.room_key} {bm.local_time}</span>
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    data-testid={`memoir-bookmark-edit-note-${bm.message_id}`}
+                                    onClick={() => onStartEditNote(bm.message_id, bm.note || '')}
+                                    className={`inline-flex items-center gap-1 rounded-lg border border-[#E6DAC8] bg-white hover:bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#6E594B] cursor-pointer ${RING}`}
+                                  >
+                                    <Pencil className="w-3 h-3 text-[#C86D4E]" aria-hidden="true" />
+                                    <span>{bm.note ? '编辑批注' : '写批注'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`memoir-quote-postcard-${bm.message_id}`}
+                                    disabled={postcardBusyKey === quotePostcardKey}
+                                    onClick={() =>
+                                      onExportPostcard(quotePostcardKey, {
+                                        kind: 'quote',
+                                        title: bm.sender_name,
+                                        subtitle: `${bm.room_label || bm.room_key} ${bm.local_time}`.trim(),
+                                        content: bm.content,
+                                        note: bm.note,
+                                        imageUrl: senderChar?.avatar_url || null,
+                                        dateStr: day.local_date,
+                                        weekdayCn: day.weekday_cn,
+                                        lunarText: day.lunar_text,
+                                        solarTerm: day.solar_term,
+                                        festival: day.festival,
+                                        weather: day.weather,
+                                        worldName,
+                                      })
+                                    }
+                                    className={`inline-flex items-center gap-1 rounded-lg border border-[#E8D5C4] bg-white hover:bg-[#FCEEE8] px-2 py-1 text-[11px] font-medium text-[#B35B3D] disabled:opacity-50 cursor-pointer ${RING}`}
+                                  >
+                                    {postcardBusyKey === quotePostcardKey ? (
+                                      <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <Stamp className="w-3 h-3" aria-hidden="true" />
+                                    )}
+                                    <span>明信片</span>
+                                  </button>
                                   {originRoute && (
                                     <Link to={originRoute} aria-label={`原对话（${bm.sender_name} ${bm.local_time}）`} className={`inline-flex items-center gap-1 rounded-lg border border-[#DDD3C5] bg-white hover:bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#5A4F47] ${RING}`}><ExternalLink className="w-3 h-3" aria-hidden="true" /><span>原对话</span></Link>
                                   )}
@@ -344,6 +624,67 @@ function MemoirTimelinePanel({
                           );
                         })}
                       </ul>
+                    </section>
+                  )}
+
+                  {tvList.length > 0 && (
+                    <section
+                      data-testid={`memoir-tv-watchlist-${day.local_date}`}
+                      className="rounded-2xl border border-[#DCE5EB] bg-[#F5F8FA] p-3.5 space-y-2.5"
+                    >
+                      <h3 className="text-xs font-semibold text-[#3C5870] flex items-center gap-1.5">
+                        <Tv className="w-3.5 h-3.5 text-[#527A9A]" aria-hidden="true" />
+                        <span>一起看过的片单（{tvList.length}）</span>
+                      </h3>
+                      <div className="space-y-2">
+                        {tvList.map((tv, idx) => (
+                          <article
+                            key={`${day.local_date}-tv-${idx}`}
+                            className="rounded-xl border border-[#DCE5EB] bg-white/90 px-3 py-2.5 space-y-1.5 min-w-0"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                <span className="text-xs font-bold text-[#2C2520] break-words">
+                                  《{tv.title}》
+                                </span>
+                                {tv.source_kind && (
+                                  <span className="px-2 py-0.5 rounded-full bg-[#EDF3F7] border border-[#D2DFE9] text-[10px] font-semibold text-[#3F5D75] shrink-0">
+                                    {formatTvSourceKind(tv.source_kind)}
+                                  </span>
+                                )}
+                              </div>
+                              {tv.message_count > 0 && (
+                                <span className="text-[11px] text-[#7D7066] tabular-nums shrink-0">
+                                  同屏聊了 {tv.message_count} 句
+                                </span>
+                              )}
+                            </div>
+
+                            {tv.companions.length > 0 && (
+                              <p className="text-[11px] text-[#5C6A75]">
+                                同看居民：{tv.companions.join('、')}
+                              </p>
+                            )}
+
+                            {tv.bookmarked_quotes && tv.bookmarked_quotes.length > 0 && (
+                              <ul className="space-y-1 pt-1 border-t border-[#EDF2F6]">
+                                {tv.bookmarked_quotes.map((q) => (
+                                  <li
+                                    key={q.message_id}
+                                    className="text-[11px] text-[#4A413A] leading-relaxed break-words"
+                                  >
+                                    <span className="font-semibold text-[#3C5870]">{q.sender_name}：</span>
+                                    <span>“{q.content}”</span>
+                                    {q.note && (
+                                      <span className="ml-1 text-[#8A5A3B]">（{q.note}）</span>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </article>
+                        ))}
+                      </div>
                     </section>
                   )}
 
@@ -364,13 +705,71 @@ function MemoirTimelinePanel({
                           {polaroidOutfits.map((o) => {
                             const fullUrl = buildApiUrl(o.image_url!);
                             const title = `${o.character_name} · ${o.outfit_name || '今日穿搭'}`;
-                            return <PolaroidTile key={`outfit-${o.id}`} src={fullUrl} title={title} subtitle={o.state_note || '穿搭'} broken={Boolean(brokenImgs[fullUrl])} onBroken={() => onImageBroken(fullUrl)} onOpen={() => onOpenLightbox({ src: fullUrl, alt: title, caption: o.outfit_description || title })} />;
+                            const pKey = `outfit-${o.id}`;
+                            return (
+                              <PolaroidTile
+                                key={pKey}
+                                src={fullUrl}
+                                title={title}
+                                subtitle={o.state_note || '穿搭'}
+                                broken={Boolean(brokenImgs[fullUrl])}
+                                postcardBusy={postcardBusyKey === pKey}
+                                onBroken={() => onImageBroken(fullUrl)}
+                                onOpen={() => onOpenLightboxBySrc(fullUrl)}
+                                onExportPostcard={() =>
+                                  onExportPostcard(pKey, {
+                                    kind: 'photo',
+                                    title,
+                                    subtitle: o.state_note || '今日穿搭',
+                                    content: o.outfit_description || '',
+                                    imageUrl: o.image_url,
+                                    dateStr: day.local_date,
+                                    weekdayCn: day.weekday_cn,
+                                    lunarText: day.lunar_text,
+                                    solarTerm: day.solar_term,
+                                    festival: day.festival,
+                                    weather: day.weather,
+                                    worldName,
+                                  })
+                                }
+                              />
+                            );
                           })}
                           {day.images.map((rawImg) => {
                             const img = rawImg as MemoirImageWithOrigin;
                             const fullUrl = buildApiUrl(img.asset_url);
                             const title = `${img.character_name ? `${img.character_name} · ` : ''}${IMG_KIND[img.kind] || '拍立得'}`;
-                            return <PolaroidTile key={`img-${img.id}`} src={fullUrl} title={title} subtitle={img.local_time} originRoute={roomKeyToHighlightRoute(img.room_key, img.message_id)} originTestId={`memoir-img-origin-${img.id}`} broken={Boolean(brokenImgs[fullUrl])} onBroken={() => onImageBroken(fullUrl)} onOpen={() => onOpenLightbox({ src: fullUrl, alt: title, caption: img.prompt || title })} />;
+                            const pKey = `img-${img.id}`;
+                            return (
+                              <PolaroidTile
+                                key={pKey}
+                                src={fullUrl}
+                                title={title}
+                                subtitle={img.local_time}
+                                originRoute={roomKeyToHighlightRoute(img.room_key, img.message_id)}
+                                originTestId={`memoir-img-origin-${img.id}`}
+                                broken={Boolean(brokenImgs[fullUrl])}
+                                postcardBusy={postcardBusyKey === pKey}
+                                onBroken={() => onImageBroken(fullUrl)}
+                                onOpen={() => onOpenLightboxBySrc(fullUrl)}
+                                onExportPostcard={() =>
+                                  onExportPostcard(pKey, {
+                                    kind: 'photo',
+                                    title,
+                                    subtitle: img.local_time,
+                                    content: img.prompt || '',
+                                    imageUrl: img.asset_url,
+                                    dateStr: day.local_date,
+                                    weekdayCn: day.weekday_cn,
+                                    lunarText: day.lunar_text,
+                                    solarTerm: day.solar_term,
+                                    festival: day.festival,
+                                    weather: day.weather,
+                                    worldName,
+                                  })
+                                }
+                              />
+                            );
                           })}
                         </div>
                       )}
@@ -462,15 +861,35 @@ export function MemoirPage() {
   // Timeline memoir state
   const [rangeMode, setRangeMode] = useState<RangeMode>('month');
   const [selectedMonth, setSelectedMonth] = useState<string>(currentMonth);
+  const [worldScope, setWorldScope] = useState<WorldScope>('active');
+  const [embedImages, setEmbedImages] = useState<boolean>(true);
   const [memoir, setMemoir] = useState<MemoirResponse | null>(null);
   const [memoirSettled, setMemoirSettled] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [unbookmarkBusy, setUnbookmarkBusy] = useState<Record<number, boolean>>({});
+  const [editingNoteIds, setEditingNoteIds] = useState<Record<number, boolean>>({});
+  const [noteDraftsByMsgId, setNoteDraftsByMsgId] = useState<Record<number, string>>({});
+  const [savingNoteByMsg, setSavingNoteByMsg] = useState<Record<number, boolean>>({});
+  const [postcardBusyKey, setPostcardBusyKey] = useState<string | null>(null);
   const [expandedBackstage, setExpandedBackstage] = useState<Record<string, boolean>>({});
   const [brokenImgs, setBrokenImgs] = useState<Record<string, boolean>>({});
   const [exportingFmt, setExportingFmt] = useState<'md' | 'html' | null>(null);
-  const [lightbox, setLightbox] = useState<{ src: string; alt: string; caption?: string } | null>(null);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+
+  // Bookmarks tab state
+  const [bookmarksList, setBookmarksList] = useState<MessageBookmarkItem[]>([]);
+  const [bookmarksTotal, setBookmarksTotal] = useState(0);
+  const [bookmarksHasMore, setBookmarksHasMore] = useState(false);
+  const [bookmarksLoading, setBookmarksLoading] = useState(false);
+  const [bookmarksLoadingMore, setBookmarksLoadingMore] = useState(false);
+  const [bookmarksSettled, setBookmarksSettled] = useState(false);
+  const [bookmarksError, setBookmarksError] = useState<string | null>(null);
+  const [bookmarksLoadMoreError, setBookmarksLoadMoreError] = useState<string | null>(null);
+  const [bookmarksSearch, setBookmarksSearch] = useState('');
+  const [bookmarksCharFilter, setBookmarksCharFilter] = useState('');
+  const bookmarksSearchId = useId();
+  const embedImagesId = useId();
 
   // Backstage state
   const [backstageMessages, setBackstageMessages] = useState<TimelineMessage[]>([]);
@@ -487,7 +906,7 @@ export function MemoirPage() {
   const [sourceModal, setSourceModal] = useState<DiarySourceModalData | null>(null);
 
   // Sequence guards & mutable refs to prevent stale async responses and redundant re-subscriptions
-  const reqSeqRef = useRef({ memoir: 0, backstage: 0, diary: 0, source: 0 });
+  const reqSeqRef = useRef({ memoir: 0, bookmarks: 0, backstage: 0, diary: 0, source: 0 });
   const renderCommitIdRef = useRef(0);
   renderCommitIdRef.current += 1;
   const lastDiaryEffectCommitRef = useRef(0);
@@ -495,6 +914,10 @@ export function MemoirPage() {
   const prevTabRef = useRef<MemoirTab>(activeTab);
   const prevSearchTabRef = useRef<MemoirTab>(activeTab);
   const backstageSucceededRef = useRef(false);
+  const bookmarksSucceededRef = useRef(false);
+  const noteDraftsRef = useRef<Record<number, string>>({});
+  noteDraftsRef.current = noteDraftsByMsgId;
+  const noteDraftRevRef = useRef<Record<number, number>>({});
   const latestRef = useRef({ activeTab, selectedCharId, customDiaryDate, memoir, diaryState });
   latestRef.current = { activeTab, selectedCharId, customDiaryDate, memoir, diaryState };
   const initialUrlChar = readUrlCharParam(searchParams);
@@ -561,20 +984,36 @@ export function MemoirPage() {
     if (prevWorldIdRef.current === activeWorldId) return;
     prevWorldIdRef.current = activeWorldId;
     reqSeqRef.current.memoir += 1;
+    reqSeqRef.current.bookmarks += 1;
     reqSeqRef.current.backstage += 1;
     reqSeqRef.current.diary += 1;
     setMemoir(null);
     setMemoirSettled(false);
+    setLoading(false);
     setLoadError(null);
+    setBookmarksList([]);
+    setBookmarksTotal(0);
+    setBookmarksHasMore(false);
+    setBookmarksLoading(false);
+    setBookmarksLoadingMore(false);
+    setBookmarksSettled(false);
+    setBookmarksError(null);
+    setBookmarksLoadMoreError(null);
+    bookmarksSucceededRef.current = false;
+    setEditingNoteIds({});
+    setNoteDraftsByMsgId({});
+    noteDraftRevRef.current = {};
     setBackstageMessages([]);
+    setLoadingBackstage(false);
     setBackstageSettled(false);
     backstageSucceededRef.current = false;
     setDiaryState({ charId: '', items: [], settled: false, succeeded: false });
+    setLoadingDiaries(false);
     setCustomDiaryDate(null);
     setBrokenImgs({});
     setExpandedBackstage({});
     closeSourceModal();
-    setLightbox(null);
+    setLightboxIndex(null);
   }, [activeWorldId, closeSourceModal]);
 
   // Data fetchers (all sequence-guarded against race conditions)
@@ -585,27 +1024,13 @@ export function MemoirPage() {
       setLoadError(null);
     }
     try {
-      let data: MemoirResponse;
-      if (rangeMode === 'recent30') {
-        const today = getTodayInTz(systemTz);
-        const cutoffStr = shiftDateStr(today, -29);
-        const [curMon, prevMon] = [today.slice(0, 7), cutoffStr.slice(0, 7)];
-        const reqs = prevMon !== curMon
-          ? [api.getMemoir({ month: curMon, limit_days: 31 }), api.getMemoir({ month: prevMon, limit_days: 31 })]
-          : [api.getMemoir({ month: curMon, limit_days: 31 })];
-        const responses = await Promise.all(reqs);
-        const dayMap = new Map<string, MemoirDayGroup>();
-        for (const res of responses) {
-          for (const d of res.days) {
-            if (d.local_date >= cutoffStr && d.local_date <= today && !dayMap.has(d.local_date)) dayMap.set(d.local_date, d);
-          }
-        }
-        const merged = Array.from(dayMap.values()).toSorted((a, b) => b.local_date.localeCompare(a.local_date));
-        data = { month: curMon, timezone: responses[0]?.timezone || systemTz, total_days: merged.length, summary: sumMemoirDays(merged), days: merged };
-      } else {
-        const res = await api.getMemoir({ month: selectedMonth });
-        data = { ...res, days: res.days.toSorted((a, b) => b.local_date.localeCompare(a.local_date)) };
-      }
+      const res = rangeMode === 'recent30'
+        ? await api.getMemoir({ days: 30, world_scope: worldScope })
+        : await api.getMemoir({ month: selectedMonth, limit_days: 31, world_scope: worldScope });
+      const data: MemoirResponse = {
+        ...res,
+        days: res.days.toSorted((a, b) => b.local_date.localeCompare(a.local_date)),
+      };
       if (seq !== reqSeqRef.current.memoir) return;
       setMemoir(data);
       setLoadError(null);
@@ -618,9 +1043,92 @@ export function MemoirPage() {
         pushApiError(err, `加载${memoirTitle}失败`);
       }
     } finally {
-      if (seq === reqSeqRef.current.memoir && !silent) setLoading(false);
+      if (seq === reqSeqRef.current.memoir) setLoading(false);
     }
-  }, [activeWorldId, memoirTitle, pushApiError, rangeMode, selectedMonth, systemTz]);
+  }, [activeWorldId, memoirTitle, pushApiError, rangeMode, selectedMonth, worldScope]);
+
+  const loadBookmarksTab = useCallback(async (silent = false) => {
+    const seq = ++reqSeqRef.current.bookmarks;
+    if (!silent) {
+      setBookmarksLoading(true);
+      setBookmarksError(null);
+    }
+    setBookmarksLoadingMore(false);
+    setBookmarksLoadMoreError(null);
+    try {
+      const res = await api.getBookmarks({
+        world_scope: worldScope,
+        character_id: bookmarksCharFilter || undefined,
+        q: bookmarksSearch.trim() || undefined,
+        limit: BOOKMARKS_PAGE_SIZE,
+        offset: 0,
+      });
+      if (seq !== reqSeqRef.current.bookmarks) return;
+      bookmarksSucceededRef.current = true;
+      setBookmarksList(res.items);
+      setBookmarksTotal(res.total);
+      setBookmarksHasMore(
+        typeof res.has_more === 'boolean' ? res.has_more : res.items.length < res.total,
+      );
+      setBookmarksError(null);
+      setBookmarksSettled(true);
+    } catch (err) {
+      if (seq !== reqSeqRef.current.bookmarks) return;
+      setBookmarksSettled(true);
+      if (!silent) {
+        setBookmarksError(err instanceof Error ? err.message : '加载金句书签失败');
+        pushApiError(err, '加载金句书签失败');
+      }
+    } finally {
+      if (seq === reqSeqRef.current.bookmarks) setBookmarksLoading(false);
+    }
+  }, [activeWorldId, bookmarksCharFilter, bookmarksSearch, pushApiError, worldScope]);
+
+  const handleLoadMoreBookmarks = useCallback(async () => {
+    if (bookmarksLoading || bookmarksLoadingMore || !bookmarksHasMore) return;
+    const reqSeq = reqSeqRef.current.bookmarks;
+    const nextOffset = bookmarksList.length;
+    setBookmarksLoadingMore(true);
+    setBookmarksLoadMoreError(null);
+    try {
+      const res = await api.getBookmarks({
+        world_scope: worldScope,
+        character_id: bookmarksCharFilter || undefined,
+        q: bookmarksSearch.trim() || undefined,
+        limit: BOOKMARKS_PAGE_SIZE,
+        offset: nextOffset,
+      });
+      if (reqSeq !== reqSeqRef.current.bookmarks) return;
+      setBookmarksList((prev) => {
+        const seen = new Set(prev.map((item) => item.message_id));
+        const appended = res.items.filter((item) => !seen.has(item.message_id));
+        return [...prev, ...appended];
+      });
+      setBookmarksTotal(res.total);
+      const computedHasMore =
+        typeof res.has_more === 'boolean'
+          ? res.has_more
+          : nextOffset + res.items.length < res.total;
+      setBookmarksHasMore(computedHasMore && res.items.length > 0);
+    } catch (err) {
+      if (reqSeq !== reqSeqRef.current.bookmarks) return;
+      setBookmarksLoadMoreError(err instanceof Error ? err.message : '加载更多金句失败');
+      pushApiError(err, '加载更多金句失败');
+    } finally {
+      if (reqSeq === reqSeqRef.current.bookmarks) {
+        setBookmarksLoadingMore(false);
+      }
+    }
+  }, [
+    bookmarksCharFilter,
+    bookmarksHasMore,
+    bookmarksList.length,
+    bookmarksLoading,
+    bookmarksLoadingMore,
+    bookmarksSearch,
+    pushApiError,
+    worldScope,
+  ]);
 
   const fetchBackstageData = useCallback(async (silent = false) => {
     const seq = ++reqSeqRef.current.backstage;
@@ -636,7 +1144,7 @@ export function MemoirPage() {
       setBackstageSettled(true);
       if (!silent) pushApiError(err, '加载幕后小剧场失败');
     } finally {
-      if (seq === reqSeqRef.current.backstage && !silent) setLoadingBackstage(false);
+      if (seq === reqSeqRef.current.backstage) setLoadingBackstage(false);
     }
   }, [pushApiError]);
 
@@ -657,7 +1165,7 @@ export function MemoirPage() {
       );
       if (!silent) pushApiError(err, '加载角色日记失败');
     } finally {
-      if (seq === reqSeqRef.current.diary && !silent) setLoadingDiaries(false);
+      if (seq === reqSeqRef.current.diary) setLoadingDiaries(false);
     }
   }, [pushApiError]);
 
@@ -665,6 +1173,10 @@ export function MemoirPage() {
   useEffect(() => {
     void loadMemoir(latestRef.current.activeTab !== 'timeline');
   }, [loadMemoir]);
+
+  useEffect(() => {
+    void loadBookmarksTab(latestRef.current.activeTab !== 'bookmarks');
+  }, [loadBookmarksTab]);
 
   useEffect(() => {
     void fetchBackstageData(latestRef.current.activeTab !== 'backstage');
@@ -685,6 +1197,8 @@ export function MemoirPage() {
     if (activeTab !== 'diary') closeSourceModal();
     if (activeTab === 'timeline') {
       void loadMemoir(latestRef.current.memoir !== null);
+    } else if (activeTab === 'bookmarks') {
+      void loadBookmarksTab(bookmarksSucceededRef.current);
     } else if (activeTab === 'backstage') {
       void fetchBackstageData(backstageSucceededRef.current);
     } else if (activeTab === 'diary' && selectedCharId && lastDiaryEffectCommitRef.current !== renderCommitIdRef.current) {
@@ -692,7 +1206,7 @@ export function MemoirPage() {
       const alreadyLoaded = curDiary.charId === selectedCharId && curDiary.succeeded;
       void fetchDiaryData(selectedCharId, alreadyLoaded);
     }
-  }, [activeTab, selectedCharId, closeSourceModal, loadMemoir, fetchBackstageData, fetchDiaryData]);
+  }, [activeTab, selectedCharId, closeSourceModal, loadMemoir, loadBookmarksTab, fetchBackstageData, fetchDiaryData]);
 
   // Real-time WebSocket sync for backstage & diary creation inside MemoirPage
   useEffect(() => {
@@ -847,48 +1361,221 @@ export function MemoirPage() {
     }
   };
 
-  const exportMonth = rangeMode === 'recent30' ? currentMonth : selectedMonth;
-  const mdExportUrl = api.buildMemoirExportUrl(exportMonth, 'md');
-  const htmlExportUrl = api.buildMemoirExportUrl(exportMonth, 'html');
-
-  const handleExportClick = async (e: MouseEvent<HTMLAnchorElement>, fmt: 'md' | 'html', url: string) => {
-    const token = getStoredToken();
-    if (!token) return; // Cookie session downloads natively via anchor download
-    e.preventDefault();
+  const handleDownloadExport = async (fmt: 'md' | 'html') => {
     if (exportingFmt) return;
     setExportingFmt(fmt);
     try {
-      const res = await fetch(url, { credentials: 'include', headers: { Authorization: `Bearer ${token}` } });
-      if (!res.ok) throw new Error(`导出失败 (${res.status})`);
-      const objUrl = URL.createObjectURL(await res.blob());
-      const a = Object.assign(document.createElement('a'), { href: objUrl, download: `tide-town-memoir-${exportMonth}.${fmt}` });
-      document.body.appendChild(a); a.click(); a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objUrl), 1500);
-      pushToast({ type: 'success', message: `已导出 ${exportMonth} 回忆录（${fmt.toUpperCase()}）` });
-    } catch (err) { pushApiError(err, '导出回忆录失败'); } finally { setExportingFmt(null); }
+      const { blob, filename } = await api.downloadMemoirExport({
+        ...(rangeMode === 'recent30' ? { days: 30 } : { month: selectedMonth }),
+        format: fmt,
+        ...(fmt === 'html' ? { embed_images: embedImages } : {}),
+        world_scope: worldScope,
+      });
+      triggerBlobDownload(blob, filename);
+      const rangeDesc = rangeMode === 'recent30' ? '最近 30 天' : selectedMonth;
+      pushToast({
+        type: 'success',
+        message:
+          fmt === 'html' && embedImages
+            ? `已导出 ${rangeDesc} 离线含图手账（${filename}）`
+            : `已导出 ${rangeDesc} 回忆录（${filename}）`,
+      });
+    } catch (err) {
+      pushApiError(err, '导出回忆录失败');
+    } finally {
+      setExportingFmt(null);
+    }
   };
 
-  const handleUnbookmark = async (bm: MemoirBookmarkItem) => {
-    if (unbookmarkBusy[bm.message_id]) return;
-    setUnbookmarkBusy((p) => ({ ...p, [bm.message_id]: true }));
+  const handleStartEditNote = (messageId: number, currentNote: string) => {
+    setEditingNoteIds((prev) => (prev[messageId] ? prev : { ...prev, [messageId]: true }));
+    setNoteDraftsByMsgId((prev) =>
+      messageId in prev ? prev : { ...prev, [messageId]: currentNote },
+    );
+  };
+
+  const handleChangeNoteDraft = (messageId: number, val: string) => {
+    noteDraftRevRef.current[messageId] = (noteDraftRevRef.current[messageId] ?? 0) + 1;
+    setNoteDraftsByMsgId((prev) => ({ ...prev, [messageId]: val }));
+  };
+
+  const handleCancelEditNote = (messageId: number) => {
+    if (savingNoteByMsg[messageId]) return;
+    setEditingNoteIds((prev) => {
+      if (!prev[messageId]) return prev;
+      const next = { ...prev };
+      delete next[messageId];
+      return next;
+    });
+    setNoteDraftsByMsgId((prev) => {
+      if (!(messageId in prev)) return prev;
+      const next = { ...prev };
+      delete next[messageId];
+      return next;
+    });
+  };
+
+  const handleSaveNote = async (messageId: number) => {
+    if (savingNoteByMsg[messageId]) return;
+    // Preserve verbatim user input (never silently .trim() away spaces/newlines)
+    const rawNote = noteDraftsRef.current[messageId] ?? '';
+    if (countNoteChars(rawNote) > BOOKMARK_NOTE_MAX_CHARS) {
+      pushToast({
+        type: 'error',
+        code: 'VALIDATION_ERROR',
+        message: `手账批注不能超过 ${BOOKMARK_NOTE_MAX_CHARS} 字`,
+      });
+      return;
+    }
+    const saveRev = noteDraftRevRef.current[messageId] ?? 0;
+    setSavingNoteByMsg((p) => ({ ...p, [messageId]: true }));
     try {
-      await api.unbookmarkMessage(bm.message_id);
+      await api.bookmarkMessage(messageId, rawNote);
+      setMemoir((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          tv_watchlist: syncTvWatchlistQuoteNote(prev.tv_watchlist, messageId, rawNote),
+          days: prev.days.map((d) => ({
+            ...d,
+            bookmarks: d.bookmarks.map((b) =>
+              b.message_id === messageId ? { ...b, note: rawNote } : b,
+            ),
+            tv_watchlist: syncTvWatchlistQuoteNote(d.tv_watchlist, messageId, rawNote),
+          })),
+        };
+      });
+      setBookmarksList((prev) =>
+        prev.map((b) => (b.message_id === messageId ? { ...b, note: rawNote } : b)),
+      );
+      if ((noteDraftRevRef.current[messageId] ?? 0) === saveRev) {
+        setEditingNoteIds((prev) => {
+          if (!prev[messageId]) return prev;
+          const next = { ...prev };
+          delete next[messageId];
+          return next;
+        });
+        setNoteDraftsByMsgId((prev) => {
+          if (!(messageId in prev)) return prev;
+          const next = { ...prev };
+          delete next[messageId];
+          return next;
+        });
+      }
+      pushToast({
+        type: 'success',
+        message: rawNote.trim() ? '已保存手账批注' : '已清空手账批注',
+      });
+    } catch (err) {
+      pushApiError(err, '保存手账批注失败');
+    } finally {
+      setSavingNoteByMsg((p) => {
+        const next = { ...p };
+        delete next[messageId];
+        return next;
+      });
+    }
+  };
+
+  const handleExportPostcard = async (key: string, input: PolaroidPostcardInput) => {
+    if (postcardBusyKey) return;
+    setPostcardBusyKey(key);
+    try {
+      const filename = await downloadPolaroidPostcard(input);
+      pushToast({ type: 'success', message: `已导出拍立得明信片（${filename}）` });
+    } catch (err) {
+      pushApiError(err, '生成拍立得明信片失败');
+    } finally {
+      setPostcardBusyKey((cur) => (cur === key ? null : cur));
+    }
+  };
+
+  const handleUnbookmark = async (messageId: number) => {
+    if (unbookmarkBusy[messageId]) return;
+    setUnbookmarkBusy((p) => ({ ...p, [messageId]: true }));
+    try {
+      await api.unbookmarkMessage(messageId);
+      setEditingNoteIds((prev) => {
+        if (!prev[messageId]) return prev;
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
+      setNoteDraftsByMsgId((prev) => {
+        if (!(messageId in prev)) return prev;
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
       setMemoir((prev) => {
         if (!prev) return prev;
         const nextDays = prev.days
-          .map((d) => ({ ...d, bookmarks: d.bookmarks.filter((b) => b.message_id !== bm.message_id) }))
-          .filter((d) => d.diaries.length + d.bookmarks.length + d.outfits.length + d.images.length + d.backstage.length > 0);
-        return { ...prev, days: nextDays, total_days: nextDays.length, summary: sumMemoirDays(nextDays) };
+          .map((d) => ({
+            ...d,
+            bookmarks: d.bookmarks.filter((b) => b.message_id !== messageId),
+            tv_watchlist: removeTvWatchlistQuote(d.tv_watchlist, messageId),
+          }))
+          .filter(
+            (d) =>
+              d.diaries.length +
+                d.bookmarks.length +
+                d.outfits.length +
+                d.images.length +
+                d.backstage.length +
+                (d.tv_watchlist?.length ?? 0) >
+              0,
+          );
+        return {
+          ...prev,
+          tv_watchlist: removeTvWatchlistQuote(prev.tv_watchlist, messageId),
+          days: nextDays,
+          total_days: nextDays.length,
+          summary: sumMemoirDays(nextDays),
+        };
       });
+      setBookmarksList((prev) => prev.filter((b) => b.message_id !== messageId));
+      setBookmarksTotal((prev) => Math.max(0, prev - 1));
       pushToast({ type: 'success', message: '已取消收藏该金句' });
     } catch (err) { pushApiError(err, '取消收藏失败'); } finally {
-      setUnbookmarkBusy((p) => { const next = { ...p }; delete next[bm.message_id]; return next; });
+      setUnbookmarkBusy((p) => { const next = { ...p }; delete next[messageId]; return next; });
     }
   };
 
   // Derived view models
   const days = memoir?.days ?? [];
   const summary = memoir?.summary;
+  const memoirLightboxItems = useMemo<ImageLightboxItem[]>(() => {
+    const out: ImageLightboxItem[] = [];
+    for (const day of days) {
+      for (const o of day.outfits) {
+        if (!o.image_url) continue;
+        const fullUrl = buildApiUrl(o.image_url);
+        const title = `${o.character_name} · ${o.outfit_name || '今日穿搭'}`;
+        out.push({ src: fullUrl, alt: title, caption: o.outfit_description || title });
+      }
+      for (const rawImg of day.images) {
+        const img = rawImg as MemoirImageWithOrigin;
+        const fullUrl = buildApiUrl(img.asset_url);
+        const title = `${img.character_name ? `${img.character_name} · ` : ''}${IMG_KIND[img.kind] || '拍立得'}`;
+        out.push({ src: fullUrl, alt: title, caption: img.prompt || title });
+      }
+    }
+    return out;
+  }, [days]);
+
+  const handleOpenLightboxBySrc = useCallback(
+    (src: string) => {
+      const idx = memoirLightboxItems.findIndex((item) => item.src === src);
+      setLightboxIndex(idx >= 0 ? idx : 0);
+    },
+    [memoirLightboxItems],
+  );
+
+  const activeLightboxItem =
+    lightboxIndex !== null && lightboxIndex >= 0 && lightboxIndex < memoirLightboxItems.length
+      ? memoirLightboxItems[lightboxIndex]
+      : null;
+
   const selectedChar = useMemo(() => enabledChars.find((c) => c.id === selectedCharId) ?? null, [enabledChars, selectedCharId]);
   const backstageSceneCount = useMemo(() => groupBackstageMessages(backstageMessages).length, [backstageMessages]);
   const currentDiaries = diaryState.charId === selectedCharId ? diaryState.items : [];
@@ -904,6 +1591,19 @@ export function MemoirPage() {
       icon: BookHeart,
       activeIconCls: 'text-[#C86D4E]',
       badgeCount: days.length,
+      activeBadgeCls: 'bg-[#FCEEE8] text-[#B35B3D]',
+      unreadCount: 0,
+      unreadTestId: undefined,
+      unreadAriaNoun: '',
+    },
+    {
+      key: 'bookmarks' as const,
+      id: `${tabIdPrefix}-tab-bookmarks`,
+      label: '金句书签',
+      testId: 'memoir-tab-bookmarks',
+      icon: Quote,
+      activeIconCls: 'text-[#C86D4E]',
+      badgeCount: bookmarksTotal,
       activeBadgeCls: 'bg-[#FCEEE8] text-[#B35B3D]',
       unreadCount: 0,
       unreadTestId: undefined,
@@ -951,12 +1651,38 @@ export function MemoirPage() {
           </div>
           {activeTab === 'timeline' && (
             <div className="flex flex-wrap items-center gap-2">
-              <a data-testid="memoir-export-md" href={mdExportUrl} download={`tide-town-memoir-${exportMonth}.md`} onClick={(e) => void handleExportClick(e, 'md', mdExportUrl)} className={`inline-flex items-center gap-1.5 rounded-xl border border-[#DDD3C5] bg-white hover:bg-[#FAF7F2] px-3 py-1.5 text-xs font-medium text-[#5A4F47] transition-colors ${RING}`}>
+              <button
+                type="button"
+                data-testid="memoir-export-md"
+                disabled={exportingFmt !== null}
+                onClick={() => void handleDownloadExport('md')}
+                className={`inline-flex items-center gap-1.5 rounded-xl border border-[#DDD3C5] bg-white hover:bg-[#FAF7F2] disabled:opacity-55 px-3 py-1.5 text-xs font-medium text-[#5A4F47] transition-colors cursor-pointer ${RING}`}
+              >
                 {exportingFmt === 'md' ? <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" /> : <Download className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />}<span>导出 Markdown</span>
-              </a>
-              <a data-testid="memoir-export-html" href={htmlExportUrl} download={`tide-town-memoir-${exportMonth}.html`} onClick={(e) => void handleExportClick(e, 'html', htmlExportUrl)} className={`inline-flex items-center gap-1.5 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] px-3 py-1.5 text-xs font-medium text-[#B35B3D] transition-colors ${RING}`}>
+              </button>
+              <button
+                type="button"
+                data-testid="memoir-export-html"
+                disabled={exportingFmt !== null}
+                onClick={() => void handleDownloadExport('html')}
+                className={`inline-flex items-center gap-1.5 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] disabled:opacity-55 px-3 py-1.5 text-xs font-medium text-[#B35B3D] transition-colors cursor-pointer ${RING}`}
+              >
                 {exportingFmt === 'html' ? <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" /> : <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />}<span>导出手账 HTML</span>
-              </a>
+              </button>
+              <label
+                htmlFor={embedImagesId}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#EAE0D0] bg-white/85 px-2.5 py-1.5 text-[11px] font-medium text-[#6E594B] cursor-pointer select-none"
+              >
+                <input
+                  id={embedImagesId}
+                  type="checkbox"
+                  data-testid="memoir-embed-images-checkbox"
+                  checked={embedImages}
+                  onChange={(e) => setEmbedImages(e.target.checked)}
+                  className={`w-3.5 h-3.5 accent-[#C86D4E] cursor-pointer ${RING}`}
+                />
+                <span>离线内嵌照片</span>
+              </label>
             </div>
           )}
         </div>
@@ -1033,6 +1759,39 @@ export function MemoirPage() {
               <label htmlFor={monthInputId} className="inline-flex items-center gap-1 text-xs font-medium text-[#6E594B]"><Calendar className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" /><span>月份</span></label>
               <input id={monthInputId} name="month" type="month" data-testid="memoir-month-input" value={selectedMonth} onChange={(e) => { const v = e.target.value.trim(); if (!v) return; setSelectedMonth(v); setRangeMode('month'); }} className={`rounded-xl border border-[#DDD3C5] bg-white px-2.5 py-1.5 text-base sm:text-xs font-medium text-[#2C2520] focus:border-[#C86D4E] ${RING}`} />
               <button type="button" data-testid="memoir-recent30-btn" aria-pressed={rangeMode === 'recent30'} onClick={() => setRangeMode((m) => (m === 'recent30' ? 'month' : 'recent30'))} className={`${PILL} ${rangeMode === 'recent30' ? 'border-[#C86D4E] bg-[#C86D4E] text-white shadow-xs' : 'border-[#DDD3C5] bg-white text-[#5A4F47] hover:border-[#D9A791] hover:bg-[#FDF5F0]'}`}><Sparkles className="w-3.5 h-3.5" aria-hidden="true" /><span>最近 30 天</span></button>
+              <div
+                role="group"
+                aria-label="世界范围筛选"
+                className="inline-flex items-center rounded-full border border-[#DDD3C5] bg-white p-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  data-testid="memoir-world-scope-active"
+                  aria-pressed={worldScope === 'active'}
+                  onClick={() => setWorldScope('active')}
+                  className={`px-2.5 py-1 rounded-full font-medium cursor-pointer transition-colors ${RING} ${
+                    worldScope === 'active'
+                      ? 'bg-[#FCEEE8] text-[#B35B3D]'
+                      : 'text-[#6E594B] hover:text-[#2C2520]'
+                  }`}
+                >
+                  当前世界
+                </button>
+                <button
+                  type="button"
+                  data-testid="memoir-world-scope-all"
+                  aria-pressed={worldScope === 'all'}
+                  onClick={() => setWorldScope('all')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-medium cursor-pointer transition-colors ${RING} ${
+                    worldScope === 'all'
+                      ? 'bg-[#FCEEE8] text-[#B35B3D]'
+                      : 'text-[#6E594B] hover:text-[#2C2520]'
+                  }`}
+                >
+                  <Globe className="w-3 h-3" aria-hidden="true" />
+                  <span>全部世界</span>
+                </button>
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#7D7066]">
               {summary && days.length > 0 && (
@@ -1049,31 +1808,309 @@ export function MemoirPage() {
             </div>
           </div>
         )}
+
+        {/* Bookmarks Tab Filter Strip */}
+        {activeTab === 'bookmarks' && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-[#EFE5D7]">
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+              <div className="relative flex-1 min-w-[180px] max-w-xs">
+                <label htmlFor={bookmarksSearchId} className="visually-hidden">搜索金句内容或批注</label>
+                <Search className="w-3.5 h-3.5 text-[#9C8F84] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                <input
+                  id={bookmarksSearchId}
+                  type="search"
+                  data-testid="memoir-bookmarks-search-input"
+                  value={bookmarksSearch}
+                  onChange={(e) => setBookmarksSearch(e.target.value)}
+                  placeholder="搜索金句或手账批注…"
+                  className={`w-full rounded-xl border border-[#DDD3C5] bg-white pl-8 pr-3 py-1.5 text-base sm:text-xs text-[#2C2520] placeholder:text-[#A3968A] ${RING}`}
+                />
+              </div>
+              <select
+                aria-label="按角色筛选金句"
+                value={bookmarksCharFilter}
+                onChange={(e) => setBookmarksCharFilter(e.target.value)}
+                className={`rounded-xl border border-[#DDD3C5] bg-white px-2.5 py-1.5 text-base sm:text-xs text-[#2C2520] ${RING}`}
+              >
+                <option value="">全部居民</option>
+                {characters.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+              <div
+                role="group"
+                aria-label="金句世界范围筛选"
+                className="inline-flex items-center rounded-full border border-[#DDD3C5] bg-white p-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={worldScope === 'active'}
+                  onClick={() => setWorldScope('active')}
+                  className={`px-2.5 py-1 rounded-full font-medium cursor-pointer transition-colors ${RING} ${
+                    worldScope === 'active'
+                      ? 'bg-[#FCEEE8] text-[#B35B3D]'
+                      : 'text-[#6E594B] hover:text-[#2C2520]'
+                  }`}
+                >
+                  当前世界
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={worldScope === 'all'}
+                  onClick={() => setWorldScope('all')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-medium cursor-pointer transition-colors ${RING} ${
+                    worldScope === 'all'
+                      ? 'bg-[#FCEEE8] text-[#B35B3D]'
+                      : 'text-[#6E594B] hover:text-[#2C2520]'
+                  }`}
+                >
+                  <Globe className="w-3 h-3" aria-hidden="true" />
+                  <span>全部世界</span>
+                </button>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={bookmarksLoading}
+              onClick={() => void loadBookmarksTab(false)}
+              className={`inline-flex items-center gap-1 rounded-xl border border-[#E8E0D5] bg-white hover:bg-[#FAF7F2] disabled:opacity-50 px-2.5 py-1.5 text-xs font-medium text-[#5A4F47] cursor-pointer ${RING}`}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${bookmarksLoading ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />
+              <span>刷新</span>
+            </button>
+          </div>
+        )}
       </header>
 
       <div id={panelId} role="tabpanel" aria-labelledby={activeTabLabelId} className="min-w-0">
         {activeTab === 'timeline' && (
           <MemoirTimelinePanel
             memoirTitle={memoirTitle}
+            worldName={worldName}
             worldShortName={worldShortName}
             rangeMode={rangeMode}
             selectedMonth={selectedMonth}
             memoir={memoir}
             days={days}
+            charMap={charMap}
             loading={loading}
             memoirSettled={memoirSettled}
             loadError={loadError}
             unbookmarkBusy={unbookmarkBusy}
+            editingNoteIds={editingNoteIds}
+            noteDraftsByMsgId={noteDraftsByMsgId}
+            savingNoteByMsg={savingNoteByMsg}
+            postcardBusyKey={postcardBusyKey}
             expandedBackstage={expandedBackstage}
             brokenImgs={brokenImgs}
             onRetry={() => void loadMemoir(false)}
-            onUnbookmark={(bm) => void handleUnbookmark(bm)}
+            onUnbookmark={(bm) => void handleUnbookmark(bm.message_id)}
+            onStartEditNote={handleStartEditNote}
+            onChangeNoteDraft={handleChangeNoteDraft}
+            onCancelEditNote={handleCancelEditNote}
+            onSaveNote={(msgId) => void handleSaveNote(msgId)}
+            onExportPostcard={(key, input) => void handleExportPostcard(key, input)}
             onToggleBackstage={(localDate) => setExpandedBackstage((p) => ({ ...p, [localDate]: !p[localDate] }))}
             onOpenDiaryFromTimeline={handleOpenDiaryFromTimeline}
             onOpenBackstageTab={() => { handleTabChange('backstage'); scrollPageToTop(); }}
             onImageBroken={(fullUrl) => setBrokenImgs((p) => ({ ...p, [fullUrl]: true }))}
-            onOpenLightbox={setLightbox}
+            onOpenLightboxBySrc={handleOpenLightboxBySrc}
           />
+        )}
+
+        {activeTab === 'bookmarks' && (
+          <section data-testid="memoir-bookmarks-panel" className="space-y-3 min-w-0">
+            {bookmarksError && (
+              <div
+                role="alert"
+                data-testid="memoir-bookmarks-error"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#F3C4C1] bg-[#FDF0EF] px-4 py-3 text-xs text-[#9E2F2A]"
+              >
+                <span className="min-w-0 break-words">加载金句书签失败：{bookmarksError}</span>
+                <button
+                  type="button"
+                  data-testid="memoir-bookmarks-retry"
+                  disabled={bookmarksLoading}
+                  onClick={() => void loadBookmarksTab(false)}
+                  className={`rounded-lg border border-[#EBC4B5] bg-white px-3 py-1 font-medium hover:bg-[#FDF5F4] disabled:opacity-50 cursor-pointer ${RING}`}
+                >
+                  重试
+                </button>
+              </div>
+            )}
+
+            {bookmarksLoading && !bookmarksSettled ? (
+              <div className="rounded-3xl border border-[#E8E0D5] bg-[#FFFDFA] py-14 flex items-center justify-center text-sm text-[#7D7066]">
+                <Loader2 className="w-4 h-4 mr-2 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
+                <span>正在翻阅珍藏金句…</span>
+              </div>
+            ) : bookmarksList.length === 0 ? (
+              !bookmarksError && (
+                <div className="rounded-3xl border border-dashed border-[#DFD3C3] bg-[#FFFDFA] py-14 px-6 text-center space-y-2.5">
+                  <Quote className="w-7 h-7 text-[#C86D4E] mx-auto" aria-hidden="true" />
+                  <p className="text-sm font-semibold text-[#2C2520]">还没有符合条件的金句书签</p>
+                  <p className="text-xs text-[#7D7066]">在任意聊天消息上点击「收藏」，即可收录并写下你的手账批注。</p>
+                </div>
+              )
+            ) : (
+              <>
+                <ul role="list" className="space-y-3">
+                  {bookmarksList.map((bm) => {
+                    const originRoute = roomKeyToHighlightRoute(bm.room_key, bm.message_id);
+                    const busy = Boolean(unbookmarkBusy[bm.message_id]);
+                    const isEditingNote = Boolean(editingNoteIds[bm.message_id]);
+                    const currentDraft = noteDraftsByMsgId[bm.message_id] ?? bm.note ?? '';
+                    const savingNote = Boolean(savingNoteByMsg[bm.message_id]);
+                    const pKey = `bm-tab-${bm.message_id}`;
+                    const senderChar = charMap.get(bm.sender_id);
+                    const roomLabel =
+                      [bm.place_name, bm.room_name].filter(Boolean).join(' · ') ||
+                      bm.room_name ||
+                      bm.room_key;
+                    const dateShort = (bm.message_created_at || bm.created_at || '').slice(0, 10);
+
+                    return (
+                      <li
+                        key={bm.id}
+                        data-testid={`memoir-bookmark-card-${bm.message_id}`}
+                        className="rounded-2xl border border-[#EFE4D8] border-l-4 border-l-[#D48264] bg-[#FFFDFA] px-4 py-3.5 shadow-[0_2px_10px_rgba(44,37,32,0.03)] space-y-2.5 min-w-0"
+                      >
+                        <blockquote className="text-xs sm:text-sm text-[#2C2520] leading-relaxed whitespace-pre-wrap break-words">
+                          “{bm.content}”
+                        </blockquote>
+
+                        {isEditingNote ? (
+                          <BookmarkNoteEditor
+                            messageId={bm.message_id}
+                            inputId={`memoir-tab-note-input-${bm.message_id}`}
+                            draft={currentDraft}
+                            saving={savingNote}
+                            placeholder="写下这段对话背后的故事与心情…"
+                            surface="tab"
+                            onChange={(val) => handleChangeNoteDraft(bm.message_id, val)}
+                            onCancel={() => handleCancelEditNote(bm.message_id)}
+                            onSave={() => void handleSaveNote(bm.message_id)}
+                          />
+                        ) : bm.note ? (
+                          <p className="text-[11px] text-[#8A5A3B] bg-[#FAF0E4]/75 rounded-lg px-2.5 py-1.5 whitespace-pre-wrap break-words">
+                            手账批注：{bm.note}
+                          </p>
+                        ) : null}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7D7066]">
+                          <span className="truncate min-w-0">
+                            —— {bm.sender_name} · {roomLabel} {dateShort}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              data-testid={`memoir-bookmark-edit-note-${bm.message_id}`}
+                              onClick={() => handleStartEditNote(bm.message_id, bm.note || '')}
+                              className={`inline-flex items-center gap-1 rounded-lg border border-[#E6DAC8] bg-white hover:bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#6E594B] cursor-pointer ${RING}`}
+                            >
+                              <Pencil className="w-3 h-3 text-[#C86D4E]" aria-hidden="true" />
+                              <span>{bm.note ? '编辑批注' : '写批注'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`memoir-bookmark-postcard-${bm.message_id}`}
+                              disabled={postcardBusyKey === pKey}
+                              onClick={() =>
+                                void handleExportPostcard(pKey, {
+                                  kind: 'quote',
+                                  title: bm.sender_name,
+                                  subtitle: roomLabel,
+                                  content: bm.content,
+                                  note: bm.note,
+                                  imageUrl: senderChar?.avatar_url || null,
+                                  dateStr: dateShort,
+                                  worldName,
+                                })
+                              }
+                              className={`inline-flex items-center gap-1 rounded-lg border border-[#E8D5C4] bg-white hover:bg-[#FCEEE8] px-2 py-1 text-[11px] font-medium text-[#B35B3D] disabled:opacity-50 cursor-pointer ${RING}`}
+                            >
+                              {postcardBusyKey === pKey ? (
+                                <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Stamp className="w-3 h-3" aria-hidden="true" />
+                              )}
+                              <span>明信片</span>
+                            </button>
+                            {originRoute && (
+                              <Link
+                                to={originRoute}
+                                className={`inline-flex items-center gap-1 rounded-lg border border-[#DDD3C5] bg-white hover:bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#5A4F47] ${RING}`}
+                              >
+                                <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                                <span>原对话</span>
+                              </Link>
+                            )}
+                            <button
+                              type="button"
+                              data-testid={`memoir-unbookmark-${bm.message_id}`}
+                              disabled={busy}
+                              onClick={() => void handleUnbookmark(bm.message_id)}
+                              className={`inline-flex items-center gap-1 rounded-lg border border-[#E8E0D5] bg-white hover:border-[#F3C4C1] hover:bg-[#FDF0EF] hover:text-[#A63530] disabled:opacity-50 px-2 py-1 text-[11px] font-medium text-[#7D7066] cursor-pointer ${RING}`}
+                            >
+                              {busy ? (
+                                <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" />
+                              ) : (
+                                <X className="w-3 h-3" aria-hidden="true" />
+                              )}
+                              <span>取消收藏</span>
+                            </button>
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+
+                {bookmarksLoadMoreError && (
+                  <div
+                    role="alert"
+                    data-testid="memoir-bookmarks-load-more-error"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#F3C4C1] bg-[#FDF0EF] px-4 py-2.5 text-xs text-[#9E2F2A]"
+                  >
+                    <span className="min-w-0 break-words">
+                      加载更多金句失败：{bookmarksLoadMoreError}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={bookmarksLoadingMore}
+                      onClick={() => void handleLoadMoreBookmarks()}
+                      className={`rounded-lg border border-[#EBC4B5] bg-white px-3 py-1 font-medium hover:bg-[#FDF5F4] disabled:opacity-50 cursor-pointer ${RING}`}
+                    >
+                      重试加载
+                    </button>
+                  </div>
+                )}
+
+                {bookmarksHasMore && bookmarksList.length < bookmarksTotal && (
+                  <div className="flex justify-center pt-1">
+                    <button
+                      type="button"
+                      data-testid="memoir-bookmarks-load-more"
+                      disabled={bookmarksLoadingMore || bookmarksLoading}
+                      onClick={() => void handleLoadMoreBookmarks()}
+                      className={`inline-flex items-center gap-1.5 rounded-xl border border-[#DDD3C5] bg-white hover:bg-[#FAF7F2] disabled:opacity-55 px-4 py-2 text-xs font-medium text-[#5A4F47] transition-colors cursor-pointer ${RING}`}
+                    >
+                      {bookmarksLoadingMore ? (
+                        <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />
+                      )}
+                      <span>
+                        {bookmarksLoadingMore
+                          ? '正在加载更多…'
+                          : `加载更多（已显示 ${bookmarksList.length} / ${bookmarksTotal}）`}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
         )}
 
         {activeTab === 'backstage' && (
@@ -1136,10 +2173,13 @@ export function MemoirPage() {
       />
 
       <ImageLightbox
-        src={lightbox?.src ?? null}
-        alt={lightbox?.alt ?? '大图预览'}
-        caption={lightbox?.caption}
-        onClose={() => setLightbox(null)}
+        src={activeLightboxItem?.src ?? null}
+        alt={activeLightboxItem?.alt ?? '大图预览'}
+        caption={activeLightboxItem?.caption}
+        items={memoirLightboxItems}
+        initialIndex={lightboxIndex ?? 0}
+        onIndexChange={setLightboxIndex}
+        onClose={() => setLightboxIndex(null)}
       />
     </div>
   );

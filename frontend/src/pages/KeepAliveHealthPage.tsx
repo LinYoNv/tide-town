@@ -63,36 +63,188 @@ interface StatusFeedback {
   message: string;
 }
 
-const VIVO_WHITELIST_STEPS = [
+type BrandGuideId = 'xiaomi' | 'huawei' | 'oppo' | 'vivo' | 'generic';
+
+interface BrandGuideStep {
+  step: string;
+  title: string;
+  path: string;
+  detail: string;
+}
+
+interface AndroidBrandGuide {
+  id: BrandGuideId;
+  label: string;
+  system: string;
+  summary: string;
+  steps: readonly BrandGuideStep[];
+}
+
+const ANDROID_BRAND_GUIDES: readonly AndroidBrandGuide[] = [
   {
-    step: '01',
-    title: '允许自启动（重启后自动拉起推送）',
-    path: 'i管家 → 应用管理 → 权限管理 → 自启动 → 开启「潮汐小镇」',
-    detail:
-      '配合原生 BootReceiver（RECEIVE_BOOT_COMPLETED），手机重启解锁后无需手动打开 App 即可恢复长连接。',
+    id: 'xiaomi',
+    label: '小米 / 红米',
+    system: 'HyperOS / MIUI',
+    summary: '开启自启动并关闭「神隐模式 / 省电策略」限制，可稳定维持息屏长连接。',
+    steps: [
+      {
+        step: '01',
+        title: '允许应用自启动',
+        path: '设置 → 应用设置 → 授权管理 → 自启动管理 → 开启「潮汐小镇」',
+        detail: '配合原生 BootReceiver，手机重启解锁后无需手动打开 App 即可恢复长连接。',
+      },
+      {
+        step: '02',
+        title: '省电策略设为「无限制」',
+        path: '设置 → 应用设置 → 应用管理 → 潮汐小镇 → 省电策略 → 选择「无限制」',
+        detail: '防止 HyperOS 在息屏 10 分钟后冻结后台网络与定时心跳；也可点击上方「电池优化设置」快速前往。',
+      },
+      {
+        step: '03',
+        title: '关闭「暂停未使用应用的活动」',
+        path: '应用信息 → 权限管理 / 省电与权限 → 关闭「暂停未使用应用的活动」',
+        detail: '避免连续多日未切前台时被系统自动回收通知权限与后台配额。',
+      },
+      {
+        step: '04',
+        title: '多任务卡片加锁 + 双通知频道',
+        path: '最近任务长按本应用卡片点「锁定」；通知管理保持保活频道静音折叠、聊天频道高优响铃',
+        detail: '锁定卡片可避免一键清理误杀；极端情况下 ACK 超时也会自动降级至 ntfy 兜底。',
+      },
+    ],
   },
   {
-    step: '02',
-    title: '允许后台高耗电（关闭电池优化限制）',
-    path: '设置 → 电池 → 后台耗电管理 → 潮汐小镇 → 允许后台高耗电',
-    detail:
-      '防止 OriginOS 息屏 5 分钟后冻结网络或强杀后台进程；可点上方「电池优化设置」一键直达。',
+    id: 'huawei',
+    label: '华为 / 荣耀',
+    system: 'HarmonyOS / MagicOS',
+    summary: '将应用启动管理改为「手动管理」并勾选三项允许，即可稳定接收主动消息。',
+    steps: [
+      {
+        step: '01',
+        title: '应用启动改为「手动管理」',
+        path: '设置 → 应用和服务 → 应用启动管理 → 关闭「潮汐小镇」自动管理 → 勾选允许自启动、允许后台活动',
+        detail: '这是 HarmonyOS / MagicOS 后台保活最关键的一步，可避免息屏后被强行休眠。',
+      },
+      {
+        step: '02',
+        title: '忽略电池优化',
+        path: '设置 → 应用和服务 → 权限管理 / 电池优化 → 选择「所有应用」→ 潮汐小镇 → 不允许优化',
+        detail: '保证原生 remoteMessaging 前台服务在锁屏与低电量区间不断流。',
+      },
+      {
+        step: '03',
+        title: '休眠时始终保持网络连接',
+        path: '设置 → 电池 → 更多电池设置 → 开启「休眠时始终保持网络连接」',
+        detail: '确保息屏状态下 Wi-Fi 与蜂窝数据不断开，35 秒心跳能够正常收发。',
+      },
+      {
+        step: '04',
+        title: '最近任务下拉加锁 + 确认通知横幅',
+        path: '多任务界面下拉「潮汐小镇」卡片加锁；通知管理中开启聊天频道横幅与锁屏显示',
+        detail: '保活常驻通知可静默折叠，聊天消息频道保持高优先级提醒。',
+      },
+    ],
   },
   {
-    step: '03',
-    title: '关闭「暂停未使用应用的活动」',
-    path: '设置 → 应用与权限 → 应用管理 → 潮汐小镇 → 关闭「暂停未使用应用的活动」',
-    detail:
-      '避免系统在数天未打开前台界面时自动回收通知权限与后台服务配额。',
+    id: 'oppo',
+    label: 'OPPO / 一加 / 真我',
+    system: 'ColorOS',
+    summary: '开启自启动与完全允许后台行为，配合多任务加锁避免一键清理。',
+    steps: [
+      {
+        step: '01',
+        title: '允许自启动与关联启动',
+        path: '设置 → 应用 → 自启动 → 开启「潮汐小镇」',
+        detail: '手机重启后自动拉起原生保活前台服务，不遗漏角色早安问候。',
+      },
+      {
+        step: '02',
+        title: '允许完全后台行为',
+        path: '设置 → 电池 → 应用耗电管理 → 潮汐小镇 → 开启「允许完全后台行为」与「允许后台活动」',
+        detail: '关闭 ColorOS 智能耗电冻结，防止息屏后 WebSocket 心跳中断。',
+      },
+      {
+        step: '03',
+        title: '关闭睡眠待机优化（如影响夜间消息）',
+        path: '设置 → 电池 → 更多设置 → 视需要关闭「睡眠待机优化」',
+        detail: '如希望深夜也能及时收到主动消息，建议关闭对后台网络的深度休眠限制。',
+      },
+      {
+        step: '04',
+        title: '多任务卡片锁定 + 通知频道检查',
+        path: '最近任务点击应用卡片右上角菜单选择「锁定」；保持聊天频道允许横幅与铃声',
+        detail: '防止一键清理终止长连接；若仍离线，服务端将在 20 秒 ACK 超时后自动走 ntfy 补发。',
+      },
+    ],
   },
   {
-    step: '04',
-    title: '多任务卡片加锁 + 确认双通知频道',
-    path: '最近任务下拉本应用卡片点击「锁定」；通知管理保持保活频道静音折叠、聊天频道高优响铃',
-    detail:
-      '原生服务拆分为 channel_keepalive（静音折叠）与 channel_chat（响铃横幅 + 点击直达 /phone/{charId}）；即使被强杀，服务端 ACK 超时后也会自动降级至 ntfy 兜底。',
+    id: 'vivo',
+    label: 'vivo / iQOO',
+    system: 'OriginOS',
+    summary: '一次性配置以下 4 项即可确保息屏、划掉界面与切网后稳定接收主动消息。',
+    steps: [
+      {
+        step: '01',
+        title: '允许自启动（重启后自动拉起推送）',
+        path: 'i管家 → 应用管理 → 权限管理 → 自启动 → 开启「潮汐小镇」',
+        detail: '配合原生 BootReceiver（RECEIVE_BOOT_COMPLETED），手机重启解锁后无需手动打开 App 即可恢复长连接。',
+      },
+      {
+        step: '02',
+        title: '允许后台高耗电（关闭电池优化限制）',
+        path: '设置 → 电池 → 后台耗电管理 → 潮汐小镇 → 允许后台高耗电',
+        detail: '防止 OriginOS 息屏 5 分钟后冻结网络或强杀后台进程；可点上方「电池优化设置」一键直达。',
+      },
+      {
+        step: '03',
+        title: '关闭「暂停未使用应用的活动」',
+        path: '设置 → 应用与权限 → 应用管理 → 潮汐小镇 → 关闭「暂停未使用应用的活动」',
+        detail: '避免系统在数天未打开前台界面时自动回收通知权限与后台服务配额。',
+      },
+      {
+        step: '04',
+        title: '多任务卡片加锁 + 确认双通知频道',
+        path: '最近任务下拉本应用卡片点击「锁定」；通知管理保持保活频道静音折叠、聊天频道高优响铃',
+        detail: '原生服务拆分为 channel_keepalive（静音折叠）与 channel_chat（响铃横幅 + 点击直达 /phone/{charId}）。',
+      },
+    ],
   },
-] as const;
+  {
+    id: 'generic',
+    label: '原生及其他 Android',
+    system: 'Pixel / 三星 One UI / 通用',
+    summary: '适用于原生 Android、Pixel、三星 One UI 及其他品牌的通用保活配置步骤。',
+    steps: [
+      {
+        step: '01',
+        title: '应用电池用量设为「不受限制」',
+        path: '设置 → 应用 → 潮汐小镇 → 应用电池用量 → 选择「不受限制 (Unrestricted)」',
+        detail: '豁免 Doze 休眠与自适应电池限制，保证 remoteMessaging 前台服务持续保活。',
+      },
+      {
+        step: '02',
+        title: '允许后台数据与不受流量节省限制',
+        path: '设置 → 应用 → 潮汐小镇 → 移动数据与 WLAN → 开启「后台数据」和「不受流量节省程序限制」',
+        detail: '防止在开启省流量或切网瞬间被系统阻断 WebSocket 重连。',
+      },
+      {
+        step: '03',
+        title: '关闭「未使用时暂停应用活动」',
+        path: '设置 → 应用 → 潮汐小镇 → 关闭「暂停未使用应用的活动」',
+        detail: '防止系统自动撤销通知权限或限制后台启动。',
+      },
+      {
+        step: '04',
+        title: '三星 One UI 额外检查「永不休眠应用」',
+        path: '设置 → 电池 → 后台使用限制 → 永不自动休眠的应用 → 添加「潮汐小镇」',
+        detail: '其他厂商 ROM 同理可在电池白名单中添加本应用；即使极端被杀也有 ntfy 兜底。',
+      },
+    ],
+  },
+];
+
+const KEEP_ALIVE_FOCUS_RING =
+  'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
 
 function StatusBadge({
   tone,
@@ -194,6 +346,12 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
   const [showManualToken, setShowManualToken] = useState(false);
   const [issuingToken, setIssuingToken] = useState(false);
   const [tokenFeedback, setTokenFeedback] = useState<StatusFeedback | null>(null);
+  const [selectedBrand, setSelectedBrand] = useState<BrandGuideId>('xiaomi');
+
+  const activeBrandGuide = useMemo(
+    () => ANDROID_BRAND_GUIDES.find((b) => b.id === selectedBrand) ?? ANDROID_BRAND_GUIDES[0],
+    [selectedBrand],
+  );
 
   const mountedRef = useRef(true);
   const serverUrlInputRef = useRef<HTMLInputElement>(null);
@@ -700,7 +858,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
           data-testid="keepalive-refresh-btn"
           onClick={() => void refreshStatus(true)}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-medium text-[#2C2520] hover:border-[#C86D4E] hover:text-[#B35B3D] disabled:opacity-60 transition-colors cursor-pointer"
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-medium text-[#2C2520] hover:border-[#C86D4E] hover:text-[#B35B3D] disabled:opacity-60 transition-colors cursor-pointer ${KEEP_ALIVE_FOCUS_RING}`}
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           <span>{loading ? '检测中…' : '立即重新体检'}</span>
@@ -903,7 +1061,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
               />
             </div>
             <p className="text-xs text-[#6E6259] leading-relaxed">
-              实时查询系统 <code className="font-mono text-[11px]">isIgnoringBatteryOptimizations</code>。vivo OriginOS 默认息屏冻结后台网络，必须豁免电池优化并允许后台高耗电。
+              实时查询系统 <code className="font-mono text-[11px]">isIgnoringBatteryOptimizations</code>。各品牌 Android 系统（HyperOS / HarmonyOS / ColorOS / OriginOS 等）默认可能在息屏后冻结后台网络，建议豁免电池优化并允许后台运行。
             </p>
           </div>
 
@@ -1322,18 +1480,19 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
         </div>
       </section>
 
-      {/* vivo OriginOS Four-Piece Whitelist Guide */}
+      {/* Multi-Brand Android Keep-Alive Whitelist Guide */}
       <section
-        data-testid="keepalive-vivo-guide"
+        data-testid="keepalive-brand-guide"
         className="bg-white border border-[#E8E0D5] rounded-2xl p-4 sm:p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
+          <div className="min-w-0">
             <h2 className="text-sm sm:text-[15px] font-semibold text-[#2C2520]">
-              vivo OriginOS（Android 16）保活白名单四件套指引
+              各品牌 Android 后台保活白名单指引
             </h2>
             <p className="text-xs text-[#6E6259] mt-0.5">
-              一次性配置以下 4 项即可确保息屏 15 分钟、划掉界面与切网后 30 秒内稳定收通知并直达 <code className="font-mono text-[11px]">/phone/{'{charId}'}</code>
+              选择你的手机品牌查看对应设置路径，一次性配置即可确保息屏、划掉界面与切网后稳定接收推送并直达{' '}
+              <code className="font-mono text-[11px]">/phone/{'{charId}'}</code>
             </p>
           </div>
           <button
@@ -1347,29 +1506,64 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
                 '已跳转应用详情设置页',
               )
             }
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-medium text-[#2C2520] hover:border-[#C86D4E] disabled:opacity-60 transition-colors cursor-pointer"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-medium text-[#2C2520] hover:border-[#C86D4E] disabled:opacity-60 transition-colors cursor-pointer shrink-0 ${KEEP_ALIVE_FOCUS_RING}`}
           >
-            <ExternalLink className="w-3.5 h-3.5" />
+            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
             <span>打开应用详情页</span>
           </button>
         </div>
 
+        {/* Brand Selector Pills */}
+        <div
+          role="group"
+          aria-label="选择手机品牌查看保活指引"
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          {ANDROID_BRAND_GUIDES.map((brand) => {
+            const active = brand.id === activeBrandGuide.id;
+            return (
+              <button
+                key={brand.id}
+                type="button"
+                data-testid={`keepalive-brand-tab-${brand.id}`}
+                aria-pressed={active}
+                onClick={() => setSelectedBrand(brand.id)}
+                className={`inline-flex items-center gap-1.5 min-h-8 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors cursor-pointer ${KEEP_ALIVE_FOCUS_RING} ${
+                  active
+                    ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#B35B3D] font-semibold shadow-2xs'
+                    : 'bg-[#FAF7F2] border-[#E8E0D5] text-[#5A4F47] hover:border-[#D4C5B3] hover:bg-white'
+                }`}
+              >
+                <span>{brand.label}</span>
+                <span className="text-[10px] opacity-80 hidden sm:inline">({brand.system})</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <p className="text-xs text-[#6E594B] bg-[#FAF6EE] border border-[#EFE6D8] rounded-xl px-3 py-2 leading-relaxed">
+          <strong className="text-[#2C2520]">
+            {activeBrandGuide.label} · {activeBrandGuide.system}：
+          </strong>
+          {activeBrandGuide.summary}
+        </p>
+
         <ol className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {VIVO_WHITELIST_STEPS.map((item) => (
+          {activeBrandGuide.steps.map((item) => (
             <li
-              key={item.step}
-              className="rounded-xl bg-[#FAF7F2] border border-[#EFE8DC] p-3.5 space-y-1.5"
+              key={`${activeBrandGuide.id}-${item.step}`}
+              className="rounded-xl bg-[#FAF7F2] border border-[#EFE8DC] p-3.5 space-y-1.5 min-w-0"
             >
               <div className="flex items-center gap-2">
                 <span className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-[#FCEEE8] border border-[#F3D8CC] text-[11px] font-semibold font-mono text-[#B35B3D] shrink-0">
                   {item.step}
                 </span>
-                <span className="text-xs font-semibold text-[#2C2520]">{item.title}</span>
+                <span className="text-xs font-semibold text-[#2C2520] break-words">{item.title}</span>
               </div>
-              <div className="text-[11px] font-medium text-[#B35B3D] bg-white/80 border border-[#EFE8DC] rounded-lg px-2.5 py-1.5">
+              <div className="text-[11px] font-medium text-[#B35B3D] bg-white/80 border border-[#EFE8DC] rounded-lg px-2.5 py-1.5 break-words">
                 {item.path}
               </div>
-              <p className="text-[11px] text-[#6E6259] leading-relaxed">{item.detail}</p>
+              <p className="text-[11px] text-[#6E6259] leading-relaxed break-words">{item.detail}</p>
             </li>
           ))}
         </ol>

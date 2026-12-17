@@ -38,6 +38,7 @@ from app.db.database import Database, utc_now_iso
 from app.proactive.dispatcher import schedule_town_event_nonblocking
 from app.memory.classifier import tokenize_zh
 from app.memory.lifecycle import consolidate_old_memories
+from app.world.calendar_context import get_calendar_context
 from app.world.schedule_service import (
     _extract_json_object,
     _extract_persona_profile,
@@ -46,6 +47,7 @@ from app.world.schedule_service import (
     format_slot_time_label,
     load_active_world_meta,
 )
+from app.world.state_service import format_mood_whisper
 from app.world.wardrobe_assets import format_outfit_one_line
 
 logger = logging.getLogger(__name__)
@@ -56,6 +58,9 @@ DEFAULT_BACKSTAGE_ROOM_COOLDOWN_MINUTES: int = 60
 BACKSTAGE_PERSONA_SUMMARY_MAX_CHARS: int = 900
 MAX_BACKSTAGE_PARTICIPANTS: int = 3
 DIARY_SIMILARITY_THRESHOLD: float = 0.48
+DIARY_CONFIRMED_LINES_LIMIT: int = 24
+DIARY_CONFIRMED_TAIL_RESERVE: int = 8
+DIARY_BOOKMARK_LIMIT: int = 2
 DIARY_PLANNED_LINES_LIMIT: int = 32
 CONSOLIDATION_HOUR: int = 4
 
@@ -574,6 +579,62 @@ def _sample_uniform_indices(indices: Sequence[int], count: int) -> list[int]:
     return [indices[round(i * (n - 1) / (count - 1))] for i in range(count)]
 
 
+def _select_diary_confirmed_lines(
+    entries: Sequence[tuple[str, bool]],
+    *,
+    limit: int = DIARY_CONFIRMED_LINES_LIMIT,
+    tail_reserve: int = DIARY_CONFIRMED_TAIL_RESERVE,
+    character_id: str = "",
+    target_date: str = "",
+    label: str = "confirmed_lines",
+) -> list[str]:
+    """Select up to `limit` confirmed/backstage lines in chronological order.
+
+    Guarantees:
+      1. Pinned entries (bookmarked highlights & gifted outfits) are NEVER truncated away.
+      2. The newest `tail_reserve` regular entries are preserved so late-evening/night talks survive.
+      3. Earlier regular entries are uniformly sampled across the day via `_sample_uniform_indices`.
+      4. Logs INFO whenever truncation occurs.
+    """
+    cap = max(1, int(limit))
+    total = len(entries)
+    if total <= cap:
+        return [line for line, _pinned in entries]
+
+    pinned_indices = [idx for idx, (_line, is_pinned) in enumerate(entries) if is_pinned]
+    regular_indices = [idx for idx, (_line, is_pinned) in enumerate(entries) if not is_pinned]
+
+    if len(pinned_indices) >= cap:
+        chosen_pinned = _sample_uniform_indices(pinned_indices, cap)
+        chosen_early: list[int] = []
+        chosen_tail: list[int] = []
+    else:
+        chosen_pinned = list(pinned_indices)
+        remaining = cap - len(chosen_pinned)
+        tail_count = min(max(0, int(tail_reserve)), remaining, len(regular_indices))
+        chosen_tail = list(regular_indices[-tail_count:]) if tail_count > 0 else []
+        head_regular = regular_indices[:-tail_count] if tail_count > 0 else regular_indices
+        early_budget = remaining - len(chosen_tail)
+        chosen_early = _sample_uniform_indices(head_regular, early_budget) if early_budget > 0 else []
+
+    selected_indices = sorted(chosen_pinned + chosen_early + chosen_tail)
+    logger.info(
+        "Diary %s sampled for char=%s date=%s: total=%d kept=%d "
+        "(pinned=%d/%d, early_sampled=%d, tail_reserved=%d, limit=%d)",
+        label,
+        character_id,
+        target_date,
+        total,
+        len(selected_indices),
+        len(chosen_pinned),
+        len(pinned_indices),
+        len(chosen_early),
+        len(chosen_tail),
+        cap,
+    )
+    return [entries[idx][0] for idx in selected_indices]
+
+
 def _select_diary_planned_lines(
     entries: Sequence[tuple[str, bool]],
     *,
@@ -726,21 +787,28 @@ class BackstageService:
         # For historical dates (or when live state moved to another day), check outfit logs first
         log_row = await self.db.fetchone(
             """
-            SELECT outfit_name, outfit_description, accessories_text, state_note
-            FROM character_outfit_logs
-            WHERE character_id = ? AND local_date = ?
-            ORDER BY created_at DESC
+            SELECT l.outfit_name, l.outfit_description, l.accessories_text, l.state_note, l.source AS log_source,
+                   w.source AS joined_item_source, w.wear_count AS joined_wear_count
+            FROM character_outfit_logs l
+            LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
+            WHERE l.character_id = ? AND l.local_date = ?
+            ORDER BY l.created_at DESC
             LIMIT 1
             """,
             (character_id, target_date),
         )
         if log_row is not None:
+            log_source = str(log_row["log_source"] or "")
+            joined_item_source = log_row["joined_item_source"]
             summary = format_outfit_one_line(
                 {
                     "outfit_name": log_row["outfit_name"],
                     "outfit_description": log_row["outfit_description"],
                     "accessories_text": log_row["accessories_text"],
                     "state_note": log_row["state_note"],
+                    "source": log_source,
+                    "item_source": joined_item_source or ("gift" if log_source == "chat_gift" else None),
+                    "wear_count": log_row["joined_wear_count"],
                 },
                 max_chars=80,
             )
@@ -948,7 +1016,8 @@ class BackstageService:
         placeholders = ",".join("?" for _ in char_ids)
         state_rows = await self.db.fetchall(
             f"""
-            SELECT character_id, room_id, activity_text, sleep_state, current_outfit_json
+            SELECT character_id, room_id, activity_text, sleep_state, current_outfit_json,
+                   mood_joy, mood_anger, mood_sorrow, mood_fear, conditions_json
             FROM character_states
             WHERE character_id IN ({placeholders})
             """,
@@ -1192,9 +1261,11 @@ class BackstageService:
                 char["id"], today_str, today_str=today_str, state_row=char["state_row"]
             )
             outfit_seg = f"，当前穿着={outfit}" if outfit else ""
+            mood_whisper = format_mood_whisper(char["state_row"], now=now_utc)
+            mood_seg = f"，此刻隐约流露的情绪氛围={mood_whisper}" if mood_whisper else ""
             header = (
                 f"角色 {idx}：id={char['id']}，名字={char['name']}，"
-                f"简介={char['short_bio'] or '同伴'}，当前手头计划={char['activity_text']}{outfit_seg}"
+                f"简介={char['short_bio'] or '同伴'}，当前手头计划={char['activity_text']}{outfit_seg}{mood_seg}"
             )
             if char["persona_summary"]:
                 header += f"\n  核心人设摘要：{char['persona_summary']}"
@@ -1443,9 +1514,84 @@ class BackstageService:
         world_meta = await load_active_world_meta(self.db)
         world_name = str(world_meta.get("name") or "潮汐小镇")
         day_start_utc, day_end_utc = _local_day_utc_bounds(target_date, tz)
+        today_str = now_utc.astimezone(tz).strftime("%Y-%m-%d")
+        is_historical_catchup = target_date != today_str
+
+        user_persona_cfg = await self.db.get_config("user_persona", {})
+        raw_user_name = (
+            str(user_persona_cfg.get("name") or "").strip()
+            if isinstance(user_persona_cfg, dict)
+            else ""
+        )
+        user_display_name = raw_user_name if (raw_user_name and raw_user_name != "你") else "你"
+
+        # A1: Resolve calendar / festival / solar term / important dates (with notes) for target_date
+        anchor = date.fromisoformat(target_date)
+        calendar_summary = ""
+        try:
+            important_dates = await self.db.get_config("important_dates", [])
+            holiday_overrides = await self.db.get_config("holiday_overrides", {})
+            cal_ctx = get_calendar_context(
+                datetime(anchor.year, anchor.month, anchor.day, 12, 0, tzinfo=tz),
+                important_dates=important_dates if isinstance(important_dates, list) else [],
+                holiday_overrides=holiday_overrides if isinstance(holiday_overrides, dict) else {},
+            )
+            calendar_summary = str(cal_ctx.get("summary") or "").strip()
+        except Exception as exc:
+            logger.warning("Failed computing calendar context for diary date=%s: %s", target_date, exc)
 
         unread_group_floor = await get_unread_sleep_group_floor_seq(self.db, character_id)
         excluded_sleep_group_cnt = 0
+
+        # D3: Query up to 2 character-visible bookmarked moments from target_date (strict isolation, zero fourth-wall break)
+        bookmarked_msg_ids: set[int] = set()
+        try:
+            bm_rows = await self.db.fetchall(
+                """
+                SELECT mb.message_id, tm.seq, tm.room_key, tm.visible_char_ids_json, tm.content
+                FROM message_bookmarks mb
+                JOIN timeline_messages tm ON tm.id = mb.message_id
+                WHERE tm.recalled_at IS NULL
+                  AND tm.created_at >= ?
+                  AND tm.created_at < ?
+                  AND EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)
+                ORDER BY mb.created_at DESC, mb.id DESC
+                LIMIT 8
+                """,
+                (day_start_utc, day_end_utc, character_id),
+            )
+            for bmr in bm_rows:
+                try:
+                    bm_vis = json.loads(bmr["visible_char_ids_json"] or "[]")
+                except Exception:
+                    bm_vis = []
+                if character_id not in bm_vis:
+                    logger.critical(
+                        "Diary bookmark isolation safeguard blocked msg_id=%s from char=%s",
+                        bmr["message_id"],
+                        character_id,
+                    )
+                    continue
+                if (
+                    unread_group_floor is not None
+                    and str(bmr["room_key"] or "") == "phone:group"
+                    and int(bmr["seq"]) > unread_group_floor
+                ):
+                    logger.debug(
+                        "Diary bookmark skipped unread sleeping phone:group msg_id=%s for char=%s",
+                        bmr["message_id"],
+                        character_id,
+                    )
+                    continue
+                if not str(bmr["content"] or "").strip():
+                    continue
+                bookmarked_msg_ids.add(int(bmr["message_id"]))
+                if len(bookmarked_msg_ids) >= DIARY_BOOKMARK_LIMIT:
+                    break
+        except sqlite3.OperationalError as exc:
+            logger.debug("message_bookmarks table unavailable during diary evidence collection: %s", exc)
+        except Exception as exc:
+            logger.warning("Failed loading diary bookmarks for char=%s date=%s: %s", character_id, target_date, exc)
 
         # Fetch strictly visible non-recalled timeline messages on target_date
         msg_rows = await self.db.fetchall(
@@ -1464,9 +1610,9 @@ class BackstageService:
             (day_start_utc, day_end_utc, character_id),
         )
 
-        confirmed_lines: list[str] = []
+        confirmed_entries: list[tuple[str, str, bool]] = []
         confirmed_highlights: list[str] = []
-        backstage_lines: list[str] = []
+        backstage_entries: list[tuple[str, bool]] = []
         backstage_highlights: list[str] = []
         source_msg_ids: list[int] = []
 
@@ -1498,19 +1644,22 @@ class BackstageService:
             if not content:
                 continue
             source_msg_ids.append(msg_id)
+            is_deep_moment = msg_id in bookmarked_msg_ids
 
             msg_dt = _parse_iso_utc(r["created_at"])
             hhmm = msg_dt.astimezone(tz).strftime("%H:%M") if msg_dt else "--:--"
+            msg_sort = f"{hhmm}:1:{int(r['seq']):010d}" if msg_dt else f"99:99:1:{int(r['seq']):010d}"
             channel = str(r["channel"])
             sender_label = (
-                "你(用户)"
+                user_display_name
                 if r["sender_type"] == "user"
                 else (str(r["sender_name"]) if r["sender_name"] else str(r["sender_id"]))
             )
             loc = str(r["room_name"] or "")
             if channel == "backstage":
-                line = f"[幕后推演] {hhmm} {loc or '房间'} · {sender_label}：{content[:120]}"
-                backstage_lines.append(line)
+                tag = "[幕后推演 · 今天印象格外深的一瞬]" if is_deep_moment else "[幕后推演]"
+                line = f"{tag} {hhmm} {loc or '房间'} · {sender_label}：{content[:120]}"
+                backstage_entries.append((line, is_deep_moment))
                 backstage_highlights.append(f"{sender_label}提到“{content[:36]}”")
             else:
                 if channel == "phone":
@@ -1519,8 +1668,9 @@ class BackstageService:
                     mode_tag = f"{loc}当面"
                 else:
                     mode_tag = "当面"
-                line = f"[已确认发生] {hhmm}（{mode_tag}）{sender_label}：{content[:120]}"
-                confirmed_lines.append(line)
+                tag = "[已确认发生 · 今天印象格外深的一瞬]" if is_deep_moment else "[已确认发生]"
+                line = f"{tag} {hhmm}（{mode_tag}）{sender_label}：{content[:120]}"
+                confirmed_entries.append((msg_sort, line, is_deep_moment))
                 confirmed_highlights.append(f"在{mode_tag}聊起“{content[:36]}”")
 
         if excluded_sleep_group_cnt > 0:
@@ -1532,6 +1682,50 @@ class BackstageService:
                 character_id,
                 target_date,
             )
+
+        # D1: Include today's chat-gifted outfits (source='chat_gift') as pinned confirmed evidence
+        try:
+            gift_log_rows = await self.db.fetchall(
+                """
+                SELECT hour, outfit_name, outfit_description, created_at
+                FROM character_outfit_logs
+                WHERE character_id = ? AND local_date = ? AND source = 'chat_gift'
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT 6
+                """,
+                (character_id, target_date),
+            )
+            for idx_g, glr in enumerate(gift_log_rows):
+                g_name = " ".join(str(glr["outfit_name"] or "").split()).strip()
+                g_desc = " ".join(str(glr["outfit_description"] or "").split()).strip()
+                if g_name and g_desc:
+                    gift_label = g_desc if g_name in g_desc else f"{g_name}（{g_desc[:40]}）"
+                else:
+                    gift_label = g_name or g_desc
+                if not gift_label:
+                    continue
+                gl_dt = _parse_iso_utc(glr["created_at"])
+                if gl_dt is not None:
+                    g_time = gl_dt.astimezone(tz).strftime("%H:%M")
+                    g_sort = f"{g_time}:2:{idx_g:010d}"
+                elif glr["hour"] is not None:
+                    g_time = f"{int(glr['hour']):02d}:00"
+                    g_sort = f"{g_time}:2:{idx_g:010d}"
+                else:
+                    g_time = "今日"
+                    g_sort = f"12:00:2:{idx_g:010d}"
+                confirmed_entries.append(
+                    (
+                        g_sort,
+                        f"[已确认发生] {g_time} 收到了{user_display_name}送的新衣服「{gift_label[:64]}」并换上试穿",
+                        True,
+                    )
+                )
+                confirmed_highlights.append(f"收到了{user_display_name}送的新衣服「{(g_name or g_desc)[:28]}」")
+        except sqlite3.OperationalError as exc:
+            logger.debug("character_outfit_logs unavailable during diary evidence collection: %s", exc)
+        except Exception as exc:
+            logger.warning("Failed loading chat_gift outfit logs for diary (char=%s date=%s): %s", character_id, target_date, exc)
 
         # Fetch today's schedule slots for this character
         slot_rows = await self.db.fetchall(
@@ -1570,8 +1764,13 @@ class BackstageService:
 
             if status == "completed" and receipt:
                 confirmed_slot_activities.add(activity)
-                confirmed_lines.append(
-                    f"[已确认发生] {time_label} {place_room or world_name} · {activity}（执行回执：{receipt}）"
+                slot_sort = f"{hour:02d}:{start_minute:02d}:0:0000000000"
+                confirmed_entries.append(
+                    (
+                        slot_sort,
+                        f"[已确认发生] {time_label} {place_room or world_name} · {activity}（执行回执：{receipt}）",
+                        False,
+                    )
                 )
                 confirmed_highlights.append(receipt)
             elif status != "skipped" and not receipt:
@@ -1589,6 +1788,24 @@ class BackstageService:
                 if activity not in planned_only_activities:
                     planned_only_activities.append(activity)
 
+        confirmed_entries.sort(key=lambda item: item[0])
+        confirmed_lines = _select_diary_confirmed_lines(
+            [(line, is_pinned) for _sk, line, is_pinned in confirmed_entries],
+            limit=DIARY_CONFIRMED_LINES_LIMIT,
+            tail_reserve=DIARY_CONFIRMED_TAIL_RESERVE,
+            character_id=character_id,
+            target_date=target_date,
+            label="confirmed_lines",
+        )
+        backstage_lines = _select_diary_confirmed_lines(
+            backstage_entries,
+            limit=12,
+            tail_reserve=4,
+            character_id=character_id,
+            target_date=target_date,
+            label="backstage_lines",
+        )
+
         planned_only_lines = _select_diary_planned_lines(
             planned_only_entries,
             limit=DIARY_PLANNED_LINES_LIMIT,
@@ -1599,31 +1816,43 @@ class BackstageService:
         # Exclude any planned activity that was independently confirmed in a completed slot
         filtered_planned_activities = [a for a in planned_only_activities if a not in confirmed_slot_activities]
 
-        # Tier 4: Qualitative mood atmosphere (NEVER expose numeric values!)
+        # Tier 4: Qualitative mood atmosphere (NEVER expose numeric values; skip live state on historical catch-up!)
         mood_text = ""
-        if self.state_service is not None:
-            fmt_fn = getattr(self.state_service, "format_state_for_prompt", None)
-            if callable(fmt_fn):
-                try:
-                    res = fmt_fn(character_id, include_care_context=False, now=now_utc)
-                    if inspect.isawaitable(res):
-                        res = await res
-                    mood_text = str(res or "")
-                except Exception as exc:
-                    logger.warning("state_service.format_state_for_prompt(%s) failed: %s", character_id, exc)
-
-        if not mood_text:
-            st_row = await self.db.fetchone(
-                "SELECT mood_joy, mood_anger, mood_sorrow, mood_fear FROM character_states WHERE character_id = ?",
-                (character_id,),
+        if is_historical_catchup:
+            safe_mood = "回想起那天的点滴，心里安稳平静"
+            mood_line = (
+                "[状态底色，不是事件] 次日回溯补记（不沿用今日实时心境），"
+                "请仅依据当日真实对话与经历自然体会当时感受"
             )
-            mood_text = _format_qualitative_mood_fallback(st_row)
+            logger.info(
+                "Diary catch-up for historical date=%s (today=%s, char=%s): skipped live character_states mood",
+                target_date,
+                today_str,
+                character_id,
+            )
+        else:
+            if self.state_service is not None:
+                fmt_fn = getattr(self.state_service, "format_state_for_prompt", None)
+                if callable(fmt_fn):
+                    try:
+                        res = fmt_fn(character_id, include_care_context=False, now=now_utc)
+                        if inspect.isawaitable(res):
+                            res = await res
+                        mood_text = str(res or "")
+                    except Exception as exc:
+                        logger.warning("state_service.format_state_for_prompt(%s) failed: %s", character_id, exc)
 
-        safe_mood = _strip_numeric_leaks_from_mood(mood_text)
-        mood_line = f"[状态底色，不是事件] {safe_mood}"
+            if not mood_text:
+                st_row = await self.db.fetchone(
+                    "SELECT mood_joy, mood_anger, mood_sorrow, mood_fear FROM character_states WHERE character_id = ?",
+                    (character_id,),
+                )
+                mood_text = _format_qualitative_mood_fallback(st_row)
+
+            safe_mood = _strip_numeric_leaks_from_mood(mood_text)
+            mood_line = f"[状态底色，不是事件] {safe_mood}"
 
         # Fetch recent 3 days' diaries for this character only
-        anchor = date.fromisoformat(target_date)
         start_recent = (anchor - timedelta(days=3)).isoformat()
         recent_rows = await self.db.fetchall(
             """
@@ -1642,7 +1871,6 @@ class BackstageService:
         )
         recent_diaries = [str(r["content"]) for r in recent_rows if str(r["content"] or "").strip()]
 
-        today_str = now_utc.astimezone(tz).strftime("%Y-%m-%d")
         town_weather = await self._load_weather_for_date(
             target_date,
             allow_legacy_fallback=(target_date == today_str),
@@ -1654,9 +1882,9 @@ class BackstageService:
         )
 
         return {
-            "confirmed_lines": confirmed_lines[:24],
+            "confirmed_lines": confirmed_lines,
             "confirmed_highlights": confirmed_highlights,
-            "backstage_lines": backstage_lines[:12],
+            "backstage_lines": backstage_lines,
             "backstage_highlights": backstage_highlights,
             "planned_only_lines": planned_only_lines,
             "planned_only_activities": filtered_planned_activities,
@@ -1666,6 +1894,9 @@ class BackstageService:
             "recent_diaries": recent_diaries,
             "town_weather": town_weather,
             "outfit_summary": outfit_summary,
+            "calendar_summary": calendar_summary,
+            "user_display_name": user_display_name,
+            "bookmarked_count": len(bookmarked_msg_ids),
             "world_name": world_name,
         }
 
@@ -1676,12 +1907,20 @@ class BackstageService:
         short_bio: str,
         target_date: str,
         evidence: dict[str, Any],
+        persona_summary: str = "",
     ) -> str:
         world_name = str(evidence.get("world_name") or "潮汐小镇")
+        user_display_name = str(evidence.get("user_display_name") or "你")
         sections: list[str] = [
             f"角色：{char_name}（{short_bio or f'{world_name}居民'}）",
-            f"日记日期：{target_date}",
         ]
+        if persona_summary:
+            sections.append(f"角色口吻与核心人设摘要：\n{persona_summary}")
+        if user_display_name and user_display_name != "你":
+            sections.append(f"主角称呼：{user_display_name}")
+        sections.append(f"日记日期：{target_date}")
+        if evidence.get("calendar_summary"):
+            sections.append(f"当日历法与特别日子：{evidence['calendar_summary']}")
         if evidence.get("town_weather"):
             sections.append(f"当日天气：{evidence['town_weather']}")
         if evidence.get("outfit_summary"):
@@ -1759,7 +1998,7 @@ class BackstageService:
             }
 
         char_row = await self.db.fetchone(
-            "SELECT id, name, short_bio FROM characters WHERE id = ?",
+            "SELECT id, name, short_bio, persona_text FROM characters WHERE id = ?",
             (character_id,),
         )
         if char_row is None:
@@ -1767,19 +2006,35 @@ class BackstageService:
 
         char_name = str(char_row["name"])
         short_bio = str(char_row["short_bio"] or "")
+        core_brief = await load_character_core_card_brief(self.db, character_id, max_chars=400)
+        profile_summary = _extract_backstage_persona_summary(
+            str(char_row["persona_text"] or ""), max_chars=600
+        )
+        persona_voice = "\n".join(part for part in (core_brief, profile_summary) if part)
+        persona_voice = re.sub(r"[ \t]+", " ", persona_voice)
+        persona_voice = re.sub(r"\n{2,}", "\n", persona_voice).strip()
+        persona_voice = persona_voice[:BACKSTAGE_PERSONA_SUMMARY_MAX_CHARS].rstrip()
 
         evidence = await self._collect_diary_evidence(character_id, target_date, tz, now_utc)
+        user_display_name = str(evidence.get("user_display_name") or "你")
         ledger_prompt = self._build_diary_evidence_prompt(
             char_name=char_name,
             short_bio=short_bio,
             target_date=target_date,
             evidence=evidence,
+            persona_summary=persona_voice,
         )
 
+        address_hint = (
+            f"请严格贴合你的核心人设与说话口吻来写，提起主角时自然称呼「{user_display_name}」或符合你核心卡设定的专属称呼。\n"
+            if user_display_name != "你"
+            else "请严格贴合你的核心人设与说话口吻来写，保留鲜明的个人语气与称呼习惯。\n"
+        )
         system_prompt = (
             f"你是{char_name}，正在以第一人称写一篇简短真诚的睡前日记（80~220 字）。\n"
+            f"{address_hint}"
             "严格遵守 4 级证据边界：\n"
-            "1. 只能把 `[已确认发生]` 与 `[幕后推演]` 当作今天确实发生的事来写；\n"
+            "1. 只能把 `[已确认发生]` 与 `[幕后推演]` 当作今天确实发生的事来写；标有「今天印象格外深的一瞬」的真实片段，值得在心里自然流露一笔触动；\n"
             "2. 对 `[原计划，不能声称已完成]` 的活动，绝不能声称已经完成了、去过了或吃完了，若提及只能诚实说原本打算/不确定去没去成；\n"
             "3. `[状态底色，不是事件]` 只用于体会文字里的情绪基调，严禁写出任何能量/心情/情绪数字或英文字段名；\n"
             "4. 句式自然细腻，不要与近 3 天历史日记雷同。直接输出日记正文即可。"

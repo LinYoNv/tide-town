@@ -99,7 +99,12 @@ function ScheduleRedirect() {
   const charParam = searchParams.get('char')?.trim() || '';
   const characterIdParam = searchParams.get('character_id')?.trim() || '';
 
-  if (rawTab === 'backstage' || rawTab === 'diary') {
+  if (
+    rawTab === 'backstage' ||
+    rawTab === 'diary' ||
+    rawTab === 'timeline' ||
+    rawTab === 'bookmarks'
+  ) {
     const nextParams = new URLSearchParams();
     nextParams.set('tab', rawTab);
     const charId = charParam || characterIdParam;

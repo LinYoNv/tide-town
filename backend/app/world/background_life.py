@@ -35,6 +35,7 @@ from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any, Callable
 from urllib.parse import quote
 
+from app.chat.timeline_service import get_unread_sleep_group_floor_seq
 from app.config import Settings
 from app.db.database import Database, utc_now_iso
 from app.proactive.dispatcher import (
@@ -46,11 +47,13 @@ from app.proactive.dispatcher import (
 from app.proactive.engine import (
     PROACTIVE_DRAFT_SKIP_TOKEN,
     ProactiveOpportunity,
+    _QUOTA_OCCUPYING_SQL,
     build_dedupe_key,
     is_in_quiet_hours,
     is_proactive_skip_draft,
 )
 from app.world import schedule_service as _schedule_service
+from app.world.calendar_context import get_calendar_context
 from app.world.schedule_service import (
     DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES,
     MANUAL_WAKE_HOLD_CONFIG_KEY,
@@ -72,9 +75,12 @@ from app.world.schedule_service import (
     get_active_slot_for_time,
     is_sleep_slot,
     load_active_world_meta,
+    load_character_core_card_brief,
     serialize_slot_row,
     sync_character_state_from_slot,
 )
+from app.world.state_service import SELF_DEPRECATION_CARE_LABEL, format_mood_whisper
+from app.world.wardrobe_assets import format_outfit_one_line
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +173,30 @@ FALLBACK_REGEN_STATE_KEY: str = "schedule_fallback_regen_state"
 DEFAULT_WAKEUP_GROUP_STAGGER_SECONDS: float = 2.0
 DEFAULT_WAKEUP_MAX_RETRIES: int = 2
 DEFAULT_WAKEUP_MAX_AGE_HOURS: int = 18
+PENDING_SCHEDULE_ARRIVAL_MAX_ENTRIES: int = 64
+PENDING_SCHEDULE_ARRIVAL_TTL_MINUTES: float = 90.0
+CARE_FOLLOWUP_MIN_MINUTES: float = 90.0
+CARE_FOLLOWUP_MAX_MINUTES: float = 150.0
+TV_HOLD_STALE_SECONDS: int = 1200  # 20 min playback heartbeat freshness window
+_MAJOR_GREETING_FESTIVALS: frozenset[str] = frozenset(
+    {
+        "元旦",
+        "情人节",
+        "劳动节",
+        "儿童节",
+        "国庆节",
+        "平安夜",
+        "圣诞节",
+        "除夕",
+        "春节",
+        "元宵节",
+        "端午节",
+        "七夕节",
+        "中秋节",
+        "重阳节",
+        "腊八节",
+    }
+)
 
 _CODE_FENCE_RE = re.compile(r"```(?:\w+)?\s*([\s\S]*?)\s*```")
 _GENERIC_ROLE_BEDROOM_RE = re.compile(r"角色\s*[A-Za-z0-9甲乙丙丁一二三四]\s*的?卧室")
@@ -296,6 +326,7 @@ class BackgroundLifeScheduler:
         transit_service: Any = None,
         turn_orchestrator: Any = None,
         push_dispatcher: Any = None,
+        tv_service: Any = None,
         wakeup_group_stagger_seconds: float = DEFAULT_WAKEUP_GROUP_STAGGER_SECONDS,
         wakeup_max_retries: int = DEFAULT_WAKEUP_MAX_RETRIES,
         wakeup_max_age_hours: int = DEFAULT_WAKEUP_MAX_AGE_HOURS,
@@ -324,9 +355,11 @@ class BackgroundLifeScheduler:
         self.transit_service = transit_service
         self.turn_orchestrator = turn_orchestrator
         self.push_dispatcher = push_dispatcher
+        self.tv_service = tv_service
         self.wakeup_group_stagger_seconds = max(0.0, float(wakeup_group_stagger_seconds))
         self.wakeup_max_retries = max(0, int(wakeup_max_retries))
         self.wakeup_max_age_hours = max(1, int(wakeup_max_age_hours))
+        self._pending_schedule_arrivals: dict[str, dict[str, Any]] = {}
         self._wakeup_inflight: set[tuple[str, str]] = set()
         self._wakeup_char_locks: dict[str, asyncio.Lock] = {}
         self._wakeup_room_locks: dict[str, asyncio.Lock] = {}
@@ -497,21 +530,646 @@ class BackgroundLifeScheduler:
             raw_l = str(legacy or "")
         return " ".join(raw_l.split()).strip()
 
-    async def _load_recent_chat_snippet(self, char_id: str, char_name: str, limit: int = 5) -> str:
-        """Load recent chat context and explicitly label unanswered proactive messages to stop repetition."""
-        rows = await self.db.fetchall(
+    async def _load_user_room_id(self) -> str | None:
+        raw = await self.db.get_config("user_room_id", None)
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            return cleaned or None
+        return None
+
+    @staticmethod
+    async def _read_user_room_id_in_conn(conn: Any) -> str:
+        user_room_row = await _conn_fetchone(
+            conn,
+            "SELECT value_json FROM system_config WHERE key = ?",
+            ("user_room_id",),
+        )
+        if user_room_row is None or not user_room_row["value_json"]:
+            return ""
+        try:
+            parsed_ur = json.loads(user_room_row["value_json"])
+            if isinstance(parsed_ur, str):
+                return parsed_ur.strip()
+        except Exception:  # noqa: BLE001
+            return str(user_room_row["value_json"]).strip().strip('"')
+        return ""
+
+    async def _load_user_display_name(self) -> str:
+        raw = await self.db.get_config("user_persona", None)
+        if isinstance(raw, dict):
+            name = " ".join(str(raw.get("name") or "").split()).strip()
+            if name and name not in ("你", "用户", "主角"):
+                return name[:32]
+        return ""
+
+    async def _load_character_draft_context(
+        self,
+        char_id: str,
+        local_dt: datetime,
+    ) -> tuple[str, str, str | None]:
+        """Load compact core card, current outfit summary, and digit-free mood whisper for proactive drafting."""
+        core_card_brief = ""
+        try:
+            core_card_brief = (
+                await load_character_core_card_brief(self.db, char_id, max_chars=300)
+            ).strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to load core card brief for proactive draft (char=%s): %s",
+                char_id,
+                exc,
+            )
+
+        state_row = await self.db.fetchone(
             """
+            SELECT current_outfit_json, mood_joy, mood_anger, mood_sorrow, mood_fear,
+                   conditions_json, sleep_state, activity_text
+            FROM character_states
+            WHERE character_id = ?
+            """,
+            (char_id,),
+        )
+
+        outfit_summary = ""
+        if state_row is not None:
+            raw_outfit = state_row["current_outfit_json"]
+            parsed_outfit: dict[str, Any] | None = None
+            if isinstance(raw_outfit, dict):
+                parsed_outfit = raw_outfit
+            elif isinstance(raw_outfit, str) and raw_outfit.strip() not in ("", "{}"):
+                try:
+                    cand = json.loads(raw_outfit)
+                    if isinstance(cand, dict) and cand:
+                        parsed_outfit = cand
+                except json.JSONDecodeError:
+                    logger.warning(
+                        "Proactive draft encountered malformed current_outfit_json for char=%s",
+                        char_id,
+                    )
+            if parsed_outfit:
+                outfit_summary = format_outfit_one_line(parsed_outfit, max_chars=48)
+
+        if not outfit_summary:
+            outfit_map = await self.db.get_config("daily_outfit_by_char_date", {})
+            if isinstance(outfit_map, dict):
+                legacy_o = outfit_map.get(f"{char_id}:{local_dt.strftime('%Y-%m-%d')}")
+                if isinstance(legacy_o, str) and legacy_o.strip():
+                    outfit_summary = " ".join(legacy_o.split()).strip()[:48]
+
+        mood_whisper: str | None = None
+        if state_row is not None:
+            try:
+                mood_whisper = format_mood_whisper(
+                    state_row,
+                    now=local_dt.astimezone(timezone.utc),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to format mood whisper for proactive draft (char=%s): %s",
+                    char_id,
+                    exc,
+                )
+
+        return core_card_brief, outfit_summary, mood_whisper
+
+    async def _is_room_tv_playing(
+        self,
+        room_id: str | None,
+        *,
+        now_utc: datetime | None = None,
+    ) -> tuple[bool, str]:
+        """Pure read-only check whether TV in ``room_id`` is open, actively playing, and heartbeat-fresh."""
+        svc = self.tv_service
+        clean_room = str(room_id or "").strip()
+        if svc is None or not clean_room:
+            return False, ""
+
+        snapshot: Any = None
+        try:
+            get_session_fn = getattr(svc, "get_session", None)
+            if callable(get_session_fn):
+                snapshot = await self._maybe_await(get_session_fn(room_id=clean_room))
+            else:
+                for alt_name in ("get_room_state", "get_state"):
+                    alt_fn = getattr(svc, alt_name, None)
+                    if callable(alt_fn):
+                        try:
+                            snapshot = await self._maybe_await(alt_fn(room_id=clean_room))
+                        except TypeError:
+                            snapshot = await self._maybe_await(alt_fn(clean_room))
+                        break
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Read-only TV state lookup failed for room=%s (skipping TV hold): %s",
+                clean_room,
+                exc,
+            )
+            return False, ""
+
+        if snapshot is None:
+            return False, ""
+
+        def _snap_has(field_name: str) -> bool:
+            return field_name in snapshot if isinstance(snapshot, dict) else hasattr(snapshot, field_name)
+
+        def _snap_get(field_name: str, default: Any = None) -> Any:
+            return snapshot.get(field_name, default) if isinstance(snapshot, dict) else getattr(snapshot, field_name, default)
+
+        is_open = bool(_snap_get("is_open", False))
+        is_playing = bool(_snap_get("is_playing", False))
+        current_item = _snap_get("current_item", None)
+
+        if not (is_open and is_playing):
+            return False, ""
+
+        title = ""
+        item_duration_raw: Any = None
+        if isinstance(current_item, dict):
+            title = " ".join(str(current_item.get("title") or "").split()).strip()
+            item_duration_raw = current_item.get("duration_sec")
+        elif current_item is not None:
+            title = " ".join(str(getattr(current_item, "title", "") or "").split()).strip()
+            item_duration_raw = getattr(current_item, "duration_sec", None)
+
+        # Release hold if finite-duration playback has already reached completion (e.g. client ended without pause sync).
+        raw_cur_sec = _snap_get("current_time_sec", None)
+        raw_dur_sec = _snap_get("duration_sec", None)
+        try:
+            cur_sec = (
+                float(raw_cur_sec)
+                if raw_cur_sec is not None and not isinstance(raw_cur_sec, bool)
+                else 0.0
+            )
+            dur_sec = (
+                float(raw_dur_sec)
+                if raw_dur_sec is not None and not isinstance(raw_dur_sec, bool)
+                else 0.0
+            )
+            if dur_sec <= 0.0 and item_duration_raw is not None and not isinstance(item_duration_raw, bool):
+                dur_sec = float(item_duration_raw)
+        except (TypeError, ValueError):
+            cur_sec, dur_sec = 0.0, 0.0
+
+        if dur_sec > 0.0 and cur_sec >= dur_sec:
+            logger.info(
+                "Releasing TV watch-together hold for room=%s (playback completed %.1fs/%.1fs, tv_title=%r)",
+                clean_room,
+                cur_sec,
+                dur_sec,
+                title or None,
+            )
+            return False, ""
+
+        # Verify playback sync / heartbeat freshness so disconnected clients never lock schedule/sleep indefinitely.
+        # Real TvRoomSessionPublic always provides `updated_at` (refreshed on load/sync/live_frame/live_audio/react,
+        # NOT on read-only get_session). Only minimal test stubs lacking all timestamp fields bypass freshness check.
+        dedicated_fields = ("last_playback_sync_at", "last_sync_at")
+        general_fields = ("updated_at", "last_react_at")
+        has_any_ts_field = any(_snap_has(f) for f in (*dedicated_fields, *general_fields))
+
+        heartbeat_dt: datetime | None = None
+        heartbeat_raw: str | None = None
+
+        dedicated_present = False
+        for fname in dedicated_fields:
+            if _snap_has(fname):
+                raw_val = _snap_get(fname)
+                if raw_val is not None and str(raw_val).strip():
+                    dedicated_present = True
+                    parsed_dt = _parse_iso_utc(raw_val)
+                    if parsed_dt is not None and (heartbeat_dt is None or parsed_dt > heartbeat_dt):
+                        heartbeat_dt = parsed_dt
+                        heartbeat_raw = str(raw_val).strip()
+
+        if dedicated_present and heartbeat_dt is None:
+            logger.warning(
+                "Releasing TV watch-together hold for room=%s (unparseable playback sync timestamp, tv_title=%r)",
+                clean_room,
+                title or None,
+            )
+            return False, ""
+
+        if not dedicated_present:
+            for fname in general_fields:
+                if _snap_has(fname):
+                    raw_val = _snap_get(fname)
+                    if raw_val is not None and str(raw_val).strip():
+                        parsed_dt = _parse_iso_utc(raw_val)
+                        if parsed_dt is not None and (heartbeat_dt is None or parsed_dt > heartbeat_dt):
+                            heartbeat_dt = parsed_dt
+                            heartbeat_raw = str(raw_val).strip()
+
+        if has_any_ts_field:
+            if heartbeat_dt is None:
+                logger.info(
+                    "Releasing TV watch-together hold for room=%s (missing/invalid heartbeat timestamp, tv_title=%r)",
+                    clean_room,
+                    title or None,
+                )
+                return False, ""
+
+            effective_now = (
+                now_utc.astimezone(timezone.utc)
+                if now_utc is not None
+                else datetime.now(timezone.utc)
+            )
+            age_s = (effective_now - heartbeat_dt).total_seconds()
+            if age_s > TV_HOLD_STALE_SECONDS:
+                logger.info(
+                    "Releasing TV watch-together hold for room=%s (stale playback heartbeat: "
+                    "age=%.1fs > %ds, last_sync=%s, tv_title=%r)",
+                    clean_room,
+                    age_s,
+                    TV_HOLD_STALE_SECONDS,
+                    heartbeat_raw,
+                    title or None,
+                )
+                return False, ""
+        else:
+            # Explicit compatibility for minimal test stubs that omit all timestamp fields.
+            logger.debug(
+                "TV session snapshot for room=%s has no timestamp fields (stub compatibility); accepting active hold",
+                clean_room,
+            )
+
+        return True, title[:28]
+
+    def _buffer_schedule_arrival(
+        self,
+        *,
+        moved_event: dict[str, Any],
+        slot_entry: dict[str, Any] | None,
+        local_date: str,
+        hour: int,
+        recorded_at_utc: datetime,
+        source: str,
+    ) -> bool:
+        """Store a genuine room-switch arrival from minute_sync in a bounded buffer for run_tick proactive hooks."""
+        if self.proactive_engine is None:
+            return False
+        if moved_event.get("early_arrival"):
+            logger.info(
+                "Skipping buffering minute_sync arrival (early_arrival): char=%s to=%s",
+                moved_event.get("character_id"),
+                moved_event.get("to_room_id"),
+            )
+            return False
+        char_id = str(moved_event.get("character_id") or "").strip()
+        from_room_id = str(moved_event.get("from_room_id") or "").strip()
+        to_room_id = str(moved_event.get("to_room_id") or "").strip()
+        if not char_id or not to_room_id or from_room_id == to_room_id:
+            return False
+
+        sleep_state = str(
+            moved_event.get("sleep_state")
+            or (slot_entry.get("sleep_state") if isinstance(slot_entry, dict) else "")
+            or "awake"
+        ).strip().lower()
+        if sleep_state in _PROACTIVE_BLOCKED_SLEEP_STATES:
+            logger.info(
+                "Skipping buffering minute_sync arrival (sleep_state=%s): char=%s to=%s",
+                sleep_state,
+                char_id,
+                to_room_id,
+            )
+            return False
+
+        self._pending_schedule_arrivals[char_id] = {
+            "moved_event": dict(moved_event),
+            "slot_entry": dict(slot_entry) if isinstance(slot_entry, dict) else {},
+            "local_date": local_date,
+            "hour": int(hour),
+            "recorded_at_utc": recorded_at_utc.astimezone(timezone.utc),
+            "source": source,
+        }
+        while len(self._pending_schedule_arrivals) > PENDING_SCHEDULE_ARRIVAL_MAX_ENTRIES:
+            oldest_cid = min(
+                self._pending_schedule_arrivals,
+                key=lambda k: self._pending_schedule_arrivals[k]["recorded_at_utc"],
+            )
+            self._pending_schedule_arrivals.pop(oldest_cid, None)
+            logger.info(
+                "Evicted oldest buffered minute_sync arrival due to capacity cap (%d): char=%s",
+                PENDING_SCHEDULE_ARRIVAL_MAX_ENTRIES,
+                oldest_cid,
+            )
+
+        logger.info(
+            "Buffered minute_sync room arrival for proactive evaluation: "
+            "char=%s %s->%s date=%s hour=%d source=%s",
+            char_id,
+            from_room_id or None,
+            to_room_id,
+            local_date,
+            int(hour),
+            source,
+        )
+        return True
+
+    async def _drain_pending_schedule_arrivals(
+        self,
+        *,
+        today_str: str,
+        now_utc: datetime,
+        fresh_moved_char_ids: set[str],
+        active_walking_char_ids: set[str],
+        enabled_char_ids: set[str],
+    ) -> list[dict[str, Any]]:
+        """Drain bounded minute_sync arrivals, filtering expired/stale/superseded entries with explicit logs."""
+        if not self._pending_schedule_arrivals:
+            return []
+
+        drained_entries = list(self._pending_schedule_arrivals.items())
+        self._pending_schedule_arrivals.clear()
+
+        eligible: list[dict[str, Any]] = []
+        ttl_seconds = PENDING_SCHEDULE_ARRIVAL_TTL_MINUTES * 60.0
+
+        for cid, entry in drained_entries:
+            moved_evt = dict(entry.get("moved_event") or {})
+            to_room_id = str(moved_evt.get("to_room_id") or "").strip()
+            if cid not in enabled_char_ids:
+                logger.info("Discarded buffered minute_sync arrival (character disabled): char=%s", cid)
+                continue
+            if cid in fresh_moved_char_ids or cid in active_walking_char_ids:
+                logger.info(
+                    "Discarded buffered minute_sync arrival (superseded by fresh move/walk): char=%s to=%s",
+                    cid,
+                    to_room_id,
+                )
+                continue
+            arr_date = str(entry.get("local_date") or "").strip()
+            recorded_at = entry.get("recorded_at_utc")
+            if arr_date != today_str or not isinstance(recorded_at, datetime):
+                logger.info(
+                    "Discarded buffered minute_sync arrival (date mismatch): char=%s arr_date=%s today=%s",
+                    cid,
+                    arr_date,
+                    today_str,
+                )
+                continue
+            age_s = (now_utc - recorded_at).total_seconds()
+            if age_s < -60.0 or age_s > ttl_seconds:
+                logger.info(
+                    "Discarded buffered minute_sync arrival (expired age=%.1fs > %.0fs): char=%s to=%s",
+                    age_s,
+                    ttl_seconds,
+                    cid,
+                    to_room_id,
+                )
+                continue
+
+            if self.transit_service is not None:
+                active_tr = self.transit_service.get_transit(cid)
+                if isinstance(active_tr, dict) and active_tr.get("to_room_id") != to_room_id:
+                    logger.info(
+                        "Discarded buffered minute_sync arrival (walking elsewhere to=%s): char=%s buffered_to=%s",
+                        active_tr.get("to_room_id"),
+                        cid,
+                        to_room_id,
+                    )
+                    continue
+
+            state_row = await self.db.fetchone(
+                "SELECT room_id, sleep_state FROM character_states WHERE character_id = ?",
+                (cid,),
+            )
+            cur_room = (
+                str(state_row["room_id"] or "").strip()
+                if state_row is not None and state_row["room_id"]
+                else ""
+            )
+            if cur_room != to_room_id:
+                logger.info(
+                    "Discarded stale buffered minute_sync arrival (character moved away): "
+                    "char=%s buffered_to=%s current_room=%s",
+                    cid,
+                    to_room_id,
+                    cur_room or None,
+                )
+                continue
+
+            slot_entry = entry.get("slot_entry") if isinstance(entry.get("slot_entry"), dict) else {}
+            moved_evt["_arrival_date"] = arr_date
+            moved_evt["_arrival_hour"] = int(entry.get("hour", 0))
+            if slot_entry.get("detail_note"):
+                moved_evt["_detail_note"] = str(slot_entry["detail_note"])
+            moved_evt["_buffered_from"] = str(entry.get("source") or "minute_sync")
+            eligible.append(moved_evt)
+
+        if eligible:
+            logger.info(
+                "Drained %d buffered minute_sync arrival(s) into proactive hooks: chars=%s",
+                len(eligible),
+                [e.get("character_id") for e in eligible],
+            )
+        return eligible
+
+    async def _load_today_anniversary_events(self, local_dt: datetime) -> list[dict[str, str]]:
+        """Resolve today's configured important_dates (with notes) and major festivals for anniversary wakeup notes."""
+        raw_dates = await self.db.get_config("important_dates", [])
+        raw_overrides = await self.db.get_config("holiday_overrides", {})
+        cal_ctx = get_calendar_context(
+            local_dt=local_dt,
+            important_dates=raw_dates if isinstance(raw_dates, list) else [],
+            holiday_overrides=raw_overrides if isinstance(raw_overrides, dict) else {},
+        )
+
+        events: list[dict[str, str]] = []
+        seen_titles: set[str] = set()
+        raw_details = cal_ctx.get("important_event_details")
+        if isinstance(raw_details, list):
+            for item in raw_details:
+                if not isinstance(item, dict):
+                    continue
+                title = " ".join(str(item.get("title") or item.get("name") or "").split()).strip()
+                if not title or title in seen_titles:
+                    continue
+                seen_titles.add(title)
+                events.append(
+                    {
+                        "title": title,
+                        "kind": str(item.get("kind") or "anniversary").strip() or "anniversary",
+                        "note": " ".join(str(item.get("note") or "").split()).strip()[:160],
+                    }
+                )
+
+        # Compatibility fallback if important_events contains entries not already covered by important_event_details
+        raw_events = cal_ctx.get("important_events")
+        if isinstance(raw_events, list):
+            for item in raw_events:
+                if isinstance(item, dict):
+                    title = " ".join(str(item.get("title") or item.get("name") or "").split()).strip()
+                    note = " ".join(str(item.get("note") or "").split()).strip()[:160]
+                    kind = str(item.get("kind") or "anniversary").strip() or "anniversary"
+                else:
+                    title = " ".join(str(item or "").split()).strip()
+                    note = ""
+                    kind = "anniversary"
+                if title and title not in seen_titles:
+                    seen_titles.add(title)
+                    events.append({"title": title, "kind": kind, "note": note})
+
+        festival = " ".join(str(cal_ctx.get("festival") or "").split()).strip()
+        if festival and festival in _MAJOR_GREETING_FESTIVALS and festival not in seen_titles:
+            seen_titles.add(festival)
+            events.append({"title": festival, "kind": "festival", "note": ""})
+
+        return events
+
+    async def _has_active_proactive_dedupe(
+        self,
+        char_id: str,
+        dedupe_key: str,
+        now_utc: datetime,
+    ) -> bool:
+        """Return True if ``dedupe_key`` was already dispatched/pending in the rolling 24h window."""
+        window_24h_start = now_utc - timedelta(hours=24)
+        rows = await self.db.fetchall(
+            f"""
+            SELECT id, created_at
+            FROM proactive_records
+            WHERE character_id = ?
+              AND dedupe_key = ?
+              AND {_QUOTA_OCCUPYING_SQL}
+            ORDER BY id DESC
+            LIMIT 5
+            """,
+            (char_id, dedupe_key),
+        )
+        for row in rows:
+            dt = self._parse_iso_utc(row["created_at"])
+            if dt is not None and dt >= window_24h_start:
+                return True
+        return False
+
+    async def _find_care_followup_signal(
+        self,
+        char_id: str,
+        conditions_json: Any,
+        now_utc: datetime,
+    ) -> dict[str, Any] | None:
+        """Detect active non-expired SELF_DEPRECATION_CARE_LABEL within the 90..150 min quiet window."""
+        parsed_conds: list[dict[str, Any]] = []
+        if isinstance(conditions_json, list):
+            parsed_conds = [c for c in conditions_json if isinstance(c, dict)]
+        elif isinstance(conditions_json, str) and conditions_json.strip() not in ("", "[]"):
+            try:
+                raw = json.loads(conditions_json)
+                if isinstance(raw, list):
+                    parsed_conds = [c for c in raw if isinstance(c, dict)]
+            except json.JSONDecodeError:
+                logger.warning("Malformed conditions_json while checking care_followup for char=%s", char_id)
+                return None
+
+        active_care_cond: dict[str, Any] | None = None
+        saw_expired_care = False
+        for cond in reversed(parsed_conds):
+            if str(cond.get("label") or "").strip() != SELF_DEPRECATION_CARE_LABEL:
+                continue
+            exp_raw = cond.get("expires_at")
+            if exp_raw:
+                exp_dt = self._parse_iso_utc(str(exp_raw))
+                if exp_dt is None or exp_dt <= now_utc:
+                    saw_expired_care = True
+                    continue
+            active_care_cond = cond
+            break
+
+        if active_care_cond is None:
+            if saw_expired_care:
+                logger.info(
+                    "Skipping care_followup candidate (condition expired): char=%s label=%s",
+                    char_id,
+                    SELF_DEPRECATION_CARE_LABEL,
+                )
+            return None
+
+        unread_group_floor = await get_unread_sleep_group_floor_seq(self.db, char_id)
+        care_where_extra = ""
+        care_params: list[Any] = [char_id]
+        if unread_group_floor is not None:
+            care_where_extra = "\n              AND NOT (room_key = 'phone:group' AND seq > ?)"
+            care_params.append(unread_group_floor)
+            logger.info(
+                "Excluding unread sleeping phone:group messages (seq > %d) from care_followup timing: char=%s",
+                unread_group_floor,
+                char_id,
+            )
+
+        row = await self.db.fetchone(
+            f"""
+            SELECT MAX(created_at) AS latest_user_at
+            FROM timeline_messages
+            WHERE recalled_at IS NULL
+              AND channel != 'backstage'
+              AND sender_type = 'user'
+              AND EXISTS (
+                SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
+              ){care_where_extra}
+            """,
+            tuple(care_params),
+        )
+        latest_user_dt = self._parse_iso_utc(row["latest_user_at"]) if row is not None else None
+        if latest_user_dt is None:
+            logger.info(
+                "Skipping care_followup candidate (no visible user message timestamp): char=%s",
+                char_id,
+            )
+            return None
+
+        elapsed_min = (now_utc - latest_user_dt).total_seconds() / 60.0
+        if not (CARE_FOLLOWUP_MIN_MINUTES <= elapsed_min <= CARE_FOLLOWUP_MAX_MINUTES):
+            logger.info(
+                "Skipping care_followup candidate (elapsed=%.1f min outside [%.0f, %.0f]): char=%s",
+                elapsed_min,
+                CARE_FOLLOWUP_MIN_MINUTES,
+                CARE_FOLLOWUP_MAX_MINUTES,
+                char_id,
+            )
+            return None
+
+        return {
+            "elapsed_minutes": elapsed_min,
+            "created_at": str(active_care_cond.get("created_at") or "").strip(),
+            "expires_at": str(active_care_cond.get("expires_at") or "").strip(),
+        }
+
+    async def _load_recent_chat_snippet(
+        self,
+        char_id: str,
+        char_name: str,
+        limit: int = 5,
+        *,
+        user_name: str = "",
+    ) -> str:
+        """Load recent chat context and explicitly label unanswered proactive messages to stop repetition."""
+        unread_group_floor = await get_unread_sleep_group_floor_seq(self.db, char_id)
+        snippet_where_extra = ""
+        snippet_params: list[Any] = [char_id]
+        if unread_group_floor is not None:
+            snippet_where_extra = "\n              AND NOT (room_key = 'phone:group' AND seq > ?)"
+            snippet_params.append(unread_group_floor)
+            logger.info(
+                "Excluding unread sleeping phone:group messages (seq > %d) from proactive chat snippet: char=%s",
+                unread_group_floor,
+                char_id,
+            )
+        snippet_params.append(max(1, int(limit)))
+
+        rows = await self.db.fetchall(
+            f"""
             SELECT sender_type, sender_id, content, is_proactive, created_at
             FROM timeline_messages
             WHERE recalled_at IS NULL
               AND channel != 'backstage'
               AND EXISTS (
                 SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
-              )
+              ){snippet_where_extra}
             ORDER BY seq DESC
             LIMIT ?
             """,
-            (char_id, max(1, int(limit))),
+            tuple(snippet_params),
         )
         if not rows:
             return ""
@@ -521,6 +1179,7 @@ class BackgroundLifeScheduler:
             if str(row["sender_type"] or "") == "user":
                 last_user_idx = idx
 
+        user_speaker = user_name.strip() if user_name and user_name.strip() else "用户"
         lines: list[str] = []
         for idx, row in enumerate(chrono_rows):
             content = " ".join(str(row["content"] or "").split()).strip()
@@ -529,7 +1188,7 @@ class BackgroundLifeScheduler:
             sender_type = str(row["sender_type"] or "")
             sender_id = str(row["sender_id"] or "")
             is_pro = bool(int(row["is_proactive"] or 0))
-            speaker = "用户" if sender_type == "user" else (char_name if sender_id == char_id else "同伴")
+            speaker = user_speaker if sender_type == "user" else (char_name if sender_id == char_id else "同伴")
             if is_pro and sender_type == "character" and sender_id == char_id and idx > last_user_idx:
                 lines.append(f"[你之前主动发过·对方尚未回复] {speaker}：{content[:80]}")
             elif is_pro and sender_type == "character" and sender_id == char_id:
@@ -569,9 +1228,33 @@ class BackgroundLifeScheduler:
         char_id = str(char_info["id"])
         char_name = str(char_info["name"])
         short_bio = str(char_info.get("short_bio") or "").strip()
-        persona_summary = _extract_persona_profile(str(char_info.get("persona_text") or ""), max_chars=450)
-        recent_snippet = await self._load_recent_chat_snippet(char_id, char_name, limit=5)
+        persona_summary = _extract_persona_profile(str(char_info.get("persona_text") or ""), max_chars=600)
+        user_name = await self._load_user_display_name()
+        core_card_brief, outfit_summary, mood_whisper = await self._load_character_draft_context(
+            char_id, local_dt
+        )
+        recent_snippet = await self._load_recent_chat_snippet(
+            char_id, char_name, limit=5, user_name=user_name
+        )
         has_unanswered_proactive = "[你之前主动发过·对方尚未回复]" in recent_snippet
+
+        recipient_label = f"「{user_name}」" if user_name else "对方"
+        addressing_rule = (
+            f"称呼对方时请顺应人设自然称呼「{user_name}」（或人设习惯的昵称），绝不要生硬直呼“用户”；"
+            if user_name
+            else "称呼对方时请用“你”或人设习惯的自然称呼，绝不要生硬直呼“用户”；"
+        )
+        intent_tone_rule = ""
+        if intent == "anniversary":
+            intent_tone_rule = (
+                "7. 【纪念日/节日口吻】把今日特别日子自然融进符合你性格的祝福或轻柔惦记里，"
+                "若有备注背景请自然化用、不要生硬照搬原文，也不要编造尚未发生的送礼/买好东西等动作；\n"
+            )
+        elif intent == "care_followup":
+            intent_tone_rule = (
+                "7. 【悄悄记挂口吻】用轻柔、不施压、贴合人设的一两句话轻轻问候对方此刻好不好，"
+                "不要盘问、说教，也绝不提及“情绪状态/标签/系统提醒”等出戏字眼；\n"
+            )
 
         receipt_rule = (
             "可以自然提及刚才真实发生过的同房闲聊，但不要添油加醋编造额外经历。"
@@ -580,9 +1263,10 @@ class BackgroundLifeScheduler:
             "只能用当下感受、打算/准备或随口聊天的口吻。"
         )
         system_prompt = (
-            f"你是{char_name}，现在考虑给用户发一条自然简短的手机主动消息（1~2句，约15~55字）。\n"
+            f"你是{char_name}，现在考虑给{recipient_label}发一条自然简短的手机主动消息（1~2句，约15~55字）。\n"
             "严格要求：\n"
-            "1. 贴合角色人设、当前时间与手头安排，像真人随手发出的日常微信/私信，自然亲切不尬聊；\n"
+            "1. 贴合角色人设、当前时间、心境余韵与手头安排，像真人随手发出的日常微信/私信，自然亲切不尬聊；"
+            f"{addressing_rule}\n"
             "2. 严禁照搬系统地名或机械占位符（绝不出现“角色A的卧室”“角色B的卧室”“主角的家·”等字眼）；\n"
             "3. 严禁出现任何能量/心情数字或系统字段；\n"
             f"4. {receipt_rule}\n"
@@ -591,6 +1275,7 @@ class BackgroundLifeScheduler:
             "要么换一个契合当下新日程的自然切入点，要么直接放弃本次打扰；\n"
             "6. 【主动放弃出口】如果当前安排属于睡觉/补眠/犯困、与发消息明显矛盾，或者你觉得此时再发消息显得重复/突兀，"
             "请不要硬编，直接单独输出 [SKIP] 即可放弃发送。\n"
+            f"{intent_tone_rule}"
             "若决定发送，只直接输出消息正文，不要引号、不要角色名前缀、不要 JSON 或任何解释；若决定放弃，只输出 [SKIP]。"
         )
 
@@ -602,12 +1287,28 @@ class BackgroundLifeScheduler:
         lines = [
             f"当前本地时间：{local_dt.strftime('%Y-%m-%d %H:%M')}",
             f"角色名：{char_name}",
-            f"角色简介：{short_bio or '（无）'}",
-            f"人设摘要：{persona_summary or '（无）'}",
-            f"当前作息状态：{sleep_state or 'awake'}",
-            f"当前位置（自然口语）：{natural_room}",
-            f"当前手头安排：{activity_line}",
         ]
+        if user_name:
+            lines.append(f"对方称呼：{user_name}")
+        lines.extend(
+            [
+                f"角色简介：{short_bio or '（无）'}",
+                f"人设摘要：{persona_summary or '（无）'}",
+            ]
+        )
+        if core_card_brief:
+            lines.append(f"角色核心记忆卡：{core_card_brief}")
+        lines.extend(
+            [
+                f"当前作息状态：{sleep_state or 'awake'}",
+                f"当前位置（自然口语）：{natural_room}",
+                f"当前手头安排：{activity_line}",
+            ]
+        )
+        if outfit_summary:
+            lines.append(f"当前穿搭：{outfit_summary}")
+        if mood_whisper:
+            lines.append(f"当前心境与余韵：{mood_whisper}")
         if weather_text:
             lines.append(f"今日天气：{weather_text}")
         lines.append(f"主动意图：{intent}")
@@ -814,16 +1515,242 @@ class BackgroundLifeScheduler:
 
         enabled_char_ids: set[str] = set(char_map.keys())
         weather_text = await self._load_today_weather(effective_today)
+        user_room_id = await self._load_user_room_id()
+        now_utc = effective_dt.astimezone(timezone.utc)
+
+        char_state_by_id: dict[str, dict[str, Any]] = {}
+        if enabled_char_ids:
+            placeholders = ",".join("?" for _ in enabled_char_ids)
+            state_rows = await self.db.fetchall(
+                f"""
+                SELECT character_id, room_id, conditions_json, sleep_state
+                FROM character_states
+                WHERE character_id IN ({placeholders})
+                """,
+                tuple(enabled_char_ids),
+            )
+            for srow in state_rows:
+                char_state_by_id[str(srow["character_id"])] = {
+                    "room_id": str(srow["room_id"] or "").strip(),
+                    "conditions_json": srow["conditions_json"],
+                    "sleep_state": str(srow["sleep_state"] or "awake").strip().lower(),
+                }
+
+        def _resolve_char_room(cid: str, fallback_room_id: str = "") -> str:
+            st = char_state_by_id.get(cid)
+            if st and st.get("room_id"):
+                return str(st["room_id"])
+            if fallback_room_id:
+                return fallback_room_id
+            sinfo = slot_by_char.get(cid) or {}
+            return str(sinfo.get("room_id") or "").strip()
+
+        def _is_same_room(cid: str, candidate_room_id: str = "") -> tuple[bool, str]:
+            if not user_room_id:
+                return False, candidate_room_id or _resolve_char_room(cid)
+            live_room = _resolve_char_room(cid, candidate_room_id)
+            if live_room and live_room == user_room_id:
+                return True, live_room
+            if candidate_room_id and candidate_room_id == user_room_id:
+                return True, candidate_room_id
+            return False, live_room or candidate_room_id
 
         candidates: list[dict[str, Any]] = []
         queued_chars: set[str] = set()
 
-        # Priority 1: Fresh offline dual-character backstage theater moment
+        # Priority 1 (D4): Anniversary / major festival wakeup blessing (once per char per local_date)
+        anniversary_events = await self._load_today_anniversary_events(effective_dt)
+        if anniversary_events:
+            event_desc_parts: list[str] = []
+            for ev in anniversary_events[:3]:
+                ev_title = ev["title"]
+                ev_note = ev.get("note", "")
+                if ev_note:
+                    event_desc_parts.append(f"{ev_title}（备注：{ev_note}）")
+                else:
+                    event_desc_parts.append(ev_title)
+            event_desc = "、".join(event_desc_parts)
+            for char in characters:
+                cid = str(char["id"])
+                if cid in queued_chars:
+                    continue
+                if cid in sleep_block_by_char:
+                    b_state, b_detail = sleep_block_by_char[cid]
+                    logger.info(
+                        "Skipping anniversary proactive candidate (sleep gate=%s): char=%s detail=%s",
+                        b_state,
+                        cid,
+                        b_detail,
+                    )
+                    continue
+                same_room, cur_room_id = _is_same_room(cid)
+                if same_room:
+                    logger.info(
+                        "Skipping anniversary proactive candidate (same_room_as_user): char=%s room=%s",
+                        cid,
+                        cur_room_id,
+                    )
+                    continue
+                anniv_dedupe = build_dedupe_key(
+                    "anniversary",
+                    cid,
+                    local_date=effective_today,
+                    tag="daily",
+                )
+                if await self._has_active_proactive_dedupe(cid, anniv_dedupe, now_utc):
+                    logger.info(
+                        "Skipping anniversary proactive candidate (already_sent_today): char=%s date=%s dedupe=%s",
+                        cid,
+                        effective_today,
+                        anniv_dedupe,
+                    )
+                    continue
+                if callable(precheck_fn):
+                    anniv_pre = await self._maybe_await(
+                        precheck_fn(
+                            character_id=cid,
+                            intent="anniversary",
+                            dedupe_key=anniv_dedupe,
+                            respect_interval_pacing=True,
+                            now=eval_now,
+                        )
+                    )
+                    if anniv_pre is not None and getattr(anniv_pre, "gate", "") == "judged_drop_cooldown":
+                        logger.info(
+                            "Skipping anniversary proactive candidate (judged_drop_cooldown): char=%s dedupe=%s",
+                            cid,
+                            anniv_dedupe,
+                        )
+                        continue
+                slot_info = slot_by_char.get(cid) or {}
+                natural_room = _naturalize_room_name(
+                    cur_room_id,
+                    valid_rooms.get(cur_room_id),
+                    char_id=cid,
+                    char_bedroom_id=bedroom_by_char.get(cid),
+                    bedroom_owner_by_room_id=bedroom_owner_by_room_id,
+                    home_place_id=active_home_place_id,
+                    user_bedroom_room_id=active_user_bedroom_id,
+                )
+                candidates.append(
+                    {
+                        "character_id": cid,
+                        "intent": "anniversary",
+                        "dedupe_key": anniv_dedupe,
+                        "event_source": "anniversary",
+                        "has_execution_receipt": False,
+                        "natural_room": natural_room,
+                        "activity_text": str(slot_info.get("activity") or ""),
+                        "detail_note": str(slot_info.get("detail_note") or ""),
+                        "sleep_state": "awake",
+                        "context_summary": (
+                            f"今天是特别的日子：{event_desc}。"
+                            f"你已经醒来，此刻在{natural_room}，想发一条契合人设口吻、自然温暖的祝福或轻柔惦记"
+                            "（若有备注背景请自然化用、不要生硬照搬原文）。"
+                        ),
+                        "respect_interval_pacing": True,
+                    }
+                )
+                queued_chars.add(cid)
+
+        # Priority 2 (D4): Quiet care follow-up after user self-deprecation (90..150 min silent window)
+        for char in characters:
+            cid = str(char["id"])
+            if cid in queued_chars:
+                continue
+            if cid in sleep_block_by_char:
+                b_state, b_detail = sleep_block_by_char[cid]
+                logger.info(
+                    "Skipping care_followup proactive candidate (sleep gate=%s): char=%s detail=%s",
+                    b_state,
+                    cid,
+                    b_detail,
+                )
+                continue
+            same_room, cur_room_id = _is_same_room(cid)
+            if same_room:
+                logger.info(
+                    "Skipping care_followup proactive candidate (same_room_as_user): char=%s room=%s",
+                    cid,
+                    cur_room_id,
+                )
+                continue
+            char_st = char_state_by_id.get(cid) or {}
+            care_sig = await self._find_care_followup_signal(
+                cid,
+                char_st.get("conditions_json"),
+                now_utc,
+            )
+            if care_sig is None:
+                continue
+            care_dedupe = build_dedupe_key(
+                "care_followup",
+                cid,
+                local_date=effective_today,
+                anchor=care_sig.get("created_at", ""),
+            )
+            if await self._has_active_proactive_dedupe(cid, care_dedupe, now_utc):
+                logger.info(
+                    "Skipping care_followup proactive candidate (already_sent): char=%s dedupe=%s",
+                    cid,
+                    care_dedupe,
+                )
+                continue
+            if callable(precheck_fn):
+                care_pre = await self._maybe_await(
+                    precheck_fn(
+                        character_id=cid,
+                        intent="care_followup",
+                        dedupe_key=care_dedupe,
+                        respect_interval_pacing=True,
+                        now=eval_now,
+                    )
+                )
+                if care_pre is not None and getattr(care_pre, "gate", "") == "judged_drop_cooldown":
+                    logger.info(
+                        "Skipping care_followup proactive candidate (judged_drop_cooldown): char=%s dedupe=%s",
+                        cid,
+                        care_dedupe,
+                    )
+                    continue
+            slot_info = slot_by_char.get(cid) or {}
+            natural_room = _naturalize_room_name(
+                cur_room_id,
+                valid_rooms.get(cur_room_id),
+                char_id=cid,
+                char_bedroom_id=bedroom_by_char.get(cid),
+                bedroom_owner_by_room_id=bedroom_owner_by_room_id,
+                home_place_id=active_home_place_id,
+                user_bedroom_room_id=active_user_bedroom_id,
+            )
+            elapsed_min_int = int(round(float(care_sig.get("elapsed_minutes", 90.0))))
+            candidates.append(
+                {
+                    "character_id": cid,
+                    "intent": "care_followup",
+                    "dedupe_key": care_dedupe,
+                    "event_source": "care_followup",
+                    "has_execution_receipt": False,
+                    "natural_room": natural_room,
+                    "activity_text": str(slot_info.get("activity") or ""),
+                    "detail_note": str(slot_info.get("detail_note") or ""),
+                    "sleep_state": "awake",
+                    "context_summary": (
+                        f"早些时候察觉对方有些低落，已经安静过去约 {elapsed_min_int} 分钟没有动静了。"
+                        f"此刻你在{natural_room}，心里一直悄悄记挂着，想发一条轻柔、不施压、契合人设的简短问候。"
+                    ),
+                    "respect_interval_pacing": True,
+                }
+            )
+            queued_chars.add(cid)
+
+        # Priority 3: Fresh offline dual-character backstage theater moment
         if isinstance(backstage_result, dict) and backstage_result.get("triggered"):
+            bs_room_id = str(backstage_result.get("room_id") or "")
             participants: list[str] = []
             for raw_cid in backstage_result.get("character_ids") or []:
                 cid = str(raw_cid)
-                if cid not in enabled_char_ids:
+                if cid not in enabled_char_ids or cid in queued_chars:
                     continue
                 if cid in sleep_block_by_char:
                     b_state, b_detail = sleep_block_by_char[cid]
@@ -834,10 +1761,18 @@ class BackgroundLifeScheduler:
                         b_detail,
                     )
                     continue
+                same_room, cur_room_id = _is_same_room(cid, bs_room_id)
+                if same_room:
+                    logger.info(
+                        "Skipping backstage proactive candidate (same_room_as_user): char=%s room=%s",
+                        cid,
+                        cur_room_id,
+                    )
+                    continue
                 participants.append(cid)
             if participants:
                 cid = participants[0]
-                room_id = str(backstage_result.get("room_id") or "")
+                room_id = bs_room_id
                 natural_room = _naturalize_room_name(
                     room_id,
                     valid_rooms.get(room_id),
@@ -881,7 +1816,7 @@ class BackgroundLifeScheduler:
                 )
                 queued_chars.add(cid)
 
-        # Priority 2: Schedule room switch (strictly planned phrasing; never fake completed action)
+        # Priority 4: Schedule room switch (strictly planned phrasing; never fake completed action)
         for moved in moved_events:
             cid = str(moved.get("character_id") or "")
             if not cid or cid in queued_chars or cid not in enabled_char_ids:
@@ -896,6 +1831,14 @@ class BackgroundLifeScheduler:
                 )
                 continue
             to_room_id = str(moved.get("to_room_id") or "")
+            same_room, cur_room_id = _is_same_room(cid, to_room_id)
+            if same_room:
+                logger.info(
+                    "Skipping schedule proactive candidate (same_room_as_user): char=%s room=%s",
+                    cid,
+                    cur_room_id,
+                )
+                continue
             room_meta = valid_rooms.get(to_room_id) or {
                 "place_id": moved.get("to_place_id"),
                 "place_name": moved.get("to_place_name"),
@@ -912,6 +1855,13 @@ class BackgroundLifeScheduler:
             )
             slot_info = slot_by_char.get(cid) or {}
             activity = str(moved.get("activity_text") or "").strip()
+            arrival_date = str(moved.get("_arrival_date") or effective_today)
+            arrival_hour = (
+                int(moved["_arrival_hour"])
+                if moved.get("_arrival_hour") is not None
+                else effective_hour
+            )
+            detail_note = str(moved.get("_detail_note") or slot_info.get("detail_note") or "")
             candidates.append(
                 {
                     "character_id": cid,
@@ -919,14 +1869,14 @@ class BackgroundLifeScheduler:
                     "dedupe_key": build_dedupe_key(
                         "daily_slot",
                         cid,
-                        local_date=effective_today,
-                        hour=effective_hour,
+                        local_date=arrival_date,
+                        hour=arrival_hour,
                     ),
                     "event_source": "schedule",
                     "has_execution_receipt": False,
                     "natural_room": natural_room,
                     "activity_text": activity,
-                    "detail_note": str(slot_info.get("detail_note") or ""),
+                    "detail_note": detail_note,
                     "sleep_state": "awake",
                     "context_summary": f"刚来到{natural_room}，计划{activity or '待一会儿'}",
                     "respect_interval_pacing": True,
@@ -934,14 +1884,13 @@ class BackgroundLifeScheduler:
             )
             queued_chars.add(cid)
 
-        # Priority 3: Long-idle care (only when character has prior interaction and idle >= threshold)
+        # Priority 5: Long-idle care (only when character has prior interaction and idle >= threshold)
         try:
             raw_idle_hours = await self.db.get_config("proactive_idle_care_hours", 4)
             idle_hours = max(1.0, float(raw_idle_hours if raw_idle_hours is not None else 4))
         except (TypeError, ValueError):
             idle_hours = 4.0
 
-        now_utc = effective_dt.astimezone(timezone.utc)
         for char in characters:
             cid = str(char["id"])
             if cid in queued_chars:
@@ -955,8 +1904,27 @@ class BackgroundLifeScheduler:
                     b_detail,
                 )
                 continue
+            same_room, cur_room_id = _is_same_room(cid)
+            if same_room:
+                logger.info(
+                    "Skipping idle_care proactive candidate (same_room_as_user): char=%s room=%s",
+                    cid,
+                    cur_room_id,
+                )
+                continue
+            unread_group_floor = await get_unread_sleep_group_floor_seq(self.db, cid)
+            idle_where_extra = ""
+            idle_params: list[Any] = [cid]
+            if unread_group_floor is not None:
+                idle_where_extra = "\n                  AND NOT (room_key = 'phone:group' AND seq > ?)"
+                idle_params.append(unread_group_floor)
+                logger.info(
+                    "Excluding unread sleeping phone:group messages (seq > %d) from idle_care timing: char=%s",
+                    unread_group_floor,
+                    cid,
+                )
             row = await self.db.fetchone(
-                """
+                f"""
                 SELECT MAX(created_at) AS latest_at
                 FROM timeline_messages
                 WHERE recalled_at IS NULL
@@ -964,15 +1932,14 @@ class BackgroundLifeScheduler:
                   AND is_proactive = 0
                   AND EXISTS (
                     SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
-                  )
+                  ){idle_where_extra}
                 """,
-                (cid,),
+                tuple(idle_params),
             )
             last_dt = self._parse_iso_utc(row["latest_at"]) if row is not None else None
             if last_dt is not None and (now_utc - last_dt) >= timedelta(hours=idle_hours):
                 elapsed_hours = int((now_utc - last_dt).total_seconds() // 3600)
                 slot_info = slot_by_char.get(cid) or {}
-                cur_room_id = str(slot_info.get("room_id") or "")
                 natural_room = _naturalize_room_name(
                     cur_room_id,
                     valid_rooms.get(cur_room_id),
@@ -997,7 +1964,7 @@ class BackgroundLifeScheduler:
                         "activity_text": str(slot_info.get("activity") or ""),
                         "detail_note": str(slot_info.get("detail_note") or ""),
                         "sleep_state": "awake",
-                        "context_summary": f"在{natural_room}想起已经 {elapsed_hours} 小时没收到用户消息，想自然问候一下",
+                        "context_summary": f"在{natural_room}想起已经 {elapsed_hours} 小时没收到对方消息，想自然问候一下",
                         "respect_interval_pacing": True,
                     }
                 )
@@ -2124,6 +3091,25 @@ class BackgroundLifeScheduler:
             )
             return []
         cid = str(moved_event.get("character_id") or "")
+        arrived_room_id = str(moved_event.get("to_room_id") or "").strip()
+        user_room_id = await self._load_user_room_id()
+        if user_room_id:
+            char_st = await self.db.fetchone(
+                "SELECT room_id FROM character_states WHERE character_id = ?",
+                (cid,),
+            )
+            live_room_id = (
+                str(char_st["room_id"] or "").strip()
+                if char_st is not None and char_st["room_id"]
+                else arrived_room_id
+            )
+            if live_room_id == user_room_id or arrived_room_id == user_room_id:
+                logger.info(
+                    "Skipping arrival proactive hook (same_room_as_user): char=%s room=%s",
+                    cid,
+                    live_room_id or arrived_room_id,
+                )
+                return []
         effective_dt = _resolve_local_dt(local_dt.tzinfo, None) if use_wall_clock else local_dt
         blocked_sleep, sleep_detail = await self._check_proactive_sleep_block(
             cid,
@@ -2203,6 +3189,25 @@ class BackgroundLifeScheduler:
         old_room_id = str(state_row["room_id"] or "").strip() or None
         check_room_id = (target_room_id or "").strip() or old_room_id
         protect_seconds = float(resolved_minutes * 60)
+
+        # 0. Active TV watch-together guard: keep awake/drowsy resident awake while watching live TV with user
+        if self.tv_service is not None and old_room_id:
+            user_room_id = await self._read_user_room_id_in_conn(conn)
+            if user_room_id and user_room_id == old_room_id:
+                tv_playing, tv_title = await self._is_room_tv_playing(
+                    old_room_id,
+                    now_utc=reference_utc,
+                )
+                if tv_playing:
+                    tv_reason = f"tv_watching({tv_title})" if tv_title else "tv_watching"
+                    logger.info(
+                        "Holding character awake during active TV playback: "
+                        "char=%s room=%s tv_title=%r",
+                        char_id,
+                        old_room_id,
+                        tv_title or None,
+                    )
+                    return True, "drowsy", tv_reason
 
         recent_msgs: list[tuple[Any, datetime]] = []
         if check_room_id:
@@ -2329,19 +3334,7 @@ class BackgroundLifeScheduler:
             )
             return False, "locked_or_manual_slot"
 
-        user_room_row = await _conn_fetchone(
-            conn,
-            "SELECT value_json FROM system_config WHERE key = ?",
-            ("user_room_id",),
-        )
-        user_room_id = ""
-        if user_room_row is not None and user_room_row["value_json"]:
-            try:
-                parsed_ur = json.loads(user_room_row["value_json"])
-                if isinstance(parsed_ur, str):
-                    user_room_id = parsed_ur.strip()
-            except Exception:  # noqa: BLE001
-                user_room_id = str(user_room_row["value_json"]).strip().strip('"')
+        user_room_id = await self._read_user_room_id_in_conn(conn)
         if not user_room_id or user_room_id != clean_old:
             logger.info(
                 "Allowing room departure for char=%s from room=%s to=%s: "
@@ -2352,6 +3345,23 @@ class BackgroundLifeScheduler:
                 user_room_id or None,
             )
             return False, "user_left_room"
+
+        if self.tv_service is not None:
+            tv_playing, tv_title = await self._is_room_tv_playing(
+                clean_old,
+                now_utc=reference_utc,
+            )
+            if tv_playing:
+                tv_reason = f"tv_watching({tv_title})" if tv_title else "tv_watching"
+                logger.info(
+                    "Holding character in room during active TV playback: "
+                    "char=%s room=%s planned_to=%s tv_title=%r",
+                    char_id,
+                    clean_old,
+                    clean_target,
+                    tv_title or None,
+                )
+                return True, tv_reason
 
         protect_seconds = float(resolved_minutes * 60)
         room_key = f"room:{clean_old}"
@@ -2579,11 +3589,18 @@ class BackgroundLifeScheduler:
                             old_room_name = str(
                                 valid_rooms.get(old_room_id, {}).get("room_name") or ""
                             ).strip()
-                            hold_activity = (
-                                f"继续留在{old_room_name}陪你聊天"
-                                if old_room_name
-                                else "继续留在这里陪你聊天"
-                            )
+                            if hold_reason.startswith("tv_watching"):
+                                hold_activity = (
+                                    f"继续留在{old_room_name}陪你一起看电视"
+                                    if old_room_name
+                                    else "继续留在这里陪你一起看电视"
+                                )
+                            else:
+                                hold_activity = (
+                                    f"继续留在{old_room_name}陪你聊天"
+                                    if old_room_name
+                                    else "继续留在这里陪你聊天"
+                                )
                             upsert_res = await self.schedule_service.upsert_hour_segment(
                                 conn,
                                 char_id,
@@ -2924,12 +3941,14 @@ class BackgroundLifeScheduler:
 
     async def run_minute_sync_tick(self, now: datetime | None = None) -> dict[str, Any]:
         """Run lightweight 60s minute-boundary schedule progression & live state sync (0 LLM calls)."""
+        explicit_now = now is not None
         tz = await self.schedule_service._get_timezone()
         local_dt = _resolve_local_dt(tz, now)
         today_str = local_dt.strftime("%Y-%m-%d")
         current_hour = local_dt.hour
         current_minute = local_dt.minute
         now_iso = utc_now_iso()
+        ref_utc = local_dt.astimezone(timezone.utc)
 
         characters = await self.db.fetchall(
             """
@@ -2941,6 +3960,28 @@ class BackgroundLifeScheduler:
         )
         valid_rooms = await self.schedule_service._load_valid_rooms()
 
+        minute_on_arrived_factory: Callable[[Any, dict[str, Any], dict[str, Any]], Any] | None = None
+        if self.proactive_engine is not None and self._is_walk_enabled():
+            def _make_minute_sync_arrival_cb(
+                _char_row: Any,
+                _sync_diff: dict[str, Any],
+                slot_entry: dict[str, Any],
+            ) -> Callable[[dict[str, Any]], Any]:
+                def _on_minute_walk_arrived(moved_evt: dict[str, Any]) -> None:
+                    arr_local_dt = _resolve_local_dt(tz, None) if not explicit_now else local_dt
+                    self._buffer_schedule_arrival(
+                        moved_event=moved_evt,
+                        slot_entry=slot_entry,
+                        local_date=arr_local_dt.strftime("%Y-%m-%d"),
+                        hour=arr_local_dt.hour,
+                        recorded_at_utc=arr_local_dt.astimezone(timezone.utc),
+                        source="minute_sync_walk",
+                    )
+
+                return _on_minute_walk_arrived
+
+            minute_on_arrived_factory = _make_minute_sync_arrival_cb
+
         sync_res = await self._sync_active_slots_for_minute(
             characters=characters,
             valid_rooms=valid_rooms,
@@ -2951,8 +3992,29 @@ class BackgroundLifeScheduler:
             move_reason="minute_sync",
             broadcast_wakeup=True,
             warn_on_missing=False,
-            reference_utc=local_dt.astimezone(timezone.utc),
+            on_arrived_factory=minute_on_arrived_factory,
+            reference_utc=ref_utc,
         )
+
+        # Preserve genuine minute_sync room switches in bounded buffer so heavy run_tick proactive hooks
+        # are never starved when minute_sync advances character_states ahead of the 30-min heavy tick.
+        if self.proactive_engine is not None and sync_res["moved_characters"]:
+            slot_by_char = {
+                str(slot["character_id"]): slot
+                for slot in sync_res["advanced_slots"]
+                if isinstance(slot, dict) and slot.get("character_id")
+            }
+            for moved_evt in sync_res["moved_characters"]:
+                cid = str(moved_evt.get("character_id") or "")
+                self._buffer_schedule_arrival(
+                    moved_event=moved_evt,
+                    slot_entry=slot_by_char.get(cid),
+                    local_date=today_str,
+                    hour=current_hour,
+                    recorded_at_utc=ref_utc,
+                    source="minute_sync",
+                )
+
         return {
             "local_date": sync_res["local_date"],
             "current_hour": sync_res["current_hour"],
@@ -3072,10 +4134,27 @@ class BackgroundLifeScheduler:
         proactive_results: list[dict[str, Any]] = []
         if self.proactive_engine is not None:
             try:
+                effective_dt_for_drain = _resolve_local_dt(local_dt.tzinfo, None) if not explicit_now else local_dt
+                buffered_moved_events = await self._drain_pending_schedule_arrivals(
+                    today_str=effective_dt_for_drain.strftime("%Y-%m-%d"),
+                    now_utc=effective_dt_for_drain.astimezone(timezone.utc),
+                    fresh_moved_char_ids={
+                        str(m.get("character_id") or "")
+                        for m in moved_events
+                        if isinstance(m, dict) and m.get("character_id")
+                    },
+                    active_walking_char_ids={
+                        str(w.get("character_id") or "")
+                        for w in sync_res["walking_characters"]
+                        if isinstance(w, dict) and w.get("character_id")
+                    },
+                    enabled_char_ids={str(c["id"]) for c in characters},
+                )
+                effective_moved_events = list(moved_events) + buffered_moved_events
                 proactive_results = await self._run_proactive_hooks(
                     characters=characters,
                     advanced_slots=advanced_slots,
-                    moved_events=moved_events,
+                    moved_events=effective_moved_events,
                     backstage_result=backstage_result,
                     valid_rooms=valid_rooms,
                     local_dt=local_dt,
@@ -3222,6 +4301,7 @@ class BackgroundLifeScheduler:
                 pass
         self._wakeup_tasks.clear()
         self._wakeup_inflight.clear()
+        self._pending_schedule_arrivals.clear()
         self._task = None
         self._minute_sync_task = None
         logger.info("BackgroundLifeScheduler stopped")

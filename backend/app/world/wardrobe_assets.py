@@ -433,6 +433,30 @@ def format_outfit_one_line(
     text = "；".join(parts)
     if not text:
         return ""
+
+    item_source = str(outfit.get("item_source") or "").strip().lower()
+    outfit_source = str(outfit.get("source") or "").strip().lower()
+    is_gift = item_source == "gift" or (not item_source and outfit_source == "chat_gift")
+    wear_count: int | None = None
+    raw_wc = outfit.get("wear_count")
+    if raw_wc is not None and not isinstance(raw_wc, bool):
+        try:
+            wear_count = int(raw_wc)
+        except (TypeError, ValueError):
+            wear_count = None
+
+    gift_note = ""
+    if is_gift and "（你送的" not in text:
+        gift_note = "（你送的 · 首次上身）" if wear_count == 1 else "（你送的）"
+
+    if gift_note:
+        if len(text) + len(gift_note) <= max_chars:
+            return f"{text}{gift_note}"
+        if max_chars > len(gift_note) + 2:
+            body_budget = max_chars - len(gift_note)
+            body = text[: body_budget - 1].rstrip("，、；：,. ") + "…"
+            return f"{body}{gift_note}"
+
     if len(text) <= max_chars:
         return text
     if max_chars == 1:

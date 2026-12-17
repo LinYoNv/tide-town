@@ -688,9 +688,24 @@ def _build_current_outfit_dict(
     source: str,
     locked_by_user: bool,
     updated_at: str,
+    item_source: str | None = None,
+    wear_count: int | None = None,
 ) -> dict[str, Any]:
     clean_aid, clean_etag = _clean_optional_asset(image_asset_id, image_etag)
     clean_style = _normalize_image_style_safe(image_style) if clean_aid else ""
+    clean_item_source = (
+        item_source.strip()
+        if isinstance(item_source, str) and item_source.strip() in WARDROBE_ITEM_SOURCES
+        else None
+    )
+    clean_wear_count: int | None = None
+    if wear_count is not None and not isinstance(wear_count, bool):
+        try:
+            parsed_wc = int(wear_count)
+            if parsed_wc >= 0:
+                clean_wear_count = parsed_wc
+        except (TypeError, ValueError):
+            clean_wear_count = None
     return {
         "local_date": local_date,
         "wardrobe_item_id": wardrobe_item_id or None,
@@ -705,6 +720,8 @@ def _build_current_outfit_dict(
         "image_style": clean_style,
         "image_url": build_wardrobe_asset_url(clean_aid, clean_etag),
         "source": source or "fallback",
+        "item_source": clean_item_source,
+        "wear_count": clean_wear_count,
         "locked_by_user": bool(locked_by_user),
         "updated_at": updated_at,
     }
@@ -732,6 +749,8 @@ def parse_current_outfit_json(raw: Any) -> dict[str, Any] | None:
         image_etag=str(data["image_etag"]) if data.get("image_etag") else None,
         image_style=str(data.get("image_style") or ""),
         source=str(data.get("source") or "fallback"),
+        item_source=data.get("item_source"),
+        wear_count=data.get("wear_count"),
         locked_by_user=bool(data.get("locked_by_user", False)),
         updated_at=str(data.get("updated_at") or ""),
     )
@@ -744,6 +763,14 @@ def _outfit_from_log_row(row: aiosqlite.Row, *, updated_at: str | None = None) -
     joined_cat = row["joined_category"] if "joined_category" in keys else None
     joined_style = row["joined_image_style"] if "joined_image_style" in keys else ""
     joined_aid = row["joined_image_asset_id"] if "joined_image_asset_id" in keys else None
+    joined_item_source = row["joined_item_source"] if "joined_item_source" in keys else None
+    joined_wear_count = row["joined_wear_count"] if "joined_wear_count" in keys else None
+    log_source = str(row["source"] or "fallback")
+    effective_item_source = (
+        str(joined_item_source).strip()
+        if joined_item_source
+        else ("gift" if log_source == "chat_gift" else None)
+    )
     effective_style = (
         str(joined_style or "")
         if asset_id and (not joined_aid or str(joined_aid) == asset_id)
@@ -761,7 +788,9 @@ def _outfit_from_log_row(row: aiosqlite.Row, *, updated_at: str | None = None) -
         image_asset_id=asset_id,
         image_etag=str(joined_etag) if joined_etag else None,
         image_style=effective_style,
-        source=str(row["source"] or "fallback"),
+        source=log_source,
+        item_source=effective_item_source,
+        wear_count=joined_wear_count,
         locked_by_user=bool(row["locked_by_user"]),
         updated_at=updated_at or str(row["created_at"]),
     )
@@ -1168,6 +1197,8 @@ async def update_wardrobe_item(
                 image_etag=new_etag,
                 image_style=new_image_style,
                 source=cur_outfit["source"],
+                item_source=str(existing_row["source"] or "") or None,
+                wear_count=int(existing_row["wear_count"] or 0),
                 locked_by_user=cur_outfit["locked_by_user"],
                 updated_at=now_iso,
             )
@@ -1306,7 +1337,8 @@ async def get_current_outfit(
     log_row = await db.fetchone(
         """
         SELECT l.*, w.image_etag AS joined_image_etag, w.category AS joined_category,
-               w.image_style AS joined_image_style, w.image_asset_id AS joined_image_asset_id
+               w.image_style AS joined_image_style, w.image_asset_id AS joined_image_asset_id,
+               w.source AS joined_item_source, w.wear_count AS joined_wear_count
         FROM character_outfit_logs l
         LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
         WHERE l.character_id = ? AND l.local_date = ?
@@ -1416,6 +1448,7 @@ async def wear_outfit(
         else:
             resolved_desc = str(item_row["description"])
         resolved_category = str(item_row["category"])
+        resolved_item_source: str | None = str(item_row["source"] or "").strip() or None
         resolved_vtags = raw_visual_tags_input if raw_visual_tags_input.strip() else str(item_row["visual_tags"] or "")
         item_row_keys = set(item_row.keys())
         item_row_style = (
@@ -1456,6 +1489,7 @@ async def wear_outfit(
         else:
             raise AppError("ERR_INVALID_INPUT", "穿搭描述与名称不能同时为空", status_code=400)
         resolved_category = category
+        resolved_item_source = "gift" if clean_source == "chat_gift" else None
         resolved_vtags = raw_visual_tags_input
         resolved_aid, resolved_etag = _clean_optional_asset(image_asset_id, image_etag)
         resolved_image_style = _validate_image_style(image_style) if image_style is not None else ""
@@ -1512,6 +1546,7 @@ async def wear_outfit(
             ),
         )
 
+        resolved_wear_count: int | None = 1 if (not clean_item_id and clean_source == "chat_gift") else None
         if clean_item_id:
             await conn.execute(
                 """
@@ -1526,6 +1561,13 @@ async def wear_outfit(
                 """,
                 (target_date, target_date, now_iso, clean_item_id),
             )
+            async with conn.execute(
+                "SELECT wear_count FROM wardrobe_items WHERE id = ?",
+                (clean_item_id,),
+            ) as wc_cur:
+                wc_row = await wc_cur.fetchone()
+            if wc_row is not None and wc_row["wear_count"] is not None:
+                resolved_wear_count = int(wc_row["wear_count"])
 
         current_outfit = _build_current_outfit_dict(
             local_date=target_date,
@@ -1540,6 +1582,8 @@ async def wear_outfit(
             image_etag=resolved_etag,
             image_style=resolved_image_style,
             source=clean_source,
+            item_source=resolved_item_source,
+            wear_count=resolved_wear_count,
             locked_by_user=effective_locked,
             updated_at=now_iso,
         )
@@ -2109,7 +2153,8 @@ async def undo_gift_item(
             async with conn.execute(
                 """
                 SELECT l.*, w.image_etag AS joined_image_etag, w.category AS joined_category,
-                       w.image_style AS joined_image_style, w.image_asset_id AS joined_image_asset_id
+                       w.image_style AS joined_image_style, w.image_asset_id AS joined_image_asset_id,
+                       w.source AS joined_item_source, w.wear_count AS joined_wear_count
                 FROM character_outfit_logs l
                 LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
                 WHERE l.character_id = ?
@@ -2541,15 +2586,17 @@ async def build_planner_wardrobe_brief(
         if item["is_favorite"]:
             meta_parts.append("常用")
         short_desc = _collapse_ws(item["description"], 70)
+        gift_tag = " [你送的礼物]" if item.get("source") == "gift" else ""
         recent_tag = " [近期已穿，优先换别的]" if item["id"] in recent_item_ids else ""
         lines.append(
-            f"- id={item['id']} | {item['name']}（{'，'.join(meta_parts)}）：{short_desc}{recent_tag}"
+            f"- id={item['id']} | {item['name']}（{'，'.join(meta_parts)}）：{short_desc}{gift_tag}{recent_tag}"
         )
 
     if accessory_items:
         lines.append("可选搭配配饰（仅作点缀参考，禁止填入 outfit_item_id，不可单独作为全天主穿搭）：")
         for acc in accessory_items:
             short_acc = _collapse_ws(acc["description"], 50)
-            lines.append(f"- {acc['name']}：{short_acc}")
+            acc_gift_tag = " [你送的礼物]" if acc.get("source") == "gift" else ""
+            lines.append(f"- {acc['name']}：{short_acc}{acc_gift_tag}")
 
     return "\n".join(lines), items

@@ -1,7 +1,7 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
-  Map,
+  Map as MapIcon,
   Smartphone,
   Users,
   Images,
@@ -24,14 +24,17 @@ import {
   Zap,
 } from 'lucide-react';
 import { ConfirmDialog } from './ConfirmDialog';
+import { StorybookAvatar } from './StorybookAvatar';
+import { isCharacterTransitExpired } from '../lib/api';
 import {
   checkForAppUpdate,
   confirmWebBundleReady,
   isAndroidNativeUpdaterAvailable,
   type AppUpdateCheckResult,
 } from '../lib/appUpdater';
+import type { Character, ToastItem } from '../lib/types';
 import { townWs, type WsConnectionStatus } from '../lib/ws';
-import { findRoomMeta, useAppStore } from '../stores/appStore';
+import { findRoomMeta, isSameRoomAsUser, useAppStore } from '../stores/appStore';
 
 interface NavItem {
   to: string;
@@ -39,7 +42,7 @@ interface NavItem {
   shortLabel: string;
   description?: string;
   testId: string;
-  icon: typeof Map;
+  icon: typeof MapIcon;
   badgeKey?: 'phone' | 'journal' | 'update';
   match: (pathname: string) => boolean;
 }
@@ -63,7 +66,7 @@ const DESKTOP_NAV_GROUPS: NavGroup[] = [
         label: '小镇地图',
         shortLabel: '小镇',
         testId: 'nav-town',
-        icon: Map,
+        icon: MapIcon,
         match: (p) => p === '/' || p.startsWith('/town') || p.startsWith('/room'),
       },
       {
@@ -288,78 +291,309 @@ function formatBadgeAriaLabel(badgeKey: NavItem['badgeKey'], count: number): str
   return `${count} 条未读消息`;
 }
 
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** Compact overlapping mini avatars + incoming-walker breathing dot for live room portals. */
+function RoomPortalCompanions({
+  companions,
+  incomingNames,
+  compact = false,
+}: {
+  companions: Character[];
+  incomingNames: string[];
+  compact?: boolean;
+}) {
+  if (companions.length === 0 && incomingNames.length === 0) return null;
+  const shown = companions.slice(0, 3);
+  const overflow = Math.max(0, companions.length - shown.length);
+  const incomingTitle =
+    incomingNames.length > 0 ? `有人正走来：${incomingNames.join('、')}` : '有人正走来';
+
+  return (
+    <span className="inline-flex items-center gap-1.5 shrink-0">
+      {shown.length > 0 && (
+        <span
+          className="tide-mini-avatar-stack inline-flex items-center -space-x-1.5 shrink-0"
+          aria-hidden="true"
+        >
+          {shown.map((ch) => (
+            <span
+              key={ch.id}
+              className="inline-flex rounded-full ring-1 ring-white/90"
+              title={ch.name}
+            >
+              <StorybookAvatar char={ch} size={18} showMoodDot={false} />
+            </span>
+          ))}
+          {overflow > 0 && (
+            <span
+              className={`inline-flex items-center justify-center rounded-full bg-[#EFE8DC] text-[#534A43] font-bold tabular-nums ring-1 ring-white/90 ${
+                compact ? 'h-[18px] min-w-[18px] px-1 text-[9px]' : 'h-[18px] min-w-[18px] px-1 text-[10px]'
+              }`}
+            >
+              +{overflow}
+            </span>
+          )}
+        </span>
+      )}
+      {incomingNames.length > 0 && (
+        <span
+          data-testid="portal-incoming-dot"
+          role="img"
+          aria-label="有人正走来"
+          title={incomingTitle}
+          className="tide-portal-incoming-dot"
+        />
+      )}
+    </span>
+  );
+}
+
 /** Isolated toast container so toast pushes/dismissals never re-render sidebar or nav. */
 function ToastStack() {
   const navigate = useNavigate();
   const toasts = useAppStore((s) => s.toasts);
+  const pauseToast = useAppStore((s) => s.pauseToast);
+  const resumeToast = useAppStore((s) => s.resumeToast);
   const dismissToast = useAppStore((s) => s.dismissToast);
+
+  const hoveredIdsRef = useRef<Set<string>>(new Set());
+  const focusedIdsRef = useRef<Set<string>>(new Set());
+  const closeBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const prevToastsRef = useRef<ToastItem[]>(toasts);
+  const lastAnnouncedIdRef = useRef<string | null>(null);
+  const exitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  const [exitingToasts, setExitingToasts] = useState<ToastItem[]>([]);
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
+
+  // Announce newly pushed toast via pre-mounted ARIA live region (visible text only + action hint)
+  useEffect(() => {
+    const newest = toasts[toasts.length - 1];
+    if (!newest) {
+      return;
+    }
+    if (lastAnnouncedIdRef.current !== newest.id) {
+      lastAnnouncedIdRef.current = newest.id;
+      const prefix = newest.code ? `[${newest.code}] ` : '';
+      const suffix = newest.actionLabel && newest.actionTo ? '，含可操作按钮' : '';
+      setLiveAnnouncement(`${prefix}${newest.message}${suffix}`);
+    }
+  }, [toasts]);
+
+  // Capture removed toasts for soft compositor fade-out (skipped when reduced motion is preferred)
+  useEffect(() => {
+    const currentIds = new Set(toasts.map((t) => t.id));
+    for (const id of Array.from(hoveredIdsRef.current)) {
+      if (!currentIds.has(id)) hoveredIdsRef.current.delete(id);
+    }
+    for (const id of Array.from(focusedIdsRef.current)) {
+      if (!currentIds.has(id)) focusedIdsRef.current.delete(id);
+    }
+
+    const removed = prevToastsRef.current.filter((t) => !currentIds.has(t.id));
+    prevToastsRef.current = toasts;
+
+    if (removed.length === 0 || prefersReducedMotion()) {
+      return;
+    }
+
+    setExitingToasts((prev) => {
+      const existingIds = new Set(prev.map((item) => item.id));
+      const additions = removed.filter((item) => !existingIds.has(item.id));
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
+
+    for (const item of removed) {
+      const oldTimer = exitTimersRef.current.get(item.id);
+      if (oldTimer) clearTimeout(oldTimer);
+      const timer = setTimeout(() => {
+        exitTimersRef.current.delete(item.id);
+        setExitingToasts((prev) => prev.filter((x) => x.id !== item.id));
+      }, 190);
+      exitTimersRef.current.set(item.id, timer);
+    }
+  }, [toasts]);
+
+  useEffect(() => {
+    const timers = exitTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const handleManualDismiss = (id: string) => {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const currentBtn = closeBtnRefs.current.get(id);
+    const currentIdx = toasts.findIndex((t) => t.id === id);
+    const shouldMoveFocus =
+      Boolean(activeEl) &&
+      (activeEl === currentBtn ||
+        (currentBtn?.closest('[data-toast-id]')?.contains(activeEl) ?? false));
+
+    const nextTargetToast =
+      shouldMoveFocus && currentIdx >= 0
+        ? (toasts[currentIdx + 1] ?? toasts[currentIdx - 1] ?? null)
+        : null;
+
+    hoveredIdsRef.current.delete(id);
+    focusedIdsRef.current.delete(id);
+    dismissToast(id);
+
+    if (nextTargetToast) {
+      requestAnimationFrame(() => {
+        closeBtnRefs.current.get(nextTargetToast.id)?.focus();
+      });
+    }
+  };
+
+  const renderToastCard = (t: ToastItem, isExiting: boolean) => {
+    const isError = t.type === 'error';
+    const isSuccess = t.type === 'success';
+    return (
+      <div
+        key={isExiting ? `exit-${t.id}` : t.id}
+        data-toast-id={isExiting ? undefined : t.id}
+        data-testid={
+          isExiting ? undefined : isError ? 'toast-error' : isSuccess ? 'toast-success' : 'toast-info'
+        }
+        aria-hidden={isExiting ? true : undefined}
+        onPointerEnter={
+          isExiting
+            ? undefined
+            : () => {
+                hoveredIdsRef.current.add(t.id);
+                pauseToast(t.id);
+              }
+        }
+        onPointerLeave={
+          isExiting
+            ? undefined
+            : () => {
+                hoveredIdsRef.current.delete(t.id);
+                if (!focusedIdsRef.current.has(t.id)) {
+                  resumeToast(t.id);
+                }
+              }
+        }
+        onFocus={
+          isExiting
+            ? undefined
+            : () => {
+                focusedIdsRef.current.add(t.id);
+                pauseToast(t.id);
+              }
+        }
+        onBlur={
+          isExiting
+            ? undefined
+            : (e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  focusedIdsRef.current.delete(t.id);
+                  if (!hoveredIdsRef.current.has(t.id)) {
+                    resumeToast(t.id);
+                  }
+                }
+              }
+        }
+        className={`tide-toast-item ${isExiting ? 'is-exiting pointer-events-none' : 'pointer-events-auto'} flex items-start gap-2.5 px-4 py-3 rounded-2xl border shadow-[0_6px_24px_rgba(44,37,32,0.1)] text-xs leading-relaxed ${
+          isError
+            ? 'bg-[#FDF0EF] border-[#F3C4C1] text-[#9E2F2A]'
+            : isSuccess
+              ? 'bg-[#ECF4EE] border-[#C9E0CF] text-[#355A44]'
+              : 'bg-white border-[#E8E0D5] text-[#2C2520]'
+        }`}
+      >
+        {isError ? (
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+        ) : isSuccess ? (
+          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+        ) : (
+          <Info className="w-4 h-4 shrink-0 mt-0.5 text-[#C86D4E]" aria-hidden="true" />
+        )}
+        <div className="flex-1 min-w-0 break-words">
+          <div>
+            {t.code && <span className="font-mono font-semibold mr-1.5">[{t.code}]</span>}
+            <span>{t.message}</span>
+          </div>
+          {t.actionLabel && t.actionTo && (
+            <button
+              type="button"
+              tabIndex={isExiting ? -1 : undefined}
+              data-testid={isExiting ? undefined : 'toast-action-btn'}
+              onClick={
+                isExiting
+                  ? undefined
+                  : () => {
+                      hoveredIdsRef.current.delete(t.id);
+                      focusedIdsRef.current.delete(t.id);
+                      dismissToast(t.id);
+                      navigate(t.actionTo!);
+                    }
+              }
+              className={`mt-1.5 inline-flex items-center gap-0.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${FOCUS_RING} ${
+                isError
+                  ? 'bg-[#A63530] text-white hover:bg-[#8E2A26]'
+                  : isSuccess
+                    ? 'bg-[#355A44] text-white hover:bg-[#294735]'
+                    : 'bg-[#FCEEE8] text-[#B35B3D] hover:bg-[#F5DDD2]'
+              }`}
+            >
+              <span>{t.actionLabel}</span>
+              <ChevronRight className="w-3 h-3" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+        <button
+          ref={
+            isExiting
+              ? undefined
+              : (el) => {
+                  if (el) {
+                    closeBtnRefs.current.set(t.id, el);
+                  } else {
+                    closeBtnRefs.current.delete(t.id);
+                  }
+                }
+          }
+          type="button"
+          tabIndex={isExiting ? -1 : undefined}
+          onClick={isExiting ? undefined : () => handleManualDismiss(t.id)}
+          aria-label="关闭提示"
+          className={`min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md opacity-60 hover:opacity-100 shrink-0 cursor-pointer ${FOCUS_RING}`}
+        >
+          <X className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div
-      aria-live="polite"
+      role="region"
+      aria-label="通知提醒"
       className="fixed top-3 right-3 left-3 sm:left-auto sm:w-96 z-50 flex flex-col gap-2 pointer-events-none"
       style={{ paddingTop: 'var(--sat)' }}
     >
-      {toasts.map((t) => {
-        const isError = t.type === 'error';
-        const isSuccess = t.type === 'success';
-        return (
-          <div
-            key={t.id}
-            data-testid={isError ? 'toast-error' : isSuccess ? 'toast-success' : 'toast-info'}
-            role={isError ? 'alert' : 'status'}
-            className={`pointer-events-auto flex items-start gap-2.5 px-4 py-3 rounded-2xl border shadow-[0_6px_24px_rgba(44,37,32,0.1)] text-xs leading-relaxed ${
-              isError
-                ? 'bg-[#FDF0EF] border-[#F3C4C1] text-[#9E2F2A]'
-                : isSuccess
-                  ? 'bg-[#ECF4EE] border-[#C9E0CF] text-[#355A44]'
-                  : 'bg-white border-[#E8E0D5] text-[#2C2520]'
-            }`}
-          >
-            {isError ? (
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-            ) : isSuccess ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-            ) : (
-              <Info className="w-4 h-4 shrink-0 mt-0.5 text-[#C86D4E]" aria-hidden="true" />
-            )}
-            <div className="flex-1 min-w-0 break-words">
-              <div>
-                {t.code && <span className="font-mono font-semibold mr-1.5">[{t.code}]</span>}
-                <span>{t.message}</span>
-              </div>
-              {t.actionLabel && t.actionTo && (
-                <button
-                  type="button"
-                  data-testid="toast-action-btn"
-                  onClick={() => {
-                    dismissToast(t.id);
-                    navigate(t.actionTo!);
-                  }}
-                  className={`mt-1.5 inline-flex items-center gap-0.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${FOCUS_RING} ${
-                    isError
-                      ? 'bg-[#A63530] text-white hover:bg-[#8E2A26]'
-                      : isSuccess
-                        ? 'bg-[#355A44] text-white hover:bg-[#294735]'
-                        : 'bg-[#FCEEE8] text-[#B35B3D] hover:bg-[#F5DDD2]'
-                  }`}
-                >
-                  <span>{t.actionLabel}</span>
-                  <ChevronRight className="w-3 h-3" aria-hidden="true" />
-                </button>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => dismissToast(t.id)}
-              aria-label="关闭提示"
-              className={`min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-md opacity-60 hover:opacity-100 shrink-0 cursor-pointer ${FOCUS_RING}`}
-            >
-              <X className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        );
-      })}
+      {/* Pre-mounted ARIA live region for screen reader toast announcements */}
+      <p className="visually-hidden">通知提醒播报</p>
+      <div
+        data-testid="toast-live-region"
+        aria-live="polite"
+        aria-atomic="true"
+        className="visually-hidden"
+      >
+        {liveAnnouncement}
+      </div>
+
+      {exitingToasts.map((t) => renderToastCard(t, true))}
+      {toasts.map((t) => renderToastCard(t, false))}
     </div>
   );
 }
@@ -685,6 +919,8 @@ export function Layout({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const authStatus = useAppStore((s) => s.authStatus);
   const places = useAppStore((s) => s.places);
+  const characters = useAppStore((s) => s.characters);
+  const transitsByChar = useAppStore((s) => s.transitsByChar);
   const userRoomId = useAppStore((s) => s.userRoomId);
   const unreadPhoneCount = useAppStore((s) => s.unreadPhoneCount);
   const unreadJournalCount = useAppStore((s) => s.unreadJournalCount);
@@ -779,6 +1015,47 @@ export function Layout({ children }: { children: ReactNode }) {
   };
 
   const currentLoc = findRoomMeta(places, userRoomId);
+  const sameRoomCompanions = useMemo(() => {
+    if (!userRoomId) return [];
+    return characters.filter((c) => c.enabled !== false && isSameRoomAsUser(c, userRoomId));
+  }, [characters, userRoomId]);
+
+  const incomingToUserRoomNames = useMemo(() => {
+    if (!userRoomId) return [];
+    const nowMs = Date.now();
+    const charNameById = new Map(characters.map((c) => [c.id, c.name]));
+    const names: string[] = [];
+    for (const transit of Object.values(transitsByChar)) {
+      if (
+        transit &&
+        transit.to_room_id === userRoomId &&
+        transit.from_room_id !== userRoomId &&
+        !isCharacterTransitExpired(transit, undefined, nowMs)
+      ) {
+        names.push(transit.character_name || charNameById.get(transit.character_id) || '居民');
+      }
+    }
+    return names;
+  }, [transitsByChar, userRoomId, characters]);
+
+  const roomPortalTarget = currentLoc ? `/room/${encodeURIComponent(currentLoc.room.id)}` : '/';
+  const roomPortalLabel = currentLoc
+    ? `${currentLoc.place.name} · ${currentLoc.room.name}`
+    : `${worldShortName}漫步中`;
+  const roomPortalAriaLabel = useMemo(() => {
+    const base = currentLoc
+      ? `一键回到当前房间：${currentLoc.place.name} ${currentLoc.room.name}`
+      : `返回${worldShortName}地图`;
+    const extras: string[] = [];
+    if (sameRoomCompanions.length > 0) {
+      extras.push(`此刻同室：${sameRoomCompanions.map((c) => c.name).join('、')}`);
+    }
+    if (incomingToUserRoomNames.length > 0) {
+      extras.push(`有人正走来：${incomingToUserRoomNames.join('、')}`);
+    }
+    return extras.length > 0 ? `${base}（${extras.join('；')}）` : base;
+  }, [currentLoc, worldShortName, sameRoomCompanions, incomingToUserRoomNames]);
+
   const isChatScreen =
     location.pathname.startsWith('/room/') ||
     (location.pathname.startsWith('/phone/') && location.pathname !== '/phone');
@@ -924,18 +1201,33 @@ export function Layout({ children }: { children: ReactNode }) {
         </nav>
 
         <div className="world-divider p-3 border-t border-[#F2ECE3] space-y-2">
-          <div className="world-loc-card px-3 py-2.5 rounded-xl bg-[#FAF7F2] border border-[#EFE8DC]">
-            <div className="flex items-center gap-1.5 text-[11px] text-[#9C8F84]">
-              <MapPin className="w-3.5 h-3.5 text-[#5E836D] shrink-0" aria-hidden="true" />
-              <span>当前所在</span>
+          <Link
+            to={roomPortalTarget}
+            aria-label={roomPortalAriaLabel}
+            title={roomPortalAriaLabel}
+            className={`world-loc-card tide-room-portal block w-full text-left px-3 py-2.5 rounded-xl bg-[#FAF7F2] border border-[#EFE8DC] hover:bg-[#FCF5EE] cursor-pointer group ${FOCUS_RING}`}
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px] text-[#9C8F84]">
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <MapPin className="w-3.5 h-3.5 text-[#5E836D] shrink-0" aria-hidden="true" />
+                <span className="truncate">{currentLoc ? '此刻同室 · 回房' : '当前所在'}</span>
+              </span>
+              <RoomPortalCompanions
+                companions={sameRoomCompanions}
+                incomingNames={incomingToUserRoomNames}
+              />
             </div>
             <div
               data-testid="sidebar-current-location"
-              className="world-loc-value text-xs font-medium text-[#2C2520] mt-1 truncate"
+              className="world-loc-value text-xs font-medium text-[#2C2520] mt-1 flex items-center justify-between gap-1.5 min-w-0"
             >
-              {currentLoc ? `${currentLoc.place.name} · ${currentLoc.room.name}` : `${worldShortName}漫步中`}
+              <span className="truncate">{roomPortalLabel}</span>
+              <ChevronRight
+                className="w-3.5 h-3.5 shrink-0 opacity-50 group-hover:opacity-100 motion-safe:transition-opacity"
+                aria-hidden="true"
+              />
             </div>
-          </div>
+          </Link>
 
           <button
             type="button"
@@ -1012,12 +1304,21 @@ export function Layout({ children }: { children: ReactNode }) {
                 </span>
               </button>
             )}
-            <div className="world-loc-card ml-auto inline-flex items-center gap-1 min-w-0 px-2.5 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EFE8DC] text-[11px] text-[#6E6259]">
+            <Link
+              to={roomPortalTarget}
+              data-testid="mobile-current-location"
+              aria-label={roomPortalAriaLabel}
+              title={roomPortalAriaLabel}
+              className={`world-loc-card tide-room-portal ml-auto inline-flex items-center gap-1.5 min-w-0 max-w-full min-h-[28px] px-2.5 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EFE8DC] hover:bg-[#FCF5EE] text-[11px] text-[#6E6259] ${FOCUS_RING}`}
+            >
               <MapPin className="w-3 h-3 text-[#5E836D] shrink-0" aria-hidden="true" />
-              <span className="truncate">
-                {currentLoc ? `${currentLoc.place.name} · ${currentLoc.room.name}` : `${worldShortName}漫步中`}
-              </span>
-            </div>
+              <span className="truncate min-w-0">{roomPortalLabel}</span>
+              <RoomPortalCompanions
+                companions={sameRoomCompanions}
+                incomingNames={incomingToUserRoomNames}
+                compact
+              />
+            </Link>
           </div>
         </header>
       )}

@@ -6,11 +6,17 @@ import type {
   ActiveChatGenerationsResponse,
   ApiErrorBody,
   AuthMeResponse,
+  AuthSessionItem,
+  AuthSessionsResponse,
   BackgroundTickResult,
+  ChangePasswordPayload,
+  ChangePasswordResponse,
   Character,
+  CharacterBondBookResponse,
   CharacterCoreCard,
   CharacterDefaultRoutine,
   CharacterExportBundle,
+  CharacterImportCardResponse,
   CharacterRefImageOptions,
   CharacterTransit,
   CharacterTtsConfig,
@@ -22,12 +28,16 @@ import type {
   CurrentOutfit,
   FloorItemInput,
   FloorplanAssetResponse,
+  FridgeNoteCreateResponse,
+  FridgeNoteDeleteResponse,
+  FridgeNotesResponse,
   GenerateCharacterRefImagePayload,
   GenerateCharacterRefImageResponse,
   GenerateMessageImageResponse,
   HolidayOverrideValue,
   ImportantDateItem,
   LlmCallTrace,
+  LlmStatsResponse,
   LoginRequest,
   LoginResponse,
   MapAssetRole,
@@ -43,6 +53,7 @@ import type {
   MemoirImageItem,
   MemoirOutfitItem,
   MemoirResponse,
+  MemoirTvWatchItem,
   MemoryBlockedCandidate,
   MemoryItem,
   MemoryRecallCandidate,
@@ -95,8 +106,10 @@ import type {
   ScheduleSplitHourPayload,
   SleepState,
   StopChatGenerationResponse,
+  StorageStatusResponse,
   SystemConfig,
   SystemConfigPatch,
+  SystemReadinessResponse,
   TimeOfDay,
   TimelineMessage,
   TimelineMessageMetadata,
@@ -126,6 +139,7 @@ import type {
   WorldbookTestRequest,
   WorldbookTestResult,
   WorldbookTriggerMode,
+  WorldScope,
   WorldSummary,
 } from './types';
 import { isValidRoomRole, resolveWorldThemeKey } from './worldThemes';
@@ -1044,6 +1058,9 @@ export function normalizeCurrentOutfit(raw: unknown): CurrentOutfit | null {
     image_url: imageUrl,
     image_style: normalizeWardrobeImageStyle(obj.image_style),
     source: typeof obj.source === 'string' && obj.source ? obj.source : 'daily_gen',
+    item_source:
+      typeof obj.item_source === 'string' && obj.item_source ? obj.item_source : null,
+    wear_count: asOptionalNumber(obj.wear_count) ?? null,
     locked_by_user: Boolean(obj.locked_by_user),
     updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : '',
   };
@@ -2988,12 +3005,14 @@ export async function searchChatMessages(params: {
   room_key?: string;
   character_id?: string;
   limit?: number;
+  world_scope?: WorldScope;
 }): Promise<{ items: ChatSearchResultItem[]; total: number; query?: string }> {
   const qs = new URLSearchParams();
   qs.set('q', params.q);
   if (params.room_key) qs.set('room_key', params.room_key);
   if (params.character_id) qs.set('character_id', params.character_id);
   if (params.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params.world_scope) qs.set('world_scope', params.world_scope);
   const raw = await apiRequest<Record<string, unknown>>(`/api/chat/search?${qs.toString()}`);
   const listRaw = Array.isArray(raw.messages)
     ? raw.messages
@@ -3131,12 +3150,14 @@ export async function getBookmarks(params?: {
   q?: string;
   limit?: number;
   offset?: number;
+  world_scope?: WorldScope;
 }): Promise<{ items: MessageBookmarkItem[]; total: number; has_more?: boolean }> {
   const qs = new URLSearchParams();
   if (params?.character_id) qs.set('character_id', params.character_id);
   if (params?.q) qs.set('q', params.q);
   if (params?.limit !== undefined) qs.set('limit', String(params.limit));
   if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+  if (params?.world_scope) qs.set('world_scope', params.world_scope);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const raw = await apiRequest<Record<string, unknown>>(`/api/chat/bookmarks${suffix}`);
   const listRaw = Array.isArray(raw.bookmarks)
@@ -3156,11 +3177,15 @@ export async function getBookmarks(params?: {
 
 export async function getMemoir(params?: {
   month?: string;
+  days?: number;
   limit_days?: number;
+  world_scope?: WorldScope;
 }): Promise<MemoirResponse> {
   const qs = new URLSearchParams();
   if (params?.month) qs.set('month', params.month);
+  if (params?.days !== undefined) qs.set('days', String(params.days));
   if (params?.limit_days !== undefined) qs.set('limit_days', String(params.limit_days));
+  if (params?.world_scope) qs.set('world_scope', params.world_scope);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const raw = await apiRequest<Record<string, unknown>>(`/api/chat/memoir${suffix}`);
   const summaryRaw = (raw.summary && typeof raw.summary === 'object'
@@ -3191,10 +3216,20 @@ export async function getMemoir(params?: {
         return img as MemoirImageItem;
       }),
       backstage: (Array.isArray(d.backstage) ? d.backstage : []) as MemoirBackstageItem[],
+      tv_watchlist: (Array.isArray(d.tv_watchlist) ? d.tv_watchlist : []) as MemoirTvWatchItem[],
     }));
 
+  const worldScope: WorldScope = raw.world_scope === 'all' ? 'all' : 'active';
   return {
     month: String(raw.month ?? params?.month ?? ''),
+    days_window: asOptionalNumber(raw.days_window) ?? null,
+    start_date: typeof raw.start_date === 'string' ? raw.start_date : undefined,
+    end_date: typeof raw.end_date === 'string' ? raw.end_date : undefined,
+    range_label: typeof raw.range_label === 'string' ? raw.range_label : undefined,
+    world_scope: worldScope,
+    world_id: typeof raw.world_id === 'string' ? raw.world_id : undefined,
+    world_name: typeof raw.world_name === 'string' ? raw.world_name : undefined,
+    scope_note: typeof raw.scope_note === 'string' ? raw.scope_note : undefined,
     timezone: String(raw.timezone ?? 'Asia/Shanghai'),
     total_days: asOptionalNumber(raw.total_days) ?? days.length,
     summary: {
@@ -3204,17 +3239,185 @@ export async function getMemoir(params?: {
       images: asOptionalNumber(summaryRaw.images) ?? 0,
       backstage: asOptionalNumber(summaryRaw.backstage) ?? 0,
     },
+    tv_watchlist: (Array.isArray(raw.tv_watchlist) ? raw.tv_watchlist : []) as MemoirTvWatchItem[],
     days,
   };
 }
 
-export function buildMemoirExportUrl(month: string, format: 'md' | 'html' = 'md'): string {
+export interface MemoirExportOptions {
+  month?: string;
+  days?: number;
+  format?: 'md' | 'html';
+  embed_images?: boolean;
+  world_scope?: WorldScope;
+}
+
+export function buildMemoirExportUrl(
+  monthOrOptions: string | MemoirExportOptions,
+  formatArg: 'md' | 'html' = 'md',
+): string {
+  const opts: MemoirExportOptions =
+    typeof monthOrOptions === 'string'
+      ? { month: monthOrOptions, format: formatArg }
+      : monthOrOptions;
   const qs = new URLSearchParams();
-  if (month && month.trim()) {
-    qs.set('month', month.trim());
+  if (opts.days !== undefined && Number.isFinite(opts.days) && opts.days > 0) {
+    qs.set('days', String(Math.floor(opts.days)));
+  } else if (opts.month && opts.month.trim()) {
+    qs.set('month', opts.month.trim());
   }
-  qs.set('format', format);
+  qs.set('format', opts.format ?? 'md');
+  if (opts.embed_images !== undefined) {
+    qs.set('embed_images', opts.embed_images ? 'true' : 'false');
+  }
+  if (opts.world_scope) {
+    qs.set('world_scope', opts.world_scope);
+  }
   return buildApiUrl(`/api/chat/memoir/export?${qs.toString()}`);
+}
+
+export function parseContentDispositionFilename(headerValue: string | null): string | null {
+  if (!headerValue) return null;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(headerValue);
+  if (utf8Match?.[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ''));
+      if (decoded) return decoded;
+    } catch {
+      // fall through
+    }
+  }
+  const plainMatch = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)/i.exec(headerValue);
+  const candidate = (plainMatch?.[1] ?? plainMatch?.[2] ?? '').trim();
+  return candidate || null;
+}
+
+export async function downloadMemoirExport(
+  opts: MemoirExportOptions,
+): Promise<{ blob: Blob; filename: string }> {
+  const qs = new URLSearchParams();
+  if (opts.days !== undefined && Number.isFinite(opts.days) && opts.days > 0) {
+    qs.set('days', String(Math.floor(opts.days)));
+  } else if (opts.month && opts.month.trim()) {
+    qs.set('month', opts.month.trim());
+  }
+  const format = opts.format ?? 'md';
+  qs.set('format', format);
+  if (opts.embed_images !== undefined) {
+    qs.set('embed_images', opts.embed_images ? 'true' : 'false');
+  }
+  if (opts.world_scope) {
+    qs.set('world_scope', opts.world_scope);
+  }
+  beginFetch();
+  try {
+    const res = await fetch(buildRequestUrl(`/api/chat/memoir/export?${qs.toString()}`), {
+      method: 'GET',
+      credentials: 'include',
+      headers: buildHeaders(undefined, false),
+    });
+    if (res.status === 401 && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    const blob = await res.blob();
+    const fallbackRange =
+      opts.days !== undefined ? `last${Math.floor(opts.days)}d` : opts.month || 'memoir';
+    const filename =
+      parseContentDispositionFilename(res.headers.get('content-disposition')) ??
+      `tide-town-memoir-${fallbackRange}.${format}`;
+    return { blob, filename };
+  } finally {
+    endFetch();
+  }
+}
+
+export async function getCharacterBondBook(charId: string): Promise<CharacterBondBookResponse> {
+  return apiRequest<CharacterBondBookResponse>(
+    `/api/characters/${encodeURIComponent(charId)}/bond-book`,
+  );
+}
+
+export async function importCharacterCard(
+  file: File,
+  opts?: { generateStarter?: boolean; enabled?: boolean; roomId?: string },
+): Promise<CharacterImportCardResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  if (opts?.generateStarter !== undefined) {
+    form.append('generate_starter', opts.generateStarter ? 'true' : 'false');
+  }
+  if (opts?.enabled !== undefined) {
+    form.append('enabled', opts.enabled ? 'true' : 'false');
+  }
+  if (opts?.roomId) {
+    form.append('room_id', opts.roomId);
+  }
+  const raw = await apiRequest<Record<string, unknown>>('/api/characters/import-card', {
+    method: 'POST',
+    body: form,
+    isFormData: true,
+    timeoutMs: UPLOAD_REQUEST_TIMEOUT_MS,
+  });
+  const wardrobeItems = Array.isArray(raw.wardrobe_items)
+    ? (raw.wardrobe_items as WardrobeItem[])
+    : [];
+  return {
+    character: normalizeCharacter((raw.character ?? raw) as Record<string, unknown>),
+    source_format: String(raw.source_format ?? 'tide_town_json'),
+    wardrobe_items: wardrobeItems,
+    imported_wardrobe_count:
+      asOptionalNumber(raw.imported_wardrobe_count) ?? wardrobeItems.length,
+    imported_core_cards_count: asOptionalNumber(raw.imported_core_cards_count) ?? 0,
+    tags: asStringArray(raw.tags),
+    starter_generated: Boolean(raw.starter_generated),
+    starter_error: typeof raw.starter_error === 'string' ? raw.starter_error : null,
+  };
+}
+
+export function buildCharacterExportPackUrl(
+  charId: string,
+  includeCoreCard = false,
+): string {
+  const qs = new URLSearchParams();
+  if (includeCoreCard) qs.set('include_core_card', 'true');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return buildApiUrl(`/api/characters/${encodeURIComponent(charId)}/export-pack${suffix}`);
+}
+
+export async function downloadCharacterExportPack(
+  charId: string,
+  includeCoreCard = false,
+): Promise<{ blob: Blob; filename: string }> {
+  const qs = new URLSearchParams();
+  if (includeCoreCard) qs.set('include_core_card', 'true');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  beginFetch();
+  try {
+    const res = await fetch(
+      buildRequestUrl(`/api/characters/${encodeURIComponent(charId)}/export-pack${suffix}`),
+      {
+        method: 'GET',
+        credentials: 'include',
+        headers: buildHeaders(undefined, false),
+      },
+    );
+    if (res.status === 401 && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    const blob = await res.blob();
+    const filename =
+      parseContentDispositionFilename(res.headers.get('content-disposition')) ??
+      `${charId}-character-pack.zip`;
+    return { blob, filename };
+  } finally {
+    endFetch();
+  }
 }
 
 export async function exportCharacterBundle(charId: string): Promise<CharacterExportBundle> {
@@ -3324,6 +3527,59 @@ export const api = {
       setStoredToken(null);
     }
   },
+
+  changePassword: (payload: ChangePasswordPayload) =>
+    apiRequest<ChangePasswordResponse>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listAuthSessions: async (): Promise<AuthSessionsResponse> => {
+    const raw = await apiRequest<Record<string, unknown>>('/api/auth/sessions');
+    const listRaw = Array.isArray(raw.sessions) ? raw.sessions : [];
+    const sessions: AuthSessionItem[] = listRaw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((s) => ({
+        id: String(s.id ?? ''),
+        device_name: String(s.device_name ?? 'unknown'),
+        device_type: String(s.device_type ?? 'web'),
+        created_at: String(s.created_at ?? ''),
+        last_seen_at: String(s.last_seen_at ?? ''),
+        expires_at: String(s.expires_at ?? ''),
+        is_current: Boolean(s.is_current),
+      }));
+    return {
+      sessions,
+      total: asOptionalNumber(raw.total) ?? sessions.length,
+    };
+  },
+
+  revokeAuthSession: (sessionId: string) =>
+    apiRequest<{ ok: boolean; revoked: boolean; session_id: string }>(
+      `/api/auth/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    ),
+
+  getSystemReadiness: () => apiRequest<SystemReadinessResponse>('/api/system/readiness'),
+
+  getStorageStatus: () => apiRequest<StorageStatusResponse>('/api/system/storage-status'),
+
+  getLlmStats: (hours = 24) =>
+    apiRequest<LlmStatsResponse>(`/api/system/llm-stats?hours=${encodeURIComponent(String(hours))}`),
+
+  getFridgeNotes: () => apiRequest<FridgeNotesResponse>('/api/system/fridge-notes'),
+
+  createFridgeNote: (payload: { text: string; ttl_hours?: 24 | 48 }) =>
+    apiRequest<FridgeNoteCreateResponse>('/api/system/fridge-notes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteFridgeNote: (noteId: string) =>
+    apiRequest<FridgeNoteDeleteResponse>(
+      `/api/system/fridge-notes/${encodeURIComponent(noteId)}`,
+      { method: 'DELETE' },
+    ),
 
   getSystemConfig: async (): Promise<SystemConfig> => {
     const raw = await apiRequest<Record<string, unknown>>('/api/system/config');
@@ -3735,6 +3991,10 @@ export const api = {
 
   exportCharacterBundle,
   importCharacterBundle,
+  getCharacterBondBook,
+  importCharacterCard,
+  buildCharacterExportPackUrl,
+  downloadCharacterExportPack,
   uploadCharacterRefImage,
   adoptCharacterRefFromGallery,
   generateCharacterRefImage,
@@ -4008,6 +4268,7 @@ export const api = {
   getBookmarks,
   getMemoir,
   buildMemoirExportUrl,
+  downloadMemoirExport,
 
   // M2 Map & Assets
   getTownMap: async (worldId?: string): Promise<TownMapResponse> => {

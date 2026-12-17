@@ -105,6 +105,7 @@ _TRANSIENT_NON_JUDGE_GATES: frozenset[str] = frozenset(
         "character_busy",
         "character_asleep",
         "character_drowsy",
+        "same_room_as_user",
         "recent_chat_cooldown",
         "backoff_pacing",
         "dedupe",
@@ -461,6 +462,12 @@ def build_dedupe_key(strategy: str, character_id: str, **kwargs: Any) -> str:
         return f"anniversary:{character_id}:{kwargs.get('local_date', '')}:{kwargs.get('tag', 'event')}"
     if strat == "idle_care":
         return f"idle_care:{character_id}:{kwargs.get('local_date', '')}"
+    if strat == "care_followup":
+        anchor = str(kwargs.get("anchor") or kwargs.get("seed") or kwargs.get("ref_id") or "").strip()
+        if anchor:
+            digest = hashlib.sha256(anchor.encode("utf-8")).hexdigest()[:12]
+            return f"care_followup:{character_id}:{kwargs.get('local_date', '')}:{digest}"
+        return f"care_followup:{character_id}:{kwargs.get('local_date', '')}"
     if strat == "followup":
         return f"followup:{character_id}:{kwargs.get('ref_id', '')}"
     topic_seed = str(kwargs.get("topic") or kwargs.get("seed") or kwargs.get("text") or "")
@@ -566,8 +573,8 @@ def build_proactive_draft_context(
         else:
             mood_parts.append("心情基调：平和自然")
 
-        # Only care intent receives a qualitative fatigue hint — NEVER numeric energy values
-        if intent == "care":
+        # Only care intents receive a qualitative fatigue hint — NEVER numeric energy values
+        if intent in ("care", "care_followup"):
             try:
                 energy_val = int(state_row["energy"])
             except Exception:  # noqa: BLE001
@@ -676,6 +683,30 @@ class ProactiveEngine:
         if isinstance(tz_cfg, str) and tz_cfg.strip():
             return tz_cfg.strip()
         return self.settings.system_timezone
+
+    async def _resolve_user_room_id(self) -> str | None:
+        raw = await self.db.get_config("user_room_id", None)
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            return cleaned or None
+        return None
+
+    @staticmethod
+    def _is_same_room_as_user(
+        state_row: Any | None,
+        user_room_id: str | None,
+    ) -> tuple[bool, str | None]:
+        clean_user_room = str(user_room_id or "").strip()
+        if not clean_user_room or state_row is None:
+            return False, None
+        try:
+            raw_char_room = state_row["room_id"]
+        except (KeyError, IndexError, TypeError):
+            raw_char_room = None
+        clean_char_room = str(raw_char_room or "").strip()
+        if not clean_char_room:
+            return False, None
+        return clean_char_room == clean_user_room, clean_char_room
 
     async def _load_weather_and_outfit(
         self,
@@ -1486,6 +1517,37 @@ class ProactiveEngine:
                 detail=sleep_detail,
             )
 
+        # Same-room collision guard: never send phone:dm while the character shares the user's room
+        # (relying on phone DM reply would collide with 409 ERR_CHARACTER_IN_SAME_ROOM).
+        user_room_id = await self._resolve_user_room_id()
+        same_room, char_room_id = self._is_same_room_as_user(state_row, user_room_id)
+        if same_room:
+            detail = {
+                "user_room_id": user_room_id,
+                "character_room_id": char_room_id,
+            }
+            logger.info(
+                "Proactive blocked by same_room_as_user guard: char=%s intent=%s dedupe=%s room=%s",
+                opp.character_id,
+                opp.intent,
+                opp.dedupe_key,
+                char_room_id,
+            )
+            rec_id = await _maybe_record(
+                gate="same_room_as_user",
+                action="defer",
+                reason="character_in_same_room",
+                detail=detail,
+            )
+            return ProactiveEvaluationResult(
+                allowed=False,
+                action="defer",
+                reason="character_in_same_room",
+                gate="same_room_as_user",
+                record_id=rec_id,
+                detail=detail,
+            )
+
         # Gate 3: Recent-chat cooldown avoidance & conflicting greeting cancellation
         cooldown_minutes = int(cfg["cooldown_minutes"])
         last_chat_dt = await self._get_last_non_proactive_interaction(opp.character_id, runtime_entry)
@@ -2117,11 +2179,19 @@ class ProactiveEngine:
         )
 
         raw_persona = str(char_row["persona_text"] or "")
-        persona_excerpt = "\n".join(part for part in (
-            str(char_row["short_bio"] or "").strip()[:200],
-            await load_character_core_card_brief(self.db, opp.character_id, max_chars=300),
-            _extract_persona_profile(raw_persona, max_chars=600),
-        ) if part)[:1000].rstrip()
+        # Do not duplicate short_bio inside persona_excerpt (PersonaJudge receives short_bio separately);
+        # prioritize character core card + full persona profile up to 900 chars.
+        core_card_brief = (
+            await load_character_core_card_brief(self.db, opp.character_id, max_chars=260)
+        ).strip()
+        persona_budget = 900 - (len(core_card_brief) + 1) if core_card_brief else 900
+        persona_profile = _extract_persona_profile(
+            raw_persona,
+            max_chars=max(200, persona_budget),
+        ).strip()
+        persona_excerpt = "\n".join(
+            part for part in (core_card_brief, persona_profile) if part
+        )[:900].rstrip()
 
         last_user_at = await self._get_last_user_message_time(opp.character_id, runtime_entry)
         recent_proactive_summaries = await self._load_recent_proactive_summaries(
@@ -2281,6 +2351,60 @@ class ProactiveEngine:
                 record_id=reserved_id,
                 verdict=verdict,
                 detail=abort_detail,
+            )
+
+        # Re-verify same-room guard right before Stage 9 phone:dm reinjection
+        # to eliminate races where the user or character entered the same room during PersonaJudge.
+        stage9_user_room_id = await self._resolve_user_room_id()
+        stage9_same_room, stage9_char_room = self._is_same_room_as_user(
+            effective_state_row, stage9_user_room_id
+        )
+        if stage9_same_room:
+            same_room_detail = {
+                "user_room_id": stage9_user_room_id,
+                "character_room_id": stage9_char_room,
+                "stage": "pre_stage9",
+            }
+            same_room_payload = {
+                "allow": False,
+                "decision": "drop",
+                "action": "defer",
+                "gate": "same_room_as_user",
+                "reason": "character_in_same_room",
+                "source": "gate:same_room_as_user",
+                "detail": same_room_detail,
+            }
+            await self.db.execute_write(
+                """
+                UPDATE proactive_records
+                SET status = 'judged_drop',
+                    judge_result_json = ?,
+                    error_text = 'character_in_same_room',
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(same_room_payload, ensure_ascii=False),
+                    stage9_iso,
+                    reserved_id,
+                ),
+            )
+            logger.info(
+                "Aborted proactive reinjection before Stage 9 (same_room_as_user): "
+                "record_id=%d char=%s intent=%s room=%s",
+                reserved_id,
+                opp.character_id,
+                opp.intent,
+                stage9_char_room,
+            )
+            return ProactiveEvaluationResult(
+                allowed=False,
+                action="defer",
+                reason="character_in_same_room",
+                gate="same_room_as_user",
+                record_id=reserved_id,
+                verdict=verdict,
+                detail=same_room_detail,
             )
 
         # ------------------------------------------------------------------

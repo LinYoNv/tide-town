@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import html
 import inspect
+import io
 import json
 import logging
 import re
+import sqlite3
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -33,7 +37,11 @@ from app.image_gen.chat_image import generate_image_for_message
 from app.prompt.composer import PromptComposer
 from app.world.calendar_context import get_calendar_context, get_local_now
 from app.world.map_service import get_active_world_id
-from app.world.wardrobe_assets import build_wardrobe_asset_url, normalize_etag
+from app.world.wardrobe_assets import (
+    build_wardrobe_asset_url,
+    normalize_etag,
+    resolve_wardrobe_asset,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,9 +93,278 @@ class PhoneReadRequest(BaseModel):
 
 _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SAFE_GEN_IMAGE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_ALLOWED_IMAGE_EXTS: tuple[str, ...] = ("png", "jpg", "jpeg", "webp", "gif")
 _PHONE_EXCERPT_MAX_CHARS = 80
 _PHONE_READ_CURSORS_KEY = "phone_read_cursors"
 _VOICE_MESSAGE_META_KEY = "voice_message_meta"
+_MEMOIR_EMBED_MAX_SIDE = 640
+_MEMOIR_EMBED_JPEG_QUALITY = 76
+_MEMOIR_EMBED_MAX_TOTAL_BYTES = 6 * 1024 * 1024
+_MEMOIR_EMBED_MAX_SOURCE_BYTES = 25 * 1024 * 1024
+_MEMOIR_HTML_EXPORT_SEMAPHORE = asyncio.Semaphore(2)
+_BOOKMARK_IMPORTANCE_BOOST = 0.12
+_BOOKMARK_IMPORTANCE_CAP = 0.95
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _extract_room_id_from_key(room_key: Any) -> str | None:
+    if not isinstance(room_key, str):
+        return None
+    cleaned = room_key.strip()
+    if cleaned.startswith("room:"):
+        rid = cleaned.removeprefix("room:").strip()
+        return rid or None
+    if cleaned.startswith("backstage:"):
+        rid = cleaned.removeprefix("backstage:").strip()
+        return rid or None
+    return None
+
+
+def _normalize_world_scope(world_scope: str | None) -> Literal["active", "all"]:
+    val = str(world_scope or "active").strip().lower()
+    if val not in ("active", "all"):
+        raise AppError(
+            "ERR_INVALID_WORLD_SCOPE",
+            f"不支持的世界范围：{world_scope}（仅支持 active 或 all）",
+            status_code=400,
+            detail={"allowed": ["active", "all"]},
+        )
+    return "all" if val == "all" else "active"
+
+
+def _resolve_memoir_generated_image_path(
+    settings: Any,
+    asset_id: Any,
+    file_ext: Any = None,
+) -> Path | None:
+    """Safely resolve a generated_images disk file inside settings.generated_images_dir (anti-traversal)."""
+    if settings is None or not isinstance(asset_id, str):
+        return None
+    aid = asset_id.strip()
+    if not aid or not _SAFE_GEN_IMAGE_ID_RE.fullmatch(aid):
+        logger.warning("Memoir HTML embed rejected unsafe generated image id=%r", asset_id)
+        return None
+    gen_dir = getattr(settings, "generated_images_dir", None)
+    if gen_dir is None:
+        return None
+    root = Path(gen_dir).resolve()
+    if not root.is_dir():
+        return None
+
+    exts: list[str] = []
+    if isinstance(file_ext, str):
+        norm_ext = file_ext.strip().lower().lstrip(".")
+        if norm_ext == "jpeg":
+            norm_ext = "jpg"
+        if norm_ext in _ALLOWED_IMAGE_EXTS:
+            exts.append(norm_ext)
+    for ext in _ALLOWED_IMAGE_EXTS:
+        if ext not in exts:
+            exts.append(ext)
+
+    for ext in exts:
+        raw_candidate = root / f"{aid}.{ext}"
+        if raw_candidate.is_symlink():
+            logger.warning("Memoir HTML embed skipped symlink image asset=%s", aid)
+            continue
+        try:
+            candidate = raw_candidate.resolve()
+        except OSError:
+            continue
+        if candidate.parent == root and candidate.is_file():
+            return candidate
+    return None
+
+
+def _resolve_memoir_wardrobe_image_path(settings: Any, asset_id: Any) -> Path | None:
+    """Safely resolve a wardrobe asset file inside settings.wardrobe_assets_dir (anti-traversal)."""
+    if settings is None or not isinstance(asset_id, str) or not asset_id.strip():
+        return None
+    resolved = resolve_wardrobe_asset(settings, asset_id.strip())
+    if resolved is None:
+        return None
+    path, _mime, _etag = resolved
+    wardrobe_dir = getattr(settings, "wardrobe_assets_dir", None)
+    if wardrobe_dir is None:
+        return None
+    root = Path(wardrobe_dir).resolve()
+    if path.is_symlink():
+        logger.warning("Memoir HTML embed skipped symlink wardrobe asset=%s", asset_id)
+        return None
+    try:
+        resolved_path = path.resolve()
+    except OSError:
+        return None
+    if resolved_path.parent != root or not resolved_path.is_file():
+        return None
+    return resolved_path
+
+
+def _encode_memoir_thumbnail_data_uri(
+    file_path: Path,
+    *,
+    max_side: int = _MEMOIR_EMBED_MAX_SIDE,
+    quality: int = _MEMOIR_EMBED_JPEG_QUALITY,
+) -> tuple[str, int] | None:
+    """Compress a local image with Pillow (long side <= 640px, JPEG q=76) into a base64 data URI."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        logger.warning("Pillow unavailable; skipping memoir HTML thumbnail embedding")
+        return None
+
+    try:
+        if file_path.is_symlink() or not file_path.is_file():
+            return None
+        file_size = file_path.stat().st_size
+        if file_size <= 0 or file_size > _MEMOIR_EMBED_MAX_SOURCE_BYTES:
+            logger.warning(
+                "Memoir HTML embed skipped out-of-range image file %s (bytes=%d)",
+                file_path.name,
+                file_size,
+            )
+            return None
+        with Image.open(file_path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 253, 249))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            if max(img.size) > max_side:
+                img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
+            jpeg_bytes = buf.getvalue()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Memoir HTML thumbnail encoding failed for %s: %s", file_path.name, exc)
+        return None
+
+    if not jpeg_bytes:
+        return None
+    b64_text = base64.b64encode(jpeg_bytes).decode("ascii")
+    data_uri = f"data:image/jpeg;base64,{b64_text}"
+    return data_uri, len(data_uri)
+
+
+async def _boost_memories_for_bookmarked_message(
+    conn: Any,
+    *,
+    message_id: int,
+    visible_char_ids: list[str],
+    now_iso: str,
+) -> int:
+    """Idempotently boost active visible-character memories sourced from ``message_id``."""
+    clean_char_ids = list(dict.fromkeys(cid.strip() for cid in visible_char_ids if isinstance(cid, str) and cid.strip()))
+    if not clean_char_ids:
+        return 0
+
+    placeholders = ",".join("?" for _ in clean_char_ids)
+    like_pat = f"%{int(message_id)}%"
+    try:
+        async with conn.execute(
+            f"""
+            SELECT id, character_id, importance, reinforcement_count,
+                   source_msg_ids_json, mention_feedback_json
+            FROM memories
+            WHERE status = 'active'
+              AND character_id IN ({placeholders})
+              AND source_msg_ids_json LIKE ?
+            """,
+            (*clean_char_ids, like_pat),
+        ) as cur:
+            rows = await cur.fetchall()
+    except sqlite3.OperationalError as exc:
+        logger.warning("Bookmark memory boost skipped (memories table unavailable): %s", exc)
+        return 0
+
+    boosted_count = 0
+    target_mid = int(message_id)
+    for row in rows:
+        try:
+            src_ids = json.loads(row["source_msg_ids_json"] or "[]")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(src_ids, list):
+            continue
+        matched_source = False
+        for sid in src_ids:
+            try:
+                if int(sid) == target_mid:
+                    matched_source = True
+                    break
+            except (TypeError, ValueError):
+                continue
+        if not matched_source:
+            continue
+
+        try:
+            feedback = json.loads(row["mention_feedback_json"] or "{}")
+            if not isinstance(feedback, dict):
+                feedback = {}
+        except (TypeError, ValueError):
+            feedback = {}
+
+        raw_boosted = feedback.get("bookmark_boosted_msg_ids")
+        boosted_msg_ids: list[int] = []
+        if isinstance(raw_boosted, list):
+            for bid in raw_boosted:
+                try:
+                    boosted_msg_ids.append(int(bid))
+                except (TypeError, ValueError):
+                    continue
+        if target_mid in boosted_msg_ids:
+            continue
+
+        old_imp = float(row["importance"] if row["importance"] is not None else 0.5)
+        boosted_imp = round(
+            max(old_imp, min(_BOOKMARK_IMPORTANCE_CAP, old_imp + _BOOKMARK_IMPORTANCE_BOOST)),
+            4,
+        )
+        new_reinf = int(row["reinforcement_count"] or 0) + 1
+        boosted_msg_ids.append(target_mid)
+        feedback["bookmark_boosted_msg_ids"] = boosted_msg_ids
+        await conn.execute(
+            """
+            UPDATE memories
+            SET importance = ?,
+                reinforcement_count = ?,
+                mention_feedback_json = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                boosted_imp,
+                new_reinf,
+                json.dumps(feedback, ensure_ascii=False),
+                now_iso,
+                int(row["id"]),
+            ),
+        )
+        boosted_count += 1
+
+    if boosted_count > 0:
+        logger.info(
+            "Bookmark gently boosted %d memory row(s) for message_id=%d (chars=%s)",
+            boosted_count,
+            target_mid,
+            clean_char_ids,
+        )
+    return boosted_count
 
 
 def _escape_like(term: str) -> str:
@@ -201,30 +478,72 @@ async def _build_memoir_data(
     default_tz: str,
     *,
     month: str | None = None,
-    limit_days: int = 30,
+    days: int | None = None,
+    limit_days: int | None = None,
+    world_scope: str = "active",
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Aggregate diaries, bookmarked quotes, outfit logs, gallery images, and backstage theater by local date."""
+    """Aggregate diaries, bookmarked quotes, outfit logs, gallery images, backstage theater, and TV watchlist."""
     await _ensure_bookmarks_table(db)
+    scope = _normalize_world_scope(world_scope)
+    active_wid, active_world_name = await _load_active_world_id_and_name(db)
 
     tz_name = str(await db.get_config("system_timezone", default_tz) or "Asia/Shanghai")
-    local_now = get_local_now(tz_name)
+    local_now = get_local_now(tz_name, now_utc=now_utc)
     tz = _resolve_tz(tz_name)
-    month_str = _parse_month_or_default(month, local_now)
-    year_num, mon_num = int(month_str[:4]), int(month_str[5:7])
 
-    month_start_local = datetime(year_num, mon_num, 1, 0, 0, 0, tzinfo=tz)
-    next_year = year_num + (1 if mon_num == 12 else 0)
-    next_mon = 1 if mon_num == 12 else mon_num + 1
-    month_end_local = datetime(next_year, next_mon, 1, 0, 0, 0, tzinfo=tz)
+    if days is not None:
+        clean_days = max(1, min(int(days), 90))
+        end_date = local_now.date()
+        start_date = end_date - timedelta(days=clean_days - 1)
+        range_start_local = datetime(start_date.year, start_date.month, start_date.day, 0, 0, 0, tzinfo=tz)
+        range_end_local = datetime(end_date.year, end_date.month, end_date.day, 0, 0, 0, tzinfo=tz) + timedelta(days=1)
+        start_date_str = start_date.isoformat()
+        end_date_str = end_date.isoformat()
+        month_str = local_now.strftime("%Y-%m")
+        range_label = f"近 {clean_days} 天（{start_date_str} ~ {end_date_str}）"
+        if limit_days is None:
+            max_bucket_days = clean_days
+        else:
+            max_bucket_days = min(clean_days, max(1, min(int(limit_days), 90)))
+    else:
+        clean_days = None
+        month_str = _parse_month_or_default(month, local_now)
+        year_num, mon_num = int(month_str[:4]), int(month_str[5:7])
+        range_start_local = datetime(year_num, mon_num, 1, 0, 0, 0, tzinfo=tz)
+        next_year = year_num + (1 if mon_num == 12 else 0)
+        next_mon = 1 if mon_num == 12 else mon_num + 1
+        range_end_local = datetime(next_year, next_mon, 1, 0, 0, 0, tzinfo=tz)
+        start_date_str = range_start_local.date().isoformat()
+        end_date_str = (range_end_local - timedelta(days=1)).date().isoformat()
+        range_label = month_str
+        effective_limit = 31 if limit_days is None else int(limit_days)
+        max_bucket_days = max(1, min(effective_limit, 31))
 
-    start_utc = month_start_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    end_utc = month_end_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    month_prefix = f"{month_str}-"
-    month_like = f"{month_prefix}%"
+    start_utc = range_start_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    end_utc = range_end_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def _in_date_range(day_str: str) -> bool:
+        return bool(_DATE_RE.fullmatch(day_str) and start_date_str <= day_str <= end_date_str)
 
     user_display_name = await _load_user_display_name(db)
     char_rows = await db.fetchall("SELECT id, name FROM characters")
     char_name_map = {str(r["id"]): str(r["name"]) for r in char_rows}
+
+    room_world_map: dict[str, str] = {}
+    if scope == "active":
+        room_world_rows = await db.fetchall(
+            """
+            SELECT r.id AS room_id, tp.world_id
+            FROM rooms r
+            JOIN town_places tp ON tp.id = r.place_id
+            """
+        )
+        room_world_map = {
+            str(r["room_id"]): str(r["world_id"])
+            for r in room_world_rows
+            if r["room_id"] and r["world_id"]
+        }
 
     weather_raw = await db.get_config("town_weather_by_date", {})
     weather_map = weather_raw if isinstance(weather_raw, dict) else {}
@@ -238,28 +557,119 @@ async def _build_memoir_data(
     def _bucket(day_str: str) -> dict[str, list[dict[str, Any]]]:
         return buckets.setdefault(
             day_str,
-            {"diaries": [], "bookmarks": [], "outfits": [], "images": [], "backstage": []},
+            {
+                "diaries": [],
+                "bookmarks": [],
+                "outfits": [],
+                "images": [],
+                "backstage": [],
+                "tv_watchlist": [],
+            },
         )
 
-    # 1. Character diaries
+    # 1. Character diaries (character-shared by schema; in active-world scope, exclude diaries
+    #    explicitly tagged for another world or strictly sourced from another world's room messages)
     diary_rows = await db.fetchall(
         """
-        SELECT m.id, m.character_id, m.diary_date, m.content, m.created_at, c.name AS character_name
+        SELECT m.id, m.character_id, m.diary_date, m.content, m.created_at,
+               m.source_msg_ids_json, m.mention_feedback_json,
+               c.name AS character_name
         FROM memories m
         LEFT JOIN characters c ON c.id = m.character_id
         WHERE m.tier = 'diary' AND m.status = 'active'
-          AND (m.diary_date LIKE ? OR (m.diary_date IS NULL AND m.created_at >= ? AND m.created_at < ?))
+          AND (
+            (m.diary_date >= ? AND m.diary_date <= ?)
+            OR (m.diary_date IS NULL AND m.created_at >= ? AND m.created_at < ?)
+          )
         ORDER BY m.created_at ASC, m.id ASC
         """,
-        (month_like, start_utc, end_utc),
+        (start_date_str, end_date_str, start_utc, end_utc),
     )
+
+    diary_source_msg_info: dict[int, tuple[str, str | None]] = {}
+    parsed_diary_sources: dict[int, list[int]] = {}
+    if scope == "active" and diary_rows:
+        all_source_msg_ids: set[int] = set()
+        for r in diary_rows:
+            mid_list: list[int] = []
+            try:
+                raw_ids = json.loads(r["source_msg_ids_json"] or "[]")
+            except (TypeError, ValueError):
+                raw_ids = []
+            if isinstance(raw_ids, list):
+                for raw_mid in raw_ids:
+                    try:
+                        iv = int(raw_mid)
+                    except (TypeError, ValueError):
+                        continue
+                    if iv > 0:
+                        mid_list.append(iv)
+                        all_source_msg_ids.add(iv)
+            parsed_diary_sources[int(r["id"])] = mid_list
+
+        if all_source_msg_ids:
+            sorted_mids = sorted(all_source_msg_ids)
+            for idx in range(0, len(sorted_mids), 500):
+                batch = sorted_mids[idx : idx + 500]
+                placeholders = ",".join("?" for _ in batch)
+                src_rows = await db.fetchall(
+                    f"""
+                    SELECT tm.id, tm.channel, tm.room_id, tm.room_key, tp.world_id
+                    FROM timeline_messages tm
+                    LEFT JOIN rooms r ON r.id = tm.room_id
+                    LEFT JOIN town_places tp ON tp.id = r.place_id
+                    WHERE tm.id IN ({placeholders})
+                    """,
+                    tuple(batch),
+                )
+                for sr in src_rows:
+                    ch = str(sr["channel"] or "").strip()
+                    wid = str(sr["world_id"] or "").strip() or None
+                    if not wid:
+                        rk_rid = _extract_room_id_from_key(sr["room_key"])
+                        if rk_rid:
+                            wid = room_world_map.get(rk_rid)
+                    diary_source_msg_info[int(sr["id"])] = (ch, wid)
+
     for r in diary_rows:
         d_str = str(r["diary_date"] or "").strip()
         if not _DATE_RE.fullmatch(d_str):
             ldt = _utc_iso_to_local_dt(r["created_at"], tz)
             d_str = ldt.strftime("%Y-%m-%d") if ldt else ""
-        if not d_str.startswith(month_prefix):
+        if not _in_date_range(d_str):
             continue
+        if scope == "active":
+            fb = _parse_json_dict(r["mention_feedback_json"])
+            fb_wid = str(fb.get("world_id") or "").strip()
+            if fb_wid and fb_wid != active_wid:
+                logger.info(
+                    "Memoir(active=%s) skipped diary id=%s with foreign metadata world_id=%s",
+                    active_wid,
+                    r["id"],
+                    fb_wid,
+                )
+                continue
+            src_mids = parsed_diary_sources.get(int(r["id"])) or []
+            if src_mids:
+                has_active_or_phone = False
+                has_other_world = False
+                for smid in src_mids:
+                    info = diary_source_msg_info.get(smid)
+                    if info is None:
+                        continue
+                    ch, wid = info
+                    if ch == "phone" or wid == active_wid:
+                        has_active_or_phone = True
+                        break
+                    if wid and wid != active_wid:
+                        has_other_world = True
+                if has_other_world and not has_active_or_phone:
+                    logger.info(
+                        "Memoir(active=%s) skipped diary id=%s strictly sourced from other-world room messages",
+                        active_wid,
+                        r["id"],
+                    )
+                    continue
         cid = str(r["character_id"])
         _bucket(d_str)["diaries"].append(
             {
@@ -272,9 +682,13 @@ async def _build_memoir_data(
             }
         )
 
-    # 2. Bookmarked quotes (bucketed by message creation local date)
+    # 2. Bookmarked quotes (bucketed by message creation local date; world-isolated when scope=='active')
+    bm_world_sql = " AND (tm.channel = 'phone' OR tp.world_id = ?)" if scope == "active" else ""
+    bm_params: list[Any] = [start_utc, end_utc]
+    if scope == "active":
+        bm_params.append(active_wid)
     bookmark_rows = await db.fetchall(
-        """
+        f"""
         SELECT mb.id AS bookmark_id, mb.note, mb.created_at AS bookmarked_at,
                tm.id AS message_id, tm.seq, tm.room_key, tm.channel,
                tm.sender_type, tm.sender_id, tm.content, tm.created_at AS message_created_at,
@@ -285,17 +699,17 @@ async def _build_memoir_data(
         LEFT JOIN rooms r ON r.id = tm.room_id
         LEFT JOIN town_places tp ON tp.id = r.place_id
         WHERE tm.recalled_at IS NULL
-          AND tm.created_at >= ? AND tm.created_at < ?
+          AND tm.created_at >= ? AND tm.created_at < ?{bm_world_sql}
         ORDER BY tm.seq ASC
         """,
-        (start_utc, end_utc),
+        tuple(bm_params),
     )
     for r in bookmark_rows:
         ldt = _utc_iso_to_local_dt(r["message_created_at"], tz)
         if ldt is None:
             continue
         d_str = ldt.strftime("%Y-%m-%d")
-        if not d_str.startswith(month_prefix):
+        if not _in_date_range(d_str):
             continue
         rk = str(r["room_key"] or "")
         _bucket(d_str)["bookmarks"].append(
@@ -319,9 +733,18 @@ async def _build_memoir_data(
             }
         )
 
-    # 3. Outfit logs
+    # 3. Outfit logs (character-shared by schema; in active-world scope, exclude logs triggered
+    #    specifically by an in-person message inside another world's room)
+    outfit_world_sql = (
+        " AND (ol.trigger_message_id IS NULL OR tm.id IS NULL OR tm.channel = 'phone' OR tp.world_id IS NULL OR tp.world_id = ?)"
+        if scope == "active"
+        else ""
+    )
+    outfit_params: list[Any] = [start_date_str, end_date_str]
+    if scope == "active":
+        outfit_params.append(active_wid)
     outfit_rows = await db.fetchall(
-        """
+        f"""
         SELECT ol.id, ol.character_id, ol.local_date, ol.hour, ol.wardrobe_item_id,
                ol.outfit_name, ol.outfit_description, ol.state_note,
                ol.image_asset_id, ol.source, ol.created_at,
@@ -329,14 +752,17 @@ async def _build_memoir_data(
         FROM character_outfit_logs ol
         LEFT JOIN characters c ON c.id = ol.character_id
         LEFT JOIN wardrobe_items wi ON wi.id = ol.wardrobe_item_id
-        WHERE ol.local_date LIKE ?
+        LEFT JOIN timeline_messages tm ON tm.id = ol.trigger_message_id
+        LEFT JOIN rooms r ON r.id = tm.room_id
+        LEFT JOIN town_places tp ON tp.id = r.place_id
+        WHERE ol.local_date >= ? AND ol.local_date <= ?{outfit_world_sql}
         ORDER BY ol.created_at ASC
         """,
-        (month_like,),
+        tuple(outfit_params),
     )
     for r in outfit_rows:
         d_str = str(r["local_date"] or "")
-        if not d_str.startswith(month_prefix):
+        if not _in_date_range(d_str):
             continue
         cid = str(r["character_id"])
         aid = str(r["image_asset_id"]) if r["image_asset_id"] else None
@@ -358,34 +784,92 @@ async def _build_memoir_data(
             }
         )
 
-    # 4. Gallery generated images
+    # 4. Gallery generated images (isolate message-bound & provenance-tagged images by active world;
+    #    include message_id & room_key for MemoirPage origin-conversation links)
+    img_world_sql = (
+        " AND (g.message_id IS NULL OR tm.id IS NULL OR tm.channel = 'phone' OR tp.world_id = ?)"
+        if scope == "active"
+        else ""
+    )
+    img_params: list[Any] = [start_utc, end_utc]
+    if scope == "active":
+        img_params.append(active_wid)
     image_rows = await db.fetchall(
-        """
-        SELECT g.id, g.character_id, g.kind, g.prompt, g.width, g.height, g.pinned, g.created_at,
-               c.name AS character_name
+        f"""
+        SELECT g.id, g.character_id, g.message_id, g.kind, g.prompt, g.params_json,
+               g.file_ext, g.width, g.height, g.pinned, g.created_at,
+               c.name AS character_name,
+               tm.id AS tm_id, tm.room_key AS tm_room_key, tm.recalled_at AS tm_recalled_at
         FROM generated_images g
         LEFT JOIN characters c ON c.id = g.character_id
-        WHERE g.created_at >= ? AND g.created_at < ?
+        LEFT JOIN timeline_messages tm ON tm.id = g.message_id
+        LEFT JOIN rooms r ON r.id = tm.room_id
+        LEFT JOIN town_places tp ON tp.id = r.place_id
+        WHERE g.created_at >= ? AND g.created_at < ?{img_world_sql}
         ORDER BY g.created_at ASC
         """,
-        (start_utc, end_utc),
+        tuple(img_params),
     )
     for r in image_rows:
         ldt = _utc_iso_to_local_dt(r["created_at"], tz)
         if ldt is None:
             continue
         d_str = ldt.strftime("%Y-%m-%d")
-        if not d_str.startswith(month_prefix):
+        if not _in_date_range(d_str):
             continue
         aid = str(r["id"])
+        tm_exists = r["tm_id"] is not None
+        tm_valid = tm_exists and r["tm_recalled_at"] is None
+        resolved_msg_id = int(r["message_id"]) if (r["message_id"] is not None and tm_valid) else None
+        resolved_room_key = str(r["tm_room_key"]).strip() if (tm_valid and r["tm_room_key"]) else None
+
+        if scope == "active":
+            raw_rk = str(r["tm_room_key"] or "").strip() if tm_exists else ""
+            rk_room_id = _extract_room_id_from_key(raw_rk)
+            if rk_room_id and room_world_map.get(rk_room_id) not in (None, active_wid):
+                logger.info(
+                    "Memoir(active=%s) skipped image id=%s bound to foreign room_key=%s",
+                    active_wid,
+                    aid,
+                    raw_rk,
+                )
+                continue
+            if not raw_rk:
+                img_meta = _parse_json_dict(r["params_json"])
+                nested_meta = _parse_json_dict(img_meta.get("metadata"))
+                meta_wid = str(img_meta.get("world_id") or nested_meta.get("world_id") or "").strip()
+                if meta_wid and meta_wid != active_wid:
+                    logger.info(
+                        "Memoir(active=%s) skipped standalone image id=%s with foreign world_id=%s",
+                        active_wid,
+                        aid,
+                        meta_wid,
+                    )
+                    continue
+                meta_rid = (
+                    str(img_meta.get("room_id") or nested_meta.get("room_id") or "").strip()
+                    or _extract_room_id_from_key(img_meta.get("room_key") or nested_meta.get("room_key"))
+                )
+                if meta_rid and room_world_map.get(meta_rid) not in (None, active_wid):
+                    logger.info(
+                        "Memoir(active=%s) skipped standalone image id=%s with foreign room_id=%s",
+                        active_wid,
+                        aid,
+                        meta_rid,
+                    )
+                    continue
+
         cid = str(r["character_id"]) if r["character_id"] else None
         _bucket(d_str)["images"].append(
             {
                 "id": aid,
                 "character_id": cid,
                 "character_name": str(r["character_name"] or (char_name_map.get(cid, cid) if cid else "")),
+                "message_id": resolved_msg_id,
+                "room_key": resolved_room_key,
                 "kind": str(r["kind"] or "unknown"),
                 "prompt": str(r["prompt"] or ""),
+                "file_ext": str(r["file_ext"] or "png"),
                 "asset_url": f"/api/image-gen/assets/{aid}",
                 "width": r["width"],
                 "height": r["height"],
@@ -395,9 +879,13 @@ async def _build_memoir_data(
             }
         )
 
-    # 5. Backstage theater lines
+    # 5. Backstage theater lines (world-isolated when scope=='active')
+    bs_world_sql = " AND tp.world_id = ?" if scope == "active" else ""
+    bs_params: list[Any] = [start_utc, end_utc]
+    if scope == "active":
+        bs_params.append(active_wid)
     backstage_rows = await db.fetchall(
-        """
+        f"""
         SELECT tm.id, tm.seq, tm.room_key, tm.sender_type, tm.sender_id,
                tm.content, tm.trace_id, tm.created_at,
                c.name AS char_name, r.name AS room_name, tp.name AS place_name
@@ -406,17 +894,17 @@ async def _build_memoir_data(
         LEFT JOIN rooms r ON r.id = tm.room_id
         LEFT JOIN town_places tp ON tp.id = r.place_id
         WHERE tm.channel = 'backstage' AND tm.recalled_at IS NULL
-          AND tm.created_at >= ? AND tm.created_at < ?
+          AND tm.created_at >= ? AND tm.created_at < ?{bs_world_sql}
         ORDER BY tm.seq ASC
         """,
-        (start_utc, end_utc),
+        tuple(bs_params),
     )
     for r in backstage_rows:
         ldt = _utc_iso_to_local_dt(r["created_at"], tz)
         if ldt is None:
             continue
         d_str = ldt.strftime("%Y-%m-%d")
-        if not d_str.startswith(month_prefix):
+        if not _in_date_range(d_str):
             continue
         rk = str(r["room_key"] or "")
         _bucket(d_str)["backstage"].append(
@@ -436,9 +924,111 @@ async def _build_memoir_data(
             }
         )
 
-    sorted_dates = sorted(buckets.keys(), reverse=True)[: max(1, min(int(limit_days), 31))]
-    days: list[dict[str, Any]] = []
+    # 6. TV watch-together watchlist (strictly read-only aggregation from tv_message_tags; never pollutes memories)
+    tv_world_sql = " AND tmt.world_id = ?" if scope == "active" else ""
+    tv_params: list[Any] = [start_utc, end_utc]
+    if scope == "active":
+        tv_params.append(active_wid)
+    try:
+        tv_rows = await db.fetchall(
+            f"""
+            SELECT tmt.message_id, tmt.world_id, tmt.room_id, tmt.tv_title, tmt.source_kind,
+                   tmt.created_at AS tag_created_at,
+                   tm.seq, tm.sender_type, tm.sender_id, tm.visible_char_ids_json,
+                   tm.content, tm.created_at AS message_created_at,
+                   c.name AS char_name,
+                   mb.id AS bookmark_id, mb.note AS bookmark_note,
+                   w.name AS world_name, r.name AS room_name, tp.name AS place_name
+            FROM tv_message_tags tmt
+            JOIN timeline_messages tm ON tm.id = tmt.message_id
+            LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
+            LEFT JOIN message_bookmarks mb ON mb.message_id = tm.id
+            LEFT JOIN worlds w ON w.id = tmt.world_id
+            LEFT JOIN rooms r ON r.id = tmt.room_id
+            LEFT JOIN town_places tp ON tp.id = r.place_id
+            WHERE tm.recalled_at IS NULL
+              AND tm.created_at >= ? AND tm.created_at < ?{tv_world_sql}
+            ORDER BY tm.seq ASC
+            """,
+            tuple(tv_params),
+        )
+    except sqlite3.OperationalError:
+        tv_rows = []
+
+    tv_groups_by_day: dict[str, dict[tuple[str, str, str, str], dict[str, Any]]] = {}
+    for r in tv_rows:
+        ldt = _utc_iso_to_local_dt(r["message_created_at"] or r["tag_created_at"], tz)
+        if ldt is None:
+            continue
+        d_str = ldt.strftime("%Y-%m-%d")
+        if not _in_date_range(d_str):
+            continue
+        tv_world_id = str(r["world_id"] or "").strip()
+        tv_room_id = str(r["room_id"] or "").strip()
+        tv_world_name = str(r["world_name"] or "").strip() or tv_world_id
+        tv_room_label = (
+            _format_room_label(f"room:{tv_room_id}", r["room_name"], r["place_name"], char_name_map)
+            if tv_room_id
+            else ""
+        )
+        title = str(r["tv_title"] or "").strip() or "未命名节目"
+        source_kind = str(r["source_kind"] or "").strip()
+        day_groups = tv_groups_by_day.setdefault(d_str, {})
+        group_key = (tv_world_id, tv_room_id, title, source_kind)
+        entry = day_groups.get(group_key)
+        if entry is None:
+            entry = {
+                "date": d_str,
+                "world_id": tv_world_id,
+                "world_name": tv_world_name,
+                "room_id": tv_room_id,
+                "room_label": tv_room_label,
+                "title": title,
+                "source_kind": source_kind,
+                "companions": [],
+                "message_count": 0,
+                "bookmarked_quotes": [],
+            }
+            day_groups[group_key] = entry
+        entry["message_count"] += 1
+
+        if str(r["sender_type"] or "") == "character":
+            cname = str(r["char_name"] or char_name_map.get(str(r["sender_id"]), str(r["sender_id"]))).strip()
+            if cname and cname not in entry["companions"]:
+                entry["companions"].append(cname)
+        try:
+            vis_ids = json.loads(r["visible_char_ids_json"] or "[]")
+        except (TypeError, ValueError):
+            vis_ids = []
+        if isinstance(vis_ids, list):
+            for vcid in vis_ids:
+                vcid_str = str(vcid or "").strip()
+                if not vcid_str:
+                    continue
+                cname = char_name_map.get(vcid_str, "").strip()
+                if cname and cname not in entry["companions"]:
+                    entry["companions"].append(cname)
+
+        if r["bookmark_id"] is not None:
+            entry["bookmarked_quotes"].append(
+                {
+                    "message_id": int(r["message_id"]),
+                    "sender_name": _resolve_sender_name(
+                        str(r["sender_type"]), str(r["sender_id"]), r["char_name"], user_display_name
+                    ),
+                    "content": str(r["content"] or ""),
+                    "note": str(r["bookmark_note"] or ""),
+                    "local_time": ldt.strftime("%H:%M"),
+                }
+            )
+
+    for d_str, day_groups in tv_groups_by_day.items():
+        _bucket(d_str)["tv_watchlist"].extend(day_groups.values())
+
+    sorted_dates = sorted(buckets.keys(), reverse=True)[:max_bucket_days]
+    day_items: list[dict[str, Any]] = []
     totals = {"diaries": 0, "bookmarks": 0, "outfits": 0, "images": 0, "backstage": 0}
+    flat_tv_watchlist: list[dict[str, Any]] = []
     for d_str in sorted_dates:
         items = buckets[d_str]
         d_obj = date.fromisoformat(d_str)
@@ -455,7 +1045,8 @@ async def _build_memoir_data(
         )
         for k in totals:
             totals[k] += len(items[k])
-        days.append(
+        flat_tv_watchlist.extend(items["tv_watchlist"])
+        day_items.append(
             {
                 "local_date": d_str,
                 "weekday_cn": cal["weekday_cn"],
@@ -468,15 +1059,30 @@ async def _build_memoir_data(
                 "outfits": items["outfits"],
                 "images": items["images"],
                 "backstage": items["backstage"],
+                "tv_watchlist": items["tv_watchlist"],
             }
         )
 
+    scope_note = (
+        f"统计范围：当前世界（{active_world_name}）房间事件、留影与伴看片单，及跨世界共享的手机聊、角色日记与日常穿搭。"
+        if scope == "active"
+        else "统计范围：全部世界合并收录（各世界房间事件、留影、伴看片单、手机聊、角色日记与穿搭）。"
+    )
     return {
         "month": month_str,
+        "days_window": clean_days,
+        "start_date": start_date_str,
+        "end_date": end_date_str,
+        "range_label": range_label,
+        "world_scope": scope,
+        "world_id": active_wid if scope == "active" else "all",
+        "world_name": active_world_name if scope == "active" else "全部世界",
+        "scope_note": scope_note,
         "timezone": tz_name,
-        "total_days": len(days),
+        "total_days": len(day_items),
         "summary": totals,
-        "days": days,
+        "tv_watchlist": flat_tv_watchlist,
+        "days": day_items,
     }
 
 
@@ -498,11 +1104,16 @@ async def _load_active_world_id_and_name(db: Database) -> tuple[str, str]:
 
 
 def _render_memoir_markdown(memoir: dict[str, Any], *, world_name: str | None = None) -> str:
-    month = str(memoir.get("month") or "")
-    resolved_world_name = (world_name or str(memoir.get("world_name") or "")).strip() or "潮汐小镇"
+    range_label = str(memoir.get("range_label") or memoir.get("month") or "")
+    is_all_worlds = str(memoir.get("world_scope") or "active") == "all"
+    default_world_label = "全部世界" if is_all_worlds else str(memoir.get("world_name") or "")
+    resolved_world_name = (world_name or default_world_label).strip() or "潮汐小镇"
+    scope_note = str(memoir.get("scope_note") or "").strip()
     summary = memoir.get("summary") or {}
+    tv_watchlist_all = memoir.get("tv_watchlist") or []
+    tv_summary_suffix = f" · 共看 {len(tv_watchlist_all)} 部" if tv_watchlist_all else ""
     lines: list[str] = [
-        f"# {resolved_world_name} · {month} 回忆录",
+        f"# {resolved_world_name} · {range_label} 回忆录",
         "",
         (
             f"> 共收录 {memoir.get('total_days', 0)} 天时光："
@@ -510,13 +1121,15 @@ def _render_memoir_markdown(memoir: dict[str, Any], *, world_name: str | None = 
             f"金句 {summary.get('bookmarks', 0)} 条 · "
             f"穿搭 {summary.get('outfits', 0)} 套 · "
             f"画廊 {summary.get('images', 0)} 张 · "
-            f"幕后 {summary.get('backstage', 0)} 句"
+            f"幕后 {summary.get('backstage', 0)} 句{tv_summary_suffix}"
         ),
-        "",
     ]
+    if scope_note:
+        lines.append(f"> {scope_note}")
+    lines.append("")
     days = memoir.get("days") or []
     if not days:
-        lines.append("_本月暂未留下记录。_")
+        lines.append("_该时间段暂未留下记录。_")
         return "\n".join(lines) + "\n"
 
     for day in days:
@@ -568,6 +1181,24 @@ def _render_memoir_markdown(memoir: dict[str, Any], *, world_name: str | None = 
                 lines.append(f"- **{meta}**：{bs['content']}")
             lines.append("")
 
+        if day.get("tv_watchlist"):
+            lines.append("### 电视共看片单")
+            for tv_item in day["tv_watchlist"]:
+                world_tag = (
+                    f"[{tv_item['world_name']}] "
+                    if (is_all_worlds and tv_item.get("world_name"))
+                    else ""
+                )
+                src = f"（{tv_item['source_kind']}）" if tv_item.get("source_kind") else ""
+                comps = f" · 同看：{'、'.join(tv_item['companions'])}" if tv_item.get("companions") else ""
+                lines.append(
+                    f"- {world_tag}**《{tv_item['title']}》**{src}{comps} · 共聊 {int(tv_item.get('message_count', 0))} 句"
+                )
+                for q in tv_item.get("bookmarked_quotes") or []:
+                    note_part = f"（批注：{q['note']}）" if q.get("note") else ""
+                    lines.append(f"  - 收藏金句 · {q.get('sender_name', '')}：{q.get('content', '')}{note_part}")
+            lines.append("")
+
         if day.get("images"):
             lines.append("### 画廊留影")
             for img in day["images"]:
@@ -587,15 +1218,50 @@ def _esc_multiline(val: Any) -> str:
     return _esc(val).replace("\r\n", "\n").replace("\n", "<br>")
 
 
-def _render_memoir_html(memoir: dict[str, Any], *, world_name: str | None = None) -> str:
-    month = _esc(memoir.get("month"))
-    resolved_world_name = _esc((world_name or str(memoir.get("world_name") or "")).strip() or "潮汐小镇")
+def _render_memoir_html(
+    memoir: dict[str, Any],
+    *,
+    world_name: str | None = None,
+    embed_images: bool = True,
+    settings: Any = None,
+    max_embed_bytes: int = _MEMOIR_EMBED_MAX_TOTAL_BYTES,
+) -> str:
+    range_label = _esc(memoir.get("range_label") or memoir.get("month"))
+    is_all_worlds = str(memoir.get("world_scope") or "active") == "all"
+    default_world_label = "全部世界" if is_all_worlds else str(memoir.get("world_name") or "")
+    resolved_world_name = _esc((world_name or default_world_label).strip() or "潮汐小镇")
+    scope_note_raw = str(memoir.get("scope_note") or "").strip()
     summary = memoir.get("summary") or {}
+    tv_watchlist_all = memoir.get("tv_watchlist") or []
     days = memoir.get("days") or []
+
+    used_embed_bytes = 0
+    embed_budget = max(0, int(max_embed_bytes))
+    budget_exhausted = not embed_images or settings is None or embed_budget <= 0
+
+    def _try_embed_path(path: Path | None) -> str | None:
+        nonlocal used_embed_bytes, budget_exhausted
+        if budget_exhausted or path is None:
+            return None
+        encoded = _encode_memoir_thumbnail_data_uri(path)
+        if encoded is None:
+            return None
+        data_uri, byte_len = encoded
+        if used_embed_bytes + byte_len > embed_budget:
+            budget_exhausted = True
+            logger.info(
+                "Memoir HTML embed budget reached (%d + %d > %d bytes); degrading remaining images to text",
+                used_embed_bytes,
+                byte_len,
+                embed_budget,
+            )
+            return None
+        used_embed_bytes += byte_len
+        return data_uri
 
     day_blocks: list[str] = []
     if not days:
-        day_blocks.append('<p class="empty">本月暂未留下记录。</p>')
+        day_blocks.append('<p class="empty">该时间段暂未留下记录。</p>')
     else:
         for day in days:
             meta_parts = [
@@ -638,14 +1304,27 @@ def _render_memoir_html(memoir: dict[str, Any], *, world_name: str | None = None
                 sections.append(f'<section><h3>收藏金句</h3>{"".join(bm_html_parts)}</section>')
 
             if day.get("outfits"):
-                outfit_items = "".join(
-                    f'<li><strong>{_esc(o["character_name"])}</strong> '
-                    f'{("「" + _esc(o["outfit_name"]) + "」") if o.get("outfit_name") else ""}'
-                    f'{_esc(o["outfit_description"])}'
-                    f'{("（" + _esc(o["state_note"]) + "）") if o.get("state_note") else ""}</li>'
-                    for o in day["outfits"]
+                outfit_items_parts: list[str] = []
+                for o in day["outfits"]:
+                    thumb_uri = (
+                        _try_embed_path(_resolve_memoir_wardrobe_image_path(settings, o.get("image_asset_id")))
+                        if (embed_images and settings is not None and o.get("image_asset_id"))
+                        else None
+                    )
+                    thumb_html = (
+                        f'<img class="outfit-thumb" src="{thumb_uri}" alt="{_esc(o["character_name"])} 穿搭">'
+                        if thumb_uri
+                        else ""
+                    )
+                    outfit_items_parts.append(
+                        f'<li class="outfit-item">{thumb_html}<div><strong>{_esc(o["character_name"])}</strong> '
+                        f'{("「" + _esc(o["outfit_name"]) + "」") if o.get("outfit_name") else ""}'
+                        f'{_esc(o["outfit_description"])}'
+                        f'{("（" + _esc(o["state_note"]) + "）") if o.get("state_note") else ""}</div></li>'
+                    )
+                sections.append(
+                    f'<section><h3>今日穿搭</h3><ul class="clean-list">{"".join(outfit_items_parts)}</ul></section>'
                 )
-                sections.append(f'<section><h3>今日穿搭</h3><ul class="clean-list">{outfit_items}</ul></section>')
 
             if day.get("backstage"):
                 bs_items = "".join(
@@ -655,25 +1334,94 @@ def _render_memoir_html(memoir: dict[str, Any], *, world_name: str | None = None
                 )
                 sections.append(f'<section><h3>幕后小剧场</h3><ul class="clean-list">{bs_items}</ul></section>')
 
-            if day.get("images"):
-                img_items = "".join(
-                    f'<li><span class="badge">{_esc(i["kind"])}</span> '
-                    f'{(_esc(i["character_name"]) + " · ") if i.get("character_name") else ""}'
-                    f'{_esc(_compact_excerpt(i.get("prompt"), 120))} '
-                    f'<span class="meta">({_esc(i.get("local_time"))})</span></li>'
-                    for i in day["images"]
+            if day.get("tv_watchlist"):
+                tv_html_parts: list[str] = []
+                for tv_item in day["tv_watchlist"]:
+                    world_badge = (
+                        f'<span class="badge">{_esc(tv_item["world_name"])}</span> '
+                        if (is_all_worlds and tv_item.get("world_name"))
+                        else ""
+                    )
+                    src_badge = (
+                        f' <span class="badge">{_esc(tv_item["source_kind"])}</span>'
+                        if tv_item.get("source_kind")
+                        else ""
+                    )
+                    comps_text = (
+                        f' · 同看：{_esc("、".join(tv_item["companions"]))}'
+                        if tv_item.get("companions")
+                        else ""
+                    )
+                    quotes_html = ""
+                    if tv_item.get("bookmarked_quotes"):
+                        q_items = "".join(
+                            f'<div class="note">★ {_esc(q.get("sender_name"))}：{_esc_multiline(q.get("content"))}'
+                            f'{("（批注：" + _esc(q["note"]) + "）") if q.get("note") else ""}</div>'
+                            for q in tv_item["bookmarked_quotes"]
+                        )
+                        quotes_html = f'<div class="tv-quotes">{q_items}</div>'
+                    tv_html_parts.append(
+                        f'<li class="card tv-item">{world_badge}<strong>《{_esc(tv_item["title"])}》</strong>{src_badge}'
+                        f'<span class="meta">{comps_text} · 共聊 {int(tv_item.get("message_count", 0))} 句</span>'
+                        f'{quotes_html}</li>'
+                    )
+                sections.append(
+                    f'<section><h3>电视共看片单</h3><ul class="clean-list tv-list">{"".join(tv_html_parts)}</ul></section>'
                 )
-                sections.append(f'<section><h3>画廊留影</h3><ul class="clean-list">{img_items}</ul></section>')
+
+            if day.get("images"):
+                embedded_cards: list[str] = []
+                text_items: list[str] = []
+                for i in day["images"]:
+                    who = f'{_esc(i["character_name"])} · ' if i.get("character_name") else ""
+                    prompt_esc = _esc(_compact_excerpt(i.get("prompt"), 120))
+                    time_esc = _esc(i.get("local_time"))
+                    thumb_uri = (
+                        _try_embed_path(
+                            _resolve_memoir_generated_image_path(settings, i.get("id"), i.get("file_ext"))
+                        )
+                        if (embed_images and settings is not None)
+                        else None
+                    )
+                    if thumb_uri:
+                        alt_text = _esc(
+                            f"{i.get('character_name') or ''} {i.get('kind') or '留影'}".strip()
+                        )
+                        embedded_cards.append(
+                            f'<li class="thumb-card"><figure>'
+                            f'<img src="{thumb_uri}" alt="{alt_text}">'
+                            f'<figcaption><span class="badge">{_esc(i["kind"])}</span> '
+                            f'{who}{prompt_esc} <span class="meta">({time_esc})</span></figcaption>'
+                            f'</figure></li>'
+                        )
+                    else:
+                        text_items.append(
+                            f'<li><span class="badge">{_esc(i["kind"])}</span> '
+                            f'{who}{prompt_esc} '
+                            f'<span class="meta">({time_esc})</span></li>'
+                        )
+                img_section_body = ""
+                if embedded_cards:
+                    img_section_body += f'<ul class="thumb-grid">{"".join(embedded_cards)}</ul>'
+                if text_items:
+                    img_section_body += f'<ul class="clean-list">{"".join(text_items)}</ul>'
+                sections.append(f'<section><h3>画廊留影</h3>{img_section_body}</section>')
 
             day_blocks.append(f'<article class="day"><h2>{header}</h2>{"".join(sections)}</article>')
 
+    tv_summary_suffix = f" · 共看 {len(tv_watchlist_all)} 部" if tv_watchlist_all else ""
     summary_text = (
         f"共收录 {int(memoir.get('total_days', 0))} 天时光 · "
         f"日记 {int(summary.get('diaries', 0))} 篇 · "
         f"金句 {int(summary.get('bookmarks', 0))} 条 · "
         f"穿搭 {int(summary.get('outfits', 0))} 套 · "
         f"画廊 {int(summary.get('images', 0))} 张 · "
-        f"幕后 {int(summary.get('backstage', 0))} 句"
+        f"幕后 {int(summary.get('backstage', 0))} 句{tv_summary_suffix}"
+    )
+    scope_note_html = (
+        f'<p class="summary scope-note">{_esc(scope_note_raw)}</p>'
+        if scope_note_raw
+        else ""
     )
     return (
         "<!DOCTYPE html>\n"
@@ -682,13 +1430,14 @@ def _render_memoir_html(memoir: dict[str, Any], *, world_name: str | None = None
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '  <meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">\n'
-        f"  <title>{resolved_world_name} · {month} 回忆录</title>\n"
+        f"  <title>{resolved_world_name} · {range_label} 回忆录</title>\n"
         "  <style>\n"
         "    body{margin:0;padding:24px 16px;background:#faf6f0;color:#2f2925;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;line-height:1.7;}\n"
         "    main{max-width:760px;margin:0 auto;}\n"
         "    header{text-align:center;margin-bottom:28px;padding-bottom:16px;border-bottom:1px solid #e6dccf;}\n"
         "    h1{margin:0 0 8px;font-size:1.6rem;color:#3d2f24;}\n"
         "    .summary{margin:0;color:#7a6a5c;font-size:.92rem;}\n"
+        "    .scope-note{margin-top:4px;font-size:.82rem;color:#8c7c6e;}\n"
         "    .day{background:#fffdf9;border:1px solid #eadfd2;border-radius:14px;padding:18px 20px;margin-bottom:20px;box-shadow:0 4px 14px rgba(61,47,36,.05);}\n"
         "    .day h2{margin:0 0 12px;font-size:1.15rem;color:#4a392c;border-bottom:1px dashed #e6dccf;padding-bottom:8px;}\n"
         "    section{margin-top:12px;}\n"
@@ -700,13 +1449,22 @@ def _render_memoir_html(memoir: dict[str, Any], *, world_name: str | None = None
         "    .note{margin-top:6px;font-size:.88rem;color:#6c5742;}\n"
         "    .clean-list{margin:0;padding-left:18px;}\n"
         "    .clean-list li{margin-bottom:6px;}\n"
+        "    .tv-list{padding-left:0;list-style:none;}\n"
+        "    .tv-quotes{margin-top:6px;padding-left:8px;border-left:2px solid #d9c3aa;}\n"
+        "    .outfit-item{display:flex;gap:10px;align-items:flex-start;list-style:none;margin-left:-18px;}\n"
+        "    .outfit-thumb{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px solid #e6dccf;flex-shrink:0;}\n"
+        "    .thumb-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;margin:0 0 10px;padding:0;list-style:none;}\n"
+        "    .thumb-card{background:#faf4eb;border:1px solid #eadfd2;border-radius:10px;padding:8px;}\n"
+        "    .thumb-card figure{margin:0;}\n"
+        "    .thumb-card img{display:block;width:100%;height:auto;max-height:260px;object-fit:cover;border-radius:6px;margin-bottom:6px;}\n"
+        "    .thumb-card figcaption{font-size:.82rem;color:#6c5742;line-height:1.45;}\n"
         "    .badge{display:inline-block;padding:1px 7px;border-radius:999px;background:#efe3d3;color:#6c5238;font-size:.78rem;}\n"
         "    .empty{text-align:center;color:#8c7c6e;padding:36px 0;}\n"
         "  </style>\n"
         "</head>\n"
         "<body>\n"
         "  <main>\n"
-        f"    <header><h1>{resolved_world_name} · {month} 回忆录</h1><p class=\"summary\">{_esc(summary_text)}</p></header>\n"
+        f"    <header><h1>{resolved_world_name} · {range_label} 回忆录</h1><p class=\"summary\">{_esc(summary_text)}</p>{scope_note_html}</header>\n"
         f"    {''.join(day_blocks)}\n"
         "  </main>\n"
         "</body>\n"
@@ -729,6 +1487,8 @@ def _get_orchestrator(request: Request) -> TurnOrchestrator:
             container.db,
             container.settings,
             timeline,
+            transit_service=getattr(container, "transit_service", None),
+            map_service=getattr(container, "map_service", None),
         )
         container.prompt_composer = composer
         container.turn_orchestrator = TurnOrchestrator(
@@ -905,12 +1665,14 @@ async def search_chat_messages(
     room_key: str | None = Query(default=None),
     character_id: str | None = Query(default=None),
     limit: int = Query(default=30, ge=1, le=100),
+    world_scope: str = Query(default="active"),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
-    """Search non-recalled timeline messages across rooms/phone channels."""
+    """Search non-recalled timeline messages across rooms/phone channels with world isolation."""
     query_text = q.strip()
     if not query_text:
         raise AppError("ERR_INVALID_QUERY", "搜索关键词不能为空", status_code=400)
+    scope = _normalize_world_scope(world_scope)
 
     container = get_container(request)
     db = container.db
@@ -921,6 +1683,10 @@ async def search_chat_messages(
     clauses = ["tm.recalled_at IS NULL", "tm.content LIKE ? ESCAPE '\\'"]
     params: list[Any] = [pattern]
 
+    if scope == "active":
+        active_world_id = await get_active_world_id(db)
+        clauses.append("(tm.channel = 'phone' OR tp.world_id = ?)")
+        params.append(active_world_id)
     if room_key is not None and room_key.strip():
         clauses.append("tm.room_key = ?")
         params.append(room_key.strip())
@@ -987,7 +1753,7 @@ async def search_chat_messages(
         if voice_meta:
             item["metadata"] = dict(voice_meta)
         items.append(item)
-    return {"query": query_text, "total": len(items), "messages": items}
+    return {"query": query_text, "world_scope": scope, "total": len(items), "messages": items}
 
 
 def _validate_phone_room_key(raw_room_key: str) -> str:
@@ -1366,7 +2132,7 @@ async def upsert_message_bookmark(
     msg = await db.fetchone(
         """
         SELECT tm.id, tm.seq, tm.room_key, tm.channel, tm.sender_type, tm.sender_id,
-               tm.content, tm.recalled_at, tm.created_at,
+               tm.visible_char_ids_json, tm.content, tm.recalled_at, tm.created_at,
                c.name AS char_name, r.name AS room_name, tp.name AS place_name
         FROM timeline_messages tm
         LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
@@ -1381,11 +2147,29 @@ async def upsert_message_bookmark(
     if msg["recalled_at"] is not None:
         raise AppError("ERR_MESSAGE_RECALLED", "已撤回的消息无法收藏", status_code=409)
 
+    try:
+        parsed_vis = json.loads(msg["visible_char_ids_json"] or "[]")
+    except (TypeError, ValueError):
+        parsed_vis = []
+    visible_char_ids: list[str] = [
+        str(cid).strip() for cid in (parsed_vis if isinstance(parsed_vis, list) else []) if str(cid or "").strip()
+    ]
+    if str(msg["sender_type"] or "") == "character" and str(msg["sender_id"] or "").strip():
+        sid = str(msg["sender_id"]).strip()
+        if sid not in visible_char_ids:
+            visible_char_ids.append(sid)
+
     note_provided = body is not None and "note" in body.model_fields_set and body.note is not None
     note_val = body.note if (note_provided and body is not None and body.note is not None) else ""
     now_iso = utc_now_iso()
 
     async with db.write_transaction() as conn:
+        async with conn.execute(
+            "SELECT id FROM message_bookmarks WHERE message_id = ?",
+            (message_id,),
+        ) as cur:
+            already_bookmarked = (await cur.fetchone()) is not None
+
         if note_provided:
             await conn.execute(
                 """
@@ -1403,6 +2187,14 @@ async def upsert_message_bookmark(
                 ON CONFLICT(message_id) DO NOTHING
                 """,
                 (message_id, now_iso),
+            )
+
+        if not already_bookmarked and visible_char_ids:
+            await _boost_memories_for_bookmarked_message(
+                conn,
+                message_id=message_id,
+                visible_char_ids=visible_char_ids,
+                now_iso=now_iso,
             )
 
     bm_row = await db.fetchone(
@@ -1462,9 +2254,11 @@ async def list_message_bookmarks(
     offset: int = Query(default=0, ge=0),
     character_id: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    world_scope: str = Query(default="active"),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
-    """Return paginated bookmarked quotes with room, character/sender name, content, and note."""
+    """Return paginated bookmarked quotes with room, character/sender name, content, note, and world isolation."""
+    scope = _normalize_world_scope(world_scope)
     container = get_container(request)
     db = container.db
     await _ensure_bookmarks_table(db)
@@ -1472,6 +2266,10 @@ async def list_message_bookmarks(
 
     clauses = ["tm.recalled_at IS NULL"]
     params: list[Any] = []
+    if scope == "active":
+        active_world_id = await get_active_world_id(db)
+        clauses.append("(tm.channel = 'phone' OR tp.world_id = ?)")
+        params.append(active_world_id)
     if character_id is not None and character_id.strip():
         cid = character_id.strip()
         clauses.append(
@@ -1490,6 +2288,8 @@ async def list_message_bookmarks(
         SELECT COUNT(*) AS cnt
         FROM message_bookmarks mb
         JOIN timeline_messages tm ON tm.id = mb.message_id
+        LEFT JOIN rooms r ON r.id = tm.room_id
+        LEFT JOIN town_places tp ON tp.id = r.place_id
         WHERE {where_sql}
         """,
         tuple(params),
@@ -1538,6 +2338,7 @@ async def list_message_bookmarks(
     ]
     return {
         "bookmarks": items,
+        "world_scope": scope,
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -1549,11 +2350,14 @@ async def list_message_bookmarks(
 async def export_chat_memoir(
     request: Request,
     month: str | None = Query(default=None),
+    days: int | None = Query(default=None, ge=1, le=90),
     fmt: str = Query(default="md", alias="format"),
-    limit_days: int = Query(default=31, ge=1, le=31),
+    limit_days: int | None = Query(default=None, ge=1, le=90),
+    world_scope: str = Query(default="active"),
+    embed_images: bool = Query(default=True),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> Response:
-    """Export Tide Town monthly polaroid memoir as offline Markdown or XSS-safe self-contained HTML."""
+    """Export monthly or rolling cross-month polaroid memoir as Markdown or offline XSS-safe HTML."""
     clean_fmt = (fmt or "md").strip().lower()
     if clean_fmt not in ("md", "html"):
         raise AppError(
@@ -1567,19 +2371,39 @@ async def export_chat_memoir(
         container.db,
         container.settings.system_timezone,
         month=month,
+        days=days,
         limit_days=limit_days,
+        world_scope=world_scope,
     )
-    active_wid, active_world_name = await _load_active_world_id_and_name(container.db)
-    resolved_month = memoir["month"]
-    file_slug = "tide-town" if active_wid == BUILTIN_TIDE_TOWN_WORLD_ID else re.sub(r"[^a-zA-Z0-9-]+", "-", active_wid).strip("-") or "world"
-    if clean_fmt == "md":
-        body_text = _render_memoir_markdown(memoir, world_name=active_world_name)
-        media_type = "text/markdown; charset=utf-8"
-        filename = f"{file_slug}-memoir-{resolved_month}.md"
+    memoir_scope = str(memoir.get("world_scope") or "active")
+    if memoir_scope == "all":
+        export_world_name = "全部世界"
+        file_slug = "all-worlds"
     else:
-        body_text = _render_memoir_html(memoir, world_name=active_world_name)
+        active_wid = str(memoir.get("world_id") or BUILTIN_TIDE_TOWN_WORLD_ID)
+        export_world_name = str(memoir.get("world_name") or "潮汐小镇")
+        file_slug = (
+            "tide-town"
+            if active_wid == BUILTIN_TIDE_TOWN_WORLD_ID
+            else re.sub(r"[^a-zA-Z0-9-]+", "-", active_wid).strip("-") or "world"
+        )
+    resolved_month = str(memoir["month"])
+    range_slug = f"last{int(days)}d" if days is not None else resolved_month
+    if clean_fmt == "md":
+        body_text = _render_memoir_markdown(memoir, world_name=export_world_name)
+        media_type = "text/markdown; charset=utf-8"
+        filename = f"{file_slug}-memoir-{range_slug}.md"
+    else:
+        async with _MEMOIR_HTML_EXPORT_SEMAPHORE:
+            body_text = await asyncio.to_thread(
+                _render_memoir_html,
+                memoir,
+                world_name=export_world_name,
+                embed_images=embed_images,
+                settings=container.settings,
+            )
         media_type = "text/html; charset=utf-8"
-        filename = f"{file_slug}-memoir-{resolved_month}.html"
+        filename = f"{file_slug}-memoir-{range_slug}.html"
 
     return Response(
         content=body_text.encode("utf-8"),
@@ -1595,16 +2419,20 @@ async def export_chat_memoir(
 async def get_chat_memoir(
     request: Request,
     month: str | None = Query(default=None),
-    limit_days: int = Query(default=30, ge=1, le=31),
+    days: int | None = Query(default=None, ge=1, le=90),
+    limit_days: int | None = Query(default=None, ge=1, le=90),
+    world_scope: str = Query(default="active"),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
-    """Return monthly polaroid timeline aggregating diaries, bookmarks, outfits, images, and backstage."""
+    """Return monthly or rolling-days polaroid timeline aggregating diaries, bookmarks, outfits, images, backstage, and TV watchlist."""
     container = get_container(request)
     return await _build_memoir_data(
         container.db,
         container.settings.system_timezone,
         month=month,
+        days=days,
         limit_days=limit_days,
+        world_scope=world_scope,
     )
 
 

@@ -731,7 +731,7 @@ async def test_ops_maintenance_gc_safety_and_health_endpoint(
         body = h.json()
         assert body["status"] == "ok"
         assert body["db"] == "ok"
-        assert APP_VERSION == "1.0.0"
+        assert APP_VERSION == "1.1.0"
         assert body["version"] == APP_VERSION
         assert body["version"] != "0.1.0"
         assert body["scheduler"] == "running"
@@ -935,14 +935,14 @@ def test_backup_and_restore_scripts_contract() -> None:
             compile(block, f"{script_path.name}:PYEOF#{idx}", "exec")
 
     backup_text = backup_sh.read_text(encoding="utf-8")
-    for expected_dir in ("map-assets", "wardrobe-assets", "generated-images", "uploads", "character-assets"):
+    for expected_dir in ("map-assets", "wardrobe-assets", "generated-images", "uploads", "character-assets", "user-assets"):
         assert expected_dir in backup_text
-    assert 'MEDIA_CANDIDATE_DIRS=("map-assets" "wardrobe-assets" "generated-images" "uploads" "character-assets")' in backup_text
+    assert 'MEDIA_CANDIDATE_DIRS=("map-assets" "wardrobe-assets" "generated-images" "uploads" "character-assets" "user-assets")' in backup_text
     assert "media-${STAMP}.tar.gz" in backup_text
     assert ".sha256" in backup_text
 
     restore_text = restore_sh.read_text(encoding="utf-8")
-    for expected_dir in ("audio", "uploads", "map-assets", "wardrobe-assets", "generated-images", "character-assets"):
+    for expected_dir in ("audio", "uploads", "map-assets", "wardrobe-assets", "generated-images", "character-assets", "user-assets"):
         assert expected_dir in restore_text
     assert "media-*.tar.gz" in restore_text
     assert "SHA-256 mismatch for media archive" in restore_text

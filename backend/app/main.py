@@ -63,7 +63,7 @@ from app.runtime import AppContainer
 from app.tts.cache import TTSCacheService
 from app.tv.service import TvService
 from app.world.background_life import BackgroundLifeScheduler
-from app.world.calendar_context import CalendarContextService, get_calendar_context
+from app.world.calendar_context import CalendarContextService
 from app.world.map_service import MapService
 from app.world.rest_gate import RestGate
 from app.world.schedule_service import ScheduleService
@@ -710,7 +710,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "settings": cfg,
             "llm_client": llm_client,
             "ws_hub": ws_hub,
-            "calendar_fn": get_calendar_context,
+            "calendar_fn": calendar_context.get_today_context,
             "state_service": state_service,
         }
         if _accepts_kwarg(ScheduleService, "wardrobe_service"):
@@ -815,9 +815,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             composer_kwargs["wardrobe_service"] = wardrobe_service
         if _accepts_kwarg(PromptComposer, "tv_service"):
             composer_kwargs["tv_service"] = tv_service
+        if _accepts_kwarg(PromptComposer, "transit_service"):
+            composer_kwargs["transit_service"] = transit_service
+        if _accepts_kwarg(PromptComposer, "map_service"):
+            composer_kwargs["map_service"] = map_service
         prompt_composer = PromptComposer(**composer_kwargs)
         if getattr(prompt_composer, "tv_service", None) is None:
             setattr(prompt_composer, "tv_service", tv_service)
+        if getattr(prompt_composer, "transit_service", None) is None:
+            setattr(prompt_composer, "transit_service", transit_service)
+        if getattr(prompt_composer, "map_service", None) is None:
+            setattr(prompt_composer, "map_service", map_service)
 
         orchestrator_kwargs: dict[str, Any] = {
             "db": db,
@@ -874,6 +882,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             bg_kwargs["turn_orchestrator"] = turn_orchestrator
         if "push_dispatcher" in bg_sig.parameters or bg_has_var_kw:
             bg_kwargs["push_dispatcher"] = push_dispatcher
+        if "tv_service" in bg_sig.parameters or bg_has_var_kw:
+            bg_kwargs["tv_service"] = tv_service
         if "minute_sync_interval_seconds" in bg_sig.parameters or bg_has_var_kw:
             raw_minute_sync = os.environ.get(
                 "RP_TOWN_MINUTE_SYNC_INTERVAL_S",
@@ -896,6 +906,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             setattr(background_life, "turn_orchestrator", turn_orchestrator)
         if getattr(background_life, "push_dispatcher", None) is None:
             setattr(background_life, "push_dispatcher", push_dispatcher)
+        if getattr(background_life, "tv_service", None) is None:
+            setattr(background_life, "tv_service", tv_service)
         set_wakeup_cb = getattr(schedule_service, "set_wakeup_callback", None)
         if callable(set_wakeup_cb):
             set_wakeup_cb(background_life.handle_external_wakeup)

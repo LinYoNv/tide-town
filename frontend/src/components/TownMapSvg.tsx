@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   Anchor,
   Bed,
@@ -665,6 +672,148 @@ function GenericWorldMapSvg({
   );
 }
 
+type MapAmbientKind = 'none' | 'rain' | 'snow' | 'fireflies' | 'petals';
+
+function resolveMapAmbientKind(
+  tod: TimeOfDay,
+  weather?: string | null,
+  season?: string | null,
+): MapAmbientKind {
+  const w = (weather ?? '').trim();
+  const s = (season ?? '').trim();
+  if (/(暴雪|大雪|中雪|小雪|阵雪|雪)/.test(w)) return 'snow';
+  if (/(雷雨|暴雨|大雨|中雨|小雨|阵雨|细雨|毛毛雨|雨)/.test(w)) return 'rain';
+  if (tod === 'night') return 'fireflies';
+  const isSpring = s.includes('春');
+  const isClearOrCloudy = !w || /(晴|多云|少云|微风|和风|暖阳|阴|薄雾)/.test(w);
+  if (isSpring && isClearOrCloudy) return 'petals';
+  return 'none';
+}
+
+const RAIN_DROPS: ReadonlyArray<{ left: string; top: string; height: number; dur: string; delay: string }> = [
+  { left: '9%', top: '14%', height: 24, dur: '1.65s', delay: '-0.2s' },
+  { left: '17%', top: '42%', height: 28, dur: '1.9s', delay: '-1.1s' },
+  { left: '25%', top: '22%', height: 22, dur: '1.55s', delay: '-0.6s' },
+  { left: '34%', top: '58%', height: 30, dur: '2.05s', delay: '-1.4s' },
+  { left: '42%', top: '18%', height: 25, dur: '1.75s', delay: '-0.9s' },
+  { left: '51%', top: '48%', height: 28, dur: '1.85s', delay: '-0.3s' },
+  { left: '60%', top: '26%', height: 23, dur: '1.6s', delay: '-1.25s' },
+  { left: '68%', top: '62%', height: 29, dur: '2.0s', delay: '-0.75s' },
+  { left: '76%', top: '16%', height: 24, dur: '1.7s', delay: '-1.5s' },
+  { left: '84%', top: '50%', height: 27, dur: '1.95s', delay: '-0.45s' },
+  { left: '91%', top: '30%', height: 22, dur: '1.62s', delay: '-1.05s' },
+];
+
+const SNOW_FLAKES: ReadonlyArray<{ left: string; top: string; size: number; dur: string; delay: string }> = [
+  { left: '10%', top: '16%', size: 4, dur: '7.4s', delay: '-1.2s' },
+  { left: '19%', top: '46%', size: 5, dur: '8.8s', delay: '-4.6s' },
+  { left: '29%', top: '24%', size: 3.5, dur: '7.0s', delay: '-2.8s' },
+  { left: '39%', top: '60%', size: 5.5, dur: '9.4s', delay: '-6.1s' },
+  { left: '49%', top: '18%', size: 4, dur: '7.8s', delay: '-0.9s' },
+  { left: '59%', top: '52%', size: 4.5, dur: '8.4s', delay: '-5.2s' },
+  { left: '69%', top: '28%', size: 3.5, dur: '7.2s', delay: '-3.4s' },
+  { left: '78%', top: '64%', size: 5, dur: '9.1s', delay: '-7.0s' },
+  { left: '87%', top: '20%', size: 4, dur: '8.0s', delay: '-2.1s' },
+  { left: '93%', top: '44%', size: 3.5, dur: '7.6s', delay: '-4.0s' },
+];
+
+const FIREFLIES: ReadonlyArray<{ left: string; top: string; size: number; dur: string; delay: string }> = [
+  { left: '16%', top: '62%', size: 7, dur: '5.2s', delay: '-0.8s' },
+  { left: '29%', top: '74%', size: 6, dur: '6.4s', delay: '-2.6s' },
+  { left: '45%', top: '56%', size: 7.5, dur: '5.8s', delay: '-1.5s' },
+  { left: '61%', top: '67%', size: 6.5, dur: '6.8s', delay: '-3.9s' },
+  { left: '75%', top: '54%', size: 7, dur: '5.4s', delay: '-2.1s' },
+  { left: '84%', top: '75%', size: 6, dur: '6.2s', delay: '-4.4s' },
+];
+
+const SPRING_PETALS: ReadonlyArray<{ left: string; top: string; dur: string; delay: string }> = [
+  { left: '18%', top: '24%', dur: '10.6s', delay: '-1.8s' },
+  { left: '41%', top: '52%', dur: '12.2s', delay: '-6.4s' },
+  { left: '64%', top: '30%', dur: '11.4s', delay: '-4.1s' },
+  { left: '82%', top: '58%', dur: '10.2s', delay: '-8.3s' },
+];
+
+function MapAmbientOverlay({ kind }: { kind: MapAmbientKind }) {
+  if (kind === 'none') return null;
+  return (
+    <div
+      data-testid="town-ambient-layer"
+      data-ambient={kind}
+      aria-hidden="true"
+      className={`town-ambient-layer town-ambient-layer--${kind}`}
+    >
+      {kind === 'rain' &&
+        RAIN_DROPS.map((drop, idx) => (
+          <span
+            key={`rain-${idx}`}
+            className="town-rain-drop"
+            style={
+              {
+                left: drop.left,
+                height: `${drop.height}px`,
+                '--amb-top': drop.top,
+                '--amb-dur': drop.dur,
+                '--amb-delay': drop.delay,
+              } as CSSProperties
+            }
+          />
+        ))}
+
+      {kind === 'snow' &&
+        SNOW_FLAKES.map((flake, idx) => (
+          <span
+            key={`snow-${idx}`}
+            className="town-snow-flake"
+            style={
+              {
+                left: flake.left,
+                width: `${flake.size}px`,
+                height: `${flake.size}px`,
+                '--amb-top': flake.top,
+                '--amb-dur': flake.dur,
+                '--amb-delay': flake.delay,
+              } as CSSProperties
+            }
+          />
+        ))}
+
+      {kind === 'fireflies' &&
+        FIREFLIES.map((fly, idx) => (
+          <span
+            key={`firefly-${idx}`}
+            className="town-firefly"
+            style={
+              {
+                left: fly.left,
+                top: fly.top,
+                width: `${fly.size}px`,
+                height: `${fly.size}px`,
+                '--amb-dur': fly.dur,
+                '--amb-delay': fly.delay,
+              } as CSSProperties
+            }
+          />
+        ))}
+
+      {kind === 'petals' &&
+        SPRING_PETALS.map((petal, idx) => (
+          <span
+            key={`petal-${idx}`}
+            className="town-petal"
+            style={
+              {
+                left: petal.left,
+                '--amb-top': petal.top,
+                '--amb-dur': petal.dur,
+                '--amb-delay': petal.delay,
+              } as CSSProperties
+            }
+          />
+        ))}
+    </div>
+  );
+}
+
 interface TownMapSvgProps {
   tod: TimeOfDay;
   places: TownMapPlace[];
@@ -674,6 +823,9 @@ interface TownMapSvgProps {
   world?: WorldSummary | null;
   bgImageUrl?: string | null;
   bgNightImageUrl?: string | null;
+  weather?: string | null;
+  season?: string | null;
+  ambientEnabled?: boolean;
   adjustMode?: boolean;
   savingPlaceId?: string | null;
   onSelectPlace: (placeId: string) => void;
@@ -688,6 +840,9 @@ export function TownMapSvg({
   world,
   bgImageUrl,
   bgNightImageUrl,
+  weather,
+  season,
+  ambientEnabled = true,
   adjustMode = false,
   savingPlaceId = null,
   onSelectPlace,
@@ -881,8 +1036,13 @@ export function TownMapSvg({
   const showNightArt = tod === 'night' && Boolean(bgNightImageUrl);
   const dayImgSrc = bgImageUrl ? buildApiUrl(bgImageUrl) : null;
   const nightImgSrc = bgNightImageUrl ? buildApiUrl(bgNightImageUrl) : null;
-  const activeBgSrc = showNightArt ? nightImgSrc : (dayImgSrc || nightImgSrc);
+  const hasDualDayNightArt = Boolean(dayImgSrc && nightImgSrc);
+  const singleBgSrc = dayImgSrc || nightImgSrc;
   const activeBgAlt = showNightArt ? `${worldName}深夜全景底图` : `${worldName}全景底图`;
+  const ambientKind = useMemo(
+    () => (ambientEnabled ? resolveMapAmbientKind(tod, weather, season) : 'none'),
+    [ambientEnabled, tod, weather, season],
+  );
 
   const computePercentCoords = (clientX: number, clientY: number): { x: number; y: number } | null => {
     const el = artFrameRef.current;
@@ -947,16 +1107,38 @@ export function TownMapSvg({
     >
       {/* Art Layer (Full 16:9 on desktop landscape, top 16:10 panoramic frame on narrow/portrait) */}
       <div ref={artFrameRef} className="town-art-frame">
-        {hasCustomArt && activeBgSrc ? (
+        {hasCustomArt && singleBgSrc ? (
           <>
-            <img
-              key={activeBgSrc}
-              data-testid="town-bg-img"
-              src={activeBgSrc}
-              alt={activeBgAlt}
-              decoding="async"
-              className="town-bg-img town-bg-layer"
-            />
+            {hasDualDayNightArt && dayImgSrc && nightImgSrc ? (
+              <>
+                <img
+                  data-testid={showNightArt ? 'town-bg-day-img' : 'town-bg-img'}
+                  src={dayImgSrc}
+                  alt={`${worldName}全景底图`}
+                  aria-hidden={showNightArt || undefined}
+                  decoding="async"
+                  className="town-bg-img town-bg-layer"
+                />
+                <img
+                  data-testid={showNightArt ? 'town-bg-img' : 'town-bg-night-img'}
+                  src={nightImgSrc}
+                  alt={`${worldName}深夜全景底图`}
+                  aria-hidden={!showNightArt || undefined}
+                  decoding="async"
+                  className={`town-bg-img town-bg-layer town-bg-layer--night ${
+                    showNightArt ? 'is-active' : ''
+                  }`}
+                />
+              </>
+            ) : (
+              <img
+                data-testid="town-bg-img"
+                src={singleBgSrc}
+                alt={activeBgAlt}
+                decoding="async"
+                className="town-bg-img town-bg-layer"
+              />
+            )}
             <div className={`town-art-atmosphere ${showNightArt ? 'has-night-art' : ''}`} />
           </>
         ) : useBuiltinSeasideSvg ? (
@@ -1215,6 +1397,8 @@ export function TownMapSvg({
         )}
 
         {!hasCustomArt && <div className="town-tint-overlay" />}
+
+        <MapAmbientOverlay kind={ambientKind} />
 
         {adjustMode && (
           <div className="absolute top-3 left-3 z-20 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/70 text-white text-[11px] font-medium backdrop-blur-xs">

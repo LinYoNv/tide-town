@@ -21,6 +21,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from pydantic import BaseModel, ConfigDict
+from starlette.websockets import WebSocketState
 
 from app.auth.deps import get_container, require_auth
 from app.auth.service import AuthService, AuthSessionInfo
@@ -620,10 +621,22 @@ async def realtime_ws(websocket: WebSocket) -> None:
     ws_hub = _get_ws_hub(container)
 
     await websocket.accept()
-    client = ws_hub.register(websocket, client_type=client_type)
+    client = ws_hub.register(websocket, client_type=client_type, session_id=session.session_id)
     try:
+        # Close TOCTOU window if session was revoked/expired while handshake was accepting.
+        if await auth_service.verify_token(raw_token) is None:
+            logger.info("Closing WebSocket immediately: session no longer active (%s)", session.session_id)
+            ws_hub.unregister(client)
+            await websocket.close(code=4401, reason="session_revoked")
+            return
+
         while True:
             raw_text = await websocket.receive_text()
+            if await auth_service.verify_token(raw_token) is None:
+                logger.info("Closing WebSocket: session revoked or expired (%s)", session.session_id)
+                ws_hub.unregister(client)
+                await websocket.close(code=4401, reason="session_revoked")
+                return
             ws_hub.touch(client)
             try:
                 data = json.loads(raw_text)
@@ -651,5 +664,13 @@ async def realtime_ws(websocket: WebSocket) -> None:
                 logger.debug("Unhandled WS message type=%r from client=%s", msg_type, client.client_type)
     except WebSocketDisconnect:
         pass
+    except RuntimeError as exc:
+        if (
+            getattr(websocket, "application_state", None) == WebSocketState.DISCONNECTED
+            or getattr(websocket, "client_state", None) == WebSocketState.DISCONNECTED
+        ):
+            logger.debug("WebSocket loop exited after connection close (%s): %r", session.session_id, exc)
+        else:
+            raise
     finally:
         ws_hub.unregister(client)

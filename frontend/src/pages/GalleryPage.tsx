@@ -5,15 +5,16 @@ import {
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle, ChevronDown, ChevronUp, ExternalLink, ImageOff, ImagePlus, Images,
-  Layers, Loader2, MapPin, Moon, RefreshCw, Search, Sparkles, Star, Sun, Trash2, X,
+  Layers, Loader2, MapPin, Moon, RefreshCw, Search, Sparkles, Stamp, Star, Sun, Trash2, X,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { ImageLightbox } from '../components/ImageLightbox';
+import { ImageLightbox, type ImageLightboxItem } from '../components/ImageLightbox';
 import { api } from '../lib/api';
 import {
   clearImageGenAssets, deleteImageGenAsset, formatImageByteSize,
   getImageGenHistory, setImageGenAssetPinned, type ImageGenHistoryItem,
 } from '../lib/imageGenApi';
+import { downloadPolaroidPostcard } from '../lib/polaroidPostcard';
 import type { TownPlace } from '../lib/types';
 import { useAppStore } from '../stores/appStore';
 
@@ -514,9 +515,11 @@ function SetBackgroundDialog({ item, places, busy, onConfirm, onClose }: SetBgDi
 export function GalleryPage() {
   const characters = useAppStore((s) => s.characters);
   const places = useAppStore((s) => s.places);
+  const activeWorld = useAppStore((s) => s.activeWorld);
   const refreshWorld = useAppStore((s) => s.refreshWorld);
   const pushToast = useAppStore((s) => s.pushToast);
   const pushApiError = useAppStore((s) => s.pushApiError);
+  const worldName = activeWorld?.name || '潮汐小镇';
 
   const searchInputId = useId();
   const reqSeqRef = useRef(0);
@@ -532,8 +535,8 @@ export function GalleryPage() {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [brokenIds, setBrokenIds] = useState<Record<string, boolean>>({});
   const [measuredRatios, setMeasuredRatios] = useState<Record<string, number>>({});
-  const [busyMap, setBusyMap] = useState<Record<string, 'pin' | 'adopt'>>({});
-  const [lightboxItem, setLightboxItem] = useState<ImageGenHistoryItem | null>(null);
+  const [busyMap, setBusyMap] = useState<Record<string, 'pin' | 'adopt' | 'postcard'>>({});
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [setBgTarget, setSetBgTarget] = useState<ImageGenHistoryItem | null>(null);
   const [settingBg, setSettingBg] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ImageGenHistoryItem | null>(null);
@@ -664,16 +667,44 @@ export function GalleryPage() {
     }
   };
 
+  const handleExportPostcard = async (item: ImageGenHistoryItem, cardTitle: string) => {
+    if (busyMap[item.id]) return;
+    setBusyMap((p) => ({ ...p, [item.id]: 'postcard' }));
+    try {
+      const filename = await downloadPolaroidPostcard({
+        kind: 'photo',
+        title: cardTitle,
+        subtitle: formatCreatedAt(item.created_at),
+        content: item.prompt || '',
+        imageUrl: item.url,
+        dateStr: item.created_at ? item.created_at.slice(0, 10) : '',
+        worldName,
+      });
+      pushToast({ type: 'success', message: `已导出拍立得明信片（${filename}）` });
+    } catch (err) {
+      pushApiError(err, '生成拍立得明信片失败');
+    } finally {
+      clearBusy(item.id);
+    }
+  };
+
   const handleConfirmDelete = async () => {
     if (!deleteTarget || deleting) return;
     setDeleting(true);
     try {
       const res = await deleteImageGenAsset(deleteTarget.id);
       const freed = res.freed_bytes || deleteTarget.bytes || 0;
+      const deletedIdx = items.findIndex((x) => x.id === deleteTarget.id);
       const remaining = items.filter((x) => x.id !== deleteTarget.id);
       setItems(remaining);
       setStats((s) => ({ ...s, total: Math.max(0, s.total - 1), count: Math.max(0, s.count - 1), bytes: Math.max(0, s.bytes - freed) }));
-      if (lightboxItem?.id === deleteTarget.id) setLightboxItem(null);
+      setLightboxIndex((cur) => {
+        if (cur === null) return null;
+        if (remaining.length === 0) return null;
+        if (deletedIdx === cur) return null;
+        if (deletedIdx >= 0 && deletedIdx < cur) return cur - 1;
+        return Math.min(cur, remaining.length - 1);
+      });
       if (setBgTarget?.id === deleteTarget.id) setSetBgTarget(null);
       setDeleteTarget(null);
       pushToast({ type: 'success', message: `已删除图片（释放 ${formatImageByteSize(freed)}）` });
@@ -697,7 +728,35 @@ export function GalleryPage() {
     } catch (err) { pushApiError(err, '清空未收藏图片失败'); } finally { setClearing(false); }
   };
 
-  const lightboxDegrade = getGalleryCharRefDegrade(lightboxItem);
+  const lightboxItems = useMemo<ImageLightboxItem[]>(() => {
+    return items.map((item) => {
+      const charName = item.character_name || (item.character_id ? charNameMap.get(item.character_id) ?? '' : '');
+      const degrade = getGalleryCharRefDegrade(item);
+      return {
+        src: item.url,
+        alt: `${charName || '生图'}大图预览`,
+        caption: item.prompt || undefined,
+        metaNode: degrade ? (
+          <>
+            {renderGalleryCharRefDegradedBadge(degrade, 'lightbox')}
+            {degrade.reason && (
+              <p
+                data-testid="gallery-img-charref-reason"
+                className="max-w-full text-center text-[11px] leading-relaxed text-[#FDE68A] break-words [overflow-wrap:anywhere]"
+              >
+                降级原因：{degrade.reason}
+              </p>
+            )}
+          </>
+        ) : undefined,
+      };
+    });
+  }, [items, charNameMap]);
+
+  const activeLightbox =
+    lightboxIndex !== null && lightboxIndex >= 0 && lightboxIndex < lightboxItems.length
+      ? lightboxItems[lightboxIndex]
+      : null;
 
   return (
     <div data-testid="gallery-page" className="max-w-7xl mx-auto w-full px-3.5 sm:px-6 py-5 sm:py-7 space-y-5">
@@ -796,7 +855,7 @@ export function GalleryPage() {
                 : 'grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-4'
             }
           >
-            {items.map((item) => {
+            {items.map((item, itemIdx) => {
               const kindMeta = KIND_MAP[item.kind] ?? FALLBACK_KIND;
               const backendLabel = BACKEND_LABELS[item.backend_type] ?? item.backend_type;
               const charLabel = resolveCharName(item);
@@ -826,7 +885,7 @@ export function GalleryPage() {
                   >
                     <button
                       type="button"
-                      onClick={() => setLightboxItem(item)}
+                      onClick={() => setLightboxIndex(itemIdx)}
                       aria-label={`查看大图：${cardTitle}`}
                       className={`absolute inset-0 w-full h-full cursor-zoom-in group ${
                         isContainedFrame
@@ -945,6 +1004,10 @@ export function GalleryPage() {
                           <span className="truncate"><span className="hidden sm:inline">设为</span>参考图</span>
                         </button>
                       )}
+                      <button type="button" data-testid={`gallery-postcard-${item.id}`} disabled={busyKind === 'postcard'} aria-label={`导出明信片（${cardTitle}）`} onClick={() => void handleExportPostcard(item, cardTitle)} className={`${ACT_BASE} border-[#EBD2AD] bg-[#FEF6EB] hover:bg-[#FBEAD3] text-[#8E571B]`}>
+                        {busyKind === 'postcard' ? <Loader2 className="w-3 h-3 shrink-0 motion-safe:animate-spin" aria-hidden="true" /> : <Stamp className="w-3 h-3 shrink-0" aria-hidden="true" />}
+                        <span className="truncate">明信片</span>
+                      </button>
                       <button type="button" data-testid={`gallery-delete-${item.id}`} aria-label={`删除 ${cardTitle}`} onClick={() => setDeleteTarget(item)} className={`sm:ml-auto ${ACT_BASE} border-[#E8E0D5] bg-white hover:border-[#F3C4C1] hover:bg-[#FDF0EF] hover:text-[#A63530] text-[#7D7066]`}>
                         <Trash2 className="w-3 h-3 shrink-0" aria-hidden="true" /><span className="truncate">删除</span>
                       </button>
@@ -967,25 +1030,14 @@ export function GalleryPage() {
       )}
 
       <ImageLightbox
-        src={lightboxItem?.url ?? null}
-        alt={lightboxItem ? `${resolveCharName(lightboxItem) || '生图'}大图预览` : '大图预览'}
-        caption={lightboxItem?.prompt || undefined}
-        metaNode={
-          lightboxDegrade ? (
-            <>
-              {renderGalleryCharRefDegradedBadge(lightboxDegrade, 'lightbox')}
-              {lightboxDegrade.reason && (
-                <p
-                  data-testid="gallery-img-charref-reason"
-                  className="max-w-full text-center text-[11px] leading-relaxed text-[#FDE68A] break-words [overflow-wrap:anywhere]"
-                >
-                  降级原因：{lightboxDegrade.reason}
-                </p>
-              )}
-            </>
-          ) : undefined
-        }
-        onClose={() => setLightboxItem(null)}
+        src={activeLightbox?.src ?? null}
+        alt={activeLightbox?.alt ?? '大图预览'}
+        caption={activeLightbox?.caption}
+        metaNode={activeLightbox?.metaNode}
+        items={lightboxItems}
+        initialIndex={lightboxIndex ?? 0}
+        onIndexChange={setLightboxIndex}
+        onClose={() => setLightboxIndex(null)}
       />
 
       <SetBackgroundDialog

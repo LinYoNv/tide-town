@@ -94,6 +94,8 @@ interface AppState {
 
   pushToast: PushToastFn;
   pushApiError: (err: unknown, fallbackMessage?: string) => void;
+  pauseToast: (id: string) => void;
+  resumeToast: (id: string) => void;
   dismissToast: (id: string) => void;
   setMovedNotice: (notice: CharacterMovedNotice | null) => void;
   setCharacterTransit: (transit: CharacterTransit) => void;
@@ -104,7 +106,27 @@ interface AppState {
 const REFRESH_WORLD_DEBOUNCE_MS = 250;
 const PHONE_UNREAD_MIN_INTERVAL_MS = 1500;
 
+interface ToastTimerEntry {
+  initialDurationMs: number;
+  remainingMs: number;
+  startedAt: number | null;
+  timerId: ReturnType<typeof setTimeout> | null;
+  paused: boolean;
+}
+
 let toastSeq = 0;
+const toastTimers = new Map<string, ToastTimerEntry>();
+
+function clearToastTimer(id: string): void {
+  const entry = toastTimers.get(id);
+  if (!entry) return;
+  if (entry.timerId !== null) {
+    clearTimeout(entry.timerId);
+    entry.timerId = null;
+  }
+  toastTimers.delete(id);
+}
+
 let refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let refreshWaiters: Array<() => void> = [];
 let inflightWorldRefresh: Promise<void> | null = null;
@@ -881,7 +903,18 @@ export const useAppStore = create<AppState>((set, get) => {
           : toastOrText;
       const { durationMs, ...toastFields } = normalized;
       const id = `t_${++toastSeq}`;
-      set((prev) => ({ toasts: [...prev.toasts.slice(-3), { ...toastFields, id }] }));
+      const evictedIds: string[] = [];
+      set((prev) => {
+        if (prev.toasts.length >= 4) {
+          for (const old of prev.toasts.slice(0, prev.toasts.length - 3)) {
+            evictedIds.push(old.id);
+          }
+        }
+        return { toasts: [...prev.toasts.slice(-3), { ...toastFields, id }] };
+      });
+      for (const oldId of evictedIds) {
+        clearToastTimer(oldId);
+      }
       if (typeof window !== 'undefined') {
         const defaultDuration =
           toastFields.type === 'error'
@@ -893,9 +926,17 @@ export const useAppStore = create<AppState>((set, get) => {
           typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0
             ? durationMs
             : defaultDuration;
-        window.setTimeout(() => {
+        const timerId = setTimeout(() => {
+          clearToastTimer(id);
           set((prev) => ({ toasts: prev.toasts.filter((t) => t.id !== id) }));
         }, duration);
+        toastTimers.set(id, {
+          initialDurationMs: duration,
+          remainingMs: duration,
+          startedAt: Date.now(),
+          timerId,
+          paused: false,
+        });
       }
     }) as PushToastFn,
 
@@ -921,7 +962,40 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
+    pauseToast: (id) => {
+      const entry = toastTimers.get(id);
+      if (!entry || entry.paused) return;
+      if (entry.timerId !== null) {
+        clearTimeout(entry.timerId);
+        entry.timerId = null;
+      }
+      const elapsed = entry.startedAt !== null ? Math.max(0, Date.now() - entry.startedAt) : 0;
+      const rawRemaining = Math.max(0, entry.remainingMs - elapsed);
+      const graceFloor = Math.min(entry.initialDurationMs, 600);
+      entry.remainingMs = Math.max(graceFloor, rawRemaining);
+      entry.startedAt = null;
+      entry.paused = true;
+    },
+
+    resumeToast: (id) => {
+      if (typeof window === 'undefined') return;
+      const entry = toastTimers.get(id);
+      if (!entry || !entry.paused) return;
+      if (!get().toasts.some((t) => t.id === id)) {
+        clearToastTimer(id);
+        return;
+      }
+      const delay = Math.max(50, entry.remainingMs);
+      entry.paused = false;
+      entry.startedAt = Date.now();
+      entry.timerId = setTimeout(() => {
+        clearToastTimer(id);
+        set((prev) => ({ toasts: prev.toasts.filter((t) => t.id !== id) }));
+      }, delay);
+    },
+
     dismissToast: (id) => {
+      clearToastTimer(id);
       set((prev) => ({ toasts: prev.toasts.filter((t) => t.id !== id) }));
     },
 

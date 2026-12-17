@@ -10,6 +10,7 @@ import math
 import re
 import secrets
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -874,6 +875,19 @@ class MapService:
         self.ws_hub = ws_hub
         self.transit_service = transit_service
         self.tv_service = tv_service
+        self._last_user_enter: tuple[str, float] | None = None
+
+    def get_recent_user_entry(self, room_id: str, window_seconds: int = 180) -> float | None:
+        """Return UTC epoch timestamp of the user's latest room switch into ``room_id`` if within ``window_seconds``."""
+        if not room_id or window_seconds <= 0 or self._last_user_enter is None:
+            return None
+        recorded_room_id, entered_ts = self._last_user_enter
+        if recorded_room_id != room_id:
+            return None
+        age = time.time() - float(entered_ts)
+        if -1.0 <= age <= float(window_seconds):
+            return float(entered_ts)
+        return None
 
     async def _notify_tv_room_removed(self, world_id: str, room_id: str) -> None:
         if self.tv_service is None:
@@ -2938,6 +2952,8 @@ class MapService:
 
         prev_room_id = await self.db.get_config("user_room_id")
         await self.db.set_config("user_room_id", room_id)
+        if prev_room_id != room_id:
+            self._last_user_enter = (room_id, time.time())
 
         place = _row_to_place(place_row, self.settings)
         room = _row_to_room(room_row, place["floors"])
@@ -3049,6 +3065,8 @@ class MapService:
     ) -> None:
         if not deleted_room_ids:
             return
+        if self._last_user_enter is not None and self._last_user_enter[0] in deleted_room_ids:
+            self._last_user_enter = None
         async with conn.execute("SELECT value_json FROM system_config WHERE key = 'user_room_id'") as cur:
             row = await cur.fetchone()
         if row is None:

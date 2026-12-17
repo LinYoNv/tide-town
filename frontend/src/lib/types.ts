@@ -31,10 +31,41 @@ export interface ApiErrorBody {
 
 export interface AuthMeResponse {
   authenticated: boolean;
+  session_id?: string;
   device_name?: string;
   device_type?: string;
   expires_at?: string;
+  is_default_password?: boolean;
 }
+
+export interface AuthSessionItem {
+  id: string;
+  device_name: string;
+  device_type: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  is_current: boolean;
+}
+
+export interface AuthSessionsResponse {
+  sessions: AuthSessionItem[];
+  total: number;
+}
+
+export interface ChangePasswordPayload {
+  old_password: string;
+  new_password: string;
+  revoke_other_sessions?: boolean;
+}
+
+export interface ChangePasswordResponse {
+  ok: boolean;
+  revoked_sessions_count: number;
+  is_default_password: boolean;
+}
+
+export type WorldScope = 'active' | 'all';
 
 export interface LoginRequest {
   password: string;
@@ -1281,6 +1312,8 @@ export interface CurrentOutfit {
   image_url: string | null;
   image_style?: WardrobeImageStyle;
   source: OutfitLogSource | string;
+  item_source?: WardrobeItemSource | string | null;
+  wear_count?: number | null;
   locked_by_user: boolean;
   updated_at: string;
 }
@@ -1527,6 +1560,8 @@ export interface MemoirImageItem extends CharReferenceStatusFields {
   kind: string;
   prompt: string;
   asset_url: string;
+  message_id?: number | null;
+  room_key?: string | null;
   width: number | null;
   height: number | null;
   pinned: boolean;
@@ -1545,6 +1580,27 @@ export interface MemoirBackstageItem {
   trace_id: string | null;
   local_time: string;
   created_at: string;
+}
+
+export interface MemoirTvWatchBookmarkedQuote {
+  message_id: number;
+  sender_name: string;
+  content: string;
+  note: string;
+  local_time: string;
+}
+
+export interface MemoirTvWatchItem {
+  date: string;
+  title: string;
+  source_kind: string;
+  world_id?: string | null;
+  world_name?: string | null;
+  room_id?: string | null;
+  room_label?: string | null;
+  companions: string[];
+  message_count: number;
+  bookmarked_quotes: MemoirTvWatchBookmarkedQuote[];
 }
 
 export interface MemoirSummary {
@@ -1567,13 +1623,23 @@ export interface MemoirDayGroup {
   outfits: MemoirOutfitItem[];
   images: MemoirImageItem[];
   backstage: MemoirBackstageItem[];
+  tv_watchlist?: MemoirTvWatchItem[];
 }
 
 export interface MemoirResponse {
   month: string;
+  days_window?: number | null;
+  start_date?: string;
+  end_date?: string;
+  range_label?: string;
+  world_scope?: WorldScope;
+  world_id?: string;
+  world_name?: string;
+  scope_note?: string;
   timezone: string;
   total_days: number;
   summary: MemoirSummary;
+  tv_watchlist?: MemoirTvWatchItem[];
   days: MemoirDayGroup[];
 }
 
@@ -1973,4 +2039,155 @@ export interface WorldSingleAssetResult {
   asset_url: string;
   prompt_used: string;
   backend_used: string;
+}
+
+// --- v1.1.0 Ops, Fridge Notes, Bond Book & Character Packs ---
+
+export interface StorageMediaDirStat {
+  name: string;
+  exists: boolean;
+  file_count: number;
+  bytes: number;
+}
+
+export interface StorageStatusResponse {
+  db_size_bytes: number;
+  wal_size_bytes: number;
+  media_dirs: StorageMediaDirStat[];
+  total_bytes: number;
+  scheduler_running: boolean;
+  app_version: string;
+}
+
+export interface SystemReadinessResponse {
+  has_chat_main: boolean;
+  active_character_count: number;
+  is_default_password: boolean;
+  ready: boolean;
+}
+
+export interface LlmRouteStatItem {
+  route_name: string;
+  call_count: number;
+  error_count: number;
+  avg_latency_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_hit_ratio: number;
+}
+
+export interface LlmStatsResponse {
+  hours: number;
+  since: string;
+  retained_trace_count?: number;
+  trace_max_rows?: number;
+  may_be_truncated?: boolean;
+  oldest_retained_at?: string | null;
+  total: Omit<LlmRouteStatItem, 'route_name'>;
+  routes: LlmRouteStatItem[];
+}
+
+export interface FridgeNote {
+  id: string;
+  text: string;
+  ttl_hours: 24 | 48 | number;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface FridgeNotesResponse {
+  notes: FridgeNote[];
+  max_count: number;
+}
+
+export interface FridgeNoteCreateResponse extends FridgeNotesResponse {
+  note: FridgeNote;
+}
+
+export interface FridgeNoteDeleteResponse extends FridgeNotesResponse {
+  ok: boolean;
+  deleted_id: string;
+}
+
+export interface CharacterBondMilestone {
+  days_together: number;
+  first_met_date: string | null;
+  rooms_chatted_count: number;
+  total_messages: number;
+  bookmarked_count: number;
+  diary_count: number;
+  next_important_date: UpcomingDateItem | null;
+}
+
+export interface CharacterBondImprintItem {
+  id: number;
+  tier: string;
+  atom_type: string;
+  imprint_level: string;
+  subject: string;
+  content: string;
+  evidence_excerpt: string | null;
+  topics: string[];
+  importance: number;
+  event_time: string | null;
+  created_at: string;
+}
+
+export interface CharacterBondSocialPeer {
+  character_id: string;
+  name: string;
+  avatar_url: string | null;
+  interaction_count: number;
+  backstage_count: number;
+  memory_edge_count: number;
+  recent_summary: string;
+  last_together_at: string | null;
+}
+
+export interface CharacterBondCondition {
+  label: string;
+  description: string;
+  category: string;
+}
+
+export interface CharacterBondMoodWarmth {
+  mood_whisper: string | null;
+  tone_summary: string;
+  sleep_state: SleepState | string;
+  active_conditions: CharacterBondCondition[];
+}
+
+export interface CharacterBondBookResponse {
+  character: {
+    id: string;
+    name: string;
+    avatar_url: string | null;
+    short_bio: string;
+    created_at: string;
+  };
+  milestones: CharacterBondMilestone;
+  core_cards: Array<{
+    id: number;
+    label: string;
+    kind: string;
+    content: string;
+    priority: number;
+    updated_by: string;
+    updated_at: string;
+  }>;
+  imprints: CharacterBondImprintItem[];
+  social_circle: CharacterBondSocialPeer[];
+  mood_warmth: CharacterBondMoodWarmth;
+}
+
+export interface CharacterImportCardResponse {
+  character: Character;
+  source_format: string;
+  wardrobe_items: WardrobeItem[];
+  imported_wardrobe_count: number;
+  imported_core_cards_count: number;
+  tags: string[];
+  starter_generated: boolean;
+  starter_error: string | null;
 }

@@ -14,6 +14,7 @@ import {
   BookOpen,
   CalendarHeart,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -33,6 +34,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Shirt,
   SlidersHorizontal,
   Sparkles,
@@ -40,13 +42,15 @@ import {
   Theater,
   Trash2,
   Users,
+  Wind,
   X,
 } from 'lucide-react';
+import { FridgeNotesCard } from '../components/FridgeNotesCard';
 import { PlaceFloorplanView } from '../components/PlaceFloorplanView';
 import { PlaceRoomsView } from '../components/PlaceRoomsView';
 import { StorybookAvatar } from '../components/StorybookAvatar';
 import { TownMapSvg } from '../components/TownMapSvg';
-import { api, buildApiUrl } from '../lib/api';
+import { api, buildApiUrl, isCharacterTransitExpired } from '../lib/api';
 import type {
   FloorItemInput,
   MapAssetRole,
@@ -54,6 +58,7 @@ import type {
   MapConfig,
   PlaceFloor,
   PlaceRoomDetail,
+  SystemReadinessResponse,
   TimeOfDay,
   TimeOfDayChoice,
   TownDigestResponse,
@@ -61,11 +66,12 @@ import type {
 } from '../lib/types';
 import { getPlaceCategoryLabel, PLACE_CATEGORY_OPTIONS } from '../lib/worldThemes';
 import { townWs } from '../lib/ws';
-import { findRoomMeta, useAppStore } from '../stores/appStore';
+import { findRoomMeta, isSameRoomAsUser, useAppStore } from '../stores/appStore';
 
 const TOD_STORAGE_KEY = 'rp_town_tod_choice';
 const DIGEST_COLLAPSED_KEY = 'rp_town_digest_collapsed';
 const CUSTOM_WORLD_BANNER_DISMISSED_KEY = 'rp_town_custom_world_banner_dismissed';
+const AMBIENT_ENABLED_STORAGE_KEY = 'rp_town_ambient_enabled';
 const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--t-accent)]';
 const MODAL_FOCUS_RING =
@@ -200,6 +206,14 @@ function readStoredCustomWorldBannerDismissed(): boolean {
   }
 }
 
+function readStoredAmbientEnabled(): boolean {
+  try {
+    return localStorage.getItem(AMBIENT_ENABLED_STORAGE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
 function isImeEnter(e: ReactKeyboardEvent<HTMLInputElement>): boolean {
   if (e.key !== 'Enter') return false;
   return e.nativeEvent.isComposing || e.keyCode === 229;
@@ -224,6 +238,7 @@ export function TownMapPage() {
 
   const storePlaces = useAppStore((s) => s.places);
   const storeChars = useAppStore((s) => s.characters);
+  const transitsByChar = useAppStore((s) => s.transitsByChar);
   const storeUserRoomId = useAppStore((s) => s.userRoomId);
   const systemConfig = useAppStore((s) => s.systemConfig);
   const activeWorld = useAppStore((s) => s.activeWorld);
@@ -253,6 +268,22 @@ export function TownMapPage() {
   const [loadingDigest, setLoadingDigest] = useState(false);
   const [digestCollapsed, setDigestCollapsed] = useState<boolean>(readStoredDigestCollapsed);
   const digestBodyId = useId();
+
+  // C3 System readiness check card & D5 fridge refresh ticker
+  const [readiness, setReadiness] = useState<SystemReadinessResponse | null>(null);
+  const [fridgeRefreshSeq, setFridgeRefreshSeq] = useState(0);
+  const [ambientEnabled, setAmbientEnabled] = useState<boolean>(readStoredAmbientEnabled);
+
+  // B3 Horizontal scroll fade IntersectionObserver fallback for Row 2 toolbar
+  const row2ScrollRef = useRef<HTMLDivElement | null>(null);
+  const row2StartSentinelRef = useRef<HTMLSpanElement | null>(null);
+  const row2EndSentinelRef = useRef<HTMLSpanElement | null>(null);
+  const needsHScrollFallback = useMemo(() => {
+    if (typeof window === 'undefined' || typeof CSS === 'undefined' || typeof CSS.supports !== 'function') {
+      return false;
+    }
+    return !CSS.supports('animation-timeline', 'scroll()');
+  }, []);
 
   const [l1Mode, setL1Mode] = useState<'map' | 'list'>('map');
   const [l2ViewMode, setL2ViewMode] = useState<'floorplan' | 'list'>('floorplan');
@@ -318,6 +349,7 @@ export function TownMapPage() {
   placeIdRef.current = placeId;
   const townMapInFlightRef = useRef<Promise<void> | null>(null);
   const digestInFlightRef = useRef<Promise<void> | null>(null);
+  const readinessInFlightRef = useRef<Promise<void> | null>(null);
   const placeDetailInFlightRef = useRef<{ placeId: string; promise: Promise<void> } | null>(null);
   const lastSelfMoveAtRef = useRef<number>(0);
 
@@ -453,6 +485,24 @@ export function TownMapPage() {
     return task;
   }, []);
 
+  const fetchReadiness = useCallback(async () => {
+    if (readinessInFlightRef.current) {
+      return readinessInFlightRef.current;
+    }
+    const task = (async () => {
+      try {
+        const res = await api.getSystemReadiness();
+        setReadiness(res);
+      } catch {
+        // Non-fatal: readiness card degrades silently if endpoint is unavailable
+      } finally {
+        readinessInFlightRef.current = null;
+      }
+    })();
+    readinessInFlightRef.current = task;
+    return task;
+  }, []);
+
   const fetchPlaceDetail = useCallback(async (pid: string) => {
     if (placeDetailInFlightRef.current && placeDetailInFlightRef.current.placeId === pid) {
       return placeDetailInFlightRef.current.promise;
@@ -484,7 +534,45 @@ export function TownMapPage() {
   useEffect(() => {
     void fetchTownMap(false);
     void fetchTownDigest(false);
-  }, [fetchTownMap, fetchTownDigest]);
+    void fetchReadiness();
+  }, [fetchTownMap, fetchTownDigest, fetchReadiness]);
+
+  // IntersectionObserver fallback for Row 2 horizontal scroll fade when scroll-driven animations are unsupported
+  useEffect(() => {
+    if (!needsHScrollFallback) return;
+    const scroller = row2ScrollRef.current;
+    const startEl = row2StartSentinelRef.current;
+    const endEl = row2EndSentinelRef.current;
+    if (!scroller || !startEl || !endEl || typeof IntersectionObserver === 'undefined') return;
+
+    let startVisible = true;
+    let endVisible = true;
+    const syncClasses = () => {
+      const scrollable = scroller.scrollWidth > scroller.clientWidth + 1;
+      scroller.classList.toggle('more-start', scrollable && !startVisible);
+      scroller.classList.toggle('more-end', scrollable && !endVisible);
+    };
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.target === startEl) startVisible = entry.isIntersecting;
+          if (entry.target === endEl) endVisible = entry.isIntersecting;
+        }
+        syncClasses();
+      },
+      { root: scroller, threshold: 0, rootMargin: '1px' },
+    );
+
+    observer.observe(startEl);
+    observer.observe(endEl);
+    window.addEventListener('resize', syncClasses);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', syncClasses);
+      scroller.classList.remove('more-start', 'more-end');
+    };
+  }, [needsHScrollFallback]);
 
   useEffect(() => {
     if (prevWorldIdRef.current && activeWorldId && prevWorldIdRef.current !== activeWorldId) {
@@ -785,17 +873,31 @@ export function TownMapPage() {
     });
   };
 
+  const handleToggleAmbient = () => {
+    setAmbientEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(AMBIENT_ENABLED_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
   const syncAllTownViews = useCallback(async () => {
+    setFridgeRefreshSeq((seq) => seq + 1);
     const tasks: Array<Promise<unknown>> = [
       refreshWorld({ immediate: true }),
       fetchTownMap(true),
       fetchTownDigest(true),
+      fetchReadiness(),
     ];
     if (placeIdRef.current) {
       tasks.push(fetchPlaceDetail(placeIdRef.current));
     }
     await Promise.all(tasks);
-  }, [refreshWorld, fetchTownMap, fetchTownDigest, fetchPlaceDetail]);
+  }, [refreshWorld, fetchTownMap, fetchTownDigest, fetchReadiness, fetchPlaceDetail]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -1306,6 +1408,118 @@ export function TownMapPage() {
     return digest.important_events.filter((ev) => !upcomingTitles.has(ev));
   }, [digest]);
 
+  // E2 Live Room Portal companions & incoming walkers for the map topbar capsule
+  const sameRoomCompanions = useMemo(() => {
+    if (!effectiveUserRoomId) return [];
+    return enabledChars.filter((c) => isSameRoomAsUser(c, effectiveUserRoomId));
+  }, [enabledChars, effectiveUserRoomId]);
+
+  const incomingToUserRoomNames = useMemo(() => {
+    if (!effectiveUserRoomId) return [];
+    const nowMs = Date.now();
+    const charNameById = new Map(storeChars.map((c) => [c.id, c.name]));
+    const names: string[] = [];
+    for (const transit of Object.values(transitsByChar)) {
+      if (
+        transit &&
+        transit.to_room_id === effectiveUserRoomId &&
+        transit.from_room_id !== effectiveUserRoomId &&
+        !isCharacterTransitExpired(transit, undefined, nowMs)
+      ) {
+        names.push(transit.character_name || charNameById.get(transit.character_id) || '居民');
+      }
+    }
+    return names;
+  }, [transitsByChar, effectiveUserRoomId, storeChars]);
+
+  const mapLocationPortalTarget =
+    effectiveUserRoomId && currentLoc ? `/room/${encodeURIComponent(effectiveUserRoomId)}` : '/town';
+
+  const mapLocationPortalAriaLabel = useMemo(() => {
+    const base =
+      currentLoc && effectiveUserRoomId
+        ? `一键回到当前房间：${currentLoc.placeName} ${currentLoc.roomName}`
+        : `${worldShortName}漫步中`;
+    const extras: string[] = [];
+    if (sameRoomCompanions.length > 0) {
+      extras.push(`此刻同室：${sameRoomCompanions.map((c) => c.name).join('、')}`);
+    }
+    if (incomingToUserRoomNames.length > 0) {
+      extras.push(`有人正走来：${incomingToUserRoomNames.join('、')}`);
+    }
+    return extras.length > 0 ? `${base}（${extras.join('；')}）` : base;
+  }, [currentLoc, effectiveUserRoomId, worldShortName, sameRoomCompanions, incomingToUserRoomNames]);
+
+  // E4 Golden ribbon badge when today has an anniversary, festival, or solar term
+  const todayRibbonBadge = useMemo(() => {
+    if (!digest) return null;
+    const todayDate = digest.upcoming_dates?.find((item) => item.is_today);
+    const festival = digest.festival?.trim() || '';
+    const solarTerm = digest.solar_term?.trim() || '';
+    if (todayDate) {
+      const noteParts = [
+        todayDate.note?.trim() || '',
+        festival ? `节日：${festival}` : '',
+        solarTerm ? `节气：${solarTerm}` : '',
+      ].filter(Boolean);
+      return {
+        kind: 'anniversary' as const,
+        label: `今天 · ${todayDate.title}`,
+        title: noteParts.length > 0 ? `${todayDate.title}（${noteParts.join(' · ')}）` : `今日纪念日：${todayDate.title}`,
+      };
+    }
+    if (festival) {
+      return {
+        kind: 'festival' as const,
+        label: festival,
+        title: solarTerm ? `今日节日：${festival} · 节气：${solarTerm}` : `今日节日：${festival}`,
+      };
+    }
+    if (solarTerm) {
+      return {
+        kind: 'solar_term' as const,
+        label: solarTerm,
+        title: `今日节气：${solarTerm}`,
+      };
+    }
+    return null;
+  }, [digest]);
+
+  const readinessSteps = useMemo(() => {
+    if (!readiness) return [];
+    return [
+      {
+        id: 'chat-main',
+        title: '配置主对话模型（chat_main）',
+        desc: '接入并绑定主对话模型，居民就能自然开口交流',
+        done: readiness.has_chat_main,
+        to: '/settings',
+        actionLabel: '去配置模型',
+      },
+      {
+        id: 'characters',
+        title: '创建或启用第 1 位居民',
+        desc: '添加角色或导入角色卡，让小镇迎来第一位陪伴者',
+        done: readiness.active_character_count > 0,
+        to: '/characters',
+        actionLabel: '去管理角色',
+      },
+      {
+        id: 'password',
+        title: '修改默认弱口令（rp-town-dev）',
+        desc: '前往设置页安全卡更换个人访问密码，守住私密空间',
+        done: !readiness.is_default_password,
+        to: '/settings',
+        actionLabel: '去修改密码',
+      },
+    ];
+  }, [readiness]);
+
+  const readinessDoneCount = useMemo(
+    () => readinessSteps.filter((step) => step.done).length,
+    [readinessSteps],
+  );
+
   return (
     <div
       className="town-style-a app-page-bleed w-full min-w-0 flex-1"
@@ -1336,12 +1550,68 @@ export function TownMapPage() {
                 </span>
               </span>
 
-              <span data-testid="town-location-pill" className="town-me-tag min-w-0">
+              <Link
+                to={mapLocationPortalTarget}
+                data-testid="town-location-pill"
+                aria-label={mapLocationPortalAriaLabel}
+                title={mapLocationPortalAriaLabel}
+                className={`town-me-tag town-me-tag--portal min-w-0 max-w-full ${FOCUS_RING}`}
+              >
                 <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
-                <span className="truncate max-w-[165px] sm:max-w-none">
+                <span className="truncate max-w-[140px] sm:max-w-none">
                   你在：{currentLoc ? `${currentLoc.placeName} · ${currentLoc.roomName}` : `${worldShortName}漫步中`}
                 </span>
-              </span>
+                {sameRoomCompanions.length > 0 && (
+                  <span
+                    className="tide-mini-avatar-stack inline-flex items-center -space-x-1.5 shrink-0 ml-0.5"
+                    aria-hidden="true"
+                  >
+                    {sameRoomCompanions.slice(0, 3).map((ch) => (
+                      <span
+                        key={ch.id}
+                        className="inline-flex rounded-full ring-1 ring-white/90"
+                        title={ch.name}
+                      >
+                        <StorybookAvatar char={ch} size={18} showMoodDot={false} />
+                      </span>
+                    ))}
+                    {sameRoomCompanions.length > 3 && (
+                      <span
+                        className="inline-flex items-center justify-center h-[18px] min-w-[18px] px-1 rounded-full text-[9.5px] font-bold tabular-nums ring-1 ring-white/90"
+                        style={{ background: 'var(--t-surface-solid)', color: 'var(--t-ink)' }}
+                      >
+                        +{sameRoomCompanions.length - 3}
+                      </span>
+                    )}
+                  </span>
+                )}
+                {incomingToUserRoomNames.length > 0 && (
+                  <span
+                    data-testid="town-portal-incoming-dot"
+                    role="img"
+                    aria-label="有人正走来"
+                    title={`有人正走来：${incomingToUserRoomNames.join('、')}`}
+                    className="tide-portal-incoming-dot ml-0.5"
+                  />
+                )}
+              </Link>
+
+              {todayRibbonBadge && (
+                <span
+                  data-testid="town-today-ribbon-badge"
+                  title={todayRibbonBadge.title}
+                  className="town-ribbon-badge min-w-0 shrink-0"
+                >
+                  {todayRibbonBadge.kind === 'anniversary' ? (
+                    <CalendarHeart className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="truncate max-w-[155px] sm:max-w-[220px]">
+                    {todayRibbonBadge.label}
+                  </span>
+                </span>
+              )}
             </div>
 
             <button
@@ -1355,8 +1625,19 @@ export function TownMapPage() {
             </button>
           </div>
 
-          {/* Row 2: Actions (single compact scroll strip on narrow mobile, wrapped pills on sm+) */}
-          <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar sm:flex-wrap sm:overflow-visible pb-0.5 sm:pb-0">
+          {/* Row 2: Actions (single compact scroll strip on narrow mobile with fade affordance, wrapped pills on sm+) */}
+          <div
+            ref={row2ScrollRef}
+            data-testid="town-toolbar-actions"
+            className="town-toolbar-actions tide-hscroll-fade min-w-0 max-w-full flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar sm:flex-wrap sm:overflow-visible pb-0.5 sm:pb-0"
+          >
+            {needsHScrollFallback && (
+              <span
+                ref={row2StartSentinelRef}
+                aria-hidden="true"
+                className="w-px h-px shrink-0 pointer-events-none -mr-1.5 sm:hidden"
+              />
+            )}
             {/* 4-tier Time of Day Select */}
             <label className="inline-flex items-center shrink-0 text-xs">
               <span className="sr-only">天色时段</span>
@@ -1518,6 +1799,29 @@ export function TownMapPage() {
 
                 <button
                   type="button"
+                  data-testid="town-ambient-toggle"
+                  aria-pressed={ambientEnabled}
+                  title={ambientEnabled ? '关闭地图天气与昼夜环境微效' : '开启地图天气与昼夜环境微效'}
+                  onClick={handleToggleAmbient}
+                  className={`town-topbar-pill inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer motion-safe:transition-colors shrink-0 whitespace-nowrap ${FOCUS_RING}`}
+                  style={
+                    ambientEnabled
+                      ? {
+                          borderColor: 'color-mix(in srgb, var(--t-accent) 42%, var(--t-pill-border))',
+                        }
+                      : { opacity: 0.78 }
+                  }
+                >
+                  <Wind
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{ color: ambientEnabled ? 'var(--t-accent)' : 'var(--t-ink-soft)' }}
+                    aria-hidden="true"
+                  />
+                  <span>氛围微效</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setAdjustMode((v) => !v)}
                   className={`${adjustMode ? '' : 'town-topbar-pill'} app-desktop-only-inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer shrink-0 whitespace-nowrap ${FOCUS_RING}`}
                   style={
@@ -1545,8 +1849,122 @@ export function TownMapPage() {
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
               <span>刷新</span>
             </button>
+
+            {needsHScrollFallback && (
+              <span
+                ref={row2EndSentinelRef}
+                aria-hidden="true"
+                className="w-px h-px shrink-0 pointer-events-none -ml-1.5 sm:hidden"
+              />
+            )}
           </div>
         </header>
+
+        {/* C3 Auto-hiding 3-Step Town Readiness Check Card */}
+        {!selectedPlace && readiness && !readiness.ready && (
+          <section
+            data-testid="town-readiness-card"
+            aria-label="开镇就绪检查"
+            className="rounded-2xl px-3.5 sm:px-4 py-3 space-y-2.5"
+            style={{
+              background: 'var(--t-surface)',
+              border: '1px solid color-mix(in srgb, var(--t-accent) 32%, var(--t-line))',
+              boxShadow: 'var(--t-shadow-sm)',
+              color: 'var(--t-ink)',
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex items-center justify-center w-6 h-6 rounded-lg shrink-0"
+                  style={{ background: 'var(--t-accent-soft)', color: 'var(--t-accent)' }}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                </span>
+                <div className="min-w-0">
+                  <h2 className="text-xs sm:text-sm font-bold tracking-tight">
+                    开镇就绪检查
+                  </h2>
+                  <p className="text-[11px]" style={{ color: 'var(--t-ink-soft)' }}>
+                    完成以下 3 项后，这张引导卡会自动收起
+                  </p>
+                </div>
+              </div>
+              <span
+                className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold tabular-nums shrink-0"
+                style={{ background: 'var(--t-accent-soft)', color: 'var(--t-accent)' }}
+              >
+                已完成 {readinessDoneCount} / {readinessSteps.length}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {readinessSteps.map((step) => (
+                <div
+                  key={step.id}
+                  data-testid={`readiness-step-${step.id}`}
+                  className="rounded-xl p-2.5 flex flex-col justify-between gap-2 min-w-0"
+                  style={{
+                    background: 'var(--t-paper)',
+                    border: `1px solid ${
+                      step.done
+                        ? 'color-mix(in srgb, var(--t-me-badge) 36%, var(--t-line))'
+                        : 'var(--t-line)'
+                    }`,
+                  }}
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <span
+                      aria-hidden="true"
+                      className="mt-0.5 inline-flex items-center justify-center w-4 h-4 rounded-full shrink-0"
+                      style={{
+                        background: step.done ? 'var(--t-me-soft)' : 'var(--t-accent-soft)',
+                        color: step.done ? 'var(--t-me-badge)' : 'var(--t-accent)',
+                      }}
+                    >
+                      {step.done ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <span className="w-1.5 h-1.5 rounded-full bg-current" />
+                      )}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold leading-snug">{step.title}</div>
+                      <p className="text-[11px] leading-relaxed mt-0.5" style={{ color: 'var(--t-ink-soft)' }}>
+                        {step.desc}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end">
+                    {step.done ? (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold"
+                        style={{ background: 'var(--t-me-soft)', color: 'var(--t-me-badge)' }}
+                      >
+                        <Check className="w-3 h-3" aria-hidden="true" />
+                        <span>已完成</span>
+                      </span>
+                    ) : (
+                      <Link
+                        to={step.to}
+                        className={`inline-flex items-center gap-0.5 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-opacity hover:opacity-95 ${FOCUS_RING}`}
+                        style={{
+                          background: 'var(--t-accent-btn-bg, var(--t-accent))',
+                          color: 'var(--t-accent-btn-ink, #ffffff)',
+                        }}
+                      >
+                        <span>{step.actionLabel}</span>
+                        <ChevronRight className="w-3 h-3" aria-hidden="true" />
+                      </Link>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {/* 3A Dismissible Custom-World Gentle Onboarding Banner */}
         {showCustomWorldBanner && (
@@ -1667,7 +2085,7 @@ export function TownMapPage() {
               <div className="flex items-center gap-2 shrink-0">
                 {digest && digestCollapsed && (
                   <Link
-                    to="/schedule?tab=backstage"
+                    to="/memoir?tab=backstage"
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium town-topbar-pill hover:opacity-90 ${FOCUS_RING}`}
                   >
                     <BookOpen className="w-3 h-3" style={{ color: 'var(--t-accent)' }} aria-hidden="true" />
@@ -1744,10 +2162,10 @@ export function TownMapPage() {
                     ))}
                   </div>
 
-                  {/* Quick links to Schedule Backstage & Diaries */}
+                  {/* Quick links to Memoir Backstage & Diaries */}
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <Link
-                      to="/schedule?tab=diary"
+                      to="/memoir?tab=diary"
                       data-testid="town-digest-diary-link"
                       className={`town-topbar-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold hover:border-[var(--t-accent)] transition-colors ${FOCUS_RING}`}
                     >
@@ -1759,7 +2177,7 @@ export function TownMapPage() {
                     </Link>
 
                     <Link
-                      to="/schedule?tab=backstage"
+                      to="/memoir?tab=backstage"
                       data-testid="town-digest-backstage-link"
                       className={`town-topbar-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold hover:border-[var(--t-accent)] transition-colors ${FOCUS_RING}`}
                     >
@@ -2116,6 +2534,9 @@ export function TownMapPage() {
               world={activeWorld}
               bgImageUrl={mapConfig.bg_image_url}
               bgNightImageUrl={mapConfig.bg_night_image_url}
+              weather={digest?.weather}
+              season={digest?.season}
+              ambientEnabled={ambientEnabled}
               adjustMode={adjustMode}
               savingPlaceId={savingPlaceId}
               onSelectPlace={(pid) => navigate(`/town/${encodeURIComponent(pid)}`)}
@@ -2229,6 +2650,9 @@ export function TownMapPage() {
             </div>
           )}
         </section>
+
+        {/* D5 Living-Room Fridge Sticky Notes Card (below hero map canvas on L1 overview) */}
+        {!selectedPlace && <FridgeNotesCard refreshSignal={fridgeRefreshSeq} />}
       </div>
 
       {/* Native <dialog> Modal: Space & Map Assets Management */}

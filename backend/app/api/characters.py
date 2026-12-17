@@ -2,41 +2,69 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
 import math
 import re
 import secrets
-from datetime import datetime, timezone
+import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Body, Depends, Request, Response
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.api.system import _compute_upcoming_dates
 from app.auth.deps import get_container, require_auth
 from app.auth.service import AuthSessionInfo
+from app.chat.timeline_service import resolve_upload_file
 from app.config import AppError
 from app.db.database import Database, utc_now_iso
 from app.image_gen.service import ImageGenService
 from app.image_gen.types import IMAGE_GEN_BACKENDS, normalize_prompt
-from app.world.map_service import get_active_world_id
-from app.world.schedule_service import load_active_world_meta
+from app.world.calendar_context import get_local_now
 from app.world.character_assets import (
     APPEARANCE_TAGS_MAX_CHARS,
     CHARACTER_ASSET_MAX_BYTES,
     build_character_asset_url,
+    character_assets_dir,
     etag_matches,
     extract_appearance_tags_from_image,
     format_http_etag,
     gc_unreferenced_character_assets as _gc_unreferenced_character_assets,
     load_character_asset,
     normalize_etag,
+    resolve_character_asset,
     save_character_asset,
 )
-from app.world.state_service import format_mood_whisper
+from app.world.character_pack import (
+    CHAR_ZIP_MAX_BYTES,
+    CharacterPackBudgetTracker,
+    ERR_CHAR_PACK_EXPORT_LIMIT,
+    ST_PNG_MAX_BYTES,
+    build_character_pack_zip,
+    build_safe_zip_content_disposition,
+    find_nested_secret_keys,
+    parse_character_upload,
+    resolve_unique_character_name,
+    sanitize_tts_config_for_export,
+)
+from app.world.map_service import get_active_world_id
+from app.world.schedule_service import load_active_world_meta
+from app.world.state_service import (
+    CARE_WARMTH_LABEL,
+    SELF_DEPRECATION_CARE_LABEL,
+    format_mood_whisper,
+)
+from app.world.wardrobe_assets import (
+    gc_wardrobe_asset_if_unreferenced,
+    resolve_wardrobe_asset,
+    save_wardrobe_asset,
+)
 from app.world.wardrobe_store import (
     WARDROBE_CATEGORIES,
     WARDROBE_ITEM_DESC_MAX_CHARS,
@@ -162,6 +190,14 @@ def _validate_and_normalize_tts_config(raw: Any) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise AppError("ERR_INVALID_TTS_CONFIG", "tts_config 必须为 JSON 对象", status_code=400)
 
+    nested_secrets = find_nested_secret_keys(parsed)
+    if nested_secrets:
+        raise AppError(
+            "ERR_INVALID_TTS_CONFIG",
+            f"角色 TTS 配置不允许保存密钥字段：{nested_secrets[0]}",
+            status_code=400,
+        )
+
     normalized: dict[str, Any] = {}
     for key, val in parsed.items():
         if not isinstance(key, str) or not key.strip():
@@ -203,18 +239,7 @@ def _validate_and_normalize_tts_config(raw: Any) -> dict[str, Any]:
 
 
 def _sanitize_tts_config_for_export(raw_json: Any) -> dict[str, Any]:
-    if isinstance(raw_json, dict):
-        parsed = raw_json
-    elif isinstance(raw_json, str) and raw_json.strip():
-        try:
-            parsed = json.loads(raw_json)
-        except ValueError:
-            return {}
-    else:
-        return {}
-    if not isinstance(parsed, dict):
-        return {}
-    return {str(k): v for k, v in parsed.items() if isinstance(k, str) and not _is_secret_key(k)}
+    return sanitize_tts_config_for_export(raw_json)
 
 
 def _validate_import_wardrobe_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -352,16 +377,64 @@ def _avatar_points_to_asset(avatar_url: str | None, asset_id: str | None) -> boo
 
 
 _AVATAR_ASSET_URL_RE = re.compile(r"^/api/characters/assets/([A-Za-z0-9_-]+)(?:\?[^#]*)?(?:#.*)?$")
+_UPLOAD_ASSET_URL_RE = re.compile(r"^/api/chat/uploads/([A-Za-z0-9_-]+)(?:\?[^#]*)?(?:#.*)?$")
+_CONDITION_DESCRIPTION_MAP: dict[str, str] = {
+    CARE_WARMTH_LABEL: "被你细心照料后，心底一直留着暖暖的余温",
+    SELF_DEPRECATION_CARE_LABEL: "悄悄记挂着你的心情，想温柔地多陪陪你",
+}
+_DEFAULT_TONE_SUMMARY = "心境平和安稳，像午后拂过窗台的海风"
+
+
+_PENDING_CHARACTER_ASSET_IDS: set[str] = set()
+
+
+def _unlink_created_asset_paths(
+    paths: list[Path],
+    *,
+    allowed_roots: tuple[Path, ...],
+    context: str,
+) -> None:
+    """Delete ONLY the exact disk files created by the current failing operation (never touch sibling staged assets)."""
+    resolved_roots = tuple(root.resolve() for root in allowed_roots)
+    for raw_path in paths:
+        try:
+            if raw_path.is_symlink():
+                logger.warning("Skipped rollback unlink for symlink path (%s): %s", context, raw_path)
+                continue
+            resolved = raw_path.resolve()
+            if resolved.parent not in resolved_roots:
+                logger.warning("Blocked rollback unlink outside allowed roots (%s): %s", context, resolved)
+                continue
+            if resolved.is_file():
+                resolved.unlink(missing_ok=True)
+                logger.info("Rolled back staged asset (%s): %s", context, resolved.name)
+        except OSError as exc:
+            logger.warning("Failed rolling back staged asset (%s) %s: %s", context, raw_path, exc)
+
+
+async def _tx_fetchone(db_or_conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any | None:
+    if isinstance(db_or_conn, Database) or callable(getattr(db_or_conn, "fetchone", None)):
+        return await db_or_conn.fetchone(sql, params)
+    async with db_or_conn.execute(sql, params) as cur:
+        return await cur.fetchone()
+
+
+async def _tx_fetchall(db_or_conn: Any, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
+    if isinstance(db_or_conn, Database) or callable(getattr(db_or_conn, "fetchall", None)):
+        return list(await db_or_conn.fetchall(sql, params))
+    async with db_or_conn.execute(sql, params) as cur:
+        return list(await cur.fetchall())
 
 
 async def gc_unreferenced_character_assets(conn: Any, settings: Any) -> list[str]:
-    """Protect assets referenced by either a reference image or a character avatar."""
-    rows = await conn.fetchall("SELECT ref_image_asset_id, avatar_url FROM characters")
+    """Protect assets referenced by DB rows (ref/avatar) or currently staged by in-flight operations."""
+    rows = await _tx_fetchall(conn, "SELECT ref_image_asset_id, avatar_url FROM characters")
     referenced_ids = {str(row[0]).strip() for row in rows if row[0]}
     for row in rows:
         match = _AVATAR_ASSET_URL_RE.fullmatch(str(row[1] or "").strip())
         if match:
             referenced_ids.add(match.group(1))
+    referenced_ids.update(_PENDING_CHARACTER_ASSET_IDS)
 
     class _GCReferenceView:
         async def fetchall(self, _query: str) -> list[tuple[str]]:
@@ -845,11 +918,12 @@ async def _fetch_character_with_state(
     )
 
 
-async def _resolve_active_world_spawn_room_id(db: Database) -> tuple[str, str | None]:
+async def _resolve_active_world_spawn_room_id(db_or_conn: Any) -> tuple[str, str | None]:
     """Resolve (active_world_id, default_spawn_room_id -> first living room -> first enabled room)."""
-    world_meta = await load_active_world_meta(db)
+    world_meta = await load_active_world_meta(db_or_conn)
     active_wid = str(world_meta.get("id") or "tide_town")
-    rows = await db.fetchall(
+    rows = await _tx_fetchall(
+        db_or_conn,
         """
         SELECT r.id, r.room_role, r.auto_schedule_excluded
         FROM rooms r
@@ -935,11 +1009,12 @@ async def _upsert_character_world_profile_tx(
     )
 
 
-async def _validate_room_exists(db: Database, room_id: str | None) -> None:
+async def _validate_room_exists(db_or_conn: Any, room_id: str | None) -> str:
+    active_wid = await get_active_world_id(db_or_conn)
     if room_id is None:
-        return
-    active_wid = await get_active_world_id(db)
-    row = await db.fetchone(
+        return active_wid
+    row = await _tx_fetchone(
+        db_or_conn,
         """
         SELECT r.id
         FROM rooms r
@@ -955,10 +1030,11 @@ async def _validate_room_exists(db: Database, room_id: str | None) -> None:
             status_code=400,
             detail={"room_id": room_id, "world_id": active_wid},
         )
+    return active_wid
 
 
 async def _validate_and_normalize_default_routine(
-    db: Database,
+    db_or_conn: Any,
     routine: dict[str, Any],
 ) -> dict[str, Any]:
     """Validate structured fields of default_routine while preserving unknown compatible keys verbatim."""
@@ -970,7 +1046,7 @@ async def _validate_and_normalize_default_routine(
         )
 
     normalized: dict[str, Any] = dict(routine)
-    active_wid = await get_active_world_id(db)
+    active_wid = await get_active_world_id(db_or_conn)
 
     # 1. bedroom_room_id: optional string, must exist in active world's rooms when non-empty
     if "bedroom_room_id" in routine:
@@ -982,7 +1058,8 @@ async def _validate_and_normalize_default_routine(
             if not cleaned_bed:
                 normalized["bedroom_room_id"] = None
             else:
-                row = await db.fetchone(
+                row = await _tx_fetchone(
+                    db_or_conn,
                     """
                     SELECT r.id
                     FROM rooms r
@@ -1037,7 +1114,8 @@ async def _validate_and_normalize_default_routine(
 
             if deduped:
                 placeholders = ",".join("?" for _ in deduped)
-                rows = await db.fetchall(
+                rows = await _tx_fetchall(
+                    db_or_conn,
                     f"""
                     SELECT r.id
                     FROM rooms r
@@ -1099,6 +1177,51 @@ async def _validate_and_normalize_default_routine(
             normalized["default_outfit"] = raw_outfit
 
     return normalized
+
+
+async def _resolve_portable_routine_in_tx(
+    db_or_conn: Any,
+    raw_routine: dict[str, Any],
+    active_wid: str,
+) -> dict[str, Any]:
+    """Drop foreign bedroom/favorite_rooms IDs outside ``active_wid`` (with INFO logs), then validate."""
+    portable_routine = dict(raw_routine)
+    if isinstance(portable_routine.get("bedroom_room_id"), str) and portable_routine["bedroom_room_id"].strip():
+        bed_id = portable_routine["bedroom_room_id"].strip()
+        bed_row = await _tx_fetchone(
+            db_or_conn,
+            """
+            SELECT r.id
+            FROM rooms r
+            JOIN town_places tp ON tp.id = r.place_id
+            WHERE r.id = ? AND tp.world_id = ?
+            """,
+            (bed_id, active_wid),
+        )
+        if bed_row is None:
+            logger.info("Character import dropped unknown/other-world bedroom_room_id=%r (world=%s)", bed_id, active_wid)
+            portable_routine["bedroom_room_id"] = None
+    if isinstance(portable_routine.get("favorite_rooms"), list):
+        valid_favs: list[str] = []
+        for rid in portable_routine["favorite_rooms"]:
+            if isinstance(rid, str) and rid.strip():
+                clean_rid = rid.strip()
+                fav_row = await _tx_fetchone(
+                    db_or_conn,
+                    """
+                    SELECT r.id
+                    FROM rooms r
+                    JOIN town_places tp ON tp.id = r.place_id
+                    WHERE r.id = ? AND tp.world_id = ?
+                    """,
+                    (clean_rid, active_wid),
+                )
+                if fav_row is not None:
+                    valid_favs.append(clean_rid)
+                else:
+                    logger.info("Character import dropped unknown/other-world favorite_room=%r (world=%s)", clean_rid, active_wid)
+        portable_routine["favorite_rooms"] = valid_favs
+    return await _validate_and_normalize_default_routine(db_or_conn, portable_routine)
 
 
 @router.get("/characters")
@@ -1211,44 +1334,6 @@ async def import_character_card(
     if not isinstance(raw_routine, dict):
         raise AppError("ERR_INVALID_DEFAULT_ROUTINE", "default_routine 必须为 JSON 对象", status_code=400)
 
-    # Gracefully drop foreign bedroom/favorite_rooms IDs not present in the active world before standard validation.
-    active_wid = await get_active_world_id(db)
-    portable_routine = dict(raw_routine)
-    if isinstance(portable_routine.get("bedroom_room_id"), str) and portable_routine["bedroom_room_id"].strip():
-        bed_id = portable_routine["bedroom_room_id"].strip()
-        bed_row = await db.fetchone(
-            """
-            SELECT r.id
-            FROM rooms r
-            JOIN town_places tp ON tp.id = r.place_id
-            WHERE r.id = ? AND tp.world_id = ?
-            """,
-            (bed_id, active_wid),
-        )
-        if bed_row is None:
-            logger.info("Character import dropped unknown/other-world bedroom_room_id=%r (world=%s)", bed_id, active_wid)
-            portable_routine["bedroom_room_id"] = None
-    if isinstance(portable_routine.get("favorite_rooms"), list):
-        valid_favs: list[str] = []
-        for rid in portable_routine["favorite_rooms"]:
-            if isinstance(rid, str) and rid.strip():
-                clean_rid = rid.strip()
-                fav_row = await db.fetchone(
-                    """
-                    SELECT r.id
-                    FROM rooms r
-                    JOIN town_places tp ON tp.id = r.place_id
-                    WHERE r.id = ? AND tp.world_id = ?
-                    """,
-                    (clean_rid, active_wid),
-                )
-                if fav_row is not None:
-                    valid_favs.append(clean_rid)
-                else:
-                    logger.info("Character import dropped unknown/other-world favorite_room=%r (world=%s)", clean_rid, active_wid)
-        portable_routine["favorite_rooms"] = valid_favs
-    validated_routine = await _validate_and_normalize_default_routine(db, portable_routine)
-
     if body.id is not None:
         if not _SAFE_CHAR_ID_RE.fullmatch(body.id):
             raise AppError(
@@ -1257,19 +1342,23 @@ async def import_character_card(
                 status_code=400,
             )
         char_id = body.id
-        if await db.fetchone("SELECT id FROM characters WHERE id = ?", (char_id,)) is not None:
-            raise AppError("ERR_CHARACTER_EXISTS", f"角色 ID 已存在：{char_id}", status_code=409)
     else:
         char_id = f"char_{secrets.token_urlsafe(6)}"
 
-    initial_room_id = body.room_id
-    if initial_room_id is not None:
-        await _validate_room_exists(db, initial_room_id)
-    else:
-        active_wid, initial_room_id = await _resolve_active_world_spawn_room_id(db)
-
     now = utc_now_iso()
     async with db.write_transaction() as conn:
+        if body.id is not None:
+            if await _tx_fetchone(conn, "SELECT id FROM characters WHERE id = ?", (char_id,)) is not None:
+                raise AppError("ERR_CHARACTER_EXISTS", f"角色 ID 已存在：{char_id}", status_code=409)
+
+        active_wid = await get_active_world_id(conn)
+        validated_routine = await _resolve_portable_routine_in_tx(conn, raw_routine, active_wid)
+        initial_room_id = body.room_id
+        if initial_room_id is not None:
+            active_wid = await _validate_room_exists(conn, initial_room_id)
+        else:
+            active_wid, initial_room_id = await _resolve_active_world_spawn_room_id(conn)
+
         await conn.execute(
             """
             INSERT INTO characters (
@@ -1397,6 +1486,895 @@ async def export_character_card(
             }
             for item in wardrobe_items
         ],
+    }
+
+
+def _parse_iso_utc_safe(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _extract_active_conditions_qualitative(raw_json: Any, now_utc: datetime) -> list[dict[str, str]]:
+    if not raw_json:
+        return []
+    try:
+        parsed = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+
+    active: list[dict[str, str]] = []
+    for cond in parsed:
+        if not isinstance(cond, dict):
+            continue
+        label = str(cond.get("label") or "").strip()
+        if not label:
+            continue
+        exp_raw = cond.get("expires_at")
+        if exp_raw:
+            exp_dt = _parse_iso_utc_safe(exp_raw)
+            if exp_dt is None or exp_dt <= now_utc:
+                continue
+        raw_desc = str(cond.get("description") or "").strip()
+        desc = raw_desc or _CONDITION_DESCRIPTION_MAP.get(label, label)
+        active.append(
+            {
+                "label": label,
+                "description": desc,
+                "category": str(cond.get("category") or "mood"),
+            }
+        )
+    return active
+
+
+def _safe_json_str_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x) for x in raw if x is not None]
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+        return [str(x) for x in parsed if x is not None] if isinstance(parsed, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+def _truncate_snippet(text: str, max_chars: int = 48) -> str:
+    compact = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max_chars - 1].rstrip("，、；：,. ") + "…"
+
+
+@router.get("/characters/{character_id}/bond-book")
+async def get_character_bond_book(
+    character_id: str,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Pure read-only aggregation for '她眼中的我们' Bond Book (zero LLM calls, strict per-character isolation)."""
+    container = get_container(request)
+    db = container.db
+
+    char_row = await db.fetchone(
+        """
+        SELECT c.id, c.name, c.avatar_url, c.short_bio, c.created_at,
+               cs.mood_joy, cs.mood_anger, cs.mood_sorrow, cs.mood_fear,
+               cs.sleep_state, cs.conditions_json
+        FROM characters c
+        LEFT JOIN character_states cs ON cs.character_id = c.id
+        WHERE c.id = ?
+        """,
+        (character_id,),
+    )
+    if char_row is None:
+        raise AppError("ERR_CHARACTER_NOT_FOUND", f"角色不存在：{character_id}", status_code=404)
+
+    now_utc = datetime.now(timezone.utc)
+    tz_name = str(await db.get_config("system_timezone", container.settings.system_timezone) or "Asia/Shanghai")
+    local_now = get_local_now(tz_name, now_utc=now_utc)
+    local_tz = local_now.tzinfo or timezone(timedelta(hours=8))
+    local_today = local_now.date()
+
+    # 1. Milestones (strictly isolated to messages involving character_id)
+    msg_stats = await db.fetchone(
+        """
+        SELECT MIN(created_at) AS first_at, COUNT(*) AS total_msgs
+        FROM timeline_messages
+        WHERE recalled_at IS NULL
+          AND channel IN ('in_person', 'phone')
+          AND (
+            (sender_type = 'character' AND sender_id = ?)
+            OR (sender_type = 'user' AND EXISTS (
+              SELECT 1 FROM json_each(visible_char_ids_json) WHERE value = ?
+            ))
+          )
+        """,
+        (character_id, character_id),
+    )
+    total_messages = int(msg_stats["total_msgs"]) if msg_stats is not None else 0
+    first_msg_dt = _parse_iso_utc_safe(msg_stats["first_at"]) if msg_stats is not None else None
+    char_created_dt = _parse_iso_utc_safe(char_row["created_at"])
+
+    candidates_dt = [dt for dt in (char_created_dt, first_msg_dt) if dt is not None]
+    start_dt = min(candidates_dt) if candidates_dt else now_utc
+    start_local_date = start_dt.astimezone(local_tz).date()
+    days_together = max(1, (local_today - start_local_date).days + 1)
+
+    rooms_row = await db.fetchone(
+        """
+        SELECT COUNT(DISTINCT room_id) AS cnt
+        FROM timeline_messages
+        WHERE recalled_at IS NULL
+          AND channel = 'in_person'
+          AND room_id IS NOT NULL
+          AND (
+            (sender_type = 'character' AND sender_id = ?)
+            OR (sender_type = 'user' AND EXISTS (
+              SELECT 1 FROM json_each(visible_char_ids_json) WHERE value = ?
+            ))
+          )
+        """,
+        (character_id, character_id),
+    )
+    rooms_chatted_count = int(rooms_row["cnt"]) if rooms_row is not None else 0
+
+    try:
+        bm_row = await db.fetchone(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM message_bookmarks mb
+            JOIN timeline_messages tm ON tm.id = mb.message_id
+            WHERE tm.recalled_at IS NULL
+              AND (
+                (tm.sender_type = 'character' AND tm.sender_id = ?)
+                OR (tm.sender_type = 'user' AND EXISTS (
+                  SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?
+                ))
+              )
+            """,
+            (character_id, character_id),
+        )
+        bookmarked_count = int(bm_row["cnt"]) if bm_row is not None else 0
+    except sqlite3.OperationalError:
+        bookmarked_count = 0
+
+    diary_row = await db.fetchone(
+        "SELECT COUNT(*) AS cnt FROM memories WHERE character_id = ? AND tier = 'diary' AND status = 'active'",
+        (character_id,),
+    )
+    diary_count = int(diary_row["cnt"]) if diary_row is not None else 0
+
+    important_raw = await db.get_config("important_dates", [])
+    important_dates = important_raw if isinstance(important_raw, list) else []
+    upcoming_dates = _compute_upcoming_dates(local_today, important_dates, window_days=366)
+    next_important_date = upcoming_dates[0] if upcoming_dates else None
+
+    # 2. Core Cards (strict character_id filter)
+    core_card_rows = await db.fetchall(
+        """
+        SELECT id, label, kind, content, priority, updated_by, updated_at
+        FROM character_core_cards
+        WHERE character_id = ? AND enabled = 1
+        ORDER BY priority DESC, updated_at DESC, id ASC
+        """,
+        (character_id,),
+    )
+    core_cards = [
+        {
+            "id": int(r["id"]),
+            "label": str(r["label"]),
+            "kind": str(r["kind"]),
+            "content": str(r["content"]),
+            "priority": int(r["priority"]),
+            "updated_by": str(r["updated_by"]),
+            "updated_at": str(r["updated_at"]),
+        }
+        for r in core_card_rows
+    ]
+
+    # 3. Imprints & Pinned Memories (strict character_id filter, max 20)
+    imprint_rows = await db.fetchall(
+        """
+        SELECT id, tier, atom_type, imprint_level, subject, content, evidence_excerpt,
+               topics_json, importance, event_time, created_at
+        FROM memories
+        WHERE character_id = ?
+          AND (imprint_level = 'imprint' OR tier = 'pinned')
+          AND status = 'active'
+        ORDER BY
+          CASE WHEN tier = 'pinned' THEN 0 ELSE 1 END ASC,
+          importance DESC,
+          created_at DESC,
+          id DESC
+        LIMIT 20
+        """,
+        (character_id,),
+    )
+    imprints = [
+        {
+            "id": int(r["id"]),
+            "tier": str(r["tier"]),
+            "atom_type": str(r["atom_type"]),
+            "imprint_level": str(r["imprint_level"]),
+            "subject": str(r["subject"] or ""),
+            "content": str(r["content"]),
+            "evidence_excerpt": r["evidence_excerpt"],
+            "topics": _safe_json_str_list(r["topics_json"]),
+            "importance": float(r["importance"]),
+            "event_time": r["event_time"],
+            "created_at": str(r["created_at"]),
+        }
+        for r in imprint_rows
+    ]
+
+    # 4. Social Circle: memory_graph_edges (strictly character_id) + recent backstage co-appearances
+    peer_rows = await db.fetchall(
+        "SELECT id, name, aliases_json, avatar_url FROM characters WHERE id != ?",
+        (character_id,),
+    )
+    peers_by_id: dict[str, dict[str, Any]] = {}
+    entity_to_peer_id: dict[str, str] = {}
+    for pr in peer_rows:
+        pid = str(pr["id"])
+        pname = str(pr["name"] or pid)
+        peers_by_id[pid] = {
+            "character_id": pid,
+            "name": pname,
+            "avatar_url": pr["avatar_url"],
+            "backstage_count": 0,
+            "memory_edge_count": 0,
+            "recent_summary": "",
+            "last_together_at": "",
+        }
+        entity_to_peer_id[pid.lower()] = pid
+        if pname.strip():
+            entity_to_peer_id[pname.strip().lower()] = pid
+        for alias in _safe_json_str_list(pr["aliases_json"]):
+            tok = alias.strip().lower()
+            if len(tok) >= 2 and tok not in entity_to_peer_id:
+                entity_to_peer_id[tok] = pid
+
+    if peers_by_id:
+        edge_rows = await db.fetchall(
+            """
+            SELECT e.source_entity, e.relation, e.target_entity, e.created_at, m.content AS memory_content
+            FROM memory_graph_edges e
+            JOIN memories m ON m.id = e.memory_id
+            WHERE e.character_id = ?
+              AND m.character_id = ?
+              AND m.status = 'active'
+            ORDER BY e.created_at DESC, e.id DESC
+            LIMIT 200
+            """,
+            (character_id, character_id),
+        )
+        for er in edge_rows:
+            matched_pids: set[str] = set()
+            for field_name in ("source_entity", "target_entity"):
+                ent = str(er[field_name] or "").strip().lower()
+                if ent in entity_to_peer_id:
+                    matched_pids.add(entity_to_peer_id[ent])
+            if not matched_pids:
+                continue
+            ts = str(er["created_at"] or "")
+            rel = str(er["relation"] or "").strip()
+            mem_snip = _truncate_snippet(str(er["memory_content"] or ""), max_chars=48)
+            summary = f"{rel}：{mem_snip}" if (rel and rel not in mem_snip) else (mem_snip or rel)
+            for pid in matched_pids:
+                entry = peers_by_id[pid]
+                entry["memory_edge_count"] += 1
+                if ts >= entry["last_together_at"] and summary:
+                    entry["last_together_at"] = ts
+                    entry["recent_summary"] = summary
+
+        backstage_rows = await db.fetchall(
+            """
+            SELECT tm.trace_id, tm.room_key, tm.visible_char_ids_json, tm.content, tm.created_at,
+                   r.name AS room_name
+            FROM timeline_messages tm
+            LEFT JOIN rooms r ON r.id = tm.room_id
+            WHERE tm.channel = 'backstage'
+              AND tm.recalled_at IS NULL
+              AND EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)
+            ORDER BY tm.seq DESC
+            LIMIT 300
+            """,
+            (character_id,),
+        )
+        # Group into episodes (ordered oldest -> newest so fallback 5-min window grouping is accurate)
+        episodes: list[dict[str, Any]] = []
+        episode_by_trace: dict[str, dict[str, Any]] = {}
+        prev_null_room: str | None = None
+        prev_null_dt: datetime | None = None
+        current_null_ep: dict[str, Any] | None = None
+
+        for br in reversed(backstage_rows):
+            visible = _safe_json_str_list(br["visible_char_ids_json"])
+            if character_id not in visible:
+                continue  # Defense-in-depth hard isolation
+            co_peers = [vid for vid in visible if vid in peers_by_id]
+            if not co_peers:
+                continue
+            ts = str(br["created_at"] or "")
+            room_name = str(br["room_name"] or "").strip()
+            snippet = _truncate_snippet(str(br["content"] or ""), max_chars=42)
+            ep_summary = f"在{room_name}：{snippet}" if (room_name and snippet) else (snippet or f"在{room_name}待了一会儿")
+
+            tid = str(br["trace_id"] or "").strip()
+            if tid:
+                ep = episode_by_trace.get(tid)
+                if ep is None:
+                    ep = {"peers": set(), "last_at": ts, "summary": ep_summary}
+                    episode_by_trace[tid] = ep
+                    episodes.append(ep)
+                ep["peers"].update(co_peers)
+                if ts >= ep["last_at"]:
+                    ep["last_at"] = ts
+                    if ep_summary:
+                        ep["summary"] = ep_summary
+            else:
+                rkey = str(br["room_key"] or "")
+                cur_dt = _parse_iso_utc_safe(ts)
+                if (
+                    current_null_ep is None
+                    or rkey != prev_null_room
+                    or cur_dt is None
+                    or prev_null_dt is None
+                    or abs((cur_dt - prev_null_dt).total_seconds()) > 300
+                ):
+                    current_null_ep = {"peers": set(), "last_at": ts, "summary": ep_summary}
+                    episodes.append(current_null_ep)
+                current_null_ep["peers"].update(co_peers)
+                if ts >= current_null_ep["last_at"]:
+                    current_null_ep["last_at"] = ts
+                    if ep_summary:
+                        current_null_ep["summary"] = ep_summary
+                prev_null_room = rkey
+                prev_null_dt = cur_dt
+
+        for ep in episodes:
+            for pid in ep["peers"]:
+                entry = peers_by_id[pid]
+                entry["backstage_count"] += 1
+                if ep["last_at"] >= entry["last_together_at"] and ep["summary"]:
+                    entry["last_together_at"] = ep["last_at"]
+                    entry["recent_summary"] = ep["summary"]
+
+    social_circle: list[dict[str, Any]] = []
+    for entry in peers_by_id.values():
+        total_interactions = int(entry["backstage_count"]) + int(entry["memory_edge_count"])
+        if total_interactions <= 0:
+            continue
+        social_circle.append(
+            {
+                "character_id": entry["character_id"],
+                "name": entry["name"],
+                "avatar_url": entry["avatar_url"],
+                "interaction_count": total_interactions,
+                "backstage_count": int(entry["backstage_count"]),
+                "memory_edge_count": int(entry["memory_edge_count"]),
+                "recent_summary": entry["recent_summary"],
+                "last_together_at": entry["last_together_at"] or None,
+            }
+        )
+    social_circle.sort(key=lambda item: str(item["name"]))
+    social_circle.sort(key=lambda item: str(item["last_together_at"] or ""), reverse=True)
+    social_circle.sort(key=lambda item: int(item["interaction_count"]), reverse=True)
+    social_circle = social_circle[:8]
+
+    # 5. Mood Warmth (strictly qualitative, zero numeric bars!)
+    mood_whisper = format_mood_whisper(char_row, now=now_utc)
+    active_conditions = _extract_active_conditions_qualitative(char_row["conditions_json"], now_utc)
+    tone_summary = mood_whisper or _DEFAULT_TONE_SUMMARY
+
+    return {
+        "character": {
+            "id": str(char_row["id"]),
+            "name": str(char_row["name"]),
+            "avatar_url": char_row["avatar_url"],
+            "short_bio": str(char_row["short_bio"] or ""),
+            "created_at": str(char_row["created_at"]),
+        },
+        "milestones": {
+            "days_together": days_together,
+            "first_met_date": start_local_date.isoformat(),
+            "rooms_chatted_count": rooms_chatted_count,
+            "total_messages": total_messages,
+            "bookmarked_count": bookmarked_count,
+            "diary_count": diary_count,
+            "next_important_date": next_important_date,
+        },
+        "core_cards": core_cards,
+        "imprints": imprints,
+        "social_circle": social_circle,
+        "mood_warmth": {
+            "mood_whisper": mood_whisper,
+            "tone_summary": tone_summary,
+            "sleep_state": str(char_row["sleep_state"] or "awake"),
+            "active_conditions": active_conditions,
+        },
+    }
+
+
+def _resolve_local_avatar_path(settings: Any, avatar_url: str | None) -> Path | None:
+    """Safely locate local character avatar file path from character-assets/ or uploads/ without loading bytes."""
+    if not isinstance(avatar_url, str) or not avatar_url.strip():
+        return None
+    clean_url = avatar_url.strip()
+
+    ca_match = _AVATAR_ASSET_URL_RE.fullmatch(clean_url)
+    if ca_match:
+        resolved = resolve_character_asset(settings, ca_match.group(1))
+        if resolved is not None:
+            return resolved[0]
+        return None
+
+    up_match = _UPLOAD_ASSET_URL_RE.fullmatch(clean_url)
+    if up_match:
+        try:
+            up_path, _mime = resolve_upload_file(settings, up_match.group(1))
+            return up_path
+        except (AppError, OSError) as exc:
+            logger.warning("Failed resolving upload avatar asset %s: %s", up_match.group(1), exc)
+        return None
+
+    return None
+
+
+@router.get("/characters/{character_id}/export-pack")
+async def export_character_pack_endpoint(
+    character_id: str,
+    request: Request,
+    include_core_card: bool = Query(default=False),
+    _: AuthSessionInfo = Depends(require_auth),
+) -> Response:
+    """Export a sanitized Tide Town `.zip` character pack (avatar, reference image, wardrobe + images, optional core card)."""
+    container = get_container(request)
+    db = container.db
+    row = await db.fetchone("SELECT * FROM characters WHERE id = ?", (character_id,))
+    if row is None:
+        raise AppError("ERR_CHARACTER_NOT_FOUND", f"角色不存在：{character_id}", status_code=404)
+
+    row_keys = row.keys() if hasattr(row, "keys") else ()
+    appearance_tags = str(row["appearance_tags"] or "") if "appearance_tags" in row_keys else ""
+    ref_asset_id = str(row["ref_image_asset_id"] or "").strip() if "ref_image_asset_id" in row_keys else ""
+    wardrobe_items = await list_wardrobe_items(db, character_id, include_archived=False)
+
+    # Pre-check export budget BEFORE reading potentially dozens of images into RAM (P1-02).
+    pre_budget = CharacterPackBudgetTracker(mode="export")
+    pre_budget.check_wardrobe_count(len(wardrobe_items))
+
+    core_cards: list[dict[str, Any]] | None = None
+    if include_core_card:
+        cc_rows = await db.fetchall(
+            """
+            SELECT label, kind, content, priority
+            FROM character_core_cards
+            WHERE character_id = ? AND enabled = 1
+            ORDER BY priority DESC, id ASC
+            """,
+            (character_id,),
+        )
+        core_cards = [
+            {
+                "label": str(r["label"]),
+                "kind": str(r["kind"]),
+                "content": str(r["content"]),
+                "priority": int(r["priority"]),
+            }
+            for r in cc_rows
+        ]
+        pre_budget.check_core_card_count(len(core_cards))
+
+    projected_files = 2 + (1 if include_core_card else 0)
+    pre_budget.check_total_file_count(projected_files)
+    raw_disk_bytes_accum = 0
+    raw_disk_ceiling = pre_budget.max_zip_bytes * 2  # Generous raw ceiling before metadata stripping
+
+    def _read_bounded_image(path: Path, label: str) -> tuple[bytes, str] | None:
+        nonlocal projected_files, raw_disk_bytes_accum
+        try:
+            st_size = path.stat().st_size
+        except OSError as exc:
+            logger.warning("Failed stat on image %s (%s) for pack export: %s", label, path.name, exc)
+            return None
+        if st_size <= 0:
+            return None
+        projected_files += 1
+        pre_budget.check_total_file_count(projected_files)
+        if st_size > ST_PNG_MAX_BYTES:
+            raise AppError(
+                ERR_CHAR_PACK_EXPORT_LIMIT,
+                f"导出单图体积超过上限（当前 {st_size} 字节）：{label}",
+                status_code=400,
+                detail={"filename": label, "bytes": st_size, "max_bytes": pre_budget.max_single_image_bytes},
+            )
+        raw_disk_bytes_accum += st_size
+        if raw_disk_bytes_accum > raw_disk_ceiling:
+            raise AppError(
+                ERR_CHAR_PACK_EXPORT_LIMIT,
+                f"角色包图片总大小超过导出上限（累计读取已超过 {pre_budget.max_zip_bytes // (1024 * 1024)} MiB）",
+                status_code=400,
+                detail={"raw_bytes": raw_disk_bytes_accum, "max_bytes": pre_budget.max_zip_bytes},
+            )
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            logger.warning("Failed reading image %s (%s) for pack export: %s", label, path.name, exc)
+            return None
+        if not raw:
+            return None
+        return raw, path.suffix.lstrip(".").lower() or "png"
+
+    avatar_tuple: tuple[bytes, str] | None = None
+    avatar_path = _resolve_local_avatar_path(container.settings, row["avatar_url"])
+    if avatar_path is not None:
+        avatar_tuple = _read_bounded_image(avatar_path, "avatar")
+
+    reference_images: list[tuple[str, bytes, str]] = []
+    if ref_asset_id:
+        resolved_ref = resolve_character_asset(container.settings, ref_asset_id)
+        if resolved_ref is not None:
+            ref_loaded = _read_bounded_image(resolved_ref[0], f"reference_images/{ref_asset_id}")
+            if ref_loaded is not None:
+                reference_images.append(("ref_main", ref_loaded[0], ref_loaded[1]))
+
+    wardrobe_images: dict[int, tuple[bytes, str]] = {}
+    for idx, item in enumerate(wardrobe_items):
+        w_aid = item.get("image_asset_id")
+        if isinstance(w_aid, str) and w_aid.strip():
+            resolved_w = resolve_wardrobe_asset(container.settings, w_aid.strip())
+            if resolved_w is not None:
+                w_loaded = _read_bounded_image(resolved_w[0], f"wardrobe/item_{idx}")
+                if w_loaded is not None:
+                    wardrobe_images[idx] = w_loaded
+
+    char_export = {
+        "name": str(row["name"]),
+        "aliases": json.loads(row["aliases_json"] or "[]"),
+        "short_bio": str(row["short_bio"] or ""),
+        "appearance_tags": appearance_tags,
+        "persona_text": str(row["persona_text"]),  # verbatim
+        "default_routine": json.loads(row["default_routine_json"] or "{}"),
+        "tts_provider": str(row["tts_provider"] or "fish_audio"),
+        "tts_voice_id": row["tts_voice_id"],
+        "tts_config": _sanitize_tts_config_for_export(row["tts_config_json"]),
+    }
+
+    zip_bytes = await asyncio.to_thread(
+        build_character_pack_zip,
+        character=char_export,
+        wardrobe_items=wardrobe_items,
+        avatar=avatar_tuple,
+        reference_images=reference_images,
+        wardrobe_images=wardrobe_images,
+        core_cards=core_cards,
+        include_core_card=include_core_card,
+    )
+
+    content_disposition = build_safe_zip_content_disposition(str(row["name"]), character_id)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": content_disposition,
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.post("/characters/import-card", status_code=201)
+async def import_character_card_upload(
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Import a character from multipart upload (.png SillyTavern v2/v3, .json card, or .zip Tide Town pack)."""
+    container = get_container(request)
+    db = container.db
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "multipart/form-data" not in content_type:
+        raise AppError(
+            "ERR_INVALID_CHARACTER_IMPORT",
+            "请使用 multipart/form-data 上传 .png / .json / .zip 角色卡文件",
+            status_code=400,
+        )
+
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not hasattr(upload, "read"):
+        raise AppError("ERR_INVALID_CHARACTER_IMPORT", "缺少上传文件字段 file", status_code=400)
+
+    raw_bytes = await upload.read(CHAR_ZIP_MAX_BYTES + 1)
+    if not raw_bytes:
+        raise AppError("ERR_INVALID_CHARACTER_IMPORT", "上传的角色卡文件为空", status_code=400)
+    if len(raw_bytes) > CHAR_ZIP_MAX_BYTES:
+        raise AppError(
+            "ERR_CHAR_PACK_ZIP_LIMIT",
+            f"上传文件超过上限（最大 {CHAR_ZIP_MAX_BYTES // (1024 * 1024)} MiB）",
+            status_code=400,
+            detail={"max_bytes": CHAR_ZIP_MAX_BYTES},
+        )
+
+    filename = str(getattr(upload, "filename", "") or "")
+    generate_starter = _parse_bool_flag(form.get("generate_starter"), default=False)
+    enabled_flag = _parse_bool_flag(form.get("enabled"), default=True)
+    raw_room_id = form.get("room_id")
+    requested_room_id = raw_room_id.strip() if isinstance(raw_room_id, str) and raw_room_id.strip() else None
+
+    parsed = await asyncio.to_thread(parse_character_upload, raw_bytes, filename=filename)
+    char_data = parsed.character
+
+    forbidden = sorted(_FORBIDDEN_MODEL_OVERRIDE_KEYS.intersection(char_data.keys()))
+    if forbidden:
+        raise AppError(
+            "ERR_NO_PER_CHAR_MODEL_OVERRIDE",
+            "所有角色主对话统一使用唯一 chat_main 模型，不支持单角色模型覆盖",
+            status_code=400,
+            detail={"forbidden_fields": forbidden},
+        )
+
+    raw_name = char_data.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise AppError("ERR_INVALID_CHARACTER_IMPORT", "角色名称必须为非空字符串", status_code=400)
+
+    raw_persona = char_data.get("persona_text")
+    if not isinstance(raw_persona, str):
+        raise AppError("ERR_INVALID_CHARACTER_IMPORT", "persona_text 必须为字符串", status_code=400)
+
+    raw_aliases = char_data.get("aliases", [])
+    if raw_aliases is None:
+        raw_aliases = []
+    if not isinstance(raw_aliases, list) or len(raw_aliases) > 32 or not all(isinstance(a, str) for a in raw_aliases):
+        raise AppError("ERR_INVALID_CHARACTER_IMPORT", "aliases 必须为不超过 32 项的字符串列表", status_code=400)
+
+    raw_bio = char_data.get("short_bio", "")
+    if raw_bio is None:
+        raw_bio = ""
+    if not isinstance(raw_bio, str) or len(raw_bio) > 2_000:
+        raise AppError("ERR_INVALID_CHARACTER_IMPORT", "short_bio 必须为不超过 2000 字的字符串", status_code=400)
+
+    appearance_tags = _validate_appearance_tags(char_data.get("appearance_tags", ""))
+    tts_provider = str(char_data.get("tts_provider") or "fish_audio").strip() or "fish_audio"
+    raw_voice = char_data.get("tts_voice_id")
+    if raw_voice is not None and not isinstance(raw_voice, str):
+        raise AppError("ERR_INVALID_CHARACTER_IMPORT", "tts_voice_id 必须为字符串或空值", status_code=400)
+    tts_voice_id = raw_voice.strip() if isinstance(raw_voice, str) and raw_voice.strip() else None
+
+    raw_tts_cfg = char_data.get("tts_config") if "tts_config" in char_data else char_data.get("tts_config_json")
+    validated_tts_cfg = _validate_and_normalize_tts_config(raw_tts_cfg)
+    prepared_wardrobe = _validate_import_wardrobe_items(parsed.wardrobe)
+    for idx, item in enumerate(prepared_wardrobe):
+        raw_style = parsed.wardrobe[idx].get("image_style", "") if idx < len(parsed.wardrobe) else ""
+        item["image_style"] = raw_style if raw_style in ("", "character_tryon", "item_display") else ""
+
+    raw_routine = char_data.get("default_routine", {})
+    if raw_routine is None:
+        raw_routine = {}
+    if not isinstance(raw_routine, dict):
+        raise AppError("ERR_INVALID_DEFAULT_ROUTINE", "default_routine 必须为 JSON 对象", status_code=400)
+
+    char_id = f"char_{secrets.token_urlsafe(6)}"
+
+    # Persist verified binary assets before opening DB transaction; on ANY error/cancellation,
+    # delete ONLY the exact files created by this call (never run global directory GC on failure — P1-07).
+    saved_ref_id: str | None = None
+    saved_ref_etag: str | None = None
+    saved_avatar_url: str | None = None
+    saved_wardrobe_assets: dict[int, tuple[str, str]] = {}
+    created_asset_paths: list[Path] = []
+    created_char_asset_ids: list[str] = []
+    char_assets_root = character_assets_dir(container.settings)
+    wardrobe_assets_root = container.settings.wardrobe_assets_dir
+
+    try:
+        if parsed.reference_image is not None:
+            saved_ref = save_character_asset(
+                container.settings,
+                parsed.reference_image.data,
+                filename=parsed.reference_image.filename,
+            )
+            saved_ref_id = str(saved_ref["asset_id"])
+            saved_ref_etag = str(saved_ref["etag"])
+            _PENDING_CHARACTER_ASSET_IDS.add(saved_ref_id)
+            created_char_asset_ids.append(saved_ref_id)
+            created_asset_paths.append(char_assets_root / f"{saved_ref_id}.{saved_ref['ext']}")
+            if parsed.avatar is not None and parsed.avatar.sha256 == parsed.reference_image.sha256:
+                saved_avatar_url = str(saved_ref["url"])
+
+        if parsed.avatar is not None and saved_avatar_url is None:
+            saved_av = save_character_asset(
+                container.settings,
+                parsed.avatar.data,
+                filename=parsed.avatar.filename,
+            )
+            av_aid = str(saved_av["asset_id"])
+            _PENDING_CHARACTER_ASSET_IDS.add(av_aid)
+            created_char_asset_ids.append(av_aid)
+            created_asset_paths.append(char_assets_root / f"{av_aid}.{saved_av['ext']}")
+            saved_avatar_url = str(saved_av["url"])
+
+        for idx, w_img in parsed.wardrobe_images.items():
+            if 0 <= idx < len(prepared_wardrobe):
+                saved_w = save_wardrobe_asset(
+                    container.settings,
+                    w_img.data,
+                    filename=w_img.filename,
+                )
+                w_aid = str(saved_w["asset_id"])
+                saved_wardrobe_assets[idx] = (w_aid, str(saved_w["etag"]))
+                created_asset_paths.append(wardrobe_assets_root / f"{w_aid}.{saved_w['ext']}")
+
+        now = utc_now_iso()
+        async with db.write_transaction() as conn:
+            # Resolve active world, routine rooms, spawn room, and unique name INSIDE the write transaction
+            # so concurrent imports never collide on names and concurrent world switches never bind stale rooms.
+            active_wid = await get_active_world_id(conn)
+            validated_routine = await _resolve_portable_routine_in_tx(conn, raw_routine, active_wid)
+            if requested_room_id is not None:
+                active_wid = await _validate_room_exists(conn, requested_room_id)
+                initial_room_id: str | None = requested_room_id
+            else:
+                active_wid, initial_room_id = await _resolve_active_world_spawn_room_id(conn)
+
+            existing_name_rows = await _tx_fetchall(conn, "SELECT name FROM characters")
+            existing_names = {str(r["name"]) for r in existing_name_rows if r["name"]}
+            final_name = resolve_unique_character_name(raw_name, existing_names, max_chars=64)
+
+            await conn.execute(
+                """
+                INSERT INTO characters (
+                  id, name, aliases_json, avatar_url, ref_image_asset_id, ref_image_etag,
+                  appearance_tags, short_bio, persona_text, default_routine_json,
+                  tts_provider, tts_voice_id, tts_config_json,
+                  sort_order, enabled, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                """,
+                (
+                    char_id,
+                    final_name,
+                    json.dumps(raw_aliases, ensure_ascii=False),
+                    saved_avatar_url,
+                    saved_ref_id,
+                    saved_ref_etag,
+                    appearance_tags,
+                    raw_bio,
+                    raw_persona,  # verbatim!
+                    json.dumps(validated_routine, ensure_ascii=False),
+                    tts_provider,
+                    tts_voice_id,
+                    json.dumps(validated_tts_cfg, ensure_ascii=False),
+                    1 if enabled_flag else 0,
+                    now,
+                    now,
+                ),
+            )
+            await conn.execute(
+                """
+                INSERT INTO character_states (
+                  character_id, room_id, activity_text, activity_basis,
+                  mood_updated_at, updated_at
+                )
+                VALUES (?, ?, '', 'planned', ?, ?)
+                """,
+                (char_id, initial_room_id, now, now),
+            )
+            await _upsert_character_world_profile_tx(
+                conn,
+                char_id=char_id,
+                world_id=active_wid,
+                room_id=initial_room_id,
+                routine=validated_routine,
+                now=now,
+            )
+            for idx, item in enumerate(prepared_wardrobe):
+                item_id = f"wi_{secrets.token_hex(8)}"
+                w_aid, w_etag = saved_wardrobe_assets.get(idx, (None, None))
+                await conn.execute(
+                    """
+                    INSERT INTO wardrobe_items (
+                      id, character_id, name, category, description, visual_tags,
+                      seasons_json, weather_tags_json, image_asset_id, image_etag, image_style,
+                      source, source_message_id, is_favorite, wear_count,
+                      last_worn_date, archived, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'user', NULL, ?, 0, NULL, 0, ?, ?)
+                    """,
+                    (
+                        item_id,
+                        char_id,
+                        item["name"],
+                        item["category"],
+                        item["description"],
+                        item["visual_tags"],
+                        json.dumps(item["seasons"], ensure_ascii=False),
+                        json.dumps(item["weather_tags"], ensure_ascii=False),
+                        w_aid,
+                        w_etag,
+                        item.get("image_style", ""),
+                        1 if item["is_favorite"] else 0,
+                        now,
+                        now,
+                    ),
+                )
+            for card in parsed.core_cards:
+                await conn.execute(
+                    """
+                    INSERT INTO character_core_cards (
+                      character_id, label, kind, content, priority, enabled, updated_by, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 1, 'user', ?)
+                    """,
+                    (
+                        char_id,
+                        card["label"],
+                        card["kind"],
+                        card["content"],
+                        int(card["priority"]),
+                        now,
+                    ),
+                )
+    except BaseException:
+        _unlink_created_asset_paths(
+            created_asset_paths,
+            allowed_roots=(char_assets_root, wardrobe_assets_root),
+            context="import_character_card_upload",
+        )
+        raise
+    finally:
+        for aid in created_char_asset_ids:
+            _PENDING_CHARACTER_ASSET_IDS.discard(aid)
+
+    starter_generated = False
+    starter_error: str | None = None
+    if generate_starter:
+        try:
+            wardrobe_svc = getattr(container, "wardrobe_service", None)
+            if wardrobe_svc is not None and callable(getattr(wardrobe_svc, "generate_starter", None)):
+                await wardrobe_svc.generate_starter(char_id)
+                starter_generated = True
+            elif container.llm_client is not None:
+                from app.world.wardrobe_ai import generate_starter_wardrobe
+
+                await generate_starter_wardrobe(db, container.llm_client, char_id)
+                starter_generated = True
+            else:
+                starter_error = "未配置可用模型，已跳过初始衣橱自动生成"
+        except AppError as exc:
+            logger.warning("Starter wardrobe generation failed after card import for %s: %s", char_id, exc.message)
+            starter_error = exc.message
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Starter wardrobe generation failed after card import for %s: %s", char_id, exc)
+            starter_error = "初始衣橱自动生成失败，可在角色详情中手动生成"
+
+    user_room_id = await db.get_config("user_room_id")
+    created_char = await _fetch_character_with_state(
+        db, char_id, user_room_id, transit_service=container.transit_service
+    )
+    assert created_char is not None
+    imported_wardrobe = await list_wardrobe_items(db, char_id)
+    return {
+        "character": created_char,
+        "source_format": parsed.source_format,
+        "wardrobe_items": imported_wardrobe,
+        "imported_wardrobe_count": len(imported_wardrobe),
+        "imported_core_cards_count": len(parsed.core_cards),
+        "tags": parsed.tags,
+        "starter_generated": starter_generated,
+        "starter_error": starter_error,
     }
 
 
@@ -1701,32 +2679,34 @@ async def _bind_character_reference_asset(
     new_asset_id = str(saved["asset_id"])
     new_etag = str(saved["etag"])
     new_ref_url = str(saved["url"])
+    char_assets_root = character_assets_dir(container.settings)
+    created_ref_path = char_assets_root / f"{new_asset_id}.{saved['ext']}"
+    _PENDING_CHARACTER_ASSET_IDS.add(new_asset_id)
 
-    existing_keys = existing.keys() if hasattr(existing, "keys") else ()
-    old_asset_id = str(existing["ref_image_asset_id"] or "").strip() if "ref_image_asset_id" in existing_keys else ""
-    old_avatar_url = existing["avatar_url"]
-    if set_as_avatar:
-        next_avatar_url = new_ref_url
-    else:
-        next_avatar_url = old_avatar_url
-
-    existing_tags = str(existing["appearance_tags"] or "") if "appearance_tags" in existing_keys else ""
-    next_appearance_tags = existing_tags
-    if extract_tags and (not existing_tags.strip() or overwrite_tags):
-        extracted = await extract_appearance_tags_from_image(
-            raw_bytes,
-            saved["mime"],
-            character_name=str(existing["name"] or ""),
-            persona_text=str(existing["persona_text"] or ""),
-            llm_client=container.llm_client,
-            conn=container.db,
-            character_id=char_id,
-        )
-        if extracted:
-            next_appearance_tags = extracted
-
-    now = utc_now_iso()
     try:
+        existing_keys = existing.keys() if hasattr(existing, "keys") else ()
+        old_avatar_url = existing["avatar_url"]
+        if set_as_avatar:
+            next_avatar_url = new_ref_url
+        else:
+            next_avatar_url = old_avatar_url
+
+        existing_tags = str(existing["appearance_tags"] or "") if "appearance_tags" in existing_keys else ""
+        next_appearance_tags = existing_tags
+        if extract_tags and (not existing_tags.strip() or overwrite_tags):
+            extracted = await extract_appearance_tags_from_image(
+                raw_bytes,
+                saved["mime"],
+                character_name=str(existing["name"] or ""),
+                persona_text=str(existing["persona_text"] or ""),
+                llm_client=container.llm_client,
+                conn=container.db,
+                character_id=char_id,
+            )
+            if extracted:
+                next_appearance_tags = extracted
+
+        now = utc_now_iso()
         async with container.db.write_transaction() as conn:
             await conn.execute(
                 """
@@ -1737,9 +2717,15 @@ async def _bind_character_reference_asset(
                 """,
                 (new_asset_id, new_etag, next_avatar_url, next_appearance_tags, now, char_id),
             )
-    except Exception:
-        await gc_unreferenced_character_assets(container.db, container.settings)
+    except BaseException:
+        _unlink_created_asset_paths(
+            [created_ref_path],
+            allowed_roots=(char_assets_root,),
+            context="bind_character_reference_asset",
+        )
         raise
+    finally:
+        _PENDING_CHARACTER_ASSET_IDS.discard(new_asset_id)
 
     await gc_unreferenced_character_assets(container.db, container.settings)
     user_room_id = await container.db.get_config("user_room_id")
