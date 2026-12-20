@@ -43,6 +43,9 @@ export const DEFAULT_TV_CONFIG: TvConfig = {
   stt_provider_id: null,
   stt_provider_key_id: null,
   stt_model_id: null,
+  auto_browse_share_enabled: true,
+  auto_browse_daily_limit_per_char: 2,
+  auto_browse_probability: 0.35,
   mobile_companion: {
     ...DEFAULT_TV_MOBILE_COMPANION,
     allowed_packages: [...DEFAULT_TV_MOBILE_PACKAGES],
@@ -112,6 +115,13 @@ function clampInt(val: unknown, min: number, max: number, fallback: number): num
   const num = typeof val === 'number' ? val : typeof val === 'string' && val.trim() ? Number(val) : NaN;
   if (!Number.isFinite(num)) return fallback;
   return Math.min(max, Math.max(min, Math.round(num)));
+}
+
+function clampFloat(val: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof val === 'number' ? val : typeof val === 'string' && val.trim() ? Number(val) : NaN;
+  if (!Number.isFinite(num)) return fallback;
+  const clamped = Math.min(max, Math.max(min, num));
+  return Math.round(clamped * 100) / 100;
 }
 
 function normalizeMobileCompanion(rawInput: unknown): TvMobileCompanionConfig {
@@ -205,6 +215,22 @@ export function normalizeTvConfig(rawInput: unknown): TvConfig {
     stt_provider_id: asOptionalNullableString(raw.stt_provider_id),
     stt_provider_key_id: asOptionalNullableString(raw.stt_provider_key_id),
     stt_model_id: asOptionalNullableString(raw.stt_model_id),
+    auto_browse_share_enabled:
+      raw.auto_browse_share_enabled === undefined || raw.auto_browse_share_enabled === null
+        ? DEFAULT_TV_CONFIG.auto_browse_share_enabled
+        : Boolean(raw.auto_browse_share_enabled),
+    auto_browse_daily_limit_per_char: clampInt(
+      raw.auto_browse_daily_limit_per_char,
+      1,
+      5,
+      DEFAULT_TV_CONFIG.auto_browse_daily_limit_per_char,
+    ),
+    auto_browse_probability: clampFloat(
+      raw.auto_browse_probability,
+      0.05,
+      1.0,
+      DEFAULT_TV_CONFIG.auto_browse_probability,
+    ),
     mobile_companion: normalizeMobileCompanion(raw.mobile_companion),
   };
 }

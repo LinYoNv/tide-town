@@ -11,9 +11,10 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.chat.timeline_service import detect_image_magic
@@ -876,6 +877,41 @@ class MapService:
         self.transit_service = transit_service
         self.tv_service = tv_service
         self._last_user_enter: tuple[str, float] | None = None
+        self._user_move_listeners: list[Callable[[str | None, str], Any]] = []
+
+    def add_user_move_listener(self, listener: Callable[[str | None, str], Any]) -> Callable[[], None]:
+        """Register an async/sync listener invoked after user moves to a different room; returns unregister fn."""
+        if listener not in self._user_move_listeners:
+            self._user_move_listeners.append(listener)
+
+        def _unregister() -> None:
+            with suppress(ValueError):
+                self._user_move_listeners.remove(listener)
+
+        return _unregister
+
+    def remove_user_move_listener(self, listener: Callable[[str | None, str], Any]) -> None:
+        """Unregister a previously registered user move listener if present."""
+        with suppress(ValueError):
+            self._user_move_listeners.remove(listener)
+
+    async def _notify_user_move_listeners(self, old_room_id: str | None, new_room_id: str) -> None:
+        listeners = list(self._user_move_listeners)
+        if not listeners:
+            return
+        for listener in listeners:
+            try:
+                res = listener(old_room_id, new_room_id)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "MapService user_move_listener %r failed (%s -> %s): %r",
+                    listener,
+                    old_room_id,
+                    new_room_id,
+                    exc,
+                )
 
     def get_recent_user_entry(self, room_id: str, window_seconds: int = 180) -> float | None:
         """Return UTC epoch timestamp of the user's latest room switch into ``room_id`` if within ``window_seconds``."""
@@ -2950,7 +2986,12 @@ class MapService:
                 detail={"place_id": str(room_row["place_id"]), "world_id": active_wid},
             )
 
-        prev_room_id = await self.db.get_config("user_room_id")
+        prev_room_id_raw = await self.db.get_config("user_room_id")
+        prev_room_id = (
+            str(prev_room_id_raw).strip()
+            if isinstance(prev_room_id_raw, str) and prev_room_id_raw.strip()
+            else None
+        )
         await self.db.set_config("user_room_id", room_id)
         if prev_room_id != room_id:
             self._last_user_enter = (room_id, time.time())
@@ -2969,6 +3010,8 @@ class MapService:
                 "place": place,
             },
         )
+        if prev_room_id != room_id:
+            await self._notify_user_move_listeners(prev_room_id, room_id)
         return {
             "user_room_id": room_id,
             "room": room,

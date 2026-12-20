@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
@@ -31,6 +32,7 @@ from app.world.schedule_service import (
     serialize_slot_row,
     sync_character_state_from_slot,
 )
+from app.world.transit_service import RoomArrivalEvent
 
 logger = logging.getLogger(__name__)
 
@@ -967,6 +969,7 @@ async def invite_character_schedule(
 
             sync_diff: dict[str, Any] | None = None
             moved_event: dict[str, Any] | None = None
+            direct_arrived_at: float | None = None
             woke_up_sleep_state: str | None = None
             written_slot_id = 0
             invite_detach_specs: list[dict[str, Any]] = []
@@ -1077,6 +1080,9 @@ async def invite_character_schedule(
                         current_minute,
                     )
 
+            if moved_event is not None:
+                direct_arrived_at = time.time()
+
             updated_row = await db.fetchone(
                 """
                 SELECT s.*, r.name AS room_name, r.place_id AS place_id, p.name AS place_name
@@ -1144,6 +1150,7 @@ async def invite_character_schedule(
                                 char_id,
                             ),
                         )
+                    direct_arrived_at = time.time()
                     dest_room = await db.fetchone(
                         """
                         SELECT r.id, r.name AS room_name, r.place_id, p.name AS place_name
@@ -1181,7 +1188,33 @@ async def invite_character_schedule(
                     else:
                         await transit_svc.cancel_walk(char_id)
             if moved_event is not None:
+                arrived_at = direct_arrived_at if direct_arrived_at is not None else time.time()
                 await _broadcast_ws(container.ws_hub, "character.moved", moved_event)
+                if transit_svc is not None:
+                    emit_direct = getattr(transit_svc, "emit_direct_arrival", None)
+                    from_rid = str(moved_event.get("from_room_id") or "").strip() or None
+                    to_rid = str(moved_event.get("to_room_id") or "").strip()
+                    if callable(emit_direct) and to_rid and from_rid != to_rid:
+                        try:
+                            await emit_direct(
+                                RoomArrivalEvent(
+                                    character_id=char_id,
+                                    from_room_id=from_rid,
+                                    to_room_id=to_rid,
+                                    source="invite",
+                                    walk_id=None,
+                                    early_arrival=False,
+                                    arrived_at=arrived_at,
+                                )
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "invite_character_schedule emit_direct_arrival failed: char=%s %s->%s err=%s",
+                                char_id,
+                                from_rid,
+                                to_rid,
+                                exc,
+                            )
             if woke_up_sleep_state is not None:
                 bg_scheduler = getattr(container, "background_life", None)
                 handle_ext = (

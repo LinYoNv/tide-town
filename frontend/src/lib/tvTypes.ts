@@ -44,6 +44,9 @@ export interface TvConfig {
   stt_provider_id: string | null;
   stt_provider_key_id: string | null;
   stt_model_id: string | null;
+  auto_browse_share_enabled: boolean;
+  auto_browse_daily_limit_per_char: number;
+  auto_browse_probability: number;
   mobile_companion: TvMobileCompanionConfig;
 }
 
@@ -72,6 +75,9 @@ export interface TvConfigUpdatePayload {
   stt_provider_id?: string | null;
   stt_provider_key_id?: string | null;
   stt_model_id?: string | null;
+  auto_browse_share_enabled?: boolean;
+  auto_browse_daily_limit_per_char?: number;
+  auto_browse_probability?: number;
   mobile_companion?: TvMobileCompanionConfig;
 }
 

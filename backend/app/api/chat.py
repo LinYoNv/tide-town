@@ -35,6 +35,7 @@ from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.image_gen.chat_image import generate_image_for_message
 from app.prompt.composer import PromptComposer
+from app.tv.models import TV_CONFIG_KEY
 from app.world.calendar_context import get_calendar_context, get_local_now
 from app.world.map_service import get_active_world_id
 from app.world.wardrobe_assets import (
@@ -1572,11 +1573,28 @@ async def _load_voice_message_meta_map(db: Database) -> dict[str, dict[str, Any]
     return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
 
 
+async def _is_tv_enabled_for_presentation(db: Database, tv_service: Any = None) -> bool:
+    """Authoritatively check whether TV extension is currently enabled (fail-closed)."""
+    is_enabled_fn = getattr(tv_service, "is_tv_enabled", None) if tv_service is not None else None
+    if callable(is_enabled_fn):
+        try:
+            res = is_enabled_fn()
+            return bool(await res if inspect.isawaitable(res) else res)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed reading tv_service.is_tv_enabled(): %s; falling back to DB config", exc)
+    raw_cfg = await db.get_config(TV_CONFIG_KEY, None)
+    if isinstance(raw_cfg, dict):
+        return bool(raw_cfg.get("enabled", False))
+    return False
+
+
 async def _enrich_messages_audio_metadata(
     db: Database,
     messages: list[dict[str, Any]],
+    *,
+    tv_service: Any = None,
 ) -> list[dict[str, Any]]:
-    """Batch-attach audio_duration_ms, audio_used_default_voice, and persisted voice metadata (zero N+1)."""
+    """Batch-attach audio metadata, merge persisted voice/message metadata, and gate/sign dynamic tv_share URLs."""
     if not messages:
         return messages
 
@@ -1608,6 +1626,13 @@ async def _enrich_messages_audio_metadata(
                 audio_by_id[str(row["id"])] = (dur_val, row["voice_id"])
 
     voice_meta_map = await _load_voice_message_meta_map(db)
+    tv_enabled = await _is_tv_enabled_for_presentation(db, tv_service)
+    enrich_tv_fn = (
+        getattr(tv_service, "enrich_tv_share_metadata", None)
+        if tv_enabled and tv_service is not None
+        else None
+    )
+    suppressed_tv_share_count = 0
 
     for msg in messages:
         raw_aid = msg.get("audio_asset_id")
@@ -1632,6 +1657,21 @@ async def _enrich_messages_audio_metadata(
                 else:
                     msg["metadata"] = dict(voice_meta)
 
+        meta = msg.get("metadata")
+        if isinstance(meta, dict) and "tv_share" in meta:
+            if not tv_enabled:
+                stripped = {k: v for k, v in meta.items() if k != "tv_share"}
+                msg["metadata"] = stripped or None
+                suppressed_tv_share_count += 1
+            elif callable(enrich_tv_fn) and isinstance(meta.get("tv_share"), dict):
+                msg["metadata"] = enrich_tv_fn(meta)
+
+    if suppressed_tv_share_count > 0:
+        logger.info(
+            "Suppressed tv_share presentation metadata on %d timeline message(s) because TV is disabled",
+            suppressed_tv_share_count,
+        )
+
     return messages
 
 
@@ -1645,6 +1685,7 @@ async def get_chat_timeline(
     limit: int = Query(50, ge=1, le=200),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
+    container = get_container(request)
     timeline = _get_timeline_service(request)
     messages = await timeline.list_messages(
         room_key=room_key,
@@ -1653,8 +1694,9 @@ async def get_chat_timeline(
         before_seq=before_seq,
         limit=limit,
     )
-    db = getattr(timeline, "db", None) or get_container(request).db
-    await _enrich_messages_audio_metadata(db, messages)
+    db = getattr(timeline, "db", None) or container.db
+    tv_service = getattr(container, "tv_service", None) or getattr(request.app.state, "tv_service", None)
+    await _enrich_messages_audio_metadata(db, messages, tv_service=tv_service)
     return {"messages": messages}
 
 
@@ -1703,7 +1745,7 @@ async def search_chat_messages(
     rows = await db.fetchall(
         f"""
         SELECT tm.id, tm.seq, tm.room_key, tm.room_id, tm.channel,
-               tm.sender_type, tm.sender_id, tm.content, tm.audio_asset_id, tm.created_at,
+               tm.sender_type, tm.sender_id, tm.content, tm.audio_asset_id, tm.metadata_json, tm.created_at,
                c.name AS char_name, r.name AS room_name, tp.name AS place_name,
                mb.id AS bookmark_id,
                aa.id AS audio_meta_id, aa.duration_ms AS audio_duration_ms, aa.voice_id AS audio_voice_id
@@ -1721,6 +1763,14 @@ async def search_chat_messages(
     )
 
     voice_meta_map = await _load_voice_message_meta_map(db) if rows else {}
+    tv_service = getattr(container, "tv_service", None) or getattr(request.app.state, "tv_service", None)
+    tv_enabled = await _is_tv_enabled_for_presentation(db, tv_service) if rows else False
+    enrich_tv_fn = (
+        getattr(tv_service, "enrich_tv_share_metadata", None)
+        if tv_enabled and tv_service is not None
+        else None
+    )
+    suppressed_tv_share_count = 0
     items: list[dict[str, Any]] = []
     for r in rows:
         audio_duration_ms, audio_used_default_voice = _resolve_audio_meta_fields(
@@ -1749,10 +1799,33 @@ async def search_chat_messages(
             "created_at": str(r["created_at"]),
             "bookmarked": r["bookmark_id"] is not None,
         }
+        merged_meta: dict[str, Any] = {}
+        raw_meta_json = r["metadata_json"]
+        if isinstance(raw_meta_json, str) and raw_meta_json.strip():
+            try:
+                parsed_meta = json.loads(raw_meta_json)
+                if isinstance(parsed_meta, dict):
+                    merged_meta.update(parsed_meta)
+            except (TypeError, ValueError):
+                logger.warning("Ignored malformed metadata_json in search for message_id=%s", r["id"])
         voice_meta = voice_meta_map.get(str(r["id"]))
         if voice_meta:
-            item["metadata"] = dict(voice_meta)
+            merged_meta = {**voice_meta, **merged_meta}
+        if merged_meta:
+            if "tv_share" in merged_meta:
+                if not tv_enabled:
+                    merged_meta = {k: v for k, v in merged_meta.items() if k != "tv_share"}
+                    suppressed_tv_share_count += 1
+                elif callable(enrich_tv_fn) and isinstance(merged_meta.get("tv_share"), dict):
+                    merged_meta = enrich_tv_fn(merged_meta)
+            if merged_meta:
+                item["metadata"] = merged_meta
         items.append(item)
+    if suppressed_tv_share_count > 0:
+        logger.info(
+            "Suppressed tv_share presentation metadata on %d search message(s) because TV is disabled",
+            suppressed_tv_share_count,
+        )
     return {"query": query_text, "world_scope": scope, "total": len(items), "messages": items}
 
 

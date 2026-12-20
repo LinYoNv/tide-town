@@ -48,8 +48,9 @@ import {
 } from 'lucide-react';
 import {
   getCachedTvConfig,
-  getTvConfigCached,
+  getTvConfig,
   getTvSession,
+  loadTvMedia,
   openTv,
   subscribeTvConfig,
   syncTvState,
@@ -79,6 +80,7 @@ import {
   normalizeChatAttachment,
   normalizeCurrentOutfit,
   normalizeMessageReplyTo,
+  normalizeTvShareMetadata,
   wakeInPersonRoom,
   type SseEvent,
 } from '../lib/api';
@@ -125,6 +127,7 @@ import {
 import {
   extractProactivePushPayload,
   isTestOnlyProactivePush,
+  registerActiveInPersonRoom,
   registerActivePhoneRoom,
 } from '../lib/proactiveBridge';
 import { formatMoveNoticeReason } from '../lib/transitNotice';
@@ -143,6 +146,7 @@ import type {
   TimelineMessageMetadata,
   TownDigestResponse,
   TownPlace,
+  TvShareMetadata,
   WardrobeItem,
   WardrobePendingGift,
 } from '../lib/types';
@@ -451,20 +455,25 @@ interface PendingAudioPatch {
 
 function parseOptionalMetadata(raw: unknown): TimelineMessageMetadata | null {
   if (!raw) return null;
+  let obj: Record<string, unknown> | null = null;
   if (typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as TimelineMessageMetadata;
-  }
-  if (typeof raw === 'string' && raw.trim()) {
+    obj = raw as Record<string, unknown>;
+  } else if (typeof raw === 'string' && raw.trim()) {
     try {
       const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as TimelineMessageMetadata;
+        obj = parsed as Record<string, unknown>;
       }
     } catch {
       return null;
     }
   }
-  return null;
+  if (!obj) return null;
+  const out: TimelineMessageMetadata = { ...obj };
+  if ('tv_share' in obj) {
+    out.tv_share = normalizeTvShareMetadata(obj.tv_share);
+  }
+  return out;
 }
 
 function applyPendingAudioPatch(
@@ -566,7 +575,10 @@ function mergeTimelineById(
       audio_error: resolvedAudioAssetId
         ? null
         : (inc.audio_error ?? existing?.audio_error ?? null),
-      metadata: inc.metadata ?? existing?.metadata ?? null,
+      metadata:
+        existing?.metadata && inc.metadata
+          ? { ...existing.metadata, ...inc.metadata }
+          : (inc.metadata ?? existing?.metadata ?? null),
       bookmarked: mergedBookmarked,
       _streaming: false,
       _pending: false,
@@ -1630,6 +1642,34 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     return list.length > 0 ? list : EMPTY_TRANSITS;
   }, [mode, roomId, mergedTransits, charMap]);
 
+  const rawPhoneTransits = useMemo(() => {
+    if (mode !== 'phone' || mergedTransits.size === 0) return EMPTY_TRANSITS;
+    if (!isGroup) {
+      const dmId = dmChar?.id ?? target ?? '';
+      const transit = dmId ? mergedTransits.get(dmId) : undefined;
+      return transit ? [transit] : EMPTY_TRANSITS;
+    }
+    const list: CharacterTransit[] = [];
+    for (const transit of mergedTransits.values()) {
+      const known = charMap.get(transit.character_id);
+      if (known && !known.enabled) continue;
+      list.push(transit);
+    }
+    if (list.length === 0) return EMPTY_TRANSITS;
+    list.sort((a, b) => {
+      const aToUser = Boolean(userRoomId && a.to_room_id === userRoomId);
+      const bToUser = Boolean(userRoomId && b.to_room_id === userRoomId);
+      if (aToUser !== bToUser) return aToUser ? -1 : 1;
+      const aMs = Date.parse(a.arrive_at);
+      const bMs = Date.parse(b.arrive_at);
+      if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+        return aMs - bMs;
+      }
+      return a.character_id.localeCompare(b.character_id);
+    });
+    return list;
+  }, [mode, isGroup, dmChar?.id, target, mergedTransits, charMap, userRoomId]);
+
   const followBannerActive = Boolean(
     mode === 'in_person' &&
       movedNotice &&
@@ -1645,13 +1685,16 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const followNoticeArriveAt = followNoticeTransit?.arrive_at ?? movedNotice?.arrive_at;
 
   const hasCandidateWalk =
-    rawIncomingTransits.length > 0 || Boolean(followBannerActive && movedNotice?.is_walking);
+    rawIncomingTransits.length > 0 ||
+    rawPhoneTransits.length > 0 ||
+    Boolean(followBannerActive && movedNotice?.is_walking);
   const walkNowMs = useMemo(() => {
     void walkClockTick;
     void rawIncomingTransits;
+    void rawPhoneTransits;
     void followNoticeArriveAt;
     return hasCandidateWalk ? Date.now() : 0;
-  }, [hasCandidateWalk, walkClockTick, rawIncomingTransits, followNoticeArriveAt]);
+  }, [hasCandidateWalk, walkClockTick, rawIncomingTransits, rawPhoneTransits, followNoticeArriveAt]);
 
   const incomingTransits = useMemo(() => {
     if (rawIncomingTransits.length === 0) return EMPTY_TRANSITS;
@@ -1666,6 +1709,22 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     [incomingTransits],
   );
 
+  const activePhoneTransits = useMemo(() => {
+    if (rawPhoneTransits.length === 0) return EMPTY_TRANSITS;
+    const active = rawPhoneTransits.filter(
+      (transit) => !isCharacterTransitExpired(transit, undefined, walkNowMs),
+    );
+    return active.length > 0 ? active : EMPTY_TRANSITS;
+  }, [rawPhoneTransits, walkNowMs]);
+
+  const activePhoneTransitByCharId = useMemo(
+    () => new Map(activePhoneTransits.map((t) => [t.character_id, t])),
+    [activePhoneTransits],
+  );
+
+  const dmActiveTransit =
+    mode === 'phone' && !isGroup ? (activePhoneTransits[0] ?? null) : null;
+
   const followNoticeIsWalking = Boolean(
     followBannerActive &&
       movedNotice?.is_walking &&
@@ -1673,27 +1732,36 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         !isCharacterTransitExpired({ arrive_at: followNoticeArriveAt }, undefined, walkNowMs)),
   );
 
-  const needsWalkClock = incomingTransits.length > 0 || followNoticeIsWalking;
+  const needsWalkClock =
+    incomingTransits.length > 0 ||
+    followNoticeIsWalking ||
+    activePhoneTransits.length > 0;
+  const walkClockIntervalMs =
+    incomingTransits.length > 0 || followNoticeIsWalking ? 500 : 1000;
 
   useEffect(() => {
     if (!needsWalkClock || typeof window === 'undefined') return;
-    const id = window.setInterval(() => setWalkClockTick((n) => (n + 1) & 0x3fffffff), 500);
+    const id = window.setInterval(
+      () => setWalkClockTick((n) => (n + 1) & 0x3fffffff),
+      walkClockIntervalMs,
+    );
     return () => window.clearInterval(id);
-  }, [needsWalkClock]);
+  }, [needsWalkClock, walkClockIntervalMs]);
 
   const expiredChatTransitIds = useMemo(() => {
     if (walkNowMs === 0) return EMPTY_IDS;
     const expired: string[] = [];
     for (const [charId, transit] of Object.entries(transitsByChar)) {
       const relevant =
-        (roomId && transit.to_room_id === roomId) ||
-        movedNotice?.character_id === charId;
+        (mode === 'in_person' && Boolean(roomId && transit.to_room_id === roomId)) ||
+        movedNotice?.character_id === charId ||
+        (mode === 'phone' && (isGroup || charId === (dmChar?.id ?? target)));
       if (relevant && isCharacterTransitExpired(transit, undefined, walkNowMs)) {
         expired.push(charId);
       }
     }
     return expired.length > 0 ? expired : EMPTY_IDS;
-  }, [transitsByChar, roomId, movedNotice, walkNowMs]);
+  }, [transitsByChar, mode, roomId, isGroup, dmChar?.id, target, movedNotice, walkNowMs]);
 
   useEffect(() => {
     if (expiredChatTransitIds.length === 0) return;
@@ -1846,24 +1914,29 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [pendingWearNowMap, setPendingWearNowMap] = useState<Record<string, boolean>>({});
   const [busyPendingGiftId, setBusyPendingGiftId] = useState<string | null>(null);
 
-  // Optional TV extension state (strictly gated to in_person configured TV room)
+  // Optional TV extension state (authoritative config maintained across all chat modes;
+  // live TV player panel strictly gated to in_person configured TV room)
   const [tvConfigResp, setTvConfigResp] = useState<TvConfigResponse | null>(() =>
     getCachedTvConfig(),
   );
   const [tvSession, setTvSession] = useState<TvRoomSession | null>(null);
   const [tvPanelOpen, setTvPanelOpen] = useState(false);
+  const [watchingTvShareMessageId, setWatchingTvShareMessageId] = useState<number | null>(null);
+  const [movingToTransitRoomId, setMovingToTransitRoomId] = useState<string | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(readIsMobileViewport);
 
   const tvConfig = tvConfigResp?.config ?? null;
   const tvWorldMatches =
     !activeWorldId || !tvConfigResp || tvConfigResp.active_world_id === activeWorldId;
+  const tvEnabled = Boolean(
+    authStatus === 'authenticated' && tvConfig?.enabled === true && tvWorldMatches,
+  );
   const isTvRoom = Boolean(
     mode === 'in_person' &&
       roomId &&
-      tvConfig?.enabled === true &&
+      tvEnabled &&
       tvConfigResp?.active_room_valid &&
-      tvConfigResp.active_room_id === roomId &&
-      tvWorldMatches,
+      tvConfigResp.active_room_id === roomId,
   );
   const tvTargetWorldId = activeWorldId ?? tvConfigResp?.active_world_id ?? null;
   const showTvPanel = isTvRoom && tvPanelOpen && Boolean(roomId);
@@ -1916,6 +1989,14 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const roomUploadGenRef = useRef<number>(0);
   const sendAttemptSeqRef = useRef<number>(0);
   const completedWsRunIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const activeWorldIdRef = useRef<string | null>(activeWorldId);
+  activeWorldIdRef.current = activeWorldId;
+  const routeKeyRef = useRef(`${mode}:${roomKey}:${location.pathname}`);
+  routeKeyRef.current = `${mode}:${roomKey}:${location.pathname}`;
+  const tvConfigRespRef = useRef<TvConfigResponse | null>(tvConfigResp);
+  tvConfigRespRef.current = tvConfigResp;
+  const tvConfigFetchSeqRef = useRef(0);
   const tvTimeReportRef = useRef<(() => TvTimeReportSnapshot) | null>(null);
   const tvSessionRef = useRef<TvRoomSession | null>(tvSession);
   tvSessionRef.current = tvSession;
@@ -1928,6 +2009,14 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const tvOpeningRef = useRef(false);
   const tvSessionMutationSeqRef = useRef(0);
   const tvPanelUserToggledRef = useRef(false);
+  const watchShareSeqRef = useRef(0);
+  const transitNavSeqRef = useRef(0);
+  const prevRouteOrWorldRef = useRef<{ routeKey: string; worldId: string | null }>({
+    routeKey: `${mode}:${roomKey}:${location.pathname}`,
+    worldId: activeWorldId,
+  });
+  const watchingTvShareRef = useRef<number | null>(null);
+  const movingToTransitRoomRef = useRef<string | null>(null);
   const lastSentTvSubtitleRef = useRef<string | null>(null);
   const proactiveRefreshSeqRef = useRef(0);
   const phoneReadAckSeqByRoomRef = useRef<Map<string, number>>(new Map());
@@ -4264,6 +4353,13 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     };
   }, [mode, isGroup, target, roomKey, syncPhoneReadReceipt, pushApiError]);
 
+  // Register active in-person room with proactiveBridge so proactive room encounters / TV video
+  // shares arriving in the room currently open on screen do not duplicate in-app toasts.
+  useEffect(() => {
+    if (mode !== 'in_person' || !roomId) return;
+    return registerActiveInPersonRoom(roomId);
+  }, [mode, roomId]);
+
   const handleUndoMemoryCuration = async (mutationId: string) => {
     const existing = curatedBadges.find((b) => b.mutation_id === mutationId);
     if (!existing || existing.undoing || existing.undone) return;
@@ -4629,27 +4725,112 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     return () => mql.removeListener(handleChange);
   }, []);
 
-  // Subscribe to TV config updates & lazily warm cache (only for in-person rooms, never blocks chat)
+  // Track component mount lifecycle and invalidate in-flight cross-route async ops on unmount
   useEffect(() => {
-    const unsub = subscribeTvConfig((next) => {
-      setTvConfigResp(next);
-    });
-    if (mode !== 'in_person' || authStatus !== 'authenticated') {
-      return unsub;
-    }
-    let cancelled = false;
-    void getTvConfigCached({ expectedWorldId: activeWorldId })
-      .then((res) => {
-        if (!cancelled) setTvConfigResp(res);
-      })
-      .catch((err) => {
-        console.warn('[ChatRoomPage] getTvConfigCached failed:', err);
-      });
+    mountedRef.current = true;
     return () => {
-      cancelled = true;
-      unsub();
+      mountedRef.current = false;
+      tvConfigFetchSeqRef.current += 1;
+      watchShareSeqRef.current += 1;
+      transitNavSeqRef.current += 1;
     };
-  }, [mode, authStatus, activeWorldId]);
+  }, []);
+
+  // Invalidate pending watch-share / transit-navigation operations whenever route changes or world switches
+  useEffect(() => {
+    const nextRouteKey = `${mode}:${roomKey}:${location.pathname}`;
+    const prev = prevRouteOrWorldRef.current;
+    const routeChanged = prev.routeKey !== nextRouteKey;
+    const worldSwitched = prev.worldId !== null && prev.worldId !== activeWorldId;
+    prevRouteOrWorldRef.current = {
+      routeKey: nextRouteKey,
+      worldId: activeWorldId,
+    };
+    if (!routeChanged && !worldSwitched) return;
+    watchShareSeqRef.current += 1;
+    transitNavSeqRef.current += 1;
+    watchingTvShareRef.current = null;
+    setWatchingTvShareMessageId(null);
+    movingToTransitRoomRef.current = null;
+    setMovingToTransitRoomId(null);
+  }, [mode, roomKey, location.pathname, activeWorldId]);
+
+  const refreshTvConfig = useCallback(async (): Promise<TvConfigResponse | null> => {
+    if (useAppStore.getState().authStatus !== 'authenticated') {
+      return null;
+    }
+    const fetchSeq = ++tvConfigFetchSeqRef.current;
+    try {
+      const res = await getTvConfig();
+      if (mountedRef.current && tvConfigFetchSeqRef.current === fetchSeq) {
+        setTvConfigResp(res);
+      }
+      return res;
+    } catch (err) {
+      console.warn('[ChatRoomPage] getTvConfig failed:', err);
+      return null;
+    }
+  }, []);
+
+  // Fetch & maintain authoritative TV config across ALL conversation modes (in_person, phone_dm, phone_group),
+  // staying synchronized on world switches, `tv.state_updated`, WS reconnects, and tab resume.
+  useEffect(() => {
+    const unsubConfig = subscribeTvConfig((next) => {
+      if (mountedRef.current && useAppStore.getState().authStatus === 'authenticated') {
+        setTvConfigResp(next);
+      }
+    });
+    if (authStatus !== 'authenticated') {
+      setTvConfigResp(null);
+      return unsubConfig;
+    }
+
+    void refreshTvConfig();
+
+    const unsubWs = townWs.subscribeTypes(
+      ['tv.state_updated', 'world.switched', 'world.updated'],
+      (msg) => {
+        if (msg.type === 'world.switched' || msg.type === 'world.updated') {
+          void refreshTvConfig();
+          return;
+        }
+        const incoming = extractTvSessionFromWs(msg);
+        const cur = tvConfigRespRef.current;
+        if (
+          !incoming ||
+          !incoming.is_open ||
+          !cur ||
+          !cur.config.enabled ||
+          (incoming.room_id && incoming.room_id !== cur.active_room_id) ||
+          (incoming.world_id && incoming.world_id !== cur.active_world_id)
+        ) {
+          void refreshTvConfig();
+        }
+      },
+    );
+
+    const unsubReconnect = townWs.onReconnect(() => {
+      void refreshTvConfig();
+    });
+
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void refreshTvConfig();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+
+    return () => {
+      unsubConfig();
+      unsubWs();
+      unsubReconnect();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+    };
+  }, [mode, roomKey, authStatus, activeWorldId, refreshTvConfig]);
 
   // Hydrate TV room session & subscribe to real-time `tv.state_updated` WS events ONLY in active TV room
   useEffect(() => {
@@ -4746,6 +4927,268 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       }
     }
   }, [isTvRoom, roomId, tvPanelOpen, pushApiError]);
+
+  const captureRouteOpGuard = useCallback((seqRef: { current: number }) => {
+    const opSeq = ++seqRef.current;
+    const originWorldId =
+      useAppStore.getState().activeWorld?.id ?? activeWorldIdRef.current ?? null;
+    const originRouteKey = routeKeyRef.current;
+    const originRoomKey = activeRoomKeyRef.current;
+    const originPathname =
+      typeof window !== 'undefined' ? window.location.pathname : null;
+
+    return {
+      opSeq,
+      originWorldId,
+      isCurrent(expectedWorldId: string | null = originWorldId): boolean {
+        if (!mountedRef.current) return false;
+        if (seqRef.current !== opSeq) return false;
+        if (routeKeyRef.current !== originRouteKey) return false;
+        if (activeRoomKeyRef.current !== originRoomKey) return false;
+        if (
+          originPathname !== null &&
+          typeof window !== 'undefined' &&
+          window.location.pathname !== originPathname
+        ) {
+          return false;
+        }
+        const latestStore = useAppStore.getState();
+        if (latestStore.authStatus !== 'authenticated') return false;
+        const currentWorldId =
+          latestStore.activeWorld?.id ?? activeWorldIdRef.current ?? null;
+        if (originWorldId !== null && currentWorldId !== originWorldId) return false;
+        if (
+          expectedWorldId !== null &&
+          currentWorldId !== null &&
+          currentWorldId !== expectedWorldId
+        ) {
+          return false;
+        }
+        return true;
+      },
+    };
+  }, []);
+
+  const handleWatchTvShare = useCallback(
+    async (share: TvShareMetadata, messageId: number) => {
+      if (watchingTvShareRef.current !== null) return;
+      const rawUrl = typeof share.source_url === 'string' ? share.source_url.trim() : '';
+      const cleanBvid = typeof share.bvid === 'string' ? share.bvid.trim() : '';
+      const cleanSourceUrl =
+        rawUrl || (cleanBvid ? `https://www.bilibili.com/video/${cleanBvid}` : '');
+      if (!cleanSourceUrl) {
+        pushToast({
+          type: 'error',
+          message: '该分享卡片缺少有效的视频链接，无法投放到电视',
+        });
+        return;
+      }
+
+      const opGuard = captureRouteOpGuard(watchShareSeqRef);
+      let expectedWorldId: string | null = opGuard.originWorldId;
+      watchingTvShareRef.current = messageId;
+      setWatchingTvShareMessageId(messageId);
+      try {
+        // Always fetch authoritative server TV config before moving the user or mutating sessions
+        const cfgResp = await getTvConfig();
+        if (!opGuard.isCurrent(expectedWorldId)) return;
+        setTvConfigResp(cfgResp);
+
+        if (
+          opGuard.originWorldId !== null &&
+          cfgResp.active_world_id &&
+          cfgResp.active_world_id !== opGuard.originWorldId
+        ) {
+          return;
+        }
+        expectedWorldId = opGuard.originWorldId ?? cfgResp.active_world_id ?? null;
+        if (!opGuard.isCurrent(expectedWorldId)) return;
+
+        if (!cfgResp.config.enabled) {
+          pushToast({
+            type: 'info',
+            message: '请先在“模型与设置 → 电视扩展”开启电视功能',
+            actionLabel: '去设置',
+            actionTo: '/settings',
+          });
+          return;
+        }
+
+        const targetRoomId = cfgResp.active_room_id?.trim() || '';
+        if (!cfgResp.active_room_valid || !targetRoomId) {
+          pushToast({
+            type: 'info',
+            message:
+              cfgResp.missing_room_warning ||
+              '当前世界尚未配置有效的电视房间，请先在“模型与设置 → 电视扩展”选择房间',
+            actionLabel: '去设置',
+            actionTo: '/settings',
+          });
+          return;
+        }
+
+        const resolvedWorldId = expectedWorldId ?? cfgResp.active_world_id ?? undefined;
+        const durationSec =
+          typeof share.duration_sec === 'number' &&
+          Number.isFinite(share.duration_sec) &&
+          share.duration_sec > 0
+            ? Math.round(share.duration_sec)
+            : undefined;
+        const loadPayload = {
+          room_id: targetRoomId,
+          world_id: resolvedWorldId,
+          url: cleanSourceUrl,
+          title: share.title?.trim() || undefined,
+          duration_sec: durationSec,
+          source_kind: 'bilibili' as const,
+          enqueue_only: false,
+        };
+
+        const isSameTargetRoom =
+          modeRef.current === 'in_person' && roomIdRef.current === targetRoomId;
+        if (isSameTargetRoom) {
+          const expectedTvTargetKey = `${resolvedWorldId ?? ''}:${targetRoomId}`;
+          if (!tvSessionRef.current?.is_open) {
+            const opened = await openTv(targetRoomId, resolvedWorldId);
+            if (!opGuard.isCurrent(expectedWorldId)) return;
+            if (
+              modeRef.current === 'in_person' &&
+              roomIdRef.current === targetRoomId &&
+              (!activeTvTargetKeyRef.current || activeTvTargetKeyRef.current === expectedTvTargetKey)
+            ) {
+              tvSessionMutationSeqRef.current += 1;
+              setTvSession(opened);
+            }
+          }
+          const loaded = await loadTvMedia(loadPayload);
+          if (!opGuard.isCurrent(expectedWorldId)) return;
+          if (
+            modeRef.current === 'in_person' &&
+            roomIdRef.current === targetRoomId &&
+            (!activeTvTargetKeyRef.current || activeTvTargetKeyRef.current === expectedTvTargetKey)
+          ) {
+            tvSessionMutationSeqRef.current += 1;
+            setTvSession(loaded);
+            tvPanelUserToggledRef.current = true;
+            setTvPanelOpen(true);
+          }
+        } else {
+          if (useAppStore.getState().userRoomId !== targetRoomId) {
+            await moveUserToRoom(targetRoomId);
+            if (!opGuard.isCurrent(expectedWorldId)) return;
+            await refreshWorld({ immediate: true });
+            if (!opGuard.isCurrent(expectedWorldId)) return;
+          }
+          await openTv(targetRoomId, resolvedWorldId);
+          if (!opGuard.isCurrent(expectedWorldId)) return;
+          await loadTvMedia(loadPayload);
+          if (!opGuard.isCurrent(expectedWorldId)) return;
+          navigate(`/room/${encodeURIComponent(targetRoomId)}`);
+        }
+
+        const latestState = useAppStore.getState();
+        const sharedByCharId = share.shared_by_char_id?.trim() || '';
+        const sharedChar = sharedByCharId
+          ? latestState.characters.find((c) => c.id === sharedByCharId)
+          : undefined;
+        const sharedCharTransit = sharedByCharId
+          ? (latestState.transitsByChar[sharedByCharId] ?? sharedChar?.transit ?? null)
+          : null;
+        const isSharedCharComing = Boolean(
+          sharedCharTransit &&
+            sharedCharTransit.to_room_id === targetRoomId &&
+            !isCharacterTransitExpired(sharedCharTransit),
+        );
+        const targetRoomLabel =
+          cfgResp.active_room_label ||
+          findRoomMeta(latestState.places, targetRoomId)?.room.name ||
+          share.tv_room_name?.trim() ||
+          '电视房';
+        const tvRoomChanged = Boolean(
+          share.tv_room_id?.trim() && share.tv_room_id.trim() !== targetRoomId,
+        );
+        const rawTitle = share.title?.trim() || '';
+        const shortTitle =
+          rawTitle.length > 24 ? `${rawTitle.slice(0, 24)}…` : rawTitle;
+
+        if (sharedChar && sharedChar.room_id !== targetRoomId && !isSharedCharComing) {
+          const charRoomLabel =
+            sharedChar.room_name?.trim() ||
+            (sharedChar.room_id
+              ? findRoomMeta(latestState.places, sharedChar.room_id)?.room.name?.trim()
+              : '') ||
+            '其他房间';
+          pushToast({
+            type: 'info',
+            message: tvRoomChanged
+              ? `电视房已变更，已为你把视频放上${targetRoomLabel}电视；${sharedChar.name}现在在${charRoomLabel}，可以顺手约她过来一起看`
+              : `已为你把视频放上电视；${sharedChar.name}现在在${charRoomLabel}，可以顺手约她过来一起看`,
+          });
+        } else if (tvRoomChanged) {
+          pushToast({
+            type: 'success',
+            message: `电视房已变更，已为你把视频放到${targetRoomLabel}的电视上`,
+          });
+        } else {
+          pushToast({
+            type: 'success',
+            message: shortTitle
+              ? `已把「${shortTitle}」放上电视，准备一起看吧`
+              : '已为你把视频放上电视',
+          });
+        }
+      } catch (err) {
+        if (opGuard.isCurrent(expectedWorldId)) {
+          console.warn('[ChatRoomPage] handleWatchTvShare failed:', err);
+          pushApiError(err, '将视频放上电视失败，请稍后重试');
+        }
+      } finally {
+        if (watchShareSeqRef.current === opGuard.opSeq) {
+          watchingTvShareRef.current = null;
+          if (mountedRef.current) {
+            setWatchingTvShareMessageId(null);
+          }
+        }
+      }
+    },
+    [
+      captureRouteOpGuard,
+      moveUserToRoom,
+      refreshWorld,
+      navigate,
+      pushToast,
+      pushApiError,
+    ],
+  );
+
+  const handleGoWaitForTransit = useCallback(
+    async (targetRoomId: string, targetRoomLabel: string) => {
+      if (!targetRoomId || movingToTransitRoomRef.current !== null) return;
+      const opGuard = captureRouteOpGuard(transitNavSeqRef);
+      movingToTransitRoomRef.current = targetRoomId;
+      setMovingToTransitRoomId(targetRoomId);
+      try {
+        if (useAppStore.getState().userRoomId !== targetRoomId) {
+          await moveUserToRoom(targetRoomId);
+          if (!opGuard.isCurrent()) return;
+        }
+        if (!opGuard.isCurrent()) return;
+        navigate(`/room/${encodeURIComponent(targetRoomId)}`);
+      } catch (err) {
+        if (opGuard.isCurrent()) {
+          pushApiError(err, `前往${targetRoomLabel}失败`);
+        }
+      } finally {
+        if (transitNavSeqRef.current === opGuard.opSeq) {
+          movingToTransitRoomRef.current = null;
+          if (mountedRef.current) {
+            setMovingToTransitRoomId(null);
+          }
+        }
+      }
+    },
+    [captureRouteOpGuard, moveUserToRoom, navigate, pushApiError],
+  );
 
   const handleGoToCharacter = async (char: Character) => {
     if (!char.room_id || movingToCharId) return;
@@ -6919,19 +7362,45 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                 const dmSleep = getSleepBadgeMeta(dmChar.sleep_state);
                 const dmLoc = `${dmChar.place_name || worldName}${dmChar.room_name ? ` · ${dmChar.room_name}` : ''}`;
                 const dmMood = dmChar.mood_whisper?.trim() || '';
+                const dmTransitTargetLabel = dmActiveTransit
+                  ? dmActiveTransit.to_room_name?.trim() ||
+                    findRoomMeta(places, dmActiveTransit.to_room_id)?.room.name?.trim() ||
+                    dmActiveTransit.to_room_id
+                  : '';
+                const dmTransitRemSec = dmActiveTransit
+                  ? computeTransitRemainingSec(
+                      dmActiveTransit.arrive_at,
+                      walkNowMs,
+                      dmActiveTransit.duration_ms,
+                    )
+                  : null;
                 return (
                   <div
                     data-testid="chat-header-presence"
                     className="flex items-center gap-1.5 mt-0.5 text-[11px] text-[#6E6259] min-w-0"
                   >
-                    <span
-                      className={`w-2 h-2 rounded-full shrink-0 ${dmSleep.dotCls}`}
-                      title={dmSleep.label}
-                    />
-                    <span className="truncate">
-                      {dmLoc}
-                      {dmChar.activity_text ? ` · ${dmChar.activity_text}` : ''}
-                    </span>
+                    {dmActiveTransit ? (
+                      <>
+                        <Footprints
+                          className="w-3 h-3 text-[#C86D4E] shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate font-medium text-[#9E4F34] tabular-nums">
+                          正赶往 {dmTransitTargetLabel} · 约 {dmTransitRemSec} 秒
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${dmSleep.dotCls}`}
+                          title={dmSleep.label}
+                        />
+                        <span className="truncate">
+                          {dmLoc}
+                          {dmChar.activity_text ? ` · ${dmChar.activity_text}` : ''}
+                        </span>
+                      </>
+                    )}
                     {dmMood && (
                       <span
                         data-testid="chat-header-mood-whisper"
@@ -7278,9 +7747,24 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                       incomingWalk.duration_ms,
                     )
                   : null;
+                const groupWalk = isGroup ? activePhoneTransitByCharId.get(ch.id) : undefined;
+                const groupWalkRoomName = groupWalk
+                  ? groupWalk.to_room_name?.trim() ||
+                    findRoomMeta(places, groupWalk.to_room_id)?.room.name?.trim() ||
+                    groupWalk.to_room_id
+                  : '';
+                const groupWalkSec = groupWalk
+                  ? computeTransitRemainingSec(
+                      groupWalk.arrive_at,
+                      walkNowMs,
+                      groupWalk.duration_ms,
+                    )
+                  : null;
                 const activityHint = incomingWalk
                   ? `正在走来 · ${incomingSec}s`
-                  : ch.activity_text || (sleepMeta.isAsleep ? '正在休息' : '在房间里');
+                  : groupWalk
+                    ? `正赶往 ${groupWalkRoomName} · ${groupWalkSec}s`
+                    : ch.activity_text || (sleepMeta.isAsleep ? '正在休息' : '在房间里');
                 const moodText = ch.mood_whisper?.trim() || '';
                 const isSelected = activePopoverCharId === ch.id;
                 return (
@@ -7687,6 +8171,123 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             </div>
           );
         })()}
+
+      {/* Phone DM / Group active character-in-transit banner */}
+      {mode === 'phone' && activePhoneTransits.length > 0 && (() => {
+        const resolveRoomLabel = (transit: CharacterTransit): string =>
+          transit.to_room_name?.trim() ||
+          findRoomMeta(places, transit.to_room_id)?.room.name?.trim() ||
+          transit.to_room_id;
+
+        if (!isGroup && dmActiveTransit) {
+          const targetRoomId = dmActiveTransit.to_room_id;
+          const targetRoomName = resolveRoomLabel(dmActiveTransit);
+          const remSec = computeTransitRemainingSec(
+            dmActiveTransit.arrive_at,
+            walkNowMs,
+            dmActiveTransit.duration_ms,
+          );
+          const subjectName = dmChar?.name || dmActiveTransit.character_name || '她';
+          const isMoving = movingToTransitRoomId === targetRoomId;
+          return (
+            <div className="shrink-0 px-3 sm:px-6 pt-2.5 pb-0.5">
+              <div
+                data-testid="phone-transit-banner"
+                role="status"
+                aria-atomic="false"
+                className="phone-transit-banner max-w-3xl mx-auto"
+              >
+                <div className="phone-transit-banner__body">
+                  <span className="phone-transit-banner__dot" aria-hidden="true" />
+                  <span className="phone-transit-banner__text">
+                    {subjectName} 正在赶往 {targetRoomName}
+                    <span className="phone-transit-banner__sub tabular-nums" aria-hidden="true">
+                      （约 {remSec} 秒后到达）
+                    </span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="phone-transit-wait-btn"
+                  disabled={movingToTransitRoomId !== null}
+                  aria-busy={isMoving || undefined}
+                  onClick={() => void handleGoWaitForTransit(targetRoomId, targetRoomName)}
+                  className="phone-transit-banner__action"
+                >
+                  {isMoving ? (
+                    <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+                  ) : (
+                    <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>去 {targetRoomName} 等她</span>
+                </button>
+              </div>
+            </div>
+          );
+        }
+
+        const towardUser = userRoomId
+          ? activePhoneTransits.filter((t) => t.to_room_id === userRoomId)
+          : EMPTY_TRANSITS;
+        const focusTransits =
+          towardUser.length > 0
+            ? towardUser
+            : activePhoneTransits.filter((t) => t.to_room_id === activePhoneTransits[0].to_room_id);
+        const primaryTransit = focusTransits[0];
+        if (!primaryTransit) return null;
+
+        const targetRoomId = primaryTransit.to_room_id;
+        const targetRoomName = resolveRoomLabel(primaryTransit);
+        const focusNames = focusTransits
+          .map((t) => charMap.get(t.character_id)?.name || t.character_name || '她')
+          .join('、');
+        const minRemSec = Math.min(
+          ...focusTransits.map((t) =>
+            computeTransitRemainingSec(t.arrive_at, walkNowMs, t.duration_ms),
+          ),
+        );
+        const otherWalkingCount = activePhoneTransits.length - focusTransits.length;
+        const isMoving = movingToTransitRoomId === targetRoomId;
+        const waitPronoun = focusTransits.length > 1 ? '她们' : '她';
+
+        return (
+          <div className="shrink-0 px-3 sm:px-6 pt-2.5 pb-0.5">
+            <div
+              data-testid="phone-transit-banner"
+              role="status"
+              aria-atomic="false"
+              className="phone-transit-banner max-w-3xl mx-auto"
+            >
+              <div className="phone-transit-banner__body">
+                <span className="phone-transit-banner__dot" aria-hidden="true" />
+                <span className="phone-transit-banner__text">
+                  {focusNames} 正在赶往 {targetRoomName}
+                  {towardUser.length > 0 ? '（你所在房间）' : ''}
+                  {otherWalkingCount > 0 ? `，另有 ${otherWalkingCount} 位在路上` : ''}
+                  <span className="phone-transit-banner__sub tabular-nums" aria-hidden="true">
+                    （约 {minRemSec} 秒后到达）
+                  </span>
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="phone-transit-wait-btn"
+                disabled={movingToTransitRoomId !== null}
+                aria-busy={isMoving || undefined}
+                onClick={() => void handleGoWaitForTransit(targetRoomId, targetRoomName)}
+                className="phone-transit-banner__action"
+              >
+                {isMoving ? (
+                  <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+                ) : (
+                  <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>去 {targetRoomName} 等{waitPronoun}</span>
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Real-time non-blocking schedule updated notice */}
       {scheduleBanner && (() => {
@@ -8310,6 +8911,16 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                     onRegenerate={handleRegenerate}
                     onRecall={handleRequestRecall}
                     onJumpToMessage={handleJumpToMessage}
+                    tvEnabled={tvEnabled}
+                    isInTvRoom={Boolean(
+                      isTvRoom &&
+                        roomId ===
+                          (tvConfigResp?.active_room_id || msg.metadata?.tv_share?.tv_room_id),
+                    )}
+                    watchingTvShareMessageId={
+                      watchingTvShareMessageId === msg.id ? watchingTvShareMessageId : null
+                    }
+                    onWatchTvShare={handleWatchTvShare}
                     curatedBadgesNode={
                       msgBadges.length > 0
                         ? msgBadges.map((badge) => renderCuratedBadge(badge))

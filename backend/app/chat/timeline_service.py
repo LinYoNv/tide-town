@@ -287,6 +287,41 @@ def _parse_json_list(raw: Any) -> list[Any]:
     return list(parsed) if isinstance(parsed, list) else []
 
 
+def _parse_metadata_json(raw: Any, *, msg_id: Any = None) -> dict[str, Any] | None:
+    """Safely deserialize timeline_messages.metadata_json into a dict or None (logs warning on invalid values)."""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return dict(raw) if raw else None
+    if not isinstance(raw, str):
+        logger.warning(
+            "Ignored non-string metadata_json on message_id=%s (type=%s)",
+            msg_id,
+            type(raw).__name__,
+        )
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "Ignored malformed metadata_json on message_id=%s: %s",
+            msg_id,
+            exc,
+        )
+        return None
+    if not isinstance(parsed, dict):
+        logger.warning(
+            "Ignored non-dict metadata_json on message_id=%s (got %s)",
+            msg_id,
+            type(parsed).__name__,
+        )
+        return None
+    return parsed if parsed else None
+
+
 def _make_reply_excerpt(content: Any, max_chars: int = _REPLY_EXCERPT_MAX_CHARS) -> str:
     """Create a deterministic single-line excerpt bounded to ``max_chars``."""
     compact = " ".join(str(content or "").split())
@@ -413,6 +448,8 @@ def _row_to_message(
     attachments = json.loads(row["attachments_json"] or "[]")
     raw_reply_id = row["reply_to_message_id"] if "reply_to_message_id" in keys else None
     reply_to_message_id = int(raw_reply_id) if raw_reply_id is not None else None
+    raw_metadata_json = row["metadata_json"] if "metadata_json" in keys else None
+    metadata = _parse_metadata_json(raw_metadata_json, msg_id=row["id"])
 
     reply_to: dict[str, Any] | None = None
     if reply_to_message_id is not None and "rt_id" in keys:
@@ -456,6 +493,7 @@ def _row_to_message(
         "trace_id": row["trace_id"],
         "reply_to_message_id": reply_to_message_id,
         "reply_to": reply_to,
+        "metadata": metadata,
         "created_at": row["created_at"],
     }
     if "room_name" in keys:
@@ -589,6 +627,7 @@ class TimelineService:
         is_proactive: bool = False,
         trace_id: str | None = None,
         reply_to_message_id: int | None = None,
+        metadata: dict[str, Any] | None = None,
         bump_epoch_for: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Atomically assign next timeline seq and persist a message verbatim.
@@ -630,6 +669,18 @@ class TimelineService:
         now = utc_now_iso()
         visible_json = json.dumps(deduped_visible, ensure_ascii=False)
         attachments_json = json.dumps(attachments or [], ensure_ascii=False)
+        normalized_metadata: dict[str, Any] | None = None
+        metadata_json: str | None = None
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                logger.warning(
+                    "Ignored non-dict metadata passed to append_message in room_key=%s (type=%s)",
+                    room_key,
+                    type(metadata).__name__,
+                )
+            elif metadata:
+                normalized_metadata = dict(metadata)
+                metadata_json = json.dumps(normalized_metadata, ensure_ascii=False)
         reply_to_summary: dict[str, Any] | None = None
 
         async with self.db.write_transaction() as conn:
@@ -699,9 +750,10 @@ class TimelineService:
                   seq, channel, room_key, room_id, sender_type, sender_id,
                   visible_char_ids_json, content, attachments_json,
                   thought_content, raw_reasoning, audio_asset_id,
-                  is_proactive, recalled_at, trace_id, reply_to_message_id, created_at
+                  is_proactive, recalled_at, trace_id, reply_to_message_id,
+                  metadata_json, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                 """,
                 (
                     seq,
@@ -719,6 +771,7 @@ class TimelineService:
                     1 if is_proactive else 0,
                     trace_id,
                     validated_reply_id,
+                    metadata_json,
                     now,
                 ),
             )
@@ -754,6 +807,7 @@ class TimelineService:
             "trace_id": trace_id,
             "reply_to_message_id": validated_reply_id,
             "reply_to": reply_to_summary,
+            "metadata": normalized_metadata,
             "created_at": now,
         }
 
@@ -1270,7 +1324,7 @@ class TimelineService:
         latest_rows = await self.db.fetchall(
             f"""
             SELECT tm.id, tm.seq, tm.room_key, tm.channel, tm.sender_type, tm.sender_id,
-                   tm.content, tm.attachments_json, tm.created_at,
+                   tm.content, tm.attachments_json, tm.metadata_json, tm.created_at,
                    c.name AS sender_name
             FROM timeline_messages tm
             LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
@@ -1304,6 +1358,7 @@ class TimelineService:
                         "sender_name": None,
                         "content": "",
                         "excerpt": "",
+                        "metadata": None,
                         "created_at": None,
                     }
                 )
@@ -1311,9 +1366,17 @@ class TimelineService:
 
             raw_content = str(row["content"] or "")
             att_count = len(_parse_json_list(row["attachments_json"]))
+            row_keys = set(row.keys())
+            msg_metadata = _parse_metadata_json(
+                row["metadata_json"] if "metadata_json" in row_keys else None,
+                msg_id=row["id"],
+            )
             excerpt = _make_reply_excerpt(raw_content, 80)
             if not excerpt and att_count > 0:
                 excerpt = "[图片]"
+            elif not excerpt and isinstance(msg_metadata, dict) and isinstance(msg_metadata.get("tv_share"), dict):
+                share_title = str(msg_metadata["tv_share"].get("title") or "").strip()
+                excerpt = f"[视频分享] {share_title}" if share_title else "[视频分享]"
             sender_type = str(row["sender_type"] or "")
             sender_id = str(row["sender_id"] or "")
             sender_name = _resolve_reply_sender_name(
@@ -1336,6 +1399,7 @@ class TimelineService:
                     "sender_name": sender_name,
                     "content": raw_content,
                     "excerpt": excerpt,
+                    "metadata": msg_metadata,
                     "created_at": row["created_at"],
                 }
             )
@@ -1459,7 +1523,7 @@ class TimelineService:
                        mb.created_at AS bookmarked_at,
                        tm.id, tm.seq, tm.channel, tm.room_key, tm.room_id,
                        tm.sender_type, tm.sender_id, tm.visible_char_ids_json,
-                       tm.content, tm.attachments_json, tm.created_at,
+                       tm.content, tm.attachments_json, tm.metadata_json, tm.created_at,
                        r.name AS room_name,
                        tp.name AS place_name,
                        c.name AS sender_name
@@ -1482,6 +1546,11 @@ class TimelineService:
         for row in rows:
             sender_type = str(row["sender_type"] or "")
             sender_id = str(row["sender_id"] or "")
+            row_keys = set(row.keys())
+            bm_metadata = _parse_metadata_json(
+                row["metadata_json"] if "metadata_json" in row_keys else None,
+                msg_id=row["bm_message_id"],
+            )
             items.append(
                 {
                     "id": int(row["bookmark_id"]),
@@ -1506,6 +1575,7 @@ class TimelineService:
                     "visible_char_ids": _parse_json_list(row["visible_char_ids_json"]),
                     "content": str(row["content"] or ""),
                     "attachments": _parse_json_list(row["attachments_json"]),
+                    "metadata": bm_metadata,
                     "created_at": row["created_at"],
                 }
             )

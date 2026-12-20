@@ -193,6 +193,9 @@ function buildCanonicalSnapshot(
     stt_model_id: config.stt_provider_id?.trim()
       ? config.stt_model_id?.trim() || null
       : null,
+    auto_browse_share_enabled: config.auto_browse_share_enabled,
+    auto_browse_daily_limit_per_char: config.auto_browse_daily_limit_per_char,
+    auto_browse_probability: config.auto_browse_probability,
     mobile_companion: {
       allowed_packages: parsePackageLines(packagesText),
       floating_bubble_enabled: config.mobile_companion.floating_bubble_enabled,
@@ -786,6 +789,9 @@ export function TvSettingsPanel({ onGoToProvidersTab }: TvSettingsPanelProps) {
       stt_provider_id: sttPid,
       stt_provider_key_id: sttPid ? draft.stt_provider_key_id?.trim() || null : null,
       stt_model_id: sttPid ? sttMid : null,
+      auto_browse_share_enabled: draft.auto_browse_share_enabled,
+      auto_browse_daily_limit_per_char: draft.auto_browse_daily_limit_per_char,
+      auto_browse_probability: draft.auto_browse_probability,
       mobile_companion: mobileCompanion,
     };
 
@@ -1193,6 +1199,86 @@ export function TvSettingsPanel({ onGoToProvidersTab }: TvSettingsPanelProps) {
                 同屋多位清醒居民在场时，单轮自动伴看最多接话人数
               </p>
             </div>
+          </div>
+        </div>
+
+        {/* 无聊时自主刷片分享 */}
+        <div className={INSET_CLS} data-testid="tv-auto-browse-share-section">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <label
+                  htmlFor={`${idPrefix}-auto-browse-share`}
+                  className="text-xs sm:text-sm font-semibold text-[#2C2520] cursor-pointer"
+                >
+                  无聊时自主刷片分享
+                </label>
+                <span
+                  className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                    draft.auto_browse_share_enabled
+                      ? 'border-[#C9E0CF] bg-[#ECF4EE] text-[#355A44]'
+                      : 'border-[#E2D9CE] bg-[#F3EFE9] text-[#6E6259]'
+                  }`}
+                >
+                  {draft.auto_browse_share_enabled ? '已开启' : '已关闭'}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#6E6259] leading-relaxed">
+                在电视房间空闲无聊时，居民有几率自己刷 B 站热门视频并把感兴趣的分享给你；不会擅自打开或切换电视。
+              </p>
+            </div>
+            <ToggleSwitch
+              id={`${idPrefix}-auto-browse-share`}
+              testId="tv-auto-browse-share-toggle"
+              checked={draft.auto_browse_share_enabled}
+              onChange={(next) =>
+                setDraft((prev) => ({ ...prev, auto_browse_share_enabled: next }))
+              }
+              label="无聊时自主刷片分享"
+            />
+          </div>
+
+          <div
+            className={`pt-1 space-y-1.5 min-w-0 ${
+              draft.auto_browse_share_enabled ? '' : 'opacity-65'
+            }`}
+          >
+            <span className="block text-xs font-medium text-[#5A4F47]">
+              每位角色每日分享上限（1–5 次）
+            </span>
+            <div
+              className="grid grid-cols-3 sm:grid-cols-5 gap-1.5"
+              role="group"
+              aria-label="每位角色每日分享上限"
+            >
+              {([1, 2, 3, 4, 5] as const).map((limit) => {
+                const active = draft.auto_browse_daily_limit_per_char === limit;
+                return (
+                  <button
+                    key={limit}
+                    type="button"
+                    data-testid={`tv-auto-browse-daily-limit-${limit}`}
+                    aria-pressed={active}
+                    onClick={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        auto_browse_daily_limit_per_char: limit,
+                      }))
+                    }
+                    className={`min-h-[38px] rounded-xl border px-2 py-1.5 text-xs font-medium whitespace-nowrap motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS} ${
+                      active
+                        ? 'border-[#B35B3D] bg-[#B35B3D] text-white shadow-xs'
+                        : 'border-[#DDD3C5] bg-white text-[#5A4F47] hover:border-[#D9A791] hover:bg-[#FDF5F0]'
+                    }`}
+                  >
+                    {limit} 次{limit === 2 ? ' · 默认' : ''}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-[#7D7066]">
+              每位居民每天最多主动分享的视频条数（默认 2 次）；关闭电视总开关时零后台请求。
+            </p>
           </div>
         </div>
 

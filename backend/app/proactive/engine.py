@@ -1013,6 +1013,67 @@ class ProactiveEngine:
             candidates.append(rt_user)
         return max(candidates) if candidates else None
 
+    async def get_last_user_interaction_for_character(
+        self,
+        character_id: str,
+    ) -> datetime | None:
+        """Public API: return latest user interaction timestamp for `character_id` (DB timeline + runtime state)."""
+        cid = str(character_id or "").strip()
+        if not cid:
+            return None
+        runtime_state = await self._load_runtime_state()
+        chars_state = runtime_state.get("characters")
+        runtime_entry = (
+            dict(chars_state.get(cid) or {})
+            if isinstance(chars_state, dict) and isinstance(chars_state.get(cid), dict)
+            else {}
+        )
+        return await self._get_last_user_message_time(cid, runtime_entry)
+
+    async def get_unanswered_proactive_stats_for_character(
+        self,
+        character_id: str,
+        *,
+        now: datetime | None = None,
+        last_user_at: datetime | None = None,
+    ) -> tuple[int, datetime | None]:
+        """Public API: count consecutive unanswered proactive records after user's latest interaction."""
+        cid = str(character_id or "").strip()
+        if not cid:
+            return 0, None
+        now_utc = _to_utc_datetime(now)
+        resolved_last_user_at = (
+            last_user_at
+            if last_user_at is not None
+            else await self.get_last_user_interaction_for_character(cid)
+        )
+        return await self._get_unanswered_proactive_stats(cid, resolved_last_user_at, now_utc)
+
+    async def get_recent_proactive_summaries_for_character(
+        self,
+        character_id: str,
+        *,
+        tz: ZoneInfo | None = None,
+        last_user_at: datetime | None = None,
+        limit: int = 4,
+    ) -> list[str]:
+        """Public API: load recent delivered proactive message summaries with answered/unanswered markers."""
+        cid = str(character_id or "").strip()
+        if not cid:
+            return []
+        resolved_tz = tz if tz is not None else _resolve_timezone(await self._get_timezone_name())
+        resolved_last_user_at = (
+            last_user_at
+            if last_user_at is not None
+            else await self.get_last_user_interaction_for_character(cid)
+        )
+        return await self._load_recent_proactive_summaries(
+            cid,
+            tz=resolved_tz,
+            last_user_at=resolved_last_user_at,
+            limit=limit,
+        )
+
     async def _get_last_user_message_time(
         self,
         character_id: str,

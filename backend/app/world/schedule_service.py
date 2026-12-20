@@ -23,6 +23,7 @@ import logging
 import os
 import random
 import re
+import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
@@ -42,6 +43,7 @@ from app.world.rest_gate import (
     has_active_wake_or_hot_chat_hold,
 )
 from app.world.state_service import CARE_WARMTH_LABEL, format_mood_whisper
+from app.world.transit_service import FAST_SUMMON_WALK_SOURCES, RoomArrivalEvent
 
 try:
     import jieba
@@ -70,32 +72,48 @@ _OUTPUT_CONSTRAINTS_RE = re.compile(
 # 0ms Intent Pre-filter & On-Demand Self-Timeline Detection
 # ---------------------------------------------------------------------------
 
-_SCHEDULE_TIME_KEYWORDS: tuple[str, ...] = (
-    "待会",
-    "待会儿",
-    "等会",
-    "等会儿",
-    "一会儿",
-    "等一下",
-    "等下",
-    "下午",
-    "上午",
-    "中午",
-    "傍晚",
-    "晚上",
-    "今晚",
-    "明天",
-    "稍后",
-    "几点",
-    "点钟",
+_IMMEDIATE_SCHEDULE_TIME_KEYWORDS: tuple[str, ...] = (
     "现在去",
     "现在就去",
     "马上",
     "立刻",
     "这就",
     "此刻",
+)
+
+# Future-oriented scheduling time cues shared by Gate 1 pre-filtering AND
+# post-<move> future-appointment detection (`has_future_schedule_time_cue`).
+# Deliberately excludes immediate cues ("现在过来" / "快来" / "马上来") and bare
+# duration phrases ("待一会儿") so immediate summons do not falsely force revisor runs.
+_FUTURE_SCHEDULE_TIME_KEYWORDS: tuple[str, ...] = (
+    "待会",
+    "待会儿",
+    "等会",
+    "等会儿",
+    "等一下",
+    "等下",
+    "稍后",
+    "晚点",
+    "晚些",
+    "下午",
+    "上午",
+    "中午",
+    "傍晚",
+    "晚上",
+    "今晚",
+    "今夜",
+    "明天",
+    "明早",
+    "明晚",
+    "明午",
+    "后天",
+    "大后天",
+    "下周",
+    "几点",
+    "点钟",
     "半小时后",
     "半个小时",
+    "小时后",
     "一刻钟",
     "十五分钟",
     "15分钟",
@@ -104,6 +122,12 @@ _SCHEDULE_TIME_KEYWORDS: tuple[str, ...] = (
     "分钟后",
     "周末",
     "改天",
+)
+
+_SCHEDULE_TIME_KEYWORDS: tuple[str, ...] = (
+    *_FUTURE_SCHEDULE_TIME_KEYWORDS,
+    "一会儿",
+    *_IMMEDIATE_SCHEDULE_TIME_KEYWORDS,
 )
 
 _SCHEDULE_ACTION_KEYWORDS: tuple[str, ...] = (
@@ -174,10 +198,143 @@ _SCHEDULE_MOVEMENT_RE = re.compile(
     r"(?<!望过)(?<!看过)(?<![望看])(?:去厨房|去客厅|去公园|去书店|去咖啡馆|去浴室|去卧室|去地下室|下地下室|去密室))"
 )
 
-_EXPLICIT_CLOCK_RE = re.compile(
-    r"(?:(?<!有)(?<!这)(?<!那)(?<!差)(?<!早)(?<!晚)(?:\d{1,2}|[两三四五六七八九十]{1,3})\s*点(?:钟|半|整|\d{1,2})?)"
-    r"|(?:\b(?:[01]?\d|2[0-3]):[0-5]\d\b)"
+# User-side colloquial summon keywords (never applied to character static RP replies so phrases like
+# '坐下来看画册' do not false-trigger Gate 1).
+_USER_SUMMON_KEYWORDS: tuple[str, ...] = (
+    "快来",
+    "快过来",
+    "过来一下",
+    "过来吧",
+    "过来",
+    "快点来",
+    "快点过来",
+    "速来",
+    "来一下",
+    "来找我",
+    "找我",
+    "来我这",
+    "到我这",
+    "来这边",
+    "来我这边",
+    "快下来",
+    "快上来",
+    "下来吧",
+    "上来吧",
 )
+
+_NON_SUMMON_DOWN_UP_PREV = (
+    "坐躺趴蹲停静慢放留写记画拍摘脱换存省暗沉冷降掉滑滚塌流滴挂披垂低弯俯仰抬举提拿端搬抱扛背拉拽推扯拖踩踏爬蹦跳飞漂浮飘升涨跟赶追补加拼凑合交送传发递给带买吃喝吞咽忍"
+)
+_USER_DIRECTIONAL_SUMMON_RE = re.compile(
+    rf"(?<![{_NON_SUMMON_DOWN_UP_PREV}])(?:下来|上来)"
+)
+
+# Short directional summons that are unambiguous summons when sent over phone while character is in
+# another room, but may be casual same-room conversation in face-to-face chat (e.g. '下楼吧').
+_PHONE_CROSS_ROOM_SUMMON_RE = re.compile(
+    r"(?:快下楼|快上楼|下楼吧|上楼吧|下楼|上楼|(?<![起醒下上回进出原从向])(?:来吧|来嘛|来下|过来下))"
+)
+
+# Character reply-side immediate movement/summon acceptance cues.
+_REPLY_SUMMON_KEYWORDS: tuple[str, ...] = (
+    "我来了",
+    "这就去",
+    "这就过来",
+    "我下来了",
+    "我上来了",
+    "走过来了",
+    "在路上",
+    "马上到",
+    "这就到",
+    "去你那边",
+    "来你那边",
+)
+_REPLY_SUMMON_RE = re.compile(
+    rf"(?<![{_NON_SUMMON_DOWN_UP_PREV}])(?:下来啦|上来啦)"
+    r"|(?<![坐躺趴蹲停静慢放留写记画拍摘脱换存省醒起下上进出])来啦"
+    r"|(?<![都已早刚天时岁年日夜雨风气梦痛哭笑闹忙间经久半])过去了"
+)
+
+_IN_PERSON_JOINT_MOVE_PHRASES: tuple[str, ...] = (
+    "一起去",
+    "一起下楼",
+    "一起上楼",
+    "一起回",
+    "一起走",
+    "一起过去",
+    "一起过来",
+    "一块去",
+    "一块儿去",
+    "一同去",
+    "陪我去",
+    "陪你去",
+    "跟我去",
+    "跟我一起",
+    "跟我下楼",
+    "跟我上楼",
+    "带我去",
+    "带你去",
+    "带我下楼",
+    "带你下楼",
+    "抱下去",
+    "抱我下去",
+    "抱你下去",
+    "抱过去",
+    "扶我下去",
+    "牵你去",
+    "牵我去",
+    "咱们一起",
+    "我们一起",
+    "咱俩一起",
+    "咱俩去",
+    "咱俩下楼",
+    "咱俩上楼",
+    "我们去",
+    "我们下楼",
+    "我们上楼",
+)
+_IN_PERSON_JOINT_MOVE_RE = re.compile(
+    r"(?:一起|一块儿?|一同).{0,4}(?:去|回|下楼|上楼|下来|上来|走|过去|过来)"
+    r"|陪(?:我|你).{0,4}(?:去|回|下楼|上楼|下来|上来|走|过去|过来)"
+)
+
+_ROOM_LABEL_SEP_RE = re.compile(r"[\s·•/\-—]+")
+
+_EXPLICIT_CLOCK_RE = re.compile(
+    r"(?:(?<!有)(?<!这)(?<!那)(?<!差)(?<!早)(?<!晚)(?:\d{1,2}|[两三四五六七八九十]{1,3})\s*[点時](?:钟|半|整|\d{1,2})?)"
+    r"|(?:(?<![0-9A-Za-z])(?:[01]?\d|2[0-3])[:：][0-5]\d(?![0-9A-Za-z]))"
+)
+
+_FUTURE_RELATIVE_TIME_RE = re.compile(
+    r"(?:"
+    r"过\s*(?:一?会儿?|半个?小时|(?:\d+|[一二两三四五六七八九十几]+)\s*(?:个)?(?:分钟|小时))"
+    r"|(?:\d+|[一二两三四五六七八九十几半]+)\s*(?:个)?(?:分钟|小时)\s*(?:后|之后|以后)"
+    r"|一?会儿?\s*(?:后|之后|以后|再|去)"
+    r")"
+)
+
+
+def has_future_schedule_time_cue(user_text: str, reply_text: str = "") -> bool:
+    """Return True when user_text or reply_text mentions a future schedule time beyond 'right now'.
+
+    Single-source future-intent classifier shared between turn orchestration (deciding whether a
+    post-turn ``schedule_revisor`` pass is still needed after an immediate ``<move>`` tag) and
+    schedule pre-filtering. Covers relative delays (15分钟后 / 分钟后 / 半小时后 / 小时后 / 过会儿),
+    deferred markers (稍后 / 待会 / 等下 / 晚上 / 明天 / 下午), and explicit clock times (3点 / 14:30),
+    while NOT misclassifying pure immediate summons (现在过来 / 快来 / 马上来).
+    """
+    for raw in (user_text, reply_text):
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text:
+            continue
+        for kw in _FUTURE_SCHEDULE_TIME_KEYWORDS:
+            if kw in text:
+                return True
+        if _EXPLICIT_CLOCK_RE.search(text) or _FUTURE_RELATIVE_TIME_RE.search(text):
+            return True
+    return False
 
 _SELF_TIMELINE_DIRECT_PHRASES: tuple[str, ...] = (
     "你今天干嘛",
@@ -517,6 +674,8 @@ def _match_schedule_revision_trigger(
     place_room_names: Iterable[str] = (),
     *,
     allow_bare_place_names: bool = True,
+    include_user_summon: bool = True,
+    include_phone_cross_room_summon: bool = False,
 ) -> str | None:
     """Return the first matched 0ms intent trigger tag, or None for pure chitchat.
 
@@ -535,6 +694,17 @@ def _match_schedule_revision_trigger(
     move_match = _SCHEDULE_MOVEMENT_RE.search(text)
     if move_match:
         return f"movement:{move_match.group(0)}"
+    if include_user_summon:
+        for kw in _USER_SUMMON_KEYWORDS:
+            if kw in text:
+                return f"summon:{kw}"
+        dir_match = _USER_DIRECTIONAL_SUMMON_RE.search(text)
+        if dir_match:
+            return f"summon:{dir_match.group(0)}"
+    if include_phone_cross_room_summon:
+        phone_match = _PHONE_CROSS_ROOM_SUMMON_RE.search(text)
+        if phone_match:
+            return f"phone_summon:{phone_match.group(0)}"
     clock_match = _EXPLICIT_CLOCK_RE.search(text)
     if clock_match:
         return f"clock:{clock_match.group(0)}"
@@ -594,6 +764,94 @@ def _is_companion_with_user_revision(companions: Sequence[str], activity: str) -
     return any(phrase in act for phrase in _COMPANION_USER_ACTIVITY_PHRASES)
 
 
+def _detect_in_person_joint_move_cue(user_text: str, reply_text: str) -> str | None:
+    """Return matched joint-move cue if same-room in-person dialogue indicates going together with user."""
+    cleaned_reply = strip_inner_monologue_blocks(reply_text or "")
+    for sample in (user_text or "", cleaned_reply):
+        if not sample:
+            continue
+        for phrase in _IN_PERSON_JOINT_MOVE_PHRASES:
+            if phrase in sample:
+                return phrase
+        match = _IN_PERSON_JOINT_MOVE_RE.search(sample)
+        if match:
+            return match.group(0)
+    return None
+
+
+def _resolve_room_id_from_raw(
+    raw_target: str,
+    valid_rooms: dict[str, dict[str, Any]],
+    *,
+    user_room_id: str | None = None,
+    allow_user_alias: bool = False,
+) -> tuple[str | None, str]:
+    """Resolve an active-world enabled room_id from an ID, optional user alias, or exact unique Chinese name.
+
+    Returns ``(resolved_room_id, reason_or_via)``. Ambiguous duplicate room names are never guessed.
+    """
+    raw = str(raw_target or "").strip()
+    if not raw:
+        return None, "empty_room"
+    if allow_user_alias and raw.lower() in ("user", "current_user", "user_room"):
+        clean_ur = str(user_room_id or "").strip()
+        if clean_ur and clean_ur in valid_rooms:
+            return clean_ur, "user_alias"
+        return None, "invalid_user_room"
+    if raw in valid_rooms:
+        return raw, "exact_id"
+    raw_lower = raw.lower()
+    lower_hits = [rid for rid in valid_rooms if rid.lower() == raw_lower]
+    if len(lower_hits) == 1:
+        return lower_hits[0], "case_insensitive_id"
+
+    norm_raw = _ROOM_LABEL_SEP_RE.sub("", raw)
+    full_hits: list[str] = []
+    for rid, info in valid_rooms.items():
+        pname = str(info.get("place_name") or "").strip()
+        rname = str(info.get("room_name") or "").strip()
+        if not rname:
+            continue
+        if pname and _ROOM_LABEL_SEP_RE.sub("", f"{pname}{rname}") == norm_raw:
+            full_hits.append(rid)
+    if len(full_hits) == 1:
+        return full_hits[0], "exact_place_room_name"
+    if len(full_hits) > 1:
+        logger.warning(
+            "Ambiguous place+room name %r matched multiple rooms %s; refusing to guess",
+            raw,
+            full_hits,
+        )
+        return None, "ambiguous_room_name"
+
+    name_hits = [
+        rid
+        for rid, info in valid_rooms.items()
+        if str(info.get("room_name") or "").strip() == raw
+    ]
+    if len(name_hits) == 1:
+        return name_hits[0], "exact_room_name"
+    if len(name_hits) > 1:
+        logger.warning(
+            "Ambiguous room name %r matched multiple rooms %s; refusing to guess",
+            raw,
+            name_hits,
+        )
+        return None, "ambiguous_room_name"
+    return None, "invalid_room"
+
+
+def _supports_disable_thinking_kwarg(complete_fn: Any) -> bool:
+    """Return True when ``complete_fn`` accepts ``disable_thinking`` or ``**kwargs``."""
+    try:
+        sig = inspect.signature(complete_fn)
+        return "disable_thinking" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        return True
+
+
 def _match_reply_schedule_revision_trigger(
     reply_content: str,
     place_room_names: Iterable[str] = (),
@@ -602,11 +860,22 @@ def _match_reply_schedule_revision_trigger(
     cleaned_reply = strip_inner_monologue_blocks(reply_content)
     if not cleaned_reply:
         return None
-    return _match_schedule_revision_trigger(
+    base_hit = _match_schedule_revision_trigger(
         cleaned_reply,
         place_room_names,
         allow_bare_place_names=False,
+        include_user_summon=False,
+        include_phone_cross_room_summon=False,
     )
+    if base_hit is not None:
+        return base_hit
+    for kw in _REPLY_SUMMON_KEYWORDS:
+        if kw in cleaned_reply:
+            return f"reply_summon:{kw}"
+    reply_re_hit = _REPLY_SUMMON_RE.search(cleaned_reply)
+    if reply_re_hit:
+        return f"reply_summon:{reply_re_hit.group(0)}"
+    return None
 
 
 def needs_schedule_revision(
@@ -614,12 +883,22 @@ def needs_schedule_revision(
     place_room_names: Iterable[str] = (),
     *,
     reply_content: str = "",
+    channel: str | None = None,
+    is_cross_room: bool = False,
 ) -> bool:
     """0ms local rule pre-filter detecting whether user_text or reply_content may alter schedule/outfit.
 
     Returns False for pure chitchat and static RP room descriptions (0 LLM calls).
     """
-    if _match_schedule_revision_trigger(text, place_room_names) is not None:
+    is_phone_cross_room = str(channel or "").strip().lower() == "phone" and bool(is_cross_room)
+    if (
+        _match_schedule_revision_trigger(
+            text,
+            place_room_names,
+            include_phone_cross_room_summon=is_phone_cross_room,
+        )
+        is not None
+    ):
         return True
     if reply_content and _match_reply_schedule_revision_trigger(reply_content, place_room_names) is not None:
         return True
@@ -1897,6 +2176,12 @@ def _preview_llm_text(text: str, limit: int = 160) -> str:
     return cleaned[: cap - 1].rstrip() + "…"
 
 
+_MODERATION_ERROR_CODE_RE = re.compile(
+    r"(?:MODERATION|CONTENT_FILTER|SAFETY_BLOCK|PROHIBITED_CONTENT|CONTENT_POLICY)",
+    re.IGNORECASE,
+)
+
+
 def _is_moderation_refusal(text: str) -> bool:
     """Detect common Chinese/English content-moderation or safety-gateway refusal messages."""
     if not text or not isinstance(text, str):
@@ -1907,6 +2192,33 @@ def _is_moderation_refusal(text: str) -> bool:
     if "{" in stripped and "}" in stripped and '"slots"' in stripped:
         return False
     return bool(_MODERATION_REFUSAL_RE.search(stripped))
+
+
+def _is_moderation_refusal_error(exc: BaseException | None, raw_content: str = "") -> bool:
+    """Detect non-retryable content-moderation refusals in either response text or raised exceptions."""
+    if _is_moderation_refusal(raw_content):
+        return True
+    cur: BaseException | None = exc
+    for _ in range(4):
+        if cur is None:
+            break
+        if _is_moderation_refusal(str(cur)):
+            return True
+        if isinstance(cur, AppError):
+            if _MODERATION_ERROR_CODE_RE.search(str(cur.code or "")):
+                return True
+            if _is_moderation_refusal(str(cur.message or "")):
+                return True
+            if cur.detail is not None:
+                detail_str = (
+                    json.dumps(cur.detail, ensure_ascii=False)
+                    if isinstance(cur.detail, (dict, list))
+                    else str(cur.detail)
+                )
+                if _is_moderation_refusal(detail_str):
+                    return True
+        cur = cur.__cause__
+    return False
 
 
 def _sanitize_sfw_text_segment(text: str, *, extra_re: re.Pattern[str] | None = None) -> str:
@@ -3186,8 +3498,22 @@ class ScheduleService:
         await self._broadcast("character.woke_up", payload)
         return payload
 
-    def _is_walk_enabled(self) -> bool:
-        return bool(self.transit_service is not None and self.transit_service.is_enabled())
+    def _is_walk_enabled(self, transit_service_override: Any = None) -> bool:
+        svc = transit_service_override if transit_service_override is not None else self.transit_service
+        return bool(svc is not None and svc.is_enabled())
+
+    async def _broadcast_via(self, ws_hub: Any, event_type: str, payload: dict[str, Any]) -> None:
+        if ws_hub is None:
+            return
+        broadcast_fn = getattr(ws_hub, "broadcast", None)
+        if not callable(broadcast_fn):
+            return
+        try:
+            res = broadcast_fn(event_type, payload)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ws_hub.broadcast(%s) failed: %s", event_type, exc)
 
     async def _dispatch_sync_move_or_walk(
         self,
@@ -3197,29 +3523,49 @@ class ScheduleService:
         source: str,
         on_arrived: Any = None,
         moved_event: dict[str, Any] | None = None,
+        transit_service_override: Any = None,
+        ws_hub_override: Any = None,
+        arrived_at: float | None = None,
     ) -> dict[str, Any] | None:
         """Start a smooth walking transit for deferred room moves, or broadcast immediate character.moved."""
         if not sync_diff:
             return None
 
+        effective_transit = (
+            transit_service_override if transit_service_override is not None else self.transit_service
+        )
+        effective_ws_hub = ws_hub_override if ws_hub_override is not None else self.ws_hub
         old_room_id = sync_diff.get("old_room_id")
         new_room_id = sync_diff.get("new_room_id")
         target_activity = str(sync_diff.get("new_activity_text") or "")
         target_sleep_state = str(sync_diff.get("new_sleep_state") or "awake")
         target_activity_basis = str(sync_diff.get("activity_basis") or "planned")
-        walk_enabled = self._is_walk_enabled()
+        walk_enabled = self._is_walk_enabled(effective_transit)
+        direct_arrived_at: float | None = arrived_at
 
         if sync_diff.get("deferred_walk") and walk_enabled and old_room_id and new_room_id:
-            active_transit = self.transit_service.get_transit(character_id)
+            active_transit = effective_transit.get_transit(character_id)
             if active_transit is not None and active_transit.get("to_room_id") == new_room_id:
-                logger.info(
-                    "schedule_service reusing active walk (anti-reentry): char=%s to=%s walk_id=%s source=%s",
-                    character_id,
-                    new_room_id,
-                    active_transit.get("walk_id"),
-                    source,
-                )
-            transit_payload = await self.transit_service.start_walk(
+                clean_src = str(source or "schedule").strip() or "schedule"
+                if clean_src in FAST_SUMMON_WALK_SOURCES:
+                    logger.info(
+                        "schedule_service promoting/reusing same-destination active walk: "
+                        "char=%s to=%s walk_id=%s prev_source=%s new_source=%s",
+                        character_id,
+                        new_room_id,
+                        active_transit.get("walk_id"),
+                        active_transit.get("source"),
+                        clean_src,
+                    )
+                else:
+                    logger.info(
+                        "schedule_service reusing active walk (anti-reentry): char=%s to=%s walk_id=%s source=%s",
+                        character_id,
+                        new_room_id,
+                        active_transit.get("walk_id"),
+                        source,
+                    )
+            transit_payload = await effective_transit.start_walk(
                 character_id,
                 str(old_room_id),
                 str(new_room_id),
@@ -3252,8 +3598,9 @@ class ScheduleService:
                     """,
                     (new_room_id, target_activity, target_activity_basis, target_sleep_state, fallback_ts, character_id),
                 )
-        elif self.transit_service is not None:
-            active_transit = self.transit_service.get_transit(character_id)
+            direct_arrived_at = time.time()
+        elif effective_transit is not None:
+            active_transit = effective_transit.get_transit(character_id)
             if active_transit is not None:
                 if (
                     source != "daily_regen"
@@ -3269,7 +3616,7 @@ class ScheduleService:
                         new_room_id,
                         source,
                     )
-                    rerouted = await self.transit_service.start_walk(
+                    rerouted = await effective_transit.start_walk(
                         character_id,
                         str(active_transit.get("to_room_id") or ""),
                         str(new_room_id),
@@ -3289,9 +3636,12 @@ class ScheduleService:
                     new_room_id,
                     source,
                 )
-                await self.transit_service.cancel_walk(character_id)
+                await effective_transit.cancel_walk(character_id)
 
         if sync_diff.get("room_changed") and new_room_id:
+            # Capture arrival timestamp strictly before any awaited WS broadcast or on_arrived callback.
+            if direct_arrived_at is None:
+                direct_arrived_at = time.time()
             evt = moved_event
             if evt is None:
                 valid_rooms = await self._load_valid_rooms()
@@ -3306,11 +3656,27 @@ class ScheduleService:
                     reason=source,
                 )
             if evt is not None:
-                await self._broadcast("character.moved", evt)
+                await self._broadcast_via(effective_ws_hub, "character.moved", evt)
                 if on_arrived is not None:
                     res = on_arrived(evt)
                     if inspect.isawaitable(res):
                         await res
+            if (
+                effective_transit is not None
+                and callable(getattr(effective_transit, "emit_direct_arrival", None))
+                and str(old_room_id or "") != str(new_room_id)
+            ):
+                await effective_transit.emit_direct_arrival(
+                    RoomArrivalEvent(
+                        character_id=character_id,
+                        from_room_id=str(old_room_id) if old_room_id else None,
+                        to_room_id=str(new_room_id),
+                        source=str(source or "schedule"),
+                        walk_id=None,
+                        early_arrival=False,
+                        arrived_at=direct_arrived_at,
+                    )
+                )
         return None
 
     # ---- Shared helpers ----
@@ -5247,6 +5613,7 @@ class ScheduleService:
         current_hour_updated_slot: dict[str, Any] | None = None
         sync_diff: dict[str, Any] | None = None
         moved_event: dict[str, Any] | None = None
+        direct_commit_arrived_at: float | None = None
         woke_up_triggered = False
 
         async with self.db.write_transaction() as conn:
@@ -5425,6 +5792,9 @@ class ScheduleService:
                     conn, "daily_outfit_by_char_date", outfit_cfg, now_iso, max_entries=60
                 )
 
+        if sync_diff is not None and not sync_diff.get("deferred_walk") and sync_diff.get("room_changed"):
+            direct_commit_arrived_at = time.time()
+
         effective_daily_outfit = locked_outfit_line if outfit_locked else daily_outfit
         worn_outfit_obj: dict[str, Any] | None = None
         if should_apply_wear:
@@ -5493,6 +5863,7 @@ class ScheduleService:
                 sync_diff,
                 source="daily_regen",
                 moved_event=moved_event,
+                arrived_at=direct_commit_arrived_at,
             )
         if woke_up_triggered:
             await self._emit_character_woke_up(
@@ -5571,8 +5942,46 @@ class ScheduleService:
 
         # Gate 1: 0ms fast intent pre-filter scanning BOTH user_text and reply_content (0 LLM calls on chitchat)
         effective_reply = (reply_content or "").strip()
+        preloaded_rooms = False
+        char_current_room_id = ""
+        user_room_id = ""
+        phone_cross_room = False
+
         gate1_trigger = _match_schedule_revision_trigger(user_text, place_room_names)
         gate1_source = "user" if gate1_trigger is not None else ""
+
+        if gate1_trigger is None and normalized_channel == "phone":
+            pre_state_row = await self.db.fetchone(
+                "SELECT room_id FROM character_states WHERE character_id = ?",
+                (character_id,),
+            )
+            char_current_room_id = (
+                str(pre_state_row["room_id"]).strip()
+                if pre_state_row is not None and pre_state_row["room_id"]
+                else ""
+            )
+            if explicit_room_id:
+                user_room_id = explicit_room_id
+            else:
+                raw_user_room = await self.db.get_config("user_room_id")
+                user_room_id = (
+                    str(raw_user_room).strip()
+                    if isinstance(raw_user_room, str) and raw_user_room.strip()
+                    else ""
+                )
+            preloaded_rooms = True
+            phone_cross_room = bool(
+                char_current_room_id and user_room_id and char_current_room_id != user_room_id
+            )
+            if phone_cross_room:
+                phone_trigger = _match_schedule_revision_trigger(
+                    user_text,
+                    place_room_names,
+                    include_phone_cross_room_summon=True,
+                )
+                if phone_trigger is not None:
+                    gate1_trigger = phone_trigger
+                    gate1_source = "user_phone_cross_room"
 
         if gate1_trigger is None:
             # If caller didn't pass reply_content explicitly, check the saved reply in DB
@@ -5614,10 +6023,15 @@ class ScheduleService:
 
         if gate1_trigger is None:
             logger.info(
-                "schedule_revisor skipped at gate1: reason=no_schedule_intent character_id=%s user_len=%d reply_len=%d",
+                "schedule_revisor skipped at gate1: reason=no_schedule_intent character_id=%s channel=%s "
+                "cross_room=%s user_len=%d reply_len=%d user_preview=%r reply_preview=%r",
                 character_id,
+                normalized_channel,
+                phone_cross_room,
                 len(user_text or ""),
                 len(effective_reply),
+                _preview_llm_text(user_text or "", limit=60),
+                _preview_llm_text(effective_reply, limit=60),
             )
             return {
                 "revised": False,
@@ -5629,8 +6043,10 @@ class ScheduleService:
                 "trace_id": None,
             }
         logger.info(
-            "schedule_revisor passed gate1: character_id=%s source=%s trigger=%s",
+            "schedule_revisor passed gate1: character_id=%s channel=%s cross_room=%s source=%s trigger=%s",
             character_id,
+            normalized_channel,
+            phone_cross_room,
             gate1_source,
             gate1_trigger,
         )
@@ -5794,20 +6210,25 @@ class ScheduleService:
             if not has_recent_reply:
                 dialogue_lines.append(f"{char_name}: {display_effective_reply}")
 
-        pre_state_row = await self.db.fetchone(
-            "SELECT room_id FROM character_states WHERE character_id = ?",
-            (character_id,),
-        )
-        char_current_room_id = (
-            str(pre_state_row["room_id"]).strip()
-            if pre_state_row is not None and pre_state_row["room_id"]
-            else ""
-        )
-        if explicit_room_id:
-            user_room_id = explicit_room_id
-        else:
-            raw_user_room = await self.db.get_config("user_room_id")
-            user_room_id = str(raw_user_room).strip() if isinstance(raw_user_room, str) and raw_user_room.strip() else ""
+        if not preloaded_rooms:
+            pre_state_row = await self.db.fetchone(
+                "SELECT room_id FROM character_states WHERE character_id = ?",
+                (character_id,),
+            )
+            char_current_room_id = (
+                str(pre_state_row["room_id"]).strip()
+                if pre_state_row is not None and pre_state_row["room_id"]
+                else ""
+            )
+            if explicit_room_id:
+                user_room_id = explicit_room_id
+            else:
+                raw_user_room = await self.db.get_config("user_room_id")
+                user_room_id = (
+                    str(raw_user_room).strip()
+                    if isinstance(raw_user_room, str) and raw_user_room.strip()
+                    else ""
+                )
         same_room_in_person = (
             normalized_channel == "in_person"
             and bool(char_current_room_id)
@@ -5871,7 +6292,11 @@ class ScheduleService:
             "1. 【立即生效与同房留人规则】严格区分两类情形：\n"
             "   (a) 已实际起身行动、明确立刻独自离开（如「我去厨房给你热牛奶」「我先回房拿东西」），或手机聊天中约好立刻前往某地："
             "必须修改当前小时（hour 等于当前小时），输出 \"timing\": \"now\"（以及 start_minute 等于当前15分钟刻度起点、"
-            "duration_minutes 为剩余时长或具体分钟数），立即生效，绝不要拖延到下一整点。\n"
+            "duration_minutes 为剩余时长或具体分钟数），立即生效，绝不要拖延到下一整点。"
+            "特别地：当用户在手机聊天中喊角色「快来/过来/来找我/下楼/上楼」（即使没提房间名），且角色已答应现在过去时，"
+            "目标 room_id 必须填用户当前所在房间 ID、timing 必须填 \"now\"、companion_with 含 \"user\"；"
+            "角色顺口撒娇/调侃一句但明确答应立刻动身的（如「急什么嘛这就下来」），属于 1(a) 不得误判为 1(b)；"
+            "接近整点（当前分钟 >= 45）立刻去找用户时，应同时规划下一小时前段（如 0..30）延续陪伴。\n"
             "   (b) 仍在提议、商量、撒娇赖着、讨条件等用户先动作（如腿软要抱下去、不抱不走、再赖一会儿）："
             "严禁输出 \"timing\": \"now\" 立即换房；若无其他明确未来行程，返回 should_revise: false。\n"
             "   (c) 当面同房聊中涉及「和用户一起去/要用户带过去/抱下去」（companion_with 含 \"user\"）时，"
@@ -5928,34 +6353,122 @@ class ScheduleService:
 
         trace_id: str | None = None
         raw_revisor_content = ""
-        try:
-            if self.llm_client is None:
-                raise RuntimeError("llm_client is not configured")
-            llm_res = await self.llm_client.complete(
-                purpose="schedule_revisor",
-                system_prompt=system_prompt,
-                messages=[{"role": "user", "content": user_prompt}],
-                manifest=manifest,
-                character_id=character_id,
-            )
-            trace_id = getattr(llm_res, "trace_id", None)
-            raw_revisor_content = str(getattr(llm_res, "content", "") or "")
-            if _is_moderation_refusal(raw_revisor_content):
-                raise ValueError("LLM moderation refusal detected in schedule_revisor response")
-            patch = _extract_json_object(raw_revisor_content)
-        except Exception as exc:
+        patch: dict[str, Any] | None = None
+        last_exc: Exception | None = None
+        is_refusal = False
+
+        if self.llm_client is None:
+            last_exc = RuntimeError("llm_client is not configured")
             logger.warning(
-                "schedule_revisor LLM call/parse failed: character_id=%s trace_id=%s refusal=%s err=%s raw_preview=%r",
+                "schedule_revisor LLM call/parse failed: character_id=%s trace_id=%s refusal=False err=%s raw_preview=%r",
                 character_id,
                 trace_id,
-                _is_moderation_refusal(raw_revisor_content),
-                exc,
-                _preview_llm_text(raw_revisor_content),
+                last_exc,
+                "",
             )
             return {
                 "revised": False,
                 "skipped_reason": "llm_error",
-                "error": str(exc),
+                "error": str(last_exc),
+                "applied": [],
+                "skipped": [],
+                "moved": None,
+                "daily_outfit": None,
+                "trace_id": trace_id,
+            }
+
+        complete_fn = self.llm_client.complete
+        pass_disable_thinking = _supports_disable_thinking_kwarg(complete_fn)
+
+        def _build_revisor_call_kwargs(target_purpose: str, target_manifest: dict[str, Any]) -> dict[str, Any]:
+            kw: dict[str, Any] = {
+                "purpose": target_purpose,
+                "system_prompt": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+                "manifest": target_manifest,
+                "character_id": character_id,
+            }
+            if pass_disable_thinking:
+                kw["disable_thinking"] = True
+            return kw
+
+        try:
+            llm_res = await complete_fn(**_build_revisor_call_kwargs("schedule_revisor", manifest))
+            trace_id = getattr(llm_res, "trace_id", None)
+            raw_revisor_content = str(getattr(llm_res, "content", "") or "")
+            if _is_moderation_refusal(raw_revisor_content):
+                is_refusal = True
+                raise ValueError("LLM moderation refusal detected in schedule_revisor response")
+            patch = _extract_json_object(raw_revisor_content)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            is_refusal = is_refusal or _is_moderation_refusal_error(exc, raw_revisor_content)
+            logger.warning(
+                "schedule_revisor LLM call/parse failed: character_id=%s trace_id=%s refusal=%s err=%s raw_preview=%r",
+                character_id,
+                trace_id,
+                is_refusal,
+                exc,
+                _preview_llm_text(raw_revisor_content),
+            )
+            if is_refusal:
+                logger.info(
+                    "schedule_revisor skipping utility_default fallback due to non-retryable moderation refusal: "
+                    "character_id=%s trace_id=%s err=%s",
+                    character_id,
+                    trace_id,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "schedule_revisor falling back once to utility_default (disable_thinking=True): "
+                    "character_id=%s prev_trace_id=%s err=%s",
+                    character_id,
+                    trace_id,
+                    exc,
+                )
+                utility_manifest = {
+                    **manifest,
+                    "purpose": "utility_default",
+                    "fallback_from": "schedule_revisor",
+                    "utility_fallback": True,
+                }
+                try:
+                    fb_res = await complete_fn(**_build_revisor_call_kwargs("utility_default", utility_manifest))
+                    trace_id = getattr(fb_res, "trace_id", None) or trace_id
+                    raw_revisor_content = str(getattr(fb_res, "content", "") or "")
+                    if _is_moderation_refusal(raw_revisor_content):
+                        is_refusal = True
+                        raise ValueError("LLM moderation refusal detected in utility_default fallback response")
+                    patch = _extract_json_object(raw_revisor_content)
+                    last_exc = None
+                    logger.info(
+                        "schedule_revisor utility_default fallback succeeded: character_id=%s trace_id=%s",
+                        character_id,
+                        trace_id,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as fb_exc:
+                    last_exc = fb_exc
+                    is_refusal = is_refusal or _is_moderation_refusal_error(fb_exc, raw_revisor_content)
+                    logger.warning(
+                        "schedule_revisor utility_default fallback also failed: character_id=%s trace_id=%s "
+                        "refusal=%s err=%s raw_preview=%r",
+                        character_id,
+                        trace_id,
+                        is_refusal,
+                        fb_exc,
+                        _preview_llm_text(raw_revisor_content),
+                    )
+
+        if patch is None:
+            return {
+                "revised": False,
+                "skipped_reason": "llm_error",
+                "error": str(last_exc or "schedule_revisor failed"),
                 "applied": [],
                 "skipped": [],
                 "moved": None,
@@ -5993,6 +6506,7 @@ class ScheduleService:
         skipped: list[dict[str, Any]] = []
         sync_diff: dict[str, Any] | None = None
         moved_event: dict[str, Any] | None = None
+        direct_commit_arrived_at: float | None = None
         woke_up_triggered = False
         outfit_updated: str | None = None
         pending_outfit_text: str | None = None
@@ -6193,18 +6707,6 @@ class ScheduleService:
                     skipped.append({"local_date": slot_date, "hour": hour, "reason": "invalid_hour"})
                     continue
 
-                # Fence 2a: Past-day / past-hour guard
-                if slot_date < today_str or (slot_date == today_str and hour < current_hour):
-                    logger.info(
-                        "schedule_revisor blocked past slot: character_id=%s date=%s hour=%d current_hour=%d",
-                        character_id,
-                        slot_date,
-                        hour,
-                        current_hour,
-                    )
-                    skipped.append({"local_date": slot_date, "hour": hour, "reason": "past_slot"})
-                    continue
-
                 # Parse & normalize sub-hour timing / start_minute / duration_minutes
                 timing = str(rev.get("timing") or "").strip().lower()
                 parsed_sm, sm_snapped = self._parse_optional_quarter_minute(rev.get("start_minute"))
@@ -6228,19 +6730,79 @@ class ScheduleService:
                         hour,
                     )
 
-                is_current_hour = (slot_date == today_str and hour == current_hour)
-                if is_current_hour:
-                    if timing == "now" or parsed_sm is None:
-                        if parsed_sm is not None and parsed_sm != current_bucket_start:
+                is_pre_llm_current_hour = (slot_date == today_str and hour == current_hour)
+                is_commit_current_hour = (slot_date == guard_date and hour == guard_hour)
+                is_immediate_now = (
+                    timing == "now" or (timing != "scheduled" and parsed_sm is None)
+                ) and (is_pre_llm_current_hour or is_commit_current_hour)
+
+                if is_immediate_now:
+                    crossed_hour_or_day = is_pre_llm_current_hour and (guard_date, guard_hour) > (today_str, current_hour)
+                    crossed_quarter_same_hour = (
+                        is_pre_llm_current_hour
+                        and guard_date == today_str
+                        and guard_hour == current_hour
+                        and guard_bucket > current_bucket_start
+                    )
+                    if crossed_hour_or_day:
+                        prev_remaining = 60 - current_bucket_start
+                        slot_date = guard_date
+                        hour = guard_hour
+                        start_minute = guard_bucket
+                        max_dur = 60 - start_minute
+                        if parsed_dm is not None:
+                            if parsed_dm <= prev_remaining and parsed_dm < 30 and max_dur >= 30:
+                                duration_minutes = 30
+                            else:
+                                duration_minutes = max(15, min(parsed_dm, max_dur))
+                        else:
+                            duration_minutes = min(30, max_dur) if max_dur >= 30 else max_dur
+                        logger.info(
+                            "schedule_revisor rolled timing='now' across hour/day boundary: "
+                            "char=%s pre_llm=%s %02d:%02d commit=%s %02d:%02d -> %s %02d:%02d+%dm",
+                            character_id,
+                            today_str,
+                            current_hour,
+                            current_minute,
+                            guard_date,
+                            guard_hour,
+                            guard_dt.minute,
+                            slot_date,
+                            hour,
+                            start_minute,
+                            duration_minutes,
+                        )
+                    elif crossed_quarter_same_hour:
+                        start_minute = guard_bucket
+                        max_dur = 60 - start_minute
+                        duration_minutes = (
+                            max(15, min(parsed_dm, max_dur)) if parsed_dm is not None else max_dur
+                        )
+                        logger.info(
+                            "schedule_revisor shifted timing='now' across 15m boundary: "
+                            "char=%s pre_llm=%s %02d:%02d commit=%s %02d:%02d -> %02d:%02d+%dm",
+                            character_id,
+                            today_str,
+                            current_hour,
+                            current_minute,
+                            guard_date,
+                            guard_hour,
+                            guard_dt.minute,
+                            hour,
+                            start_minute,
+                            duration_minutes,
+                        )
+                    else:
+                        if parsed_sm is not None and parsed_sm != guard_bucket:
                             logger.info(
                                 "schedule_revisor aligned timing='now' start_minute %d -> %d: char=%s date=%s hour=%d",
                                 parsed_sm,
-                                current_bucket_start,
+                                guard_bucket,
                                 character_id,
                                 slot_date,
                                 hour,
                             )
-                        start_minute = current_bucket_start
+                        start_minute = guard_bucket
                         max_dur = 60 - start_minute
                         if parsed_dm is not None and parsed_dm > max_dur:
                             logger.info(
@@ -6255,67 +6817,12 @@ class ScheduleService:
                         duration_minutes = min(parsed_dm, max_dur) if parsed_dm is not None else max_dur
                         if duration_minutes < 15:
                             duration_minutes = 15
-                    else:
-                        start_minute = parsed_sm
-                        max_dur = 60 - start_minute
-                        if parsed_dm is not None and parsed_dm > max_dur:
-                            logger.info(
-                                "schedule_revisor capped duration_minutes %d -> %d to fit hour boundary: char=%s date=%s hour=%d start=%d",
-                                parsed_dm,
-                                max_dur,
-                                character_id,
-                                slot_date,
-                                hour,
-                                start_minute,
-                            )
-                        duration_minutes = min(parsed_dm if parsed_dm is not None else max_dur, max_dur)
-                        if duration_minutes < 15:
-                            duration_minutes = 15
-
-                        # Fence 2b: Minute-level past sub-slot guard & forward clipping
-                        end_minute = start_minute + duration_minutes
-                        if end_minute <= current_bucket_start:
-                            logger.info(
-                                "schedule_revisor blocked past sub-slot: character_id=%s date=%s hour=%d "
-                                "start_minute=%d duration_minutes=%d current_bucket=%d",
-                                character_id,
-                                slot_date,
-                                hour,
-                                start_minute,
-                                duration_minutes,
-                                current_bucket_start,
-                            )
-                            skipped.append(
-                                {
-                                    "local_date": slot_date,
-                                    "hour": hour,
-                                    "start_minute": start_minute,
-                                    "duration_minutes": duration_minutes,
-                                    "reason": "past_slot",
-                                }
-                            )
-                            continue
-                        if start_minute < current_bucket_start:
-                            logger.info(
-                                "schedule_revisor clipped revision crossing current bucket: character_id=%s "
-                                "date=%s hour=%d %02d..%02d -> %02d..%02d (current_bucket=%d)",
-                                character_id,
-                                slot_date,
-                                hour,
-                                start_minute,
-                                end_minute,
-                                current_bucket_start,
-                                end_minute,
-                                current_bucket_start,
-                            )
-                            start_minute = current_bucket_start
-                            duration_minutes = end_minute - current_bucket_start
                 else:
                     start_minute = parsed_sm if parsed_sm is not None else 0
                     max_dur = 60 - start_minute
                     if parsed_dm is not None and parsed_dm > max_dur:
                         logger.info(
-                            "schedule_revisor capped future duration_minutes %d -> %d to fit hour boundary: char=%s date=%s hour=%d start=%d",
+                            "schedule_revisor capped duration_minutes %d -> %d to fit hour boundary: char=%s date=%s hour=%d start=%d",
                             parsed_dm,
                             max_dur,
                             character_id,
@@ -6326,6 +6833,66 @@ class ScheduleService:
                     duration_minutes = min(parsed_dm if parsed_dm is not None else max_dur, max_dur)
                     if duration_minutes < 15:
                         duration_minutes = 15
+
+                # Fence 2a (commit-time): Block past-day / past-hour slots for ALL revisions (including explicit scheduled slots)
+                if slot_date < guard_date or (slot_date == guard_date and hour < guard_hour):
+                    logger.info(
+                        "schedule_revisor blocked past slot at commit time: character_id=%s date=%s hour=%d "
+                        "commit_date=%s commit_hour=%d pre_llm=%s %02d:%02d",
+                        character_id,
+                        slot_date,
+                        hour,
+                        guard_date,
+                        guard_hour,
+                        today_str,
+                        current_hour,
+                        current_minute,
+                    )
+                    skipped.append({"local_date": slot_date, "hour": hour, "reason": "past_slot"})
+                    continue
+
+                # Fence 2b (commit-time): Minute-level past sub-slot guard & forward clipping inside commit hour
+                if slot_date == guard_date and hour == guard_hour:
+                    end_minute = start_minute + duration_minutes
+                    if end_minute <= guard_bucket:
+                        logger.info(
+                            "schedule_revisor blocked past sub-slot at commit time: character_id=%s date=%s hour=%d "
+                            "start_minute=%d duration_minutes=%d commit_bucket=%d pre_llm=%s %02d:%02d",
+                            character_id,
+                            slot_date,
+                            hour,
+                            start_minute,
+                            duration_minutes,
+                            guard_bucket,
+                            today_str,
+                            current_hour,
+                            current_minute,
+                        )
+                        skipped.append(
+                            {
+                                "local_date": slot_date,
+                                "hour": hour,
+                                "start_minute": start_minute,
+                                "duration_minutes": duration_minutes,
+                                "reason": "past_slot",
+                            }
+                        )
+                        continue
+                    if start_minute < guard_bucket:
+                        logger.info(
+                            "schedule_revisor clipped revision crossing commit bucket: character_id=%s "
+                            "date=%s hour=%d %02d..%02d -> %02d..%02d (commit_bucket=%d)",
+                            character_id,
+                            slot_date,
+                            hour,
+                            start_minute,
+                            end_minute,
+                            guard_bucket,
+                            end_minute,
+                            guard_bucket,
+                        )
+                        start_minute = guard_bucket
+                        duration_minutes = end_minute - guard_bucket
 
                 target_end_min = start_minute + duration_minutes
 
@@ -6365,27 +6932,44 @@ class ScheduleService:
                     )
                     continue
 
-                # Fence 4: Valid room guard
-                new_room_id = str(rev.get("room_id") or "").strip()
-                if new_room_id not in valid_rooms:
+                # Fence 4: Valid room guard (with exact unique Chinese room name mapping tolerance)
+                raw_room_id = str(rev.get("room_id") or "").strip()
+                resolved_room_id, room_resolve_via = _resolve_room_id_from_raw(
+                    raw_room_id,
+                    valid_rooms,
+                )
+                if resolved_room_id is None:
                     logger.info(
-                        "schedule_revisor blocked invalid room: character_id=%s date=%s hour=%d room_id=%r",
+                        "schedule_revisor blocked invalid room (%s): character_id=%s date=%s hour=%d room_id=%r",
+                        room_resolve_via,
                         character_id,
                         slot_date,
                         hour,
-                        new_room_id,
+                        raw_room_id,
                     )
-                    skipped.append(
-                        {
-                            "local_date": slot_date,
-                            "hour": hour,
-                            "start_minute": start_minute,
-                            "duration_minutes": duration_minutes,
-                            "room_id": new_room_id,
-                            "reason": "invalid_room",
-                        }
-                    )
+                    skip_entry: dict[str, Any] = {
+                        "local_date": slot_date,
+                        "hour": hour,
+                        "start_minute": start_minute,
+                        "duration_minutes": duration_minutes,
+                        "room_id": raw_room_id,
+                        "reason": "invalid_room",
+                    }
+                    if room_resolve_via != "invalid_room":
+                        skip_entry["detail"] = room_resolve_via
+                    skipped.append(skip_entry)
                     continue
+                if room_resolve_via != "exact_id":
+                    logger.info(
+                        "schedule_revisor mapped room %r -> room_id=%s (via=%s): character_id=%s date=%s hour=%d",
+                        raw_room_id,
+                        resolved_room_id,
+                        room_resolve_via,
+                        character_id,
+                        slot_date,
+                        hour,
+                    )
+                new_room_id = resolved_room_id
 
                 primary_existing = overlapping_existing[0] if overlapping_existing else (
                     existing_hour_rows[0] if existing_hour_rows else None
@@ -6700,6 +7284,9 @@ class ScheduleService:
             if new_outfit:
                 pending_outfit_text = new_outfit
 
+        if sync_diff is not None and not sync_diff.get("deferred_walk") and sync_diff.get("room_changed"):
+            direct_commit_arrived_at = time.time()
+
         # Gate 4: Smart wardrobe match & sync to wardrobe_store (prevents wiping wardrobe metadata on outfit mentions)
         revised_outfit_obj: dict[str, Any] | None = None
         if pending_outfit_text:
@@ -6918,6 +7505,7 @@ class ScheduleService:
                 sync_diff,
                 source="user_interaction",
                 moved_event=moved_event,
+                arrived_at=direct_commit_arrived_at,
             )
         if woke_up_triggered:
             await self._emit_character_woke_up(
@@ -8225,6 +8813,7 @@ class ScheduleService:
 
         sync_diff: dict[str, Any] | None = None
         moved_event: dict[str, Any] | None = None
+        direct_commit_arrived_at: float | None = None
         woke_up_triggered = False
         walk_enabled = self._is_walk_enabled()
         mutated = False
@@ -8423,6 +9012,9 @@ class ScheduleService:
                         if sync_diff["woke_up"]:
                             woke_up_triggered = True
 
+        if sync_diff is not None and not sync_diff.get("deferred_walk") and sync_diff.get("room_changed"):
+            direct_commit_arrived_at = time.time()
+
         result_slots = await self._fetch_enriched_hour_slots(character_id, local_date, h)
         if mutated:
             changed_slots = [self._build_changed_slot_item(s, valid_rooms) for s in result_slots]
@@ -8448,6 +9040,7 @@ class ScheduleService:
                     sync_diff,
                     source="manual",
                     moved_event=moved_event,
+                    arrived_at=direct_commit_arrived_at,
                 )
             if woke_up_triggered:
                 await self._emit_character_woke_up(
@@ -8490,6 +9083,7 @@ class ScheduleService:
 
         sync_diff: dict[str, Any] | None = None
         moved_event: dict[str, Any] | None = None
+        direct_commit_arrived_at: float | None = None
         woke_up_triggered = False
         walk_enabled = self._is_walk_enabled()
         chosen_id = 0
@@ -8612,6 +9206,9 @@ class ScheduleService:
                     h,
                 )
 
+        if sync_diff is not None and not sync_diff.get("deferred_walk") and sync_diff.get("room_changed"):
+            direct_commit_arrived_at = time.time()
+
         merged_row = await self.db.fetchone(
             """
             SELECT s.*, r.name AS room_name, r.place_id AS place_id, p.name AS place_name
@@ -8650,6 +9247,7 @@ class ScheduleService:
                     sync_diff,
                     source="manual",
                     moved_event=moved_event,
+                    arrived_at=direct_commit_arrived_at,
                 )
             if woke_up_triggered:
                 await self._emit_character_woke_up(
@@ -8920,6 +9518,7 @@ class ScheduleService:
         now_iso = utc_now_iso()
         sync_diff: dict[str, Any] | None = None
         moved_event: dict[str, Any] | None = None
+        direct_commit_arrived_at: float | None = None
         woke_up_triggered = False
         walk_enabled = self._is_walk_enabled()
 
@@ -8997,6 +9596,9 @@ class ScheduleService:
                 if sync_diff["woke_up"]:
                     woke_up_triggered = True
 
+        if sync_diff is not None and not sync_diff.get("deferred_walk") and sync_diff.get("room_changed"):
+            direct_commit_arrived_at = time.time()
+
         updated_row = await self.db.fetchone(
             """
             SELECT s.*, r.name AS room_name, r.place_id AS place_id, p.name AS place_name
@@ -9033,6 +9635,7 @@ class ScheduleService:
                 sync_diff,
                 source="manual",
                 moved_event=moved_event,
+                arrived_at=direct_commit_arrived_at,
             )
         if woke_up_triggered:
             await self._emit_character_woke_up(
@@ -9440,3 +10043,1040 @@ class ScheduleService:
             "current_outfit": current_outfit,
             "town_weather": town_weather,
         }
+
+    # ---- 6. Immediate <move> Tag Dispatch & Promised Follow-User Hook (v1.2.0) ----
+
+    async def apply_immediate_chat_move(
+        self,
+        character_id: str,
+        raw_target_room: str,
+        *,
+        user_room_id: str | None = None,
+        channel: str | None = None,
+        trigger_message_id: int | None = None,
+        reply_message_id: int | None = None,
+        user_text: str = "",
+        reply_text: str = "",
+        ws_hub: Any = None,
+        transit_service: Any = None,
+        now: datetime | None = None,
+        allow_untriggered: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a zero-LLM immediate room move triggered by a streamed `<move>` tag.
+
+        Enforces explicit trigger-message authorization (requires ``trigger_message_id`` unless
+        ``allow_untriggered=True``), active-world room validation, sleep guard, same-room in-person
+        anti-unilateral-departure guard, transactional sub-slot rewrite protecting any independent
+        future user-locked sub-slots in the same hour (with near-hour continuation at minute >= 45),
+        peer detach, and fast-walk or direct-arrival dispatch (`source="move_tag"`).
+        """
+        effective_ws_hub = ws_hub if ws_hub is not None else self.ws_hub
+        effective_transit = transit_service if transit_service is not None else self.transit_service
+        normalized_channel = str(channel or "").strip().lower() or None
+
+        def _skip(reason: str, *, target_rid: str | None = None) -> dict[str, Any]:
+            return {
+                "moved": False,
+                "target_room_id": target_rid,
+                "from_room_id": None,
+                "applied": [],
+                "skipped_reason": reason,
+                "transit": None,
+                "moved_event": None,
+            }
+
+        has_valid_trigger = trigger_message_id is not None and not isinstance(trigger_message_id, bool)
+        if not has_valid_trigger and not allow_untriggered:
+            logger.info(
+                "apply_immediate_chat_move blocked (missing_trigger_message): "
+                "char=%s raw_target=%r channel=%s",
+                character_id,
+                raw_target_room,
+                normalized_channel,
+            )
+            return _skip("missing_trigger_message")
+
+        valid_rooms = await self._load_valid_rooms()
+        if isinstance(user_room_id, str) and user_room_id.strip():
+            effective_user_room_id = user_room_id.strip()
+        else:
+            raw_ur = await self.db.get_config("user_room_id")
+            effective_user_room_id = str(raw_ur).strip() if isinstance(raw_ur, str) and raw_ur.strip() else ""
+
+        target_room_id, resolve_via = _resolve_room_id_from_raw(
+            raw_target_room,
+            valid_rooms,
+            user_room_id=effective_user_room_id,
+            allow_user_alias=True,
+        )
+        if target_room_id is None:
+            logger.info(
+                "apply_immediate_chat_move skipped (%s): char=%s raw_target=%r user_room=%r",
+                resolve_via,
+                character_id,
+                raw_target_room,
+                effective_user_room_id,
+            )
+            return _skip(resolve_via)
+
+        char_row = await self.db.fetchone(
+            "SELECT id, name, enabled FROM characters WHERE id = ?",
+            (character_id,),
+        )
+        if char_row is None or int(char_row["enabled"] or 0) != 1:
+            logger.info(
+                "apply_immediate_chat_move skipped (character_unavailable): char=%s target=%s",
+                character_id,
+                target_room_id,
+            )
+            return _skip("character_unavailable", target_rid=target_room_id)
+        char_name = str(char_row["name"] or character_id)
+
+        if trigger_message_id is not None:
+            trig_row = await self.db.fetchone(
+                "SELECT id, recalled_at FROM timeline_messages WHERE id = ?",
+                (int(trigger_message_id),),
+            )
+            if trig_row is not None and trig_row["recalled_at"] is not None:
+                logger.info(
+                    "apply_immediate_chat_move skipped (trigger_message_recalled): char=%s trigger_message_id=%s",
+                    character_id,
+                    trigger_message_id,
+                )
+                return _skip("trigger_message_recalled", target_rid=target_room_id)
+
+        if reply_message_id is not None:
+            rep_row = await self.db.fetchone(
+                "SELECT id, recalled_at FROM timeline_messages WHERE id = ?",
+                (int(reply_message_id),),
+            )
+            if rep_row is None or rep_row["recalled_at"] is not None:
+                reason = "reply_message_deleted" if rep_row is None else "reply_message_recalled"
+                logger.info(
+                    "apply_immediate_chat_move skipped (%s): char=%s reply_message_id=%s",
+                    reason,
+                    character_id,
+                    reply_message_id,
+                )
+                return _skip(reason, target_rid=target_room_id)
+
+        pre_state = await self.db.fetchone(
+            "SELECT room_id, sleep_state FROM character_states WHERE character_id = ?",
+            (character_id,),
+        )
+        char_current_room_id = (
+            str(pre_state["room_id"]).strip()
+            if pre_state is not None and pre_state["room_id"]
+            else ""
+        )
+        char_sleep_state = (
+            str(pre_state["sleep_state"] or "awake").strip().lower()
+            if pre_state is not None
+            else "awake"
+        )
+        if char_sleep_state == "asleep":
+            logger.info(
+                "apply_immediate_chat_move blocked (character_asleep): char=%s current_room=%s target=%s",
+                character_id,
+                char_current_room_id,
+                target_room_id,
+            )
+            return _skip("character_asleep", target_rid=target_room_id)
+
+        active_walk = (
+            effective_transit.get_transit(character_id)
+            if effective_transit is not None and callable(getattr(effective_transit, "get_transit", None))
+            else None
+        )
+        has_walk_away = bool(active_walk is not None and active_walk.get("to_room_id") != target_room_id)
+        if char_current_room_id == target_room_id and not has_walk_away:
+            logger.info(
+                "apply_immediate_chat_move skipped (already_in_target_room): char=%s room=%s",
+                character_id,
+                target_room_id,
+            )
+            return _skip("already_in_target_room", target_rid=target_room_id)
+
+        # In-person same-room anti-unilateral-departure guard
+        if (
+            normalized_channel == "in_person"
+            and bool(char_current_room_id)
+            and char_current_room_id == effective_user_room_id
+            and target_room_id != effective_user_room_id
+        ):
+            joint_cue = _detect_in_person_joint_move_cue(user_text, reply_text)
+            if joint_cue is not None:
+                logger.info(
+                    "apply_immediate_chat_move blocked (in_person_companion_no_unilateral_departure): "
+                    "char=%s from_room=%s to_room=%s cue=%r",
+                    character_id,
+                    char_current_room_id,
+                    target_room_id,
+                    joint_cue,
+                )
+                return _skip("in_person_companion_no_unilateral_departure", target_rid=target_room_id)
+
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        current_hour = local_dt.hour
+        current_minute = local_dt.minute
+        current_bucket = floor_quarter_minute(current_minute)
+        now_iso = utc_now_iso()
+
+        is_to_user = bool(effective_user_room_id and target_room_id == effective_user_room_id)
+        companions = ["user"] if is_to_user else []
+        target_room_info = valid_rooms[target_room_id]
+        target_room_name = target_room_info["room_name"]
+        activity_text = f"在{target_room_name}陪用户" if is_to_user else f"前往{target_room_name}"
+        reason_text = "聊天中决定立刻动身前往目标房间"
+        walk_enabled = self._is_walk_enabled(effective_transit)
+
+        applied: list[dict[str, Any]] = []
+        peer_detach_specs: list[dict[str, Any]] = []
+        sync_diff: dict[str, Any] | None = None
+        moved_event: dict[str, Any] | None = None
+        direct_commit_arrived_at: float | None = None
+        from_room_id_at_tx: str | None = char_current_room_id or None
+
+        async with self.db.write_transaction() as conn:
+            tx_state = await _conn_fetchone(
+                conn,
+                "SELECT room_id, sleep_state FROM character_states WHERE character_id = ?",
+                (character_id,),
+            )
+            tx_sleep = (
+                str(tx_state["sleep_state"] or "awake").strip().lower()
+                if tx_state is not None
+                else "awake"
+            )
+            if tx_sleep == "asleep":
+                logger.info(
+                    "apply_immediate_chat_move aborted in tx (character_asleep): char=%s target=%s",
+                    character_id,
+                    target_room_id,
+                )
+                return _skip("character_asleep", target_rid=target_room_id)
+            tx_room = (
+                str(tx_state["room_id"]).strip()
+                if tx_state is not None and tx_state["room_id"]
+                else ""
+            )
+            from_room_id_at_tx = tx_room or None
+            if tx_room == target_room_id and not has_walk_away:
+                logger.info(
+                    "apply_immediate_chat_move aborted in tx (already_in_target_room): char=%s room=%s",
+                    character_id,
+                    target_room_id,
+                )
+                return _skip("already_in_target_room", target_rid=target_room_id)
+
+            identity_index = await _load_character_identity_index(conn)
+
+            # Inspect all existing sub-slots in the current hour:
+            # - Allow overriding the currently active sub-slot covering current_bucket (even if locked_by_user=1)
+            # - Strictly preserve any independent future user-locked sub-slot (start_minute > current_bucket)
+            #   by clipping the overwrite window at first_future_locked_start.
+            cur_existing = await _conn_fetchall(
+                conn,
+                """
+                SELECT id, start_minute, duration_minutes, room_id, locked_by_user
+                FROM schedule_slots
+                WHERE character_id = ? AND local_date = ? AND hour = ?
+                ORDER BY start_minute ASC, id ASC
+                """,
+                (character_id, today_str, current_hour),
+            )
+            future_locked_starts = [
+                int(r["start_minute"] or 0)
+                for r in cur_existing
+                if int(r["locked_by_user"] or 0) == 1
+                and int(r["start_minute"] or 0) > current_bucket
+            ]
+            write_end = 60
+            if future_locked_starts:
+                raw_boundary = min(future_locked_starts)
+                aligned_boundary = floor_quarter_minute(min(59, max(0, raw_boundary)))
+                if current_bucket < aligned_boundary < 60:
+                    write_end = aligned_boundary
+                    logger.info(
+                        "apply_immediate_chat_move clipped current-hour rewrite before future user-locked sub-slot: "
+                        "char=%s date=%s hour=%d range=%02d..%02d protected_from=%02d target=%s",
+                        character_id,
+                        today_str,
+                        current_hour,
+                        current_bucket,
+                        write_end,
+                        aligned_boundary,
+                        target_room_id,
+                    )
+            write_duration = write_end - current_bucket
+
+            overridden_locked = [
+                r
+                for r in cur_existing
+                if int(r["locked_by_user"] or 0) == 1
+                and int(r["start_minute"] or 0) < write_end
+                and current_bucket < (int(r["start_minute"] or 0) + int(r["duration_minutes"] or 60))
+            ]
+            if overridden_locked:
+                logger.info(
+                    "apply_immediate_chat_move overriding locked current slot for immediate chat summon: "
+                    "char=%s date=%s hour=%d range=%02d..%02d target=%s",
+                    character_id,
+                    today_str,
+                    current_hour,
+                    current_bucket,
+                    write_end,
+                    target_room_id,
+                )
+
+            slot_fields = {
+                "room_id": target_room_id,
+                "activity": activity_text,
+                "detail_note": "",
+                "companion_with": companions,
+                "status": "modified",
+                "execution_receipt": None,
+                "source": "user_interaction",
+                "locked_by_user": 0,
+            }
+
+            async def _record_written_segments(
+                s_date: str,
+                s_hour: int,
+                upsert_res: dict[str, Any],
+            ) -> None:
+                before_segs = upsert_res["before_segments"]
+                peer_detach_specs.extend(
+                    _collect_overlapping_peer_detach_specs(
+                        before_segs,
+                        upsert_res["written_segments"],
+                        local_date=s_date,
+                        hour=s_hour,
+                        new_room_id=target_room_id,
+                        new_companions=companions,
+                        identity_index=identity_index,
+                        self_char_id=character_id,
+                    )
+                )
+                if before_segs:
+                    primary_before = before_segs[0]
+                    before_obj: dict[str, Any] = {
+                        "start_minute": int(primary_before.get("start_minute") or 0),
+                        "duration_minutes": int(primary_before.get("duration_minutes") or 60),
+                        "room_id": primary_before["room_id"],
+                        "activity": primary_before["activity"],
+                        "detail_note": primary_before["detail_note"],
+                        "companion_with": _parse_json_list(primary_before["companion_with_json"]),
+                        "status": primary_before["status"],
+                        "source": primary_before["source"],
+                    }
+                    if len(before_segs) > 1:
+                        before_obj["segments"] = [self._segment_snapshot(s) for s in before_segs]
+                else:
+                    before_obj = {}
+
+                for wseg in upsert_res["written_segments"]:
+                    w_sm = int(wseg["start_minute"])
+                    w_dm = int(wseg["duration_minutes"])
+                    after_obj = {
+                        "start_minute": w_sm,
+                        "duration_minutes": w_dm,
+                        "room_id": target_room_id,
+                        "activity": activity_text,
+                        "detail_note": "",
+                        "companion_with": companions,
+                        "status": "modified",
+                        "source": "user_interaction",
+                    }
+                    await conn.execute(
+                        """
+                        INSERT INTO schedule_revisions (
+                          character_id, local_date, hour, start_minute, duration_minutes,
+                          before_json, after_json, reason, trigger_type, trigger_message_id, trace_id, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'user_interaction', ?, NULL, ?)
+                        """,
+                        (
+                            character_id,
+                            s_date,
+                            s_hour,
+                            w_sm,
+                            w_dm,
+                            json.dumps(before_obj, ensure_ascii=False),
+                            json.dumps(after_obj, ensure_ascii=False),
+                            reason_text,
+                            trigger_message_id,
+                            now_iso,
+                        ),
+                    )
+                    applied.append(
+                        {
+                            "slot_id": int(wseg["id"]),
+                            "local_date": s_date,
+                            "hour": s_hour,
+                            "start_minute": w_sm,
+                            "duration_minutes": w_dm,
+                            "end_minute": w_sm + w_dm,
+                            "time_label": format_slot_time_label(s_hour, w_sm, w_dm),
+                            "room_id": target_room_id,
+                            "room_name": target_room_info["room_name"],
+                            "place_name": target_room_info["place_name"],
+                            "activity": activity_text,
+                            "companion_with": list(companions),
+                            "reason": reason_text,
+                        }
+                    )
+
+            cur_upsert = await self.upsert_hour_segment(
+                conn,
+                character_id,
+                today_str,
+                current_hour,
+                current_bucket,
+                write_duration,
+                slot_fields,
+                respect_locked=False,
+                now_iso=now_iso,
+            )
+            if cur_upsert["written"]:
+                await _record_written_segments(today_str, current_hour, cur_upsert)
+
+            # Near top-of-hour (minute >= 45) and not clipped by a future locked sub-slot:
+            # seamlessly carry over into next hour [0, 30) without overwriting any user-locked slot.
+            if current_minute >= 45 and write_end == 60:
+                next_hour_dt = local_dt.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+                next_date = next_hour_dt.strftime("%Y-%m-%d")
+                next_hour = next_hour_dt.hour
+                next_start_row = await _conn_fetchone(
+                    conn,
+                    """
+                    SELECT id, locked_by_user FROM schedule_slots
+                    WHERE character_id = ? AND local_date = ? AND hour = ?
+                      AND start_minute = 0
+                    LIMIT 1
+                    """,
+                    (character_id, next_date, next_hour),
+                )
+                if next_start_row is not None and int(next_start_row["locked_by_user"] or 0) == 1:
+                    logger.info(
+                        "apply_immediate_chat_move skipped next-hour continuation (locked_by_user): "
+                        "char=%s next=%s %02d:00..00:30 target=%s",
+                        character_id,
+                        next_date,
+                        next_hour,
+                        target_room_id,
+                    )
+                else:
+                    next_upsert = await self.upsert_hour_segment(
+                        conn,
+                        character_id,
+                        next_date,
+                        next_hour,
+                        0,
+                        30,
+                        slot_fields,
+                        respect_locked=True,
+                        now_iso=now_iso,
+                    )
+                    if next_upsert["written"]:
+                        await _record_written_segments(next_date, next_hour, next_upsert)
+                    else:
+                        logger.info(
+                            "apply_immediate_chat_move skipped next-hour continuation (%s): "
+                            "char=%s next=%s %02d:00..00:30",
+                            next_upsert.get("skipped_reason"),
+                            character_id,
+                            next_date,
+                            next_hour,
+                        )
+
+            active_slot = await get_active_slot_for_time(
+                conn,
+                character_id,
+                today_str,
+                current_hour,
+                current_minute,
+            )
+            if active_slot is not None:
+                sync_diff = await sync_character_state_from_slot(
+                    conn,
+                    character_id,
+                    active_slot,
+                    now_iso=now_iso,
+                    defer_room_move=walk_enabled,
+                )
+                moved_event = self._build_moved_event(
+                    character_id=character_id,
+                    character_name=char_name,
+                    diff=sync_diff,
+                    valid_rooms=valid_rooms,
+                    activity_text=str(active_slot["activity"] or activity_text),
+                    reason=reason_text,
+                )
+
+        if sync_diff is not None and not sync_diff.get("deferred_walk") and sync_diff.get("room_changed"):
+            direct_commit_arrived_at = time.time()
+
+        if applied:
+            changed_slots = [
+                {
+                    "slot_id": item.get("slot_id"),
+                    "hour": item["hour"],
+                    "start_minute": item["start_minute"],
+                    "duration_minutes": item["duration_minutes"],
+                    "time_label": item["time_label"],
+                    "room_id": item["room_id"],
+                    "room_name": item["room_name"],
+                    "place_name": item["place_name"],
+                    "activity": item["activity"],
+                }
+                for item in applied
+            ]
+            summary = _build_schedule_update_summary(changed_slots)
+            await self._broadcast_via(
+                effective_ws_hub,
+                "schedule.updated",
+                {
+                    "character_id": character_id,
+                    "character_name": char_name,
+                    "date": today_str,
+                    "local_date": today_str,
+                    "source": "move_tag",
+                    "trigger_type": "user_interaction",
+                    "summary": summary,
+                    "changed_slots": changed_slots,
+                    "applied": applied,
+                },
+            )
+
+        transit_payload: dict[str, Any] | None = None
+        if sync_diff is not None:
+            transit_payload = await self._dispatch_sync_move_or_walk(
+                character_id,
+                sync_diff,
+                source="move_tag",
+                moved_event=moved_event,
+                transit_service_override=effective_transit,
+                ws_hub_override=effective_ws_hub,
+                arrived_at=direct_commit_arrived_at,
+            )
+
+        for detach_spec in peer_detach_specs:
+            await self.detach_departed_companion_from_peers(
+                departed_char_id=character_id,
+                local_date=detach_spec["local_date"],
+                hour=detach_spec["hour"],
+                start_minute=detach_spec["start_minute"],
+                duration_minutes=detach_spec["duration_minutes"],
+                old_room_id=detach_spec["old_room_id"],
+                new_room_id=detach_spec["new_room_id"],
+                old_companions=detach_spec["old_companions"],
+                new_companions=detach_spec["new_companions"],
+                now=local_dt,
+                trigger_source="user_interaction",
+            )
+
+        logger.info(
+            "apply_immediate_chat_move completed: char=%s %s->%s (via=%s, channel=%s, slots=%d, walking=%s)",
+            character_id,
+            from_room_id_at_tx,
+            target_room_id,
+            resolve_via,
+            normalized_channel,
+            len(applied),
+            transit_payload is not None,
+        )
+        return {
+            "moved": True,
+            "target_room_id": target_room_id,
+            "from_room_id": from_room_id_at_tx,
+            "applied": applied,
+            "skipped_reason": None,
+            "transit": transit_payload,
+            "moved_event": None if transit_payload is not None else moved_event,
+        }
+
+    async def follow_user_to_room_if_promised(
+        self,
+        old_user_room_id: str | None,
+        new_user_room_id: str,
+        *,
+        ws_hub: Any = None,
+        transit_service: Any = None,
+        now: datetime | None = None,
+        promise_window_minutes: int = 30,
+        recent_update_minutes: int = 15,
+    ) -> list[dict[str, Any]]:
+        """Advance promised companion characters from ``old_user_room_id`` to ``new_user_room_id`` when user moves.
+
+        Matches enabled, non-asleep characters still at ``old_user_room_id`` who have a recently updated
+        (within ``recent_update_minutes``) ``source='user_interaction'`` slot starting within
+        ``promise_window_minutes`` whose ``room_id == new_user_room_id`` and ``companion_with`` includes ``"user"``.
+        """
+        old_rid = str(old_user_room_id or "").strip()
+        new_rid = str(new_user_room_id or "").strip()
+        if not old_rid or not new_rid or old_rid == new_rid:
+            return []
+
+        effective_ws_hub = ws_hub if ws_hub is not None else self.ws_hub
+        effective_transit = transit_service if transit_service is not None else self.transit_service
+        valid_rooms = await self._load_valid_rooms()
+        if new_rid not in valid_rooms:
+            logger.debug(
+                "follow_user_to_room_if_promised skipped (invalid target room): old=%s new=%s",
+                old_rid,
+                new_rid,
+            )
+            return []
+
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        tomorrow_str = (local_dt.date() + timedelta(days=1)).isoformat()
+        current_hour = local_dt.hour
+        current_minute = local_dt.minute
+        current_bucket = floor_quarter_minute(current_minute)
+        horizon_dt = local_dt + timedelta(minutes=max(1, int(promise_window_minutes)))
+        fresh_max_s = max(60.0, float(recent_update_minutes) * 60.0)
+        wall_utc = datetime.now(timezone.utc)
+        local_utc = (
+            local_dt.astimezone(timezone.utc)
+            if local_dt.tzinfo is not None
+            else local_dt.replace(tzinfo=timezone.utc)
+        )
+        walk_enabled = self._is_walk_enabled(effective_transit)
+
+        candidate_rows = await self.db.fetchall(
+            """
+            SELECT cs.character_id, cs.room_id, cs.sleep_state, c.name
+            FROM character_states cs
+            JOIN characters c ON c.id = cs.character_id
+            WHERE cs.room_id = ?
+              AND c.enabled = 1
+              AND COALESCE(cs.sleep_state, 'awake') != 'asleep'
+            ORDER BY c.sort_order ASC, c.id ASC
+            """,
+            (old_rid,),
+        )
+        if not candidate_rows:
+            return []
+
+        followed: list[dict[str, Any]] = []
+        reason_text = "用户前往约定房间，角色提前跟进"
+        new_room_info = valid_rooms[new_rid]
+
+        for crow in candidate_rows:
+            char_id = str(crow["character_id"])
+            char_name = str(crow["name"] or char_id)
+
+            if effective_transit is not None and callable(getattr(effective_transit, "get_transit", None)):
+                active_tr = effective_transit.get_transit(char_id)
+                if active_tr is not None and active_tr.get("to_room_id") == new_rid:
+                    active_src = str(active_tr.get("source") or "").strip()
+                    if active_src in FAST_SUMMON_WALK_SOURCES:
+                        logger.debug(
+                            "follow_user_to_room_if_promised skipped (already fast-walking to target): "
+                            "char=%s to=%s source=%s",
+                            char_id,
+                            new_rid,
+                            active_src,
+                        )
+                        continue
+                    logger.info(
+                        "follow_user_to_room_if_promised detected slow walk to target; "
+                        "continuing to promote speed if promised: char=%s to=%s prev_source=%s",
+                        char_id,
+                        new_rid,
+                        active_src,
+                    )
+
+            slot_rows = await self.db.fetchall(
+                """
+                SELECT * FROM schedule_slots
+                WHERE character_id = ?
+                  AND local_date IN (?, ?)
+                  AND room_id = ?
+                  AND source = 'user_interaction'
+                ORDER BY local_date ASC, hour ASC, start_minute ASC
+                """,
+                (char_id, today_str, tomorrow_str, new_rid),
+            )
+            promised_slot: dict[str, Any] | None = None
+            for srow in slot_rows:
+                comps = [str(x).strip().lower() for x in _parse_json_list(srow["companion_with_json"])]
+                if "user" not in comps:
+                    continue
+                try:
+                    s_date_obj = date.fromisoformat(str(srow["local_date"]))
+                    s_hour = int(srow["hour"])
+                    s_sm = int(srow["start_minute"] or 0)
+                    s_dm = int(srow["duration_minutes"] or 60)
+                    slot_start_dt = datetime(
+                        s_date_obj.year, s_date_obj.month, s_date_obj.day, s_hour, s_sm, tzinfo=tz
+                    )
+                    slot_end_dt = slot_start_dt + timedelta(minutes=s_dm)
+                except (TypeError, ValueError):
+                    continue
+                if slot_end_dt <= local_dt or slot_start_dt > horizon_dt:
+                    continue
+
+                updated_dt = _parse_iso_utc(srow["updated_at"])
+                if updated_dt is None:
+                    continue
+                age_wall = (wall_utc - updated_dt).total_seconds()
+                is_fresh = -5.0 <= age_wall <= fresh_max_s
+                if not is_fresh and now is not None:
+                    age_local = (local_utc - updated_dt).total_seconds()
+                    is_fresh = -5.0 <= age_local <= fresh_max_s
+                if not is_fresh:
+                    logger.debug(
+                        "follow_user_to_room_if_promised skipped stale promise: char=%s slot_id=%s age_wall=%.1fs",
+                        char_id,
+                        srow["id"],
+                        age_wall,
+                    )
+                    continue
+
+                promised_slot = dict(srow)
+                break
+
+            if promised_slot is None:
+                continue
+
+            now_iso = utc_now_iso()
+            promised_activity = str(promised_slot.get("activity") or f"在{new_room_info['room_name']}陪用户").strip()
+            promised_detail = str(promised_slot.get("detail_note") or "")
+            promised_comps = [str(x) for x in _parse_json_list(promised_slot.get("companion_with_json"))]
+            if not any(c.strip().lower() == "user" for c in promised_comps):
+                promised_comps.append("user")
+
+            applied_items: list[dict[str, Any]] = []
+            peer_detach_specs: list[dict[str, Any]] = []
+            sync_diff: dict[str, Any] | None = None
+            moved_event: dict[str, Any] | None = None
+            direct_commit_arrived_at: float | None = None
+
+            async with self.db.write_transaction() as conn:
+                tx_state = await _conn_fetchone(
+                    conn,
+                    "SELECT room_id, sleep_state FROM character_states WHERE character_id = ?",
+                    (char_id,),
+                )
+                if (
+                    tx_state is None
+                    or str(tx_state["room_id"] or "").strip() != old_rid
+                    or str(tx_state["sleep_state"] or "awake").strip().lower() == "asleep"
+                ):
+                    continue
+
+                cur_active = await get_active_slot_for_time(
+                    conn, char_id, today_str, current_hour, current_minute
+                )
+                already_active_target = bool(
+                    cur_active is not None and str(cur_active["room_id"] or "").strip() == new_rid
+                )
+                if not already_active_target:
+                    identity_index = await _load_character_identity_index(conn)
+                    norm_comps = _normalize_companion_tokens(
+                        promised_comps,
+                        identity_index,
+                        self_char_id=char_id,
+                    )
+                    if (
+                        str(promised_slot["local_date"]) == today_str
+                        and int(promised_slot["hour"]) == current_hour
+                    ):
+                        p_end = int(promised_slot["start_minute"] or 0) + int(
+                            promised_slot["duration_minutes"] or 60
+                        )
+                        write_dur = max(15, min(60 - current_bucket, p_end - current_bucket))
+                    else:
+                        write_dur = 60 - current_bucket
+
+                    upsert_res = await self.upsert_hour_segment(
+                        conn,
+                        char_id,
+                        today_str,
+                        current_hour,
+                        current_bucket,
+                        write_dur,
+                        {
+                            "room_id": new_rid,
+                            "activity": promised_activity,
+                            "detail_note": promised_detail,
+                            "companion_with": norm_comps,
+                            "status": "modified",
+                            "execution_receipt": None,
+                            "source": "user_interaction",
+                            "locked_by_user": 0,
+                        },
+                        respect_locked=True,
+                        now_iso=now_iso,
+                    )
+                    if not upsert_res["written"]:
+                        logger.info(
+                            "follow_user_to_room_if_promised skipped (current slot locked): "
+                            "char=%s date=%s hour=%d range=%02d..%02d",
+                            char_id,
+                            today_str,
+                            current_hour,
+                            current_bucket,
+                            current_bucket + write_dur,
+                        )
+                        continue
+
+                    before_segs = upsert_res["before_segments"]
+                    peer_detach_specs.extend(
+                        _collect_overlapping_peer_detach_specs(
+                            before_segs,
+                            upsert_res["written_segments"],
+                            local_date=today_str,
+                            hour=current_hour,
+                            new_room_id=new_rid,
+                            new_companions=norm_comps,
+                            identity_index=identity_index,
+                            self_char_id=char_id,
+                        )
+                    )
+                    before_obj = (
+                        {
+                            "start_minute": int(before_segs[0].get("start_minute") or 0),
+                            "duration_minutes": int(before_segs[0].get("duration_minutes") or 60),
+                            "room_id": before_segs[0]["room_id"],
+                            "activity": before_segs[0]["activity"],
+                            "detail_note": before_segs[0]["detail_note"],
+                            "companion_with": _parse_json_list(before_segs[0]["companion_with_json"]),
+                            "status": before_segs[0]["status"],
+                            "source": before_segs[0]["source"],
+                        }
+                        if before_segs
+                        else {}
+                    )
+                    for wseg in upsert_res["written_segments"]:
+                        w_sm = int(wseg["start_minute"])
+                        w_dm = int(wseg["duration_minutes"])
+                        after_obj = {
+                            "start_minute": w_sm,
+                            "duration_minutes": w_dm,
+                            "room_id": new_rid,
+                            "activity": promised_activity,
+                            "detail_note": promised_detail,
+                            "companion_with": norm_comps,
+                            "status": "modified",
+                            "source": "user_interaction",
+                        }
+                        await conn.execute(
+                            """
+                            INSERT INTO schedule_revisions (
+                              character_id, local_date, hour, start_minute, duration_minutes,
+                              before_json, after_json, reason, trigger_type, trigger_message_id, trace_id, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'user_interaction', NULL, NULL, ?)
+                            """,
+                            (
+                                char_id,
+                                today_str,
+                                current_hour,
+                                w_sm,
+                                w_dm,
+                                json.dumps(before_obj, ensure_ascii=False),
+                                json.dumps(after_obj, ensure_ascii=False),
+                                reason_text,
+                                now_iso,
+                            ),
+                        )
+                        applied_items.append(
+                            {
+                                "slot_id": int(wseg["id"]),
+                                "local_date": today_str,
+                                "hour": current_hour,
+                                "start_minute": w_sm,
+                                "duration_minutes": w_dm,
+                                "end_minute": w_sm + w_dm,
+                                "time_label": format_slot_time_label(current_hour, w_sm, w_dm),
+                                "room_id": new_rid,
+                                "room_name": new_room_info["room_name"],
+                                "place_name": new_room_info["place_name"],
+                                "activity": promised_activity,
+                                "companion_with": list(norm_comps),
+                                "reason": reason_text,
+                            }
+                        )
+
+                active_slot = await get_active_slot_for_time(
+                    conn, char_id, today_str, current_hour, current_minute
+                )
+                if active_slot is not None:
+                    sync_diff = await sync_character_state_from_slot(
+                        conn,
+                        char_id,
+                        active_slot,
+                        now_iso=now_iso,
+                        defer_room_move=walk_enabled,
+                    )
+                    moved_event = self._build_moved_event(
+                        character_id=char_id,
+                        character_name=char_name,
+                        diff=sync_diff,
+                        valid_rooms=valid_rooms,
+                        activity_text=str(active_slot["activity"] or promised_activity),
+                        reason=reason_text,
+                    )
+
+            if sync_diff is None:
+                continue
+
+            if not sync_diff.get("deferred_walk") and sync_diff.get("room_changed"):
+                direct_commit_arrived_at = time.time()
+
+            if applied_items:
+                changed_slots = [
+                    {
+                        "slot_id": item.get("slot_id"),
+                        "hour": item["hour"],
+                        "start_minute": item["start_minute"],
+                        "duration_minutes": item["duration_minutes"],
+                        "time_label": item["time_label"],
+                        "room_id": item["room_id"],
+                        "room_name": item["room_name"],
+                        "place_name": item["place_name"],
+                        "activity": item["activity"],
+                    }
+                    for item in applied_items
+                ]
+                await self._broadcast_via(
+                    effective_ws_hub,
+                    "schedule.updated",
+                    {
+                        "character_id": char_id,
+                        "character_name": char_name,
+                        "date": today_str,
+                        "local_date": today_str,
+                        "source": "follow_user",
+                        "trigger_type": "user_interaction",
+                        "summary": _build_schedule_update_summary(changed_slots),
+                        "changed_slots": changed_slots,
+                        "applied": applied_items,
+                    },
+                )
+
+            transit_payload = await self._dispatch_sync_move_or_walk(
+                char_id,
+                sync_diff,
+                source="follow_user",
+                moved_event=moved_event,
+                transit_service_override=effective_transit,
+                ws_hub_override=effective_ws_hub,
+                arrived_at=direct_commit_arrived_at,
+            )
+
+            for detach_spec in peer_detach_specs:
+                await self.detach_departed_companion_from_peers(
+                    departed_char_id=char_id,
+                    local_date=detach_spec["local_date"],
+                    hour=detach_spec["hour"],
+                    start_minute=detach_spec["start_minute"],
+                    duration_minutes=detach_spec["duration_minutes"],
+                    old_room_id=detach_spec["old_room_id"],
+                    new_room_id=detach_spec["new_room_id"],
+                    old_companions=detach_spec["old_companions"],
+                    new_companions=detach_spec["new_companions"],
+                    now=local_dt,
+                    trigger_source="user_interaction",
+                )
+
+            logger.info(
+                "follow_user_to_room_if_promised triggered fast follow: char=%s %s->%s walking=%s",
+                char_id,
+                old_rid,
+                new_rid,
+                transit_payload is not None,
+            )
+            followed.append(
+                {
+                    "character_id": char_id,
+                    "from_room_id": old_rid,
+                    "to_room_id": new_rid,
+                    "applied": applied_items,
+                    "transit": transit_payload,
+                    "moved_event": None if transit_payload is not None else moved_event,
+                }
+            )
+
+        return followed
+
+
+async def apply_immediate_chat_move(
+    db: Database,
+    character_id: str,
+    raw_target_room: str,
+    user_room_id: str | None = None,
+    channel: str | None = None,
+    trigger_message_id: int | None = None,
+    reply_message_id: int | None = None,
+    user_text: str = "",
+    reply_text: str = "",
+    ws_hub: Any = None,
+    transit_service: Any = None,
+    *,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+    schedule_service: ScheduleService | None = None,
+    allow_untriggered: bool = False,
+) -> dict[str, Any]:
+    """Module-level entrypoint delegating to ``ScheduleService.apply_immediate_chat_move``."""
+    svc = schedule_service or ScheduleService(
+        db=db,
+        settings=settings or Settings(),
+        llm_client=None,
+        ws_hub=ws_hub,
+        transit_service=transit_service,
+    )
+    return await svc.apply_immediate_chat_move(
+        character_id,
+        raw_target_room,
+        user_room_id=user_room_id,
+        channel=channel,
+        trigger_message_id=trigger_message_id,
+        reply_message_id=reply_message_id,
+        user_text=user_text,
+        reply_text=reply_text,
+        ws_hub=ws_hub,
+        transit_service=transit_service,
+        now=now,
+        allow_untriggered=allow_untriggered,
+    )
+
+
+async def follow_user_to_room_if_promised(
+    db: Database,
+    old_user_room_id: str | None,
+    new_user_room_id: str,
+    *,
+    ws_hub: Any = None,
+    transit_service: Any = None,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+    promise_window_minutes: int = 30,
+    recent_update_minutes: int = 15,
+    schedule_service: ScheduleService | None = None,
+) -> list[dict[str, Any]]:
+    """Module-level entrypoint delegating to ``ScheduleService.follow_user_to_room_if_promised``."""
+    svc = schedule_service or ScheduleService(
+        db=db,
+        settings=settings or Settings(),
+        llm_client=None,
+        ws_hub=ws_hub,
+        transit_service=transit_service,
+    )
+    return await svc.follow_user_to_room_if_promised(
+        old_user_room_id,
+        new_user_room_id,
+        ws_hub=ws_hub,
+        transit_service=transit_service,
+        now=now,
+        promise_window_minutes=promise_window_minutes,
+        recent_update_minutes=recent_update_minutes,
+    )

@@ -42,6 +42,7 @@ from app.memory.classifier import (
     resolve_relative_dates,
     tokenize_zh,
 )
+from app.tv.discover import sanitize_external_media_text
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,12 @@ _TV_THIRD_PARTY_ATTRIBUTION_MARKERS: tuple[str, ...] = (
     "观看《",
     "看了《",
     "看《",
+    "分享的视频",
+    "分享视频",
+    "分享了《",
+    "刷到视频",
+    "刷到的视频",
+    "刷到了《",
 )
 _TV_DISCUSSION_HINT_KEYWORDS: tuple[str, ...] = (
     "视频",
@@ -159,84 +166,168 @@ def _extract_tv_overlap_tokens(text: str) -> set[str]:
     }
 
 
+def _extract_tv_share_context(raw: Any) -> tuple[str, str]:
+    """Extract sanitized `(title, source_kind)` from message metadata/metadata_json when `tv_share` is present."""
+    meta = _parse_json_dict(raw)
+    tv_share = meta.get("tv_share")
+    if not isinstance(tv_share, dict):
+        return "", ""
+    title = sanitize_external_media_text(tv_share.get("title"), 120)
+    platform = str(tv_share.get("platform") or "").strip()
+    bvid = str(tv_share.get("bvid") or "").strip()
+    source_url = str(tv_share.get("source_url") or "").strip()
+    if not (title or platform or bvid or source_url):
+        return "", ""
+    return title, f"tv_share:{platform or 'bilibili'}"
+
+
+def _resolve_message_tv_context(msg: dict[str, Any]) -> tuple[str, str, bool]:
+    """Resolve `(tv_title, source_kind, is_share_only)` from either `tv_message_tags` or `metadata.tv_share`."""
+    tag_title = sanitize_external_media_text(msg.get("tv_title"), 120)
+    tag_source = str(msg.get("source_kind") or "").strip()
+    is_watch_flag = msg.get("is_tv_watch_together")
+    if tag_title or tag_source:
+        is_share_only = (
+            bool(tag_source.startswith("tv_share:"))
+            and not bool(is_watch_flag)
+        )
+        return tag_title, tag_source, is_share_only
+
+    raw_meta = msg.get("metadata") if msg.get("metadata") is not None else msg.get("metadata_json")
+    share_title, share_source = _extract_tv_share_context(raw_meta)
+    if share_title or share_source:
+        return share_title, share_source, True
+    return "", "", False
+
+
 def _guard_tv_memory_facts(
     parsed_payload: dict[str, Any],
     messages: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Post-LLM W1/W2 boundary guard preventing third-party TV plot lines from becoming durable personal facts.
 
-    When the batch contains TV-tagged messages (`tv_title` or `source_kind`), any unattributed
-    `key_facts` item or `self_experience` (and episodic `summary`) hitting TV discussion context
-    is explicitly annotated with its third-party watching boundary and downgraded to `durability='short'`,
+    Preserves per-title provenance (`watched_titles` from `tv_message_tags` vs `shared_only_titles` from
+    `metadata.tv_share` not in `watched_titles`) so mixed watch + share batches never misattribute a casually
+    shared video as "watched together". Any unattributed `key_facts`, `self_experience`, or `summary` hitting
+    TV context is annotated with its exact third-party provenance and downgraded to `durability='short'`,
     with warning logs (never silently dropped).
     """
-    tv_messages = [
-        m
-        for m in (messages or [])
-        if str(m.get("tv_title") or "").strip() or str(m.get("source_kind") or "").strip()
-    ]
-    if not tv_messages or not isinstance(parsed_payload, dict):
+    tv_entries: list[tuple[dict[str, Any], str, str, bool]] = []
+    non_tv_messages: list[dict[str, Any]] = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        title, src_kind, is_share_only = _resolve_message_tv_context(m)
+        if title or src_kind:
+            tv_entries.append((m, title, src_kind, is_share_only))
+        else:
+            non_tv_messages.append(m)
+
+    if not tv_entries or not isinstance(parsed_payload, dict):
         return parsed_payload
 
-    non_tv_messages = [
-        m
-        for m in (messages or [])
-        if not (str(m.get("tv_title") or "").strip() or str(m.get("source_kind") or "").strip())
-    ]
     all_tv_batch = len(non_tv_messages) == 0
+
+    # Per-title provenance: watched_titles take precedence over shared_only_titles if the same title was both.
+    watched_titles: set[str] = {
+        title for _m, title, _src_kind, is_share_only in tv_entries if title and not is_share_only
+    }
+    shared_only_titles: set[str] = {
+        title
+        for _m, title, _src_kind, is_share_only in tv_entries
+        if title and is_share_only and title not in watched_titles
+    }
+    all_tv_share_only = all(
+        (title in shared_only_titles if title else is_share_only)
+        for _m, title, _src_kind, is_share_only in tv_entries
+    )
+    any_tv_share_only = any(
+        (title in shared_only_titles if title else is_share_only)
+        for _m, title, _src_kind, is_share_only in tv_entries
+    )
 
     tv_titles: list[str] = []
     seen_titles: set[str] = set()
-    tokens_by_title: dict[str, set[str]] = {}
+    # Bucket tokens by `(effective_title_or_empty, effective_is_share_only)` so untitled watched vs shared stay separate.
+    tokens_by_bucket: dict[tuple[str, bool], set[str]] = {}
+    watched_tokens: set[str] = set()
+    shared_only_tokens: set[str] = set()
     tv_tokens: set[str] = set()
-    for m in tv_messages:
-        title = str(m.get("tv_title") or "").strip()
+
+    for m, title, _src_kind, raw_is_share_only in tv_entries:
         if title and title not in seen_titles:
             seen_titles.add(title)
             tv_titles.append(title)
-        effective_title = title or "第三方视频"
+        eff_share_only = (title in shared_only_titles) if title else raw_is_share_only
         msg_tokens = _extract_tv_overlap_tokens(f"{title} {m.get('content') or ''}")
         tv_tokens.update(msg_tokens)
-        tokens_by_title.setdefault(effective_title, set()).update(msg_tokens)
+        if eff_share_only:
+            shared_only_tokens.update(msg_tokens)
+        else:
+            watched_tokens.update(msg_tokens)
+        tokens_by_bucket.setdefault((title, eff_share_only), set()).update(msg_tokens)
 
+    # Prefer longer titles first when scanning explicit title mentions so substrings never shadow full titles.
+    tv_titles_by_len = sorted(tv_titles, key=len, reverse=True)
     primary_title = tv_titles[0] if tv_titles else ""
     non_tv_tokens: set[str] = set()
     for m in non_tv_messages:
         non_tv_tokens.update(_extract_tv_overlap_tokens(str(m.get("content") or "")))
     tv_exclusive_tokens = tv_tokens - non_tv_tokens
 
-    def _detect_tv_hit(text: str) -> tuple[bool, str]:
+    def _resolve_fallback_provenance(text_tokens: set[str]) -> tuple[str, bool]:
+        if all_tv_share_only:
+            return primary_title, True
+        if not any_tv_share_only:
+            return primary_title, False
+        shared_ov = len(text_tokens & shared_only_tokens)
+        watched_ov = len(text_tokens & watched_tokens)
+        if shared_ov > watched_ov:
+            return "", True
+        if watched_ov > shared_ov:
+            return "", False
+        return "", False
+
+    def _detect_tv_hit(text: str) -> tuple[bool, str, bool]:
         cleaned = str(text or "").strip()
         if not cleaned:
-            return False, ""
+            return False, "", False
         low = cleaned.lower()
 
-        # 1. Explicit match against any TV title (or distinctive >=4-char title span)
-        for title in tv_titles:
+        # 1a. Exact full-title match across all titles (longest first)
+        for title in tv_titles_by_len:
             if title.lower() in low:
-                return True, title
+                return True, title, (title in shared_only_titles)
+
+        # 1b. Distinctive >=4-char title prefix span match
+        for title in tv_titles_by_len:
             if len(title) >= 4:
                 for span_len in (min(len(title), 6), 4):
                     if title[:span_len].lower() in low:
-                        return True, title
+                        return True, title, (title in shared_only_titles)
 
-        # 2. Pick best title by token overlap for attribution label
+        # 2. Pick best `(title, is_share_only)` bucket by token overlap
         text_tokens = _extract_tv_overlap_tokens(cleaned)
-        best_title = primary_title
-        best_title_overlap = 0
-        for t_label, t_toks in tokens_by_title.items():
-            ov = len(text_tokens & t_toks)
-            if ov > best_title_overlap:
-                best_title_overlap = ov
-                best_title = "" if t_label == "第三方视频" else t_label
+        best_title = ""
+        best_share_only = all_tv_share_only
+        best_overlap = 0
+        for (bucket_title, bucket_share_only), b_toks in tokens_by_bucket.items():
+            ov = len(text_tokens & b_toks)
+            if ov > best_overlap:
+                best_overlap = ov
+                best_title = bucket_title
+                best_share_only = bucket_share_only
 
-        # 3. Generic video/TV watching hint keyword
+        if best_overlap == 0:
+            best_title, best_share_only = _resolve_fallback_provenance(text_tokens)
+
+        # 3. Generic video/TV watching/sharing hint keyword
         if any(kw in low for kw in _TV_DISCUSSION_HINT_KEYWORDS):
-            return True, best_title
+            return True, best_title, best_share_only
 
         # 4. Entire batch consists solely of TV-tagged messages
         if all_tv_batch:
-            return True, best_title
+            return True, best_title, best_share_only
 
         # 5. Mixed batch: hits TV-message tokens more strongly than non-TV messages
         tv_overlap = len(text_tokens & tv_tokens)
@@ -247,14 +338,18 @@ def _guard_tv_memory_facts(
             or tv_only_overlap >= 2
             or (tv_overlap >= 1 and tv_overlap > non_tv_overlap)
         ):
-            return True, best_title
+            return True, best_title, best_share_only
 
-        return False, ""
+        return False, "", False
 
-    def _format_fact_prefix(title: str) -> str:
+    def _format_fact_prefix(title: str, is_share_only: bool) -> str:
+        if is_share_only:
+            return f"[分享第三方视频《{title}》时讨论]" if title else "[分享第三方视频时讨论]"
         return f"[观看第三方视频《{title}》时讨论]" if title else "[观看第三方视频时讨论]"
 
-    def _format_exp_prefix(title: str) -> str:
+    def _format_exp_prefix(title: str, is_share_only: bool) -> str:
+        if is_share_only:
+            return f"（分享第三方视频《{title}》时）" if title else "（分享第三方视频时）"
         return f"（一起看第三方视频《{title}》时）" if title else "（一起看第三方视频时）"
 
     guarded = dict(parsed_payload)
@@ -269,17 +364,18 @@ def _guard_tv_memory_facts(
             fact_copy = dict(item)
             fact_content = str(fact_copy.get("content") or "").strip()
             if fact_content and not _has_third_party_tv_attribution(fact_content):
-                hit, matched_title = _detect_tv_hit(fact_content)
+                hit, matched_title, matched_share_only = _detect_tv_hit(fact_content)
                 if hit:
-                    prefix = _format_fact_prefix(matched_title)
+                    prefix = _format_fact_prefix(matched_title, matched_share_only)
                     fact_copy["content"] = f"{prefix} {fact_content}"
                     fact_copy["durability"] = "short"
                     fact_copy["_tv_guarded"] = True
                     logger.warning(
                         "TV memory boundary guard annotated key_facts[%d] and downgraded durability to 'short' "
-                        "(title=%r): %r",
+                        "(title=%r share_only=%s): %r",
                         idx,
                         matched_title or primary_title,
+                        matched_share_only,
                         fact_content[:80],
                     )
             new_facts.append(fact_copy)
@@ -287,29 +383,31 @@ def _guard_tv_memory_facts(
 
     self_exp = str(parsed_payload.get("self_experience") or "").strip()
     if self_exp and not _has_third_party_tv_attribution(self_exp):
-        hit, matched_title = _detect_tv_hit(self_exp)
+        hit, matched_title, matched_share_only = _detect_tv_hit(self_exp)
         if hit:
-            prefix = _format_exp_prefix(matched_title)
+            prefix = _format_exp_prefix(matched_title, matched_share_only)
             guarded["self_experience"] = f"{prefix}{self_exp}"
             guarded["_tv_self_experience_guarded"] = True
             logger.warning(
                 "TV memory boundary guard annotated self_experience and downgraded durability to 'short' "
-                "(title=%r): %r",
+                "(title=%r share_only=%s): %r",
                 matched_title or primary_title,
+                matched_share_only,
                 self_exp[:80],
             )
 
     summary_val = str(parsed_payload.get("summary") or "").strip()
     if summary_val and not _has_third_party_tv_attribution(summary_val):
-        hit, matched_title = _detect_tv_hit(summary_val)
+        hit, matched_title, matched_share_only = _detect_tv_hit(summary_val)
         if hit:
-            prefix = _format_exp_prefix(matched_title)
+            prefix = _format_exp_prefix(matched_title, matched_share_only)
             guarded["summary"] = f"{prefix}{summary_val}"
             guarded["_tv_summary_guarded"] = True
             logger.warning(
                 "TV memory boundary guard annotated summary and downgraded durability to 'short' "
-                "(title=%r): %r",
+                "(title=%r share_only=%s): %r",
                 matched_title or primary_title,
+                matched_share_only,
                 summary_val[:80],
             )
 
@@ -949,7 +1047,7 @@ class MemorySummarizer:
         rows = await self.db.fetchall(
             f"""
             SELECT tm.id, tm.seq, tm.channel, tm.room_key, tm.room_id, tm.sender_type, tm.sender_id,
-                   tm.visible_char_ids_json, tm.content, tm.created_at,
+                   tm.visible_char_ids_json, tm.content, tm.metadata_json, tm.created_at,
                    tvt.tv_title AS tv_title, tvt.source_kind AS tv_source_kind
             FROM timeline_messages tm
             LEFT JOIN tv_message_tags tvt ON tvt.message_id = tm.id
@@ -982,6 +1080,15 @@ class MemorySummarizer:
                     cid,
                 )
                 continue
+            row_keys = set(r.keys())
+            tag_tv_title = sanitize_external_media_text(r["tv_title"], 120)
+            tag_source_kind = str(r["tv_source_kind"] or "").strip()
+            has_watch_tag = bool(tag_tv_title or tag_source_kind)
+            raw_meta_json = r["metadata_json"] if "metadata_json" in row_keys else None
+            share_title, share_source_kind = _extract_tv_share_context(raw_meta_json)
+            has_tv_share = bool(share_title or share_source_kind)
+            effective_tv_title = tag_tv_title or share_title
+            effective_source_kind = tag_source_kind or share_source_kind
             messages.append(
                 {
                     "id": int(r["id"]),
@@ -992,8 +1099,10 @@ class MemorySummarizer:
                     "sender_id": str(r["sender_id"]),
                     "content": str(r["content"] or ""),
                     "created_at": str(r["created_at"]),
-                    "tv_title": str(r["tv_title"] or "").strip(),
-                    "source_kind": str(r["tv_source_kind"] or "").strip(),
+                    "tv_title": effective_tv_title,
+                    "source_kind": effective_source_kind,
+                    "is_tv_watch_together": has_watch_tag,
+                    "is_tv_share": has_tv_share,
                 }
             )
 
@@ -1086,11 +1195,14 @@ class MemorySummarizer:
                     if m["channel"] == "phone"
                     else m["channel"]
                 )
-                tv_title = str(m.get("tv_title") or "").strip()
+                tv_title = sanitize_external_media_text(m.get("tv_title"), 100)
                 tv_source_kind = str(m.get("source_kind") or "").strip()
                 if tv_title or tv_source_kind:
                     display_title = tv_title or "未命名视频"
-                    msg_text = f"[一起看电视 · 第三方视频《{display_title}》] {msg_text}"
+                    if m.get("is_tv_watch_together") or not tv_source_kind.startswith("tv_share:"):
+                        msg_text = f"[一起看电视 · 第三方视频《{display_title}》] {msg_text}"
+                    else:
+                        msg_text = f"[分享第三方视频《{display_title}》] {msg_text}"
                 transcript_lines.append(f"[msg#{m['id']}][{channel_tag}] {speaker}: {msg_text}")
             transcript_text = "\n".join(transcript_lines)
             raw_source_text = "\n".join(
@@ -1123,8 +1235,8 @@ class MemorySummarizer:
                 "  ]\n"
                 "}\n"
                 "铁律：绝不把转述他人（朋友说他…）、短暂生理状态（今天有点累）或聊天玩笑指令（以后每句加个喵）沉淀为长期事实或规则；"
-                "若对话记录带有 `[一起看电视 · 第三方视频《...》]` 标记，视频中的剧情、人物、台词与经历均属第三方视频内容，严禁将其沉淀为角色或用户的亲身经历/个人事实；"
-                "若要记录看视频相关记忆，必须明确标注为一起观看第三方视频的互动；"
+                "若对话记录带有 `[一起看电视 · 第三方视频《...》]` 或 `[分享第三方视频《...》]` 标记，视频中的剧情、人物、台词与经历均属第三方视频内容，严禁将其沉淀为角色或用户的亲身经历/个人事实；"
+                "若要记录看视频或分享视频相关记忆，必须明确标注为一起观看或分享第三方视频的互动；"
                 f"今天本地日期为 {base_local_date.isoformat()}，相对日期尽量换算为绝对日期。"
             )
 

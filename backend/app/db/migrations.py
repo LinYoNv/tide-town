@@ -11,7 +11,7 @@ from app.tv.models import DEFAULT_TV_CONFIG, TV_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 BUILTIN_TIDE_TOWN_WORLD_ID = "tide_town"
 BUILTIN_TIDE_TOWN_META: dict[str, Any] = {
@@ -264,6 +264,7 @@ CREATE TABLE IF NOT EXISTS timeline_messages (
   is_proactive           INTEGER NOT NULL DEFAULT 0,
   recalled_at            TEXT,
   trace_id               TEXT,
+  metadata_json          TEXT,
   created_at             TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_timeline_seq ON timeline_messages(seq DESC);
@@ -1984,8 +1985,16 @@ async def _migrate_v11_to_v12(conn: Any) -> None:
     )
 
 
+async def _migrate_v12_to_v13(conn: Any) -> None:
+    """Idempotent v12 -> v13 upgrade: add nullable timeline_messages.metadata_json column."""
+    async with conn.execute("PRAGMA table_info(timeline_messages)") as cur:
+        tm_cols = {str(r["name"]) for r in await cur.fetchall()}
+    if "metadata_json" not in tm_cols:
+        await conn.execute("ALTER TABLE timeline_messages ADD COLUMN metadata_json TEXT")
+
+
 async def run_migrations(db: Database) -> None:
-    """Idempotently initialize all business tables + FTS5 + triggers + v2..v12 upgrades + defaults."""
+    """Idempotently initialize all business tables + FTS5 + triggers + v2..v13 upgrades + defaults."""
     now = utc_now_iso()
     async with db._write_lock:
         await db.conn.executescript(SCHEMA_SQL)
@@ -2092,6 +2101,9 @@ async def run_migrations(db: Database) -> None:
 
         # Idempotent v11 -> v12 upgrade: tv_message_tags association table for W1/W2 TV memory boundary
         await _migrate_v11_to_v12(conn)
+
+        # Idempotent v12 -> v13 upgrade: nullable timeline_messages.metadata_json column
+        await _migrate_v12_to_v13(conn)
 
         for version in range(1, SCHEMA_VERSION + 1):
             await conn.execute(

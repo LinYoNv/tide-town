@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
+from app.chat.move_tag import strip_move_tags_for_display
 from app.chat.timeline_service import (
     TimelineService,
     format_phone_channel_label,
@@ -67,6 +68,15 @@ VOICE_TOOL_STATIC_SPEC: str = (
     "- 可在台词中自然使用英文方括号情绪标签（如 `[whispering]`、`[laughing]`、`[sigh]`）。\n"
     "- 是否发送语音及目标时长以本轮实时状态中的语音提示为准；未触发时正常纯文字回复即可。"
 )
+
+# Pure-static <move> tool spec placed in static_prefix (never changes across turns -> preserves KV-Cache).
+_STATIC_MOVE_TOOL_SPEC: str = (
+    "【移动工具】仅当你当下真的答应并准备立刻动身前往另一个房间时（尤其是用户在手机上叫你现在过去、或你们刚约好马上见面），"
+    "在回复最末尾附一个隐形标签 `<move room=\"目标房间ID\" />`（去用户当前所在房间可直接写 `<move room=\"user\" />`）。\n"
+    "- 若你只是犹豫、撒娇拖延、打算晚点/待会再去、正在睡觉赖床，或你与用户目前已在同房准备一起挪步（用户尚未离开当前房间），绝不要输出 `<move>` 标签。\n"
+    "- 标签不会展示给用户，正常写出自然回复并在最末尾附标签即可；不需要立刻移动时不要输出。"
+)
+MOVE_TOOL_STATIC_SPEC: str = _STATIC_MOVE_TOOL_SPEC
 
 
 def format_voice_directive(
@@ -146,14 +156,92 @@ def _parse_message_metadata(raw: Any) -> dict[str, Any]:
     return {}
 
 
+_TV_SHARE_TITLE_MAX_CHARS: int = 80
+_TV_SHARE_AUTHOR_MAX_CHARS: int = 32
+_TV_SHARE_ANGLE_TAG_RE = re.compile(r"<[^>]*>")
+_TV_SHARE_UNCLOSED_CONTROL_TAG_RE = re.compile(
+    r"</?(?:move|voice|thought|think|system\w*|live_state|current_state|memory_briefing|"
+    r"relevant_memories|image|draw)\b.*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_TV_SHARE_RESIDUAL_UNSAFE_RE = re.compile(r"[<>\x00-\x1f\x7f]")
+
+
+def _sanitize_untrusted_tv_share_field(raw: Any, *, max_chars: int, field_name: str) -> str:
+    """Strip angle-bracket / control tags, fold whitespace, and clamp length on third-party TV metadata."""
+    raw_str = str(raw or "")
+    if not raw_str.strip():
+        return ""
+    cleaned = _TV_SHARE_ANGLE_TAG_RE.sub(" ", raw_str)
+    cleaned = _TV_SHARE_UNCLOSED_CONTROL_TAG_RE.sub(" ", cleaned)
+    cleaned = _TV_SHARE_RESIDUAL_UNSAFE_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    truncated = False
+    if max_chars > 0 and len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 1].rstrip("，、；：,. -") + "…"
+        truncated = True
+    raw_folded = " ".join(raw_str.split()).strip()
+    if cleaned != raw_folded:
+        logger.info(
+            "Sanitized untrusted tv_share.%s metadata for history prompt (orig_len=%d cleaned_len=%d truncated=%s)",
+            field_name,
+            len(raw_folded),
+            len(cleaned),
+            truncated,
+        )
+    return cleaned
+
+
+def _append_tv_share_history_footnote(text: str, meta: dict[str, Any]) -> str:
+    """Append a clearly bounded third-party metadata footnote when history carries `metadata.tv_share`."""
+    tv_share = meta.get("tv_share")
+    if not isinstance(tv_share, dict):
+        return text
+    raw_title = str(tv_share.get("title") or "").strip()
+    if not raw_title:
+        return text
+    safe_title = _sanitize_untrusted_tv_share_field(
+        raw_title,
+        max_chars=_TV_SHARE_TITLE_MAX_CHARS,
+        field_name="title",
+    )
+    safe_author = _sanitize_untrusted_tv_share_field(
+        tv_share.get("author"),
+        max_chars=_TV_SHARE_AUTHOR_MAX_CHARS,
+        field_name="author",
+    )
+    if not safe_title:
+        note = (
+            f"（[第三方分享视频信息] B站视频 - {safe_author}）"
+            if safe_author
+            else "（[第三方分享视频信息] B站视频）"
+        )
+    elif safe_title in text:
+        note = (
+            f"（[第三方分享视频信息] B站视频 - {safe_author}）"
+            if (safe_author and safe_author not in text)
+            else "（[第三方分享视频信息] B站视频）"
+        )
+    else:
+        note = (
+            f"（[第三方分享视频信息] B站《{safe_title}》- {safe_author}）"
+            if safe_author
+            else f"（[第三方分享视频信息] B站《{safe_title}》）"
+        )
+    return f"{text}{note}" if text else note
+
+
 def _format_history_voice_content(
     raw_content: str,
     msg: dict[str, Any],
     voice_meta_by_msg_id: dict[str, dict[str, Any]] | None,
     audio_duration_by_asset_id: dict[str, int] | None,
 ) -> str:
-    """Annotate history messages carrying voice metadata or audio_asset_id without leaking <voice> XML."""
+    """Annotate history messages (strip residual <move>/<voice> tags, append voice & tv_share notes)."""
     text = raw_content
+    if text and ("<move" in text.lower() or "</move" in text.lower()):
+        text = strip_move_tags_for_display(text)
+
     inline_extracted_sec: float | None = None
     inline_extracted_text = ""
     if text and ("<voice" in text.lower() or "</voice" in text.lower()):
@@ -175,7 +263,7 @@ def _format_history_voice_content(
     audio_asset_id = str(msg.get("audio_asset_id") or "").strip()
     has_voice_meta = bool(meta.get("voice_text") or meta.get("voice_source") or meta.get("voice_only"))
     if not audio_asset_id and not has_voice_meta and not inline_extracted_text:
-        return text
+        return _append_tv_share_history_footnote(text, meta)
 
     duration_sec: int | None = None
     raw_dur_ms = msg.get("audio_duration_ms")
@@ -196,15 +284,19 @@ def _format_history_voice_content(
 
     if voice_only:
         if text:
-            return f"{text}（语音{dur_label}）"
-        return f"（语音{dur_label}：{meta_voice_text}）" if meta_voice_text else f"（语音{dur_label}）"
-    if meta_voice_text and meta_voice_text not in text:
+            result_text = f"{text}（语音{dur_label}）"
+        else:
+            result_text = f"（语音{dur_label}：{meta_voice_text}）" if meta_voice_text else f"（语音{dur_label}）"
+    elif meta_voice_text and meta_voice_text not in text:
         if text:
-            return f"{text}\n（附带语音{dur_label}：{meta_voice_text}）"
-        return f"（语音{dur_label}：{meta_voice_text}）"
-    if text:
-        return f"{text}（已附语音{dur_label}）"
-    return f"（语音{dur_label}）"
+            result_text = f"{text}\n（附带语音{dur_label}：{meta_voice_text}）"
+        else:
+            result_text = f"（语音{dur_label}：{meta_voice_text}）"
+    elif text:
+        result_text = f"{text}（已附语音{dur_label}）"
+    else:
+        result_text = f"（语音{dur_label}）"
+    return _append_tv_share_history_footnote(result_text, meta)
 
 
 def _format_reply_quote_line(
@@ -1177,8 +1269,9 @@ class PromptComposer:
                     )
                 vision_stats["ephemeral_tv_images"] = len(ephemeral_parts)
 
-        # Append constant <voice> tool spec to static_prefix tail (byte-stable across turns for KV-Cache).
+        # Append constant <voice> and <move> tool specs to static_prefix tail (byte-stable across turns for KV-Cache).
         static_blocks.append(VOICE_TOOL_STATIC_SPEC)
+        static_blocks.append(_STATIC_MOVE_TOOL_SPEC)
 
         # Fallback if live_state slot was disabled in prompt_slots while a dynamic voice directive is active.
         if formatted_voice_directive and not voice_directive_injected:

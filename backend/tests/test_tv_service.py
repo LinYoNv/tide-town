@@ -734,6 +734,13 @@ async def test_signed_media_tokens_cover_cache_and_range_proxy(
         assert cover_data_uri.startswith("data:image/png;base64,")
         cover_token = cover_url.rsplit("/", 1)[-1]
 
+        # Disabled TV must fail closed (403 ERR_TV_DISABLED) even for previously issued cover tokens.
+        with pytest.raises(AppError) as e_disabled:
+            await env.service.load_cover_by_token(cover_token)
+        assert e_disabled.value.code == ERR_TV_DISABLED
+        assert e_disabled.value.status_code == 403
+
+        await env.service.update_config(TvConfigUpdateRequest(enabled=True))
         loaded_bytes, loaded_mime, loaded_etag = await env.service.load_cover_by_token(cover_token)
         assert loaded_bytes == png_bytes
         assert loaded_mime == "image/png"

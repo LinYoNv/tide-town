@@ -886,11 +886,11 @@ async def test_transit_smooth_cross_floor_paths_with_b1(
     transit = CharacterTransitService(db=db, ws_hub=ws_hub, seconds_per_hop=5.0, max_hops=5)
 
     try:
-        # 1. home 1f -> b1 (2 hops, 1f corridor -> basement stairs -> b1 stairs -> basement room)
+        # 1. home 1f -> b1 (2 hops, fast summon invite pace: 2 * 2s = 4000ms)
         w_1f_b1 = await transit.start_walk("char_a", "home_living", "home_secret_basement", source="invite")
         assert w_1f_b1 is not None
         assert w_1f_b1["hops"] == 2
-        assert w_1f_b1["duration_ms"] == 10000
+        assert w_1f_b1["duration_ms"] == 4000
         assert w_1f_b1["from_floor_id"] == "1f" and w_1f_b1["to_floor_id"] == "b1"
         wp = w_1f_b1["waypoints"]
         _assert_valid_waypoints(wp)
@@ -920,11 +920,11 @@ async def test_transit_smooth_cross_floor_paths_with_b1(
         assert (segs_1f[-1]["to_x"], segs_1f[-1]["to_y"]) == (73.0, 30.0)
         await transit.cancel_walk("char_a")
 
-        # 3. home 2f -> b1 (3 hops, passes smoothly through 2f -> 1f corridor -> b1)
+        # 3. home 2f -> b1 (3 hops, fast summon invite pace: min(3 * 2s, 6s) = 6000ms)
         w_2f_b1 = await transit.start_walk("char_a", "home_char_a_bedroom", "home_secret_basement", source="invite")
         assert w_2f_b1 is not None
         assert w_2f_b1["hops"] == 3
-        assert w_2f_b1["duration_ms"] == 15000
+        assert w_2f_b1["duration_ms"] == 6000
         assert w_2f_b1["from_floor_id"] == "2f" and w_2f_b1["to_floor_id"] == "b1"
         wp = w_2f_b1["waypoints"]
         _assert_valid_waypoints(wp)
@@ -965,11 +965,11 @@ async def test_transit_smooth_cross_floor_paths_with_b1(
         assert (segs_2f[-1]["to_x"], segs_2f[-1]["to_y"]) == (34.0, 28.0)
         await transit.cancel_walk("char_a")
 
-        # 5. Cross-building cafe 1f <-> home b1 (4 hops via home 1f front door & basement stairs)
+        # 5. Cross-building cafe 1f <-> home b1 (4 hops, fast summon invite pace capped at 6000ms)
         w_cafe_b1 = await transit.start_walk("char_a", "cafe_bar", "home_secret_basement", source="invite")
         assert w_cafe_b1 is not None
         assert w_cafe_b1["hops"] == 4
-        assert w_cafe_b1["duration_ms"] == 20000
+        assert w_cafe_b1["duration_ms"] == 6000
         wp = w_cafe_b1["waypoints"]
         _assert_valid_waypoints(wp)
         assert _leg_sequence(wp) == [

@@ -613,8 +613,8 @@ async def _seed_character(
 
 @pytest.mark.asyncio
 async def test_v10_cold_start_defaults_and_semantic_roles(tmp_path: Path) -> None:
-    """Cold start creates SCHEMA_VERSION == 12, built-in tide_town, 4 places, 12 rooms & exact roles."""
-    assert SCHEMA_VERSION == 12
+    """Cold start creates SCHEMA_VERSION == 13, built-in tide_town, 4 places, 12 rooms & exact roles."""
+    assert SCHEMA_VERSION == 13
     db = Database(tmp_path / "cold_v10.db")
     await db.connect()
     try:
@@ -3079,7 +3079,7 @@ async def test_regression_inactive_world_clear_town_bg_gc_and_tide_town_restore_
 async def test_cold_start_tide_town_default_prompts_and_empty_visual_style(tmp_path: Path) -> None:
     """Cold start populates all 12 Tide Town room bg_prompts, 5 floorplan_prompts, overview prompts,
     map_negative_prompt, and builtin_tide_town_prompts_seeded='1' while keeping visual_style_prompt=''."""
-    assert SCHEMA_VERSION == 12
+    assert SCHEMA_VERSION == 13
     db = Database(tmp_path / "cold_prompts.db")
     await db.connect()
     try:

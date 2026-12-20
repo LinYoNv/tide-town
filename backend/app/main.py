@@ -61,9 +61,11 @@ from app.prompt.composer import PromptComposer
 from app.realtime.ws_hub import WSHub
 from app.runtime import AppContainer
 from app.tts.cache import TTSCacheService
+from app.tv.discover import TvDiscoverService
 from app.tv.service import TvService
 from app.world.background_life import BackgroundLifeScheduler
 from app.world.calendar_context import CalendarContextService
+from app.world.encounter_service import RoomEncounterService
 from app.world.map_service import MapService
 from app.world.rest_gate import RestGate
 from app.world.schedule_service import ScheduleService
@@ -667,6 +669,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ws_hub=ws_hub,
             http_client=shared_http_client,
         )
+        tv_discover_service = TvDiscoverService(
+            db=db,
+            resolver=tv_service._get_resolver(),
+            llm_client=llm_client,
+        )
+        tv_service.discover_service = tv_discover_service
 
         timeline_service = TimelineService(db=db, settings=cfg)
         transit_service = CharacterTransitService(
@@ -858,6 +866,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             setattr(turn_orchestrator, "tv_service", tv_service)
         tv_service.turn_orchestrator = turn_orchestrator
 
+        encounter_service = RoomEncounterService(
+            db=db,
+            schedule_service=schedule_service,
+            map_service=map_service,
+            turn_orchestrator=turn_orchestrator,
+        )
+        set_encounter_fn = getattr(turn_orchestrator, "set_encounter_service", None)
+        if callable(set_encounter_fn):
+            set_encounter_fn(encounter_service)
+        else:
+            setattr(turn_orchestrator, "encounter_service", encounter_service)
+
+        transit_service.add_arrival_listener(encounter_service.on_room_arrival)
+
+        async def _on_user_moved(old_room_id: str | None, new_room_id: str) -> None:
+            encounter_service.notify_user_moved(old_room_id, new_room_id)
+            await schedule_service.follow_user_to_room_if_promised(
+                old_room_id,
+                new_room_id,
+                ws_hub=ws_hub,
+                transit_service=transit_service,
+            )
+
+        map_service.add_user_move_listener(_on_user_moved)
+
         bg_kwargs: dict[str, Any] = {
             "db": db,
             "settings": cfg,
@@ -943,8 +976,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             tv_service=tv_service,
         )
         setattr(app.state.container, "world_service", world_service)
+        setattr(app.state.container, "encounter_service", encounter_service)
         app.state.world_service = world_service
         app.state.tv_service = tv_service
+        app.state.encounter_service = encounter_service
 
         ops_interval_s = int(
             os.environ.get(
@@ -982,6 +1017,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             await ops_maintenance.stop()
             await background_life.stop()
+            await encounter_service.shutdown()
             tv_close_fn = getattr(tv_service, "aclose", None)
             if callable(tv_close_fn):
                 await tv_close_fn()

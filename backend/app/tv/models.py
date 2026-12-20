@@ -87,6 +87,9 @@ class TvConfig(BaseModel):
     auto_comment_enabled: bool = False
     auto_comment_cooldown_sec: int = Field(default=60, ge=20, le=300)
     auto_comment_max_speakers: int = Field(default=1, ge=1, le=3)
+    auto_browse_share_enabled: bool = True
+    auto_browse_daily_limit_per_char: int = Field(default=2, ge=1, le=5)
+    auto_browse_probability: float = Field(default=0.35, ge=0.05, le=1.0)
     attach_live_frame_to_chat: bool = False
     local_capture_interval_sec: int = Field(default=8, ge=3, le=60)
     stt_enabled: bool = False
@@ -147,6 +150,9 @@ class TvConfigUpdateRequest(BaseModel):
     auto_comment_enabled: bool | None = None
     auto_comment_cooldown_sec: int | None = Field(default=None, ge=20, le=300)
     auto_comment_max_speakers: int | None = Field(default=None, ge=1, le=3)
+    auto_browse_share_enabled: bool | None = None
+    auto_browse_daily_limit_per_char: int | None = Field(default=None, ge=1, le=5)
+    auto_browse_probability: float | None = Field(default=None, ge=0.05, le=1.0)
     attach_live_frame_to_chat: bool | None = None
     local_capture_interval_sec: int | None = Field(default=None, ge=3, le=60)
     stt_enabled: bool | None = None
@@ -291,3 +297,56 @@ class TvSttResult(BaseModel):
     reason: str | None = None
     provider_id: str | None = None
     model_id: str | None = None
+
+
+class TvDiscoveredVideo(BaseModel):
+    """Sanitized candidate video fetched from Bilibili's login-free discovery feeds."""
+
+    platform: Literal["bilibili"] = "bilibili"
+    bvid: str
+    source_url: str
+    title: str
+    author: str
+    duration_sec: int = Field(default=0, ge=0)
+    cover_url: str | None = None
+    tname: str = ""
+    desc: str = ""
+    rcmd_reason: str = ""
+    view_count: int = Field(default=0, ge=0)
+
+
+class TvShareMetadata(BaseModel):
+    """Frozen v1.2.0 contract 1.2 schema for `timeline_messages.metadata.tv_share`."""
+
+    platform: Literal["bilibili"] = "bilibili"
+    bvid: str
+    source_url: str
+    title: str
+    author: str
+    duration_sec: int = Field(default=0, ge=0)
+    cover_url: str | None = None
+    cover_proxy_url: str | None = None
+    tname: str = ""
+    tv_room_id: str
+    tv_room_name: str = ""
+    world_id: str
+    shared_by_char_id: str
+    shared_at: str
+
+    def to_persisted_dict(self) -> dict[str, Any]:
+        """Serialize for DB `metadata_json` persistence, strictly omitting ephemeral `cover_proxy_url`."""
+        data = self.model_dump()
+        data.pop("cover_proxy_url", None)
+        return data
+
+
+class TvSharePickResult(BaseModel):
+    """Outcome of `TvDiscoverService.pick_and_draft_share(...)`."""
+
+    picked: bool = False
+    video: TvDiscoveredVideo | None = None
+    share_message: str = ""
+    reason: str = ""
+    metadata: dict[str, Any] | None = None
+    trace_id: str | None = None
+    skipped_reason: str | None = None

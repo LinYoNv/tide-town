@@ -113,6 +113,7 @@ import type {
   TimeOfDay,
   TimelineMessage,
   TimelineMessageMetadata,
+  TvShareMetadata,
   TownDigestCharacter,
   TownDigestResponse,
   TownMapPlace,
@@ -853,6 +854,53 @@ export function normalizeMessageReplyTo(raw: unknown): MessageReplyTo | null {
   };
 }
 
+export function normalizeTvShareMetadata(raw: unknown): TvShareMetadata | null {
+  const parsed = safeParseJson<unknown>(raw, null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const bvid = typeof obj.bvid === 'string' ? obj.bvid.trim() : '';
+  const sourceUrl = typeof obj.source_url === 'string' ? obj.source_url.trim() : '';
+  const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+  const tvRoomId = typeof obj.tv_room_id === 'string' ? obj.tv_room_id.trim() : '';
+  if (!sourceUrl && !bvid) {
+    return null;
+  }
+  const platform =
+    typeof obj.platform === 'string' && obj.platform.trim() ? obj.platform.trim() : 'bilibili';
+  const author = typeof obj.author === 'string' ? obj.author.trim() : '';
+  const rawDuration = asOptionalNumber(obj.duration_sec);
+  const durationSec = rawDuration !== undefined && rawDuration >= 0 ? Math.round(rawDuration) : 0;
+
+  const out: TvShareMetadata = {
+    platform,
+    bvid,
+    source_url: sourceUrl,
+    title: title || bvid || '分享视频',
+    author,
+    duration_sec: durationSec,
+    tv_room_id: tvRoomId,
+  };
+
+  const coverUrl = asOptionalNullableString(obj.cover_url);
+  if (coverUrl !== undefined) out.cover_url = coverUrl;
+  const coverProxyUrl = asOptionalNullableString(obj.cover_proxy_url);
+  if (coverProxyUrl !== undefined) out.cover_proxy_url = coverProxyUrl;
+  const tname = asOptionalNullableString(obj.tname);
+  if (tname !== undefined) out.tname = tname;
+  const tvRoomName = asOptionalNullableString(obj.tv_room_name);
+  if (tvRoomName !== undefined) out.tv_room_name = tvRoomName;
+  const worldId = asOptionalNullableString(obj.world_id);
+  if (worldId !== undefined) out.world_id = worldId;
+  const sharedByCharId = asOptionalNullableString(obj.shared_by_char_id);
+  if (sharedByCharId !== undefined) out.shared_by_char_id = sharedByCharId;
+  const sharedAt = asOptionalNullableString(obj.shared_at);
+  if (sharedAt !== undefined) out.shared_at = sharedAt;
+
+  return out;
+}
+
 function normalizeMessageMetadata(raw: unknown): TimelineMessageMetadata | null {
   const parsed = safeParseJson<unknown>(raw, null);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -872,6 +920,9 @@ function normalizeMessageMetadata(raw: unknown): TimelineMessageMetadata | null 
   }
   if ('voice_source' in obj) {
     out.voice_source = asOptionalNullableString(obj.voice_source) ?? null;
+  }
+  if ('tv_share' in obj) {
+    out.tv_share = normalizeTvShareMetadata(obj.tv_share);
   }
   return out;
 }

@@ -28,6 +28,7 @@ import {
   MessageContextMenu,
   type MessageContextMenuCloseReason,
 } from './MessageContextMenu';
+import { TvShareCard } from './TvShareCard';
 import { buildApiUrl } from '../../lib/api';
 import {
   LONG_PRESS_DELAY_MS,
@@ -50,6 +51,7 @@ import type {
   MapCharacterBrief,
   MessageReplyTo,
   TimelineMessage,
+  TvShareMetadata,
 } from '../../lib/types';
 import { useAppStore } from '../../stores/appStore';
 
@@ -163,6 +165,10 @@ export interface ChatMessageBubbleProps {
   onRegenerate: (msg: TimelineMessage) => void;
   onRecall: (msg: TimelineMessage) => void;
   onJumpToMessage: (targetMessageId: number) => void;
+  tvEnabled?: boolean;
+  isInTvRoom?: boolean;
+  watchingTvShareMessageId?: number | null;
+  onWatchTvShare?: (share: TvShareMetadata, messageId: number) => void | Promise<void>;
   curatedBadgesNode?: ReactNode;
 }
 
@@ -182,6 +188,34 @@ const GEN_MODE_OPTIONS = [
 ];
 
 const VOICE_EMOTION_TAG_RE = /(?<![A-Za-z0-9_])\[[A-Za-z][A-Za-z0-9 _-]{0,46}[A-Za-z0-9]\]/g;
+const HAS_MOVE_TAG_RE = /<\/?move(?:\s|\/|>|$)/i;
+const MOVE_TAG_PAIR_RE = /<move(?:\s+[^<>]*?)?\s*>\s*<\/move\s*>/gi;
+const MOVE_TAG_SINGLE_RE = /<move(?:\s+[^<>]*?)?\s*\/?>/gi;
+const MOVE_TAG_CLOSE_RE = /<\/move\s*>/gi;
+const MOVE_TAG_TRUNCATED_EOF_RE = /<move(?:\s+[^<>]*)?$/i;
+
+/**
+ * Defensive display-side cleanup for any residual `<move .../>` or `<move ...></move>` control
+ * tags (e.g. historical messages or truncated stream fragments) without altering normal `<` text
+ * or unrelated XML tags like `<movement>` / `<voice>`.
+ */
+export function stripMoveTagsForDisplay(text: string): string {
+  if (!text || !HAS_MOVE_TAG_RE.test(text)) return text;
+  const stripped = text
+    .replace(MOVE_TAG_PAIR_RE, '')
+    .replace(MOVE_TAG_SINGLE_RE, '')
+    .replace(MOVE_TAG_CLOSE_RE, '')
+    .replace(MOVE_TAG_TRUNCATED_EOF_RE, '');
+  return stripped
+    .replace(/[ \t]+(?=\n|$)/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function hasRenderableTvShare(raw: TvShareMetadata | null | undefined): raw is TvShareMetadata {
+  if (!raw || typeof raw !== 'object') return false;
+  return Boolean(raw.source_url?.trim() || raw.bvid?.trim() || raw.title?.trim());
+}
 
 function formatVoiceTranscriptForDisplay(text: string): string {
   if (!text) return '';
@@ -294,7 +328,8 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     isBookmarked, bookmarkBusy = false, audioPlaySignal = 0, sending, busyMsgId,
     rowRef, onRegisterRow, onOpenLightbox, onAudioAssetReady, onAudioEnded,
     onGenerateImage, onReply, onToggleBookmark, onInspectPrompt, onRegenerate,
-    onRecall, onJumpToMessage, curatedBadgesNode,
+    onRecall, onJumpToMessage, tvEnabled = false, isInTvRoom, watchingTvShareMessageId, onWatchTvShare,
+    curatedBadgesNode,
   } = props;
 
   const thoughtPanelId = useId();
@@ -373,8 +408,18 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     onAudioEnded?.(msg.id);
   }, [msg.id, onAudioEnded]);
 
+  const isUser = msg.sender_type === 'user';
+  const displayContent = isUser
+    ? (msg.content ?? '')
+    : stripMoveTagsForDisplay(msg.content ?? '');
+
+  const handleWatchTvShare = useCallback(
+    (share: TvShareMetadata) => onWatchTvShare?.(share, msg.id),
+    [onWatchTvShare, msg.id],
+  );
+
   const handleCopy = useCallback(async () => {
-    const content = msg.content ?? '';
+    const content = displayContent;
     if (!content) {
       useAppStore.getState().pushToast({ type: 'info', message: '该消息没有可复制的文字' });
       return;
@@ -391,7 +436,7 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     } else {
       useAppStore.getState().pushToast({ type: 'error', message: '复制失败，请手动选中复制' });
     }
-  }, [msg.content]);
+  }, [displayContent]);
 
   const openMenu = useCallback(
     (anchor: ContextMenuPoint, trigger: MessageMenuTrigger, returnFocusEl: HTMLElement | null) => {
@@ -524,8 +569,6 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     }
   }, []);
 
-  const isUser = msg.sender_type === 'user';
-
   const handleBubbleKeyDown = useCallback(
     (evt: ReactKeyboardEvent<HTMLElement>) => {
       if (!canOpenMenu) return;
@@ -597,11 +640,15 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
 
   const isPersistedCharacterMsg = !isUser && !msg._streaming && msg.id > 0;
   const isVoiceOnly = isPersistedCharacterMsg && msg.metadata?.voice_only === true;
+  const tvShare =
+    tvEnabled === true && !isUser && hasRenderableTvShare(msg.metadata?.tv_share)
+      ? msg.metadata!.tv_share!
+      : null;
   const rawVoiceText =
     typeof msg.metadata?.voice_text === 'string' ? msg.metadata.voice_text.trim() : '';
-  const audioSpeakText = rawVoiceText || msg.content;
+  const audioSpeakText = rawVoiceText || displayContent;
   const voiceOnlyTranscript = isVoiceOnly
-    ? msg.content || formatVoiceTranscriptForDisplay(rawVoiceText)
+    ? displayContent || formatVoiceTranscriptForDisplay(rawVoiceText)
     : '';
   const mixedVoiceTranscript =
     isPersistedCharacterMsg && !isVoiceOnly && rawVoiceText
@@ -627,17 +674,19 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
   const hasBubbleBodyContent =
     isUser ||
     Boolean(msg._streaming) ||
-    Boolean(msg.content) ||
+    Boolean(displayContent) ||
     Boolean(replyTo) ||
     inlineAttachments.length > 0;
   const isTranscriptForcedOpen = Boolean(msg.audio_error && !msg.audio_asset_id);
   const isVoiceTranscriptExpanded = showVoiceTranscript || isTranscriptForcedOpen;
   const isMixedTranscriptExpanded = showMixedVoiceTranscript || isTranscriptForcedOpen;
   const hasPrimaryBubble = isVoiceOnly || hasBubbleBodyContent;
+  const hasPrimaryOrTvCard = hasPrimaryBubble || Boolean(tvShare);
 
   const menuPreviewText =
-    msg.content?.trim() ||
+    displayContent.trim() ||
     voiceOnlyTranscript ||
+    (tvShare?.title?.trim() ? `[视频分享] ${tvShare.title.trim()}` : undefined) ||
     (msgAttachments.length > 0 ? '[图片]' : undefined);
 
   const interactiveSurfaceCls = canOpenMenu
@@ -660,9 +709,27 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
       }
     : {};
 
-  const secondaryMediaMenuProps = canOpenMenu
+  const tvCardMenuProps = canOpenMenu
     ? {
         ...(hasPrimaryBubble
+          ? {}
+          : {
+              tabIndex: 0,
+              'aria-haspopup': 'menu' as const,
+              'aria-expanded': Boolean(menuState),
+              'data-menu-open': menuState ? 'true' : 'false',
+            }),
+        style: TOUCH_CALLOUT_NONE_STYLE,
+        onContextMenu: handleBubbleContextMenu,
+        onPointerDown: handleBubblePointerDown,
+        onClickCapture: handleBubbleClickCapture,
+        onKeyDown: handleBubbleKeyDown,
+      }
+    : {};
+
+  const secondaryMediaMenuProps = canOpenMenu
+    ? {
+        ...(hasPrimaryOrTvCard
           ? {}
           : {
               tabIndex: 0,
@@ -800,7 +867,7 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
         )}
         <span className="font-medium text-[#6E6259]">{senderName}</span>
         {msg.created_at && <span className="tabular-nums">{formatTime(msg.created_at)}</span>}
-        {msg._streaming && Boolean(msg.content) && (
+        {msg._streaming && Boolean(displayContent) && (
           <BreathingTypingDots size="xs" ariaLabel="正在输入" />
         )}
         {bookmarked && canOpenMenu && (
@@ -911,8 +978,8 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
           {inlineAttachmentsNode}
 
           {/* Text content */}
-          {msg.content ? (
-            <div className="whitespace-pre-wrap">{msg.content}</div>
+          {displayContent ? (
+            <div className="whitespace-pre-wrap">{displayContent}</div>
           ) : msg._streaming ? (
             <span
               data-testid="chat-msg-breathing-typing"
@@ -930,12 +997,29 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
         </div>
       ) : null}
 
+      {/* Autonomous TV video share card (independent of image attachments) */}
+      {tvShare && (
+        <div
+          {...tvCardMenuProps}
+          className={`max-w-[88%] sm:max-w-[78%] min-w-0 rounded-2xl ${
+            !hasPrimaryBubble ? interactiveSurfaceCls : ''
+          }`}
+        >
+          <TvShareCard
+            share={tvShare}
+            isInTvRoom={Boolean(isInTvRoom)}
+            loading={watchingTvShareMessageId === msg.id}
+            onWatchTogether={handleWatchTvShare}
+          />
+        </div>
+      )}
+
       {/* Generated character images (selfie / scene) & live loading placeholder */}
       {!isUser && (generatedAttachments.length > 0 || activeGeneratingMode) && (
         <div
           {...secondaryMediaMenuProps}
           className={`mt-2 flex flex-wrap items-start gap-2 max-w-[88%] sm:max-w-[78%] rounded-2xl ${
-            !hasPrimaryBubble ? interactiveSurfaceCls : ''
+            !hasPrimaryOrTvCard ? interactiveSurfaceCls : ''
           }`}
         >
           {generatedAttachments.map((att) => {

@@ -234,7 +234,7 @@ async def get_tv_cover(
 ) -> Response:
     raw, media_type, etag = await _get_tv_service(request).load_cover_by_token(media_token)
     headers = {
-        "Cache-Control": "private, max-age=1800",
+        "Cache-Control": "private, no-cache",
         "ETag": etag,
         "X-Content-Type-Options": "nosniff",
     }

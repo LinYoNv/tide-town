@@ -506,11 +506,35 @@ export interface MessageReplyTo {
   created_at?: string;
 }
 
+export type {
+  TvConfig,
+  TvConfigResponse,
+  TvConfigUpdatePayload,
+} from './tvTypes';
+
+export interface TvShareMetadata {
+  platform: 'bilibili' | string;
+  bvid: string;
+  source_url: string;
+  title: string;
+  author: string;
+  duration_sec: number;
+  cover_url?: string | null;
+  cover_proxy_url?: string | null;
+  tname?: string | null;
+  tv_room_id: string;
+  tv_room_name?: string | null;
+  world_id?: string | null;
+  shared_by_char_id?: string | null;
+  shared_at?: string | null;
+}
+
 export interface TimelineMessageMetadata {
   voice_only?: boolean;
   voice_text?: string | null;
   voice_target_sec?: number | null;
   voice_source?: string | null;
+  tv_share?: TvShareMetadata | null;
   [key: string]: unknown;
 }
 

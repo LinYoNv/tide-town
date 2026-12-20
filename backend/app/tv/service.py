@@ -61,6 +61,7 @@ from app.tv.models import (
     make_tv_room_key,
 )
 from app.tv.providers import (
+    BILIBILI_DESKTOP_UA,
     ParsedMediaResult,
     TvSourceResolver,
     detect_source_kind,
@@ -74,6 +75,7 @@ from app.tv.safety import (
     MediaTokenSigner,
     build_pinned_request_target,
     detect_raster_image_mime,
+    host_matches_allowlist,
     resolve_and_validate_url,
     safe_fetch_bytes,
 )
@@ -114,6 +116,13 @@ _LIVE_STATE_BOUNDARY = "注意：电视视频属第三方内容，非你们亲�
 
 _VALID_RANGE_HEADER_RE = re.compile(r"^bytes=\d*-\d*(?:,\s*\d*-\d*)*$", re.IGNORECASE)
 _SAFE_COVER_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_EXTERNAL_COVER_TOKEN_PREFIX = "url:"
+_EXTERNAL_COVER_MAX_URL_LEN = 1024
+BILIBILI_EXTERNAL_COVER_HOST_SUFFIXES: tuple[str, ...] = (
+    "hdslb.com",
+    "biliimg.com",
+)
 _SENSITIVE_PROXY_HEADERS = frozenset(
     {
         "cookie",
@@ -482,6 +491,50 @@ def _host_matches_suffixes(host: str, suffixes: tuple[str, ...]) -> bool:
     return False
 
 
+def _validate_external_bilibili_cover_url(cover_url: str | None) -> str | None:
+    """Strictly validate an HTTPS Bilibili cover URL against the trusted cover host allowlist."""
+    if cover_url is None:
+        return None
+    if not isinstance(cover_url, str):
+        logger.warning("Rejected non-string external TV cover URL (type=%s)", type(cover_url).__name__)
+        return None
+    cleaned = cover_url.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > _EXTERNAL_COVER_MAX_URL_LEN:
+        logger.warning("Rejected oversized external TV cover URL (len=%d)", len(cleaned))
+        return None
+    if _CONTROL_CHAR_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
+        logger.warning("Rejected external TV cover URL with control/whitespace chars")
+        return None
+
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme != "https":
+        logger.warning("Rejected non-HTTPS external TV cover URL (scheme=%r)", scheme)
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        logger.warning("Rejected external TV cover URL containing embedded userinfo")
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        logger.warning("Rejected external TV cover URL with invalid port")
+        return None
+    if port is not None and port != 443:
+        logger.warning("Rejected external TV cover URL with non-443 port (%d)", port)
+        return None
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or not host_matches_allowlist(
+        host,
+        allowed_host_suffixes=BILIBILI_EXTERNAL_COVER_HOST_SUFFIXES,
+    ):
+        logger.warning("Rejected external TV cover URL from untrusted host %r", host)
+        return None
+    return cleaned
+
+
 @dataclass(slots=True)
 class _CoverCacheEntry:
     cover_key: str
@@ -569,6 +622,7 @@ class TvService:
         digest_engine: TvDigestEngine | None = None,
         stt_adapter: SttAdapter | None = None,
         token_signer: MediaTokenSigner | None = None,
+        discover_service: Any = None,
         auto_comment_debounce_s: float = 0.5,
         stream_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -588,6 +642,7 @@ class TvService:
 
         self._endpoint_risk_gate = EndpointRiskGate()
         self._resolver = resolver
+        self._discover_service = discover_service
         self.digest_engine = digest_engine or TvDigestEngine(
             db=db,
             secrets=secrets,
@@ -604,8 +659,26 @@ class TvService:
         self._sessions: dict[tuple[str, str], _TvRoomRuntime] = {}
         self._state_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._cover_registry: dict[str, _CoverCacheEntry] = {}
+        self._cover_fetch_locks: dict[str, asyncio.Lock] = {}
         self._stream_registry: dict[str, _StreamRegistryEntry] = {}
         self._stream_semaphore = asyncio.Semaphore(STREAM_MAX_CONCURRENCY)
+        self._config_generation: int = 0
+        self._last_known_enabled: bool = False
+
+    @property
+    def config_generation(self) -> int:
+        """Monotonic generation incremented on TV enablement, auto-browse, room-binding, or world changes."""
+        return self._config_generation
+
+    @property
+    def last_known_enabled(self) -> bool:
+        """Synchronous cached hint of TV enabled state (refreshed by get_config / is_tv_enabled / update_config)."""
+        return self._last_known_enabled
+
+    async def is_tv_enabled(self) -> bool:
+        """Authoritatively check whether the TV extension is currently enabled in persisted config."""
+        cfg = await self.get_config()
+        return bool(cfg.enabled)
 
     def _get_resolver(self) -> TvSourceResolver:
         if self._resolver is None:
@@ -614,6 +687,24 @@ class TvService:
             except TypeError:
                 self._resolver = TvSourceResolver()
         return self._resolver
+
+    @property
+    def discover_service(self) -> Any:
+        if self._discover_service is None:
+            from app.tv.discover import TvDiscoverService
+
+            self._discover_service = TvDiscoverService(
+                db=self.db,
+                resolver=self._get_resolver(),
+                llm_client=self.llm_client,
+            )
+        elif getattr(self._discover_service, "llm_client", None) is None and self.llm_client is not None:
+            self._discover_service.llm_client = self.llm_client
+        return self._discover_service
+
+    @discover_service.setter
+    def discover_service(self, value: Any) -> None:
+        self._discover_service = value
 
     def _get_state_lock(self, key: tuple[str, str]) -> asyncio.Lock:
         lock = self._state_locks.get(key)
@@ -745,10 +836,14 @@ class TvService:
         raw = await self.db.get_config(TV_CONFIG_KEY, None)
         if isinstance(raw, dict):
             try:
-                return TvConfig.model_validate(raw)
+                cfg = TvConfig.model_validate(raw)
+                self._last_known_enabled = bool(cfg.enabled)
+                return cfg
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Invalid persisted tv_config; falling back to defaults: %s", exc)
-        return TvConfig()
+        cfg = TvConfig()
+        self._last_known_enabled = bool(cfg.enabled)
+        return cfg
 
     async def get_config_response(self) -> TvConfigResponse:
         config = await self.get_config()
@@ -833,6 +928,9 @@ class TvService:
             "auto_comment_enabled",
             "auto_comment_cooldown_sec",
             "auto_comment_max_speakers",
+            "auto_browse_share_enabled",
+            "auto_browse_daily_limit_per_char",
+            "auto_browse_probability",
             "attach_live_frame_to_chat",
             "local_capture_interval_sec",
             "stt_enabled",
@@ -842,10 +940,38 @@ class TvService:
             "mobile_companion",
         ):
             if field_name in updates:
+                if (
+                    field_name
+                    in (
+                        "auto_browse_share_enabled",
+                        "auto_browse_daily_limit_per_char",
+                        "auto_browse_probability",
+                    )
+                    and updates[field_name] is None
+                ):
+                    continue
                 merged[field_name] = updates[field_name]
 
         new_config = TvConfig.model_validate(merged)
         await self.db.set_config(TV_CONFIG_KEY, new_config.model_dump())
+        self._last_known_enabled = bool(new_config.enabled)
+
+        if (
+            new_config.enabled != old_config.enabled
+            or new_config.auto_browse_share_enabled != old_config.auto_browse_share_enabled
+            or new_config.auto_browse_daily_limit_per_char != old_config.auto_browse_daily_limit_per_char
+            or new_config.auto_browse_probability != old_config.auto_browse_probability
+            or new_config.room_id_by_world != old_config.room_id_by_world
+        ):
+            self._config_generation += 1
+            logger.info(
+                "TV config generation bumped to %d (enabled=%s auto_browse=%s active_world=%s room=%r)",
+                self._config_generation,
+                new_config.enabled,
+                new_config.auto_browse_share_enabled,
+                active_world_id,
+                new_config.room_id_by_world.get(active_world_id),
+            )
 
         new_active_room = new_config.room_id_by_world.get(active_world_id)
         if not new_config.enabled:
@@ -944,6 +1070,7 @@ class TvService:
 
     async def on_room_removed(self, world_id: str, room_id: str) -> None:
         """Immediately cancel tasks, clean up state, and broadcast closed status when a TV room is removed/disabled."""
+        self._config_generation += 1
         key = make_tv_room_key(world_id, room_id)
         runtime = self._sessions.pop(key, None)
         self._state_locks.pop(key, None)
@@ -966,6 +1093,7 @@ class TvService:
 
     async def on_world_switched(self, new_world_id: str) -> None:
         """Immediately clean up and broadcast closed status for all TV sessions outside ``new_world_id``."""
+        self._config_generation += 1
         target_wid = str(new_world_id or "").strip()
         stale_keys = [key for key in list(self._sessions.keys()) if key[0] != target_wid]
         for wid, rid in stale_keys:
@@ -979,6 +1107,11 @@ class TvService:
             if runtime is not None:
                 await self._cancel_runtime_tasks(runtime)
         self._stream_registry.clear()
+        self._cover_fetch_locks.clear()
+        if self._discover_service is not None:
+            clear_fn = getattr(self._discover_service, "clear_cache", None)
+            if callable(clear_fn):
+                clear_fn()
         if self._resolver is not None:
             close_resolver = getattr(self._resolver, "aclose", None)
             if callable(close_resolver):
@@ -1021,6 +1154,33 @@ class TvService:
                 status_code=403,
             )
         return self._token_signer.verify(token, expected_kind=expected_kind)
+
+    def sign_external_cover_url(self, cover_url: str | None) -> str | None:
+        """Validate an external HTTPS Bilibili cover URL and sign a short-lived (30m) `/api/tv/cover/{token}` URL."""
+        validated = _validate_external_bilibili_cover_url(cover_url)
+        if validated is None:
+            return None
+        resource_id = f"{_EXTERNAL_COVER_TOKEN_PREFIX}{validated}"
+        token = self._sign_media_token("cover", resource_id, ttl_sec=MEDIA_TOKEN_TTL_SECONDS)
+        return f"/api/tv/cover/{token}"
+
+    def enrich_tv_share_metadata(self, metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Return a shallow-copied metadata dict with dynamic `tv_share.cover_proxy_url` attached (never mutates input)."""
+        if not isinstance(metadata, dict):
+            return metadata
+        raw_tv_share = metadata.get("tv_share")
+        if not isinstance(raw_tv_share, dict):
+            return dict(metadata)
+
+        out = dict(metadata)
+        tv_share = dict(raw_tv_share)
+        proxy_url = self.sign_external_cover_url(tv_share.get("cover_url"))
+        if proxy_url:
+            tv_share["cover_proxy_url"] = proxy_url
+        else:
+            tv_share.pop("cover_proxy_url", None)
+        out["tv_share"] = tv_share
+        return out
 
     # ------------------------------------------------------------------
     # Cover SSRF-Safe Local LRU Cache (<= 20MB, 0700/0600)
@@ -1118,12 +1278,7 @@ class TvService:
             logger.warning("TV cover fetch failed (%s): %s", type(exc).__name__, exc)
             return None, None
 
-    async def load_cover_by_token(self, media_token: str) -> tuple[bytes, str, str]:
-        """Verify signed cover token and return ``(raw_bytes, mime_type, etag)``."""
-        cover_key = self.verify_media_token(media_token, expected_kind="cover")
-        if not _SAFE_COVER_KEY_RE.fullmatch(cover_key):
-            raise AppError(ERR_TV_MEDIA_TOKEN_INVALID, "封面资源标识无效", status_code=403)
-
+    def _read_cached_cover(self, cover_key: str) -> tuple[bytes, str, str] | None:
         entry = self._cover_registry.get(cover_key)
         file_path: Path | None = None
         mime_type: str = "image/jpeg"
@@ -1140,17 +1295,141 @@ class TvService:
                 if candidate.is_file():
                     file_path = candidate
                     mime_type = mime
+                    self._cover_registry[cover_key] = _CoverCacheEntry(
+                        cover_key=cover_key,
+                        path=candidate,
+                        mime_type=mime,
+                        etag=etag,
+                    )
                     break
 
         if file_path is None:
-            raise AppError(ERR_TV_MEDIA_TOKEN_INVALID, "封面缓存已失效或不存在", status_code=404)
+            return None
 
         try:
             os.utime(file_path, None)
         except OSError:
             pass
-        raw = file_path.read_bytes()
-        return raw, mime_type, etag
+        return file_path.read_bytes(), mime_type, etag
+
+    def _get_cover_fetch_lock(self, cover_key: str) -> asyncio.Lock:
+        if len(self._cover_fetch_locks) > 128:
+            idle_keys = [k for k, lk in self._cover_fetch_locks.items() if not lk.locked()]
+            for k in idle_keys[:64]:
+                self._cover_fetch_locks.pop(k, None)
+        lock = self._cover_fetch_locks.get(cover_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._cover_fetch_locks[cover_key] = lock
+        return lock
+
+    async def _load_or_fetch_external_cover(self, external_url: str) -> tuple[bytes, str, str]:
+        """Resolve an on-demand signed Bilibili cover URL through SSRF pinned-IP fetch + 20MB LRU disk cache."""
+        validated = _validate_external_bilibili_cover_url(external_url)
+        if validated is None:
+            raise AppError(
+                ERR_TV_SSRF_BLOCKED,
+                "封面来源域名不在允许范围内",
+                status_code=400,
+            )
+
+        cover_key = hashlib.sha256(f"ext_cover:{validated}".encode("utf-8")).hexdigest()[:32]
+        cached = self._read_cached_cover(cover_key)
+        if cached is not None:
+            return cached
+
+        async with self._get_cover_fetch_lock(cover_key):
+            if not await self.is_tv_enabled():
+                logger.info("Aborted external TV cover fetch after lock wait: TV extension is disabled")
+                raise AppError(ERR_TV_DISABLED, "电视扩展已关闭", status_code=403)
+            cached = self._read_cached_cover(cover_key)
+            if cached is not None:
+                return cached
+
+            fetch_kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(safe_fetch_bytes, "headers"):
+                fetch_kwargs["headers"] = {
+                    "User-Agent": BILIBILI_DESKTOP_UA,
+                    "Referer": "https://www.bilibili.com/",
+                }
+            if _accepts_kwarg(safe_fetch_bytes, "allowed_host_suffixes"):
+                fetch_kwargs["allowed_host_suffixes"] = BILIBILI_EXTERNAL_COVER_HOST_SUFFIXES
+            if _accepts_kwarg(safe_fetch_bytes, "max_bytes"):
+                fetch_kwargs["max_bytes"] = COVER_MAX_FETCH_BYTES
+            if _accepts_kwarg(safe_fetch_bytes, "timeout_s"):
+                fetch_kwargs["timeout_s"] = 10.0
+            if _accepts_kwarg(safe_fetch_bytes, "trust_env"):
+                fetch_kwargs["trust_env"] = False
+            if self._stream_transport is not None and _accepts_kwarg(safe_fetch_bytes, "transport"):
+                fetch_kwargs["transport"] = self._stream_transport
+
+            try:
+                fetched = await safe_fetch_bytes(validated, **fetch_kwargs)
+                raw_bytes = fetched[0] if isinstance(fetched, tuple) else fetched
+            except AppError:
+                raise
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                logger.warning("On-demand TV cover upstream HTTP %d for %s", status, validated[:100])
+                raise AppError(
+                    "ERR_TV_COVER_FETCH_FAILED",
+                    f"封面图片加载失败（上游 HTTP {status}）",
+                    status_code=404 if status == 404 else 502,
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("On-demand TV cover fetch failed (%s): %s", type(exc).__name__, exc)
+                raise AppError(
+                    "ERR_TV_COVER_FETCH_FAILED",
+                    "封面图片加载失败",
+                    status_code=502,
+                ) from exc
+
+            if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+                raise AppError("ERR_TV_COVER_FETCH_FAILED", "封面图片内容为空", status_code=502)
+
+            raw_data = bytes(raw_bytes)
+            mime = _detect_mime_compat(raw_data)
+            if not mime or mime not in _MIME_TO_EXT:
+                logger.warning("Rejected non-raster on-demand TV cover image (len=%d)", len(raw_data))
+                raise AppError(
+                    "ERR_TV_COVER_INVALID",
+                    "封面图片格式无效",
+                    status_code=502,
+                )
+
+            cache_dir = self._ensure_cover_cache_dir()
+            ext = _MIME_TO_EXT[mime]
+            file_path = cache_dir / f"{cover_key}{ext}"
+            atomic_write_bytes(file_path, raw_data, mode=0o600)
+            self._evict_cover_cache_lru()
+
+            etag = f'W/"{cover_key}"'
+            self._cover_registry[cover_key] = _CoverCacheEntry(
+                cover_key=cover_key,
+                path=file_path,
+                mime_type=mime,
+                etag=etag,
+            )
+            return raw_data, mime, etag
+
+    async def load_cover_by_token(self, media_token: str) -> tuple[bytes, str, str]:
+        """Verify TV enablement + signed cover token (cached content-hash or on-demand Bilibili URL) and return bytes."""
+        if not await self.is_tv_enabled():
+            logger.info("Rejected TV cover token request because TV extension is disabled")
+            raise AppError(ERR_TV_DISABLED, "电视扩展已关闭", status_code=403)
+
+        resource_id = self.verify_media_token(media_token, expected_kind="cover")
+        if resource_id.startswith(_EXTERNAL_COVER_TOKEN_PREFIX):
+            external_url = resource_id[len(_EXTERNAL_COVER_TOKEN_PREFIX) :]
+            return await self._load_or_fetch_external_cover(external_url)
+
+        if not _SAFE_COVER_KEY_RE.fullmatch(resource_id):
+            raise AppError(ERR_TV_MEDIA_TOKEN_INVALID, "封面资源标识无效", status_code=403)
+
+        cached = self._read_cached_cover(resource_id)
+        if cached is None:
+            raise AppError(ERR_TV_MEDIA_TOKEN_INVALID, "封面缓存已失效或不存在", status_code=404)
+        return cached
 
     # ------------------------------------------------------------------
     # Controlled Range Stream Proxy (Bilibili / Douyin CDN)
