@@ -76,6 +76,7 @@ DEFAULT_INITIAL_SECONDARY_NOUL_THRESHOLD: float = 0.62
 DEFAULT_INITIAL_SECONDARY_CHOICE_PROB_THRESHOLD: float = 0.20
 DEFAULT_INITIAL_FOLLOWUP_NOUL_THRESHOLD: float = 0.55
 DEFAULT_INITIAL_FOLLOWUP_SKIP_THRESHOLD: float = 0.25
+DEFAULT_ADDRESS_ALL_NOUL_THRESHOLD: float = 0.72
 DEFAULT_INITIAL_MAX_TARGETS: int = 2
 DEFAULT_JUDGE_HEDGE_DELAY_S: float = 0.9
 DEFAULT_FOLLOWUP_SHOULD_THRESHOLD: float = 0.52
@@ -786,6 +787,9 @@ def build_initial_air_decision_request(
     quoted_profile: CharacterProfile | None = None,
     trigger_context: str | None = None,
     allow_silent: bool = False,
+    matched_wake_word: str | None = None,
+    matched_alias_names: Sequence[str] | None = None,
+    allow_address_all: bool | None = None,
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     """Build a single-forward structured decision request `(state, questions)` for Level 4 initial air reading.
 
@@ -793,6 +797,8 @@ def build_initial_air_decision_request(
     - `primary_speaker` (`choice`): `c0`, `c1`, ... -> `"角色名（状态）：简介"` (plus optional `"SILENT"` when allowed)
     - `speak_{i}` (`noul`): per-candidate direct-response probability
     - `allow_followup` (`noul`): whether another roommate is likely to naturally chime in afterwards
+    - `address_all` (`noul`, optional): when `allow_address_all` is enabled (default for normal multi-char chat
+      without system `trigger_context`), whether the user is addressing everyone present together
     """
     ordered_profiles: list[CharacterProfile] = []
     seen_ids: set[str] = set()
@@ -816,6 +822,11 @@ def build_initial_air_decision_request(
     latest_text = clean_user if clean_user.strip() else "(用户发送了图片或空文本)"
     clean_trigger = str(trigger_context or "").strip()
     effective_allow_silent = bool(allow_silent) or (_TV_COMPANION_TRIGGER_MARKER in clean_trigger)
+    effective_allow_address_all = (
+        bool(allow_address_all)
+        if allow_address_all is not None
+        else (not clean_trigger)
+    ) and len(ordered_profiles) >= 2
     reply_signal = _format_reply_signal_for_judge(reply_to, quoted_profile)
 
     sections: list[str] = []
@@ -831,6 +842,25 @@ def build_initial_air_decision_request(
             sections.append("【附带用户备注】\n" + clean_user.strip())
     else:
         sections.append("【最新用户发言】\n" + latest_text)
+
+    clean_wake_word = str(matched_wake_word or "").strip()
+    clean_alias_names = _dedupe_preserve_order(
+        str(name).strip() for name in (matched_alias_names or ()) if str(name).strip()
+    )
+    lexical_hints: list[str] = []
+    if clean_wake_word:
+        lexical_hints.append(
+            f"句中出现词面唤醒词「{clean_wake_word}」，请结合语境判断用户是在对在场全员喊话，"
+            "还是闲聊提及公司同事/外人/往事（切勿仅凭字面误判全员）。"
+        )
+    if clean_alias_names:
+        names_str = "、".join(clean_alias_names)
+        lexical_hints.append(
+            f"句中出现角色名/别名：{names_str}，请结合最近共享黑板分辨用户是在直接呼唤对方回应，"
+            "还是在与当前聊天的角色第三人称聊起对方。"
+        )
+    if lexical_hints:
+        sections.append("【词法参考线索】\n" + "\n".join(lexical_hints))
 
     state = "\n\n".join(sections)
 
@@ -875,6 +905,16 @@ def build_initial_air_decision_request(
         ),
     }
 
+    if effective_allow_address_all:
+        questions["address_all"] = {
+            "type": "noul",
+            "instructions": (
+                "判断用户这句话是否在向房间里在场的所有人/全员一同打招呼、提问或喊话"
+                "（例如「我回来了」「开饭啦」「猜猜我带了什么」「今晚想吃什么」→ 高分；"
+                "若是在跟某一位继续闲聊、或仅在句中顺口提到「公司大家/朋友两个人」等外人 → 低分）。"
+            ),
+        }
+
     _validate_decision_questions(questions)
     return state, questions
 
@@ -888,6 +928,8 @@ def interpret_initial_air_decision(
     secondary_choice_prob_threshold: float = DEFAULT_INITIAL_SECONDARY_CHOICE_PROB_THRESHOLD,
     allow_silent: bool = False,
     silent_prob_threshold: float | None = None,
+    allow_address_all: bool = True,
+    address_all_noul_threshold: float = DEFAULT_ADDRESS_ALL_NOUL_THRESHOLD,
 ) -> tuple[list[str], bool, str]:
     """Deterministically synthesize `(targets, followup, reason)` from Level 4 decision answers.
 
@@ -897,8 +939,11 @@ def interpret_initial_air_decision(
       input), returns `([], False, "decision:silent(...)")` so Level 5 silent is reachable.
     - Otherwise first speaker is `primary_speaker.choice` (falling back to highest `speak_{i}.noul`
       if missing/invalid or if a borderline SILENT did not clear the threshold).
-    - Anti-spam bound & calibration: at most 1 additional candidate is appended when >= 2 candidates
-      are present, requiring BOTH `speak_{i}.noul >= secondary_noul_threshold` AND (when
+    - When `allow_address_all=True`, `len(ordered_ids) >= 2`, and `address_all.noul >= address_all_noul_threshold`,
+      wakes ALL present candidates (`primary_id` first, remaining ordered by `(-speak_noul, index)`)
+      with `followup=False` to avoid redundant relay spam.
+    - Otherwise anti-spam bound & calibration: at most 1 additional candidate is appended when >= 2
+      candidates are present, requiring BOTH `speak_{i}.noul >= secondary_noul_threshold` AND (when
       `primary_speaker.probabilities` contains that candidate) `prob_{i} >= secondary_choice_prob_threshold`.
     - `followup = (allow_followup.noul >= followup_noul_threshold)`.
     """
@@ -1025,7 +1070,30 @@ def interpret_initial_air_decision(
         else None
     )
 
-    targets: list[str] = [primary_id]
+    primary_speak = speak_nouls.get(primary_id)
+    if primary_source == "choice":
+        primary_detail = f"{primary_id}(p={_format_prob(primary_prob)},speak={_format_prob(primary_speak)})"
+    elif primary_source == "choice_prob":
+        primary_detail = f"{primary_id}(from_prob={_format_prob(primary_prob)})"
+    else:
+        primary_detail = f"{primary_id}(from_speak={_format_prob(primary_speak)})"
+
+    address_all_noul = _extract_noul(answers.get("address_all"))
+    if (
+        allow_address_all
+        and address_all_noul is not None
+        and address_all_noul >= address_all_noul_threshold
+        and len(ordered_ids) >= 2
+    ):
+        rest_ids = sorted(
+            (cid for cid in ordered_ids if cid != primary_id),
+            key=lambda cid: (-speak_nouls.get(cid, -1.0), id_to_index[cid]),
+        )
+        targets = [primary_id, *rest_ids]
+        reason = f"decision:address_all={address_all_noul:.2f},primary={primary_detail}"
+        return targets, False, reason
+
+    targets = [primary_id]
     secondary_note = ""
 
     # Anti-spam & calibration rule: include at most 1 extra high-confidence speaker (total targets <= 2),
@@ -1062,17 +1130,12 @@ def interpret_initial_air_decision(
     followup_noul = _extract_noul(answers.get("allow_followup"))
     followup = followup_noul is not None and followup_noul >= followup_noul_threshold
 
-    primary_speak = speak_nouls.get(primary_id)
-    if primary_source == "choice":
-        primary_detail = f"{primary_id}(p={_format_prob(primary_prob)},speak={_format_prob(primary_speak)})"
-    elif primary_source == "choice_prob":
-        primary_detail = f"{primary_id}(from_prob={_format_prob(primary_prob)})"
-    else:
-        primary_detail = f"{primary_id}(from_speak={_format_prob(primary_speak)})"
-
+    address_all_note = (
+        f",address_all={address_all_noul:.2f}" if address_all_noul is not None else ""
+    )
     reason = (
         f"decision:primary={primary_detail}{secondary_note},"
-        f"followup={_format_prob(followup_noul)}"
+        f"followup={_format_prob(followup_noul)}{address_all_note}"
     )
     return targets, followup, reason
 
@@ -2260,6 +2323,7 @@ class AirCoordinator:
         cancel_event: asyncio.Event,
         allow_silent: bool = False,
         silent_prob_threshold: float | None = None,
+        allow_address_all: bool = True,
         allow_fallback: bool = True,
     ) -> _JudgeAttemptResult:
         """Invoke one dedicated decision route and interpret its structured answers."""
@@ -2302,6 +2366,7 @@ class AirCoordinator:
                 valid_char_ids,
                 allow_silent=allow_silent,
                 silent_prob_threshold=silent_prob_threshold,
+                allow_address_all=allow_address_all,
             )
             followup_noul = _extract_noul(answers.get("allow_followup"))
             return _JudgeAttemptResult(
@@ -2384,6 +2449,9 @@ class AirCoordinator:
         trigger_context: str | None = None,
         allow_silent: bool = False,
         hedge_delay_s: float | None = None,
+        judge_purposes: Sequence[str] | None = None,
+        matched_wake_word: str | None = None,
+        alias_hits: Sequence[tuple[int, str, str]] | None = None,
     ) -> AirDecision:
         """Run staggered dual-route decision race across active routes with FIRST_COMPLETED & safe fallback."""
         start_mono = time.monotonic()
@@ -2402,7 +2470,11 @@ class AirCoordinator:
             )
 
         valid_char_ids = [p.id for p in profiles]
-        purposes = await self._select_judge_purposes()
+        purposes = (
+            list(judge_purposes)
+            if judge_purposes is not None
+            else await self._select_judge_purposes()
+        )
 
         if not purposes:
             fallback_id = (
@@ -2428,11 +2500,21 @@ class AirCoordinator:
         clean_trigger = str(trigger_context or "").strip()
         is_tv_companion = _TV_COMPANION_TRIGGER_MARKER in clean_trigger
         effective_allow_silent = bool(allow_silent) or is_tv_companion
+        effective_allow_address_all = (not clean_trigger) and len(profiles) >= 2
         silent_prob_threshold = (
             DEFAULT_SILENT_PROB_THRESHOLD_AMBIENT
             if is_tv_companion
             else DEFAULT_SILENT_PROB_THRESHOLD_NORMAL
         )
+        profile_by_id = {p.id: p for p in profiles}
+        matched_alias_names: list[str] = []
+        for _, cid, term in (alias_hits or ()):
+            prof = profile_by_id.get(cid)
+            if prof is not None and prof.name and term != prof.name:
+                matched_alias_names.append(f"{term}（{prof.name}）")
+            else:
+                matched_alias_names.append(term)
+
         state, questions = build_initial_air_decision_request(
             blackboard,
             profiles,
@@ -2441,6 +2523,9 @@ class AirCoordinator:
             quoted_profile=quoted_profile,
             trigger_context=clean_trigger or None,
             allow_silent=effective_allow_silent,
+            matched_wake_word=matched_wake_word,
+            matched_alias_names=matched_alias_names or None,
+            allow_address_all=effective_allow_address_all,
         )
 
         base_manifest: dict[str, Any] = {
@@ -2454,6 +2539,7 @@ class AirCoordinator:
             "judge_purposes": list(purposes),
             "question_keys": list(questions.keys()),
             "allow_silent": effective_allow_silent,
+            "allow_address_all": effective_allow_address_all,
             "slots": [
                 {
                     "slot_key": "air_decision_state",
@@ -2496,6 +2582,7 @@ class AirCoordinator:
                     cancel_event=cancel_ev,
                     allow_silent=effective_allow_silent,
                     silent_prob_threshold=silent_prob_threshold,
+                    allow_address_all=effective_allow_address_all,
                     allow_fallback=branch_allow_fallback,
                 ),
                 name=f"air-judge-{purpose}",
@@ -2743,25 +2830,43 @@ class AirCoordinator:
             if pending:
                 await _cancel_remaining(pending)
 
-        fallback_id = (
-            quoted_profile.id
-            if quoted_profile is not None
-            else self._pick_fallback_recent(profiles, blackboard)
-        )
         deduped_reasons = _dedupe_preserve_order(failure_reasons)
         safe_reason = ";".join(deduped_reasons) if deduped_reasons else "judge_error"
         log_summary = "; ".join(log_failure_summaries) if log_failure_summaries else "all_judges_failed"
+
+        valid_id_set = set(valid_char_ids)
+        alias_targets = _dedupe_preserve_order(
+            cid for _, cid, _ in (alias_hits or ()) if cid in valid_id_set
+        )
+        if quoted_profile is not None:
+            fallback_level = "fallback_recent"
+            fallback_targets = [quoted_profile.id]
+            fallback_desc = f"fallback_recent={quoted_profile.id}"
+        elif matched_wake_word is not None:
+            fallback_level = "fallback_group_wake"
+            fallback_targets = [p.id for p in profiles]
+            fallback_desc = f"fallback_group_wake({matched_wake_word})"
+        elif alias_targets:
+            fallback_level = "fallback_alias_mention"
+            fallback_targets = alias_targets
+            fallback_desc = f"fallback_alias_mention={alias_targets}"
+        else:
+            fallback_id = self._pick_fallback_recent(profiles, blackboard)
+            fallback_level = "fallback_recent"
+            fallback_targets = [fallback_id]
+            fallback_desc = f"fallback_recent={fallback_id}"
+
         logger.warning(
             "All air decision judges failed/timed out in room_key=%s (%s); "
-            "falling back to fallback_recent=%s",
+            "falling back to %s",
             room_key,
             log_summary,
-            fallback_id,
+            fallback_desc,
         )
         return AirDecision(
-            targets=[fallback_id],
+            targets=fallback_targets,
             followup=False,
-            level="fallback_recent",
+            level=fallback_level,
             reason=safe_reason,
             judge_trace_ids=trace_ids,
             fallback_used=True,
@@ -2877,43 +2982,49 @@ class AirCoordinator:
                 ),
             )
 
-        # Level 2 (0ms): Configurable group wake words -> all present characters by sort_order.
-        wake_words = await self._load_group_wake_words(group_wake_words)
-        group_word = match_group_wake_words(effective_message, wake_words)
-        if group_word is not None:
-            return self._log_decision(
-                room_key=room_key,
-                present_count=present_count,
-                decision=AirDecision(
-                    targets=[p.id for p in profiles],
-                    followup=False,
-                    level="level2_group_wake",
-                    reason=f"group_wake_word:{group_word}",
-                    judge_trace_ids=[],
-                    fallback_used=False,
-                ),
-            )
-
-        # Level 3 (0ms): Data-driven name/alias mentions strictly ordered by earliest char index.
-        alias_hits = match_alias_mentions(effective_message, profiles)
-        if alias_hits:
-            targets = [cid for _, cid, _ in alias_hits]
-            matched_terms = [term for _, _, term in alias_hits]
-            return self._log_decision(
-                room_key=room_key,
-                present_count=present_count,
-                decision=AirDecision(
-                    targets=targets,
-                    followup=False,
-                    level="level3_alias_mention",
-                    reason=f"alias_mention:{','.join(matched_terms)}",
-                    judge_trace_ids=[],
-                    fallback_used=False,
-                ),
-            )
-
-        # Level 3.5 (0ms): Direct quote of an in-room character's message prioritizes that character.
         quoted_profile = _resolve_quoted_profile(reply_to, profiles)
+
+        # Probe active decision routes ONCE and reuse in Level 4 to avoid duplicate DB lookups.
+        judge_purposes = await self._select_judge_purposes()
+
+        if not judge_purposes:
+            # No active decision model configured: preserve 100% of original 0ms rule funnel
+            # (Level 2 group wake -> Level 3 alias mention -> Level 3.5 reply quote -> fallback_recent).
+            wake_words = await self._load_group_wake_words(group_wake_words)
+            group_word = match_group_wake_words(effective_message, wake_words)
+            if group_word is not None:
+                return self._log_decision(
+                    room_key=room_key,
+                    present_count=present_count,
+                    decision=AirDecision(
+                        targets=[p.id for p in profiles],
+                        followup=False,
+                        level="level2_group_wake",
+                        reason=f"group_wake_word:{group_word}",
+                        judge_trace_ids=[],
+                        fallback_used=False,
+                    ),
+                )
+
+            alias_hits_rule = match_alias_mentions(effective_message, profiles)
+            if alias_hits_rule:
+                targets = [cid for _, cid, _ in alias_hits_rule]
+                matched_terms = [term for _, _, term in alias_hits_rule]
+                return self._log_decision(
+                    room_key=room_key,
+                    present_count=present_count,
+                    decision=AirDecision(
+                        targets=targets,
+                        followup=False,
+                        level="level3_alias_mention",
+                        reason=f"alias_mention:{','.join(matched_terms)}",
+                        judge_trace_ids=[],
+                        fallback_used=False,
+                    ),
+                )
+
+        # Level 3.5 (0ms): Direct quote of an in-room character's message prioritizes that character
+        # (ahead of Level 4 when decision routes are configured; after Level 2/3 when unconfigured).
         if quoted_profile is not None:
             logger.info(
                 "AirCoordinator prioritized quoted speaker %s (%s) in room_key=%s",
@@ -2934,7 +3045,17 @@ class AirCoordinator:
                 ),
             )
 
-        # Level 4: Dedicated decision-model concurrent race judge (with safe fallback_recent).
+        # Active decision model configured: collect 0ms lexical hints for Level 4 semantic
+        # disambiguation (and graceful fallback if all decision routes fail/timeout).
+        matched_wake_word: str | None = None
+        alias_hits: list[tuple[int, str, str]] = []
+        if judge_purposes:
+            if not clean_trigger:
+                wake_words = await self._load_group_wake_words(group_wake_words)
+                matched_wake_word = match_group_wake_words(effective_message, wake_words)
+            alias_hits = match_alias_mentions(effective_message, profiles)
+
+        # Level 4: Dedicated decision-model concurrent race judge (with graceful fallback).
         blackboard = await self.build_shared_blackboard(
             room_key,
             [p.id for p in profiles],
@@ -2954,6 +3075,9 @@ class AirCoordinator:
             trigger_context=clean_trigger or None,
             allow_silent=allow_silent,
             hedge_delay_s=hedge_delay_s,
+            judge_purposes=judge_purposes,
+            matched_wake_word=matched_wake_word,
+            alias_hits=alias_hits,
         )
         self._last_initial_followup_noul[room_key] = decision.followup_noul
         return self._log_decision(

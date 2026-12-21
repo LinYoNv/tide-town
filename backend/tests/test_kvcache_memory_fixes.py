@@ -743,6 +743,7 @@ async def test_air_judge_deduplicates_identical_route_and_relaxes_timeout(
                         "speak_0": {"type": "noul", "noul": 0.92, "confidence": 0.92},
                         "speak_1": {"type": "noul", "noul": 0.18, "confidence": 0.82},
                         "allow_followup": {"type": "noul", "noul": 0.15, "confidence": 0.85},
+                        "address_all": {"type": "noul", "noul": 0.10, "confidence": 0.90},
                     },
                     "usage": {"input_tokens": 64, "output_tokens": 0},
                 },

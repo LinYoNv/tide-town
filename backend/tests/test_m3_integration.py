@@ -346,6 +346,48 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
             def _decision_handler(request: httpx.Request) -> httpx.Response:
                 body = json.loads(request.content.decode("utf-8"))
                 air_judge_calls.append(body)
+                state_text = str(body.get("state") or "")
+                latest_section = state_text.split("【最新用户发言】")[-1]
+                # Scheme A: when decision route is active, wake words & bare names enter Level 4
+                # with lexical hints + address_all so semantic intent governs group wake & ordering.
+                if "苏晚晴 和 林小雨" in latest_section:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "answers": {
+                                "primary_speaker": {
+                                    "type": "choice",
+                                    "choice": "c1",
+                                    "probabilities": {"c0": 0.42, "c1": 0.58},
+                                    "confidence": 0.58,
+                                },
+                                "speak_0": {"type": "noul", "noul": 0.88, "confidence": 0.88},
+                                "speak_1": {"type": "noul", "noul": 0.92, "confidence": 0.92},
+                                "allow_followup": {"type": "noul", "noul": 0.35, "confidence": 0.65},
+                                "address_all": {"type": "noul", "noul": 0.85, "confidence": 0.85},
+                            },
+                            "usage": {"input_tokens": 96, "output_tokens": 0},
+                        },
+                    )
+                if "你们俩" in latest_section:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "answers": {
+                                "primary_speaker": {
+                                    "type": "choice",
+                                    "choice": "c0",
+                                    "probabilities": {"c0": 0.52, "c1": 0.48},
+                                    "confidence": 0.52,
+                                },
+                                "speak_0": {"type": "noul", "noul": 0.90, "confidence": 0.90},
+                                "speak_1": {"type": "noul", "noul": 0.88, "confidence": 0.88},
+                                "allow_followup": {"type": "noul", "noul": 0.40, "confidence": 0.60},
+                                "address_all": {"type": "noul", "noul": 0.92, "confidence": 0.92},
+                            },
+                            "usage": {"input_tokens": 96, "output_tokens": 0},
+                        },
+                    )
                 return httpx.Response(
                     200,
                     json={
@@ -359,6 +401,7 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
                             "speak_0": {"type": "noul", "noul": 0.22, "confidence": 0.78},
                             "speak_1": {"type": "noul", "noul": 0.91, "confidence": 0.91},
                             "allow_followup": {"type": "noul", "noul": 0.84, "confidence": 0.84},
+                            "address_all": {"type": "noul", "noul": 0.12, "confidence": 0.88},
                         },
                         "usage": {"input_tokens": 96, "output_tokens": 0},
                     },
@@ -396,7 +439,7 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
             assert len(air_judge_calls) == 0
             assert await _count_air_judge_traces() == 0
 
-            # Scenario 2: 你们俩 -> both reply, 0 air_judge LLM calls
+            # Scenario 2: 你们俩 (with decision route active -> Level 4 semantic address_all wakes both)
             r2 = await client.post(
                 "/api/chat/send",
                 headers=headers,
@@ -412,11 +455,13 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
             ev2 = _parse_sse_events(r2.text)
             air2 = next(e for e in ev2 if e["type"] == "air_decision")
             assert air2["targets"] == ["char_a", "char_b"]
-            assert air2["level"] == "level2_group_wake"
+            assert air2["level"] == "level4_judge"
+            assert "address_all=" in air2["reason"]
             done2 = [e["character_id"] for e in ev2 if e["type"] == "character_done" and not e.get("silent")]
             assert done2 == ["char_a", "char_b"]
-            assert len(air_judge_calls) == 0
-            assert await _count_air_judge_traces() == 0
+            assert len(air_judge_calls) == 1
+            assert "词法参考线索" in air_judge_calls[0]["state"]
+            assert await _count_air_judge_traces() == 1
 
             # Scenario 3: 角色B 和 角色A (B before A) -> strict serial: B first, then A sees B's full reply!
             before_idx = len(main_calls)
@@ -435,11 +480,11 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
             ev3 = _parse_sse_events(r3.text)
             air3 = next(e for e in ev3 if e["type"] == "air_decision")
             assert air3["targets"] == ["char_b", "char_a"]
-            assert air3["level"] == "level3_alias_mention"
+            assert air3["level"] == "level4_judge"
             done3 = [e["character_id"] for e in ev3 if e["type"] == "character_done" and not e.get("silent")]
             assert done3 == ["char_b", "char_a"]
-            assert len(air_judge_calls) == 0
-            assert await _count_air_judge_traces() == 0
+            assert len(air_judge_calls) == 2
+            assert await _count_air_judge_traces() == 2
 
             call_b, call_a = main_calls[before_idx], main_calls[before_idx + 1]
             assert call_b["messages"][0]["content"].startswith("你是苏晚晴")
@@ -473,12 +518,13 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
             assert air_l4["targets"] == ["char_b"]
             assert air_l4["followup"] is True
             assert len(air_l4["judge_trace_ids"]) == 1
-            assert len(air_judge_calls) == 1
-            assert air_judge_calls[0]["model"] == "jev-latest"
-            assert "primary_speaker" in air_judge_calls[0]["questions"]
-            assert "allow_followup" in air_judge_calls[0]["questions"]
+            assert len(air_judge_calls) == 3
+            assert air_judge_calls[-1]["model"] == "jev-latest"
+            assert "primary_speaker" in air_judge_calls[-1]["questions"]
+            assert "allow_followup" in air_judge_calls[-1]["questions"]
+            assert "address_all" in air_judge_calls[-1]["questions"]
             assert unexpected_util_calls == []
-            assert await _count_air_judge_traces() == 1
+            assert await _count_air_judge_traces() == 3
             done_l4 = [e for e in ev_l4 if e["type"] == "character_done" and not e.get("silent")]
             assert [e["character_id"] for e in done_l4] == ["char_b", "char_a"]
             assert done_l4[1].get("is_followup") is True
@@ -500,8 +546,8 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
             air5 = next(e for e in ev5 if e["type"] == "air_decision")
             assert air5["mode"] == "single"
             assert air5["targets"] == ["char_a"]
-            assert len(air_judge_calls) == 1
-            assert await _count_air_judge_traces() == 1
+            assert len(air_judge_calls) == 3
+            assert await _count_air_judge_traces() == 3
 
             await container.turn_orchestrator.flush_post_turn_tasks()
 

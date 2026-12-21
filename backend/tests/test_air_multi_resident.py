@@ -231,6 +231,7 @@ async def _init_env(
     multi_char_reply_mode: str = "serial",
     air_followup_mode: str = "rule",
     air_allow_banter: bool = False,
+    enable_decision_routes: bool = True,
     subdir: str = "data",
 ) -> dict[str, Any]:
     """Spin up real SQLite + real DecisionClient (MockTransport) + real AirCoordinator + real TurnOrchestrator."""
@@ -321,14 +322,15 @@ async def _init_env(
             "UPDATE model_routes SET provider_id = 'prov_util_chat', model_id = 'util-chat-model', updated_at = ? WHERE purpose = 'utility_default'",
             (now_iso,),
         )
-        await conn.execute(
-            "UPDATE model_routes SET provider_id = 'prov_dec_s1', model_id = 'jev-latest', updated_at = ? WHERE purpose = 'air_judge_a'",
-            (now_iso,),
-        )
-        await conn.execute(
-            "UPDATE model_routes SET provider_id = 'prov_dec_gem', model_id = 'gemini-decision-preview', updated_at = ? WHERE purpose = 'air_judge_b'",
-            (now_iso,),
-        )
+        if enable_decision_routes:
+            await conn.execute(
+                "UPDATE model_routes SET provider_id = 'prov_dec_s1', model_id = 'jev-latest', updated_at = ? WHERE purpose = 'air_judge_a'",
+                (now_iso,),
+            )
+            await conn.execute(
+                "UPDATE model_routes SET provider_id = 'prov_dec_gem', model_id = 'gemini-decision-preview', updated_at = ? WHERE purpose = 'air_judge_b'",
+                (now_iso,),
+            )
 
         for spec in char_specs:
             slp = str(spec.get("sleep_state") or "awake")
@@ -484,7 +486,7 @@ async def test_2117_level2_renqila_and_3plus_group_wake_words_all_three_speak(tm
         cid = str(call["character_id"])
         return {"content": replies[cid], "delay_s": 0.02 if cid == CHAR_LINXI else 0.0}
 
-    env = await _init_env(tmp_path, stream_handler=_stream)
+    env = await _init_env(tmp_path, stream_handler=_stream, enable_decision_routes=False)
     try:
         orchestrator: TurnOrchestrator = env["orchestrator"]
         air: AirCoordinator = env["air"]
@@ -590,6 +592,7 @@ async def test_2117_level4_three_resident_decision_protocol_antispam_cap_and_rel
                 "speak_1": {"type": "noul", "noul": 0.72},
                 "speak_2": {"type": "noul", "noul": 0.85},
                 "allow_followup": {"type": "noul", "noul": 0.80},
+                "address_all": {"type": "noul", "noul": 0.22},
             }
         # Followup stage: remaining unspoken peer is 白桃 (single eligible peer -> merged 4-way followup_action)!
         assert set(questions.keys()) == {"followup_action"}
@@ -645,7 +648,14 @@ async def test_2117_level4_three_resident_decision_protocol_antispam_cap_and_rel
             body = jreq["body"]
             q_map = body["questions"]
             state_text = body.get("state") or body.get("input") or ""
-            assert set(q_map.keys()) == {"primary_speaker", "speak_0", "speak_1", "speak_2", "allow_followup"}
+            assert set(q_map.keys()) == {
+                "primary_speaker",
+                "speak_0",
+                "speak_1",
+                "speak_2",
+                "allow_followup",
+                "address_all",
+            }
             for q_key, q_spec in q_map.items():
                 assert _ASCII_KEY_RE.match(q_key)
                 for opt_key in q_spec.get("criteria", {}):
@@ -694,6 +704,7 @@ async def test_2117_level4_three_resident_decision_protocol_antispam_cap_and_rel
             candidate_speak_question_key(1),
             candidate_speak_question_key(2),
             "allow_followup",
+            "address_all",
         }
 
         t_two, fu_two, _ = interpret_initial_air_decision(
@@ -761,6 +772,7 @@ async def test_two_initial_speakers_mention_third_resident_triggers_followup_wit
             "speak_1": {"type": "noul", "noul": 0.74},
             "speak_2": {"type": "noul", "noul": 0.25},
             "allow_followup": {"type": "noul", "noul": 0.20},
+            "address_all": {"type": "noul", "noul": 0.14},
         }
 
     if mention_source == "first_speaker":
@@ -874,7 +886,7 @@ async def test_2122_group_photo_level2_and_single_speaker_mentions_two_peers_in_
             return "收到，我站好啦。"
         return "我也举好花束啦，林汐开始画吧！"
 
-    env = await _init_env(tmp_path, stream_handler=_stream)
+    env = await _init_env(tmp_path, stream_handler=_stream, enable_decision_routes=False)
     try:
         orchestrator: TurnOrchestrator = env["orchestrator"]
         air: AirCoordinator = env["air"]
@@ -979,6 +991,7 @@ async def test_unmentioned_casual_chat_1_hop_antispam_and_least_recently_spoken_
             "speak_1": {"type": "noul", "noul": 0.30},
             "speak_2": {"type": "noul", "noul": 0.28},
             "allow_followup": {"type": "noul", "noul": 0.78},
+            "address_all": {"type": "noul", "noul": 0.16},
         }
 
     def _stream(call: dict[str, Any], _idx: int) -> str:
@@ -1422,6 +1435,7 @@ async def test_asleep_third_resident_never_pulled_into_followup_when_mentioned(t
         residents=residents,
         user_room_id="home_my_bedroom",
         sleep_gate_enabled=True,
+        enable_decision_routes=False,
     )
     try:
         db: Database = env["db"]
@@ -1527,6 +1541,7 @@ async def test_structured_info_logs_air_decision_and_air_followup(
                 "speak_1": {"type": "noul", "noul": 0.75},
                 "speak_2": {"type": "noul", "noul": 0.20},
                 "allow_followup": {"type": "noul", "noul": 0.20},
+                "address_all": {"type": "noul", "noul": 0.12},
             }
         return {
             "primary_speaker": {
@@ -1538,6 +1553,7 @@ async def test_structured_info_logs_air_decision_and_air_followup(
             "speak_1": {"type": "noul", "noul": 0.25},
             "speak_2": {"type": "noul", "noul": 0.20},
             "allow_followup": {"type": "noul", "noul": 0.79},
+            "address_all": {"type": "noul", "noul": 0.10},
         }
 
     def _stream(call: dict[str, Any], _idx: int) -> str:

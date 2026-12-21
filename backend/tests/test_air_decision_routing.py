@@ -489,10 +489,56 @@ def test_build_and_interpret_followup_decision_rules_and_invariants() -> None:
 
 @pytest.mark.asyncio
 async def test_levels_1_to_3_bypass_decision_model_with_zero_calls(tmp_path: Path) -> None:
+    """Verify Scheme A 5-level funnel split:
+    - With active decision model: ONLY Level 1 (`@mention`) and Level 3.5 (`reply_to`) bypass at 0ms
+      with 0 decision calls; Level 2 wake words & Level 3 bare names route to Level 4 with lexical hints.
+    - Without active decision model: Level 1, Level 2 (`level2_group_wake`), Level 3 (`level3_alias_mention`),
+      and Level 3.5 (`level3_reply_quote`) all run 0ms rules with 0 calls.
+    """
     settings, db, timeline, _ = await _create_sqlite_env(tmp_path)
     try:
         canary_llm = _ForbidChatLLMStub()
-        decision_stub = _StubDecisionClient()
+        room_key = "in_person:home_living"
+        reply_to_c = {
+            "id": 77,
+            "sender_type": "character",
+            "sender_id": CHAR_C,
+            "sender_name": "阿橙",
+            "excerpt": "我刚才把窗关好了。",
+            "recalled": False,
+        }
+
+        # Part A: Active decision routes configured
+        async def _semantic_handler(**kwargs: Any) -> _StubDecisionResult:
+            state = kwargs["state"]
+            assert "address_all" in kwargs["questions"]
+            if "大家都在客厅吗" in state:
+                assert "【词法参考线索】" in state and "大家" in state
+                return _StubDecisionResult(
+                    answers={
+                        "primary_speaker": _StubDecisionAnswer(type="choice", choice="c0", probabilities={"c0": 0.4, "c1": 0.35, "c2": 0.25}),
+                        "speak_0": _StubDecisionAnswer(type="noul", noul=0.85),
+                        "speak_1": _StubDecisionAnswer(type="noul", noul=0.80),
+                        "speak_2": _StubDecisionAnswer(type="noul", noul=0.75),
+                        "allow_followup": _StubDecisionAnswer(type="noul", noul=0.20),
+                        "address_all": _StubDecisionAnswer(type="noul", noul=0.90),
+                    },
+                    trace_id="trace-sem-wake",
+                )
+            assert "【词法参考线索】" in state and "橙子（阿橙）" in state and "青青（阿青）" in state
+            return _StubDecisionResult(
+                answers={
+                    "primary_speaker": _StubDecisionAnswer(type="choice", choice="c2", probabilities={"c0": 0.28, "c1": 0.08, "c2": 0.64}),
+                    "speak_0": _StubDecisionAnswer(type="noul", noul=0.72),
+                    "speak_1": _StubDecisionAnswer(type="noul", noul=0.15),
+                    "speak_2": _StubDecisionAnswer(type="noul", noul=0.88),
+                    "allow_followup": _StubDecisionAnswer(type="noul", noul=0.25),
+                    "address_all": _StubDecisionAnswer(type="noul", noul=0.12),
+                },
+                trace_id="trace-sem-alias",
+            )
+
+        decision_stub = _StubDecisionClient(handler=_semantic_handler)
         coord = AirCoordinator(
             db=db,
             settings=settings,
@@ -500,24 +546,52 @@ async def test_levels_1_to_3_bypass_decision_model_with_zero_calls(tmp_path: Pat
             timeline_service=timeline,
             decision_client=decision_stub,
         )
-        room_key = "in_person:home_living"
 
-        # Level 1: @mention
+        # Level 1: @mention -> 0ms hard-pass, 0 decision calls
         d1 = await coord.decide_speakers(room_key, "@阿白 帮我拿一下杯子", THREE_CHARS)
         assert d1.level == "level1_at_mention"
         assert d1.targets == [CHAR_B]
 
-        # Level 2: Group wake word
-        d2 = await coord.decide_speakers(room_key, "大家都在客厅吗？", THREE_CHARS)
-        assert d2.level == "level2_group_wake"
-        assert d2.targets == THREE_CHARS
-
-        # Level 3: Alias mention
-        d3 = await coord.decide_speakers(room_key, "橙子和青青帮我看一下这张图", THREE_CHARS)
-        assert d3.level == "level3_alias_mention"
-        assert d3.targets == [CHAR_C, CHAR_A]
-
+        # Level 3.5: direct reply_to quote -> 0ms hard-pass, 0 decision calls
+        d_quote = await coord.decide_speakers(room_key, "谢谢啦，大家也都坐吧", THREE_CHARS, reply_to=reply_to_c)
+        assert d_quote.level == "level3_reply_quote"
+        assert d_quote.targets == [CHAR_C]
         assert len(decision_stub.decide_calls) == 0
+
+        # Level 2 wake word -> routed to Level 4 with lexical hint + address_all=0.90 -> all 3 wake!
+        d2_sem = await coord.decide_speakers(room_key, "大家都在客厅吗？", THREE_CHARS)
+        assert d2_sem.level == "level4_judge"
+        assert d2_sem.targets == THREE_CHARS
+        assert d2_sem.followup is False
+
+        # Level 3 bare names -> routed to Level 4 with lexical hints -> selects [CHAR_C, CHAR_A]
+        d3_sem = await coord.decide_speakers(room_key, "橙子和青青帮我看一下这张图", THREE_CHARS)
+        assert d3_sem.level == "level4_judge"
+        assert d3_sem.targets == [CHAR_C, CHAR_A]
+        assert len(decision_stub.decide_calls) == 2
+
+        # Part B: Unconfigured decision routes -> 100% original 0ms Level 1/2/3/3.5 rule funnel
+        unconfigured_stub = _StubDecisionClient(routes={"air_judge_a": None, "air_judge_b": None})
+        coord_rules = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=unconfigured_stub,
+        )
+        r1 = await coord_rules.decide_speakers(room_key, "@阿白 帮我拿一下杯子", THREE_CHARS)
+        assert r1.level == "level1_at_mention" and r1.targets == [CHAR_B]
+
+        r2 = await coord_rules.decide_speakers(room_key, "大家都在客厅吗？", THREE_CHARS)
+        assert r2.level == "level2_group_wake" and r2.targets == THREE_CHARS
+
+        r3 = await coord_rules.decide_speakers(room_key, "橙子和青青帮我看一下这张图", THREE_CHARS)
+        assert r3.level == "level3_alias_mention" and r3.targets == [CHAR_C, CHAR_A]
+
+        r35 = await coord_rules.decide_speakers(room_key, "窗户关严了吗？", THREE_CHARS, reply_to=reply_to_c)
+        assert r35.level == "level3_reply_quote" and r35.targets == [CHAR_C]
+
+        assert len(unconfigured_stub.decide_calls) == 0
         assert len(canary_llm.complete_calls) == 0
     finally:
         await db.close()
@@ -552,6 +626,7 @@ async def test_level4_single_and_dual_cap_with_systemone_and_gemini_stubs(tmp_pa
                 "speak_1",
                 "speak_2",
                 "allow_followup",
+                "address_all",
             }
             return _StubDecisionResult(
                 answers={
@@ -1416,6 +1491,7 @@ async def test_real_decision_client_wire_integration_systemone_and_gemini(
                             "speak_1": {"type": "noul", "noul": 0.69},
                             "speak_2": {"type": "noul", "noul": 0.21},
                             "allow_followup": {"type": "noul", "noul": 0.64},
+                            "address_all": {"type": "noul", "noul": 0.15},
                         },
                         "usage": {"input_tokens": 110, "output_tokens": 0},
                     },
@@ -1444,6 +1520,7 @@ async def test_real_decision_client_wire_integration_systemone_and_gemini(
                             "speak_1": {"noul": 0.8},
                             "speak_2": {"noul": 0.2},
                             "allow_followup": {"noul": 0.3},
+                            "address_all": {"noul": 0.1},
                         },
                         "usage": {"initialInputTokens": 90, "totalInputTokens": 100},
                     },
@@ -1745,6 +1822,7 @@ async def test_2b_air_coordinator_generic_provider_auto_routing_and_ordinary_cha
                             "speak_1": {"noul": 0.88},
                             "speak_2": {"noul": 0.19},
                             "allow_followup": {"noul": 0.72},
+                            "address_all": {"noul": 0.18},
                         },
                         "usage": {
                             "total_input_tokens": 146,
@@ -1785,6 +1863,7 @@ async def test_2b_air_coordinator_generic_provider_auto_routing_and_ordinary_cha
                             "speak_1": {"type": "noul", "noul": 0.20},
                             "speak_2": {"type": "noul", "noul": 0.15},
                             "allow_followup": {"type": "noul", "noul": 0.30},
+                            "address_all": {"type": "noul", "noul": 0.10},
                         },
                         "usage": {"input_tokens": 80, "output_tokens": 0},
                     },

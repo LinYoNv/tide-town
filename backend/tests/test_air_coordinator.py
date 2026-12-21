@@ -549,35 +549,47 @@ async def test_m3_01_zero_ms_rules_ordering_and_edge_cases(tmp_path: Path) -> No
         dec1_prec = await coord.decide_speakers("room:home_living", "@角色B 你觉得角色A和大家怎么看", present)
         assert dec1_prec.targets == ["char_b"]
         assert dec1_prec.level == "level1_at_mention"
+        # Zero judge calls even with active decision routes on Level 1!
+        assert len(stub.calls) == 0
+
+        # Level 2 & Level 3 0ms rules apply when no decision routes are configured (Scheme A fallback).
+        stub_rules = RecordingStubDecisionClient(routes={"air_judge_a": None, "air_judge_b": None})
+        coord_rules = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=stub_rules,
+        )
 
         # Level 2: 你们俩都在干嘛 -> both by sort_order [char_a, char_b], 0 judge calls
-        dec2 = await coord.decide_speakers("room:home_living", "你们俩都在干嘛", present)
+        dec2 = await coord_rules.decide_speakers("room:home_living", "你们俩都在干嘛", present)
         assert dec2.targets == ["char_a", "char_b"]
         assert dec2.level == "level2_group_wake"
 
         # Level 2: configurable custom group wake words via system_config
         await db.set_config("air_group_wake_words", ["全员集合", "everyone"])
-        dec2_cfg = await coord.decide_speakers("room:home_living", "全员集合开饭啦", present)
+        dec2_cfg = await coord_rules.decide_speakers("room:home_living", "全员集合开饭啦", present)
         assert dec2_cfg.targets == ["char_a", "char_b"]
         assert dec2_cfg.level == "level2_group_wake"
-        dec2_en = await coord.decide_speakers("room:home_living", "Hey everyone!", present)
+        dec2_en = await coord_rules.decide_speakers("room:home_living", "Hey everyone!", present)
         assert dec2_en.targets == ["char_a", "char_b"]
         assert dec2_en.level == "level2_group_wake"
         # Reset config to default
         await db.set_config("air_group_wake_words", [])
 
         # Level 3: 角色B 和 角色A 过来一下 -> strictly B first, A second!
-        dec3 = await coord.decide_speakers("room:home_living", "角色B 和 角色A 过来一下", present)
+        dec3 = await coord_rules.decide_speakers("room:home_living", "角色B 和 角色A 过来一下", present)
         assert dec3.targets == ["char_b", "char_a"]
         assert dec3.level == "level3_alias_mention"
 
         # Level 3: pure data-driven aliases in reverse order
-        dec3_alias = await coord.decide_speakers("room:home_living", "晴晴，帮我叫晚晚下楼", present)
+        dec3_alias = await coord_rules.decide_speakers("room:home_living", "晴晴，帮我叫晚晚下楼", present)
         assert dec3_alias.targets == ["char_b", "char_a"]
         assert dec3_alias.level == "level3_alias_mention"
 
         # Level 3: ASCII word boundary safety ("Al" must NOT match inside "Also", MUST match "Hey Al!")
-        dec3_ascii = await coord.decide_speakers("room:home_living", "Hey Al, good morning!", present)
+        dec3_ascii = await coord_rules.decide_speakers("room:home_living", "Hey Al, good morning!", present)
         assert dec3_ascii.targets == ["char_a"]
         assert dec3_ascii.level == "level3_alias_mention"
 
@@ -593,12 +605,13 @@ async def test_m3_01_zero_ms_rules_ordering_and_edge_cases(tmp_path: Path) -> No
             CharacterProfile(id="char_short", name="小晚", sort_order=0),
             CharacterProfile(id="char_long", name="小晚晴", sort_order=1),
         ]
-        dec_overlap = await coord.decide_speakers("room:home_living", "小晚晴帮我拿一下杯子", overlap_profiles)
+        dec_overlap = await coord_rules.decide_speakers("room:home_living", "小晚晴帮我拿一下杯子", overlap_profiles)
         assert dec_overlap.targets == ["char_long"]
         assert dec_overlap.level == "level3_alias_mention"
 
         # Zero judge calls across all 0ms rule matches!
         assert len(stub.calls) == 0
+        assert len(stub_rules.calls) == 0
         assert len(canary_llm.complete_calls) == 0
     finally:
         await db.close()
@@ -612,7 +625,7 @@ async def test_m3_01_sequential_execution_second_speaker_sees_first_reply(tmp_pa
     """
     settings, db, _, _, canary_llm, timeline, composer = await _setup_env(tmp_path)
     try:
-        stub = RecordingStubDecisionClient()
+        stub = RecordingStubDecisionClient(routes={"air_judge_a": None, "air_judge_b": None})
         coord = AirCoordinator(
             db=db,
             settings=settings,
@@ -950,12 +963,19 @@ async def test_m3_02_dual_judge_race_fast_wins_and_cancels_slow(tmp_path: Path) 
 
         # Verify structured decision payload constraints (ASCII keys, state contents, bio <= 120 chars)
         for call in stub.calls:
-            assert set(call["questions"].keys()) == {"primary_speaker", "speak_0", "speak_1", "allow_followup"}
+            assert set(call["questions"].keys()) == {
+                "primary_speaker",
+                "speak_0",
+                "speak_1",
+                "allow_followup",
+                "address_all",
+            }
             assert call["questions"]["primary_speaker"]["type"] == "choice"
             assert list(call["questions"]["primary_speaker"]["criteria"].keys()) == ["c0", "c1"]
             assert call["questions"]["speak_0"]["type"] == "noul"
             assert call["questions"]["speak_1"]["type"] == "noul"
             assert call["questions"]["allow_followup"]["type"] == "noul"
+            assert call["questions"]["address_all"]["type"] == "noul"
             state_text = call["state"]
             assert "[c0] 角色A" in state_text and "[c1] 角色B" in state_text
             assert "这咖啡怎么这么苦呀" in state_text
@@ -1155,7 +1175,13 @@ async def test_m3_02_real_llm_client_wire_inspector_and_single_route_degradation
                 assert request.headers.get("authorization") == "Bearer sk-ja"
                 assert body["model"] == "jev-latest"
                 assert "state" in body and "questions" in body
-                assert set(body["questions"].keys()) == {"primary_speaker", "speak_0", "speak_1", "allow_followup"}
+                assert set(body["questions"].keys()) == {
+                    "primary_speaker",
+                    "speak_0",
+                    "speak_1",
+                    "allow_followup",
+                    "address_all",
+                }
                 if phase["mode"] == "dual_race":
                     await asyncio.sleep(2.0)
                 return httpx.Response(
@@ -1171,6 +1197,7 @@ async def test_m3_02_real_llm_client_wire_inspector_and_single_route_degradation
                             "speak_0": {"type": "noul", "noul": 0.90},
                             "speak_1": {"type": "noul", "noul": 0.20},
                             "allow_followup": {"type": "noul", "noul": 0.25},
+                            "address_all": {"type": "noul", "noul": 0.10},
                         },
                         "usage": {"input_tokens": 96, "output_tokens": 0},
                     },
@@ -1181,7 +1208,13 @@ async def test_m3_02_real_llm_client_wire_inspector_and_single_route_degradation
                 assert request.headers.get("x-goog-api-key") == "sk-jb"
                 assert body["model"] == "gemini-decision-preview"
                 assert "input" in body and "questions" in body
-                assert set(body["questions"].keys()) == {"primary_speaker", "speak_0", "speak_1", "allow_followup"}
+                assert set(body["questions"].keys()) == {
+                    "primary_speaker",
+                    "speak_0",
+                    "speak_1",
+                    "allow_followup",
+                    "address_all",
+                }
                 return httpx.Response(
                     200,
                     json={
@@ -1194,6 +1227,7 @@ async def test_m3_02_real_llm_client_wire_inspector_and_single_route_degradation
                             "speak_0": {"type": "noul", "noul": 0.24},
                             "speak_1": {"type": "noul", "noul": 0.89},
                             "allow_followup": {"type": "noul", "noul": 0.30},
+                            "address_all": {"type": "noul", "noul": 0.12},
                         },
                         "usage": {"initialInputTokens": 88, "totalInputTokens": 92},
                     },

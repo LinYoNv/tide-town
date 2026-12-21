@@ -25,6 +25,7 @@ import pytest
 import app.chat.air_coordinator as air_mod
 import app.llm.decision_client as dec_mod
 from app.chat.air_coordinator import (
+    DEFAULT_ADDRESS_ALL_NOUL_THRESHOLD,
     DEFAULT_INITIAL_FOLLOWUP_SKIP_THRESHOLD,
     DEFAULT_INITIAL_SECONDARY_CHOICE_PROB_THRESHOLD,
     DEFAULT_JUDGE_HEDGE_DELAY_S,
@@ -1163,6 +1164,7 @@ async def test_p2_2_dual_route_and_followup_failover_disable_client_fallback_sin
                         "speak_0": {"type": "noul", "noul": 0.2 if tag == "Y" else 0.9},
                         "speak_1": {"type": "noul", "noul": 0.9 if tag == "Y" else 0.2},
                         "allow_followup": {"type": "noul", "noul": 0.6},
+                        "address_all": {"type": "noul", "noul": 0.12},
                     },
                     "usage": {"input_tokens": 50, "output_tokens": 0},
                 },
@@ -1326,4 +1328,445 @@ async def test_p2_2_dual_route_and_followup_failover_disable_client_fallback_sin
         assert hits == {"X": 1, "Y": 1}
     finally:
         await http_client.aclose()
+        await db.close()
+
+
+# ===========================================================================
+# 10. Scheme A: Level 2/3 Semantic Disambiguation + `address_all` Full-Room Wake
+# ===========================================================================
+
+
+CHAR_D = "char_delta"
+FOUR_CHARS = [CHAR_A, CHAR_B, CHAR_C, CHAR_D]
+
+
+def test_scheme_a_builder_and_interpreter_address_all_and_lexical_hints() -> None:
+    assert DEFAULT_ADDRESS_ALL_NOUL_THRESHOLD == 0.72
+
+    profiles = [
+        CharacterProfile(id=CHAR_A, name="阿青", aliases=["青青"], short_bio="沉稳咖啡师", sort_order=0, presence_status="在场"),
+        CharacterProfile(id=CHAR_B, name="阿白", aliases=["白白"], short_bio="活泼室友", sort_order=1, presence_status="在场"),
+        CharacterProfile(id=CHAR_C, name="阿橙", aliases=["橙子"], short_bio="理性观察者", sort_order=2, presence_status="旁听"),
+        CharacterProfile(id=CHAR_D, name="阿蓝", aliases=["蓝蓝"], short_bio="温柔厨师", sort_order=3, presence_status="旁听"),
+    ]
+    board = SharedBlackboard(
+        room_key="in_person:home_living",
+        visible_char_ids=FOUR_CHARS,
+        formatted_text="[18:00:00] 阿青(在场): 刚泡好茶。",
+    )
+
+    # Normal multi-char chat enables `address_all` and injects lexical hints when provided
+    state_hints, q_hints = build_initial_air_decision_request(
+        board,
+        profiles,
+        "今天公司大家都加班，我觉得白白昨天泡的茶真好喝",
+        matched_wake_word="大家",
+        matched_alias_names=["白白（阿白）"],
+    )
+    assert "address_all" in q_hints
+    assert q_hints["address_all"]["type"] == "noul"
+    assert ASCII_KEY_RE.match("address_all")
+    assert "【词法参考线索】" in state_hints
+    assert "句中出现词面唤醒词「大家」" in state_hints
+    assert "句中出现角色名/别名：白白（阿白）" in state_hints
+
+    # System `trigger_context` (e.g. [电视伴看]) defaults `allow_address_all` to False
+    state_tv, q_tv = build_initial_air_decision_request(
+        board,
+        profiles,
+        "",
+        trigger_context="[电视伴看] 烟花在夜空中绽放。",
+    )
+    assert "address_all" not in q_tv
+    assert "【词法参考线索】" not in state_tv
+
+    # Explicit `allow_address_all=False` omits `address_all`; single profile omits `address_all`
+    _, q_disabled = build_initial_air_decision_request(board, profiles, "我回来了！", allow_address_all=False)
+    assert "address_all" not in q_disabled
+    _, q_solo = build_initial_air_decision_request(board, [profiles[0]], "我回来了！")
+    assert "address_all" not in q_solo
+
+    # Interpreter: address_all >= 0.72 wakes ALL 4 chars (primary first, rest sorted by (-speak_noul, index))
+    targets_all, fu_all, reason_all = interpret_initial_air_decision(
+        {
+            "primary_speaker": {"type": "choice", "choice": "c1", "probabilities": {"c0": 0.25, "c1": 0.45, "c2": 0.15, "c3": 0.15}},
+            "speak_0": {"type": "noul", "noul": 0.60},
+            "speak_1": {"type": "noul", "noul": 0.91},
+            "speak_2": {"type": "noul", "noul": 0.78},
+            "speak_3": {"type": "noul", "noul": 0.78},  # tie with c2 -> c2 comes first by index
+            "allow_followup": {"type": "noul", "noul": 0.85},
+            "address_all": {"type": "noul", "noul": 0.88},
+        },
+        FOUR_CHARS,
+    )
+    assert targets_all == [CHAR_B, CHAR_C, CHAR_D, CHAR_A]
+    assert fu_all is False
+    assert "address_all=0.88" in reason_all
+    assert f"primary={CHAR_B}" in reason_all
+
+    # Exact threshold boundary: 0.72 triggers all 4; 0.71 stays capped <= 2 and honors allow_followup
+    targets_eq, fu_eq, _ = interpret_initial_air_decision(
+        {
+            "primary_speaker": {"type": "choice", "choice": "c0", "probabilities": {"c0": 0.60, "c1": 0.20, "c2": 0.10, "c3": 0.10}},
+            "speak_0": {"type": "noul", "noul": 0.85},
+            "speak_1": {"type": "noul", "noul": 0.70},
+            "speak_2": {"type": "noul", "noul": 0.65},
+            "speak_3": {"type": "noul", "noul": 0.60},
+            "allow_followup": {"type": "noul", "noul": 0.70},
+            "address_all": {"type": "noul", "noul": 0.72},
+        },
+        FOUR_CHARS,
+    )
+    assert len(targets_eq) == 4 and targets_eq[0] == CHAR_A and fu_eq is False
+
+    targets_below, fu_below, reason_below = interpret_initial_air_decision(
+        {
+            "primary_speaker": {"type": "choice", "choice": "c0", "probabilities": {"c0": 0.60, "c1": 0.20, "c2": 0.10, "c3": 0.10}},
+            "speak_0": {"type": "noul", "noul": 0.85},
+            "speak_1": {"type": "noul", "noul": 0.70},
+            "speak_2": {"type": "noul", "noul": 0.65},
+            "speak_3": {"type": "noul", "noul": 0.60},
+            "allow_followup": {"type": "noul", "noul": 0.70},
+            "address_all": {"type": "noul", "noul": 0.71},
+        },
+        FOUR_CHARS,
+    )
+    assert targets_below == [CHAR_A, CHAR_B]
+    assert fu_below is True
+    assert "address_all=0.71" in reason_below
+
+    # Guard: allow_address_all=False ignores even address_all=0.99
+    targets_guard, _, _ = interpret_initial_air_decision(
+        {
+            "primary_speaker": {"type": "choice", "choice": "c0", "probabilities": {"c0": 0.70, "c1": 0.15, "c2": 0.10, "c3": 0.05}},
+            "speak_0": {"type": "noul", "noul": 0.85},
+            "speak_1": {"type": "noul", "noul": 0.40},
+            "speak_2": {"type": "noul", "noul": 0.30},
+            "speak_3": {"type": "noul", "noul": 0.20},
+            "allow_followup": {"type": "noul", "noul": 0.20},
+            "address_all": {"type": "noul", "noul": 0.99},
+        },
+        FOUR_CHARS,
+        allow_address_all=False,
+    )
+    assert targets_guard == [CHAR_A]
+
+    # Guard: accepted SILENT takes precedence over high address_all
+    targets_sil, fu_sil, reason_sil = interpret_initial_air_decision(
+        {
+            "primary_speaker": {
+                "type": "choice",
+                "choice": INITIAL_SILENT_OPTION_KEY,
+                "probabilities": {"c0": 0.10, "c1": 0.10, "c2": 0.05, "c3": 0.05, INITIAL_SILENT_OPTION_KEY: 0.70},
+            },
+            "speak_0": {"type": "noul", "noul": 0.15},
+            "speak_1": {"type": "noul", "noul": 0.12},
+            "address_all": {"type": "noul", "noul": 0.95},
+        },
+        FOUR_CHARS,
+        allow_silent=True,
+    )
+    assert targets_sil == [] and fu_sil is False and "silent" in reason_sil
+
+
+@pytest.mark.asyncio
+async def test_scheme_a_end_to_end_semantic_disambiguation_address_all_and_graceful_fallback(
+    tmp_path: Path,
+) -> None:
+    """Comprehensive integration verification for Scheme A across a 4-character room:
+    1. Active decision model + no wake word ("我回来了！" / "开饭啦！") + address_all=0.88 -> all 4 chars wake;
+    2. Active decision model + false-positive wake word ("今天公司大家都加班" / "我和朋友两个人吃火锅") -> Level 4 with hint, single speaker;
+    3. Active decision model + 3rd-person bare name/alias ("我觉得阿白昨天泡的茶真好喝" / "白白") -> Level 4 with hint, stays on A;
+    4. Active decision model + explicit `@mention` & `reply_to` quote -> 0ms hard-pass, 0 decision calls;
+    5. Active decision model + `[电视伴看]` trigger_context -> omits `address_all`, never amplifies to all 4;
+    6. Unconfigured decision model -> 100% original 0ms Level 2/3/3.5 rule behavior;
+    7. Active decision model all routes timeout/fail -> graceful fallback_group_wake / fallback_alias_mention / fallback_recent.
+    """
+    settings, db, timeline, _ = await _init_env(tmp_path)
+    try:
+        now_iso = utc_now_iso()
+        async with db.write_transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO characters
+                  (id, name, aliases_json, short_bio, persona_text, sort_order, enabled, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (CHAR_D, "阿蓝", '["蓝蓝"]', "擅长下厨的温柔室友", "你是阿蓝。", 3, now_iso, now_iso),
+            )
+
+        room_key = "in_person:home_living"
+        await timeline.append_message(
+            channel="in_person",
+            room_key=room_key,
+            room_id="home_living",
+            sender_type="character",
+            sender_id=CHAR_A,
+            visible_char_ids=FOUR_CHARS,
+            content="我刚整理完客厅书架，聊点什么？",
+        )
+
+        single_route = {
+            "air_judge_a": {
+                "provider_id": "prov_default",
+                "provider_key_id": None,
+                "model_id": "gemini-decision-2",
+                "protocol": "decision_gemini",
+                "enabled": 1,
+            },
+            "air_judge_b": None,
+        }
+        next_answers: list[dict[str, Any]] = []
+
+        async def _scripted_handler(**kwargs: Any) -> DecisionResult:
+            assert next_answers, f"Unexpected decide() call: state={kwargs['state']!r}"
+            spec = next_answers.pop(0)
+            if isinstance(spec, Exception):
+                raise spec
+            if spec.get("sleep_s"):
+                await asyncio.sleep(float(spec["sleep_s"]))
+            return DecisionResult(
+                answers=spec["answers"],
+                model_id="gemini-decision-2",
+                provider_id="prov_default",
+                protocol="decision_gemini",
+                trace_id=spec.get("trace_id", "tr_scheme_a"),
+            )
+
+        stub = _StubDecisionClient(routes=single_route, handler=_scripted_handler)
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=_ForbidChatLLM(),
+            timeline_service=timeline,
+            decision_client=stub,
+        )
+
+        # --- Case 1: No wake word ("我回来了！" / "开饭啦！") + address_all=0.88 -> ALL 4 chars wake ---
+        for greeting in ("我回来了！", "开饭啦！"):
+            stub.decide_calls.clear()
+            stub.resolve_calls.clear()
+            next_answers.append(
+                {
+                    "trace_id": "tr_all_4",
+                    "answers": {
+                        "primary_speaker": DecisionAnswer(
+                            type="choice",
+                            choice="c3",
+                            probabilities={"c0": 0.20, "c1": 0.25, "c2": 0.15, "c3": 0.40},
+                        ),
+                        "speak_0": DecisionAnswer(type="noul", noul=0.72),
+                        "speak_1": DecisionAnswer(type="noul", noul=0.84),
+                        "speak_2": DecisionAnswer(type="noul", noul=0.61),
+                        "speak_3": DecisionAnswer(type="noul", noul=0.90),
+                        "allow_followup": DecisionAnswer(type="noul", noul=0.75),
+                        "address_all": DecisionAnswer(type="noul", noul=0.88),
+                    },
+                }
+            )
+            dec_all = await coord.decide_speakers(room_key, greeting, FOUR_CHARS)
+            assert dec_all.level == "level4_judge"
+            assert dec_all.targets == [CHAR_D, CHAR_B, CHAR_A, CHAR_C]
+            assert dec_all.followup is False
+            assert dec_all.fallback_used is False
+            assert "address_all=0.88" in dec_all.reason
+            assert f"primary={CHAR_D}" in dec_all.reason
+            assert len(stub.decide_calls) == 1
+            assert "address_all" in stub.decide_calls[0]["questions"]
+            assert "【词法参考线索】" not in stub.decide_calls[0]["state"]
+            # Single route probe per decide_speakers call (air_judge_a + air_judge_b once, NOT twice!)
+            assert stub.resolve_calls == ["air_judge_a", "air_judge_b"]
+
+        # --- Case 2: Casual chat falsely containing wake word ("大家" / "两个人") + address_all=0.08 -> NO full-room blast ---
+        for casual_msg, expected_word in (
+            ("今天公司大家都加班，累死了", "大家"),
+            ("我和朋友两个人吃火锅回来", "两个人"),
+        ):
+            stub.decide_calls.clear()
+            next_answers.append(
+                {
+                    "trace_id": "tr_casual_no_blast",
+                    "answers": {
+                        "primary_speaker": DecisionAnswer(
+                            type="choice",
+                            choice="c0",
+                            probabilities={"c0": 0.82, "c1": 0.08, "c2": 0.05, "c3": 0.05},
+                        ),
+                        "speak_0": DecisionAnswer(type="noul", noul=0.88),
+                        "speak_1": DecisionAnswer(type="noul", noul=0.22),
+                        "speak_2": DecisionAnswer(type="noul", noul=0.14),
+                        "speak_3": DecisionAnswer(type="noul", noul=0.18),
+                        "allow_followup": DecisionAnswer(type="noul", noul=0.20),
+                        "address_all": DecisionAnswer(type="noul", noul=0.08),
+                    },
+                }
+            )
+            dec_casual = await coord.decide_speakers(room_key, casual_msg, FOUR_CHARS)
+            assert dec_casual.level == "level4_judge"
+            assert dec_casual.targets == [CHAR_A]
+            assert dec_casual.fallback_used is False
+            assert len(stub.decide_calls) == 1
+            sent_state = stub.decide_calls[0]["state"]
+            assert "【词法参考线索】" in sent_state
+            assert f"句中出现词面唤醒词「{expected_word}」" in sent_state
+
+        # --- Case 3: Third-person bare name / alias of B -> Level 4 with hint, stays on conversing A ---
+        for third_person_msg, expected_hint in (
+            ("我觉得阿白昨天泡的茶真好喝", "句中出现角色名/别名：阿白"),
+            ("我觉得白白昨天泡的茶真好喝", "句中出现角色名/别名：白白（阿白）"),
+        ):
+            stub.decide_calls.clear()
+            next_answers.append(
+                {
+                    "trace_id": "tr_third_person",
+                    "answers": {
+                        "primary_speaker": DecisionAnswer(
+                            type="choice",
+                            choice="c0",
+                            probabilities={"c0": 0.79, "c1": 0.14, "c2": 0.04, "c3": 0.03},
+                        ),
+                        "speak_0": DecisionAnswer(type="noul", noul=0.86),
+                        "speak_1": DecisionAnswer(type="noul", noul=0.35),
+                        "speak_2": DecisionAnswer(type="noul", noul=0.10),
+                        "speak_3": DecisionAnswer(type="noul", noul=0.12),
+                        "allow_followup": DecisionAnswer(type="noul", noul=0.45),
+                        "address_all": DecisionAnswer(type="noul", noul=0.05),
+                    },
+                }
+            )
+            dec_3rd = await coord.decide_speakers(room_key, third_person_msg, FOUR_CHARS)
+            assert dec_3rd.level == "level4_judge"
+            assert dec_3rd.targets == [CHAR_A]
+            assert len(stub.decide_calls) == 1
+            sent_state = stub.decide_calls[0]["state"]
+            assert "【词法参考线索】" in sent_state
+            assert expected_hint in sent_state
+
+        # --- Case 4: Explicit `@mention` & `reply_to` quote stay 0ms hard-pass with 0 decision calls ---
+        stub.decide_calls.clear()
+        dec_at = await coord.decide_speakers(room_key, "@阿白 大家觉得阿青说的对吗", FOUR_CHARS)
+        assert dec_at.level == "level1_at_mention"
+        assert dec_at.targets == [CHAR_B]
+
+        reply_to_c = {
+            "id": 99,
+            "sender_type": "character",
+            "sender_id": CHAR_C,
+            "sender_name": "阿橙",
+            "excerpt": "我觉得先喝口热茶比较好",
+            "recalled": False,
+        }
+        dec_quote = await coord.decide_speakers(
+            room_key,
+            "大家觉得刚才阿青说得对吗",
+            FOUR_CHARS,
+            reply_to=reply_to_c,
+        )
+        assert dec_quote.level == "level3_reply_quote"
+        assert dec_quote.targets == [CHAR_C]
+        assert "用户本轮直接引用了 阿橙 的消息" in dec_quote.reason
+        assert len(stub.decide_calls) == 0
+
+        # --- Case 5: `[电视伴看]` trigger_context omits `address_all` & never amplifies to all 4 ---
+        stub.decide_calls.clear()
+        next_answers.append(
+            {
+                "trace_id": "tr_tv_no_all",
+                "answers": {
+                    "primary_speaker": DecisionAnswer(
+                        type="choice",
+                        choice="c1",
+                        probabilities={"c0": 0.12, "c1": 0.72, "c2": 0.08, "c3": 0.04, "SILENT": 0.04},
+                    ),
+                    "speak_0": DecisionAnswer(type="noul", noul=0.25),
+                    "speak_1": DecisionAnswer(type="noul", noul=0.80),
+                    "speak_2": DecisionAnswer(type="noul", noul=0.20),
+                    "speak_3": DecisionAnswer(type="noul", noul=0.18),
+                    "allow_followup": DecisionAnswer(type="noul", noul=0.15),
+                    # Even if a quirky provider returned a high address_all, allow_address_all=False MUST block it!
+                    "address_all": DecisionAnswer(type="noul", noul=0.95),
+                },
+            }
+        )
+        dec_tv = await coord.decide_speakers(
+            room_key,
+            "",
+            FOUR_CHARS,
+            trigger_context="[电视伴看] 画面里大家一起举杯庆祝夺冠！",
+        )
+        assert dec_tv.level == "level4_judge"
+        assert dec_tv.targets == [CHAR_B]
+        assert len(stub.decide_calls) == 1
+        assert "address_all" not in stub.decide_calls[0]["questions"]
+        assert "句中出现词面唤醒词" not in stub.decide_calls[0]["state"]
+
+        # --- Case 6: Unconfigured decision model -> 100% original 0ms Level 2 & Level 3 rules ---
+        coord_no_dec = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=_ForbidChatLLM(),
+            timeline_service=timeline,
+            decision_client=None,
+        )
+        dec_l2_a = await coord_no_dec.decide_speakers(room_key, "大家晚上好！", FOUR_CHARS)
+        assert dec_l2_a.level == "level2_group_wake"
+        assert dec_l2_a.targets == FOUR_CHARS
+        assert dec_l2_a.fallback_used is False
+
+        dec_l2_b = await coord_no_dec.decide_speakers(room_key, "咱们四个拍张合影吧", FOUR_CHARS)
+        assert dec_l2_b.level == "level2_group_wake"
+        assert dec_l2_b.reason == "group_wake_word:咱们四个"
+        assert dec_l2_b.targets == FOUR_CHARS
+
+        dec_l3 = await coord_no_dec.decide_speakers(room_key, "橙子和青青帮我看一下", FOUR_CHARS)
+        assert dec_l3.level == "level3_alias_mention"
+        assert dec_l3.targets == [CHAR_C, CHAR_A]
+        assert dec_l3.fallback_used is False
+
+        # Historic order preserved without decision model: Level 2 still takes precedence over Level 3.5 quote
+        dec_l2_over_quote = await coord_no_dec.decide_speakers(
+            room_key,
+            "大家看这条消息",
+            FOUR_CHARS,
+            reply_to=reply_to_c,
+        )
+        assert dec_l2_over_quote.level == "level2_group_wake"
+        assert dec_l2_over_quote.targets == FOUR_CHARS
+
+        # --- Case 7: Active decision model ALL routes timeout/fail -> graceful lexical fallback ---
+        # 7a. Wake word timeout -> fallback_group_wake (all 4 chars, fallback_used=True)
+        stub.decide_calls.clear()
+        next_answers.append({"sleep_s": 2.0, "answers": {}})
+        dec_fb_wake = await coord.decide_speakers(
+            room_key,
+            "大家快过来看看阿橙带来的甜点！",
+            FOUR_CHARS,
+            judge_timeout_s=0.08,
+        )
+        assert dec_fb_wake.level == "fallback_group_wake"
+        assert dec_fb_wake.targets == FOUR_CHARS
+        assert dec_fb_wake.fallback_used is True
+        assert dec_fb_wake.followup is False
+        assert dec_fb_wake.reason == "judge_timeout"
+
+        # 7b. Bare name error -> fallback_alias_mention (ordered hits, fallback_used=True)
+        next_answers.append(AppError("ERR_DECISION_NETWORK", "simulated timeout", status_code=504))
+        dec_fb_alias = await coord.decide_speakers(
+            room_key,
+            "蓝蓝和阿白帮我试一下味道",
+            FOUR_CHARS,
+        )
+        assert dec_fb_alias.level == "fallback_alias_mention"
+        assert dec_fb_alias.targets == [CHAR_D, CHAR_B]
+        assert dec_fb_alias.fallback_used is True
+        assert dec_fb_alias.followup is False
+        assert "ERR_DECISION_NETWORK" in dec_fb_alias.reason
+
+        # 7c. Plain message error (no wake word / alias) -> fallback_recent
+        next_answers.append(AppError("ERR_DECISION_NETWORK", "simulated outage", status_code=503))
+        dec_fb_recent = await coord.decide_speakers(room_key, "外面风真大", FOUR_CHARS)
+        assert dec_fb_recent.level == "fallback_recent"
+        assert dec_fb_recent.targets == [CHAR_A]
+        assert dec_fb_recent.fallback_used is True
+    finally:
         await db.close()
