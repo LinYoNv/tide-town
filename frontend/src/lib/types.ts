@@ -3,7 +3,9 @@ export type ProviderProtocol =
   | 'openai_responses'
   | 'gemini_native'
   | 'openai_embeddings'
-  | 'openai_rerank';
+  | 'openai_rerank'
+  | 'decision_systemone'
+  | 'decision_gemini';
 
 export type ModelPurpose =
   | 'chat_main'
@@ -290,6 +292,8 @@ export interface ModelRoute {
   updated_at?: string;
 }
 
+export type ModelRouteTestPurpose = 'embedding' | 'rerank' | 'air_judge_a' | 'air_judge_b';
+
 export interface ModelRouteTestPayload {
   provider_id?: string | null;
   provider_key_id?: string | null;
@@ -298,20 +302,22 @@ export interface ModelRouteTestPayload {
 
 export interface ModelRouteTestResult {
   ok: boolean;
-  purpose: 'embedding' | 'rerank';
+  purpose: ModelRouteTestPurpose;
   provider_id?: string | null;
   model_id?: string | null;
+  protocol?: ProviderProtocol | string | null;
   endpoint_url?: string | null;
   dimensions?: number | null;
   top_score?: number | null;
   scored_count?: number | null;
+  reply_preview?: string | null;
   latency_ms?: number | null;
   status_code?: number | null;
   message?: string | null;
   error?: string | null;
 }
 
-export type ProviderModelTestMode = 'auto' | 'chat' | 'embedding' | 'rerank';
+export type ProviderModelTestMode = 'auto' | 'chat' | 'embedding' | 'rerank' | 'decision';
 
 /** Body of `POST /api/providers/{id}/test-model`. */
 export interface ProviderModelTestPayload {
@@ -323,10 +329,11 @@ export interface ProviderModelTestPayload {
 /** Structured, never-throwing result of `POST /api/providers/{id}/test-model`. */
 export interface ProviderModelTestResult {
   ok: boolean;
-  mode: 'chat' | 'embedding' | 'rerank';
+  mode: 'chat' | 'embedding' | 'rerank' | 'decision';
   provider_id: string | null;
   key_id: string | null;
   model_id: string | null;
+  protocol?: ProviderProtocol | string | null;
   endpoint_url: string | null;
   latency_ms: number | null;
   status_code: number | null;

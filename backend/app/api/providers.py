@@ -13,19 +13,43 @@ from app.auth.deps import get_container, require_auth
 from app.config import AppError
 from app.db.crypto import SecretManager, mask_secret_tail
 from app.db.database import utc_now_iso
+from app.llm.decision_client import DECISION_PROTOCOLS
 from app.runtime import AppContainer
 
 logger = logging.getLogger(__name__)
 
 VALID_PROTOCOLS = frozenset(
-    {"openai_chat", "openai_responses", "gemini_native", "openai_embeddings", "openai_rerank"}
+    {
+        "openai_chat",
+        "openai_responses",
+        "gemini_native",
+        "openai_embeddings",
+        "openai_rerank",
+        "decision_systemone",
+        "decision_gemini",
+    }
 )
-ProviderProtocol = Literal["openai_chat", "openai_responses", "gemini_native", "openai_embeddings", "openai_rerank"]
+ProviderProtocol = Literal[
+    "openai_chat",
+    "openai_responses",
+    "gemini_native",
+    "openai_embeddings",
+    "openai_rerank",
+    "decision_systemone",
+    "decision_gemini",
+]
 
 # Protocol capabilities: which provider protocols may serve each kind of model route.
 CHAT_PROTOCOLS = frozenset({"openai_chat", "openai_responses", "gemini_native"})
 EMBEDDING_PROTOCOLS = frozenset({"openai_embeddings", "gemini_native", "openai_chat", "openai_responses"})
 RERANK_PROTOCOLS = frozenset({"openai_rerank", "openai_chat", "openai_responses"})
+DECISION_PURPOSES: frozenset[str] = frozenset({"air_judge_a", "air_judge_b"})
+TESTABLE_ROUTE_PURPOSES: tuple[str, ...] = (
+    "embedding",
+    "rerank",
+    "air_judge_a",
+    "air_judge_b",
+)
 
 MODEL_ROUTE_PURPOSES: tuple[str, ...] = (
     "chat_main",
@@ -43,8 +67,6 @@ MODEL_ROUTE_PURPOSES: tuple[str, ...] = (
 )
 
 UTILITY_TEXT_PURPOSES: tuple[str, ...] = (
-    "air_judge_a",
-    "air_judge_b",
     "schedule_planner",
     "schedule_revisor",
     "memory_summarizer",
@@ -70,11 +92,11 @@ MODEL_ROUTE_PURPOSE_META: dict[str, dict[str, str]] = {
     },
     "air_judge_a": {
         "label": "多角色群聊判读 A",
-        "description": "评估多角色场景发言意愿与先后顺序（A 路）",
+        "description": "专职决策模型：评估多角色场景发言意愿与先后顺序（A 路，不参与默认小模型一键套用）",
     },
     "air_judge_b": {
         "label": "多角色群聊判读 B",
-        "description": "评估多角色场景发言意愿与先后顺序（B 路）",
+        "description": "专职决策模型：评估多角色场景发言意愿与接力顺序（B 路，不参与默认小模型一键套用）",
     },
     "schedule_planner": {
         "label": "每日日程规划",
@@ -243,6 +265,18 @@ def _serialize_provider(
     }
 
 
+async def _fetch_provider_key_rows_conn(conn: Any, provider_id: str) -> list[Any]:
+    async with conn.execute(
+        """
+        SELECT * FROM provider_keys
+        WHERE provider_id = ?
+        ORDER BY sort_order ASC, created_at ASC, id ASC
+        """,
+        (provider_id,),
+    ) as cur:
+        return list(await cur.fetchall())
+
+
 async def _fetch_provider_key_rows(container: AppContainer, provider_id: str) -> list[Any]:
     return await container.db.fetchall(
         """
@@ -252,6 +286,19 @@ async def _fetch_provider_key_rows(container: AppContainer, provider_id: str) ->
         """,
         (provider_id,),
     )
+
+
+async def _fetch_serialized_provider_conn(
+    conn: Any,
+    secret_mgr: SecretManager,
+    provider_id: str,
+) -> dict[str, Any]:
+    async with conn.execute("SELECT * FROM providers WHERE id = ?", (provider_id,)) as cur:
+        row = await cur.fetchone()
+    if row is None:
+        raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
+    key_rows = await _fetch_provider_key_rows_conn(conn, provider_id)
+    return _serialize_provider(row, secret_mgr, key_rows)
 
 
 async def _fetch_serialized_provider(container: AppContainer, provider_id: str) -> dict[str, Any]:
@@ -397,7 +444,7 @@ class ModelRouteTestRequest(BaseModel):
 class ProviderTestModelRequest(BaseModel):
     model_id: str
     key_id: str | None = None
-    test_mode: Literal["auto", "chat", "embedding", "rerank"] = "auto"
+    test_mode: Literal["auto", "chat", "embedding", "rerank", "decision"] = "auto"
 
 
 # Uniform result shape of `POST /api/providers/{provider_id}/test-model` across all modes.
@@ -425,6 +472,8 @@ _TEST_MODE_DISPATCH: dict[str, dict[str, str]] = {
     "openai_chat": {"auto": "chat", "chat": "chat", "embedding": "embedding", "rerank": "rerank"},
     "openai_responses": {"auto": "chat", "chat": "chat", "embedding": "embedding", "rerank": "rerank"},
     "gemini_native": {"auto": "chat", "chat": "chat", "embedding": "embedding"},
+    "decision_systemone": {"auto": "decision", "decision": "decision"},
+    "decision_gemini": {"auto": "decision", "decision": "decision"},
 }
 
 
@@ -433,6 +482,8 @@ def _allowed_protocols_for_purpose(purpose: str) -> frozenset[str]:
         return EMBEDDING_PROTOCOLS
     if purpose == "rerank":
         return RERANK_PROTOCOLS
+    if purpose in DECISION_PURPOSES:
+        return DECISION_PROTOCOLS
     return CHAT_PROTOCOLS
 
 
@@ -444,11 +495,8 @@ def _validate_route_protocols(
     """Reject routes whose primary/fallback provider protocol cannot serve the route purpose."""
     for entry in normalized_items:
         purpose = entry["purpose"]
-        checks = (
-            ("provider_id", _allowed_protocols_for_purpose(purpose)),
-            ("fallback_provider_id", CHAT_PROTOCOLS),
-        )
-        for pid_field, allowed in checks:
+        allowed = _allowed_protocols_for_purpose(purpose)
+        for pid_field in ("provider_id", "fallback_provider_id"):
             pid = entry[pid_field]
             if pid is None:
                 continue
@@ -456,6 +504,14 @@ def _validate_route_protocols(
             if protocol not in allowed:
                 prov_name = name_by_pid.get(pid)
                 prov_label = f"「{prov_name}」({pid})" if prov_name else f"'{pid}'"
+                logger.info(
+                    "Rejected route protocol mismatch: purpose=%s field=%s provider_id=%s protocol=%s allowed=%s",
+                    purpose,
+                    pid_field,
+                    pid,
+                    protocol,
+                    sorted(allowed),
+                )
                 raise AppError(
                     "ERR_PROTOCOL_PURPOSE_MISMATCH",
                     f"供应商 {prov_label} 的协议 '{protocol}' 不能用于模型路由 '{purpose}'",
@@ -584,9 +640,7 @@ def _validate_and_normalize_route_items(
     return normalized
 
 
-async def _fetch_ordered_routes(container: AppContainer) -> list[dict[str, Any]]:
-    rows = await container.db.fetchall(
-        """
+_ORDERED_ROUTES_SQL = """
         SELECT mr.purpose, mr.provider_id, mr.provider_key_id,
                pk.name AS provider_key_name,
                mr.model_id,
@@ -603,7 +657,9 @@ async def _fetch_ordered_routes(container: AppContainer) -> list[dict[str, Any]]
         LEFT JOIN provider_keys fpk
           ON fpk.id = mr.fallback_provider_key_id AND fpk.provider_id = mr.fallback_provider_id
         """
-    )
+
+
+def _format_ordered_routes(rows: list[Any]) -> list[dict[str, Any]]:
     by_purpose = {r["purpose"]: r for r in rows}
     ordered: list[dict[str, Any]] = []
     for purpose in MODEL_ROUTE_PURPOSES:
@@ -650,6 +706,17 @@ async def _fetch_ordered_routes(container: AppContainer) -> list[dict[str, Any]]
                 }
             )
     return ordered
+
+
+async def _fetch_ordered_routes_conn(conn: Any) -> list[dict[str, Any]]:
+    async with conn.execute(_ORDERED_ROUTES_SQL) as cur:
+        rows = list(await cur.fetchall())
+    return _format_ordered_routes(rows)
+
+
+async def _fetch_ordered_routes(container: AppContainer) -> list[dict[str, Any]]:
+    rows = await container.db.fetchall(_ORDERED_ROUTES_SQL)
+    return _format_ordered_routes(rows)
 
 
 @router.get("/providers")
@@ -811,10 +878,6 @@ async def update_provider(
     payload: ProviderUpdate,
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    existing = await container.db.fetchone("SELECT * FROM providers WHERE id = ?", (provider_id,))
-    if existing is None:
-        raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
-
     raw_api_key = _normalize_optional_str(payload.api_key)
     if payload.clear_api_key and raw_api_key:
         raise AppError(
@@ -823,70 +886,86 @@ async def update_provider(
             status_code=400,
         )
 
+    clean_name: str | None = None
     if payload.name is not None:
-        new_name = payload.name.strip()
-        if not new_name:
+        clean_name = payload.name.strip()
+        if not clean_name:
             raise AppError("ERR_INVALID_PAYLOAD", "供应商名称不能为空", status_code=400)
-    else:
-        new_name = existing["name"]
 
-    new_protocol = payload.protocol if payload.protocol is not None else existing["protocol"]
-    if new_protocol not in VALID_PROTOCOLS:
-        raise AppError("ERR_INVALID_PROTOCOL", f"不支持的协议: {new_protocol}", status_code=400)
-    if new_protocol != existing["protocol"]:
-        # Keep saved routes consistent: a protocol switch must not strand routes that use this provider.
-        route_rows = await container.db.fetchall(
-            """
-            SELECT purpose, provider_id, fallback_provider_id FROM model_routes
-            WHERE provider_id = ? OR fallback_provider_id = ?
-            """,
-            (provider_id, provider_id),
-        )
-        _validate_route_protocols(
-            [
-                {
-                    "purpose": r["purpose"],
-                    "provider_id": provider_id if r["provider_id"] == provider_id else None,
-                    "fallback_provider_id": provider_id if r["fallback_provider_id"] == provider_id else None,
-                }
-                for r in route_rows
-            ],
-            {provider_id: new_protocol},
-            {provider_id: new_name},
-        )
+    if payload.protocol is not None and payload.protocol not in VALID_PROTOCOLS:
+        raise AppError("ERR_INVALID_PROTOCOL", f"不支持的协议: {payload.protocol}", status_code=400)
 
-    new_base_url = payload.base_url if payload.base_url is not None else existing["base_url"]
-    new_is_aether = (
-        (1 if payload.is_aether_tunnel else 0)
-        if payload.is_aether_tunnel is not None
-        else existing["is_aether_tunnel"]
-    )
-    new_headers_json = (
+    encrypted_api_key = container.secrets.encrypt(raw_api_key) if raw_api_key else None
+    headers_json_override = (
         json.dumps(payload.extra_headers, ensure_ascii=False)
         if payload.extra_headers is not None
-        else existing["extra_headers_json"]
+        else None
     )
     normalized_models = _normalize_models_list(payload.models) if payload.models is not None else None
-    new_models_json = (
+    models_json_override = (
         json.dumps(normalized_models, ensure_ascii=False)
         if normalized_models is not None
-        else existing["models_json"]
+        else None
     )
-    new_enabled = (1 if payload.enabled else 0) if payload.enabled is not None else existing["enabled"]
-
-    new_api_key_enc = existing["api_key_enc"]
-    key_changed = False
-    if payload.clear_api_key:
-        new_api_key_enc = None
-        key_changed = True
-    elif raw_api_key:
-        new_api_key_enc = container.secrets.encrypt(raw_api_key)
-        key_changed = True
-
     models_changed = normalized_models is not None
-    now = utc_now_iso()
+    key_changed = bool(payload.clear_api_key or raw_api_key)
 
     async with container.db.write_transaction() as conn:
+        async with conn.execute("SELECT * FROM providers WHERE id = ?", (provider_id,)) as cur:
+            existing = await cur.fetchone()
+        if existing is None:
+            raise AppError("ERR_PROVIDER_NOT_FOUND", f"供应商 '{provider_id}' 不存在", status_code=404)
+
+        new_name = clean_name if clean_name is not None else existing["name"]
+        new_protocol = payload.protocol if payload.protocol is not None else existing["protocol"]
+        if new_protocol not in VALID_PROTOCOLS:
+            raise AppError("ERR_INVALID_PROTOCOL", f"不支持的协议: {new_protocol}", status_code=400)
+
+        if new_protocol != existing["protocol"]:
+            # Keep saved routes consistent atomically inside the write transaction:
+            # a protocol switch must not strand routes that reference this provider.
+            async with conn.execute(
+                """
+                SELECT purpose, provider_id, fallback_provider_id FROM model_routes
+                WHERE provider_id = ? OR fallback_provider_id = ?
+                """,
+                (provider_id, provider_id),
+            ) as cur:
+                route_rows = await cur.fetchall()
+            _validate_route_protocols(
+                [
+                    {
+                        "purpose": r["purpose"],
+                        "provider_id": provider_id if r["provider_id"] == provider_id else None,
+                        "fallback_provider_id": provider_id if r["fallback_provider_id"] == provider_id else None,
+                    }
+                    for r in route_rows
+                ],
+                {provider_id: new_protocol},
+                {provider_id: new_name},
+            )
+
+        new_base_url = payload.base_url if payload.base_url is not None else existing["base_url"]
+        new_is_aether = (
+            (1 if payload.is_aether_tunnel else 0)
+            if payload.is_aether_tunnel is not None
+            else existing["is_aether_tunnel"]
+        )
+        new_headers_json = (
+            headers_json_override if headers_json_override is not None else existing["extra_headers_json"]
+        )
+        new_models_json = (
+            models_json_override if models_json_override is not None else existing["models_json"]
+        )
+        new_enabled = (1 if payload.enabled else 0) if payload.enabled is not None else existing["enabled"]
+
+        new_api_key_enc = existing["api_key_enc"]
+        if payload.clear_api_key:
+            new_api_key_enc = None
+        elif raw_api_key:
+            new_api_key_enc = encrypted_api_key
+
+        now = utc_now_iso()
         await conn.execute(
             """
             UPDATE providers
@@ -955,7 +1034,9 @@ async def update_provider(
         if existing_keys:
             await _sync_provider_summary_conn(conn, provider_id, now)
 
-    return await _fetch_serialized_provider(container, provider_id)
+        serialized = await _fetch_serialized_provider_conn(conn, container.secrets, provider_id)
+
+    return serialized
 
 
 @router.delete("/providers/{provider_id}")
@@ -1010,9 +1091,29 @@ def _get_embedding_client(container: AppContainer) -> Any:
     )
 
 
+def _get_decision_client(container: AppContainer) -> tuple[Any, bool]:
+    """Return `(decision_client, is_transient)` using the runtime DecisionClient or a transient fallback."""
+    if container.decision_client is not None:
+        return container.decision_client, False
+    from app.llm.decision_client import DecisionClient
+
+    return (
+        DecisionClient(
+            db=container.db,
+            settings=container.settings,
+            secrets=container.secrets,
+            wire_inspector=container.wire_inspector,
+        ),
+        True,
+    )
+
+
 def _unify_model_test_result(raw: dict[str, Any], *, mode: str, key_id: str | None) -> dict[str, Any]:
     unified = {key: raw.get(key, default) for key, default in _MODEL_TEST_RESULT_DEFAULTS.items()}
-    unified.update(mode=mode, key_id=key_id, reply_preview=None)
+    unified["mode"] = mode
+    unified["key_id"] = key_id if key_id is not None else raw.get("key_id")
+    if mode in ("embedding", "rerank"):
+        unified["reply_preview"] = None
     return unified
 
 
@@ -1055,6 +1156,12 @@ async def test_provider_model(
     protocol = str(prov["protocol"])
     mode = _TEST_MODE_DISPATCH.get(protocol, {}).get(payload.test_mode)
     if mode is None:
+        logger.info(
+            "Rejected provider test-model mode mismatch: provider_id=%s protocol=%s test_mode=%s",
+            provider_id,
+            protocol,
+            payload.test_mode,
+        )
         raise AppError(
             "ERR_PROTOCOL_PURPOSE_MISMATCH",
             f"协议 '{protocol}' 不支持 '{payload.test_mode}' 测试",
@@ -1070,6 +1177,19 @@ async def test_provider_model(
         if container.llm_client is None:
             raise AppError("ERR_LLM_CLIENT_UNAVAILABLE", "LLMClient 未初始化", status_code=503)
         return await container.llm_client.test_model(provider_id, model_id, key_id=key_id)
+
+    if mode == "decision":
+        decision_client, is_transient = _get_decision_client(container)
+        try:
+            raw = await decision_client.test_decision(
+                provider_id=provider_id,
+                provider_key_id=key_id,
+                model_id=model_id,
+            )
+        finally:
+            if is_transient:
+                await decision_client.aclose()
+        return _unify_model_test_result(raw, mode="decision", key_id=key_id)
 
     emb_client = _get_embedding_client(container)
     test_fn = emb_client.test_embedding if mode == "embedding" else emb_client.test_rerank
@@ -1317,78 +1437,81 @@ async def update_model_routes(
     items = payload.routes if isinstance(payload, ModelRoutesBatchUpdate) else [payload]
     normalized_items = _validate_and_normalize_route_items(items)
 
-    # Validate all referenced providers (both primary & fallback) exist before writing
     referenced_pids = {
         pid
         for entry in normalized_items
         for pid in (entry["provider_id"], entry["fallback_provider_id"])
         if pid is not None
     }
-    if referenced_pids:
-        placeholders = ",".join("?" for _ in referenced_pids)
-        rows = await container.db.fetchall(
-            f"SELECT id, name, protocol FROM providers WHERE id IN ({placeholders})",
-            tuple(referenced_pids),
-        )
-        protocol_by_pid = {str(r["id"]): str(r["protocol"]) for r in rows}
-        name_by_pid = {str(r["id"]): str(r["name"]) for r in rows}
-        missing = sorted(referenced_pids - set(protocol_by_pid))
-        if missing:
-            raise AppError(
-                "ERR_PROVIDER_NOT_FOUND",
-                f"模型路由引用的供应商不存在: {', '.join(missing)}",
-                status_code=400,
-                detail={"missing_provider_ids": missing},
-            )
-        _validate_route_protocols(normalized_items, protocol_by_pid, name_by_pid)
-
-    # Validate all referenced provider_key_ids (primary & fallback) exist and belong to their provider_id
     referenced_kids = {
         pkid
         for entry in normalized_items
         for pkid in (entry["provider_key_id"], entry["fallback_provider_key_id"])
         if pkid is not None
     }
-    if referenced_kids:
-        placeholders = ",".join("?" for _ in referenced_kids)
-        krows = await container.db.fetchall(
-            f"SELECT id, provider_id FROM provider_keys WHERE id IN ({placeholders})",
-            tuple(referenced_kids),
-        )
-        key_owner_map = {str(r["id"]): str(r["provider_id"]) for r in krows}
-        for entry in normalized_items:
-            purpose = entry["purpose"]
-            for pid_field, pkid_field in (
-                ("provider_id", "provider_key_id"),
-                ("fallback_provider_id", "fallback_provider_key_id"),
-            ):
-                pid = entry[pid_field]
-                pkid = entry[pkid_field]
-                if pkid is None:
-                    continue
-                owner_pid = key_owner_map.get(pkid)
-                if owner_pid is None:
-                    raise AppError(
-                        "ERR_PROVIDER_KEY_NOT_FOUND",
-                        f"模型路由 '{purpose}' 引用的 Key 分组不存在: '{pkid}'",
-                        status_code=400,
-                        detail={"purpose": purpose, pid_field: pid, pkid_field: pkid},
-                    )
-                if owner_pid != pid:
-                    raise AppError(
-                        "ERR_PROVIDER_KEY_MISMATCH",
-                        f"Key 分组 '{pkid}' 不属于供应商 '{pid}'",
-                        status_code=400,
-                        detail={
-                            "purpose": purpose,
-                            pid_field: pid,
-                            pkid_field: pkid,
-                            "actual_provider_id": owner_pid,
-                        },
-                    )
 
-    now = utc_now_iso()
     async with container.db.write_transaction() as conn:
+        # Validate all referenced providers (both primary & fallback) exist & match protocol inside the write transaction.
+        if referenced_pids:
+            placeholders = ",".join("?" for _ in referenced_pids)
+            async with conn.execute(
+                f"SELECT id, name, protocol FROM providers WHERE id IN ({placeholders})",
+                tuple(referenced_pids),
+            ) as cur:
+                rows = await cur.fetchall()
+            protocol_by_pid = {str(r["id"]): str(r["protocol"]) for r in rows}
+            name_by_pid = {str(r["id"]): str(r["name"]) for r in rows}
+            missing = sorted(referenced_pids - set(protocol_by_pid))
+            if missing:
+                raise AppError(
+                    "ERR_PROVIDER_NOT_FOUND",
+                    f"模型路由引用的供应商不存在: {', '.join(missing)}",
+                    status_code=400,
+                    detail={"missing_provider_ids": missing},
+                )
+            _validate_route_protocols(normalized_items, protocol_by_pid, name_by_pid)
+
+        # Validate all referenced provider_key_ids (primary & fallback) exist and belong to their provider_id.
+        if referenced_kids:
+            placeholders = ",".join("?" for _ in referenced_kids)
+            async with conn.execute(
+                f"SELECT id, provider_id FROM provider_keys WHERE id IN ({placeholders})",
+                tuple(referenced_kids),
+            ) as cur:
+                krows = await cur.fetchall()
+            key_owner_map = {str(r["id"]): str(r["provider_id"]) for r in krows}
+            for entry in normalized_items:
+                purpose = entry["purpose"]
+                for pid_field, pkid_field in (
+                    ("provider_id", "provider_key_id"),
+                    ("fallback_provider_id", "fallback_provider_key_id"),
+                ):
+                    pid = entry[pid_field]
+                    pkid = entry[pkid_field]
+                    if pkid is None:
+                        continue
+                    owner_pid = key_owner_map.get(pkid)
+                    if owner_pid is None:
+                        raise AppError(
+                            "ERR_PROVIDER_KEY_NOT_FOUND",
+                            f"模型路由 '{purpose}' 引用的 Key 分组不存在: '{pkid}'",
+                            status_code=400,
+                            detail={"purpose": purpose, pid_field: pid, pkid_field: pkid},
+                        )
+                    if owner_pid != pid:
+                        raise AppError(
+                            "ERR_PROVIDER_KEY_MISMATCH",
+                            f"Key 分组 '{pkid}' 不属于供应商 '{pid}'",
+                            status_code=400,
+                            detail={
+                                "purpose": purpose,
+                                pid_field: pid,
+                                pkid_field: pkid,
+                                "actual_provider_id": owner_pid,
+                            },
+                        )
+
+        now = utc_now_iso()
         for entry in normalized_items:
             params_json = json.dumps(entry["params"], ensure_ascii=False)
             if entry["update_fallback"]:
@@ -1444,25 +1567,59 @@ async def update_model_routes(
                     ),
                 )
 
-    return {"routes": await _fetch_ordered_routes(container)}
+        ordered_routes = await _fetch_ordered_routes_conn(conn)
+
+    return {"routes": ordered_routes}
 
 
 @router.post("/model-routes/apply-utility-default")
 async def apply_utility_default(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    default_row = await container.db.fetchone(
-        "SELECT provider_id, provider_key_id, model_id, params_json FROM model_routes WHERE purpose = 'utility_default'"
-    )
-    if default_row is None or not default_row["provider_id"] or not default_row["model_id"]:
-        raise AppError(
-            "ERR_UTILITY_DEFAULT_UNCONFIGURED",
-            "请先配置默认便宜小模型 (utility_default) 再执行一键套用",
-            status_code=400,
-        )
-
-    now = utc_now_iso()
     async with container.db.write_transaction() as conn:
+        async with conn.execute(
+            "SELECT provider_id, provider_key_id, model_id, params_json "
+            "FROM model_routes WHERE purpose = 'utility_default'"
+        ) as cur:
+            default_row = await cur.fetchone()
+        if default_row is None or not default_row["provider_id"] or not default_row["model_id"]:
+            raise AppError(
+                "ERR_UTILITY_DEFAULT_UNCONFIGURED",
+                "请先配置默认便宜小模型 (utility_default) 再执行一键套用",
+                status_code=400,
+            )
+
+        async with conn.execute(
+            "SELECT id, protocol FROM providers WHERE id = ?",
+            (default_row["provider_id"],),
+        ) as cur:
+            prov_row = await cur.fetchone()
+        if prov_row is None:
+            raise AppError(
+                "ERR_PROVIDER_NOT_FOUND",
+                f"默认便宜小模型引用的供应商不存在: '{default_row['provider_id']}'",
+                status_code=400,
+                detail={"purpose": "utility_default", "provider_id": str(default_row["provider_id"])},
+            )
+        if str(prov_row["protocol"]) not in CHAT_PROTOCOLS:
+            logger.warning(
+                "Rejected apply_utility_default: provider=%s has non-chat protocol=%s",
+                prov_row["id"],
+                prov_row["protocol"],
+            )
+            raise AppError(
+                "ERR_PROTOCOL_PURPOSE_MISMATCH",
+                f"默认便宜小模型引用的供应商协议 '{prov_row['protocol']}' 不能套用到文本小功能路由",
+                status_code=400,
+                detail={
+                    "purpose": "utility_default",
+                    "provider_id": str(prov_row["id"]),
+                    "protocol": str(prov_row["protocol"]),
+                    "allowed_protocols": sorted(CHAT_PROTOCOLS),
+                },
+            )
+
+        now = utc_now_iso()
         for target_purpose in UTILITY_TEXT_PURPOSES:
             await conn.execute(
                 """
@@ -1485,9 +1642,24 @@ async def apply_utility_default(
                 ),
             )
 
+        applied_provider_id = default_row["provider_id"]
+        applied_model_id = default_row["model_id"]
+        ordered_routes = await _fetch_ordered_routes_conn(conn)
+
+    skipped_purposes = ["air_judge_a", "air_judge_b", "embedding", "rerank"]
+    logger.info(
+        "Applied utility_default (provider=%s, model=%s) to %d text utility routes (%s); skipped=%s",
+        applied_provider_id,
+        applied_model_id,
+        len(UTILITY_TEXT_PURPOSES),
+        ", ".join(UTILITY_TEXT_PURPOSES),
+        ", ".join(skipped_purposes),
+    )
     return {
         "applied_purposes": list(UTILITY_TEXT_PURPOSES),
-        "routes": await _fetch_ordered_routes(container),
+        "applied_count": len(UTILITY_TEXT_PURPOSES),
+        "skipped_purposes": skipped_purposes,
+        "routes": ordered_routes,
     }
 
 
@@ -1497,20 +1669,35 @@ async def test_model_route(
     payload: ModelRouteTestRequest | None = Body(default=None),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    if purpose not in ("embedding", "rerank"):
+    if purpose not in TESTABLE_ROUTE_PURPOSES:
+        logger.info("Rejected model-route connectivity test for unsupported purpose=%s", purpose)
         raise AppError(
             "ERR_INVALID_PAYLOAD",
-            f"模型路由连通测试仅支持 embedding 与 rerank，不支持 '{purpose}'",
+            f"模型路由连通测试仅支持 embedding、rerank、air_judge_a 与 air_judge_b，不支持 '{purpose}'",
             status_code=400,
-            detail={"purpose": purpose, "allowed": ["embedding", "rerank"]},
+            detail={"purpose": purpose, "allowed": list(TESTABLE_ROUTE_PURPOSES)},
         )
 
-    emb_client = _get_embedding_client(container)
     req = payload or ModelRouteTestRequest()
     provider_id = _normalize_optional_str(req.provider_id)
     provider_key_id = _normalize_optional_str(req.provider_key_id)
     model_id = _normalize_optional_str(req.model_id)
 
+    if purpose in DECISION_PURPOSES:
+        decision_client, is_transient = _get_decision_client(container)
+        try:
+            raw = await decision_client.test_decision(
+                provider_id=provider_id,
+                provider_key_id=provider_key_id,
+                model_id=model_id,
+                purpose=purpose,
+            )
+        finally:
+            if is_transient:
+                await decision_client.aclose()
+        return {**raw, "purpose": purpose}
+
+    emb_client = _get_embedding_client(container)
     if purpose == "embedding":
         return await emb_client.test_embedding(
             provider_id=provider_id,

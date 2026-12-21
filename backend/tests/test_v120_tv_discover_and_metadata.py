@@ -222,9 +222,9 @@ async def _seed_character(db: Database, char_id: str = "char_sunny", name: str =
 
 @pytest.mark.asyncio
 async def test_schema_v13_cold_start_and_legacy_v12_idempotent_upgrade(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 14
 
-    # 1) Cold-start DB directly produces v13 with metadata_json & updated default tv_config
+    # 1) Cold-start DB directly produces latest schema with metadata_json & updated default tv_config
     settings = Settings(data_dir=tmp_path / "cold")
     settings.ensure_data_dirs()
     db = Database(settings.db_path)
@@ -232,7 +232,7 @@ async def test_schema_v13_cold_start_and_legacy_v12_idempotent_upgrade(tmp_path:
     try:
         await run_migrations(db)
         versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
-        assert versions == set(range(1, 14))
+        assert versions == set(range(1, SCHEMA_VERSION + 1))
 
         cols = {str(r["name"]) for r in await db.fetchall("PRAGMA table_info(timeline_messages)")}
         assert "metadata_json" in cols

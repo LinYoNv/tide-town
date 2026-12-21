@@ -34,25 +34,30 @@ def _summarize_base64(mime: str, b64_payload: str) -> str:
 
 
 def redact_url_secrets(url: str) -> str:
-    """Redact sensitive query parameters (e.g. ?key=...) from outbound URLs."""
+    """Redact embedded URL userinfo and sensitive query parameters (e.g. ?key=...) from outbound URLs."""
     try:
         parts = urlsplit(url)
     except Exception:
         return url
-    if not parts.query:
-        return url
     changed = False
-    redacted_pairs: list[tuple[str, str]] = []
-    for k, v in parse_qsl(parts.query, keep_blank_values=True):
-        if k.lower() in _SENSITIVE_QUERY_KEYS:
-            redacted_pairs.append((k, "[REDACTED]"))
-            changed = True
-        else:
-            redacted_pairs.append((k, v))
+    new_netloc = parts.netloc
+    if "@" in new_netloc:
+        _, host_part = new_netloc.rsplit("@", 1)
+        new_netloc = f"***@{host_part}"
+        changed = True
+    new_query = parts.query
+    if parts.query:
+        redacted_pairs: list[tuple[str, str]] = []
+        for k, v in parse_qsl(parts.query, keep_blank_values=True):
+            if k.lower() in _SENSITIVE_QUERY_KEYS:
+                redacted_pairs.append((k, "[REDACTED]"))
+                changed = True
+            else:
+                redacted_pairs.append((k, v))
+        new_query = urlencode(redacted_pairs, safe="[]")
     if not changed:
         return url
-    new_query = urlencode(redacted_pairs, safe="[]")
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+    return urlunsplit((parts.scheme, new_netloc, parts.path, new_query, parts.fragment))
 
 
 def sanitize_wire_payload(obj: Any) -> Any:

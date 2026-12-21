@@ -47,6 +47,7 @@ from app.db.database import Database
 from app.db.migrations import run_migrations
 from app.image_gen.service import ImageGenService
 from app.llm.client import LLMClient
+from app.llm.decision_client import DecisionClient
 from app.llm.wire_inspector import WireInspector
 from app.memory.retriever import (
     EmbeddingClient,
@@ -661,6 +662,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings=cfg,
             http_client=shared_http_client,
         )
+        decision_client = DecisionClient(
+            db=db,
+            settings=cfg,
+            secrets=secrets,
+            wire_inspector=wire_inspector,
+        )
         tv_service = TvService(
             db=db,
             settings=cfg,
@@ -761,6 +768,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings=cfg,
             llm_client=llm_client,
             timeline_service=timeline_service,
+            decision_client=decision_client,
         )
         backstage_service = _build_optional_backstage_service(
             db=db,
@@ -952,6 +960,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             auth_service=auth_service,
             wire_inspector=wire_inspector,
             llm_client=llm_client,
+            decision_client=decision_client,
             prompt_composer=prompt_composer,
             timeline_service=timeline_service,
             turn_orchestrator=turn_orchestrator,
@@ -980,6 +989,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.world_service = world_service
         app.state.tv_service = tv_service
         app.state.encounter_service = encounter_service
+        app.state.decision_client = decision_client
 
         ops_interval_s = int(
             os.environ.get(
@@ -1032,6 +1042,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await retriever_close_fn()
                 except Exception as exc:
                     logger.warning("Failed to close memory_retriever HTTP pool cleanly: %s", exc)
+            decision_close_fn = getattr(decision_client, "aclose", None)
+            if callable(decision_close_fn):
+                try:
+                    await decision_close_fn()
+                except Exception as exc:
+                    logger.warning("Failed to close decision_client HTTP pool cleanly: %s", exc)
             close_fn = getattr(llm_client, "aclose", None)
             if callable(close_fn):
                 await close_fn()

@@ -34,6 +34,7 @@ from app.db.crypto import SecretManager
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import run_migrations
 from app.llm.client import LLMClient, LLMResult
+from app.llm.decision_client import DecisionClient
 from app.llm.wire_inspector import WireInspector
 from app.memory.classifier import tokenize_zh
 from app.memory.retriever import MemoryRetriever
@@ -651,10 +652,25 @@ async def test_air_judge_deduplicates_identical_route_and_relaxes_timeout(
     try:
         secrets = SecretManager(cfg.secret_path)
         wire = WireInspector(db=db, settings=cfg)
-        llm_client = LLMClient(db=db, secrets=secrets, wire_inspector=wire, settings=cfg)
         timeline = TimelineService(db, cfg)
-        coord = AirCoordinator(db=db, settings=cfg, llm_client=llm_client, timeline_service=timeline)
-        assert coord.judge_timeout_s == 6.0
+        composer = PromptComposer(db, cfg, timeline_service=timeline)
+
+        # Seed a few turns so we can also assert Level 4 decision never perturbs KV-cache prefix
+        await _seed_alternating_turns(
+            timeline,
+            character_id="char_a",
+            count=4,
+            start_index=1,
+            room_key="room:home_living",
+            channel="in_person",
+        )
+        kv_now = datetime(2026, 5, 11, 15, 0, tzinfo=timezone.utc)
+        composed_before = await composer.build(
+            character_id="char_a",
+            channel="in_person",
+            room_key="room:home_living",
+            now_utc=kv_now,
+        )
 
         now = utc_now_iso()
         async with db.write_transaction() as conn:
@@ -662,9 +678,18 @@ async def test_air_judge_deduplicates_identical_route_and_relaxes_timeout(
                 """
                 INSERT INTO providers
                   (id, name, protocol, base_url, api_key_enc, is_aether_tunnel, models_json, enabled, created_at, updated_at)
-                VALUES ('prov_fast', 'FastJudge', 'openai_chat', 'http://judge-dedup.test/v1', ?, 0, '["mini-judge"]', 1, ?, ?)
+                VALUES
+                  ('prov_fast', 'FastDecisionJudge', 'decision_systemone', 'http://judge-dedup.test/v1', ?, 0, '["mini-judge"]', 1, ?, ?),
+                  ('prov_chat_main', 'MainChatGuard', 'openai_chat', 'http://chat-main-guard.test/v1', ?, 0, '["rp-main-guard"]', 1, ?, ?)
                 """,
-                (secrets.encrypt("sk-judge-default"), now, now),
+                (
+                    secrets.encrypt("sk-judge-default"),
+                    now,
+                    now,
+                    secrets.encrypt("sk-chat-guard"),
+                    now,
+                    now,
+                ),
             )
             await conn.execute(
                 """
@@ -674,6 +699,15 @@ async def test_air_judge_deduplicates_identical_route_and_relaxes_timeout(
                   ('key_2', 'prov_fast', 'Key 2', ?, '["mini-judge"]', 1, 1, ?, ?)
                 """,
                 (secrets.encrypt("sk-k1"), now, now, secrets.encrypt("sk-k2"), now, now),
+            )
+            # Configure chat_main & utility_default on openai_chat to prove Level 4 never touches them.
+            await conn.execute(
+                """
+                UPDATE model_routes
+                SET provider_id = 'prov_chat_main', provider_key_id = NULL, model_id = 'rp-main-guard', updated_at = ?
+                WHERE purpose IN ('chat_main', 'utility_default')
+                """,
+                (now,),
             )
             # Both air_judge_a and air_judge_b point to the EXACT SAME (prov_fast, key_1, mini-judge)
             await conn.execute(
@@ -685,50 +719,66 @@ async def test_air_judge_deduplicates_identical_route_and_relaxes_timeout(
                 (now,),
             )
 
-        sse_body = (
-            "data: "
-            + json.dumps(
-                {
-                    "choices": [
-                        {
-                            "delta": {
-                                "content": json.dumps(
-                                    {"targets": ["char_a"], "followup": False, "reason": "单发裁判"},
-                                    ensure_ascii=False,
-                                )
-                            },
-                            "finish_reason": None,
-                        }
-                    ]
+        # [STUB] httpx.MockTransport verifies strictly 1 decision request (not 2!) and 0 chat_main calls
+        decision_http_calls: list[httpx.Request] = []
+        chat_http_calls: list[httpx.Request] = []
+
+        def _mock_decision_handler(request: httpx.Request) -> httpx.Response:
+            decision_http_calls.append(request)
+            assert request.url.path == "/v1/systemone"
+            assert request.headers.get("authorization") == "Bearer sk-k1"
+            payload = json.loads(request.content.decode("utf-8"))
+            assert payload["model"] == "mini-judge"
+            assert {"primary_speaker", "speak_0", "speak_1", "allow_followup"} <= set(payload["questions"])
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "primary_speaker": {
+                            "type": "choice",
+                            "choice": "c0",
+                            "probabilities": {"c0": 0.91, "c1": 0.09},
+                            "confidence": 0.91,
+                        },
+                        "speak_0": {"type": "noul", "noul": 0.92, "confidence": 0.92},
+                        "speak_1": {"type": "noul", "noul": 0.18, "confidence": 0.82},
+                        "allow_followup": {"type": "noul", "noul": 0.15, "confidence": 0.85},
+                    },
+                    "usage": {"input_tokens": 64, "output_tokens": 0},
                 },
-                ensure_ascii=False,
             )
-            + "\n\ndata: "
-            + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}]})
-            + "\n\ndata: [DONE]\n\n"
-        ).encode("utf-8")
 
-        # [STUB] httpx.MockTransport verifies strictly 1 request (not 2!) when routes are identical
-        http_calls: list[httpx.Request] = []
+        def _mock_chat_handler(request: httpx.Request) -> httpx.Response:
+            chat_http_calls.append(request)
+            return httpx.Response(500, json={"error": {"message": "chat_main must not be called by AirCoordinator"}})
 
-        def _mock_handler(request: httpx.Request) -> httpx.Response:
-            http_calls.append(request)
-            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse_body)
-
-        async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_handler)) as mock_http_client:
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(_mock_decision_handler)) as mock_decision_http,
+            httpx.AsyncClient(transport=httpx.MockTransport(_mock_chat_handler)) as mock_chat_http,
+        ):
             llm_client_with_mock = LLMClient(
                 db=db,
                 secrets=secrets,
                 wire_inspector=wire,
                 settings=cfg,
-                http_client=mock_http_client,
+                http_client=mock_chat_http,
+            )
+            decision_client_with_mock = DecisionClient(
+                db=db,
+                settings=cfg,
+                secrets=secrets,
+                wire_inspector=wire,
+                http_client=mock_decision_http,
             )
             coord_mock = AirCoordinator(
                 db=db,
                 settings=cfg,
                 llm_client=llm_client_with_mock,
+                decision_client=decision_client_with_mock,
                 timeline_service=timeline,
             )
+            assert coord_mock.judge_timeout_s == 6.0
+
             with caplog.at_level(logging.INFO, logger="app.chat.air_coordinator"):
                 decision = await coord_mock.decide_speakers(
                     "room:home_living",
@@ -736,16 +786,46 @@ async def test_air_judge_deduplicates_identical_route_and_relaxes_timeout(
                     ["char_a", "char_beta_02"],
                 )
             assert decision.targets == ["char_a"]
+            assert decision.followup is False
             assert decision.level == "level4_judge"
-            assert len(http_calls) == 1, f"Expected single deduplicated judge call, got {len(http_calls)}"
-        assert any("deduplicating to single call" in rec.message for rec in caplog.records)
+            assert len(decision_http_calls) == 1, f"Expected single deduplicated decision call, got {len(decision_http_calls)}"
+            assert len(chat_http_calls) == 0, f"Expected zero chat_main/LLMClient calls, got {len(chat_http_calls)}"
+            assert any("deduplicating to single call" in rec.message for rec in caplog.records)
 
-        # Distinct provider_key_id (key_1 vs key_2) MUST NOT be falsely deduplicated!
-        await db.execute_write(
-            "UPDATE model_routes SET provider_key_id = 'key_2' WHERE purpose = 'air_judge_b'"
-        )
-        selected = await coord._select_judge_purposes()
-        assert selected == ["air_judge_a", "air_judge_b"]
+            # KV-cache prefix stability: Level 4 decision must not alter system/history prompt prefix
+            composed_after = await composer.build(
+                character_id="char_a",
+                channel="in_person",
+                room_key="room:home_living",
+                now_utc=kv_now,
+            )
+            assert composed_after.messages == composed_before.messages
+
+            # Distinct provider_key_id (key_1 vs key_2) MUST NOT be falsely deduplicated!
+            await db.execute_write(
+                "UPDATE model_routes SET provider_key_id = 'key_2' WHERE purpose = 'air_judge_b'"
+            )
+            selected = await coord_mock._select_judge_purposes()
+            assert selected == ["air_judge_a", "air_judge_b"]
+
+            # Legacy openai_chat routes on air_judge_a/b are ignored -> safe rule fallback with 0 chat_main calls
+            await db.execute_write(
+                """
+                UPDATE model_routes
+                SET provider_id = 'prov_chat_main', provider_key_id = NULL, model_id = 'rp-main-guard'
+                WHERE purpose IN ('air_judge_a', 'air_judge_b')
+                """
+            )
+            assert await coord_mock._select_judge_purposes() == []
+            fallback_dec = await coord_mock.decide_speakers(
+                "room:home_living",
+                "今天的风好舒服呀",
+                ["char_a", "char_beta_02"],
+            )
+            assert fallback_dec.level == "fallback_recent"
+            assert fallback_dec.fallback_used is True
+            assert len(decision_http_calls) == 1
+            assert len(chat_http_calls) == 0
     finally:
         await db.close()
 

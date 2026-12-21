@@ -1,6 +1,6 @@
 """Multi-character 'air reading' (读空气) coordinator: room lock, shared blackboard,
-5-level wake-up funnel, dual-model concurrent race judge, sequential handoff, and
-controlled bot-to-bot followup chain with [SILENT] anti-loop protection.
+5-level wake-up funnel, dual-route concurrent decision-model race, sequential handoff,
+and controlled bot-to-bot followup chain with [SILENT] anti-loop protection.
 """
 
 from __future__ import annotations
@@ -9,8 +9,10 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Iterable, Sequence
@@ -19,12 +21,15 @@ from zoneinfo import ZoneInfo
 from app.chat.timeline_service import TimelineService
 from app.config import AppError, Settings
 from app.db.database import Database
+from app.llm.decision_client import _redact_diagnostic_text
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Configurable defaults & hard safety bounds
 # ---------------------------------------------------------------------------
+
+DECISION_PROTOCOLS: frozenset[str] = frozenset({"decision_systemone", "decision_gemini"})
 
 DEFAULT_GROUP_WAKE_WORDS: tuple[str, ...] = (
     "你们俩",
@@ -51,7 +56,6 @@ DEFAULT_GROUP_WAKE_WORDS: tuple[str, ...] = (
 )
 
 DEFAULT_JUDGE_TIMEOUT_S: float = 6.0
-DEFAULT_JUDGE_MAX_TOKENS: int = 220
 DEFAULT_ACTIVE_WINDOW_S: float = 240.0
 DEFAULT_BLACKBOARD_LIMIT: int = 8
 DEFAULT_MAX_BOT_CHAIN: int = 2
@@ -59,17 +63,41 @@ MAX_BOT_CHAIN_HARD_LIMIT: int = 4
 DEFAULT_ALLOW_BANTER: bool = True
 DEFAULT_FOLLOWUP_MODE: str = "judge"
 VALID_FOLLOWUP_MODES: frozenset[str] = frozenset({"judge", "rule"})
-DEFAULT_FOLLOWUP_JUDGE_TIMEOUT_S: float = 2.5
-DEFAULT_FOLLOWUP_JUDGE_MAX_TOKENS: int = 32
+DEFAULT_FOLLOWUP_JUDGE_TIMEOUT_S: float = 6.0
 DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT: int = 6
 FOLLOWUP_TRAIT_MAX_CHARS: int = 36
 VALID_FOLLOWUP_STYLES: frozenset[str] = frozenset({"banter", "add_on", "answer", "stop"})
 SHORT_BIO_MAX_CHARS: int = 120
 SILENT_TOKEN: str = "[SILENT]"
 
+DEFAULT_INITIAL_SECONDARY_NOUL_THRESHOLD: float = 0.62
+DEFAULT_INITIAL_FOLLOWUP_NOUL_THRESHOLD: float = 0.55
+DEFAULT_INITIAL_MAX_TARGETS: int = 2
+DEFAULT_FOLLOWUP_SHOULD_THRESHOLD: float = 0.52
+DEFAULT_FOLLOWUP_CHOICE_OVERRIDE_THRESHOLD: float = 0.68
+FOLLOWUP_STOP_OPTION_KEY: str = "STOP"
+
 _JUDGE_PURPOSES: tuple[str, str] = ("air_judge_a", "air_judge_b")
+_FOLLOWUP_JUDGE_PURPOSES: tuple[str, str] = ("air_judge_b", "air_judge_a")
 _AT_PREFIX_CHARS: frozenset[str] = frozenset({"@", "＠"})
-_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_DECISION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_ERROR_CODE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _safe_error_code(raw_code: Any, fallback: str = "UNKNOWN") -> str:
+    """Normalize an error code or exception class name to a safe ASCII identifier."""
+    cleaned = _SAFE_ERROR_CODE_RE.sub("_", str(raw_code or "").strip()).strip("_")
+    return cleaned[:64] if cleaned else fallback
+
+
+def _format_judge_error_reason(code: str, trace_id: str | None = None) -> str:
+    """Build a stable, user-safe failure reason containing only error code and optional trace ID."""
+    safe_code = _safe_error_code(code)
+    if trace_id:
+        safe_tid = _SAFE_ERROR_CODE_RE.sub("_", str(trace_id).strip()).strip("_")[:64]
+        if safe_tid:
+            return f"judge_error(code={safe_code},trace={safe_tid})"
+    return f"judge_error(code={safe_code})"
 
 
 # ---------------------------------------------------------------------------
@@ -593,262 +621,106 @@ def _pick_least_recently_spoken(
     return min(unspoken_profiles, key=_rank_key)
 
 
-def _extract_json_object_raw(text: str) -> dict[str, Any]:
-    """Extract a single JSON object from raw LLM judge output."""
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("empty judge output")
+# ---------------------------------------------------------------------------
+# Dedicated decision-model request builders & pure interpreters
+# ---------------------------------------------------------------------------
 
-    stripped = text.strip()
-    candidates: list[str] = [stripped]
 
-    for fence_match in _CODE_FENCE_RE.finditer(stripped):
-        inner = fence_match.group(1).strip()
-        if inner:
-            candidates.append(inner)
+def candidate_option_key(index: int) -> str:
+    """Return a guaranteed ASCII `[A-Za-z0-9_-]{1,64}` option key for candidate index."""
+    return f"c{index}"
 
-    for cand in candidates:
-        if cand.startswith("{") and cand.endswith("}"):
-            try:
-                parsed = json.loads(cand)
-                if isinstance(parsed, dict):
-                    return parsed
-            except json.JSONDecodeError:
-                pass
 
-    # Fallback: locate the first balanced JSON object {...}
-    start = stripped.find("{")
-    while start != -1:
-        depth = 0
-        in_str = False
-        escaped = False
-        for i in range(start, len(stripped)):
-            ch = stripped[i]
-            if in_str:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_str = False
+def candidate_speak_question_key(index: int) -> str:
+    """Return a guaranteed ASCII `[A-Za-z0-9_-]{1,64}` noul question key for candidate index."""
+    return f"speak_{index}"
+
+
+def _coerce_probability(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return max(0.0, min(1.0, val))
+
+
+def _get_answer_field(answer: Any, field_name: str) -> Any:
+    if answer is None:
+        return None
+    if isinstance(answer, Mapping):
+        return answer.get(field_name)
+    return getattr(answer, field_name, None)
+
+
+def _extract_noul(answer: Any) -> float | None:
+    """Extract a normalized `[0.0, 1.0]` noul probability from a DecisionAnswer or dict."""
+    val = _coerce_probability(_get_answer_field(answer, "noul"))
+    if val is not None:
+        return val
+    # Fallback: some providers may expose a numeric score for binary questions.
+    return _coerce_probability(_get_answer_field(answer, "score"))
+
+
+def _extract_choice(answer: Any) -> str | None:
+    """Extract the selected choice key from a DecisionAnswer or dict."""
+    raw_choice = _get_answer_field(answer, "choice")
+    if isinstance(raw_choice, str) and raw_choice.strip():
+        return raw_choice.strip()
+    probs = _get_answer_field(answer, "probabilities")
+    if isinstance(probs, Mapping) and probs:
+        best_key: str | None = None
+        best_prob = -1.0
+        for key, raw_p in probs.items():
+            p = _coerce_probability(raw_p)
+            if p is not None and p > best_prob:
+                best_prob = p
+                best_key = str(key).strip()
+        if best_key:
+            return best_key
+    return None
+
+
+def _extract_choice_probability(
+    answer: Any,
+    *lookup_keys: str,
+    option_index: int | None = None,
+) -> float | None:
+    """Extract the probability for a selected choice key from dict or positional list."""
+    probs = _get_answer_field(answer, "probabilities")
+    if isinstance(probs, Mapping):
+        for key in lookup_keys:
+            if not key:
                 continue
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    snippet = stripped[start : i + 1]
-                    try:
-                        parsed = json.loads(snippet)
-                        if isinstance(parsed, dict):
-                            return parsed
-                    except json.JSONDecodeError:
-                        break
-        start = stripped.find("{", start + 1)
-
-    raise ValueError(f"no valid JSON object found in judge output: {stripped[:160]!r}")
+            if key in probs:
+                p = _coerce_probability(probs[key])
+                if p is not None:
+                    return p
+    elif isinstance(probs, (list, tuple)) and option_index is not None:
+        if 0 <= option_index < len(probs):
+            return _coerce_probability(probs[option_index])
+    return None
 
 
-def parse_air_judge_json(
-    raw_content: str,
-    valid_char_ids: Sequence[str],
-) -> tuple[list[str], bool, str]:
-    """Parse and strictly validate Level 4 judge JSON.
-
-    Expected schema:
-      {"targets": ["char_id", ...], "followup": false, "reason": "..."}
-
-    Returns (validated_targets, followup_bool, reason_str).
-    Raises ValueError if JSON is malformed, missing 'targets', or contains only
-    hallucinated/unknown IDs when non-empty.
-    """
-    payload = _extract_json_object_raw(raw_content)
-
-    if "targets" not in payload or not isinstance(payload["targets"], list):
-        raise ValueError("judge JSON missing list field 'targets'")
-
-    raw_targets = payload["targets"]
-    valid_set = set(valid_char_ids)
-
-    validated: list[str] = []
-    unknown: list[Any] = []
-    seen: set[str] = set()
-    for item in raw_targets:
-        if not isinstance(item, str):
-            unknown.append(item)
-            continue
-        cid = item.strip()
-        if cid in valid_set:
-            if cid not in seen:
-                seen.add(cid)
-                validated.append(cid)
-        else:
-            unknown.append(item)
-
-    if raw_targets and not validated:
-        raise ValueError(f"judge returned only unknown target IDs: {unknown!r}")
-
-    if unknown:
-        logger.warning("Air judge included unknown target IDs %r; filtered to %r", unknown, validated)
-
-    raw_followup = payload.get("followup", False)
-    followup = raw_followup if isinstance(raw_followup, bool) else str(raw_followup).lower() == "true"
-    if len(validated) == 0 or len(validated) >= len(valid_set):
-        followup = False
-
-    reason = str(payload.get("reason") or "").strip()
-    return validated, followup, reason
+def _validate_decision_questions(questions: Mapping[str, dict[str, Any]]) -> None:
+    """Enforce ASCII `[A-Za-z0-9_-]{1,64}` constraint on all question & criteria keys."""
+    for q_key, q_spec in questions.items():
+        if not isinstance(q_key, str) or not _DECISION_KEY_RE.match(q_key):
+            raise ValueError(f"invalid decision question key: {q_key!r}")
+        criteria = q_spec.get("criteria")
+        if isinstance(criteria, Mapping):
+            for opt_key in criteria.keys():
+                if not isinstance(opt_key, str) or not _DECISION_KEY_RE.match(opt_key):
+                    raise ValueError(
+                        f"invalid decision option key {opt_key!r} in question {q_key!r}"
+                    )
 
 
-def parse_followup_judge_json(
-    raw_content: str,
-    eligible_profiles: Sequence[CharacterProfile],
-) -> tuple[str | None, str]:
-    """Parse and strictly validate ultra-compact followup judge JSON.
-
-    Expected schema:
-      {"n": "<char_id or null>", "s": "banter|add_on|answer|stop"}
-
-    Validation guarantees:
-    - `n` must be `null` (or empty/`"null"`/`"none"`/`"stop"`) OR match an ID in
-      `eligible_profiles`.
-    - If the model outputs a candidate's name/alias instead of ID, reverse-lookup ONLY when
-      there is a unique exact match in `eligible_profiles`.
-    - Any unknown, ineligible, or ambiguous target raises `ValueError` so the caller safely
-      converges to stop (`None`) with logging.
-    """
-    payload = _extract_json_object_raw(raw_content)
-    if "n" not in payload:
-        raise ValueError("followup judge JSON missing key 'n'")
-
-    raw_n = payload.get("n")
-    raw_s = str(payload.get("s") or "").strip().lower()
-
-    if raw_n is None:
-        return None, "stop"
-    if not isinstance(raw_n, str):
-        raise ValueError(f"followup judge 'n' must be string or null, got {type(raw_n).__name__}")
-
-    cand = raw_n.strip()
-    if not cand or cand.lower() in ("null", "none", "stop"):
-        return None, "stop"
-
-    eligible_ids = {p.id for p in eligible_profiles}
-    matched_id: str | None = None
-    if cand in eligible_ids:
-        matched_id = cand
-    else:
-        # Exact unique name reverse lookup
-        cand_lower = cand.lower()
-        name_matches = [
-            p.id
-            for p in eligible_profiles
-            if p.name.strip() == cand or (cand.isascii() and p.name.strip().lower() == cand_lower)
-        ]
-        if len(name_matches) == 1:
-            matched_id = name_matches[0]
-            logger.info(
-                "Followup judge returned candidate name %r instead of ID; resolved uniquely to %s",
-                cand,
-                matched_id,
-            )
-        elif len(name_matches) > 1:
-            raise ValueError(f"followup judge returned ambiguous candidate name: {cand!r}")
-        else:
-            # Exact unique alias reverse lookup
-            alias_matches = [
-                p.id
-                for p in eligible_profiles
-                if any(
-                    a.strip() == cand or (cand.isascii() and a.strip().lower() == cand_lower)
-                    for a in p.aliases
-                )
-            ]
-            if len(alias_matches) == 1:
-                matched_id = alias_matches[0]
-                logger.info(
-                    "Followup judge returned candidate alias %r instead of ID; resolved uniquely to %s",
-                    cand,
-                    matched_id,
-                )
-            else:
-                raise ValueError(
-                    f"followup judge returned ineligible/unknown target {cand!r} "
-                    f"(eligible={sorted(eligible_ids)!r})"
-                )
-
-    style = raw_s if raw_s in ("banter", "add_on", "answer") else "add_on"
-    return matched_id, style
-
-
-def _build_followup_judge_prompts(
-    *,
-    eligible_profiles: Sequence[CharacterProfile],
-    speak_counts: dict[str, int],
-    last_speaker_id: str,
-    last_speaker_name: str,
-    latest_reply_text: str,
-    recent_messages: Sequence[dict[str, Any]] | None,
-    bot_chain_count: int,
-    max_bot_chain: int,
-    hop_initial_followup: bool = False,
-) -> tuple[str, str]:
-    """Build ultra-compact prompts for 1-second followup director judge (no verbose reason)."""
-    remaining_hops = max(0, max_bot_chain - bot_chain_count)
-    system_prompt = (
-        "你是群聊接力导演。只输出一个极短JSON，禁止输出任何多余文字或解释：\n"
-        '{"n":"候选ID或null","s":"banter|add_on|answer|stop"}\n'
-        "判断规则：\n"
-        "1. n只能填写下方候选ID之一，或填null把话筒交还用户。\n"
-        "2. 若刚回复在调侃/反问/逗某位候选人，或候选人有明显接梗、吃醋插嘴、吐槽或被点名回应的戏份，选她；\n"
-        "   s取值：banter=回嘴调侃，add_on=起哄/吃醋补充，answer=回应点名或提问，stop=收麦。\n"
-        "3. 若话题已自然闭环、只是礼貌附和，或跳数偏高且无明显互动点，果断返回{\"n\":null,\"s\":\"stop\"}。"
-    )
-
-    msg_lines: list[str] = []
-    trimmed_recent = list(recent_messages[-DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT:]) if recent_messages else []
-    for entry in trimmed_recent:
-        if not isinstance(entry, dict):
-            continue
-        sender = str(entry.get("sender_name") or entry.get("sender_id") or "成员").strip()
-        raw_txt = re.sub(r"\s+", " ", str(entry.get("content") or "")).strip()
-        if not raw_txt:
-            continue
-        if len(raw_txt) > 160:
-            raw_txt = raw_txt[:159].rstrip() + "…"
-        msg_lines.append(f"{sender}: {raw_txt}")
-
-    compact_latest = re.sub(r"\s+", " ", str(latest_reply_text or "")).strip()
-    if compact_latest and not is_silent_reply(compact_latest):
-        if len(compact_latest) > 180:
-            compact_latest = compact_latest[:179].rstrip() + "…"
-        already_last = bool(msg_lines) and (compact_latest[:40] in msg_lines[-1])
-        if not already_last:
-            speaker_label = last_speaker_name or last_speaker_id
-            msg_lines.append(f"{speaker_label}: {compact_latest}")
-            if len(msg_lines) > DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT:
-                msg_lines = msg_lines[-DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT:]
-
-    cand_lines: list[str] = []
-    for p in eligible_profiles:
-        trait = _compact_one_line_trait(p.short_bio)
-        cnt = int(speak_counts.get(p.id, 0))
-        cand_lines.append(f"- {p.id} | {p.name} | {trait} | 已说{cnt}次")
-
-    progress_line = f"当前第{bot_chain_count}跳 / 上限{max_bot_chain}跳（剩余{remaining_hops}跳）"
-    if hop_initial_followup:
-        progress_line += "；首轮裁判提示可能有同伴顺势补一句"
-
-    user_prompt = (
-        "【近期对话】\n"
-        + ("\n".join(msg_lines) if msg_lines else "(暂无近期对话)")
-        + "\n\n【合格候选人】\n"
-        + "\n".join(cand_lines)
-        + "\n\n【接力进度】\n"
-        + progress_line
-    )
-    return system_prompt, user_prompt
+def _format_prob(value: float | None) -> str:
+    return f"{value:.2f}" if value is not None else "n/a"
 
 
 def _resolve_quoted_profile(
@@ -891,74 +763,456 @@ def _format_reply_signal_for_judge(
     return ""
 
 
-def _build_judge_prompts(
-    *,
+def build_initial_air_decision_request(
     blackboard: SharedBlackboard,
-    user_message: str,
+    profiles: Sequence[CharacterProfile],
+    user_text: str,
+    *,
     reply_to: dict[str, Any] | None = None,
     quoted_profile: CharacterProfile | None = None,
-    profiles: Sequence[CharacterProfile] | None = None,
     trigger_context: str | None = None,
-) -> tuple[str, str]:
-    """Build compact, deterministic system + user prompts for air_judge_a / air_judge_b."""
-    present_count = len(profiles) if profiles is not None else len(blackboard.participants)
-    if present_count <= 2:
-        selection_rule = (
-            f"当前在场共 {present_count} 位角色，请判断最应该开口回复的角色"
-            f"（0位至最多{present_count}位，按发言先后顺序排列；日常闲聊平时选0~2位避免刷屏）。"
-        )
-    else:
-        selection_rule = (
-            f"当前在场共 {present_count} 位角色，请判断最应该开口回复的角色（按发言先后顺序排列）："
-            f"平时一般选 0~2 位避免刷屏；当遇到全员集合、互相打招呼、合照、新成员登场、"
-            f"或明显需要全员表态时，可选最多 {present_count} 位（全部在场角色）。"
-        )
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Build a single-forward structured decision request `(state, questions)` for Level 4 initial air reading.
 
-    clean_trigger = str(trigger_context or "").strip()
-    if clean_trigger:
-        lead = (
-            "你是多人聊天室的「读空气」发言裁判。请根据在场角色信息、最近共享黑板与本轮触发语境"
-            "（以【本轮触发语境】为主，切勿误把更早的历史消息当成本轮触发），"
-        )
-    else:
-        lead = "你是多人聊天室的「读空气」发言裁判。请根据在场角色信息、最近共享黑板与用户最新消息，"
-
-    system_prompt = (
-        f"{lead}"
-        f"{selection_rule}\n"
-        "严格要求：\n"
-        "1. 只输出一个合法 JSON 对象，禁止输出任何多余文字或解释。\n"
-        '2. 格式固定为：{"targets": ["角色ID"], "followup": false, "reason": "简短中文理由"}\n'
-        "3. targets 只能填写下方提供的角色 ID；若此刻大家都适合保持安静，targets 返回 []。\n"
-        "4. 若本轮还有未发言的在场同伴，且先发言者说完后未发言的在场同伴很可能自然接一句，"
-        "followup 设为 true；若全员均已排入 targets 或无需接话，设为 false。"
-    )
+    All question keys and option keys strictly conform to ASCII `[A-Za-z0-9_-]{1,64}`:
+    - `primary_speaker` (`choice`): `c0`, `c1`, ... -> `"角色名（状态）：简介"`
+    - `speak_{i}` (`noul`): per-candidate direct-response probability
+    - `allow_followup` (`noul`): whether another roommate is likely to naturally chime in afterwards
+    """
+    ordered_profiles: list[CharacterProfile] = []
+    seen_ids: set[str] = set()
+    for p in profiles:
+        if p.id and p.id not in seen_ids:
+            seen_ids.add(p.id)
+            ordered_profiles.append(p)
 
     char_lines: list[str] = []
-    for p in blackboard.participants:
-        bio = truncate_short_bio(p.get("short_bio", ""), SHORT_BIO_MAX_CHARS) or "无简介"
-        char_lines.append(
-            f"- ID={p['id']} | 名称={p['name']} | 状态={p['presence_status']} | 简介={bio}"
-        )
+    primary_criteria: dict[str, str] = {}
+    questions: dict[str, dict[str, Any]] = {}
+
+    for idx, p in enumerate(ordered_profiles):
+        opt_key = candidate_option_key(idx)
+        bio = truncate_short_bio(p.short_bio, SHORT_BIO_MAX_CHARS) or "无简介"
+        char_lines.append(f"- [{opt_key}] {p.name}（状态：{p.presence_status}）｜{bio}")
+        primary_criteria[opt_key] = f"{p.name}（{p.presence_status}）：{bio}"
 
     board_text = blackboard.formatted_text or "(暂无同场历史发言)"
-    latest_text = user_message if user_message.strip() else "(用户发送了图片或空文本)"
+    clean_user = str(user_text or "")
+    latest_text = clean_user if clean_user.strip() else "(用户发送了图片或空文本)"
+    clean_trigger = str(trigger_context or "").strip()
     reply_signal = _format_reply_signal_for_judge(reply_to, quoted_profile)
 
-    sections = [
-        "【在场角色】\n" + "\n".join(char_lines),
-        "【共享黑板（最近同场发言）】\n" + board_text,
-    ]
+    sections: list[str] = []
+    if blackboard.room_key:
+        sections.append(f"【当前房间】\n{blackboard.room_key}")
+    sections.append("【在场角色】\n" + ("\n".join(char_lines) if char_lines else "(暂无在场角色)"))
+    sections.append("【最近共享黑板】\n" + board_text)
     if reply_signal:
         sections.append(reply_signal)
     if clean_trigger:
         sections.append("【本轮触发语境】\n" + clean_trigger)
-        if user_message.strip() and user_message.strip() not in clean_trigger:
-            sections.append("【附带用户备注】\n" + user_message.strip())
+        if clean_user.strip() and clean_user.strip() not in clean_trigger:
+            sections.append("【附带用户备注】\n" + clean_user.strip())
     else:
-        sections.append("【最新用户消息】\n" + latest_text)
-    user_prompt = "\n\n".join(sections)
-    return system_prompt, user_prompt
+        sections.append("【最新用户发言】\n" + latest_text)
+
+    state = "\n\n".join(sections)
+
+    if not ordered_profiles:
+        return state, {}
+
+    questions["primary_speaker"] = {
+        "type": "choice",
+        "instructions": (
+            "结合当前场景、近期对话与最新用户发言，判断哪一位在场角色最适合第一个开口接住用户这句话。"
+        ),
+        "criteria": primary_criteria,
+    }
+
+    for idx, p in enumerate(ordered_profiles):
+        opt_key = candidate_option_key(idx)
+        q_key = candidate_speak_question_key(idx)
+        trait = _compact_one_line_trait(p.short_bio)
+        questions[q_key] = {
+            "type": "noul",
+            "instructions": (
+                f"判断在当前语境下，{p.name}（[{opt_key}]，{p.presence_status}，{trait}）"
+                "是否应该在本轮直接开口回应用户，而不是先安静旁听。"
+            ),
+        }
+
+    questions["allow_followup"] = {
+        "type": "noul",
+        "instructions": (
+            "判断首位角色回复用户之后，同房间的其他同伴是否大概率会有话自然接梗、回嘴或顺势搭腔。"
+        ),
+    }
+
+    _validate_decision_questions(questions)
+    return state, questions
+
+
+def interpret_initial_air_decision(
+    answers: Mapping[str, Any],
+    candidate_ids: Sequence[str],
+    *,
+    secondary_noul_threshold: float = DEFAULT_INITIAL_SECONDARY_NOUL_THRESHOLD,
+    followup_noul_threshold: float = DEFAULT_INITIAL_FOLLOWUP_NOUL_THRESHOLD,
+) -> tuple[list[str], bool, str]:
+    """Deterministically synthesize `(targets, followup, reason)` from Level 4 decision answers.
+
+    Rules:
+    - First speaker is `primary_speaker.choice` (falling back to highest `speak_{i}.noul` if missing/invalid).
+    - Anti-spam bound: at most 1 additional candidate with `speak_{i}.noul >= secondary_noul_threshold`
+      is appended when >= 2 candidates are present, guaranteeing `len(targets) <= 2`.
+    - `followup = (allow_followup.noul >= followup_noul_threshold)`.
+    """
+    ordered_ids = _dedupe_preserve_order(str(cid).strip() for cid in candidate_ids if str(cid).strip())
+    if not ordered_ids:
+        return [], False, "no_candidates"
+    if not isinstance(answers, Mapping) or not answers:
+        raise ValueError("initial decision answers empty or invalid")
+
+    option_key_to_id: dict[str, str] = {
+        candidate_option_key(idx): cid for idx, cid in enumerate(ordered_ids)
+    }
+    id_to_index: dict[str, int] = {cid: idx for idx, cid in enumerate(ordered_ids)}
+
+    speak_nouls: dict[str, float] = {}
+    for idx, cid in enumerate(ordered_ids):
+        q_ans = answers.get(candidate_speak_question_key(idx))
+        if q_ans is None:
+            q_ans = answers.get(f"speak__{cid}")
+        score = _extract_noul(q_ans)
+        if score is not None:
+            speak_nouls[cid] = score
+
+    primary_ans = answers.get("primary_speaker")
+    raw_primary = _extract_choice(primary_ans)
+    primary_id: str | None = None
+    primary_opt_key: str = ""
+    primary_source = "choice"
+
+    if raw_primary is not None:
+        if raw_primary in option_key_to_id:
+            primary_id = option_key_to_id[raw_primary]
+            primary_opt_key = raw_primary
+        elif raw_primary in id_to_index:
+            primary_id = raw_primary
+            primary_opt_key = candidate_option_key(id_to_index[raw_primary])
+        else:
+            logger.warning(
+                "Initial decision primary_speaker returned unknown option %r (candidates=%r); "
+                "falling back to highest speak_* noul",
+                raw_primary,
+                ordered_ids,
+            )
+
+    if primary_id is None:
+        if not speak_nouls:
+            raise ValueError(
+                f"initial decision missing valid primary_speaker ({raw_primary!r}) and speak_* scores"
+            )
+        primary_id = max(
+            speak_nouls.keys(),
+            key=lambda cid: (speak_nouls[cid], -id_to_index[cid]),
+        )
+        primary_opt_key = candidate_option_key(id_to_index[primary_id])
+        primary_source = "speak_noul"
+
+    primary_prob = (
+        _extract_choice_probability(
+            primary_ans,
+            raw_primary or "",
+            primary_opt_key,
+            primary_id,
+            option_index=id_to_index[primary_id],
+        )
+        if primary_source == "choice"
+        else None
+    )
+
+    targets: list[str] = [primary_id]
+    secondary_note = ""
+
+    # Anti-spam rule: include at most 1 extra high-confidence speaker (total targets <= 2).
+    if len(ordered_ids) >= 2 and DEFAULT_INITIAL_MAX_TARGETS >= 2:
+        secondary_candidates = [
+            (speak_nouls[cid], id_to_index[cid], cid)
+            for cid in ordered_ids
+            if cid != primary_id
+            and cid in speak_nouls
+            and speak_nouls[cid] >= secondary_noul_threshold
+        ]
+        if secondary_candidates:
+            secondary_candidates.sort(key=lambda item: (-item[0], item[1]))
+            sec_score, _, sec_id = secondary_candidates[0]
+            targets.append(sec_id)
+            secondary_note = f",secondary={sec_id}(speak={sec_score:.2f})"
+
+    followup_noul = _extract_noul(answers.get("allow_followup"))
+    followup = followup_noul is not None and followup_noul >= followup_noul_threshold
+
+    primary_speak = speak_nouls.get(primary_id)
+    if primary_source == "choice":
+        primary_detail = f"{primary_id}(p={_format_prob(primary_prob)},speak={_format_prob(primary_speak)})"
+    else:
+        primary_detail = f"{primary_id}(from_speak={_format_prob(primary_speak)})"
+
+    reason = (
+        f"decision:primary={primary_detail}{secondary_note},"
+        f"followup={_format_prob(followup_noul)}"
+    )
+    return targets, followup, reason
+
+
+def build_followup_decision_request(
+    room_key: str,
+    recent_entries: Sequence[dict[str, Any]] | None,
+    last_speaker_id: str,
+    last_reply_text: str,
+    eligible_profiles: Sequence[CharacterProfile],
+    bot_chain_count: int,
+    max_bot_chain: int,
+    *,
+    last_speaker_name: str = "",
+    speak_counts: Mapping[str, int] | None = None,
+    hop_initial_followup: bool = False,
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Build a single-forward structured decision request `(state, questions)` for post-reply followup.
+
+    Strictly excludes `last_speaker_id` from candidate options and guarantees ASCII `[A-Za-z0-9_-]{1,64}` keys:
+    - `should_followup` (`noul`): whether another eligible roommate should chime in immediately
+    - `next_speaker` (`choice`): `c0`, `c1`, ... + `"STOP"`
+    - `followup_style` (`choice`): `"banter"`, `"add_on"`, `"answer"`
+    """
+    last_sid = str(last_speaker_id or "").strip()
+    filtered_eligible: list[CharacterProfile] = []
+    seen_ids: set[str] = set()
+    for p in eligible_profiles:
+        cid = str(p.id or "").strip()
+        if not cid or cid in seen_ids:
+            continue
+        if cid == last_sid:
+            logger.warning(
+                "build_followup_decision_request filtered out last_speaker_id=%s from eligible_profiles",
+                last_sid,
+            )
+            continue
+        seen_ids.add(cid)
+        filtered_eligible.append(p)
+
+    msg_lines: list[str] = []
+    trimmed_recent = (
+        list(recent_entries[-DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT:]) if recent_entries else []
+    )
+    for entry in trimmed_recent:
+        if not isinstance(entry, dict):
+            continue
+        sender = str(entry.get("sender_name") or entry.get("sender_id") or "成员").strip()
+        raw_txt = re.sub(r"\s+", " ", str(entry.get("content") or "")).strip()
+        if not raw_txt:
+            continue
+        if len(raw_txt) > 160:
+            raw_txt = raw_txt[:159].rstrip() + "…"
+        msg_lines.append(f"{sender}: {raw_txt}")
+
+    speaker_label = str(last_speaker_name or "").strip() or last_sid or "上一位发言者"
+    compact_latest = re.sub(r"\s+", " ", str(last_reply_text or "")).strip()
+    if compact_latest and not is_silent_reply(compact_latest):
+        if len(compact_latest) > 180:
+            compact_latest = compact_latest[:179].rstrip() + "…"
+        already_last = bool(msg_lines) and (compact_latest[:40] in msg_lines[-1])
+        if not already_last:
+            msg_lines.append(f"{speaker_label}: {compact_latest}")
+            if len(msg_lines) > DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT:
+                msg_lines = msg_lines[-DEFAULT_FOLLOWUP_BLACKBOARD_LIMIT:]
+
+    cand_lines: list[str] = []
+    next_criteria: dict[str, str] = {}
+    for idx, p in enumerate(filtered_eligible):
+        opt_key = candidate_option_key(idx)
+        trait = _compact_one_line_trait(p.short_bio)
+        cnt = int((speak_counts or {}).get(p.id, 0))
+        cand_lines.append(f"- [{opt_key}] {p.name}｜{trait}｜本轮已说{cnt}次")
+        next_criteria[opt_key] = f"{p.name}：{trait}"
+
+    next_criteria[FOLLOWUP_STOP_OPTION_KEY] = (
+        "对话已经自然收束或应该等用户回应，不需要同伴继续接话"
+    )
+
+    remaining_hops = max(0, int(max_bot_chain) - int(bot_chain_count))
+    progress_line = (
+        f"当前第{bot_chain_count}跳 / 上限{max_bot_chain}跳（剩余{remaining_hops}跳）"
+    )
+    if hop_initial_followup:
+        progress_line += "；首轮判断提示可能有同伴顺势接一句"
+
+    sections = [
+        f"【当前房间】\n{room_key}",
+        "【近期对话】\n" + ("\n".join(msg_lines) if msg_lines else "(暂无近期对话)"),
+        f"【最后发言】\n{speaker_label}: {compact_latest or '(无)'}",
+        "【合格候选同伴】\n" + ("\n".join(cand_lines) if cand_lines else "(无合格候选同伴)"),
+        f"【接力深度】\n{progress_line}",
+    ]
+    state = "\n\n".join(sections)
+
+    questions: dict[str, dict[str, Any]] = {
+        "should_followup": {
+            "type": "noul",
+            "instructions": (
+                "判断在最后发言者说完后，另一位合格候选同伴是否应该立刻自然接话、回嘴或吐槽，"
+                "而不是把话筒交还给用户。"
+            ),
+        },
+        "next_speaker": {
+            "type": "choice",
+            "instructions": (
+                "如果有同伴适合紧接着自然接话，请选择最合适的一位候选同伴；"
+                "如果对话已自然收束或应等用户回应，请选择 STOP。"
+            ),
+            "criteria": next_criteria,
+        },
+        "followup_style": {
+            "type": "choice",
+            "instructions": "如果同伴接话，选择最贴合当前氛围的接话风格。",
+            "criteria": {
+                "banter": "吐槽/调侃/拌嘴回嘴",
+                "add_on": "顺着补充/附和/搭腔",
+                "answer": "回应刚被问到的问题或话题",
+            },
+        },
+    }
+    _validate_decision_questions(questions)
+    return state, questions
+
+
+def interpret_followup_decision(
+    answers: Mapping[str, Any],
+    eligible_ids: Sequence[str],
+    last_speaker_id: str,
+    *,
+    should_threshold: float = DEFAULT_FOLLOWUP_SHOULD_THRESHOLD,
+    choice_override_threshold: float = DEFAULT_FOLLOWUP_CHOICE_OVERRIDE_THRESHOLD,
+) -> tuple[str | None, str, str]:
+    """Deterministically interpret followup decision answers into `(next_char_id, style, reason)`.
+
+    Hard invariants:
+    - NEVER returns `last_speaker_id`.
+    - NEVER returns any character not in `eligible_ids`.
+    - Returns `(None, "stop", reason)` when `next_speaker.choice == "STOP"` OR when
+      `should_followup.noul < should_threshold` and `next_speaker.probabilities[choice] < choice_override_threshold`.
+    - Returned `style` is always validated into `{"banter", "add_on", "answer"}` (default `"add_on"`), or `"stop"`.
+    """
+    last_sid = str(last_speaker_id or "").strip()
+    ordered_input_ids = _dedupe_preserve_order(
+        str(cid).strip() for cid in eligible_ids if str(cid).strip()
+    )
+    valid_eligible_set = {cid for cid in ordered_input_ids if cid != last_sid}
+    if not valid_eligible_set:
+        return None, "stop", "no_eligible_candidates"
+    if not isinstance(answers, Mapping) or not answers:
+        return None, "stop", "empty_decision_answers"
+
+    # Preserve positional mapping from `eligible_ids` so an accidental `last_speaker_id` entry
+    # is never silently remapped to another character; it is explicitly rejected below.
+    option_key_to_id: dict[str, str] = {
+        candidate_option_key(idx): cid for idx, cid in enumerate(ordered_input_ids)
+    }
+    id_to_index: dict[str, int] = {cid: idx for idx, cid in enumerate(ordered_input_ids)}
+
+    should_noul = _extract_noul(answers.get("should_followup"))
+    next_ans = answers.get("next_speaker")
+    raw_choice = _extract_choice(next_ans)
+
+    if raw_choice is None:
+        logger.warning(
+            "Followup decision missing valid next_speaker choice (should=%s); stopping chain",
+            _format_prob(should_noul),
+        )
+        return None, "stop", f"missing_next_speaker(should={_format_prob(should_noul)})"
+
+    if raw_choice.upper() == FOLLOWUP_STOP_OPTION_KEY:
+        stop_prob = _extract_choice_probability(
+            next_ans,
+            raw_choice,
+            FOLLOWUP_STOP_OPTION_KEY,
+            option_index=len(ordered_input_ids),
+        )
+        return (
+            None,
+            "stop",
+            f"judge_stop(should={_format_prob(should_noul)},stop_p={_format_prob(stop_prob)})",
+        )
+
+    chosen_id: str | None = None
+    opt_key: str = ""
+    if raw_choice in option_key_to_id:
+        chosen_id = option_key_to_id[raw_choice]
+        opt_key = raw_choice
+    elif raw_choice == last_sid:
+        logger.warning(
+            "Blocked self-consecutive followup choice matching last_speaker_id=%s",
+            last_sid,
+        )
+        return None, "stop", f"blocked_last_speaker({last_sid})"
+    elif raw_choice in id_to_index:
+        chosen_id = raw_choice
+        opt_key = candidate_option_key(id_to_index[raw_choice])
+    else:
+        safe_choice = _redact_diagnostic_text(raw_choice, limit=48)
+        logger.warning(
+            "Blocked ineligible/unknown followup choice=%r (eligible=%r)",
+            safe_choice,
+            sorted(valid_eligible_set),
+        )
+        return None, "stop", f"ineligible_choice({safe_choice})"
+
+    if chosen_id == last_sid:
+        logger.warning(
+            "Blocked self-consecutive followup choice=%r resolving to last_speaker_id=%s",
+            raw_choice,
+            last_sid,
+        )
+        return None, "stop", f"blocked_last_speaker({last_sid})"
+
+    if chosen_id not in valid_eligible_set:
+        logger.warning(
+            "Blocked invalid followup target=%s (eligible=%r)",
+            chosen_id,
+            sorted(valid_eligible_set),
+        )
+        return None, "stop", "blocked_invalid_target"
+
+    choice_prob = _extract_choice_probability(
+        next_ans,
+        raw_choice,
+        opt_key,
+        chosen_id,
+        option_index=id_to_index[chosen_id],
+    )
+    eff_should = should_noul if should_noul is not None else 0.0
+    eff_choice_p = choice_prob if choice_prob is not None else 0.0
+
+    if eff_should < should_threshold and eff_choice_p < choice_override_threshold:
+        return (
+            None,
+            "stop",
+            (
+                f"low_confidence_stop(should={eff_should:.2f}<{should_threshold:.2f},"
+                f"choice_p={eff_choice_p:.2f}<{choice_override_threshold:.2f})"
+            ),
+        )
+
+    raw_style_choice = _extract_choice(answers.get("followup_style"))
+    cleaned_style = raw_style_choice.lower() if raw_style_choice else ""
+    style = cleaned_style if cleaned_style in ("banter", "add_on", "answer") else "add_on"
+
+    return (
+        chosen_id,
+        style,
+        f"judge_{style}(should={eff_should:.2f},choice_p={eff_choice_p:.2f})",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -974,6 +1228,7 @@ class _JudgeAttemptResult:
     targets: list[str] = field(default_factory=list)
     followup: bool = False
     reason: str = ""
+    error_code: str = ""
     error: str = ""
 
 
@@ -986,6 +1241,7 @@ class AirCoordinator:
         settings: Settings,
         llm_client: Any = None,
         timeline_service: TimelineService | None = None,
+        decision_client: Any = None,
         *,
         group_wake_words: Sequence[str] = DEFAULT_GROUP_WAKE_WORDS,
         judge_timeout_s: float = DEFAULT_JUDGE_TIMEOUT_S,
@@ -993,7 +1249,10 @@ class AirCoordinator:
     ) -> None:
         self.db = db
         self.settings = settings
+        # Retained solely for constructor backwards compatibility; AirCoordinator
+        # never calls llm_client.complete() for text-JSON speaker arbitration.
         self.llm_client = llm_client
+        self.decision_client = decision_client
         self.timeline_service = timeline_service or TimelineService(db, settings)
         self.default_group_wake_words: tuple[str, ...] = tuple(group_wake_words)
         self.judge_timeout_s: float = float(judge_timeout_s)
@@ -1432,30 +1691,48 @@ class AirCoordinator:
         return board
 
     # ------------------------------------------------------------------
-    # Level 4 dual-judge concurrent race
+    # Level 4 dual-route dedicated decision-model concurrent race
     # ------------------------------------------------------------------
 
     @staticmethod
     def _extract_route_signature(resolved: Any) -> tuple[str, str | None, str] | None:
-        """Extract canonical `(provider_id, provider_key_id, model_id)` from a resolved LLM route."""
+        """Extract canonical `(provider_id, provider_key_id, model_id)` from a resolved decision route."""
         if resolved is None:
             return None
-        provider_obj = getattr(resolved, "provider", None)
-        model_id_raw = getattr(resolved, "model_id", None)
-        key_id_raw = getattr(resolved, "provider_key_id", None)
 
-        if provider_obj is None and isinstance(resolved, (tuple, list)) and len(resolved) >= 2:
-            provider_obj = resolved[0]
-            model_id_raw = resolved[1]
+        provider_obj: Any = None
+        provider_id = ""
+        model_id_raw: Any = None
+        key_id_raw: Any = None
 
-        if isinstance(provider_obj, dict):
-            provider_id = str(provider_obj.get("id") or "").strip()
-            if key_id_raw is None:
-                key_id_raw = provider_obj.get("provider_key_id")
+        if isinstance(resolved, Mapping):
+            provider_obj = resolved.get("provider")
+            provider_id = str(resolved.get("provider_id") or "").strip()
+            model_id_raw = resolved.get("model_id")
+            key_id_raw = resolved.get("provider_key_id")
         else:
-            provider_id = str(getattr(provider_obj, "id", "") or "").strip()
-            if key_id_raw is None:
-                key_id_raw = getattr(provider_obj, "provider_key_id", None)
+            provider_obj = getattr(resolved, "provider", None)
+            provider_id = str(getattr(resolved, "provider_id", "") or "").strip()
+            model_id_raw = getattr(resolved, "model_id", None)
+            key_id_raw = getattr(resolved, "provider_key_id", None)
+
+            if provider_obj is None and not provider_id and isinstance(resolved, (tuple, list)) and len(resolved) >= 2:
+                provider_obj = resolved[0]
+                model_id_raw = resolved[1]
+
+        if provider_obj is not None:
+            if isinstance(provider_obj, Mapping):
+                if not provider_id:
+                    provider_id = str(provider_obj.get("id") or provider_obj.get("provider_id") or "").strip()
+                if key_id_raw is None:
+                    key_id_raw = provider_obj.get("provider_key_id")
+            else:
+                if not provider_id:
+                    provider_id = str(
+                        getattr(provider_obj, "id", "") or getattr(provider_obj, "provider_id", "") or ""
+                    ).strip()
+                if key_id_raw is None:
+                    key_id_raw = getattr(provider_obj, "provider_key_id", None)
 
         model_id = str(model_id_raw or "").strip()
         if not provider_id or not model_id:
@@ -1466,173 +1743,284 @@ class AirCoordinator:
             provider_key_id = None
         return (provider_id, provider_key_id, model_id)
 
+    @staticmethod
+    def _extract_route_protocol_and_enabled(resolved: Any) -> tuple[str | None, bool | None]:
+        """Extract `(protocol, enabled)` metadata from a resolved decision route dict or object."""
+        if resolved is None:
+            return None, None
+
+        protocol_raw: Any = None
+        enabled_raw: Any = None
+        provider_obj: Any = None
+
+        if isinstance(resolved, Mapping):
+            protocol_raw = resolved.get("protocol")
+            enabled_raw = resolved.get("enabled")
+            provider_obj = resolved.get("provider")
+        else:
+            protocol_raw = getattr(resolved, "protocol", None)
+            enabled_raw = getattr(resolved, "enabled", None)
+            provider_obj = getattr(resolved, "provider", None)
+
+        if provider_obj is not None:
+            if isinstance(provider_obj, Mapping):
+                if protocol_raw is None:
+                    protocol_raw = provider_obj.get("protocol")
+                if enabled_raw is None:
+                    enabled_raw = provider_obj.get("enabled")
+            else:
+                if protocol_raw is None:
+                    protocol_raw = getattr(provider_obj, "protocol", None)
+                if enabled_raw is None:
+                    enabled_raw = getattr(provider_obj, "enabled", None)
+
+        protocol = str(protocol_raw).strip() if protocol_raw is not None and str(protocol_raw).strip() else None
+        enabled = bool(enabled_raw) if enabled_raw is not None else None
+        return protocol, enabled
+
+    @staticmethod
+    def _extract_decision_response(raw_result: Any) -> tuple[Mapping[str, Any] | None, str | None]:
+        """Extract `(answers_mapping, trace_id)` from a DecisionResult object or dict."""
+        if raw_result is None:
+            return None, None
+        if isinstance(raw_result, Mapping):
+            raw_tid = raw_result.get("trace_id")
+            answers = raw_result.get("answers")
+            if answers is None and any(
+                k in raw_result for k in ("primary_speaker", "should_followup", "next_speaker", "allow_followup")
+            ):
+                answers = raw_result
+        else:
+            raw_tid = getattr(raw_result, "trace_id", None)
+            answers = getattr(raw_result, "answers", None)
+
+        trace_id = str(raw_tid).strip() if raw_tid else None
+        return (answers if isinstance(answers, Mapping) else None), trace_id
+
+    async def _is_valid_decision_route(self, purpose: str, resolved: Any) -> bool:
+        """Strictly verify a resolved route uses an enabled `DECISION_PROTOCOLS` provider."""
+        if resolved is None:
+            return False
+
+        protocol, enabled = self._extract_route_protocol_and_enabled(resolved)
+        if enabled is False:
+            logger.info("Air decision route '%s' is disabled; skipping", purpose)
+            return False
+
+        if protocol is not None:
+            if protocol not in DECISION_PROTOCOLS:
+                logger.info(
+                    "Air decision route '%s' uses non-decision protocol=%r (allowed=%s); ignoring",
+                    purpose,
+                    protocol,
+                    sorted(DECISION_PROTOCOLS),
+                )
+                return False
+            return True
+
+        # Defense in depth when a duck-typed route omits `protocol`: cross-check DB if provider exists.
+        sig = self._extract_route_signature(resolved)
+        if sig is not None and self.db is not None:
+            try:
+                row = await self.db.fetchone(
+                    "SELECT protocol, enabled FROM providers WHERE id = ?",
+                    (sig[0],),
+                )
+            except Exception as exc:
+                logger.debug("Skipped DB protocol check for provider_id=%s: %s", sig[0], exc)
+                row = None
+            if row is not None:
+                db_proto = str(row["protocol"] or "").strip()
+                if not bool(row["enabled"]):
+                    logger.info(
+                        "Air decision route '%s' provider_id=%s is disabled in DB; skipping",
+                        purpose,
+                        sig[0],
+                    )
+                    return False
+                if db_proto not in DECISION_PROTOCOLS:
+                    logger.info(
+                        "Air decision route '%s' provider_id=%s uses non-decision protocol=%r (allowed=%s); ignoring",
+                        purpose,
+                        sig[0],
+                        db_proto,
+                        sorted(DECISION_PROTOCOLS),
+                    )
+                    return False
+        return True
+
     async def _select_judge_purposes(self) -> list[str]:
-        """Select active initial L4 judge route purpose(s):
-        - Prefer `air_judge_a`; if `air_judge_b` has a distinct `(provider_id, provider_key_id, model_id)`,
-          run concurrent dual race.
-        - If `air_judge_a` is unconfigured/unavailable, fall back to `air_judge_b` -> `utility_default`.
+        """Select active initial Level 4 decision route purpose(s):
+        - Inspects ONLY `air_judge_a` and `air_judge_b` (NEVER falls back to `utility_default`).
+        - Strictly requires `DECISION_PROTOCOLS` (`decision_systemone` / `decision_gemini`).
+        - When both routes resolve to distinct `(provider_id, provider_key_id, model_id)`,
+          enables concurrent dual-route race; identical targets are deduplicated to one call.
         """
-        if self.llm_client is None:
+        if self.decision_client is None:
+            logger.info("Air initial decision judge disabled: decision_client is not configured")
             return []
 
-        resolve_fn = getattr(self.llm_client, "resolve_route", None)
+        decide_fn = getattr(self.decision_client, "decide", None)
+        if not callable(decide_fn):
+            logger.warning("Air initial decision judge disabled: decision_client lacks decide() method")
+            return []
+
+        resolve_fn = getattr(self.decision_client, "resolve_decision_route", None)
         if not callable(resolve_fn):
-            # Duck-typed test mock implementing complete(purpose=...) without DB routing.
+            # Minimal duck-typed test stub implementing decide(purpose=...) without route resolution.
             return list(_JUDGE_PURPOSES)
-
-        rows = await self.db.fetchall(
-            """
-            SELECT purpose, provider_id, model_id
-            FROM model_routes
-            WHERE purpose IN ('air_judge_a', 'air_judge_b', 'utility_default')
-            """
-        )
-        row_map = {str(r["purpose"]): r for r in rows}
-
-        def _is_explicit(purpose: str) -> bool:
-            r = row_map.get(purpose)
-            return bool(r is not None and r["provider_id"] and r["model_id"] and str(r["model_id"]).strip())
-
-        explicit: list[str] = [p for p in _JUDGE_PURPOSES if _is_explicit(p)]
 
         available: list[str] = []
         seen_signatures: dict[tuple[str, str | None, str], str] = {}
 
-        async def _try_add(purpose: str) -> bool:
+        for purpose in _JUDGE_PURPOSES:
             try:
                 res = resolve_fn(purpose)
                 if inspect.isawaitable(res):
                     res = await res
-                sig = self._extract_route_signature(res)
-                if sig is not None and sig in seen_signatures:
-                    logger.info(
-                        "Air judge route '%s' resolved to identical target %s as '%s'; "
-                        "deduplicating to single call",
-                        purpose,
-                        sig,
-                        seen_signatures[sig],
-                    )
-                    return True
-                if sig is not None:
-                    seen_signatures[sig] = purpose
-                available.append(purpose)
-                return True
             except AppError as exc:
-                logger.warning("Air judge route '%s' unavailable: %s", purpose, exc.message)
+                logger.warning(
+                    "Air decision judge route '%s' unavailable (code=%s): %s",
+                    purpose,
+                    _safe_error_code(exc.code, fallback="APP_ERROR"),
+                    _redact_diagnostic_text(exc.message, limit=120),
+                )
+                continue
             except Exception as exc:
-                logger.warning("Air judge route '%s' resolution error: %s", purpose, exc)
-            return False
+                logger.warning(
+                    "Air decision judge route '%s' resolution error (%s): %s",
+                    purpose,
+                    type(exc).__name__,
+                    _redact_diagnostic_text(exc, limit=120),
+                )
+                continue
 
-        if explicit:
-            for purpose in explicit:
-                await _try_add(purpose)
-            if not available:
-                # Configured judge route(s) unavailable (e.g. disabled provider) -> fall back to utility_default.
-                await _try_add("utility_default")
-            return available
+            if res is None:
+                logger.info(
+                    "Air decision judge route '%s' unconfigured or not bound to decision protocols; skipping",
+                    purpose,
+                )
+                continue
 
-        fallback_order = (
-            ("utility_default",)
-            if _is_explicit("utility_default")
-            else ("air_judge_a", "air_judge_b", "utility_default")
-        )
-        for purpose in fallback_order:
-            if await _try_add(purpose):
-                break
+            if not await self._is_valid_decision_route(purpose, res):
+                continue
+
+            sig = self._extract_route_signature(res)
+            if sig is not None and sig in seen_signatures:
+                logger.info(
+                    "Air decision judge route '%s' resolved to identical target %s as '%s'; "
+                    "deduplicating to single call",
+                    purpose,
+                    sig,
+                    seen_signatures[sig],
+                )
+                continue
+            if sig is not None:
+                seen_signatures[sig] = purpose
+            available.append(purpose)
+
+        if not available:
+            logger.info(
+                "Air initial decision judge disabled/unconfigured for decision protocols; "
+                "falling back to local safe policy"
+            )
         return available
 
     async def _select_followup_judge_purpose(self) -> str | None:
-        """Resolve followup director judge route: `air_judge_b` -> `air_judge_a` -> `utility_default`.
+        """Resolve followup decision route strictly in order: `air_judge_b` -> `air_judge_a`.
 
-        Checks explicit DB rows first so an unconfigured `air_judge_b` properly falls back to
-        `air_judge_a` before `utility_default` (instead of letting `LLMClient.resolve_route`
-        jump directly from `air_judge_b` to `utility_default`).
+        NEVER falls back to `utility_default` or ordinary chat protocols. Returns `None` with
+        a clear INFO log when neither route is bound to `DECISION_PROTOCOLS`, allowing
+        `decide_followup_speaker` to degrade smoothly to `_decide_followup_by_rule`.
         """
-        if self.llm_client is None:
-            return None
-        complete_fn = getattr(self.llm_client, "complete", None)
-        if not callable(complete_fn):
+        if self.decision_client is None:
+            logger.info(
+                "Air followup judge disabled/unconfigured for decision protocols "
+                "(decision_client is None); falling back to rule mode"
+            )
             return None
 
-        resolve_fn = getattr(self.llm_client, "resolve_route", None)
+        decide_fn = getattr(self.decision_client, "decide", None)
+        if not callable(decide_fn):
+            logger.warning(
+                "Air followup judge disabled: decision_client lacks decide() method; "
+                "falling back to rule mode"
+            )
+            return None
+
+        resolve_fn = getattr(self.decision_client, "resolve_decision_route", None)
         if not callable(resolve_fn):
-            # Duck-typed test stub without DB route resolution -> always invoke air_judge_b.
+            # Minimal duck-typed test stub implementing decide(purpose=...) without route resolution.
             return "air_judge_b"
 
-        rows = await self.db.fetchall(
-            """
-            SELECT purpose, provider_id, model_id
-            FROM model_routes
-            WHERE purpose IN ('air_judge_b', 'air_judge_a', 'utility_default')
-            """
-        )
-        row_map = {str(r["purpose"]): r for r in rows}
-        priority_order = ("air_judge_b", "air_judge_a", "utility_default")
-        explicit_candidates = [
-            p
-            for p in priority_order
-            if (r := row_map.get(p)) is not None
-            and r["provider_id"]
-            and r["model_id"]
-            and str(r["model_id"]).strip()
-        ]
-        candidates = explicit_candidates if explicit_candidates else list(priority_order)
-
-        for purpose in candidates:
+        for purpose in _FOLLOWUP_JUDGE_PURPOSES:
             try:
                 res = resolve_fn(purpose)
                 if inspect.isawaitable(res):
                     res = await res
-                if res is not None:
-                    return purpose
             except AppError as exc:
-                logger.warning("Air followup judge route '%s' unavailable: %s", purpose, exc.message)
+                logger.warning(
+                    "Air followup decision route '%s' unavailable (code=%s): %s",
+                    purpose,
+                    _safe_error_code(exc.code, fallback="APP_ERROR"),
+                    _redact_diagnostic_text(exc.message, limit=120),
+                )
+                continue
             except Exception as exc:
-                logger.warning("Air followup judge route '%s' resolution error: %s", purpose, exc)
+                logger.warning(
+                    "Air followup decision route '%s' resolution error (%s): %s",
+                    purpose,
+                    type(exc).__name__,
+                    _redact_diagnostic_text(exc, limit=120),
+                )
+                continue
 
+            if res is None:
+                continue
+            if await self._is_valid_decision_route(purpose, res):
+                return purpose
+
+        logger.info(
+            "Air followup judge disabled/unconfigured for decision protocols; "
+            "falling back to rule mode"
+        )
         return None
 
     async def has_followup_judge_route(self) -> bool:
-        """Return True if a followup judge route (`air_judge_b`/`air_judge_a`/`utility_default`) is usable."""
+        """Return True if a dedicated decision followup route (`air_judge_b` / `air_judge_a`) is usable."""
         return (await self._select_followup_judge_purpose()) is not None
 
     async def _invoke_single_judge(
         self,
         *,
         purpose: str,
-        system_prompt: str,
-        user_prompt: str,
+        state: str,
+        questions: dict[str, dict[str, Any]],
         manifest: dict[str, Any],
         timeout_s: float,
         valid_char_ids: Sequence[str],
         cancel_event: asyncio.Event,
     ) -> _JudgeAttemptResult:
-        """Invoke one judge route and parse its JSON response, preserving trace_id on failure."""
-        complete_fn = getattr(self.llm_client, "complete", None)
-        if not callable(complete_fn):
+        """Invoke one dedicated decision route and interpret its structured answers."""
+        decide_fn = getattr(self.decision_client, "decide", None)
+        if not callable(decide_fn):
             return _JudgeAttemptResult(
                 purpose=purpose,
                 ok=False,
-                error="RuntimeError: llm_client lacks complete() method",
+                error_code="ERR_DECISION_CLIENT_UNAVAILABLE",
+                error="ERR_DECISION_CLIENT_UNAVAILABLE: decision_client lacks decide() method",
             )
 
         candidate_kwargs: dict[str, Any] = {
             "purpose": purpose,
-            "system_prompt": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
-            "manifest": manifest,
-            "character_id": None,
-            "params": {
-                "temperature": 0.0,
-                "max_tokens": DEFAULT_JUDGE_MAX_TOKENS,
-                "timeout_s": timeout_s,
-                "disable_thinking": True,
-            },
+            "state": state,
+            "questions": questions,
+            "timeout_s": timeout_s,
             "cancel_event": cancel_event,
-            "disable_thinking": True,
+            "manifest": manifest,
         }
 
-        sig = inspect.signature(complete_fn)
+        sig = inspect.signature(decide_fn)
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         call_kwargs = (
             candidate_kwargs
@@ -1642,11 +2030,11 @@ class AirCoordinator:
 
         trace_id: str | None = None
         try:
-            llm_res = await complete_fn(**call_kwargs)
-            raw_tid = getattr(llm_res, "trace_id", None)
-            trace_id = str(raw_tid) if raw_tid else None
-            content = llm_res if isinstance(llm_res, str) else getattr(llm_res, "content", "")
-            targets, followup, reason = parse_air_judge_json(str(content or ""), valid_char_ids)
+            decision_res = await decide_fn(**call_kwargs)
+            answers, trace_id = self._extract_decision_response(decision_res)
+            if answers is None:
+                raise ValueError("decision response missing answers mapping")
+            targets, followup, reason = interpret_initial_air_decision(answers, valid_char_ids)
             return _JudgeAttemptResult(
                 purpose=purpose,
                 ok=True,
@@ -1660,18 +2048,24 @@ class AirCoordinator:
         except AppError as exc:
             if trace_id is None and isinstance(exc.detail, dict) and exc.detail.get("trace_id"):
                 trace_id = str(exc.detail["trace_id"])
+            safe_code = _safe_error_code(exc.code, fallback="APP_ERROR")
+            safe_summary = _redact_diagnostic_text(exc.message, limit=120)
             return _JudgeAttemptResult(
                 purpose=purpose,
                 ok=False,
                 trace_id=trace_id,
-                error=f"{exc.code}: {exc.message}",
+                error_code=safe_code,
+                error=f"{safe_code}: {safe_summary}" if safe_summary else safe_code,
             )
         except Exception as exc:
+            safe_code = _safe_error_code(type(exc).__name__, fallback="ERROR")
+            safe_summary = _redact_diagnostic_text(exc, limit=120)
             return _JudgeAttemptResult(
                 purpose=purpose,
                 ok=False,
                 trace_id=trace_id,
-                error=f"{type(exc).__name__}: {exc}",
+                error_code=safe_code,
+                error=f"{safe_code}: {safe_summary}" if safe_summary else safe_code,
             )
 
     @staticmethod
@@ -1719,7 +2113,7 @@ class AirCoordinator:
         cancel_event: asyncio.Event | None = None,
         trigger_context: str | None = None,
     ) -> AirDecision:
-        """Run concurrent race across air_judge_a / air_judge_b with FIRST_COMPLETED & fallback."""
+        """Run concurrent decision-model race across `air_judge_a` / `air_judge_b` with FIRST_COMPLETED & safe fallback."""
         start_mono = time.monotonic()
         if cancel_event is not None and cancel_event.is_set():
             logger.info(
@@ -1745,7 +2139,7 @@ class AirCoordinator:
                 else self._pick_fallback_recent(profiles, blackboard)
             )
             logger.warning(
-                "Air judge unavailable (no configured routes) for room_key=%s; "
+                "Air decision judge unavailable (no configured decision routes) for room_key=%s; "
                 "falling back to fallback_recent=%s",
                 room_key,
                 fallback_id,
@@ -1754,38 +2148,35 @@ class AirCoordinator:
                 targets=[fallback_id],
                 followup=False,
                 level="fallback_recent",
-                reason="no_judge_routes_configured",
+                reason="no_decision_routes_configured",
                 judge_trace_ids=[],
                 fallback_used=True,
             )
 
         clean_trigger = str(trigger_context or "").strip()
-        system_prompt, user_prompt = _build_judge_prompts(
-            blackboard=blackboard,
-            user_message=user_message,
+        state, questions = build_initial_air_decision_request(
+            blackboard,
+            profiles,
+            user_message,
             reply_to=reply_to,
             quoted_profile=quoted_profile,
-            profiles=profiles,
             trigger_context=clean_trigger or None,
         )
 
         base_manifest: dict[str, Any] = {
             "component": "air_coordinator",
+            "mode": "decision",
             "room_key": room_key,
             "present_character_ids": valid_char_ids,
             "blackboard_count": len(blackboard.entries),
             "blackboard_latest_seq": blackboard.latest_seq,
             "judge_purposes": list(purposes),
+            "question_keys": list(questions.keys()),
             "slots": [
                 {
-                    "slot_key": "air_judge_system",
-                    "chars": len(system_prompt),
-                    "rendered_text": system_prompt,
-                },
-                {
-                    "slot_key": "air_judge_blackboard",
-                    "chars": len(user_prompt),
-                    "rendered_text": user_prompt,
+                    "slot_key": "air_decision_state",
+                    "chars": len(state),
+                    "rendered_text": state,
                 },
             ],
         }
@@ -1800,8 +2191,8 @@ class AirCoordinator:
             task = asyncio.create_task(
                 self._invoke_single_judge(
                     purpose=purpose,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
+                    state=state,
+                    questions=questions,
                     manifest=manifest_copy,
                     timeout_s=timeout_s,
                     valid_char_ids=valid_char_ids,
@@ -1818,11 +2209,27 @@ class AirCoordinator:
             else None
         )
         trace_ids: list[str] = []
-        failures: list[str] = []
+        failure_reasons: list[str] = []
+        log_failure_summaries: list[str] = []
 
         loop = asyncio.get_running_loop()
         effective_timeout = max(0.05, float(timeout_s))
         deadline = loop.time() + effective_timeout
+
+        def _consume_late_race_exception(task: asyncio.Task[Any]) -> None:
+            if task.cancelled():
+                return
+            try:
+                exc = task.exception()
+            except asyncio.CancelledError:
+                return
+            if exc is not None:
+                logger.debug(
+                    "Swallowed late exception from cancelled air judge task (room_key=%s): %s: %s",
+                    room_key,
+                    type(exc).__name__,
+                    _redact_diagnostic_text(exc, limit=120),
+                )
 
         async def _cancel_remaining(remaining_tasks: set[asyncio.Task[Any]]) -> None:
             if not remaining_tasks:
@@ -1832,15 +2239,17 @@ class AirCoordinator:
                 c_ev.set()
                 if not t.done():
                     t.cancel()
-                    logger.debug("Cancelled slower/timed-out air judge task: %s", p_name)
+                    logger.debug("Cancelled slower/timed-out air decision task: %s", p_name)
             # Reap cancelled tasks cleanly without letting a misbehaving task stall shutdown.
             done_reap, still_running = await asyncio.wait(remaining_tasks, timeout=0.25)
             for t in done_reap:
                 if not t.cancelled():
                     _ = t.exception()
             if still_running:
+                for t in still_running:
+                    t.add_done_callback(_consume_late_race_exception)
                 logger.warning(
-                    "Some cancelled air judge tasks did not exit within 250ms: %s",
+                    "Some cancelled air decision tasks did not exit within 250ms: %s",
                     [tasks[t][0] for t in still_running],
                 )
 
@@ -1865,7 +2274,8 @@ class AirCoordinator:
 
                 remaining_s = deadline - loop.time()
                 if remaining_s <= 0:
-                    failures.append(f"timeout({effective_timeout:.2f}s)")
+                    failure_reasons.append("judge_timeout")
+                    log_failure_summaries.append(f"timeout({effective_timeout:.2f}s)")
                     break
 
                 wait_set: set[asyncio.Task[Any]] = set(pending)
@@ -1878,7 +2288,8 @@ class AirCoordinator:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
-                    failures.append(f"timeout({effective_timeout:.2f}s)")
+                    failure_reasons.append("judge_timeout")
+                    log_failure_summaries.append(f"timeout({effective_timeout:.2f}s)")
                     break
 
                 if cancel_waiter is not None and cancel_waiter in done and cancel_event is not None and cancel_event.is_set():
@@ -1905,17 +2316,21 @@ class AirCoordinator:
                 for finished in judge_done:
                     purpose_name, _ = tasks[finished]
                     if finished.cancelled():
-                        failures.append(f"{purpose_name}:cancelled")
+                        failure_reasons.append("judge_cancelled")
+                        log_failure_summaries.append(f"{purpose_name}:cancelled")
                         continue
                     exc = finished.exception()
                     if exc is not None:
+                        exc_code = _safe_error_code(type(exc).__name__, fallback="ERROR")
                         logger.warning(
-                            "Air judge '%s' raised unexpected error in room_key=%s: %s",
+                            "Air decision judge '%s' raised unexpected error in room_key=%s (%s): %s",
                             purpose_name,
                             room_key,
-                            exc,
+                            exc_code,
+                            _redact_diagnostic_text(exc, limit=120),
                         )
-                        failures.append(f"{purpose_name}:{type(exc).__name__}")
+                        failure_reasons.append(_format_judge_error_reason(exc_code))
+                        log_failure_summaries.append(f"{purpose_name}:{exc_code}")
                         continue
 
                     attempt: _JudgeAttemptResult = finished.result()
@@ -1923,23 +2338,31 @@ class AirCoordinator:
                         trace_ids.append(attempt.trace_id)
 
                     if not attempt.ok:
+                        safe_code = _safe_error_code(attempt.error_code, fallback="UNKNOWN")
                         logger.warning(
-                            "Air judge '%s' failed/invalid in room_key=%s (trace_id=%s): %s",
+                            "Air decision judge '%s' failed/invalid in room_key=%s (trace_id=%s, code=%s): %s",
                             attempt.purpose,
                             room_key,
                             attempt.trace_id,
+                            safe_code,
                             attempt.error,
                         )
-                        failures.append(f"{attempt.purpose}:{attempt.error}")
+                        failure_reasons.append(
+                            _format_judge_error_reason(safe_code, attempt.trace_id)
+                        )
+                        log_failure_summaries.append(
+                            f"{attempt.purpose}:{safe_code}"
+                            + (f"(trace={attempt.trace_id})" if attempt.trace_id else "")
+                        )
                         continue
 
-                    # Winner found: immediately cancel any slower judge task(s)!
+                    # Winner found: immediately cancel any slower decision task(s)!
                     await _cancel_remaining(pending)
                     pending = set()
 
                     if not attempt.targets:
                         logger.info(
-                            "Air judge '%s' returned Level 5 silent decision for room_key=%s: %s",
+                            "Air decision judge '%s' returned Level 5 silent decision for room_key=%s: %s",
                             attempt.purpose,
                             room_key,
                             attempt.reason,
@@ -1976,19 +2399,21 @@ class AirCoordinator:
             if quoted_profile is not None
             else self._pick_fallback_recent(profiles, blackboard)
         )
-        failure_summary = "; ".join(failures) if failures else "all_judges_failed"
+        deduped_reasons = _dedupe_preserve_order(failure_reasons)
+        safe_reason = ";".join(deduped_reasons) if deduped_reasons else "judge_error"
+        log_summary = "; ".join(log_failure_summaries) if log_failure_summaries else "all_judges_failed"
         logger.warning(
-            "All air judges failed/timed out in room_key=%s (%s); "
+            "All air decision judges failed/timed out in room_key=%s (%s); "
             "falling back to fallback_recent=%s",
             room_key,
-            failure_summary,
+            log_summary,
             fallback_id,
         )
         return AirDecision(
             targets=[fallback_id],
             followup=False,
             level="fallback_recent",
-            reason=f"judge_failed_fallback_recent:{failure_summary}",
+            reason=safe_reason,
             judge_trace_ids=trace_ids,
             fallback_used=True,
         )
@@ -2157,7 +2582,7 @@ class AirCoordinator:
                 ),
             )
 
-        # Level 4 (~0.4s): Dual small-model concurrent race judge (with Level 5 silence & fallback).
+        # Level 4: Dedicated decision-model concurrent race judge (with safe fallback_recent).
         blackboard = await self.build_shared_blackboard(
             room_key,
             [p.id for p in profiles],
@@ -2345,51 +2770,52 @@ class AirCoordinator:
         timeout_s: float,
         cancel_event: asyncio.Event | None,
     ) -> FollowupDecision:
-        """Invoke the compact followup director judge with strict timeout and instant cancellation."""
+        """Invoke the dedicated followup decision model with strict timeout and instant cancellation."""
         start_mono = time.monotonic()
-        complete_fn = getattr(self.llm_client, "complete", None)
-        if not callable(complete_fn):
+        decide_fn = getattr(self.decision_client, "decide", None)
+        if not callable(decide_fn):
             return FollowupDecision(
                 next_char_id=None,
                 style="stop",
-                reason="judge_unavailable",
+                reason="decision_client_unavailable",
                 path="judge_fallback_stop",
                 latency_ms=0,
                 purpose=purpose,
             )
 
-        system_prompt, user_prompt = _build_followup_judge_prompts(
-            eligible_profiles=safe_eligible,
-            speak_counts=speak_counts,
-            last_speaker_id=last_speaker_id,
+        filtered_eligible = [p for p in safe_eligible if p.id and p.id != last_speaker_id]
+        eligible_ids = [p.id for p in filtered_eligible]
+        eligible_id_set = set(eligible_ids)
+
+        state, questions = build_followup_decision_request(
+            room_key,
+            recent_messages,
+            last_speaker_id,
+            latest_reply_text,
+            filtered_eligible,
+            bot_chain_count,
+            max_bot_chain,
             last_speaker_name=last_speaker_name,
-            latest_reply_text=latest_reply_text,
-            recent_messages=recent_messages,
-            bot_chain_count=bot_chain_count,
-            max_bot_chain=max_bot_chain,
+            speak_counts=speak_counts,
             hop_initial_followup=hop_initial_followup,
         )
 
         effective_timeout = max(0.05, float(timeout_s))
-        eligible_ids = [p.id for p in safe_eligible]
         manifest: dict[str, Any] = {
             "component": "air_followup_judge",
+            "mode": "decision",
             "purpose": purpose,
             "room_key": room_key,
             "last_speaker_id": last_speaker_id,
             "eligible_character_ids": eligible_ids,
             "bot_chain_count": bot_chain_count,
             "max_bot_chain": max_bot_chain,
+            "question_keys": list(questions.keys()),
             "slots": [
                 {
-                    "slot_key": "air_followup_system",
-                    "chars": len(system_prompt),
-                    "rendered_text": system_prompt,
-                },
-                {
-                    "slot_key": "air_followup_context",
-                    "chars": len(user_prompt),
-                    "rendered_text": user_prompt,
+                    "slot_key": "air_followup_decision_state",
+                    "chars": len(state),
+                    "rendered_text": state,
                 },
             ],
         }
@@ -2398,20 +2824,13 @@ class AirCoordinator:
         internal_cancel = asyncio.Event()
         candidate_kwargs: dict[str, Any] = {
             "purpose": purpose,
-            "system_prompt": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
-            "manifest": manifest,
-            "character_id": None,
-            "params": {
-                "temperature": 0.0,
-                "max_tokens": DEFAULT_FOLLOWUP_JUDGE_MAX_TOKENS,
-                "timeout_s": effective_timeout,
-                "disable_thinking": True,
-            },
+            "state": state,
+            "questions": questions,
+            "timeout_s": effective_timeout,
             "cancel_event": internal_cancel,
-            "disable_thinking": True,
+            "manifest": manifest,
         }
-        sig = inspect.signature(complete_fn)
+        sig = inspect.signature(decide_fn)
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         call_kwargs = (
             candidate_kwargs
@@ -2439,7 +2858,7 @@ class AirCoordinator:
             )
 
         judge_task = asyncio.create_task(
-            complete_fn(**call_kwargs),
+            decide_fn(**call_kwargs),
             name=f"air-followup-judge-{purpose}",
         )
         cancel_waiter: asyncio.Task[Any] | None = (
@@ -2460,12 +2879,12 @@ class AirCoordinator:
                 return
             if exc is not None:
                 logger.debug(
-                    "Swallowed late exception from aborted followup judge task "
+                    "Swallowed late exception from aborted followup decision task "
                     "(room_key=%s, purpose=%s): %s: %s",
                     room_key,
                     purpose,
                     type(exc).__name__,
-                    exc,
+                    _redact_diagnostic_text(exc, limit=120),
                 )
 
         def _attach_late_reaper(task: asyncio.Task[Any]) -> None:
@@ -2524,7 +2943,7 @@ class AirCoordinator:
             if judge_task not in done:
                 await _abort_judge_task()
                 logger.warning(
-                    "Air followup judge '%s' timed out after %.2fs in room_key=%s; stopping chain safely",
+                    "Air followup decision '%s' timed out after %.2fs in room_key=%s; stopping chain safely",
                     purpose,
                     effective_timeout,
                     room_key,
@@ -2561,14 +2980,21 @@ class AirCoordinator:
 
             exc = judge_task.exception()
             if exc is not None:
-                if isinstance(exc, AppError) and isinstance(exc.detail, dict) and exc.detail.get("trace_id"):
-                    trace_id = str(exc.detail["trace_id"])
-                err_desc = f"{type(exc).__name__}: {exc}"
+                if isinstance(exc, AppError):
+                    if isinstance(exc.detail, dict) and exc.detail.get("trace_id"):
+                        trace_id = str(exc.detail["trace_id"])
+                    err_code = _safe_error_code(exc.code, fallback="APP_ERROR")
+                    safe_summary = _redact_diagnostic_text(exc.message, limit=120)
+                else:
+                    err_code = _safe_error_code(type(exc).__name__, fallback="ERROR")
+                    safe_summary = _redact_diagnostic_text(exc, limit=120)
+                err_desc = f"{err_code}: {safe_summary}" if safe_summary else err_code
                 logger.warning(
-                    "Air followup judge '%s' failed in room_key=%s (trace_id=%s): %s",
+                    "Air followup decision '%s' failed in room_key=%s (trace_id=%s, code=%s): %s",
                     purpose,
                     room_key,
                     trace_id,
+                    err_code,
                     err_desc,
                 )
                 logger.info(
@@ -2581,7 +3007,7 @@ class AirCoordinator:
                     eligible_ids,
                     bot_chain_count,
                     max_bot_chain,
-                    err_desc[:160],
+                    err_code,
                 )
                 return FollowupDecision(
                     next_char_id=None,
@@ -2593,21 +3019,16 @@ class AirCoordinator:
                     purpose=purpose,
                 )
 
-            llm_res = judge_task.result()
-            raw_tid = getattr(llm_res, "trace_id", None)
-            trace_id = str(raw_tid) if raw_tid else None
-            raw_content = llm_res if isinstance(llm_res, str) else getattr(llm_res, "content", "")
+            decision_res = judge_task.result()
+            answers, trace_id = self._extract_decision_response(decision_res)
 
-            try:
-                next_char_id, style = parse_followup_judge_json(str(raw_content or ""), safe_eligible)
-            except Exception as parse_exc:
+            if answers is None or not answers:
+                err_msg = "decision response missing non-empty answers"
                 logger.warning(
-                    "Air followup judge '%s' returned invalid/ineligible output in room_key=%s "
-                    "(trace_id=%s): %s",
+                    "Air followup decision '%s' returned invalid/empty answers in room_key=%s (trace_id=%s)",
                     purpose,
                     room_key,
                     trace_id,
-                    parse_exc,
                 )
                 logger.info(
                     "air_followup_judge room_key=%s purpose=%s status=invalid next_char_id=None "
@@ -2619,7 +3040,7 @@ class AirCoordinator:
                     eligible_ids,
                     bot_chain_count,
                     max_bot_chain,
-                    str(parse_exc)[:160],
+                    err_msg,
                 )
                 return FollowupDecision(
                     next_char_id=None,
@@ -2631,17 +3052,27 @@ class AirCoordinator:
                     purpose=purpose,
                 )
 
-            # Final iron-rule guard: NEVER allow next_char_id == last_speaker_id.
-            if next_char_id is not None and next_char_id == last_speaker_id:
+            next_char_id, style, reason = interpret_followup_decision(
+                answers,
+                eligible_ids,
+                last_speaker_id,
+            )
+
+            # Final iron-rule guard: NEVER allow next_char_id == last_speaker_id or ineligible ID.
+            if next_char_id is not None and (
+                next_char_id == last_speaker_id or next_char_id not in eligible_id_set
+            ):
                 logger.warning(
-                    "Blocked self-consecutive followup %s == last_speaker_id in room_key=%s",
+                    "Blocked invalid/self-consecutive followup %s (last_speaker=%s, eligible=%s) in room_key=%s",
                     next_char_id,
+                    last_speaker_id,
+                    eligible_ids,
                     room_key,
                 )
                 next_char_id = None
                 style = "stop"
+                reason = "blocked_invalid_target"
 
-            reason = f"judge_{style}" if next_char_id is not None else "judge_stop"
             logger.info(
                 "air_followup_judge room_key=%s purpose=%s status=ok next_char_id=%s "
                 "style=%s latency_ms=%d trace_id=%s eligible=%s bot_chain=%d/%d detail=%s",
@@ -2862,7 +3293,7 @@ class AirCoordinator:
                 )
             )
 
-        # 4. Smart compact director judge (`air_judge_b` -> `air_judge_a` -> `utility_default`).
+        # 4. Dedicated decision-model followup director (`air_judge_b` -> `air_judge_a`, no `utility_default`).
         judge_purpose = await self._select_followup_judge_purpose()
         if judge_purpose is None:
             fallback_dec = self._decide_followup_by_rule(
@@ -2880,7 +3311,7 @@ class AirCoordinator:
             )
             logger.info(
                 "air_followup_judge room_key=%s purpose=none status=fallback_rule next_char_id=%s "
-                "style=%s latency_ms=0 trace_id=None eligible=%s bot_chain=%d/%d detail=no_judge_route_configured",
+                "style=%s latency_ms=0 trace_id=None eligible=%s bot_chain=%d/%d detail=no_decision_route_configured",
                 room_key,
                 fallback_dec.next_char_id,
                 fallback_dec.style,

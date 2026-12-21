@@ -227,6 +227,38 @@ function startMockUpstream() {
       });
       return;
     }
+    if (req.method === 'POST' && req.url === '/v1/systemone') {
+      let bodyStr = '';
+      req.on('data', (c) => {
+        bodyStr += c;
+      });
+      req.on('end', () => {
+        const body = JSON.parse(bodyStr || '{}');
+        state.airJudgeCalls.push({
+          model: body.model,
+          protocol: 'decision_systemone',
+          questionKeys: Object.keys(body.questions || {}),
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            answers: {
+              primary_speaker: {
+                type: 'choice',
+                choice: 'c1',
+                probabilities: { c0: 0.15, c1: 0.85 },
+                confidence: 0.85,
+              },
+              speak_0: { type: 'noul', noul: 0.2, confidence: 0.8 },
+              speak_1: { type: 'noul', noul: 0.9, confidence: 0.9 },
+              allow_followup: { type: 'noul', noul: 0.2, confidence: 0.8 },
+            },
+            usage: { input_tokens: 64, output_tokens: 0 },
+          }),
+        );
+      });
+      return;
+    }
     if (req.method === 'POST' && req.url === '/v1/chat/completions') {
       let bodyStr = '';
       req.on('data', (c) => {
@@ -763,11 +795,20 @@ async function main() {
           is_aether_tunnel: false,
           models: ['mock-cheap-mini', 'mock-embed-8d'],
         });
+        await req('/api/providers', 'POST', {
+          id: 'prov_m3_decision',
+          name: '[STUB] M3 Air Decision',
+          protocol: 'decision_systemone',
+          base_url: mockUrl,
+          api_key: 'sk-stub-m3-decision-3333',
+          is_aether_tunnel: false,
+          models: ['mock-decision-jev'],
+        });
         await req('/api/model-routes', 'PUT', {
           routes: [
             { purpose: 'chat_main', provider_id: 'prov_m3_main', model_id: 'mock-rp-main' },
             { purpose: 'utility_default', provider_id: 'prov_m3_util', model_id: 'mock-cheap-mini' },
-            { purpose: 'air_judge_a', provider_id: 'prov_m3_util', model_id: 'mock-cheap-mini' },
+            { purpose: 'air_judge_a', provider_id: 'prov_m3_decision', model_id: 'mock-decision-jev' },
             { purpose: 'schedule_planner', provider_id: 'prov_m3_util', model_id: 'mock-cheap-mini' },
             { purpose: 'schedule_revisor', provider_id: 'prov_m3_util', model_id: 'mock-cheap-mini' },
             { purpose: 'memory_summarizer', provider_id: 'prov_m3_util', model_id: 'mock-cheap-mini' },

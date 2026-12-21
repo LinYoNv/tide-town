@@ -897,36 +897,70 @@ async def test_providers_api_secret_isolation_probe_readonly_and_routes(tmp_path
             assert fb_model == "Qwen/Qwen2.5-7B-Instruct"
             assert fb_params["temperature"] == 0.2
 
-            # Now configure chat_main explicitly and call apply-utility-default
+            # Also bind air_judge_a to a dedicated decision provider while keeping air_judge_b unset
+            r_dec_prov = await api.post(
+                "/api/providers",
+                json={
+                    "id": "prov_decision",
+                    "name": "专职决策模型",
+                    "protocol": "decision_systemone",
+                    "base_url": "http://mock-decision.local/v1",
+                    "api_key": "sk-decision-7788",
+                    "models": ["jev-latest"],
+                },
+            )
+            assert r_dec_prov.status_code == 201
+
+            # Now configure chat_main + air_judge_a explicitly and call apply-utility-default
             r_set_main = await api.put(
                 "/api/model-routes",
                 json={
-                    "purpose": "chat_main",
-                    "provider_id": "prov_main",
-                    "model_id": "saved-only-model",
+                    "routes": [
+                        {
+                            "purpose": "chat_main",
+                            "provider_id": "prov_main",
+                            "model_id": "saved-only-model",
+                        },
+                        {
+                            "purpose": "air_judge_a",
+                            "provider_id": "prov_decision",
+                            "model_id": "jev-latest",
+                        },
+                    ]
                 },
             )
             assert r_set_main.status_code == 200
 
             r_apply = await api.post("/api/model-routes/apply-utility-default")
             assert r_apply.status_code == 200
-            applied_routes = {r["purpose"]: r for r in r_apply.json()["routes"]}
+            apply_payload = r_apply.json()
+            applied_routes = {r["purpose"]: r for r in apply_payload["routes"]}
 
-            assert applied_routes["chat_main"]["provider_id"] == "prov_main"
-            assert applied_routes["chat_main"]["model_id"] == "saved-only-model"
-            assert applied_routes["embedding"]["provider_id"] is None
-            assert applied_routes["rerank"]["provider_id"] is None
-
-            for p_name in (
-                "air_judge_a",
-                "air_judge_b",
+            expected_utility_text_purposes = (
                 "schedule_planner",
                 "schedule_revisor",
                 "memory_summarizer",
                 "persona_judge",
                 "backstage",
                 "chat_image_prompt",
-            ):
+            )
+            assert set(apply_payload["applied_purposes"]) == set(expected_utility_text_purposes)
+            assert apply_payload["applied_count"] == len(expected_utility_text_purposes)
+            assert "air_judge_a" not in apply_payload["applied_purposes"]
+            assert "air_judge_b" not in apply_payload["applied_purposes"]
+            assert {"air_judge_a", "air_judge_b", "embedding", "rerank"} <= set(apply_payload["skipped_purposes"])
+
+            assert applied_routes["chat_main"]["provider_id"] == "prov_main"
+            assert applied_routes["chat_main"]["model_id"] == "saved-only-model"
+            assert applied_routes["embedding"]["provider_id"] is None
+            assert applied_routes["rerank"]["provider_id"] is None
+            # Dedicated decision routes MUST NEVER be overwritten or polluted by apply-utility-default
+            assert applied_routes["air_judge_a"]["provider_id"] == "prov_decision"
+            assert applied_routes["air_judge_a"]["model_id"] == "jev-latest"
+            assert applied_routes["air_judge_b"]["provider_id"] is None
+            assert applied_routes["air_judge_b"]["model_id"] is None
+
+            for p_name in expected_utility_text_purposes:
                 assert applied_routes[p_name]["provider_id"] == "prov_cheap"
                 assert applied_routes[p_name]["model_id"] == "Qwen/Qwen2.5-7B-Instruct"
 

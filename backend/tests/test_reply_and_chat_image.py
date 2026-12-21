@@ -653,7 +653,7 @@ async def test_air_coordinator_reply_quote_priority_and_overrides(tmp_path: Path
         assert dec_at.targets == ["char_a"]
         assert dec_at.level == "level1_at_mention"
 
-        # Recalled reply_to MUST NOT trigger level3_reply_quote
+        # Recalled reply_to MUST NOT trigger level3_reply_quote; without decision routes it degrades cleanly to local rules (never calling chat LLM)
         recalled_reply = {**reply_to_b, "recalled": True, "excerpt": ""}
         dec_recalled = await air.decide_speakers(
             "phone:group",
@@ -662,7 +662,9 @@ async def test_air_coordinator_reply_quote_priority_and_overrides(tmp_path: Path
             reply_to=recalled_reply,
         )
         assert dec_recalled.level != "level3_reply_quote"
-        assert len(llm_client.complete_calls) >= 1
+        assert dec_recalled.level == "fallback_recent"
+        assert dec_recalled.reason == "no_decision_routes_configured"
+        assert llm_client.complete_calls == []
     finally:
         await container.db.close()
 

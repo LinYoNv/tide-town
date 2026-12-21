@@ -66,6 +66,7 @@ import type {
   MessageReplyTo,
   ModelRoute,
   ModelRouteTestPayload,
+  ModelRouteTestPurpose,
   ModelRouteTestResult,
   ProviderModelTestPayload,
   ProviderModelTestResult,
@@ -3929,7 +3930,7 @@ export const api = {
   },
 
   testModelRoute: async (
-    purpose: 'embedding' | 'rerank',
+    purpose: ModelRouteTestPurpose,
     payload?: ModelRouteTestPayload,
   ): Promise<ModelRouteTestResult> => {
     const body: ModelRouteTestPayload = {};
@@ -3959,18 +3960,25 @@ export const api = {
       },
     );
     const obj = raw && typeof raw === 'object' ? raw : {};
-    const resolvedPurpose: 'embedding' | 'rerank' =
-      obj.purpose === 'rerank' ? 'rerank' : obj.purpose === 'embedding' ? 'embedding' : purpose;
+    const resolvedPurpose: ModelRouteTestPurpose =
+      obj.purpose === 'embedding' ||
+      obj.purpose === 'rerank' ||
+      obj.purpose === 'air_judge_a' ||
+      obj.purpose === 'air_judge_b'
+        ? obj.purpose
+        : purpose;
     const errorText = readErrorText(obj.error);
     return {
       ok: Boolean(obj.ok),
       purpose: resolvedPurpose,
       provider_id: asOptionalNullableString(obj.provider_id) ?? null,
       model_id: asOptionalNullableString(obj.model_id) ?? null,
+      protocol: asOptionalNullableString(obj.protocol) ?? null,
       endpoint_url: asOptionalNullableString(obj.endpoint_url) ?? null,
       dimensions: asOptionalNumber(obj.dimensions) ?? null,
       top_score: asOptionalNumber(obj.top_score) ?? null,
       scored_count: asOptionalNumber(obj.scored_count) ?? null,
+      reply_preview: asOptionalNullableString(obj.reply_preview) ?? null,
       latency_ms: asOptionalNumber(obj.latency_ms) ?? null,
       status_code: asOptionalNumber(obj.status_code) ?? null,
       message: asOptionalNullableString(obj.message) ?? null,
@@ -3998,9 +4006,14 @@ export const api = {
     );
     const obj = raw && typeof raw === 'object' ? raw : {};
     const mode: ProviderModelTestResult['mode'] =
-      obj.mode === 'embedding' || obj.mode === 'rerank' || obj.mode === 'chat'
+      obj.mode === 'embedding' ||
+      obj.mode === 'rerank' ||
+      obj.mode === 'chat' ||
+      obj.mode === 'decision'
         ? obj.mode
-        : body.test_mode === 'embedding' || body.test_mode === 'rerank'
+        : body.test_mode === 'embedding' ||
+            body.test_mode === 'rerank' ||
+            body.test_mode === 'decision'
           ? body.test_mode
           : 'chat';
     return {
@@ -4009,6 +4022,7 @@ export const api = {
       provider_id: asOptionalNullableString(obj.provider_id) ?? providerId,
       key_id: asOptionalNullableString(obj.key_id) ?? body.key_id ?? null,
       model_id: asOptionalNullableString(obj.model_id) ?? body.model_id,
+      protocol: asOptionalNullableString(obj.protocol) ?? null,
       endpoint_url: asOptionalNullableString(obj.endpoint_url) ?? null,
       latency_ms: asOptionalNumber(obj.latency_ms) ?? null,
       status_code: asOptionalNumber(obj.status_code) ?? null,

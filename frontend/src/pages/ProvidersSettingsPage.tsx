@@ -82,9 +82,11 @@ import { ImageLightbox } from '../components/ImageLightbox';
 import { ModelCombobox, type ModelComboboxGroup } from '../components/ModelCombobox';
 import { ProviderModelList } from '../components/settings/ProviderModelList';
 import {
-  PROTOCOL_OPTIONS,
+  PROTOCOL_CATEGORY_GROUPS,
   formatProtocolBadge,
+  getProtocolCapabilities,
   getProtocolOption,
+  getPurposeCapability,
   parseModelIds,
   partitionProvidersForPurpose,
   resolveSingleOwnerWriteTarget,
@@ -235,6 +237,38 @@ function isRouteFallbackSameAsPrimary(
   return pKey === fKey;
 }
 
+function normalizeModelRouteEntry(item: ModelRoute): ModelRoute {
+  return {
+    purpose: item.purpose,
+    provider_id: item.provider_id ?? null,
+    provider_key_id: item.provider_key_id ?? null,
+    provider_key_name: item.provider_key_name ?? null,
+    model_id: item.model_id ?? null,
+    fallback_provider_id: item.fallback_provider_id ?? null,
+    fallback_provider_key_id: item.fallback_provider_key_id ?? null,
+    fallback_model_id: item.fallback_model_id ?? null,
+    fallback_provider_name: item.fallback_provider_name ?? null,
+    fallback_provider_key_label: item.fallback_provider_key_label ?? null,
+    params: item.params ?? {},
+    updated_at: item.updated_at,
+  };
+}
+
+function normalizeRouteParamsForDirtyCheck(
+  purpose: ModelPurpose,
+  params: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const raw = params ?? {};
+  const keys = Object.keys(raw)
+    .filter((k) => !(purpose === 'chat_main' && k === 'first_token_timeout_s'))
+    .sort();
+  const normalized: Record<string, unknown> = {};
+  for (const k of keys) {
+    normalized[k] = raw[k];
+  }
+  return normalized;
+}
+
 function normalizeRouteForDirtyCheck(route: ModelRoute | undefined): string {
   if (!route) return '';
   return JSON.stringify([
@@ -244,8 +278,34 @@ function normalizeRouteForDirtyCheck(route: ModelRoute | undefined): string {
     route.fallback_provider_id?.trim() || null,
     route.fallback_provider_key_id?.trim() || null,
     route.fallback_model_id?.trim() || null,
-    route.params ?? {},
+    normalizeRouteParamsForDirtyCheck(route.purpose, route.params),
   ]);
+}
+
+interface RouteBindingIssues {
+  primaryMissingProviderId: string | null;
+  primaryIncompatibleProvider: Provider | null;
+  fallbackMissingProviderId: string | null;
+  fallbackIncompatibleProvider: Provider | null;
+  fallbackIncomplete: boolean;
+  fallbackDisallowedWithData: boolean;
+  hasPrimaryIssue: boolean;
+  hasFallbackIssue: boolean;
+  hasHiddenFallbackIssue: boolean;
+  hasAnyIssue: boolean;
+}
+
+interface RouteSubmissionSnapshot {
+  purposes: readonly ModelPurpose[];
+  seqByPurpose: Map<ModelPurpose, number>;
+  serializedByPurpose: Map<ModelPurpose, string>;
+  includesChatMainTimeout: boolean;
+  chatMainTimeoutSeq: number;
+}
+
+function isProviderCompatibleWithPurpose(provider: Provider, purpose: ModelPurpose): boolean {
+  const capability = getPurposeCapability(purpose);
+  return getProtocolCapabilities(provider.protocol)[capability];
 }
 
 const MAX_IMPORTANT_DATES = 100;
@@ -465,45 +525,78 @@ const UTILITY_SUBTASKS: Array<{
   label: string;
   desc: string;
   isTextUtility: boolean;
+  taskKind: 'text' | 'decision' | 'retrieval';
 }> = [
   {
     purpose: 'air_judge_a',
     label: '读空气裁判 A',
-    desc: '初始发言选人裁判（多角色未点名时判读谁先接话）',
-    isTextUtility: true,
+    desc: '初始发言选人裁判 · 仅支持决策模型协议（如 Jev / Decider Flash / Gemini Decision 2），零思考不消耗输出上限；未配置时自动平滑退回 0ms 本地规则',
+    isTextUtility: false,
+    taskKind: 'decision',
   },
   {
     purpose: 'air_judge_b',
     label: '读空气裁判 B',
-    desc: '回复后接力与插话协调裁判（判读同伴是否回嘴/接梗或收麦）',
-    isTextUtility: true,
+    desc: '回复后接力与插话协调裁判 · 仅支持决策模型协议（如 Jev / Decider Flash / Gemini Decision 2），零思考不消耗输出上限；未配置时自动平滑退回 0ms 本地规则',
+    isTextUtility: false,
+    taskKind: 'decision',
   },
-  { purpose: 'schedule_planner', label: '日程规划师', desc: 'M2 每日 24 小时作息生成', isTextUtility: true },
-  { purpose: 'schedule_revisor', label: '日程动态改写', desc: 'M2 根据聊天约定实时修改日程；同时负责衣柜/赠衣识图，建议配置支持视觉图片输入的模型（不支持时自动回退主力对话模型）', isTextUtility: true },
-  { purpose: 'memory_summarizer', label: '长期记忆提炼', desc: 'M3 对话摘要与五层记忆归档', isTextUtility: true },
-  { purpose: 'persona_judge', label: '人设一致性审核', desc: '辅助检查人设偏移与记忆纠偏', isTextUtility: true },
-  { purpose: 'backstage', label: '幕后小剧场', desc: 'M2 角色离线日常互动与日记', isTextUtility: true },
+  { purpose: 'schedule_planner', label: '日程规划师', desc: 'M2 每日 24 小时作息生成', isTextUtility: true, taskKind: 'text' },
+  { purpose: 'schedule_revisor', label: '日程动态改写', desc: 'M2 根据聊天约定实时修改日程；同时负责衣柜/赠衣识图，建议配置支持视觉图片输入的模型（不支持时自动回退主力对话模型）', isTextUtility: true, taskKind: 'text' },
+  { purpose: 'memory_summarizer', label: '长期记忆提炼', desc: 'M3 对话摘要与五层记忆归档', isTextUtility: true, taskKind: 'text' },
+  { purpose: 'persona_judge', label: '人设一致性审核', desc: '辅助检查人设偏移与记忆纠偏', isTextUtility: true, taskKind: 'text' },
+  { purpose: 'backstage', label: '幕后小剧场', desc: 'M2 角色离线日常互动与日记', isTextUtility: true, taskKind: 'text' },
   {
     purpose: 'chat_image_prompt',
     label: '生图提示词编写',
     desc: '留空自动回落 utility_default / chat_main',
     isTextUtility: true,
+    taskKind: 'text',
   },
   {
     purpose: 'embedding',
     label: '记忆向量化 (Embedding)',
     desc: 'M3 语义召回向量计算 · 推荐在上方添加「向量嵌入 · OpenAI Embeddings」供应商，也兼容通用 OpenAI / Gemini 供应商',
     isTextUtility: false,
+    taskKind: 'retrieval',
   },
   {
     purpose: 'rerank',
     label: '召回重排 (Rerank)',
     desc: 'M3 混合召回结果精排 · 推荐在上方添加「召回重排 · Rerank」供应商，也兼容通用 OpenAI 供应商',
     isTextUtility: false,
+    taskKind: 'retrieval',
   },
 ];
 
-const TEXT_UTILITY_COUNT = UTILITY_SUBTASKS.filter((t) => t.isTextUtility).length;
+function getProtocolBadgeClass(protocol: ProviderProtocol): string {
+  switch (protocol) {
+    case 'openai_embeddings':
+      return 'bg-[#EEF1F5] border-[#D4DEE9] text-[#3F566E]';
+    case 'openai_rerank':
+      return 'bg-[#F3EEF7] border-[#DFD2EA] text-[#5B4570]';
+    case 'decision_systemone':
+    case 'decision_gemini':
+      return 'bg-[#E7F4F1] border-[#C0E0D8] text-[#1E5A50]';
+    default:
+      return 'bg-[#F2ECE3] border-[#E5DBC9] text-[#5C5048]';
+  }
+}
+
+const TEXT_UTILITY_PURPOSES: readonly ModelPurpose[] = UTILITY_SUBTASKS.filter(
+  (t) => t.isTextUtility,
+).map((t) => t.purpose);
+
+const TEXT_UTILITY_COUNT = TEXT_UTILITY_PURPOSES.length;
+
+const UTILITY_APPLY_PURPOSES: readonly ModelPurpose[] = [
+  'utility_default',
+  ...TEXT_UTILITY_PURPOSES,
+];
+
+const DECISION_PURPOSES = new Set<ModelPurpose>(['air_judge_a', 'air_judge_b']);
+
+const PURPOSES_WITH_FALLBACK_EDITOR = new Set<ModelPurpose>(['chat_main', 'utility_default']);
 
 const ALL_PURPOSES: ModelPurpose[] = [
   'chat_main',
@@ -511,12 +604,153 @@ const ALL_PURPOSES: ModelPurpose[] = [
   ...UTILITY_SUBTASKS.map((t) => t.purpose),
 ];
 
+function getPurposeDisplayLabel(purpose: ModelPurpose): string {
+  if (purpose === 'chat_main') return '主对话模型';
+  if (purpose === 'utility_default') return '默认便宜小模型';
+  return UTILITY_SUBTASKS.find((t) => t.purpose === purpose)?.label ?? purpose;
+}
+
+function getFallbackDisplayLabel(purpose: ModelPurpose): string {
+  if (purpose === 'chat_main') return '主对话回退模型';
+  if (purpose === 'utility_default') return '小功能回退模型';
+  return `${getPurposeDisplayLabel(purpose)} 回退模型`;
+}
+
 function createInitialRoutesMap(): Record<ModelPurpose, ModelRoute> {
   const init = {} as Record<ModelPurpose, ModelRoute>;
   for (const p of ALL_PURPOSES) {
     init[p] = createEmptyModelRoute(p);
   }
   return init;
+}
+
+function routesListToMap(list: ModelRoute[]): Record<ModelPurpose, ModelRoute> {
+  const next = createInitialRoutesMap();
+  for (const item of list) {
+    if (ALL_PURPOSES.includes(item.purpose)) {
+      next[item.purpose] = normalizeModelRouteEntry(item);
+    }
+  }
+  return next;
+}
+
+function createInitialRouteSeqMap(): Record<ModelPurpose, number> {
+  const init = {} as Record<ModelPurpose, number>;
+  for (const p of ALL_PURPOSES) {
+    init[p] = 0;
+  }
+  return init;
+}
+
+function inspectRouteBindingIssues(
+  purpose: ModelPurpose,
+  route: ModelRoute | undefined,
+  providerById: Map<string, Provider>,
+): RouteBindingIssues {
+  const pPid = route?.provider_id?.trim() || null;
+  const fbPid = route?.fallback_provider_id?.trim() || null;
+  const fbKeyId = route?.fallback_provider_key_id?.trim() || null;
+  const fbMid = route?.fallback_model_id?.trim() || null;
+
+  const primaryProv = pPid ? providerById.get(pPid) : undefined;
+  const primaryMissingProviderId = pPid && !primaryProv ? pPid : null;
+  const primaryIncompatibleProvider =
+    primaryProv && !isProviderCompatibleWithPurpose(primaryProv, purpose) ? primaryProv : null;
+
+  const fallbackDisallowed = FALLBACK_DISALLOWED_PURPOSES.has(purpose);
+  const hasAnyFallbackData = Boolean(fbPid || fbKeyId || fbMid);
+  const fallbackDisallowedWithData = fallbackDisallowed && hasAnyFallbackData;
+
+  const fallbackProv = !fallbackDisallowed && fbPid ? providerById.get(fbPid) : undefined;
+  const fallbackMissingProviderId = !fallbackDisallowed && fbPid && !fallbackProv ? fbPid : null;
+  const fallbackIncompatibleProvider =
+    !fallbackDisallowed && fallbackProv && !isProviderCompatibleWithPurpose(fallbackProv, purpose)
+      ? fallbackProv
+      : null;
+  const fallbackIncomplete =
+    !fallbackDisallowed &&
+    Boolean((fbPid && !fbMid) || (!fbPid && fbMid) || (fbKeyId && !fbPid));
+
+  const hasPrimaryIssue = Boolean(primaryMissingProviderId || primaryIncompatibleProvider);
+  const hasFallbackIssue = Boolean(
+    fallbackMissingProviderId ||
+      fallbackIncompatibleProvider ||
+      fallbackIncomplete ||
+      fallbackDisallowedWithData,
+  );
+  const hasHiddenFallbackIssue = !PURPOSES_WITH_FALLBACK_EDITOR.has(purpose) && hasFallbackIssue;
+
+  return {
+    primaryMissingProviderId,
+    primaryIncompatibleProvider,
+    fallbackMissingProviderId,
+    fallbackIncompatibleProvider,
+    fallbackIncomplete,
+    fallbackDisallowedWithData,
+    hasPrimaryIssue,
+    hasFallbackIssue,
+    hasHiddenFallbackIssue,
+    hasAnyIssue: hasPrimaryIssue || hasFallbackIssue,
+  };
+}
+
+function buildRouteInvalidNoticeText(
+  purpose: ModelPurpose,
+  target: RouteSlotTarget,
+  issues: RouteBindingIssues,
+  includeIncompleteFallback: boolean,
+): string | null {
+  const isDecision = DECISION_PURPOSES.has(purpose);
+  if (target === 'fallback') {
+    const reasons: string[] = [];
+    if (issues.fallbackMissingProviderId) {
+      reasons.push(`原回退供应商（${issues.fallbackMissingProviderId}）已不存在`);
+    } else if (issues.fallbackIncompatibleProvider) {
+      reasons.push(
+        `原回退供应商「${issues.fallbackIncompatibleProvider.name}」的协议（${formatProtocolBadge(issues.fallbackIncompatibleProvider.protocol)}）不适用于此用途`,
+      );
+    }
+    if (includeIncompleteFallback && issues.fallbackIncomplete) {
+      reasons.push('历史回退配置不完整（需同时指定供应商与模型 ID）');
+    }
+    if (reasons.length === 0) return null;
+    return `当前${reasons.join('，且')}，保存该路由时会被拒绝；请改选兼容供应商或点击「一键清空」后保存。`;
+  }
+
+  const reasons: string[] = [];
+  if (issues.primaryMissingProviderId) {
+    reasons.push(`原绑定的供应商（${issues.primaryMissingProviderId}）已不存在`);
+  } else if (issues.primaryIncompatibleProvider) {
+    if (isDecision) {
+      reasons.push(
+        `原绑定「${issues.primaryIncompatibleProvider.name}」属于非决策模型（${formatProtocolBadge(issues.primaryIncompatibleProvider.protocol)}），已不再用于读空气`,
+      );
+    } else {
+      reasons.push(
+        `原绑定「${issues.primaryIncompatibleProvider.name}」的协议（${formatProtocolBadge(issues.primaryIncompatibleProvider.protocol)}）不适用于此用途`,
+      );
+    }
+  }
+
+  if (issues.hasHiddenFallbackIssue) {
+    if (issues.fallbackDisallowedWithData) {
+      reasons.push('残留了该用途不支持的历史回退模型配置');
+    } else if (issues.fallbackMissingProviderId) {
+      reasons.push(`残留了已不存在的历史回退供应商（${issues.fallbackMissingProviderId}）`);
+    } else if (issues.fallbackIncompatibleProvider) {
+      reasons.push(
+        `残留了协议不兼容的历史回退模型（「${issues.fallbackIncompatibleProvider.name}」）`,
+      );
+    } else if (issues.fallbackIncomplete) {
+      reasons.push('残留了不完整的历史回退模型配置');
+    }
+  }
+
+  if (reasons.length === 0) return null;
+  if (isDecision) {
+    return `当前${reasons.join('，且')}（现自动退回 0ms 本地规则）；请切换为上方的决策模型供应商或点击「一键清空」后保存。`;
+  }
+  return `当前${reasons.join('，且')}，保存该路由时会被拒绝；请改选兼容供应商或点击「一键清空」后保存。`;
 }
 
 const AIR_MAX_BOT_CHAIN_BASE_OPTIONS: ReadonlyArray<{
@@ -781,34 +1015,93 @@ export function ProvidersSettingsPage() {
   const [applyingUtility, setApplyingUtility] = useState(false);
   const [subtasksExpanded, setSubtasksExpanded] = useState(true);
   const [deleteConfirm, setDeleteConfirm] = useState<ProviderDeleteConfirmState | null>(null);
+  const routesMapRef = useRef(routesMap);
+  routesMapRef.current = routesMap;
+  const routeMutationSeqRef = useRef(0);
+  const routePurposeSeqRef = useRef<Record<ModelPurpose, number>>(createInitialRouteSeqMap());
+  const chatMainTimeoutMutationSeqRef = useRef(0);
+  const persistingRoutesRef = useRef(false);
+  const isPersistingRoutes = savingRoutes || applyingUtility;
+
+  const bumpRouteMutationSeq = useCallback((purpose: ModelPurpose) => {
+    routeMutationSeqRef.current += 1;
+    routePurposeSeqRef.current[purpose] = routeMutationSeqRef.current;
+  }, []);
+
+  const bumpChatMainTimeoutMutationSeq = useCallback(() => {
+    routeMutationSeqRef.current += 1;
+    chatMainTimeoutMutationSeqRef.current = routeMutationSeqRef.current;
+  }, []);
 
   const applyRoutesListToState = useCallback((list: ModelRoute[]) => {
-    const next = createInitialRoutesMap();
-    for (const item of list) {
-      const purpose = item.purpose;
-      if (ALL_PURPOSES.includes(purpose)) {
-        next[purpose] = {
-          purpose,
-          provider_id: item.provider_id ?? null,
-          provider_key_id: item.provider_key_id ?? null,
-          provider_key_name: item.provider_key_name ?? null,
-          model_id: item.model_id ?? null,
-          fallback_provider_id: item.fallback_provider_id ?? null,
-          fallback_provider_key_id: item.fallback_provider_key_id ?? null,
-          fallback_model_id: item.fallback_model_id ?? null,
-          fallback_provider_name: item.fallback_provider_name ?? null,
-          fallback_provider_key_label: item.fallback_provider_key_label ?? null,
-          params: item.params ?? {},
-          updated_at: item.updated_at,
-        };
-      }
-    }
+    const next = routesListToMap(list);
     setRoutesMap(next);
     setSavedRoutesMap(next);
     setChatMainFirstTokenTimeoutInput(readFirstTokenTimeoutInput(next.chat_main?.params));
     setChatMainTimeoutBadInput(false);
     setChatMainTimeoutTouched(false);
   }, []);
+
+  const captureRouteSubmissionSnapshot = useCallback(
+    (purposes: readonly ModelPurpose[]): RouteSubmissionSnapshot => {
+      const seqByPurpose = new Map<ModelPurpose, number>();
+      const serializedByPurpose = new Map<ModelPurpose, string>();
+      for (const p of purposes) {
+        seqByPurpose.set(p, routePurposeSeqRef.current[p] ?? 0);
+        serializedByPurpose.set(p, normalizeRouteForDirtyCheck(routesMap[p]));
+      }
+      return {
+        purposes: [...purposes],
+        seqByPurpose,
+        serializedByPurpose,
+        includesChatMainTimeout: purposes.includes('chat_main'),
+        chatMainTimeoutSeq: chatMainTimeoutMutationSeqRef.current,
+      };
+    },
+    [routesMap],
+  );
+
+  const mergeRoutesFromServerResponse = useCallback(
+    (serverList: ModelRoute[], snapshot: RouteSubmissionSnapshot) => {
+      const serverMap = routesListToMap(serverList);
+
+      setSavedRoutesMap((prev) => {
+        if (snapshot.purposes.length === 0) return prev;
+        const next = { ...prev };
+        for (const p of snapshot.purposes) {
+          next[p] = serverMap[p];
+        }
+        return next;
+      });
+
+      setRoutesMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const p of snapshot.purposes) {
+          const unchangedSinceSubmit =
+            (routePurposeSeqRef.current[p] ?? 0) === snapshot.seqByPurpose.get(p) &&
+            normalizeRouteForDirtyCheck(prev[p]) === snapshot.serializedByPurpose.get(p);
+          if (unchangedSinceSubmit) {
+            next[p] = serverMap[p];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+
+      if (
+        snapshot.includesChatMainTimeout &&
+        chatMainTimeoutMutationSeqRef.current === snapshot.chatMainTimeoutSeq
+      ) {
+        setChatMainFirstTokenTimeoutInput(
+          readFirstTokenTimeoutInput(serverMap.chat_main?.params),
+        );
+        setChatMainTimeoutBadInput(false);
+        setChatMainTimeoutTouched(false);
+      }
+    },
+    [],
+  );
 
   const chatMainTimeoutValidation = useMemo(
     () =>
@@ -818,18 +1111,32 @@ export function ProvidersSettingsPage() {
     [chatMainFirstTokenTimeoutInput, chatMainTimeoutBadInput],
   );
 
-  const routesDirty = useMemo(
-    () =>
-      ALL_PURPOSES.some(
-        (p) => normalizeRouteForDirtyCheck(routesMap[p]) !== normalizeRouteForDirtyCheck(savedRoutesMap[p]),
-      ) ||
-      isFirstTokenTimeoutDirty(
-        savedRoutesMap.chat_main?.params,
-        chatMainFirstTokenTimeoutInput,
-        chatMainTimeoutBadInput,
-      ),
+  const isRoutePurposeDirty = useCallback(
+    (purpose: ModelPurpose): boolean => {
+      if (
+        normalizeRouteForDirtyCheck(routesMap[purpose]) !==
+        normalizeRouteForDirtyCheck(savedRoutesMap[purpose])
+      ) {
+        return true;
+      }
+      if (purpose === 'chat_main') {
+        return isFirstTokenTimeoutDirty(
+          savedRoutesMap.chat_main?.params,
+          chatMainFirstTokenTimeoutInput,
+          chatMainTimeoutBadInput,
+        );
+      }
+      return false;
+    },
     [routesMap, savedRoutesMap, chatMainFirstTokenTimeoutInput, chatMainTimeoutBadInput],
   );
+
+  const dirtyRoutePurposes = useMemo(
+    () => ALL_PURPOSES.filter((p) => isRoutePurposeDirty(p)),
+    [isRoutePurposeDirty],
+  );
+
+  const routesDirty = dirtyRoutePurposes.length > 0;
 
   const loadProvidersAndRoutes = useCallback(async () => {
     if (providersFetchingRef.current) return;
@@ -867,6 +1174,7 @@ export function ProvidersSettingsPage() {
     const previewItems: Array<{
       id: string;
       name: string;
+      protocol: ProviderProtocol;
       protocolBadge: string;
       modelCount: number;
       enabled: boolean;
@@ -878,6 +1186,7 @@ export function ProvidersSettingsPage() {
         previewItems.push({
           id: p.id,
           name: p.name,
+          protocol: p.protocol,
           protocolBadge: formatProtocolBadge(p.protocol),
           modelCount,
           enabled: p.enabled,
@@ -1066,6 +1375,12 @@ export function ProvidersSettingsPage() {
         }
         return changed ? next : prev;
       };
+      for (const purpose of ALL_PURPOSES) {
+        const r = routesMapRef.current[purpose];
+        if (r && (r.provider_id === p.id || r.fallback_provider_id === p.id)) {
+          bumpRouteMutationSeq(purpose);
+        }
+      }
       setRoutesMap(cleanupDeletedProvider);
       setSavedRoutesMap(cleanupDeletedProvider);
       pushToast({ type: 'success', message: `已删除供应商「${p.name}」` });
@@ -1244,6 +1559,12 @@ export function ProvidersSettingsPage() {
         }
         return changed ? next : prev;
       };
+      for (const purpose of ALL_PURPOSES) {
+        const r = routesMapRef.current[purpose];
+        if (r && (r.provider_key_id === g.id || r.fallback_provider_key_id === g.id)) {
+          bumpRouteMutationSeq(purpose);
+        }
+      }
       setRoutesMap(cleanupDeletedKeyGroup);
       setSavedRoutesMap(cleanupDeletedKeyGroup);
       pushToast({ type: 'success', message: `已删除 Key 分组「${g.name}」` });
@@ -1265,6 +1586,7 @@ export function ProvidersSettingsPage() {
     value: string,
     target: RouteSlotTarget = 'primary',
   ) => {
+    bumpRouteMutationSeq(purpose);
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1272,10 +1594,24 @@ export function ProvidersSettingsPage() {
       if (nextPid === slot.providerId) {
         return prev;
       }
+      // If a card without a visible fallback editor carried a broken/legacy fallback, drop it on primary edit.
+      const baseRoute =
+        target === 'primary' &&
+        !PURPOSES_WITH_FALLBACK_EDITOR.has(purpose) &&
+        inspectRouteBindingIssues(purpose, curr, providerById).hasHiddenFallbackIssue
+          ? patchRouteSlot(curr, 'fallback', {
+              providerId: null,
+              providerName: null,
+              keyId: null,
+              keyLabel: null,
+              modelId: null,
+            })
+          : curr;
+
       if (!nextPid) {
         return {
           ...prev,
-          [purpose]: patchRouteSlot(curr, target, {
+          [purpose]: patchRouteSlot(baseRoute, target, {
             providerId: null,
             providerName: null,
             keyId: null,
@@ -1297,7 +1633,7 @@ export function ProvidersSettingsPage() {
         if (matchingGroups.length === 1) {
           return {
             ...prev,
-            [purpose]: patchRouteSlot(curr, target, {
+            [purpose]: patchRouteSlot(baseRoute, target, {
               providerId: nextPid,
               providerName: provName,
               keyId: matchingGroups[0].id,
@@ -1309,7 +1645,7 @@ export function ProvidersSettingsPage() {
         if (matchingGroups.length >= 2) {
           return {
             ...prev,
-            [purpose]: patchRouteSlot(curr, target, {
+            [purpose]: patchRouteSlot(baseRoute, target, {
               providerId: nextPid,
               providerName: provName,
               keyId: null,
@@ -1322,7 +1658,7 @@ export function ProvidersSettingsPage() {
         if (firstGroupWithModels) {
           return {
             ...prev,
-            [purpose]: patchRouteSlot(curr, target, {
+            [purpose]: patchRouteSlot(baseRoute, target, {
               providerId: nextPid,
               providerName: provName,
               keyId: firstGroupWithModels.id,
@@ -1333,7 +1669,7 @@ export function ProvidersSettingsPage() {
         }
         return {
           ...prev,
-          [purpose]: patchRouteSlot(curr, target, {
+          [purpose]: patchRouteSlot(baseRoute, target, {
             providerId: nextPid,
             providerName: provName,
             keyId: null,
@@ -1350,7 +1686,7 @@ export function ProvidersSettingsPage() {
           : prov?.models[0] ?? slot.modelId ?? null;
       return {
         ...prev,
-        [purpose]: patchRouteSlot(curr, target, {
+        [purpose]: patchRouteSlot(baseRoute, target, {
           providerId: nextPid,
           providerName: provName,
           keyId: null,
@@ -1366,6 +1702,7 @@ export function ProvidersSettingsPage() {
     value: string,
     target: RouteSlotTarget = 'primary',
   ) => {
+    bumpRouteMutationSeq(purpose);
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1438,6 +1775,7 @@ export function ProvidersSettingsPage() {
     groupId: string | null,
     target: RouteSlotTarget = 'primary',
   ) => {
+    bumpRouteMutationSeq(purpose);
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1460,6 +1798,7 @@ export function ProvidersSettingsPage() {
     nextKeyId: string,
     target: RouteSlotTarget = 'primary',
   ) => {
+    bumpRouteMutationSeq(purpose);
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       const slot = readRouteSlot(curr, target);
@@ -1478,7 +1817,19 @@ export function ProvidersSettingsPage() {
     });
   };
 
+  const updateRouteGeminiDisableSafety = (purpose: ModelPurpose, checked: boolean) => {
+    bumpRouteMutationSeq(purpose);
+    setRoutesMap((prev) => ({
+      ...prev,
+      [purpose]: {
+        ...(prev[purpose] ?? createEmptyModelRoute(purpose)),
+        params: { ...(prev[purpose]?.params ?? {}), gemini_disable_safety: checked },
+      },
+    }));
+  };
+
   const clearRouteFallback = (purpose: ModelPurpose) => {
+    bumpRouteMutationSeq(purpose);
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
       if (
@@ -1501,104 +1852,147 @@ export function ProvidersSettingsPage() {
     });
   };
 
-  const validateFallbackRoutes = (): string | null => {
-    for (const p of ALL_PURPOSES) {
-      if (FALLBACK_DISALLOWED_PURPOSES.has(p)) continue;
+  const clearRouteBinding = (purpose: ModelPurpose) => {
+    bumpRouteMutationSeq(purpose);
+    setRoutesMap((prev) => ({
+      ...prev,
+      [purpose]: {
+        ...createEmptyModelRoute(purpose),
+        params: prev[purpose]?.params ?? {},
+      },
+    }));
+  };
+
+  const validateRoutesForPurposes = (
+    purposes: readonly ModelPurpose[],
+  ): { error: string; focusChatMainTimeout?: boolean } | null => {
+    for (const p of purposes) {
       const r = routesMap[p];
-      const fbPid = r?.fallback_provider_id?.trim() || '';
-      const fbMid = r?.fallback_model_id?.trim() || '';
-      if ((fbPid && !fbMid) || (!fbPid && fbMid)) {
-        const label =
-          p === 'chat_main'
-            ? '主对话回退模型'
-            : p === 'utility_default'
-              ? '小功能回退模型'
-              : `${p} 回退模型`;
-        return `「${label}」需同时选择供应商和模型 ID，或点击「清空」取消配置`;
+      const issues = inspectRouteBindingIssues(p, r, providerById);
+      const label = getPurposeDisplayLabel(p);
+      const fbLabel = getFallbackDisplayLabel(p);
+      const isDecision = DECISION_PURPOSES.has(p);
+
+      if (issues.primaryMissingProviderId) {
+        return {
+          error: `「${label}」引用的供应商（${issues.primaryMissingProviderId}）已不存在，请改选有效供应商或点击「一键清空」后再保存`,
+        };
+      }
+      if (issues.primaryIncompatibleProvider) {
+        return {
+          error: isDecision
+            ? `「${label}」仅支持决策模型协议，请切换为上方的决策模型供应商或点击「一键清空」后再保存`
+            : `「${label}」所选供应商「${issues.primaryIncompatibleProvider.name}」的协议不适用于此用途，请改选兼容供应商或点击「一键清空」后再保存`,
+        };
+      }
+      if (issues.fallbackMissingProviderId) {
+        return {
+          error: `「${fbLabel}」引用的供应商（${issues.fallbackMissingProviderId}）已不存在，请改选有效供应商或点击「${PURPOSES_WITH_FALLBACK_EDITOR.has(p) ? '清空' : '一键清空'}」后再保存`,
+        };
+      }
+      if (issues.fallbackIncompatibleProvider) {
+        return {
+          error: isDecision
+            ? `「${label}」的回退模型仅支持决策模型协议，请点击「一键清空」或切换决策供应商后再保存`
+            : `「${fbLabel}」所选供应商「${issues.fallbackIncompatibleProvider.name}」的协议不适用于此用途，请改选或清空后再保存`,
+        };
+      }
+      if (issues.fallbackIncomplete) {
+        return {
+          error: `「${fbLabel}」需同时选择供应商和模型 ID，或点击「${PURPOSES_WITH_FALLBACK_EDITOR.has(p) ? '清空' : '一键清空'}」取消配置`,
+        };
+      }
+      if (p === 'chat_main' && !chatMainTimeoutValidation.ok) {
+        return {
+          error: chatMainTimeoutValidation.error,
+          focusChatMainTimeout: true,
+        };
       }
     }
     return null;
   };
 
-  const validateRouteParams = (): string | null => {
-    if (!chatMainTimeoutValidation.ok) {
-      return chatMainTimeoutValidation.error;
-    }
-    return null;
+  const buildRoutePayloadItem = (p: ModelPurpose): ModelRoute => {
+    const r = routesMap[p];
+    const pid = r?.provider_id?.trim() || null;
+    const prov = pid ? providerById.get(pid) : undefined;
+    const hasKeyGroupsMeta = Array.isArray(prov?.key_groups);
+    const validKeyId =
+      !pid || !r?.provider_key_id
+        ? null
+        : !hasKeyGroupsMeta || prov!.key_groups!.some((g) => g.id === r.provider_key_id)
+          ? r.provider_key_id
+          : null;
+
+    const allowFallback = !FALLBACK_DISALLOWED_PURPOSES.has(p);
+    const fbPid = allowFallback ? (r?.fallback_provider_id?.trim() || null) : null;
+    const fbMid = allowFallback ? (r?.fallback_model_id?.trim() || null) : null;
+    const fbProv = fbPid ? providerById.get(fbPid) : undefined;
+    const fbHasKeyGroupsMeta = Array.isArray(fbProv?.key_groups);
+    const validFbKeyId =
+      !allowFallback || !fbPid || !r?.fallback_provider_key_id
+        ? null
+        : !fbHasKeyGroupsMeta ||
+            fbProv!.key_groups!.some((g) => g.id === r.fallback_provider_key_id)
+          ? r.fallback_provider_key_id
+          : null;
+
+    const baseParams = r?.params ?? {};
+    const nextParams =
+      p === 'chat_main' && chatMainTimeoutValidation.ok
+        ? applyFirstTokenTimeoutToParams(baseParams, chatMainTimeoutValidation.value)
+        : baseParams;
+
+    return {
+      purpose: p,
+      provider_id: pid,
+      provider_key_id: validKeyId,
+      model_id: r?.model_id?.trim() || null,
+      fallback_provider_id: fbPid,
+      fallback_provider_key_id: validFbKeyId,
+      fallback_model_id: fbMid,
+      params: nextParams,
+    };
   };
 
-  const buildRoutesPayload = (): ModelRoute[] =>
-    ALL_PURPOSES.map((p) => {
-      const r = routesMap[p];
-      const pid = r?.provider_id || null;
-      const prov = pid ? providerById.get(pid) : undefined;
-      const hasKeyGroupsMeta = Array.isArray(prov?.key_groups);
-      const validKeyId =
-        !pid || !r?.provider_key_id
-          ? null
-          : !hasKeyGroupsMeta || prov!.key_groups!.some((g) => g.id === r.provider_key_id)
-            ? r.provider_key_id
-            : null;
-
-      const allowFallback = !FALLBACK_DISALLOWED_PURPOSES.has(p);
-      const fbPid = allowFallback ? (r?.fallback_provider_id?.trim() || null) : null;
-      const fbMid = allowFallback ? (r?.fallback_model_id?.trim() || null) : null;
-      const fbProv = fbPid ? providerById.get(fbPid) : undefined;
-      const fbHasKeyGroupsMeta = Array.isArray(fbProv?.key_groups);
-      const validFbKeyId =
-        !fbPid || !r?.fallback_provider_key_id
-          ? null
-          : !fbHasKeyGroupsMeta ||
-              fbProv!.key_groups!.some((g) => g.id === r.fallback_provider_key_id)
-            ? r.fallback_provider_key_id
-            : null;
-
-      const baseParams = r?.params ?? {};
-      const nextParams =
-        p === 'chat_main' && chatMainTimeoutValidation.ok
-          ? applyFirstTokenTimeoutToParams(baseParams, chatMainTimeoutValidation.value)
-          : baseParams;
-
-      return {
-        purpose: p,
-        provider_id: pid,
-        provider_key_id: validKeyId,
-        model_id: r?.model_id || null,
-        fallback_provider_id: fbPid,
-        fallback_provider_key_id: validFbKeyId,
-        fallback_model_id: fbMid,
-        params: nextParams,
-      };
-    });
-
   const handleSaveRoutes = async () => {
-    const validationErr = validateFallbackRoutes();
-    if (validationErr) {
-      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: validationErr });
+    if (persistingRoutesRef.current || isPersistingRoutes || loadingProviders) return;
+    const dirtyPurposes = dirtyRoutePurposes;
+    if (dirtyPurposes.length === 0) {
+      pushToast({ type: 'info', message: '模型分配配置暂无未保存变更' });
       return;
     }
-    const paramsErr = validateRouteParams();
-    if (paramsErr) {
-      setChatMainTimeoutTouched(true);
-      chatMainFirstTokenTimeoutInputRef.current?.focus();
-      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: paramsErr });
+    const validation = validateRoutesForPurposes(dirtyPurposes);
+    if (validation) {
+      if (validation.focusChatMainTimeout) {
+        setChatMainTimeoutTouched(true);
+        chatMainFirstTokenTimeoutInputRef.current?.focus();
+      }
+      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: validation.error });
       return;
     }
+
+    const snapshot = captureRouteSubmissionSnapshot(dirtyPurposes);
+    const payload = dirtyPurposes.map((p) => buildRoutePayloadItem(p));
+
+    persistingRoutesRef.current = true;
     setSavingRoutes(true);
     try {
-      const updated = await api.updateModelRoutes(buildRoutesPayload());
-      applyRoutesListToState(updated);
+      const updated = await api.updateModelRoutes(payload);
+      mergeRoutesFromServerResponse(updated, snapshot);
       pushToast({ type: 'success', message: '模型分配配置已保存' });
     } catch (err) {
       pushApiError(err, '保存模型分配失败');
     } finally {
+      persistingRoutesRef.current = false;
       setSavingRoutes(false);
     }
   };
 
   const handleApplyUtilityDefault = async () => {
+    if (persistingRoutesRef.current || isPersistingRoutes || loadingProviders) return;
     const util = routesMap.utility_default;
-    if (!util?.provider_id || !util?.model_id) {
+    if (!util?.provider_id?.trim() || !util?.model_id?.trim()) {
       pushToast({
         type: 'error',
         code: 'ERR_UTILITY_DEFAULT_UNCONFIGURED',
@@ -1606,31 +2000,37 @@ export function ProvidersSettingsPage() {
       });
       return;
     }
-    const validationErr = validateFallbackRoutes();
-    if (validationErr) {
-      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: validationErr });
+    const utilValidation = validateRoutesForPurposes(['utility_default']);
+    if (utilValidation) {
+      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: utilValidation.error });
       return;
     }
-    const paramsErr = validateRouteParams();
-    if (paramsErr) {
-      setChatMainTimeoutTouched(true);
-      chatMainFirstTokenTimeoutInputRef.current?.focus();
-      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: paramsErr });
-      return;
-    }
+
+    const utilDirty = isRoutePurposeDirty('utility_default');
+    const utilSnapshot = captureRouteSubmissionSnapshot(['utility_default']);
+    const textUtilitiesSnapshot = captureRouteSubmissionSnapshot(TEXT_UTILITY_PURPOSES);
+    const applyAllSnapshot = captureRouteSubmissionSnapshot(UTILITY_APPLY_PURPOSES);
+
+    persistingRoutesRef.current = true;
     setApplyingUtility(true);
     try {
-      // Save current config first so utility_default (including provider_key_id & fallback_*) is persisted before apply-utility-default
-      await api.updateModelRoutes(buildRoutesPayload());
+      // Only persist utility_default itself when dirty; never validate or submit air_judge_a/b or other drafts.
+      if (utilDirty) {
+        const updatedUtil = await api.updateModelRoutes([
+          buildRoutePayloadItem('utility_default'),
+        ]);
+        mergeRoutesFromServerResponse(updatedUtil, utilSnapshot);
+      }
       const applied = await api.applyUtilityDefault();
-      applyRoutesListToState(applied);
+      mergeRoutesFromServerResponse(applied, utilDirty ? textUtilitiesSnapshot : applyAllSnapshot);
       pushToast({
         type: 'success',
-        message: `已将默认便宜小模型一键套用到全部 ${TEXT_UTILITY_COUNT} 项文本小功能`,
+        message: `已将默认便宜小模型一键套用到全部 ${TEXT_UTILITY_COUNT} 项文本小功能（不含读空气决策裁判、向量化与重排）`,
       });
     } catch (err) {
       pushApiError(err, '一键套用默认便宜小模型失败');
     } finally {
+      persistingRoutesRef.current = false;
       setApplyingUtility(false);
     }
   };
@@ -2427,7 +2827,42 @@ export function ProvidersSettingsPage() {
     const providerSelectId = `${routeFieldIdPrefix}-${testIdPrefix}-provider-${purpose}`;
     const keyGroupSelectId = `${routeFieldIdPrefix}-${testIdPrefix}-key-group-${purpose}`;
     const providerMismatchId = `${providerSelectId}-mismatch`;
+    const isDecisionPurpose = DECISION_PURPOSES.has(purpose);
     const providerOptions = partitionProvidersForPurpose(providers, purpose, slot.providerId);
+    const routeIssues = inspectRouteBindingIssues(purpose, route, providerById);
+    const savedRouteIssues = inspectRouteBindingIssues(
+      purpose,
+      savedRoutesMap[purpose],
+      providerById,
+    );
+    const slotMissingProviderId =
+      target === 'fallback'
+        ? routeIssues.fallbackMissingProviderId
+        : routeIssues.primaryMissingProviderId;
+    const includeIncompleteFallbackInNotice =
+      target === 'fallback' ? savedRouteIssues.fallbackIncomplete : true;
+    const invalidNoticeText = buildRouteInvalidNoticeText(
+      purpose,
+      target,
+      routeIssues,
+      includeIncompleteFallbackInNotice,
+    );
+    const showInvalidNotice = Boolean(invalidNoticeText);
+    const hasSlotInvalidProvider = Boolean(slotMissingProviderId || providerOptions.mismatch);
+    const invalidNoticeTestId =
+      target === 'fallback'
+        ? `route-fallback-invalid-notice-${purpose}`
+        : isDecisionPurpose
+          ? `route-legacy-decision-notice-${purpose}`
+          : `route-invalid-binding-notice-${purpose}`;
+    const clearInvalidTestId =
+      target === 'fallback'
+        ? `route-fallback-clear-legacy-${purpose}`
+        : `route-clear-legacy-${purpose}`;
+    const clearInvalidAriaLabel =
+      target === 'fallback'
+        ? `一键清空 ${getPurposeDisplayLabel(purpose)} 回退绑定`
+        : `一键清空 ${getPurposeDisplayLabel(purpose)} 绑定`;
 
     const selectedProv = slot.providerId ? providerById.get(slot.providerId) : undefined;
     const savedModels = selectedProv?.models ?? [];
@@ -2511,14 +2946,33 @@ export function ProvidersSettingsPage() {
             id={providerSelectId}
             data-testid={`${testIdPrefix}-provider-${purpose}`}
             value={slot.providerId ?? ''}
-            aria-describedby={providerOptions.mismatch ? providerMismatchId : undefined}
+            aria-invalid={hasSlotInvalidProvider ? 'true' : undefined}
+            aria-describedby={showInvalidNotice ? providerMismatchId : undefined}
             onChange={(e) => updateRouteProvider(purpose, e.target.value, target)}
-            className="w-full px-3 py-2 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+            className={`w-full px-3 py-2 rounded-xl border text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
+              hasSlotInvalidProvider
+                ? 'bg-[#FFFDF7] border-[#E0B973]'
+                : 'bg-[#FAF7F2] border-[#E8E0D5]'
+            }`}
           >
-            <option value="">{target === 'fallback' ? '（不启用回退）' : '（未分配）'}</option>
+            <option value="">
+              {target === 'fallback'
+                ? '（不启用回退）'
+                : isDecisionPurpose
+                  ? '（未分配 · 退回 0ms 本地规则）'
+                  : '（未分配）'}
+            </option>
+            {slotMissingProviderId && (
+              <option value={slotMissingProviderId}>
+                {target === 'fallback' && route.fallback_provider_name
+                  ? `${route.fallback_provider_name}（供应商已不存在，请改选或清空）`
+                  : `已失效供应商 (${slotMissingProviderId})（请改选或清空）`}
+              </option>
+            )}
             {providerOptions.mismatch && (
               <option value={providerOptions.mismatch.id}>
-                {formatProviderOptionLabel(providerOptions.mismatch)}（协议不匹配，请改选）
+                {formatProviderOptionLabel(providerOptions.mismatch)}
+                {isDecisionPurpose ? '（旧普通模型，请改选或清空）' : '（协议不匹配，请改选或清空）'}
               </option>
             )}
             {providerOptions.groups.map((group) => {
@@ -2536,15 +2990,6 @@ export function ProvidersSettingsPage() {
               );
             })}
           </select>
-          {providerOptions.mismatch && (
-            <p
-              id={providerMismatchId}
-              role="status"
-              className="mt-1 text-[11px] leading-relaxed text-[#8A4B12]"
-            >
-              所选供应商的协议不适用于此用途，保存会被拒绝，请改选其他供应商
-            </p>
-          )}
         </div>
 
         <div className="min-w-0">
@@ -2571,11 +3016,13 @@ export function ProvidersSettingsPage() {
             emptyPlaceholder={
               target === 'fallback'
                 ? '选择供应商后指定回退模型 ID'
-                : purpose === 'embedding'
-                  ? '输入嵌入模型 ID（如 BAAI/bge-m3、text-embedding-3-small）'
-                  : purpose === 'rerank'
-                    ? '输入重排模型 ID（如 BAAI/bge-reranker-v2-m3、jina-reranker-v2）'
-                    : '输入模型 ID（如 gemini-2.5-pro）'
+                : isDecisionPurpose
+                  ? '输入决策模型 ID（如 jev-latest、Decider-Flash-v1.3、gemini-decision-2）'
+                  : purpose === 'embedding'
+                    ? '输入嵌入模型 ID（如 BAAI/bge-m3、text-embedding-3-small）'
+                    : purpose === 'rerank'
+                      ? '输入重排模型 ID（如 BAAI/bge-reranker-v2-m3、jina-reranker-v2）'
+                      : '输入模型 ID（如 gemini-2.5-pro）'
             }
             ariaLabel={`${slotLabelPrefix} 模型 ID`}
           />
@@ -2615,9 +3062,47 @@ export function ProvidersSettingsPage() {
           )}
         </div>
       </div>
+      {showInvalidNotice && invalidNoticeText && (
+        <div
+          role="status"
+          data-testid={invalidNoticeTestId}
+          className="rounded-xl bg-[#FEF6E7] border border-[#ECC88B] px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+        >
+          <div className="flex items-start gap-2 min-w-0 text-[11px] leading-relaxed text-[#7C4612]">
+            <AlertCircle className="w-4 h-4 text-[#B86A14] shrink-0 mt-0.5" aria-hidden="true" />
+            <span id={providerMismatchId}>{invalidNoticeText}</span>
+          </div>
+          <button
+            type="button"
+            data-testid={clearInvalidTestId}
+            aria-label={clearInvalidAriaLabel}
+            onClick={() =>
+              target === 'fallback' ? clearRouteFallback(purpose) : clearRouteBinding(purpose)
+            }
+            className="shrink-0 self-end sm:self-center inline-flex items-center gap-1 min-h-[32px] pointer-coarse:min-h-11 px-2.5 py-1 rounded-lg bg-white hover:bg-[#FFF9EE] border border-[#E0B973] text-[11px] font-semibold text-[#7C4612] motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>一键清空</span>
+          </button>
+        </div>
+      )}
+      {target === 'primary' &&
+        isDecisionPurpose &&
+        !showInvalidNotice &&
+        providerOptions.groups.length === 0 && (
+          <p className="text-[11px] leading-relaxed text-[#6E6259]">
+            尚未添加决策模型供应商（可在上方「新增供应商」选择「决策 · SystemOne / Jev」或「决策 · Gemini Decisions」）；留空时将自动使用 0ms 本地规则。
+          </p>
+        )}
       {target === 'primary' && selectedProv?.protocol === 'gemini_native' && (
         <label className="flex items-start gap-2 rounded-xl border border-[#E8E0D5] bg-[#FAF7F2] px-3 py-2 text-xs text-[#4E443D]">
-          <input type="checkbox" data-testid={`route-gemini-safety-${purpose}`} checked={route.params?.gemini_disable_safety === true} onChange={(e) => setRoutesMap((prev) => ({ ...prev, [purpose]: { ...prev[purpose], params: { ...(prev[purpose]?.params ?? {}), gemini_disable_safety: e.target.checked } } }))} className="mt-0.5 h-4 w-4 shrink-0 accent-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]" />
+          <input
+            type="checkbox"
+            data-testid={`route-gemini-safety-${purpose}`}
+            checked={route.params?.gemini_disable_safety === true}
+            onChange={(e) => updateRouteGeminiDisableSafety(purpose, e.target.checked)}
+            className="mt-0.5 h-4 w-4 shrink-0 accent-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+          />
           <span>放宽 Gemini 默认安全拦截（注入 BLOCK_NONE）</span>
         </label>
       )}
@@ -2864,7 +3349,7 @@ export function ProvidersSettingsPage() {
                         <span
                           key={item.id}
                           title={`${item.name}（${item.protocolBadge} · ${item.modelCount} 个模型${item.enabled ? '' : ' · 已停用'}）`}
-                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border text-[11px] max-w-[180px] ${
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border text-[11px] max-w-[260px] ${
                             item.enabled
                               ? 'bg-[#FCFBF8] border-[#EAE2D7] text-[#4A4038]'
                               : 'bg-[#FAF7F2] border-[#ECE5DA] text-[#6E6259] opacity-80'
@@ -2877,7 +3362,12 @@ export function ProvidersSettingsPage() {
                             aria-hidden="true"
                           />
                           <span className="truncate font-medium">{item.name}</span>
-                          <span className="text-[10px] text-[#6E6259] shrink-0">
+                          <span
+                            className={`px-1.5 py-px rounded border text-[10px] font-medium shrink-0 ${getProtocolBadgeClass(item.protocol)}`}
+                          >
+                            {item.protocolBadge}
+                          </span>
+                          <span className="text-[10px] text-[#6E6259] shrink-0 tabular-nums">
                             {item.modelCount}
                           </span>
                         </span>
@@ -2891,7 +3381,7 @@ export function ProvidersSettingsPage() {
                   )
                 ) : (
                   <p className="text-xs text-[#6E6259] mt-0.5">
-                    支持 OpenAI Chat / Responses / Gemini Native、向量嵌入与召回重排专用协议及兼容中转/隧道，密钥在服务端加密存储
+                    支持 OpenAI Chat / Responses / Gemini Native 对话协议、向量嵌入与召回重排协议、SystemOne / Gemini Decisions 专职决策协议及兼容中转/隧道，密钥在服务端加密存储
                   </p>
                 )}
               </div>
@@ -2936,7 +3426,16 @@ export function ProvidersSettingsPage() {
               {!providersSectionCollapsed && (
                 <>
             {/* Provider Add / Edit Form */}
-            {providerFormOpen && (
+            {providerFormOpen && (() => {
+              const selectedProtocolOption = getProtocolOption(providerForm.protocol);
+              const providerNameId = `${routeFieldIdPrefix}-provider-name`;
+              const providerProtocolHintId = `${routeFieldIdPrefix}-protocol-hint`;
+              const providerBaseUrlId = `${routeFieldIdPrefix}-provider-baseurl`;
+              const providerBaseUrlHintId = `${routeFieldIdPrefix}-provider-baseurl-hint`;
+              const providerApiKeyId = `${routeFieldIdPrefix}-provider-apikey`;
+              const providerModelsId = `${routeFieldIdPrefix}-provider-models`;
+
+              return (
               <form
                 data-testid="provider-form"
                 onSubmit={handleSaveProvider}
@@ -2948,75 +3447,153 @@ export function ProvidersSettingsPage() {
                   </h3>
                   <button
                     type="button"
+                    aria-label="关闭供应商表单"
                     onClick={() => {
                       setProviderFormOpen(false);
                       setProviderForm(EMPTY_PROVIDER_FORM);
                     }}
-                    className="p-1 rounded-lg text-[#8C7F74] hover:bg-[#EFE9DF] cursor-pointer"
+                    className="p-1.5 rounded-lg text-[#6E6259] hover:bg-[#EFE9DF] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
                   >
-                    <X className="w-4 h-4" />
+                    <X className="w-4 h-4" aria-hidden="true" />
                   </button>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div className="min-w-0">
-                    <label className="block text-xs font-medium text-[#6E6259] mb-1">
-                      供应商名称 *
+                  <div className="sm:col-span-2 min-w-0">
+                    <label
+                      htmlFor={providerNameId}
+                      className="block text-xs font-medium text-[#5C5048] mb-1"
+                    >
+                      供应商名称 <span aria-hidden="true">*</span>
                     </label>
                     <input
+                      id={providerNameId}
                       type="text"
                       data-testid="provider-input-name"
                       required
                       value={providerForm.name}
                       onChange={(e) => setProviderForm((f) => ({ ...f, name: e.target.value }))}
-                      placeholder="例如 OpenAI / Gemini / 兼容中转"
+                      placeholder="例如 OpenAI / Gemini / 决策中转 / 兼容渠道"
                       className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#E8E0D5] text-sm text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                     />
                   </div>
 
-                  <div className="min-w-0">
-                    <label className="block text-xs font-medium text-[#6E6259] mb-1">协议 *</label>
-                    <select
-                      data-testid="provider-input-protocol"
-                      aria-describedby={`${routeFieldIdPrefix}-protocol-hint`}
-                      value={providerForm.protocol}
-                      onChange={(e) =>
-                        setProviderForm((f) => ({
-                          ...f,
-                          protocol: e.target.value as ProviderProtocol,
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#E8E0D5] text-sm text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                    >
-                      {PROTOCOL_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label} — {opt.hint}
-                        </option>
+                  <fieldset
+                    data-testid="provider-input-protocol"
+                    aria-describedby={providerProtocolHintId}
+                    className="sm:col-span-2 min-w-0 space-y-2.5"
+                  >
+                    <legend className="block text-xs font-medium text-[#5C5048] mb-1">
+                      协议 <span aria-hidden="true">*</span>
+                    </legend>
+                    <div className="space-y-2.5">
+                      {PROTOCOL_CATEGORY_GROUPS.map((group) => (
+                        <div key={group.category} className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] font-semibold text-[#5C5048]">
+                              {group.label}
+                            </span>
+                            {group.category === 'decision' && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-medium">
+                                读空气专职裁判
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className={`grid grid-cols-1 gap-2 ${
+                              group.options.length === 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+                            }`}
+                          >
+                            {group.options.map((opt) => {
+                              const optId = `${routeFieldIdPrefix}-protocol-${opt.value}`;
+                              const checked = providerForm.protocol === opt.value;
+                              const selectedCardCls =
+                                opt.category === 'decision'
+                                  ? 'bg-[#EEF7F4] border-[#2F6F62] ring-1 ring-[#2F6F62]/20'
+                                  : opt.category === 'retrieval'
+                                    ? 'bg-[#F4F7FB] border-[#4A6B8A] ring-1 ring-[#4A6B8A]/20'
+                                    : 'bg-white border-[#C86D4E] ring-1 ring-[#C86D4E]/20';
+                              const accentCls =
+                                opt.category === 'decision'
+                                  ? 'accent-[#2F6F62]'
+                                  : opt.category === 'retrieval'
+                                    ? 'accent-[#4A6B8A]'
+                                    : 'accent-[#C86D4E]';
+                              return (
+                                <label
+                                  key={opt.value}
+                                  htmlFor={optId}
+                                  className={`flex items-start gap-2.5 min-h-[44px] p-2.5 rounded-xl border cursor-pointer motion-safe:transition-colors has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[#B35B3D] ${
+                                    checked
+                                      ? selectedCardCls
+                                      : 'bg-white border-[#E4DACB] hover:border-[#D4C3AE]'
+                                  }`}
+                                >
+                                  <input
+                                    id={optId}
+                                    type="radio"
+                                    name="provider_protocol"
+                                    value={opt.value}
+                                    data-testid={`provider-protocol-${opt.value}`}
+                                    checked={checked}
+                                    onChange={() =>
+                                      setProviderForm((f) => ({ ...f, protocol: opt.value }))
+                                    }
+                                    className={`mt-0.5 w-4 h-4 shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] ${accentCls}`}
+                                  />
+                                  <span className="min-w-0 flex-1 space-y-0.5">
+                                    <span className="flex flex-wrap items-center gap-1.5">
+                                      <span className="text-xs font-semibold text-[#2C2520] leading-snug">
+                                        {opt.label}
+                                      </span>
+                                      <span className="px-1.5 py-0.5 rounded bg-[#F5F0E8] text-[#5C5048] text-[10px] font-mono">
+                                        {opt.hint}
+                                      </span>
+                                    </span>
+                                    <span className="block text-[11px] leading-relaxed text-[#5C5048]">
+                                      {opt.subtitle}
+                                    </span>
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
                       ))}
-                    </select>
+                    </div>
                     <p
-                      id={`${routeFieldIdPrefix}-protocol-hint`}
+                      id={providerProtocolHintId}
                       data-testid="provider-protocol-endpoint-hint"
-                      className="mt-1.5 text-[11px] leading-relaxed text-[#6E6259]"
+                      className="text-[11px] leading-relaxed text-[#6E6259]"
                     >
-                      聊天对话选前三项；向量化选「向量嵌入」、重排选「召回重排」，Base URL 填到 /v1 即可。
+                      对话模型选第一行；记忆向量与重排选第二行；读空气专职决策模型选第三行（后端自动按协议拼接对应后缀，不会重复拼接）。
                     </p>
-                  </div>
+                  </fieldset>
 
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-medium text-[#6E6259] mb-1">
-                      Base URL *
+                    <label
+                      htmlFor={providerBaseUrlId}
+                      className="block text-xs font-medium text-[#5C5048] mb-1"
+                    >
+                      Base URL <span aria-hidden="true">*</span>
                     </label>
                     <input
+                      id={providerBaseUrlId}
                       type="url"
                       data-testid="provider-input-baseurl"
                       required
+                      aria-describedby={providerBaseUrlHintId}
                       value={providerForm.base_url}
                       onChange={(e) => setProviderForm((f) => ({ ...f, base_url: e.target.value }))}
-                      placeholder={providerForm.protocol === 'gemini_native' ? 'https://generativelanguage.googleapis.com/v1beta' : 'https://api.example.com/v1'}
+                      placeholder={selectedProtocolOption.baseUrlPlaceholder}
                       className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#E8E0D5] text-sm font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                     />
-                    {providerForm.protocol === 'gemini_native' && <p className="mt-1 text-[11px] leading-relaxed text-[#6E6259]">可填根地址或带 /v1beta，后端会自动补齐 /v1beta</p>}
+                    <p
+                      id={providerBaseUrlHintId}
+                      className="mt-1 text-[11px] leading-relaxed text-[#6E6259]"
+                    >
+                      {selectedProtocolOption.baseUrlHelp}
+                    </p>
                   </div>
 
                   {providerForm.editingId &&
@@ -3030,7 +3607,10 @@ export function ProvidersSettingsPage() {
                   ) : (
                     <>
                       <div className="sm:col-span-2">
-                        <label className="block text-xs font-medium text-[#6E6259] mb-1">
+                        <label
+                          htmlFor={providerApiKeyId}
+                          className="block text-xs font-medium text-[#5C5048] mb-1"
+                        >
                           API Key
                           {providerForm.editingId && providerForm.has_key && (
                             <span className="ml-2 font-mono text-[11px] text-[#5E836D]">
@@ -3039,6 +3619,7 @@ export function ProvidersSettingsPage() {
                           )}
                         </label>
                         <input
+                          id={providerApiKeyId}
                           type="password"
                           data-testid="provider-input-apikey"
                           autoComplete="off"
@@ -3064,7 +3645,7 @@ export function ProvidersSettingsPage() {
                                   api_key: e.target.checked ? '' : f.api_key,
                                 }))
                               }
-                              className="accent-[#A63530]"
+                              className="accent-[#A63530] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
                             />
                             <span>清除当前已保存的 API Key</span>
                           </label>
@@ -3072,17 +3653,21 @@ export function ProvidersSettingsPage() {
                       </div>
 
                       <div className="sm:col-span-2">
-                        <label className="block text-xs font-medium text-[#6E6259] mb-1">
+                        <label
+                          htmlFor={providerModelsId}
+                          className="block text-xs font-medium text-[#5C5048] mb-1"
+                        >
                           手动模型列表（每行一个或逗号分隔；也可保存后在卡片中点「获取模型列表」勾选）
                         </label>
                         <textarea
+                          id={providerModelsId}
                           rows={2}
                           data-testid="provider-input-models"
                           value={providerForm.modelsText}
                           onChange={(e) =>
                             setProviderForm((f) => ({ ...f, modelsText: e.target.value }))
                           }
-                          placeholder={getProtocolOption(providerForm.protocol).modelPlaceholder}
+                          placeholder={selectedProtocolOption.modelPlaceholder}
                           className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                         />
                       </div>
@@ -3100,7 +3685,7 @@ export function ProvidersSettingsPage() {
                         onChange={(e) =>
                           setProviderForm((f) => ({ ...f, is_aether_tunnel: e.target.checked }))
                         }
-                        className="w-4 h-4 accent-[#C86D4E]"
+                        className="w-4 h-4 accent-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
                       />
                       <span>兼容中转/隧道模式（启用英文 CoT 过滤与 /health 探测）</span>
                     </label>
@@ -3112,7 +3697,7 @@ export function ProvidersSettingsPage() {
                         onChange={(e) =>
                           setProviderForm((f) => ({ ...f, enabled: e.target.checked }))
                         }
-                        className="w-4 h-4 accent-[#5E836D]"
+                        className="w-4 h-4 accent-[#5E836D] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
                       />
                       <span>启用该供应商</span>
                     </label>
@@ -3125,7 +3710,7 @@ export function ProvidersSettingsPage() {
                         setProviderFormOpen(false);
                         setProviderForm(EMPTY_PROVIDER_FORM);
                       }}
-                      className="px-3.5 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-medium text-[#6E6259] hover:bg-[#F5EFE6] cursor-pointer"
+                      className="px-3.5 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-medium text-[#5C5048] hover:bg-[#F5EFE6] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
                     >
                       取消
                     </button>
@@ -3133,19 +3718,20 @@ export function ProvidersSettingsPage() {
                       type="submit"
                       data-testid="provider-submit-btn"
                       disabled={savingProvider}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
                     >
                       {savingProvider ? (
-                        <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" />
+                        <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
                       ) : (
-                        <Save className="w-3.5 h-3.5" />
+                        <Save className="w-3.5 h-3.5" aria-hidden="true" />
                       )}
                       <span>{providerForm.editingId ? '保存修改' : '创建供应商'}</span>
                     </button>
                   </div>
                 </div>
               </form>
-            )}
+              );
+            })()}
 
             {/* Provider List */}
             {loadingProviders ? (
@@ -3196,7 +3782,9 @@ export function ProvidersSettingsPage() {
                         <div className="min-w-0 space-y-1.5">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-sm font-semibold text-[#2C2520] break-words">{p.name}</span>
-                            <span className="px-2 py-0.5 rounded-md bg-[#F2ECE3] text-[#5C5048] text-[11px] font-mono">
+                            <span
+                              className={`px-2 py-0.5 rounded-md border text-[11px] font-medium ${getProtocolBadgeClass(p.protocol)}`}
+                            >
                               {formatProtocolBadge(p.protocol)}
                             </span>
                             {keyGroups.length >= 2 && (
@@ -3341,7 +3929,7 @@ export function ProvidersSettingsPage() {
                                     f ? { ...f, modelsText: e.target.value } : f,
                                   )
                                 }
-                                placeholder="例如 claude-sonnet-4-20250514, gemini-2.5-pro"
+                                placeholder={getProtocolOption(p.protocol).modelPlaceholder}
                                 className="w-full px-2.5 py-1.5 rounded-lg bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus:bg-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                               />
                             </div>
@@ -3589,7 +4177,7 @@ export function ProvidersSettingsPage() {
                                                 f ? { ...f, modelsText: e.target.value } : f,
                                               )
                                             }
-                                            placeholder="例如 claude-sonnet-4-20250514"
+                                            placeholder={getProtocolOption(p.protocol).modelPlaceholder}
                                             className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#E8E0D5] text-xs font-mono text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
                                           />
                                         </div>
@@ -3699,23 +4287,26 @@ export function ProvidersSettingsPage() {
               <button
                 type="button"
                 data-testid="save-model-routes"
-                disabled={savingRoutes || loadingProviders}
+                disabled={isPersistingRoutes || loadingProviders}
+                aria-busy={savingRoutes || undefined}
                 onClick={() => void handleSaveRoutes()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 text-white text-xs font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
               >
                 {savingRoutes ? (
                   <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
                 ) : (
                   <Save className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
-                <span>保存模型分配</span>
+                <span>{savingRoutes ? '保存中…' : '保存模型分配'}</span>
               </button>
             </div>
 
             {(() => {
               const chatMainRoute = routesMap.chat_main;
               const hasChatMainFallback = Boolean(
-                chatMainRoute?.fallback_provider_id || chatMainRoute?.fallback_model_id,
+                chatMainRoute?.fallback_provider_id ||
+                  chatMainRoute?.fallback_provider_key_id ||
+                  chatMainRoute?.fallback_model_id,
               );
               const chatMainFallbackSameAsPrimary = isRouteFallbackSameAsPrimary(
                 chatMainRoute,
@@ -3723,7 +4314,9 @@ export function ProvidersSettingsPage() {
               );
               const utilityRoute = routesMap.utility_default;
               const hasUtilityFallback = Boolean(
-                utilityRoute?.fallback_provider_id || utilityRoute?.fallback_model_id,
+                utilityRoute?.fallback_provider_id ||
+                  utilityRoute?.fallback_provider_key_id ||
+                  utilityRoute?.fallback_model_id,
               );
               const utilityFallbackSameAsPrimary = isRouteFallbackSameAsPrimary(
                 utilityRoute,
@@ -3809,6 +4402,7 @@ export function ProvidersSettingsPage() {
                               aria-invalid={showChatMainTimeoutError ? 'true' : 'false'}
                               aria-describedby={chatMainTimeoutDescribedBy}
                               onChange={(e) => {
+                                bumpChatMainTimeoutMutationSeq();
                                 setChatMainFirstTokenTimeoutInput(e.target.value);
                                 setChatMainTimeoutBadInput(e.target.validity.badInput);
                               }}
@@ -3826,6 +4420,7 @@ export function ProvidersSettingsPage() {
                                 data-testid="route-first-token-timeout-reset-chat_main"
                                 aria-label="重置默认首字生成超时"
                                 onClick={() => {
+                                  bumpChatMainTimeoutMutationSeq();
                                   setChatMainFirstTokenTimeoutInput(
                                     String(DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S),
                                   );
@@ -3891,7 +4486,7 @@ export function ProvidersSettingsPage() {
                           type="button"
                           data-testid="route-fallback-clear-chat_main"
                           aria-label="清空主对话回退模型"
-                          disabled={!hasChatMainFallback || savingRoutes}
+                          disabled={!hasChatMainFallback || isPersistingRoutes}
                           onClick={() => clearRouteFallback('chat_main')}
                           className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#F5EFE6] border border-[#E4D8C8] text-[11px] font-medium text-[#6E6259] hover:text-[#2C2520] disabled:opacity-40 disabled:cursor-not-allowed motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
                         >
@@ -3930,9 +4525,10 @@ export function ProvidersSettingsPage() {
                         <button
                           type="button"
                           data-testid="apply-utility-default"
-                          disabled={applyingUtility || savingRoutes}
+                          disabled={isPersistingRoutes || loadingProviders}
+                          aria-busy={applyingUtility || undefined}
                           onClick={() => void handleApplyUtilityDefault()}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#5E836D] hover:bg-[#4D6E5A] disabled:opacity-50 text-white text-xs font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#456B54] cursor-pointer"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#5E836D] hover:bg-[#4D6E5A] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#456B54] cursor-pointer"
                         >
                           {applyingUtility ? (
                             <Loader2
@@ -3942,11 +4538,13 @@ export function ProvidersSettingsPage() {
                           ) : (
                             <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
                           )}
-                          <span>一键套用到全部文本小功能</span>
+                          <span>{applyingUtility ? '套用中…' : '一键套用到全部文本小功能'}</span>
                         </button>
                       </div>
 
-                      <p className="text-[11px] leading-relaxed text-[#6E6259]">兼作记忆召回查询改写（限时 ≤3 秒，超时自动回退原查询词），建议配置低延迟快速模型。</p>
+                      <p className="text-[11px] leading-relaxed text-[#6E6259]">
+                        兼作记忆召回查询改写（限时 ≤3 秒，超时自动回退原查询词），建议配置低延迟快速模型。一键套用仅作用于 {TEXT_UTILITY_COUNT} 项文本小功能，不会覆盖读空气决策裁判、向量化与重排。
+                      </p>
                       {renderRouteSelectors('utility_default')}
 
                       {/* Utility Default Optional Fallback Slot (Compact) */}
@@ -3971,7 +4569,7 @@ export function ProvidersSettingsPage() {
                               )}
                             </div>
                             <p className="text-[11px] text-[#6E6259] leading-relaxed">
-                              统一兜底 {TEXT_UTILITY_COUNT} 项文本小功能；向量化（Embedding）与重排（Rerank）不参与
+                              统一兜底 {TEXT_UTILITY_COUNT} 项文本小功能；读空气决策裁判（air_judge_a / b）、向量化（Embedding）与重排（Rerank）不参与
                             </p>
                           </div>
 
@@ -3979,7 +4577,7 @@ export function ProvidersSettingsPage() {
                             type="button"
                             data-testid="route-fallback-clear-utility_default"
                             aria-label="清空小功能回退模型"
-                            disabled={!hasUtilityFallback || savingRoutes}
+                            disabled={!hasUtilityFallback || isPersistingRoutes}
                             onClick={() => clearRouteFallback('utility_default')}
                             className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-[#EEF4F0] border border-[#D4E2D9] text-[11px] font-medium text-[#556B5E] hover:text-[#2C2520] disabled:opacity-40 disabled:cursor-not-allowed motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#456B54] cursor-pointer"
                           >
@@ -4046,9 +4644,15 @@ export function ProvidersSettingsPage() {
                                     <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#5C5048] text-[10px] font-mono">
                                       {task.purpose}
                                     </span>
-                                    <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[#3F566E] text-[10px]">
-                                      专用模型
-                                    </span>
+                                    {task.taskKind === 'decision' ? (
+                                      <span className="px-1.5 py-0.5 rounded bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-medium">
+                                        决策模型专用
+                                      </span>
+                                    ) : (
+                                      <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[#3F566E] text-[10px]">
+                                        专用模型
+                                      </span>
+                                    )}
                                   </div>
                                   <p className="text-[11px] text-[#6E6259] leading-relaxed">{task.desc}</p>
                                 </div>
@@ -4706,14 +5310,14 @@ export function ProvidersSettingsPage() {
                           <div className="text-xs min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="font-semibold text-[#2C2520]">
-                                智能小模型裁判（推荐）
+                                智能决策裁判（推荐）
                               </span>
-                              <span className="px-1.5 py-0.5 rounded-md bg-[#FCEEE8] text-[#B35B3D] text-[10px] font-medium font-mono">
-                                air_judge_b
+                              <span className="px-1.5 py-0.5 rounded-md bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-medium font-mono">
+                                air_judge_b / air_judge_a
                               </span>
                             </div>
                             <p className="text-[11px] text-[#6E6259] mt-0.5 leading-relaxed">
-                              复用 air_judge_b 看懂语境与暗梗，判断同伴是否自然接话/回嘴或收麦交还给你
+                              专职决策模型（复用 air_judge_b / air_judge_a，零思考毫秒级裁决；未配决策模型时自动退回规则模式）
                             </p>
                           </div>
                         </label>

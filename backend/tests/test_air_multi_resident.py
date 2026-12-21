@@ -2,9 +2,11 @@
 
 Architecture & Testing Guarantees:
 - Exercises REAL production service classes against REAL SQLite (`Database` + `run_migrations`):
-  `TimelineService`, `PromptComposer`, `RestGate`, `AirCoordinator`, and `TurnOrchestrator`.
-- ONLY the external LLM boundary is replaced with an explicit deterministic `[STUB: LLM]` double
-  (`_StubMultiResidentLLM`), avoiding any mocked internal coordinator/orchestrator logic.
+  `TimelineService`, `PromptComposer`, `RestGate`, `DecisionClient`, `AirCoordinator`, and `TurnOrchestrator`.
+- External HTTP decision endpoints (`decision_systemone` & `decision_gemini`) are intercepted via
+  `httpx.MockTransport` (`trust_env=False`), and character dialogue streaming uses an explicit
+  deterministic `[STUB: LLM]` double (`_StubMultiResidentLLM`) that forbids any `llm.complete()`
+  fallback by `AirCoordinator`.
 - Uses canonical 3-resident IDs (`char_alpha_01` 林汐, `char_beta_02` 白桃,
   `char_gamma_03` 星野) where `char_gamma_03` sorts last both by `sort_order` and alphabetically,
   preventing regressions back to ID-order fallback.
@@ -15,31 +17,45 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
+import httpx
 import pytest
 
+import app.chat.air_coordinator as air_mod
 from app.chat.air_coordinator import (
-    DEFAULT_JUDGE_MAX_TOKENS,
+    DECISION_PROTOCOLS,
+    DEFAULT_INITIAL_MAX_TARGETS,
+    DEFAULT_JUDGE_TIMEOUT_S,
     DEFAULT_MAX_BOT_CHAIN,
     MAX_BOT_CHAIN_HARD_LIMIT,
     AirCoordinator,
     CharacterProfile,
+    SharedBlackboard,
     _pick_least_recently_spoken,
+    build_initial_air_decision_request,
+    candidate_option_key,
+    candidate_speak_question_key,
     extract_mentioned_unspoken_peers,
-    parse_air_judge_json,
+    interpret_initial_air_decision,
 )
 from app.chat.timeline_service import TimelineService
 from app.chat.turn_orchestrator import _FOLLOWUP_SILENT_HINT, TurnOrchestrator
 from app.config import Settings
+from app.db.crypto import SecretManager
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import run_migrations
 from app.llm.client import LLMResult, LLMStreamChunk
+from app.llm.decision_client import DecisionAnswer, DecisionClient
+from app.llm.wire_inspector import WireInspector
 from app.prompt.composer import PromptComposer
 from app.world.rest_gate import RestGate
+
+_ASCII_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 TEST_PASSWORD = "AirMultiResidentTest!2026"
 
@@ -185,7 +201,9 @@ class _StubMultiResidentLLM:
             if asyncio.iscoroutine(outcome):
                 outcome = await outcome
         else:
-            outcome = {"targets": [], "followup": False, "reason": "default_stub"}
+            raise AssertionError(
+                f"AirCoordinator must NEVER call ordinary chat llm.complete(purpose={purpose!r})"
+            )
 
         if isinstance(outcome, Exception):
             raise outcome
@@ -206,7 +224,7 @@ async def _init_env(
     tmp_path: Path,
     *,
     stream_handler: Callable[[dict[str, Any], int], Any] | None = None,
-    complete_handler: Callable[[dict[str, Any], int], Any] | None = None,
+    decision_handler: Callable[[dict[str, Any], int], Any] | None = None,
     residents: list[dict[str, Any]] | None = None,
     user_room_id: str = "home_living",
     sleep_gate_enabled: bool = True,
@@ -215,12 +233,15 @@ async def _init_env(
     air_allow_banter: bool = False,
     subdir: str = "data",
 ) -> dict[str, Any]:
-    """Spin up real SQLite + real AirCoordinator + real TurnOrchestrator with [STUB: LLM]."""
+    """Spin up real SQLite + real DecisionClient (MockTransport) + real AirCoordinator + real TurnOrchestrator."""
     settings = Settings(data_dir=tmp_path / subdir, admin_password=TEST_PASSWORD)
     settings.ensure_data_dirs()
     db = Database(settings.db_path)
     await db.connect()
     await run_migrations(db)
+
+    secrets = SecretManager(settings.secret_path)
+    wire = WireInspector(db=db, settings=settings)
 
     await db.set_config("sleep_gate_enabled", sleep_gate_enabled)
     await db.set_config("phone_debounce_enabled", False)
@@ -267,6 +288,48 @@ async def _init_env(
     now_iso = utc_now_iso()
 
     async with db.write_transaction() as conn:
+        await conn.execute(
+            """
+            INSERT INTO providers
+              (id, name, protocol, base_url, api_key_enc, is_aether_tunnel, models_json, enabled, created_at, updated_at)
+            VALUES
+              ('prov_main_chat', 'Main RP Chat', 'openai_chat', 'http://main-rp.test/v1', ?, 0, '["main-rp-model"]', 1, ?, ?),
+              ('prov_util_chat', 'Utility Chat', 'openai_chat', 'http://util-chat.test/v1', ?, 0, '["util-chat-model"]', 1, ?, ?),
+              ('prov_dec_s1', 'Decision SystemOne', 'decision_systemone', 'http://judge-a.test/v1', ?, 0, '["jev-latest"]', 1, ?, ?),
+              ('prov_dec_gem', 'Decision Gemini', 'decision_gemini', 'http://judge-b.test/v1beta', ?, 0, '["gemini-decision-preview"]', 1, ?, ?)
+            """,
+            (
+                secrets.encrypt("sk-main"),
+                now_iso,
+                now_iso,
+                secrets.encrypt("sk-util"),
+                now_iso,
+                now_iso,
+                secrets.encrypt("sk-s1"),
+                now_iso,
+                now_iso,
+                secrets.encrypt("sk-gem"),
+                now_iso,
+                now_iso,
+            ),
+        )
+        await conn.execute(
+            "UPDATE model_routes SET provider_id = 'prov_main_chat', model_id = 'main-rp-model', updated_at = ? WHERE purpose = 'chat_main'",
+            (now_iso,),
+        )
+        await conn.execute(
+            "UPDATE model_routes SET provider_id = 'prov_util_chat', model_id = 'util-chat-model', updated_at = ? WHERE purpose = 'utility_default'",
+            (now_iso,),
+        )
+        await conn.execute(
+            "UPDATE model_routes SET provider_id = 'prov_dec_s1', model_id = 'jev-latest', updated_at = ? WHERE purpose = 'air_judge_a'",
+            (now_iso,),
+        )
+        await conn.execute(
+            "UPDATE model_routes SET provider_id = 'prov_dec_gem', model_id = 'gemini-decision-preview', updated_at = ? WHERE purpose = 'air_judge_b'",
+            (now_iso,),
+        )
+
         for spec in char_specs:
             slp = str(spec.get("sleep_state") or "awake")
             await conn.execute(
@@ -308,14 +371,69 @@ async def _init_env(
                 ),
             )
 
-    llm = _StubMultiResidentLLM(
-        stream_handler=stream_handler,
-        complete_handler=complete_handler,
+    decision_requests: list[dict[str, Any]] = []
+
+    async def _decision_transport(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "main-rp.test" in url_str or "util-chat.test" in url_str or "/chat/completions" in url_str:
+            raise AssertionError(f"chat_main / utility_default must NEVER be called for decision routing: {url_str}")
+
+        body = json.loads(request.content.decode("utf-8"))
+        protocol = "decision_systemone" if url_str.endswith("/systemone") else "decision_gemini"
+        req_idx = len(decision_requests) + 1
+        req_record: dict[str, Any] = {
+            "idx": req_idx,
+            "url": url_str,
+            "protocol": protocol,
+            "headers": dict(request.headers),
+            "body": body,
+        }
+        decision_requests.append(req_record)
+
+        if decision_handler is None:
+            raise AssertionError(f"Unexpected decision HTTP request on 0ms rule path: {url_str}")
+
+        outcome = decision_handler(req_record, req_idx)
+        if asyncio.iscoroutine(outcome):
+            outcome = await outcome
+        if isinstance(outcome, httpx.Response):
+            return outcome
+
+        if isinstance(outcome, dict) and "answers" in outcome:
+            payload = dict(outcome)
+        else:
+            payload = {"answers": outcome}
+
+        if protocol == "decision_systemone":
+            payload.setdefault("model", body.get("model", "jev-latest"))
+            payload.setdefault("usage", {"input_tokens": 96, "output_tokens": 0})
+        else:
+            payload.setdefault("usage", {"initialInputTokens": 88, "totalInputTokens": 92})
+        return httpx.Response(200, json=payload)
+
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_decision_transport),
+        trust_env=False,
     )
+    decision_client = DecisionClient(
+        db=db,
+        settings=settings,
+        secrets=secrets,
+        wire_inspector=wire,
+        http_client=http_client,
+    )
+
+    llm = _StubMultiResidentLLM(stream_handler=stream_handler)
     timeline = TimelineService(db, settings)
     composer = PromptComposer(db, settings, timeline)
     rest_gate = RestGate(db, settings)
-    air = AirCoordinator(db=db, settings=settings, llm_client=llm, timeline_service=timeline)
+    air = AirCoordinator(
+        db=db,
+        settings=settings,
+        llm_client=llm,
+        timeline_service=timeline,
+        decision_client=decision_client,
+    )
     orchestrator = TurnOrchestrator(
         db=db,
         settings=settings,
@@ -334,11 +452,17 @@ async def _init_env(
         "rest_gate": rest_gate,
         "air": air,
         "orchestrator": orchestrator,
+        "decision_client": decision_client,
+        "decision_requests": decision_requests,
+        "http_client": http_client,
     }
 
 
 async def _close_env(env: dict[str, Any]) -> None:
     await env["orchestrator"].flush_post_turn_tasks(timeout=3.0)
+    http_client: httpx.AsyncClient | None = env.get("http_client")
+    if http_client is not None:
+        await http_client.aclose()
     await env["db"].close()
 
 
@@ -431,20 +555,50 @@ async def test_2117_level2_renqila_and_3plus_group_wake_words_all_three_speak(tm
         assert dec_single.level == "single_bypass"
         assert dec_single.targets == [CHAR_LINXI]
         assert len(llm.complete_calls) == 0
+        assert len(env["decision_requests"]) == 0
     finally:
         await _close_env(env)
 
 
 @pytest.mark.asyncio
-async def test_2117_level4_three_resident_judge_prompt_max_tokens_220_and_all_three_selected(
+async def test_2117_level4_three_resident_decision_protocol_antispam_cap_and_relay(
     tmp_path: Path,
 ) -> None:
-    """When not hitting Level 2, Level 4 judge for 3 residents gets dynamic 0~3 prompt, max_tokens=220, and can select all 3."""
-    def _judge(call: dict[str, Any], _idx: int) -> dict[str, Any]:
+    """When not hitting Level 2, Level 4 decision model for 3 residents:
+    - Uses structured ASCII decision questions (`primary_speaker`, `speak_0..2`, `allow_followup`) via real DecisionClient;
+    - Anti-spam caps initial targets at <= 2 even when all 3 residents score >= 0.62;
+    - With `allow_followup >= 0.55` and `air_followup_mode='judge'`, followup decision hands off naturally to 3rd resident;
+    - Strictly 0 ordinary-chat `llm.complete()` / `utility_default` calls.
+    """
+    assert DECISION_PROTOCOLS == frozenset({"decision_systemone", "decision_gemini"})
+    assert DEFAULT_INITIAL_MAX_TARGETS == 2
+    assert DEFAULT_JUDGE_TIMEOUT_S == 6.0
+    assert not hasattr(air_mod, "DEFAULT_JUDGE_MAX_TOKENS")
+    assert not hasattr(air_mod, "DEFAULT_FOLLOWUP_JUDGE_MAX_TOKENS")
+
+    def _decision(req: dict[str, Any], _idx: int) -> dict[str, Any]:
+        questions = req["body"]["questions"]
+        if "primary_speaker" in questions:
+            # All 3 residents high (>= 0.62) -> anti-spam must cap initial targets to 2 (CHAR_LINXI + CHAR_XINGYE)
+            return {
+                "primary_speaker": {
+                    "type": "choice",
+                    "choice": "c0",
+                    "probabilities": {"c0": 0.62, "c1": 0.16, "c2": 0.22},
+                },
+                "speak_0": {"type": "noul", "noul": 0.90},
+                "speak_1": {"type": "noul", "noul": 0.72},
+                "speak_2": {"type": "noul", "noul": 0.85},
+                "allow_followup": {"type": "noul", "noul": 0.80},
+            }
+        # Followup stage: remaining unspoken peer is 白桃 (c0) -> natural add_on relay!
+        assert set(questions.keys()) == {"should_followup", "next_speaker", "followup_style"}
+        assert list(questions["next_speaker"]["criteria"].keys()) == ["c0", "STOP"]
+        assert "白桃" in questions["next_speaker"]["criteria"]["c0"]
         return {
-            "targets": THREE_RESIDENTS,
-            "followup": True,  # 3/3 selected -> parser must clamp followup to False
-            "reason": "新成员登场需要全员互相打招呼",
+            "should_followup": {"type": "noul", "noul": 0.84},
+            "next_speaker": {"type": "choice", "choice": "c0", "probabilities": {"c0": 0.82, "STOP": 0.18}},
+            "followup_style": {"type": "choice", "choice": "add_on"},
         }
 
     def _stream(call: dict[str, Any], _idx: int) -> str:
@@ -453,7 +607,7 @@ async def test_2117_level4_three_resident_judge_prompt_max_tokens_220_and_all_th
     env = await _init_env(
         tmp_path,
         stream_handler=_stream,
-        complete_handler=_judge,
+        decision_handler=_decision,
         air_followup_mode="judge",
         air_allow_banter=False,
     )
@@ -461,6 +615,7 @@ async def test_2117_level4_three_resident_judge_prompt_max_tokens_220_and_all_th
         orchestrator: TurnOrchestrator = env["orchestrator"]
         llm: _StubMultiResidentLLM = env["llm"]
         timeline: TimelineService = env["timeline"]
+        decision_requests: list[dict[str, Any]] = env["decision_requests"]
 
         events = await _collect_events(
             orchestrator.send_turn(
@@ -472,53 +627,99 @@ async def test_2117_level4_three_resident_judge_prompt_max_tokens_220_and_all_th
             )
         )
 
-        assert len(llm.complete_calls) >= 1
-        for jcall in llm.complete_calls:
-            assert jcall["params"]["max_tokens"] == 220
-            assert jcall["params"]["max_tokens"] == DEFAULT_JUDGE_MAX_TOKENS
-            assert jcall["params"]["temperature"] == 0.0
-            sys_prompt = jcall["system_prompt"]
-            usr_prompt = jcall["messages"][0]["content"]
-            assert "当前在场共 3 位角色" in sys_prompt
-            assert "0~2" in sys_prompt
-            assert "最多 3 位" in sys_prompt
-            assert "未发言的在场同伴" in sys_prompt
-            assert "另一位" not in sys_prompt
-            for cid in THREE_RESIDENTS:
-                assert f"ID={cid}" in usr_prompt
+        # Strictly 0 ordinary-chat llm.complete() calls!
+        assert len(llm.complete_calls) == 0
+        init_reqs = [r for r in decision_requests if "primary_speaker" in r["body"]["questions"]]
+        fu_reqs = [r for r in decision_requests if "should_followup" in r["body"]["questions"]]
+        assert len(init_reqs) >= 1
+        assert len(fu_reqs) == 1
+        assert fu_reqs[0]["url"] == "http://judge-b.test/v1beta/decisions"
+
+        for jreq in init_reqs:
+            body = jreq["body"]
+            q_map = body["questions"]
+            state_text = body.get("state") or body.get("input") or ""
+            assert set(q_map.keys()) == {"primary_speaker", "speak_0", "speak_1", "speak_2", "allow_followup"}
+            for q_key, q_spec in q_map.items():
+                assert _ASCII_KEY_RE.match(q_key)
+                for opt_key in q_spec.get("criteria", {}):
+                    assert _ASCII_KEY_RE.match(opt_key)
+            assert list(q_map["primary_speaker"]["criteria"].keys()) == [
+                candidate_option_key(0),
+                candidate_option_key(1),
+                candidate_option_key(2),
+            ]
+            assert "林汐" in state_text and "白桃" in state_text and "星野" in state_text
+            assert "新伙伴搬进来啦" in state_text
 
         decision_evt = next(e for e in events if e.get("type") == "air_decision")
         assert decision_evt["level"] == "level4_judge"
-        assert decision_evt["targets"] == THREE_RESIDENTS
-        assert decision_evt["followup"] is False
+        # Anti-spam strictly caps Level 4 initial targets to 2 (primary + highest secondary speak_2=0.85)
+        assert decision_evt["targets"] == [CHAR_LINXI, CHAR_XINGYE]
+        assert len(decision_evt["targets"]) == 2
+        assert decision_evt["followup"] is True
 
+        # Followup decision brings in the 3rd resident (白桃) naturally!
         done_evts = [e for e in events if e.get("type") == "character_done"]
-        assert [e["character_id"] for e in done_evts] == THREE_RESIDENTS
+        assert [e["character_id"] for e in done_evts] == [CHAR_LINXI, CHAR_XINGYE, CHAR_BAITAO]
+        assert [bool(e.get("is_followup")) for e in done_evts] == [False, False, True]
         saved = [m for m in await timeline.list_messages(room_key="room:home_living") if m["sender_type"] == "character"]
-        assert [m["sender_id"] for m in saved] == THREE_RESIDENTS
+        assert [m["sender_id"] for m in saved] == [CHAR_LINXI, CHAR_XINGYE, CHAR_BAITAO]
 
-        # Unit contract of parse_air_judge_json for 3 residents:
-        # 2/3 targets preserves followup=True; 3/3 or 0/3 clamps followup=False.
-        t_two, fu_two, _ = parse_air_judge_json(
-            json.dumps({"targets": [CHAR_LINXI, CHAR_BAITAO], "followup": True, "reason": "留第3人接话"}),
+        # Unit contract of build_initial_air_decision_request & interpret_initial_air_decision for 3 residents:
+        profiles = [
+            CharacterProfile(id=CHAR_LINXI, name="林汐", short_bio="傲娇画师", sort_order=0, presence_status="在场"),
+            CharacterProfile(id=CHAR_BAITAO, name="白桃", short_bio="元气室友", sort_order=1, presence_status="在场"),
+            CharacterProfile(id=CHAR_XINGYE, name="星野", short_bio="安静观察者", sort_order=2, presence_status="旁听"),
+        ]
+        board = SharedBlackboard(
+            room_key="room:home_living",
+            visible_char_ids=THREE_RESIDENTS,
+            entries=[],
+            participants=[p.to_participant_dict() for p in profiles],
+            formatted_text="",
+            latest_seq=0,
+        )
+        req_state, req_questions = build_initial_air_decision_request(board, profiles, "今晚吃啥？")
+        assert "今晚吃啥" in req_state
+        assert set(req_questions.keys()) == {
+            "primary_speaker",
+            candidate_speak_question_key(0),
+            candidate_speak_question_key(1),
+            candidate_speak_question_key(2),
+            "allow_followup",
+        }
+
+        t_two, fu_two, _ = interpret_initial_air_decision(
+            {
+                "primary_speaker": {"type": "choice", "choice": "c0", "probabilities": {"c0": 0.7, "c1": 0.2, "c2": 0.1}},
+                "speak_0": {"type": "noul", "noul": 0.88},
+                "speak_1": {"type": "noul", "noul": 0.70},
+                "speak_2": {"type": "noul", "noul": 0.40},
+                "allow_followup": {"type": "noul", "noul": 0.65},
+            },
             THREE_RESIDENTS,
         )
         assert t_two == [CHAR_LINXI, CHAR_BAITAO]
         assert fu_two is True
 
-        t_all, fu_all, _ = parse_air_judge_json(
-            json.dumps({"targets": THREE_RESIDENTS, "followup": True, "reason": "全员发言"}),
+        # All 3 >= 0.62 -> capped at 2 (primary + highest secondary)
+        t_cap, fu_cap, _ = interpret_initial_air_decision(
+            {
+                "primary_speaker": DecisionAnswer(type="choice", choice="c1", probabilities=[0.2, 0.6, 0.2]),
+                "speak_0": DecisionAnswer(type="noul", noul=0.66),
+                "speak_1": DecisionAnswer(type="noul", noul=0.90),
+                "speak_2": DecisionAnswer(type="noul", noul=0.81),
+                "allow_followup": DecisionAnswer(type="noul", noul=0.30),
+            },
             THREE_RESIDENTS,
         )
-        assert t_all == THREE_RESIDENTS
-        assert fu_all is False
+        assert t_cap == [CHAR_BAITAO, CHAR_XINGYE]
+        assert len(t_cap) == 2
+        assert fu_cap is False
 
-        t_none, fu_none, _ = parse_air_judge_json(
-            json.dumps({"targets": [], "followup": True, "reason": "安静"}),
-            THREE_RESIDENTS,
-        )
-        assert t_none == []
-        assert fu_none is False
+        with pytest.raises(ValueError):
+            interpret_initial_air_decision({}, THREE_RESIDENTS)
     finally:
         await _close_env(env)
 
@@ -542,12 +743,18 @@ async def test_two_initial_speakers_mention_third_resident_triggers_followup_wit
     reply_mode: str,
     mention_source: str,
 ) -> None:
-    """When judge picks [林汐, 白桃] (2/3) and either mentions 星野, 星野 automatically follows up with _FOLLOWUP_SILENT_HINT."""
-    def _judge(_call: dict[str, Any], _idx: int) -> dict[str, Any]:
+    """When decision model picks [林汐, 白桃] (2/3) and either mentions 星野, 星野 automatically follows up with _FOLLOWUP_SILENT_HINT."""
+    def _decision(_req: dict[str, Any], _idx: int) -> dict[str, Any]:
         return {
-            "targets": [CHAR_LINXI, CHAR_BAITAO],
-            "followup": False,
-            "reason": "先由林汐和白桃聊",
+            "primary_speaker": {
+                "type": "choice",
+                "choice": "c0",
+                "probabilities": {"c0": 0.76, "c1": 0.18, "c2": 0.06},
+            },
+            "speak_0": {"type": "noul", "noul": 0.88},
+            "speak_1": {"type": "noul", "noul": 0.74},
+            "speak_2": {"type": "noul", "noul": 0.25},
+            "allow_followup": {"type": "noul", "noul": 0.20},
         }
 
     if mention_source == "first_speaker":
@@ -569,7 +776,7 @@ async def test_two_initial_speakers_mention_third_resident_triggers_followup_wit
     env = await _init_env(
         tmp_path,
         stream_handler=_stream,
-        complete_handler=_judge,
+        decision_handler=_decision,
         multi_char_reply_mode=reply_mode,
     )
     try:
@@ -620,6 +827,8 @@ async def test_two_initial_speakers_mention_third_resident_triggers_followup_wit
         saved = [m for m in await timeline.list_messages(room_key="room:home_living") if m["sender_type"] == "character"]
         assert len(saved) == 3
         assert len({m["sender_id"] for m in saved}) == 3
+        assert len(llm.complete_calls) == 0
+        assert len(env["decision_requests"]) >= 1
     finally:
         await _close_env(env)
 
@@ -680,6 +889,7 @@ async def test_2122_group_photo_level2_and_single_speaker_mentions_two_peers_in_
         assert dec_a["reason"] == "group_wake_word:咱们四个"
         assert dec_a["targets"] == THREE_RESIDENTS
         assert len(llm.complete_calls) == 0
+        assert len(env["decision_requests"]) == 0
         assert [e["character_id"] for e in events_a if e.get("type") == "character_done"] == THREE_RESIDENTS
 
         # Part B: Single initial speaker (林汐) mentions 白桃 first, then 星野 -> [林汐, 白桃, 星野]
@@ -752,11 +962,17 @@ async def test_unmentioned_casual_chat_1_hop_antispam_and_least_recently_spoken_
     - Even under default air_max_bot_chain=2, unmentioned casual chat stays at 1 hop (hop_initial_followup fires on hop 0 only).
     - Fallback selects least-recently-spoken peer (星野 / char_gamma_03), NOT alphabetical/sort_order first.
     """
-    def _judge(_call: dict[str, Any], _idx: int) -> dict[str, Any]:
+    def _decision(_req: dict[str, Any], _idx: int) -> dict[str, Any]:
         return {
-            "targets": [CHAR_LINXI],
-            "followup": True,
-            "reason": "林汐先聊，留未发言同伴自然接一句",
+            "primary_speaker": {
+                "type": "choice",
+                "choice": "c0",
+                "probabilities": {"c0": 0.82, "c1": 0.10, "c2": 0.08},
+            },
+            "speak_0": {"type": "noul", "noul": 0.86},
+            "speak_1": {"type": "noul", "noul": 0.30},
+            "speak_2": {"type": "noul", "noul": 0.28},
+            "allow_followup": {"type": "noul", "noul": 0.78},
         }
 
     def _stream(call: dict[str, Any], _idx: int) -> str:
@@ -764,7 +980,7 @@ async def test_unmentioned_casual_chat_1_hop_antispam_and_least_recently_spoken_
             return "今天的乌龙茶闻起来挺香的。"
         return "嗯，配点小曲奇刚刚好。"
 
-    env = await _init_env(tmp_path, stream_handler=_stream, complete_handler=_judge)
+    env = await _init_env(tmp_path, stream_handler=_stream, decision_handler=_decision)
     try:
         db: Database = env["db"]
         orchestrator: TurnOrchestrator = env["orchestrator"]
@@ -858,6 +1074,8 @@ async def test_unmentioned_casual_chat_1_hop_antispam_and_least_recently_spoken_
         ]
         picked_tie = _pick_least_recently_spoken(never_spoken, recent_messages=[])
         assert picked_tie is not None and picked_tie.id == CHAR_BAITAO
+        assert len(env["llm"].complete_calls) == 0
+        assert len(env["decision_requests"]) >= 2
     finally:
         await _close_env(env)
 
@@ -1291,17 +1509,29 @@ async def test_structured_info_logs_air_decision_and_air_followup(
     """Verify structured INFO logs `air_decision` and `air_followup` across TurnOrchestrator and AirCoordinator."""
     scenario = {"mode": "peer_mentioned"}
 
-    def _judge(_call: dict[str, Any], _idx: int) -> dict[str, Any]:
+    def _decision(_req: dict[str, Any], _idx: int) -> dict[str, Any]:
         if scenario["mode"] == "peer_mentioned":
             return {
-                "targets": [CHAR_LINXI, CHAR_BAITAO],
-                "followup": False,
-                "reason": "两人先讨论",
+                "primary_speaker": {
+                    "type": "choice",
+                    "choice": "c0",
+                    "probabilities": {"c0": 0.72, "c1": 0.22, "c2": 0.06},
+                },
+                "speak_0": {"type": "noul", "noul": 0.88},
+                "speak_1": {"type": "noul", "noul": 0.75},
+                "speak_2": {"type": "noul", "noul": 0.20},
+                "allow_followup": {"type": "noul", "noul": 0.20},
             }
         return {
-            "targets": [CHAR_LINXI],
-            "followup": True,
-            "reason": "单人先聊留同伴接一句",
+            "primary_speaker": {
+                "type": "choice",
+                "choice": "c0",
+                "probabilities": {"c0": 0.81, "c1": 0.11, "c2": 0.08},
+            },
+            "speak_0": {"type": "noul", "noul": 0.85},
+            "speak_1": {"type": "noul", "noul": 0.25},
+            "speak_2": {"type": "noul", "noul": 0.20},
+            "allow_followup": {"type": "noul", "noul": 0.79},
         }
 
     def _stream(call: dict[str, Any], _idx: int) -> str:
@@ -1316,7 +1546,7 @@ async def test_structured_info_logs_air_decision_and_air_followup(
             return "今晚微风挺凉爽的。"
         return "确实很舒服。"
 
-    env = await _init_env(tmp_path, stream_handler=_stream, complete_handler=_judge)
+    env = await _init_env(tmp_path, stream_handler=_stream, decision_handler=_decision)
     try:
         orchestrator: TurnOrchestrator = env["orchestrator"]
         air: AirCoordinator = env["air"]
@@ -1351,7 +1581,9 @@ async def test_structured_info_logs_air_decision_and_air_followup(
             assert "level=level4_judge" in air_dec_logs[0]
             assert f"targets=['{CHAR_LINXI}', '{CHAR_BAITAO}']" in air_dec_logs[0]
             assert "followup=False" in air_dec_logs[0]
-            assert "reason=两人先讨论" in air_dec_logs[0]
+            assert f"reason=decision:primary={CHAR_LINXI}" in air_dec_logs[0]
+            assert f"secondary={CHAR_BAITAO}(speak=0.75)" in air_dec_logs[0]
+            assert len(env["llm"].complete_calls) == 0
 
             assert len(orch_fu_logs) == 1
             assert "room_key=room:home_living" in orch_fu_logs[0]

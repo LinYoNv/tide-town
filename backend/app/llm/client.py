@@ -25,17 +25,38 @@ from app.llm.tunnel_compat import (
     is_bare_429,
     split_english_cot,
 )
-from app.llm.wire_inspector import WireInspector, redact_url_secrets
+from app.llm.wire_inspector import (
+    WireInspector,
+    redact_url_secrets as _wire_redact_url_secrets,
+)
 
 logger = logging.getLogger(__name__)
 
 _GEMINI_API_VERSION_RE = re.compile(r"/v\d+(?:alpha|beta)?$")
+_URL_USERINFO_FALLBACK_RE = re.compile(r"://[^/\s@]+@")
 _GEMINI_SAFETY_CATEGORIES = (
     "HARM_CATEGORY_HARASSMENT",
     "HARM_CATEGORY_HATE_SPEECH",
     "HARM_CATEGORY_SEXUALLY_EXPLICIT",
     "HARM_CATEGORY_DANGEROUS_CONTENT",
 )
+
+
+def redact_url_secrets(url: str) -> str:
+    """Redact both embedded URL userinfo credentials and sensitive query parameters."""
+    raw = str(url or "")
+    if not raw:
+        return raw
+    redacted = _wire_redact_url_secrets(raw)
+    try:
+        parts = urlsplit(redacted)
+    except Exception:
+        return _URL_USERINFO_FALLBACK_RE.sub("://***@", redacted)
+    if "@" not in parts.netloc:
+        return redacted
+    _userinfo, hostport = parts.netloc.rsplit("@", 1)
+    safe_netloc = f"***@{hostport}"
+    return urlunsplit((parts.scheme, safe_netloc, parts.path, parts.query, parts.fragment))
 
 
 def normalize_gemini_base_url(base_url: str) -> str:
@@ -58,6 +79,25 @@ def _gemini_models_base(base_url: str) -> str:
     if not path.endswith("/models"):
         path = f"{path}/models"
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _normalize_gemini_decision_base_for_models(base_url: str) -> str:
+    """Normalize a ``decision_gemini`` base URL to a Gemini API version base suitable for ``/models``."""
+    cleaned = str(base_url or "").strip().rstrip("/")
+    if not cleaned:
+        return cleaned
+    parts = urlsplit(cleaned)
+    path = parts.path.rstrip("/")
+    for suffix in ("/decisions:create", "/decisions"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)].rstrip("/")
+            break
+    if path.endswith("/models"):
+        path = path[: -len("/models")].rstrip("/")
+    if path == "/v1" or path.endswith("/v1"):
+        path = f"{path[:-3]}/v1beta"
+    rebuilt = urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+    return normalize_gemini_base_url(rebuilt)
 
 _DATA_URI_EXTRACT_RE = re.compile(
     r"^data:(?P<mime>[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+)(?:;[^,]*)?;base64,(?P<b64>.*)$",
@@ -87,6 +127,24 @@ _CROSS_PROTOCOL_COMMON_PARAM_KEYS = frozenset(
     }
 )
 _FALLBACK_FORBIDDEN_PURPOSES = frozenset({"embedding", "rerank"})
+_DECISION_ONLY_PURPOSES = frozenset({"air_judge_a", "air_judge_b"})
+
+
+def _reject_decision_only_purpose(purpose: str, *, caller: str) -> None:
+    """Block decision-only Air purposes from entering the generic LLM routing/fallback pipeline."""
+    clean_purpose = str(purpose or "").strip()
+    if clean_purpose in _DECISION_ONLY_PURPOSES:
+        logger.info(
+            "LLMClient.%s rejected decision-only purpose '%s' (no utility_default or chat fallback allowed)",
+            caller,
+            clean_purpose,
+        )
+        raise AppError(
+            "ERR_PROTOCOL_PURPOSE_MISMATCH",
+            f"路由用途 '{clean_purpose}' 仅允许通过专用决策模型客户端 (DecisionClient) 调用，不能经通用 LLMClient 解析或降级",
+            status_code=400,
+            detail={"purpose": clean_purpose, "required_client": "DecisionClient"},
+        )
 DEFAULT_PRIMARY_RETRY_BACKOFF_S: float = 0.6
 DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S: float = 30.0
 _TIMEOUT_NETWORK_ERROR_TYPES = frozenset(
@@ -1003,6 +1061,7 @@ class LLMClient:
                 await client.aclose()
 
     async def resolve_route(self, purpose: str) -> ResolvedRoute:
+        _reject_decision_only_purpose(purpose, caller="resolve_route")
         route_row = await self.db.fetchone(
             "SELECT purpose, provider_id, provider_key_id, model_id, params_json FROM model_routes WHERE purpose = ?",
             (purpose,),
@@ -1101,6 +1160,7 @@ class LLMClient:
         purpose: str = "utility_default",
     ) -> ResolvedRoute:
         """Resolve an explicit (provider_id, provider_key_id, model_id) chat route with strict validation."""
+        _reject_decision_only_purpose(purpose, caller="resolve_explicit_route")
         clean_provider_id = str(provider_id or "").strip()
         clean_model_id = str(model_id or "").strip()
         clean_key_id = (
@@ -1181,6 +1241,7 @@ class LLMClient:
         - Deduplicates resolved `(provider_id, resolved_key_id, model_id)` against `primary_route`
           to strictly prevent self-looping requests to the identical endpoint.
         """
+        _reject_decision_only_purpose(purpose, caller="resolve_fallback_route")
         if purpose in _FALLBACK_FORBIDDEN_PURPOSES:
             return None
 
@@ -2315,6 +2376,7 @@ class LLMClient:
         allow_fallback: bool = True,
         route_override: ResolvedRoute | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
+        _reject_decision_only_purpose(purpose, caller="stream_chat")
         if route_override is not None:
             primary_route = route_override
             fallback_route = None
@@ -2699,9 +2761,12 @@ class LLMClient:
             )
 
         protocol = prov_row["protocol"]
+        is_gemini_protocol = protocol in ("gemini_native", "decision_gemini")
         base_url = str(prov_row["base_url"]).rstrip("/")
         if protocol == "gemini_native":
             base_url = normalize_gemini_base_url(base_url)
+        elif protocol == "decision_gemini":
+            base_url = _normalize_gemini_decision_base_for_models(base_url)
         is_aether = bool(prov_row["is_aether_tunnel"])
         extra_headers = _parse_json_dict(prov_row["extra_headers_json"])
 
@@ -2752,14 +2817,14 @@ class LLMClient:
                 resolved_key_name = resolved.provider_key_name
 
         headers: dict[str, str] = {str(k): str(v) for k, v in extra_headers.items()}
-        if protocol == "gemini_native":
+        if is_gemini_protocol:
             if api_key and not any(k.lower() == "x-goog-api-key" for k in headers):
                 headers["x-goog-api-key"] = api_key
         else:
             if api_key and not any(k.lower() == "authorization" for k in headers):
                 headers["Authorization"] = f"Bearer {api_key}"
 
-        models_url = _gemini_models_base(base_url) if protocol == "gemini_native" else f"{base_url}/models"
+        models_url = _gemini_models_base(base_url) if is_gemini_protocol else f"{base_url}/models"
         models: list[str] = []
         health_info: dict[str, Any] | None = None
         error_msg: str | None = None
@@ -2777,7 +2842,7 @@ class LLMClient:
                 resp = await client.get(models_url, headers=headers, timeout=probe_timeout)
                 if resp.status_code == 200:
                     data = resp.json()
-                    if protocol == "gemini_native" and isinstance(data, dict) and isinstance(data.get("models"), list):
+                    if is_gemini_protocol and isinstance(data, dict) and isinstance(data.get("models"), list):
                         for item in data["models"]:
                             if isinstance(item, dict) and item.get("name"):
                                 name = str(item["name"])
@@ -2796,9 +2861,17 @@ class LLMClient:
                                 models.append(item)
                     ok = True
                 else:
-                    error_msg = f"GET /models 返回 HTTP {resp.status_code}: {resp.text[:300]}"
+                    raw_err_text = str(resp.text or "")
+                    if api_key:
+                        raw_err_text = raw_err_text.replace(api_key, "[REDACTED]")
+                    detail = _redact_diagnostic_text(raw_err_text, limit=300)
+                    error_msg = f"GET /models 返回 HTTP {resp.status_code}: {detail}"
             except Exception as exc:
-                error_msg = f"探测 /models 失败: {exc}"
+                raw_exc_text = str(exc)
+                if api_key:
+                    raw_exc_text = raw_exc_text.replace(api_key, "[REDACTED]")
+                err_txt = _redact_diagnostic_text(raw_exc_text, limit=300)
+                error_msg = f"探测 /models 失败: {err_txt}"
 
             if is_aether:
                 parsed = urlsplit(base_url)

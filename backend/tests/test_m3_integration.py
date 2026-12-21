@@ -154,6 +154,21 @@ async def _running_m3_app(
             )
             assert p_util.status_code == 201
 
+            p_decision = await client.post(
+                "/api/providers",
+                headers=headers,
+                json={
+                    "id": "prov_decision",
+                    "name": "Mock Air Decision",
+                    "protocol": "decision_systemone",
+                    "base_url": "http://mock-decision.local:9100/v1",
+                    "api_key": "sk-decision-secret-3333",
+                    "is_aether_tunnel": False,
+                    "models": ["jev-latest"],
+                },
+            )
+            assert p_decision.status_code == 201
+
             routes_res = await client.put(
                 "/api/model-routes",
                 headers=headers,
@@ -161,7 +176,7 @@ async def _running_m3_app(
                     "routes": [
                         {"purpose": "chat_main", "provider_id": "prov_main", "model_id": "rp-main-pro"},
                         {"purpose": "utility_default", "provider_id": "prov_util", "model_id": "cheap-mini"},
-                        {"purpose": "air_judge_a", "provider_id": "prov_util", "model_id": "cheap-mini"},
+                        {"purpose": "air_judge_a", "provider_id": "prov_decision", "model_id": "jev-latest"},
                         {"purpose": "memory_summarizer", "provider_id": "prov_util", "model_id": "cheap-mini"},
                     ]
                 },
@@ -224,6 +239,8 @@ async def test_m3_app_assembly_routes_auth_and_container(
 ) -> None:
     async with _running_m3_app(tmp_path, monkeypatch) as (_app, container, client, headers):
         assert container.air_coordinator is not None
+        assert container.decision_client is not None
+        assert container.air_coordinator.decision_client is container.decision_client
         assert container.worldbook_engine is not None
         assert container.memory_retriever is not None
         assert container.memory_summarizer is not None
@@ -252,6 +269,20 @@ async def test_m3_app_assembly_routes_auth_and_container(
         assert (await client.get("/api/memories?character_id=char_a", headers=headers)).status_code == 200
         assert (await client.get("/api/memories/core-cards?character_id=char_a", headers=headers)).status_code == 200
 
+        # Negative contract guard: ordinary openai_chat provider MUST be rejected for air_judge_a
+        bad_air_route = await client.put(
+            "/api/model-routes",
+            headers=headers,
+            json={"purpose": "air_judge_a", "provider_id": "prov_util", "model_id": "cheap-mini"},
+        )
+        assert bad_air_route.status_code == 400
+        assert bad_air_route.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+        routes_after = {
+            r["purpose"]: r for r in (await client.get("/api/model-routes", headers=headers)).json()["routes"]
+        }
+        assert routes_after["air_judge_a"]["provider_id"] == "prov_decision"
+        assert routes_after["air_judge_a"]["model_id"] == "jev-latest"
+
 
 # ---------------------------------------------------------------------------
 # 2. M3-01 & M3-02: Dual-character 0ms funnel, Level 4 judge, strict serial
@@ -269,6 +300,7 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
 
         main_calls: list[dict[str, Any]] = []
         air_judge_calls: list[dict[str, Any]] = []
+        unexpected_util_calls: list[dict[str, Any]] = []
         reply_queue: list[str] = [
             "晚晴听见你点名了，你好呀。",
             "小雨正在客厅看画册呢。",
@@ -308,14 +340,33 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
                             '{"should_revise":false,"revisions":[],"updates":[],"reason":"mock noop"}'
                         ),
                     )
+                unexpected_util_calls.append(body)
+                return httpx.Response(500, json={"error": {"message": "unexpected chat air_judge call"}})
+
+            def _decision_handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
                 air_judge_calls.append(body)
                 return httpx.Response(
                     200,
-                    json=_json_openai_body('{"targets":["char_b"],"followup":true,"reason":"coffee_topic"}'),
+                    json={
+                        "answers": {
+                            "primary_speaker": {
+                                "type": "choice",
+                                "choice": "c1",
+                                "probabilities": {"c0": 0.14, "c1": 0.86},
+                                "confidence": 0.86,
+                            },
+                            "speak_0": {"type": "noul", "noul": 0.22, "confidence": 0.78},
+                            "speak_1": {"type": "noul", "noul": 0.91, "confidence": 0.91},
+                            "allow_followup": {"type": "noul", "noul": 0.84, "confidence": 0.84},
+                        },
+                        "usage": {"input_tokens": 96, "output_tokens": 0},
+                    },
                 )
 
             mock.post("http://mock-main.local:8080/v1/chat/completions").mock(side_effect=_main_handler)
             mock.post("http://mock-util.local:9000/v1/chat/completions").mock(side_effect=_util_handler)
+            mock.post("http://mock-decision.local:9100/v1/systemone").mock(side_effect=_decision_handler)
 
             async def _count_air_judge_traces() -> int:
                 row = await container.db.fetchone(
@@ -423,6 +474,10 @@ async def test_m3_01_dual_room_air_coordinator_funnel_and_strict_serial_order(
             assert air_l4["followup"] is True
             assert len(air_l4["judge_trace_ids"]) == 1
             assert len(air_judge_calls) == 1
+            assert air_judge_calls[0]["model"] == "jev-latest"
+            assert "primary_speaker" in air_judge_calls[0]["questions"]
+            assert "allow_followup" in air_judge_calls[0]["questions"]
+            assert unexpected_util_calls == []
             assert await _count_air_judge_traces() == 1
             done_l4 = [e for e in ev_l4 if e["type"] == "character_done" and not e.get("silent")]
             assert [e["character_id"] for e in done_l4] == ["char_b", "char_a"]

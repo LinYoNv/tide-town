@@ -70,6 +70,7 @@ const CAPABILITY_TAG_CLASS: Record<ModelCapability, string> = {
   chat: 'bg-[#F2ECE3] text-[#5C5048]',
   embedding: 'bg-[#EEF1F5] text-[#3F566E]',
   rerank: 'bg-[#F3EEF7] text-[#5B4570]',
+  decision: 'bg-[#E7F4F1] text-[#1E5A50]',
 };
 
 function describeError(err: unknown, fallback: string): string {
@@ -87,8 +88,9 @@ function describeProbeError(error: ProviderProbeResponse['error']): string {
 }
 
 function buildTestTitle(result: ProviderModelTestResult): string {
+  const previewLabel = result.mode === 'decision' ? '决策摘要' : '回复';
   return [
-    result.ok ? result.reply_preview && `回复：${result.reply_preview}` : result.error || result.message,
+    result.ok ? result.reply_preview && `${previewLabel}：${result.reply_preview}` : result.error || result.message,
     result.endpoint_url,
     '点击重新测试',
   ]
@@ -490,7 +492,7 @@ export function ProviderModelList({
               <div className="min-w-0 space-y-1">
                 <p className="break-words">{probe.error}</p>
                 <p className="text-[#7A3B1C]">
-                  部分专用向量 / 重排接口不提供 /models：可直接{' '}
+                  部分专用向量 / 重排 / 决策接口不提供 /models：可直接{' '}
                   <button
                     type="button"
                     onClick={openAddForm}
@@ -597,7 +599,7 @@ export function ProviderModelList({
         <div className="rounded-xl border border-dashed border-[#DFD5C7] bg-[#FDFBF7] px-3 py-3 text-[11px] leading-relaxed text-[#6E6259] space-y-1">
           <p>暂无已配置模型，可点「获取模型列表」自动拉取或「+ 自定义模型」手动添加。</p>
           {isDedicated && (
-            <p>部分专用向量 / 重排接口不提供 /models，可直接手动添加并用 🔌 实测。</p>
+            <p>部分专用向量 / 重排 / 决策接口不提供 /models，可直接手动添加并用 🔌 实测。</p>
           )}
         </div>
       ) : visibleModels.length === 0 ? (
@@ -656,8 +658,14 @@ export function ProviderModelList({
                     data-testid={`model-test-${rowTestIdScope}-${modelId}`}
                     disabled={isTesting}
                     aria-busy={isTesting || undefined}
-                    aria-label={`测试模型连通性：${modelId}`}
-                    title="测试模型连通性"
+                    aria-label={
+                      capability === 'decision'
+                        ? `测试决策模型连通性：${modelId}`
+                        : `测试模型连通性：${modelId}`
+                    }
+                    title={
+                      capability === 'decision' ? '测试决策模型连通性（决策探针）' : '测试模型连通性'
+                    }
                     onClick={() => void handleTest(modelId)}
                     className={`${ICON_BUTTON} text-[#2F543E] hover:bg-[#ECF4EE] hover:border-[#C9E0CF]`}
                   >

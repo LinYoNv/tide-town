@@ -21,6 +21,7 @@ class AppContainer:
     auth_service: Any = None
     wire_inspector: Any = None
     llm_client: Any = None
+    decision_client: Any = None
     prompt_composer: Any = None
     timeline_service: Any = None
     turn_orchestrator: Any = None

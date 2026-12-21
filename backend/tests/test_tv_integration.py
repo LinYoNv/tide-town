@@ -34,6 +34,7 @@ from app.db.crypto import SecretManager
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_WORLD_ID, SCHEMA_VERSION, run_migrations
 from app.llm.client import LLMClient, LLMResult, ResolvedRoute
+from app.llm.decision_client import DecisionClient
 from app.llm.wire_inspector import WireInspector
 from app.main import create_app
 from app.memory.summarizer import MemorySummarizer, _guard_tv_memory_facts
@@ -225,6 +226,42 @@ class _StubStreamLLMClient:
         )
 
 
+class _StubDecisionTransport:
+    """[STUB: HTTP upstream] MockTransport handler recording real DecisionClient `/systemone` requests."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.queue: list[dict[str, Any]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        self.calls.append(
+            {
+                "url": str(request.url),
+                "headers": dict(request.headers),
+                "body": payload,
+            }
+        )
+        if self.queue:
+            return httpx.Response(200, json=self.queue.pop(0))
+        questions = payload.get("questions") or {}
+        answers: dict[str, Any] = {}
+        for qid, qspec in questions.items():
+            qtype = str(qspec.get("type") or "")
+            if qtype == "choice":
+                criteria = qspec.get("criteria") or {}
+                first_opt = next(iter(criteria), "c0")
+                answers[qid] = {
+                    "type": "choice",
+                    "choice": first_opt,
+                    "probabilities": {first_opt: 0.9},
+                    "confidence": 0.9,
+                }
+            else:
+                answers[qid] = {"type": "noul", "noul": 0.1, "confidence": 0.8}
+        return httpx.Response(200, json={"answers": answers, "usage": {"input_tokens": 20, "output_tokens": 0}})
+
+
 @dataclass
 class _SeededEnv:
     settings: Settings
@@ -237,6 +274,9 @@ class _SeededEnv:
     composer: PromptComposer
     air: AirCoordinator
     orchestrator: TurnOrchestrator
+    decision_stub: _StubDecisionTransport
+    decision_http: httpx.AsyncClient
+    decision_client: DecisionClient
 
 
 async def _seed_character(
@@ -301,7 +341,21 @@ async def _build_seeded_env(tmp_path: Path) -> _SeededEnv:
         timeline_service=timeline,
         tv_service=tv_service,
     )
-    air = AirCoordinator(db=db, settings=settings, llm_client=llm, timeline_service=timeline)
+    decision_stub = _StubDecisionTransport()
+    decision_http = httpx.AsyncClient(transport=httpx.MockTransport(decision_stub))
+    decision_client = DecisionClient(
+        db=db,
+        settings=settings,
+        secrets=secrets,
+        http_client=decision_http,
+    )
+    air = AirCoordinator(
+        db=db,
+        settings=settings,
+        llm_client=llm,
+        timeline_service=timeline,
+        decision_client=decision_client,
+    )
     orchestrator = TurnOrchestrator(
         db=db,
         settings=settings,
@@ -328,6 +382,9 @@ async def _build_seeded_env(tmp_path: Path) -> _SeededEnv:
         composer=composer,
         air=air,
         orchestrator=orchestrator,
+        decision_stub=decision_stub,
+        decision_http=decision_http,
+        decision_client=decision_client,
     )
 
 
@@ -417,7 +474,7 @@ async def test_config_tv_cache_dir_and_schema_v12_migration_cascade(tmp_path: Pa
         await run_migrations(db)
         ver_row = await db.fetchone("SELECT MAX(version) AS v FROM schema_migrations")
         assert int(ver_row["v"]) == SCHEMA_VERSION
-        assert SCHEMA_VERSION == 13
+        assert SCHEMA_VERSION == 14
 
         table_row = await db.fetchone(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tv_message_tags'"
@@ -891,22 +948,37 @@ async def test_air_coordinator_trigger_context_overrides_stale_user_history(tmp_
         )
         assert decision_alias.targets == ["char_b"]
 
-        # (B) Level 4 judge receives 【本轮触发语境】 when no explicit name matches.
-        env.llm.complete_queue.append(json.dumps({"targets": ["char_b"], "reason": "清宁更熟悉海岛灯塔"}))
+        # (B) Level 4 decision judge receives 【本轮触发语境】 when no explicit name matches.
+        env.decision_stub.queue.append(
+            {
+                "answers": {
+                    "primary_speaker": {
+                        "type": "choice",
+                        "choice": "c1",
+                        "probabilities": {"c0": 0.12, "c1": 0.88},
+                        "confidence": 0.88,
+                    },
+                    "speak_0": {"type": "noul", "noul": 0.15},
+                    "speak_1": {"type": "noul", "noul": 0.89},
+                    "allow_followup": {"type": "noul", "noul": 0.12},
+                },
+                "usage": {"input_tokens": 36, "output_tokens": 0},
+            }
+        )
         now = utc_now_iso()
         async with env.db.write_transaction() as conn:
             await conn.execute(
                 """
                 INSERT INTO providers
                   (id, name, protocol, base_url, api_key_enc, is_aether_tunnel, models_json, enabled, created_at, updated_at)
-                VALUES ('prov_judge', 'Judge', 'openai_chat', 'http://judge.test/v1', ?, 0, '["judge-m"]', 1, ?, ?)
+                VALUES ('prov_judge', 'Judge', 'decision_systemone', 'http://judge.test/v1', ?, 0, '["jev-latest"]', 1, ?, ?)
                 """,
                 (env.secrets.encrypt("sk-judge"), now, now),
             )
             await conn.execute(
                 """
                 INSERT OR REPLACE INTO model_routes (purpose, provider_id, model_id, params_json, updated_at)
-                VALUES ('air_judge_a', 'prov_judge', 'judge-m', '{}', ?)
+                VALUES ('air_judge_a', 'prov_judge', 'jev-latest', '{}', ?)
                 """,
                 (now,),
             )
@@ -918,10 +990,11 @@ async def test_air_coordinator_trigger_context_overrides_stale_user_history(tmp_
             trigger_context="[电视伴看] 正在一起看《海岛手记》（正在看），镜头切换到潮汐退去后的礁石栈道。",
         )
         assert decision_judge.targets == ["char_b"]
-        assert env.llm.complete_calls
-        judge_user_prompt = str(env.llm.complete_calls[-1]["messages"][0]["content"])
-        assert "【本轮触发语境】" in judge_user_prompt
-        assert "海岛手记" in judge_user_prompt
+        assert env.decision_stub.calls
+        assert env.decision_stub.calls[-1]["url"].endswith("/systemone")
+        judge_state = str(env.decision_stub.calls[-1]["body"]["state"])
+        assert "【本轮触发语境】" in judge_state
+        assert "海岛手记" in judge_state
 
         # (C) Backward compatibility when trigger_context is omitted.
         decision_legacy = await env.air.decide_speakers(
@@ -931,6 +1004,7 @@ async def test_air_coordinator_trigger_context_overrides_stale_user_history(tmp_
         )
         assert decision_legacy.targets == ["char_a"]
     finally:
+        await env.decision_http.aclose()
         await env.tv_service.aclose()
         await env.db.close()
 
@@ -1483,6 +1557,9 @@ def test_create_app_lifespan_wires_tv_service_and_router(tmp_path: Path) -> None
         assert container.map_service.tv_service is tv_svc
         assert container.world_service.tv_service is tv_svc
         assert tv_svc.turn_orchestrator is container.turn_orchestrator
+        assert container.decision_client is not None
+        assert app.state.decision_client is container.decision_client
+        assert container.air_coordinator.decision_client is container.decision_client
 
         # Wrap aclose to prove lifespan teardown awaits tv_service.aclose().
         orig_aclose = tv_svc.aclose
@@ -1512,21 +1589,21 @@ async def test_tv_companion_e2e_anti_repeat_rotation_prompt_and_kvcache(
         await _seed_character(env.db, char_id="char_a", name="林知夏", aliases=["小夏"], room_id="home_living")
         await _seed_character(env.db, char_id="char_b", name="沈清宁", aliases=["清宁"], room_id="home_living")
 
-        # Configure air_judge_a route so Level 4 judge runs with real AirCoordinator funnel
+        # Configure air_judge_a decision route so Level 4 judge runs with real AirCoordinator funnel
         now = utc_now_iso()
         async with env.db.write_transaction() as conn:
             await conn.execute(
                 """
                 INSERT INTO providers
                   (id, name, protocol, base_url, api_key_enc, is_aether_tunnel, models_json, enabled, created_at, updated_at)
-                VALUES ('prov_judge', 'Judge', 'openai_chat', 'http://judge.test/v1', ?, 0, '["judge-m"]', 1, ?, ?)
+                VALUES ('prov_judge', 'Judge', 'decision_systemone', 'http://judge.test/v1', ?, 0, '["jev-latest"]', 1, ?, ?)
                 """,
                 (env.secrets.encrypt("sk-judge"), now, now),
             )
             await conn.execute(
                 """
                 INSERT OR REPLACE INTO model_routes (purpose, provider_id, model_id, params_json, updated_at)
-                VALUES ('air_judge_a', 'prov_judge', 'judge-m', '{}', ?)
+                VALUES ('air_judge_a', 'prov_judge', 'jev-latest', '{}', ?)
                 """,
                 (now,),
             )
@@ -1569,9 +1646,23 @@ async def test_tv_companion_e2e_anti_repeat_rotation_prompt_and_kvcache(
         rt.duration_sec = 200.0
         await env.tv_service.update_config(TvConfigUpdateRequest(auto_comment_max_speakers=1))
 
-        # Round 1 (t=1s): Auto-comment triggers on opening danmaku; dual-race judge selects char_a.
-        r1_judge_json = json.dumps({"targets": ["char_a"], "reason": "小夏先搭话"})
-        env.llm.complete_queue.extend([r1_judge_json, r1_judge_json])
+        # Round 1 (t=1s): Auto-comment triggers on opening danmaku; decision judge selects char_a (c0).
+        env.decision_stub.queue.append(
+            {
+                "answers": {
+                    "primary_speaker": {
+                        "type": "choice",
+                        "choice": "c0",
+                        "probabilities": {"c0": 0.91, "c1": 0.09},
+                        "confidence": 0.91,
+                    },
+                    "speak_0": {"type": "noul", "noul": 0.90},
+                    "speak_1": {"type": "noul", "noul": 0.12},
+                    "allow_followup": {"type": "noul", "noul": 0.10},
+                },
+                "usage": {"input_tokens": 42, "output_tokens": 0},
+            }
+        )
         env.llm.stream_queue.append({"content": "一开场大家热情就这么高，挺热闹的。"})
         res1 = await env.tv_service.trigger_react(
             TvReactRequest(room_id="home_living", current_time_sec=1.0),
@@ -1626,29 +1717,40 @@ async def test_tv_companion_e2e_anti_repeat_rotation_prompt_and_kvcache(
         rt.last_auto_comment_mono = 0.0
         rt.last_react_mono = 0.0
 
-        r3_judge_json = json.dumps({"targets": ["char_b"], "reason": "上一轮林知夏刚说过，这次轮到清宁"})
-        env.llm.complete_queue.extend([r3_judge_json, r3_judge_json])
+        env.decision_stub.queue.append(
+            {
+                "answers": {
+                    "primary_speaker": {
+                        "type": "choice",
+                        "choice": "c1",
+                        "probabilities": {"c0": 0.10, "c1": 0.90},
+                        "confidence": 0.90,
+                    },
+                    "speak_0": {"type": "noul", "noul": 0.14},
+                    "speak_1": {"type": "noul", "noul": 0.92},
+                    "allow_followup": {"type": "noul", "noul": 0.12},
+                },
+                "usage": {"input_tokens": 48, "output_tokens": 0},
+            }
+        )
         env.llm.stream_queue.append({"content": "哇，跳上音响那一下真燃，差点以为要摔了。"})
-        complete_before = len(env.llm.complete_calls)
+        decision_before = len(env.decision_stub.calls)
         res3 = await env.tv_service.trigger_react(
             TvReactRequest(room_id="home_living", current_time_sec=45.0),
             is_auto=True,
         )
         assert res3["status"] == "triggered"
         assert res3["speakers"] == ["char_b"]
-        # Confirm Level 4 judge actually ran (was NOT short-circuited by Level 3 on "林知夏") and saw rotation hint!
-        judge_calls = [
-            c
-            for c in env.llm.complete_calls[complete_before:]
-            if c["purpose"] in ("air_judge_a", "air_judge_b")
-        ]
-        assert judge_calls
-        judge_prompt = str(judge_calls[0]["messages"][0]["content"])
-        assert "上一轮电视搭话的是 林知夏" in judge_prompt
-        assert "当前画面：吉他手突然跳上音响" in judge_prompt
-        assert "00:45" not in judge_prompt
+        # Confirm Level 4 decision judge actually ran (was NOT short-circuited by Level 3 on "林知夏") and saw rotation hint!
+        decision_calls = env.decision_stub.calls[decision_before:]
+        assert decision_calls
+        judge_state = str(decision_calls[0]["body"]["state"])
+        assert "上一轮电视搭话的是 林知夏" in judge_state
+        assert "当前画面：吉他手突然跳上音响" in judge_state
+        assert "00:45" not in judge_state
 
-        # Round 4: When judge is unavailable (fallback_recent), auto companion still rotates away from char_b -> char_a!
+        # Round 4: When decision judge is unavailable (fallback_recent), auto companion still rotates away from char_b -> char_a!
+        env.air.decision_client = None
         env.air.llm_client = None
         rt.digest.recent_live_notes.append(
             TimelineCue(at_sec=68.0, text="舞台飘起金色纸屑，观众跟着副歌大合唱", kind="live")
@@ -1677,5 +1779,6 @@ async def test_tv_companion_e2e_anti_repeat_rotation_prompt_and_kvcache(
             == "[电视伴看] 对方指着屏幕顺口说：这把电吉他音色好绝（请结合眼前电视画面自然接话，不要报播放时间或进度条秒数）"
         )
     finally:
+        await env.decision_http.aclose()
         await env.tv_service.aclose()
         await env.db.close()

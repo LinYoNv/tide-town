@@ -72,6 +72,7 @@ from app.db.crypto import SecretManager
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import DEFAULT_MODEL_PURPOSES, SCHEMA_VERSION, run_migrations
 from app.llm.client import DEFAULT_PRIMARY_RETRY_BACKOFF_S, LLMClient
+from app.llm.decision_client import DecisionClient, DecisionQuestion
 from app.llm.tunnel_compat import could_be_pseudo_success_prefix
 from app.llm.wire_inspector import WireInspector
 from app.prompt.composer import PromptComposer
@@ -2094,6 +2095,155 @@ async def test_stream_chat_reset_chunk_metadata_and_double_failure_dual_traces(t
         assert fb_err_trace["response_meta"]["attempt_role"] == "fallback"
         assert fb_err_trace["response_meta"]["fallback_used"] is True
         assert fb_err_trace["response_meta"]["fallback_from_trace_id"] == tr_primary_id
+    finally:
+        await http_client.aclose()
+        await db.close()
+
+
+@_SKIP_WITHOUT_FASTAPI
+@pytest.mark.asyncio
+async def test_decision_route_api_fallback_validation_and_failover(tmp_path: Path) -> None:
+    """air_judge_a/b accept decision-only fallback routes and fail over across decision protocols."""
+    from app.auth.service import AuthService
+
+    calls: list[str] = []
+
+    def _decision_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if url.endswith("/systemone"):
+            return httpx.Response(502, json={"error": {"message": "primary systemone unavailable"}})
+        if url.endswith("/v1beta/decisions"):
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "primary_speaker": {
+                            "type": "choice",
+                            "choice": "c0",
+                            "probabilities": {"c0": 0.92, "c1": 0.08},
+                            "confidence": 0.92,
+                        },
+                        "allow_followup": {"type": "noul", "noul": 0.75},
+                    },
+                    "usage": {"initialInputTokens": 30, "totalInputTokens": 30},
+                },
+            )
+        return httpx.Response(404, text=f"unexpected {url}")
+
+    settings = Settings(data_dir=tmp_path / "decision_fb_data", admin_password=TEST_PASSWORD)
+    settings.ensure_data_dirs()
+    db = Database(settings.db_path)
+    await db.connect()
+    await run_migrations(db)
+    secrets = SecretManager(settings.secret_path)
+    inspector = WireInspector(db, settings)
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(_decision_handler))
+    decision_client = DecisionClient(
+        db=db,
+        settings=settings,
+        secrets=secrets,
+        wire_inspector=inspector,
+        http_client=http_client,
+    )
+    llm_client = LLMClient(db, secrets, inspector, settings)
+    auth_service = AuthService(db, settings)
+    container = AppContainer(
+        settings=settings,
+        db=db,
+        secrets=secrets,
+        auth_service=auth_service,
+        wire_inspector=inspector,
+        llm_client=llm_client,
+        decision_client=decision_client,
+    )
+    app = _build_providers_api_app(container)
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+            for pid, protocol, base_url in (
+                ("prov_chat", "openai_chat", "http://chat.example.test/v1"),
+                ("prov_sys1", "decision_systemone", "http://sys1.example.test/v1"),
+                ("prov_dgem", "decision_gemini", "http://dgem.example.test/v1beta"),
+            ):
+                r_create = await api.post(
+                    "/api/providers",
+                    json={
+                        "id": pid,
+                        "name": pid,
+                        "protocol": protocol,
+                        "base_url": base_url,
+                        "api_key": f"sk-{pid}-key",
+                    },
+                )
+                assert r_create.status_code == 201, r_create.text
+
+            # Reject ordinary chat provider as fallback for air_judge_a
+            r_bad_fb = await api.put(
+                "/api/model-routes",
+                json={
+                    "purpose": "air_judge_a",
+                    "provider_id": "prov_sys1",
+                    "model_id": "jev-latest",
+                    "fallback_provider_id": "prov_chat",
+                    "fallback_model_id": "gpt-4o-mini",
+                },
+            )
+            assert r_bad_fb.status_code == 400
+            assert r_bad_fb.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+
+            # Accept cross-protocol decision primary + fallback
+            r_ok_fb = await api.put(
+                "/api/model-routes",
+                json={
+                    "purpose": "air_judge_a",
+                    "provider_id": "prov_sys1",
+                    "model_id": "jev-latest",
+                    "fallback_provider_id": "prov_dgem",
+                    "fallback_model_id": "gemini-decision-2",
+                },
+            )
+            assert r_ok_fb.status_code == 200, r_ok_fb.text
+            air_a = {r["purpose"]: r for r in r_ok_fb.json()["routes"]}["air_judge_a"]
+            assert air_a["provider_id"] == "prov_sys1"
+            assert air_a["fallback_provider_id"] == "prov_dgem"
+            assert air_a["fallback_model_id"] == "gemini-decision-2"
+
+        # Execute real DecisionClient.decide() -> primary 502 fails over to fallback Gemini Decisions
+        res = await decision_client.decide(
+            purpose="air_judge_a",
+            state="房间里有两位室友，用户刚刚打了招呼。",
+            questions={
+                "primary_speaker": DecisionQuestion(
+                    type="choice",
+                    instructions="选择第一位回复的室友",
+                    criteria={"c0": "室友A", "c1": "室友B"},
+                ),
+                "allow_followup": DecisionQuestion(
+                    type="noul",
+                    instructions="是否需要另一位接话",
+                ),
+            },
+        )
+        assert res.provider_id == "prov_dgem"
+        assert res.protocol == "decision_gemini"
+        assert res.model_id == "gemini-decision-2"
+        assert res.answers["primary_speaker"].choice == "c0"
+        assert res.answers["allow_followup"].noul == pytest.approx(0.75)
+        assert len(calls) == 2
+        assert calls[0].endswith("/systemone")
+        assert calls[1].endswith("/v1beta/decisions")
+
+        traces = await inspector.list_traces(limit=2)
+        assert len(traces) == 2
+        fb_trace, pri_trace = traces[0], traces[1]
+        assert pri_trace["status"] == "error"
+        assert pri_trace["response_meta"]["attempt_role"] == "primary"
+        assert fb_trace["status"] == "ok"
+        assert fb_trace["response_meta"]["attempt_role"] == "fallback"
+        assert fb_trace["response_meta"]["fallback_used"] is True
+        assert fb_trace["response_meta"]["fallback_from_trace_id"] == pri_trace["id"]
     finally:
         await http_client.aclose()
         await db.close()

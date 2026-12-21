@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -11,7 +12,7 @@ from app.tv.models import DEFAULT_TV_CONFIG, TV_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 BUILTIN_TIDE_TOWN_WORLD_ID = "tide_town"
 BUILTIN_TIDE_TOWN_META: dict[str, Any] = {
@@ -31,11 +32,11 @@ BUILTIN_TIDE_TOWN_META: dict[str, Any] = {
 _BASEMENT_FLOOR_RE = re.compile(r"^b\d+f?$", re.IGNORECASE)
 
 # Single source of truth for the `providers` table body: shared by SCHEMA_SQL (cold start)
-# and the v11 rebuild of legacy tables, so both always produce an identical DDL.
+# and the v11/v14 rebuilds of legacy tables, so all paths always produce an identical DDL.
 _PROVIDERS_COLUMNS_DDL = """
   id                  TEXT PRIMARY KEY,
   name                TEXT NOT NULL,
-  protocol            TEXT NOT NULL CHECK (protocol IN ('openai_chat','openai_responses','gemini_native','openai_embeddings','openai_rerank')),
+  protocol            TEXT NOT NULL CHECK (protocol IN ('openai_chat','openai_responses','gemini_native','openai_embeddings','openai_rerank','decision_systemone','decision_gemini')),
   base_url            TEXT NOT NULL,
   api_key_enc         TEXT,
   is_aether_tunnel    INTEGER NOT NULL DEFAULT 0,
@@ -1900,70 +1901,185 @@ async def _fetch_foreign_key_violations(conn: Any) -> set[tuple[Any, ...]]:
         return {tuple(row) for row in await cur.fetchall()}
 
 
-async def _rebuild_providers_for_v11(conn: Any) -> None:
-    """Idempotent v10 -> v11: widen `providers.protocol` CHECK to the 5 protocols (lossless rebuild).
+def _is_in_transaction(conn: Any) -> bool:
+    try:
+        return bool(conn.in_transaction)
+    except ValueError:
+        return False
+
+
+async def _await_shielded(coro: Any) -> Any:
+    """Run ``coro`` to completion even if the awaiting task receives ``CancelledError``.
+
+    Any cancellation delivered while waiting is deferred and re-raised only after ``coro`` finishes.
+    """
+    task = asyncio.ensure_future(coro)
+    pending_cancel: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as cancel_exc:
+            pending_cancel = cancel_exc
+        except BaseException:
+            # ``task`` itself finished with an exception; exit loop and re-raise via task.result().
+            break
+
+    if pending_cancel is not None:
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.debug(
+                    "Shielded SQLite migration cleanup finished with exception during cancellation: %r",
+                    exc,
+                )
+        raise pending_cancel
+    return task.result()
+
+
+async def _shield_rollback_conn(conn: Any, *, migration_label: str) -> None:
+    """Guarantee SQLite ROLLBACK completes even under ``asyncio.CancelledError`` without masking errors."""
+
+    async def _do_rollback() -> None:
+        if _is_in_transaction(conn):
+            await conn.execute("ROLLBACK")
+        elif hasattr(conn, "rollback") and callable(conn.rollback):
+            # Drain worker queue so any in-flight BEGIN IMMEDIATE after cancellation is also rolled back
+            # (sqlite3.Connection.rollback() is a clean no-op when no transaction is active).
+            await conn.rollback()
+
+    try:
+        await _await_shielded(_do_rollback())
+    except Exception as rollback_exc:
+        if _is_in_transaction(conn):
+            logger.exception(
+                "%s: SQLite ROLLBACK failed while transaction remained active",
+                migration_label,
+                exc_info=rollback_exc,
+            )
+        else:
+            logger.debug(
+                "%s: SQLite ROLLBACK cleanup ended without active transaction: %r",
+                migration_label,
+                rollback_exc,
+            )
+
+
+async def _rebuild_providers_table(
+    conn: Any,
+    *,
+    migration_label: str,
+    temp_table: str,
+    log_message: str,
+) -> None:
+    """Losslessly rebuild `providers` with `_PROVIDERS_COLUMNS_DDL` outside any transaction.
 
     MUST run outside any transaction: SQLite silently ignores `PRAGMA foreign_keys` inside a
     transaction, and with FKs on, `DROP TABLE providers` would cascade-delete every `provider_keys`
     row and null out all `model_routes` provider references. The new table is renamed INTO place
     (never renaming the old one away), so child `REFERENCES providers(id)` clauses stay untouched.
     """
-    ddl = await _get_table_ddl(conn, "providers")
-    if not ddl or "'openai_embeddings'" in ddl:
-        return
-    if conn.in_transaction:
-        raise RuntimeError("v11 migration: providers rebuild requires no open transaction")
+    if _is_in_transaction(conn):
+        raise RuntimeError(f"{migration_label}: providers rebuild requires no open transaction")
 
-    logger.info("v11 migration: rebuilding providers to allow openai_embeddings / openai_rerank protocols")
+    logger.info(log_message)
     columns = ", ".join(_PROVIDERS_COLUMNS)
     await conn.execute("PRAGMA foreign_keys = OFF")
     try:
         async with conn.execute("PRAGMA foreign_keys") as cur:
             fk_row = await cur.fetchone()
         if fk_row is None or int(fk_row[0]) != 0:
-            raise RuntimeError("v11 migration: failed to disable foreign_keys; providers rebuild aborted")
+            raise RuntimeError(
+                f"{migration_label}: failed to disable foreign_keys; providers rebuild aborted"
+            )
 
-        await conn.execute("BEGIN IMMEDIATE")
         try:
+            await conn.execute("BEGIN IMMEDIATE")
             # Legacy dangling references (if any) are not ours to fix; only forbid NEW violations.
             baseline_violations = await _fetch_foreign_key_violations(conn)
-            await conn.execute("DROP TABLE IF EXISTS providers__v11_new")
-            await conn.execute(f"CREATE TABLE providers__v11_new ({_PROVIDERS_COLUMNS_DDL})")
+            await conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+            await conn.execute(f"CREATE TABLE {temp_table} ({_PROVIDERS_COLUMNS_DDL})")
             await conn.execute(
-                f"INSERT INTO providers__v11_new ({columns}) SELECT {columns} FROM providers"
+                f"INSERT INTO {temp_table} ({columns}) SELECT {columns} FROM providers"
             )
             async with conn.execute(
                 "SELECT (SELECT COUNT(*) FROM providers) AS old_cnt, "
-                "(SELECT COUNT(*) FROM providers__v11_new) AS new_cnt"
+                f"(SELECT COUNT(*) FROM {temp_table}) AS new_cnt"
             ) as cur:
                 cnt_row = await cur.fetchone()
             if int(cnt_row["old_cnt"]) != int(cnt_row["new_cnt"]):
                 raise RuntimeError(
-                    f"v11 migration: providers row count mismatch "
+                    f"{migration_label}: providers row count mismatch "
                     f"(old={cnt_row['old_cnt']}, new={cnt_row['new_cnt']})"
                 )
             await conn.execute("DROP TABLE providers")
-            await conn.execute("ALTER TABLE providers__v11_new RENAME TO providers")
+            await conn.execute(f"ALTER TABLE {temp_table} RENAME TO providers")
 
             new_violations = await _fetch_foreign_key_violations(conn) - baseline_violations
             if new_violations:
                 raise RuntimeError(
-                    f"v11 migration: providers rebuild introduced foreign key violations: "
+                    f"{migration_label}: providers rebuild introduced foreign key violations: "
                     f"{sorted(new_violations, key=repr)[:10]}"
                 )
             if baseline_violations:
                 logger.warning(
-                    "v11 migration: %d pre-existing foreign key violation(s) left untouched",
+                    "%s: %d pre-existing foreign key violation(s) left untouched",
+                    migration_label,
                     len(baseline_violations),
                 )
-        except Exception:
-            # SQLite may already have auto-rolled back (e.g. disk full); a second ROLLBACK would mask the cause.
-            if conn.in_transaction:
-                await conn.execute("ROLLBACK")
+            await conn.execute("COMMIT")
+        except BaseException:
+            # Capture CancelledError / KeyboardInterrupt / Exception and ensure ROLLBACK completes
+            # before leaving the transaction block so PRAGMA foreign_keys = ON can take effect.
+            await _shield_rollback_conn(conn, migration_label=migration_label)
             raise
-        await conn.execute("COMMIT")
     finally:
-        await conn.execute("PRAGMA foreign_keys = ON")
+        if _is_in_transaction(conn):
+            await _shield_rollback_conn(conn, migration_label=migration_label)
+
+        async def _restore_and_verify_fk() -> int | None:
+            await conn.execute("PRAGMA foreign_keys = ON")
+            async with conn.execute("PRAGMA foreign_keys") as cur:
+                row = await cur.fetchone()
+            return int(row[0]) if row is not None else None
+
+        fk_after = await _await_shielded(_restore_and_verify_fk())
+        if fk_after != 1:
+            logger.error(
+                "%s: PRAGMA foreign_keys failed to restore to 1 after providers rebuild "
+                "(actual=%r, in_transaction=%s)",
+                migration_label,
+                fk_after,
+                _is_in_transaction(conn),
+            )
+            raise RuntimeError(
+                f"{migration_label}: PRAGMA foreign_keys failed to restore to 1 (got {fk_after!r})"
+            )
+
+
+async def _rebuild_providers_for_v11(conn: Any) -> None:
+    """Idempotent v10 -> v11: widen `providers.protocol` CHECK to include embedding/rerank (and latest) protocols."""
+    ddl = await _get_table_ddl(conn, "providers")
+    if not ddl or "'openai_embeddings'" in ddl:
+        return
+    await _rebuild_providers_table(
+        conn,
+        migration_label="v11 migration",
+        temp_table="providers__v11_new",
+        log_message="v11 migration: rebuilding providers to allow openai_embeddings / openai_rerank protocols",
+    )
+
+
+async def _rebuild_providers_for_v14(conn: Any) -> None:
+    """Idempotent v13 -> v14: widen `providers.protocol` CHECK to include decision protocols (lossless rebuild)."""
+    ddl = await _get_table_ddl(conn, "providers")
+    if not ddl or ("'decision_systemone'" in ddl and "'decision_gemini'" in ddl):
+        return
+    await _rebuild_providers_table(
+        conn,
+        migration_label="v14 migration",
+        temp_table="providers__v14_new",
+        log_message="v14 migration: rebuilding providers to allow decision_systemone / decision_gemini protocols",
+    )
 
 
 async def _migrate_v11_to_v12(conn: Any) -> None:
@@ -1994,12 +2110,13 @@ async def _migrate_v12_to_v13(conn: Any) -> None:
 
 
 async def run_migrations(db: Database) -> None:
-    """Idempotently initialize all business tables + FTS5 + triggers + v2..v13 upgrades + defaults."""
+    """Idempotently initialize all business tables + FTS5 + triggers + v2..v14 upgrades + defaults."""
     now = utc_now_iso()
     async with db._write_lock:
         await db.conn.executescript(SCHEMA_SQL)
-        # v10 -> v11 runs before write_transaction(): it must toggle foreign_keys outside a transaction.
+        # v10 -> v11 and v13 -> v14 run before write_transaction(): they must toggle foreign_keys outside a transaction.
         await _rebuild_providers_for_v11(db.conn)
+        await _rebuild_providers_for_v14(db.conn)
         await db.conn.execute("PRAGMA foreign_keys=ON;")
 
     async with db.write_transaction() as conn:

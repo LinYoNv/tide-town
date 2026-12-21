@@ -3,7 +3,7 @@
  *
  * Strictly DOM-free so `node --test` can exercise them directly. The capability
  * matrix mirrors the backend contract (`backend/app/api/providers.py`
- * CHAT_PROTOCOLS / EMBEDDING_PROTOCOLS / RERANK_PROTOCOLS).
+ * CHAT_PROTOCOLS / EMBEDDING_PROTOCOLS / RERANK_PROTOCOLS / DECISION_PROTOCOLS).
  */
 import type {
   ModelPurpose,
@@ -13,7 +13,9 @@ import type {
   ProviderProtocol,
 } from './types';
 
-export type ModelCapability = 'chat' | 'embedding' | 'rerank';
+export type ModelCapability = 'chat' | 'embedding' | 'rerank' | 'decision';
+
+export type ProtocolCategory = 'chat' | 'retrieval' | 'decision';
 
 export const PROVIDER_PROTOCOLS: readonly ProviderProtocol[] = [
   'openai_chat',
@@ -21,7 +23,14 @@ export const PROVIDER_PROTOCOLS: readonly ProviderProtocol[] = [
   'gemini_native',
   'openai_embeddings',
   'openai_rerank',
+  'decision_systemone',
+  'decision_gemini',
 ];
+
+export const DECISION_PROTOCOLS: ReadonlySet<ProviderProtocol> = new Set<ProviderProtocol>([
+  'decision_systemone',
+  'decision_gemini',
+]);
 
 const PROVIDER_PROTOCOL_SET: ReadonlySet<string> = new Set(PROVIDER_PROTOCOLS);
 
@@ -29,11 +38,22 @@ export function isProviderProtocol(value: unknown): value is ProviderProtocol {
   return typeof value === 'string' && PROVIDER_PROTOCOL_SET.has(value);
 }
 
+export function isDecisionProtocol(value: unknown): value is 'decision_systemone' | 'decision_gemini' {
+  return typeof value === 'string' && DECISION_PROTOCOLS.has(value as ProviderProtocol);
+}
+
 export interface ProtocolOption {
   value: ProviderProtocol;
+  category: ProtocolCategory;
   label: string;
   /** Short endpoint hint rendered next to the label. */
   hint: string;
+  /** Detailed subtitle explaining endpoint auto-append and supported models. */
+  subtitle: string;
+  /** Suggested Base URL placeholder when creating/editing a provider. */
+  baseUrlPlaceholder: string;
+  /** Endpoint auto-append guidance shown below the Base URL field. */
+  baseUrlHelp: string;
   /** Placeholder for manual model-id inputs under this protocol. */
   modelPlaceholder: string;
 }
@@ -41,33 +61,97 @@ export interface ProtocolOption {
 export const PROTOCOL_OPTIONS: readonly ProtocolOption[] = [
   {
     value: 'openai_chat',
+    category: 'chat',
     label: 'OpenAI Chat Completions',
     hint: '/chat/completions',
+    subtitle: '自动拼接 /chat/completions（主流 OpenAI 兼容对话接口与中转）',
+    baseUrlPlaceholder: 'https://api.example.com/v1',
+    baseUrlHelp: '填到 /v1 即可，后端会自动拼接 /chat/completions',
     modelPlaceholder: '例如 gemini-2.5-pro, gpt-4o-mini',
   },
   {
     value: 'openai_responses',
+    category: 'chat',
     label: 'OpenAI Responses API',
     hint: '/responses',
+    subtitle: '自动拼接 /responses（OpenAI 新版 Responses 对话协议）',
+    baseUrlPlaceholder: 'https://api.example.com/v1',
+    baseUrlHelp: '填到 /v1 即可，后端会自动拼接 /responses',
     modelPlaceholder: '例如 gpt-4.1, o4-mini',
   },
   {
     value: 'gemini_native',
+    category: 'chat',
     label: 'Gemini Native',
     hint: 'v1beta generateContent',
+    subtitle: '自动补齐 /v1beta（Google 原生 generateContent）',
+    baseUrlPlaceholder: 'https://generativelanguage.googleapis.com/v1beta',
+    baseUrlHelp: '可填根地址或带 /v1beta，后端会自动补齐 /v1beta',
     modelPlaceholder: '例如 gemini-2.5-pro, gemini-2.5-flash',
   },
   {
     value: 'openai_embeddings',
+    category: 'retrieval',
     label: '向量嵌入 · OpenAI Embeddings',
     hint: '/embeddings',
+    subtitle: '自动拼接 /embeddings（记忆语义向量化专用）',
+    baseUrlPlaceholder: 'https://api.example.com/v1',
+    baseUrlHelp: '填到 /v1 即可，后端会自动拼接 /embeddings',
     modelPlaceholder: '例如 BAAI/bge-m3, text-embedding-3-small',
   },
   {
     value: 'openai_rerank',
+    category: 'retrieval',
     label: '召回重排 · Rerank',
     hint: '/rerank',
+    subtitle: '自动拼接 /rerank（混合召回结果精排专用）',
+    baseUrlPlaceholder: 'https://api.example.com/v1',
+    baseUrlHelp: '填到 /v1 即可，后端会自动拼接 /rerank',
     modelPlaceholder: '例如 BAAI/bge-reranker-v2-m3, jina-reranker-v2',
+  },
+  {
+    value: 'decision_systemone',
+    category: 'decision',
+    label: '决策 · SystemOne / Jev',
+    hint: '/systemone',
+    subtitle: '自动拼接 /systemone（OpenAI Bearer，支持 Jev / Decider Flash 等）',
+    baseUrlPlaceholder: 'https://api.example.com/v1',
+    baseUrlHelp: '填到根地址或 /v1 即可，后端会自动拼接 /systemone（不会重复拼接）',
+    modelPlaceholder: '例如 jev-latest, jev-1.14.0, Decider-Flash-v1.3',
+  },
+  {
+    value: 'decision_gemini',
+    category: 'decision',
+    label: '决策 · Gemini Decisions',
+    hint: '/v1beta/decisions',
+    subtitle: '自动拼接 /v1beta/decisions（Google 原生，支持 Gemini Decision 2 / 1）',
+    baseUrlPlaceholder: 'https://generativelanguage.googleapis.com/v1beta',
+    baseUrlHelp: '可填根地址或带 /v1beta，后端会自动拼接 /v1beta/decisions（不会重复拼接）',
+    modelPlaceholder: '例如 gemini-decision-2, gemini-decision-1',
+  },
+];
+
+export interface ProtocolCategoryGroup {
+  category: ProtocolCategory;
+  label: string;
+  options: readonly ProtocolOption[];
+}
+
+export const PROTOCOL_CATEGORY_GROUPS: readonly ProtocolCategoryGroup[] = [
+  {
+    category: 'chat',
+    label: '对话',
+    options: PROTOCOL_OPTIONS.filter((opt) => opt.category === 'chat'),
+  },
+  {
+    category: 'retrieval',
+    label: '向量 / 重排',
+    options: PROTOCOL_OPTIONS.filter((opt) => opt.category === 'retrieval'),
+  },
+  {
+    category: 'decision',
+    label: '决策',
+    options: PROTOCOL_OPTIONS.filter((opt) => opt.category === 'decision'),
   },
 ];
 
@@ -81,6 +165,8 @@ const PROTOCOL_BADGES: Record<ProviderProtocol, string> = {
   gemini_native: 'Gemini Native',
   openai_embeddings: '向量嵌入',
   openai_rerank: '召回重排',
+  decision_systemone: '决策 · SystemOne',
+  decision_gemini: '决策 · Gemini',
 };
 
 export function formatProtocolBadge(protocol: ProviderProtocol): string {
@@ -91,12 +177,14 @@ export const CAPABILITY_LABELS: Record<ModelCapability, string> = {
   chat: '对话',
   embedding: '向量',
   rerank: '重排',
+  decision: '决策',
 };
 
 export interface ProtocolCapabilities {
   chat: boolean;
   embedding: boolean;
   rerank: boolean;
+  decision: boolean;
   /** The protocol's primary capability (what a model row defaults to). */
   primary: ModelCapability;
   /** Human labels of every supported capability, primary first. */
@@ -104,24 +192,32 @@ export interface ProtocolCapabilities {
 }
 
 const CAPABILITY_MATRIX: Record<ProviderProtocol, Record<ModelCapability, boolean>> = {
-  openai_chat: { chat: true, embedding: true, rerank: true },
-  openai_responses: { chat: true, embedding: true, rerank: true },
-  gemini_native: { chat: true, embedding: true, rerank: false },
-  openai_embeddings: { chat: false, embedding: true, rerank: false },
-  openai_rerank: { chat: false, embedding: false, rerank: true },
+  openai_chat: { chat: true, embedding: true, rerank: true, decision: false },
+  openai_responses: { chat: true, embedding: true, rerank: true, decision: false },
+  gemini_native: { chat: true, embedding: true, rerank: false, decision: false },
+  openai_embeddings: { chat: false, embedding: true, rerank: false, decision: false },
+  openai_rerank: { chat: false, embedding: false, rerank: true, decision: false },
+  decision_systemone: { chat: false, embedding: false, rerank: false, decision: true },
+  decision_gemini: { chat: false, embedding: false, rerank: false, decision: true },
 };
 
-const DEDICATED_PROTOCOL: Record<Exclude<ModelCapability, 'chat'>, ProviderProtocol> = {
+const DEDICATED_RETRIEVAL_PROTOCOL: Record<'embedding' | 'rerank', ProviderProtocol> = {
   embedding: 'openai_embeddings',
   rerank: 'openai_rerank',
 };
 
 export function getProtocolCapabilities(protocol: ProviderProtocol): ProtocolCapabilities {
   const caps = CAPABILITY_MATRIX[protocol] ?? CAPABILITY_MATRIX.openai_chat;
-  const primary: ModelCapability = caps.chat ? 'chat' : caps.embedding ? 'embedding' : 'rerank';
+  const primary: ModelCapability = caps.chat
+    ? 'chat'
+    : caps.embedding
+      ? 'embedding'
+      : caps.rerank
+        ? 'rerank'
+        : 'decision';
   const ordered: ModelCapability[] = [
     primary,
-    ...(['chat', 'embedding', 'rerank'] as const).filter((c) => c !== primary),
+    ...(['chat', 'embedding', 'rerank', 'decision'] as const).filter((c) => c !== primary),
   ];
   return {
     ...caps,
@@ -152,6 +248,7 @@ export function resolveModelCapability(
 export function getPurposeCapability(purpose: ModelPurpose): ModelCapability {
   if (purpose === 'embedding') return 'embedding';
   if (purpose === 'rerank') return 'rerank';
+  if (purpose === 'air_judge_a' || purpose === 'air_judge_b') return 'decision';
   return 'chat';
 }
 
@@ -170,7 +267,8 @@ export interface PartitionedProviders {
 
 /**
  * Filters & groups providers for a route `<select>`:
- * - text purposes (and all fallbacks): chat-capable protocols only, flat.
+ * - text purposes (and their fallbacks): chat-capable protocols only, flat.
+ * - air_judge_a / air_judge_b: decision protocols only (`decision_systemone` / `decision_gemini`).
  * - embedding / rerank: dedicated protocol first, general compatible protocols after.
  * A saved selection with an incompatible protocol is surfaced as `mismatch`
  * so the UI can keep and flag it instead of silently clearing the route.
@@ -191,8 +289,10 @@ export function partitionProvidersForPurpose(
   let groups: ProviderOptionGroup[];
   if (capability === 'chat') {
     groups = [{ key: 'all', label: null, providers: allowed }];
+  } else if (capability === 'decision') {
+    groups = [{ key: 'dedicated', label: '专用 · 决策模型', providers: allowed }];
   } else {
-    const dedicatedProtocol = DEDICATED_PROTOCOL[capability];
+    const dedicatedProtocol = DEDICATED_RETRIEVAL_PROTOCOL[capability];
     groups = [
       {
         key: 'dedicated',
@@ -214,13 +314,17 @@ function formatScore(score: number): string {
   return abs > 0 && abs < 0.01 ? score.toFixed(4) : score.toFixed(2);
 }
 
+const DECISION_PREVIEW_MAX_CHARS = 36;
 const FAILURE_SUMMARY_MAX_CHARS = 48;
 
 function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-/** Compact inline badge text, e.g. `✓ 180ms`, `✓ 1024维 · 120ms`, `✗ HTTP 401 · Unauthorized`. */
+/**
+ * Compact inline badge text, e.g. `✓ 180ms`, `✓ 1024维 · 120ms`,
+ * `✓ noul=0.92, choice=A · 85ms`, `✗ HTTP 401 · Unauthorized`.
+ */
 export function formatModelTestBadge(result: ProviderModelTestResult): string {
   const latency =
     typeof result.latency_ms === 'number' && Number.isFinite(result.latency_ms)
@@ -236,6 +340,11 @@ export function formatModelTestBadge(result: ProviderModelTestResult): string {
       Number.isFinite(result.top_score)
     ) {
       parts.push(`首项 ${formatScore(result.top_score)}`);
+    } else if (result.mode === 'decision') {
+      const preview = (result.reply_preview || '').trim().split(/\r?\n/)[0]?.trim();
+      if (preview) {
+        parts.push(truncate(preview, DECISION_PREVIEW_MAX_CHARS));
+      }
     }
     if (latency) parts.push(latency);
     return parts.length > 0 ? `✓ ${parts.join(' · ')}` : '✓ 已连通';

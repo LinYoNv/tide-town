@@ -1,13 +1,14 @@
-"""Comprehensive tests for M3-Step1 AirCoordinator (M3-01, M3-02, M3-03):
+"""Comprehensive tests for M3-Step1 AirCoordinator (M3-01, M3-02, M3-03) on pure decision models:
 - Single-character 0-overhead bypass & empty room handling
 - Room-level asyncio.Lock serialization (same room serial, distinct rooms parallel)
 - Shared blackboard strict co-visibility isolation, recalled exclusion, limit=8, 240s presence window
 - M3-01: 0ms Level 1 (@mention), Level 2 (group wake words), Level 3 (data-driven alias order),
   plus strict sequential execution proving character A sees character B's complete reply
-- M3-02: Dual-model concurrent race (5s slow vs 0.05s fast -> <0.6s & slow cancelled),
-  bad-JSON/error failover to second judge, all-timeout/error fallback_recent + warning log,
-  real LLMClient + WireInspector + respx integration & single-route degradation
-- Level 5: Empty targets silence decision (zero bubbles)
+- M3-02: Dual-route concurrent decision-model race (5s slow vs 0.05s fast -> <0.6s & slow cancelled),
+  invalid-decision/error failover to second route, all-timeout/error/unconfigured fallback_recent + warning log,
+  real DecisionClient + WireInspector + MockTransport integration (decision_systemone & decision_gemini),
+  single-route degradation, and zero fallback to chat_main / utility_default
+- Zero-bubble silence & cancellation handling (cancelled empty-target turn & initial [SILENT] swallow)
 - M3-03: Controlled followup chain (max_bot_chain=1 cap, max_bot_chain=99 hard-clamped to 4,
   2-character anti-ping-pong protection, initial_followup=True, [SILENT] bubble swallow +
   immediate termination, self-mention safety, human turn chain reset)
@@ -18,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,24 +28,27 @@ from typing import Any
 import httpx
 import pytest
 
-try:
-    import respx
-
-    _HAS_RESPX = True
-except ImportError:  # pragma: no cover - allows non-HTTP suite execution without respx
-    respx = None  # type: ignore[assignment]
-    _HAS_RESPX = False
-
+import app.chat.air_coordinator as air_mod
 from app.chat.air_coordinator import (
-    DEFAULT_JUDGE_MAX_TOKENS,
+    DECISION_PROTOCOLS,
+    DEFAULT_FOLLOWUP_JUDGE_TIMEOUT_S,
+    DEFAULT_INITIAL_MAX_TARGETS,
+    DEFAULT_JUDGE_TIMEOUT_S,
     DEFAULT_MAX_BOT_CHAIN,
     MAX_BOT_CHAIN_HARD_LIMIT,
     AirCoordinator,
     AirDecision,
     CharacterProfile,
+    SharedBlackboard,
+    build_followup_decision_request,
+    build_initial_air_decision_request,
+    candidate_option_key,
+    candidate_speak_question_key,
     clamp_max_bot_chain,
+    interpret_followup_decision,
+    interpret_initial_air_decision,
     is_silent_reply,
-    parse_air_judge_json,
+    match_alias_mentions,
     truncate_short_bio,
 )
 from app.chat.timeline_service import TimelineService
@@ -51,34 +56,32 @@ from app.config import Settings
 from app.db.crypto import SecretManager
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import run_migrations
-from app.llm.client import LLMClient, LLMResult
+from app.llm.decision_client import DecisionAnswer, DecisionClient, DecisionResult
 from app.llm.wire_inspector import WireInspector
 from app.prompt.composer import PromptComposer
 
+_ASCII_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-def _sse_openai_json(payload_obj: dict[str, Any]) -> bytes:
-    content = json.dumps(payload_obj, ensure_ascii=False)
-    chunks = [
-        "data: "
-        + json.dumps({"choices": [{"delta": {"content": content}, "finish_reason": None}]}, ensure_ascii=False)
-        + "\n\n",
-        "data: "
-        + json.dumps(
-            {
-                "choices": [{"delta": {}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 42, "completion_tokens": 18, "total_tokens": 60},
-            },
-            ensure_ascii=False,
-        )
-        + "\n\n",
-        "data: [DONE]\n\n",
-    ]
-    return "".join(chunks).encode("utf-8")
+
+class _ForbidChatLLMStub:
+    """[STUB: Canary LLMClient] Fails immediately if AirCoordinator ever calls ordinary chat LLM."""
+
+    def __init__(self) -> None:
+        self.complete_calls: list[dict[str, Any]] = []
+        self.resolve_calls: list[str] = []
+
+    async def resolve_route(self, purpose: str) -> Any:
+        self.resolve_calls.append(purpose)
+        raise AssertionError(f"AirCoordinator must NEVER call llm_client.resolve_route({purpose!r})")
+
+    async def complete(self, **kwargs: Any) -> Any:
+        self.complete_calls.append(kwargs)
+        raise AssertionError(f"AirCoordinator must NEVER call llm_client.complete(): {kwargs!r}")
 
 
 async def _setup_env(
     tmp_path: Path,
-) -> tuple[Settings, Database, SecretManager, WireInspector, LLMClient, TimelineService, PromptComposer]:
+) -> tuple[Settings, Database, SecretManager, WireInspector, _ForbidChatLLMStub, TimelineService, PromptComposer]:
     settings = Settings(data_dir=tmp_path / "data", admin_password="AirTestPassword!1")
     settings.ensure_data_dirs()
     db = Database(settings.db_path)
@@ -87,7 +90,7 @@ async def _setup_env(
 
     secrets = SecretManager(settings.secret_path)
     wire = WireInspector(db=db, settings=settings)
-    llm_client = LLMClient(db=db, secrets=secrets, wire_inspector=wire, settings=settings)
+    canary_llm = _ForbidChatLLMStub()
     timeline = TimelineService(db=db, settings=settings)
     composer = PromptComposer(db=db, settings=settings, timeline_service=timeline)
 
@@ -108,17 +111,32 @@ async def _setup_env(
             """
             INSERT INTO providers
               (id, name, protocol, base_url, api_key_enc, is_aether_tunnel, models_json, enabled, created_at, updated_at)
-            VALUES (?, ?, 'openai_chat', ?, ?, 0, '["judge-model-a"]', 1, ?, ?)
+            VALUES (?, ?, 'openai_chat', ?, ?, 0, '["util-chat-model"]', 1, ?, ?)
             """,
-            ("prov_judge_a", "Judge A", "http://judge-a.test/v1", secrets.encrypt("sk-ja"), now_iso, now_iso),
+            ("prov_util", "Utility Chat", "http://util.test/v1", secrets.encrypt("sk-util"), now_iso, now_iso),
         )
         await conn.execute(
             """
             INSERT INTO providers
               (id, name, protocol, base_url, api_key_enc, is_aether_tunnel, models_json, enabled, created_at, updated_at)
-            VALUES (?, ?, 'openai_chat', ?, ?, 0, '["judge-model-b"]', 1, ?, ?)
+            VALUES (?, ?, 'decision_systemone', ?, ?, 0, '["jev-latest"]', 1, ?, ?)
             """,
-            ("prov_judge_b", "Judge B", "http://judge-b.test/v1", secrets.encrypt("sk-jb"), now_iso, now_iso),
+            ("prov_judge_a", "Decision SystemOne A", "http://judge-a.test/v1", secrets.encrypt("sk-ja"), now_iso, now_iso),
+        )
+        await conn.execute(
+            """
+            INSERT INTO providers
+              (id, name, protocol, base_url, api_key_enc, is_aether_tunnel, models_json, enabled, created_at, updated_at)
+            VALUES (?, ?, 'decision_gemini', ?, ?, 0, '["gemini-decision-preview"]', 1, ?, ?)
+            """,
+            (
+                "prov_judge_b",
+                "Decision Gemini B",
+                "http://judge-b.test/v1beta",
+                secrets.encrypt("sk-jb"),
+                now_iso,
+                now_iso,
+            ),
         )
 
         await conn.execute(
@@ -126,11 +144,15 @@ async def _setup_env(
             (now_iso,),
         )
         await conn.execute(
-            "UPDATE model_routes SET provider_id = 'prov_judge_a', model_id = 'judge-model-a', updated_at = ? WHERE purpose = 'air_judge_a'",
+            "UPDATE model_routes SET provider_id = 'prov_util', model_id = 'util-chat-model', updated_at = ? WHERE purpose = 'utility_default'",
             (now_iso,),
         )
         await conn.execute(
-            "UPDATE model_routes SET provider_id = 'prov_judge_b', model_id = 'judge-model-b', updated_at = ? WHERE purpose = 'air_judge_b'",
+            "UPDATE model_routes SET provider_id = 'prov_judge_a', model_id = 'jev-latest', updated_at = ? WHERE purpose = 'air_judge_a'",
+            (now_iso,),
+        )
+        await conn.execute(
+            "UPDATE model_routes SET provider_id = 'prov_judge_b', model_id = 'gemini-decision-preview', updated_at = ? WHERE purpose = 'air_judge_b'",
             (now_iso,),
         )
 
@@ -156,37 +178,67 @@ async def _setup_env(
             (now_iso, now_iso, now_iso, now_iso),
         )
 
-    return settings, db, secrets, wire, llm_client, timeline, composer
+    return settings, db, secrets, wire, canary_llm, timeline, composer
 
 
-class RecordingStubJudgeClient:
-    """Controllable async stub for testing exact judge call counts, latency, and cancellation."""
+class RecordingStubDecisionClient:
+    """[STUB: DecisionClient] Controllable async stub for testing exact decision call counts, latency, and cancellation."""
 
-    def __init__(self, handlers: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        handlers: dict[str, Any] | None = None,
+        *,
+        routes: dict[str, dict[str, Any] | None] | None = None,
+    ) -> None:
         self.handlers = handlers or {}
+        self.routes: dict[str, dict[str, Any] | None] = (
+            dict(routes)
+            if routes is not None
+            else {
+                "air_judge_a": {
+                    "provider_id": "prov_judge_a",
+                    "provider_key_id": None,
+                    "model_id": "jev-latest",
+                    "protocol": "decision_systemone",
+                    "enabled": 1,
+                },
+                "air_judge_b": {
+                    "provider_id": "prov_judge_b",
+                    "provider_key_id": None,
+                    "model_id": "gemini-decision-preview",
+                    "protocol": "decision_gemini",
+                    "enabled": 1,
+                },
+            }
+        )
+        self.resolve_calls: list[str] = []
         self.calls: list[dict[str, Any]] = []
         self.cancelled_purposes: list[str] = []
         self.cancel_events: dict[str, asyncio.Event] = {}
 
-    async def complete(
+    async def resolve_decision_route(self, purpose: str) -> dict[str, Any] | None:
+        self.resolve_calls.append(purpose)
+        return self.routes.get(purpose)
+
+    async def decide(
         self,
         *,
         purpose: str,
-        system_prompt: str,
-        messages: list[dict[str, Any]],
-        manifest: dict[str, Any],
-        character_id: str | None = None,
-        params: dict[str, Any] | None = None,
+        state: str,
+        questions: dict[str, Any],
+        timeout_s: float = DEFAULT_JUDGE_TIMEOUT_S,
         cancel_event: asyncio.Event | None = None,
-    ) -> LLMResult:
+        manifest: dict[str, Any] | None = None,
+        allow_fallback: bool = True,
+    ) -> DecisionResult:
         self.calls.append(
             {
                 "purpose": purpose,
-                "system_prompt": system_prompt,
-                "messages": messages,
+                "state": state,
+                "questions": questions,
+                "timeout_s": timeout_s,
                 "manifest": manifest,
-                "character_id": character_id,
-                "params": dict(params or {}),
+                "allow_fallback": allow_fallback,
             }
         )
         if cancel_event is not None:
@@ -194,14 +246,15 @@ class RecordingStubJudgeClient:
 
         handler = self.handlers.get(purpose)
         if handler is None:
-            raise RuntimeError(f"Unexpected judge call for purpose={purpose}")
+            raise RuntimeError(f"Unexpected decision call for purpose={purpose}")
         try:
             return await handler(
                 purpose=purpose,
-                system_prompt=system_prompt,
-                messages=messages,
-                params=params or {},
+                state=state,
+                questions=questions,
+                timeout_s=timeout_s,
                 cancel_event=cancel_event,
+                manifest=manifest,
             )
         except asyncio.CancelledError:
             self.cancelled_purposes.append(purpose)
@@ -215,10 +268,16 @@ class RecordingStubJudgeClient:
 
 @pytest.mark.asyncio
 async def test_single_character_bypass_zero_judge_calls(tmp_path: Path) -> None:
-    settings, db, _, _, _, timeline, _ = await _setup_env(tmp_path)
+    settings, db, _, _, canary_llm, timeline, _ = await _setup_env(tmp_path)
     try:
-        stub = RecordingStubJudgeClient()
-        coord = AirCoordinator(db=db, settings=settings, llm_client=stub, timeline_service=timeline)
+        stub = RecordingStubDecisionClient()
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=stub,
+        )
 
         dec_empty = await coord.decide_speakers("room:empty", "有人吗", [])
         assert dec_empty == AirDecision(
@@ -243,6 +302,7 @@ async def test_single_character_bypass_zero_judge_calls(tmp_path: Path) -> None:
         assert dec_dup.level == "single_bypass"
 
         assert len(stub.calls) == 0
+        assert len(canary_llm.complete_calls) == 0
 
         # High-level turn helper also runs single character directly without judge or followup.
         seen_calls: list[tuple[str, bool]] = []
@@ -261,11 +321,12 @@ async def test_single_character_bypass_zero_judge_calls(tmp_path: Path) -> None:
         assert seen_calls == [("char_a", False)]
         assert result.bot_chain_count == 0
         assert len(stub.calls) == 0
+        assert len(canary_llm.complete_calls) == 0
     finally:
         await db.close()
 
 
-def test_pure_helpers_silent_clamp_and_json_parser() -> None:
+def test_pure_helpers_silent_clamp_and_decision_protocol() -> None:
     # Exact [SILENT] detection (ignoring surrounding whitespace only)
     assert is_silent_reply("[SILENT]") is True
     assert is_silent_reply("  [SILENT]\n\t ") is True
@@ -274,10 +335,16 @@ def test_pure_helpers_silent_clamp_and_json_parser() -> None:
     assert is_silent_reply("我不会[SILENT]的") is False
     assert is_silent_reply("[silent]") is False
 
-    # Hard clamp max_bot_chain into [0, 4] (aligned with DEFAULT_MAX_BOT_CHAIN = 2, HARD_LIMIT = 4)
+    # Pure decision constants & hard clamp max_bot_chain into [0, 4]
+    assert DECISION_PROTOCOLS == frozenset({"decision_systemone", "decision_gemini"})
+    assert DEFAULT_JUDGE_TIMEOUT_S == 6.0
+    assert DEFAULT_FOLLOWUP_JUDGE_TIMEOUT_S == 6.0
+    assert DEFAULT_INITIAL_MAX_TARGETS == 2
     assert DEFAULT_MAX_BOT_CHAIN == 2
     assert MAX_BOT_CHAIN_HARD_LIMIT == 4
-    assert DEFAULT_JUDGE_MAX_TOKENS == 220
+    assert not hasattr(air_mod, "DEFAULT_JUDGE_MAX_TOKENS")
+    assert not hasattr(air_mod, "DEFAULT_FOLLOWUP_JUDGE_MAX_TOKENS")
+
     assert clamp_max_bot_chain(None) == 2
     assert clamp_max_bot_chain(True) == 2  # bools fall back to default
     assert clamp_max_bot_chain(-10) == 0
@@ -291,28 +358,161 @@ def test_pure_helpers_silent_clamp_and_json_parser() -> None:
     # short_bio <= 120 chars
     assert len(truncate_short_bio("a" * 200)) == 120
 
-    # Judge JSON parser handles raw JSON, markdown fence, chatter wrapper, empty targets
-    assert parse_air_judge_json('{"targets":["char_b"],"followup":true,"reason":"ok"}', ["char_a", "char_b"]) == (
-        ["char_b"],
-        True,
-        "ok",
+    # Initial decision request builder: ASCII key compliance even with non-ASCII / >64-char / "STOP" IDs
+    weird_id = "角色/超长ID-" + ("z" * 70)
+    profiles = [
+        CharacterProfile(id=weird_id, name="角色A", short_bio="长简介" * 50, sort_order=0, presence_status="在场"),
+        CharacterProfile(id="STOP", name="角色B", short_bio="元气咖啡师", sort_order=1, presence_status="旁听"),
+        CharacterProfile(id="char_c", name="角色C", short_bio="冷静观察者", sort_order=2, presence_status="在场"),
+    ]
+    board = SharedBlackboard(
+        room_key="room:home_living",
+        visible_char_ids=[p.id for p in profiles],
+        entries=[],
+        participants=[p.to_participant_dict() for p in profiles],
+        formatted_text="[10:00:00] 角色A(在场): 早安。",
+        latest_seq=1,
     )
-    assert parse_air_judge_json('```json\n{"targets":[],"followup":true,"reason":"安静"}\n```', ["char_a", "char_b"]) == (
-        [],
-        False,
-        "安静",
+    state, questions = build_initial_air_decision_request(
+        board,
+        profiles,
+        "这咖啡有点苦",
+        trigger_context="用户刚走进客厅",
     )
-    assert parse_air_judge_json('分析完毕：{"targets":["char_a","char_b"],"followup":true,"reason":"都说"}', ["char_a", "char_b"]) == (
-        ["char_a", "char_b"],
-        False,
-        "都说",
+    assert "room:home_living" in state
+    assert "用户刚走进客厅" in state
+    assert "这咖啡有点苦" in state
+    assert ("长简介" * 50) not in state
+    assert set(questions.keys()) == {"primary_speaker", "speak_0", "speak_1", "speak_2", "allow_followup"}
+    for q_key, q_spec in questions.items():
+        assert _ASCII_KEY_RE.match(q_key)
+        for opt_key in q_spec.get("criteria", {}):
+            assert _ASCII_KEY_RE.match(opt_key)
+    assert list(questions["primary_speaker"]["criteria"].keys()) == [
+        candidate_option_key(0),
+        candidate_option_key(1),
+        candidate_option_key(2),
+    ]
+    assert questions[candidate_speak_question_key(0)]["type"] == "noul"
+    assert questions["allow_followup"]["type"] == "noul"
+
+    # Initial decision interpreter: single speaker, anti-spam cap <= 2, Gemini list probs, fallback & malformed rejection
+    cids = ["char_a", "char_b", "char_c"]
+    assert interpret_initial_air_decision({}, []) == ([], False, "no_candidates")
+
+    targets_single, fu_single, reason_single = interpret_initial_air_decision(
+        {
+            "primary_speaker": {"type": "choice", "choice": "c1", "probabilities": {"c0": 0.15, "c1": 0.80, "c2": 0.05}},
+            "speak_0": {"type": "noul", "noul": 0.30},
+            "speak_1": {"type": "noul", "noul": 0.90},
+            "speak_2": {"type": "noul", "noul": 0.45},
+            "allow_followup": {"type": "noul", "noul": 0.72},
+        },
+        cids,
     )
-    with pytest.raises(ValueError):
-        parse_air_judge_json("不是JSON", ["char_a", "char_b"])
-    with pytest.raises(ValueError):
-        parse_air_judge_json('{"followup": false}', ["char_a", "char_b"])
-    with pytest.raises(ValueError):
-        parse_air_judge_json('{"targets": ["ghost_only"]}', ["char_a", "char_b"])
+    assert targets_single == ["char_b"]
+    assert fu_single is True
+    assert "char_b" in reason_single and "0.80" in reason_single
+
+    # Anti-spam hard bound: all 3 >= 0.62 -> strictly <= 2 (primary + highest secondary)
+    targets_cap, fu_cap, _ = interpret_initial_air_decision(
+        {
+            "primary_speaker": DecisionAnswer(type="choice", choice="c0", probabilities=[0.60, 0.22, 0.18]),
+            "speak_0": DecisionAnswer(type="noul", noul=0.92),
+            "speak_1": DecisionAnswer(type="noul", noul=0.70),
+            "speak_2": DecisionAnswer(type="noul", noul=0.86),
+            "allow_followup": DecisionAnswer(type="noul", noul=0.54),
+        },
+        cids,
+    )
+    assert targets_cap == ["char_a", "char_c"]
+    assert len(targets_cap) == 2
+    assert fu_cap is False
+
+    # Invalid/hallucinated primary_speaker falls back to highest speak_i.noul
+    targets_fb, fu_fb, reason_fb = interpret_initial_air_decision(
+        {
+            "primary_speaker": {"type": "choice", "choice": "ghost_option"},
+            "speak_0": {"type": "noul", "noul": 0.40},
+            "speak_1": {"type": "noul", "noul": 0.83},
+            "speak_2": {"type": "noul", "noul": 0.60},
+            "allow_followup": {"type": "noul", "noul": 0.55},
+        },
+        cids,
+    )
+    assert targets_fb == ["char_b"]
+    assert fu_fb is True
+    assert "from_speak=0.83" in reason_fb
+
+    # Empty, malformed, or completely unresolvable answers MUST raise ValueError (enables route failover)
+    for bad_answers in (
+        {},
+        {"primary_speaker": {"choice": "ghost_only"}},
+        {"primary_speaker": {"choice": "ghost_only"}, "speak_0": {"noul": "not-a-float"}},
+        {"primary_speaker": {"choice": "ghost_only"}, "speak_0": {"noul": float("nan")}},
+        {"primary_speaker": {"choice": "ghost_only"}, "speak_0": {"noul": True}},
+    ):
+        with pytest.raises(ValueError):
+            interpret_initial_air_decision(bad_answers, cids)
+
+    # Followup decision builder & interpreter: filters last_speaker, STOP, threshold override, anti-self-consecutive
+    fu_state, fu_questions = build_followup_decision_request(
+        "room:home_living",
+        [{"sender_name": "用户", "content": "咖啡好苦"}],
+        "char_a",
+        "这豆子偏深烘。",
+        [
+            CharacterProfile(id="char_a", name="角色A", short_bio="沉稳室友"),
+            CharacterProfile(id="char_b", name="角色B", short_bio="元气咖啡师"),
+            CharacterProfile(id="char_c", name="角色C", short_bio="冷静观察者"),
+        ],
+        bot_chain_count=0,
+        max_bot_chain=2,
+        last_speaker_name="角色A",
+    )
+    assert set(fu_questions.keys()) == {"should_followup", "next_speaker", "followup_style"}
+    assert list(fu_questions["next_speaker"]["criteria"].keys()) == ["c0", "c1", "STOP"]
+    assert "角色A" not in fu_questions["next_speaker"]["criteria"]["c0"]
+    assert "当前第0跳 / 上限2跳" in fu_state
+
+    assert interpret_followup_decision(
+        {
+            "should_followup": {"noul": 0.92},
+            "next_speaker": {"choice": "STOP", "probabilities": {"c0": 0.1, "c1": 0.1, "STOP": 0.8}},
+            "followup_style": {"choice": "banter"},
+        },
+        ["char_b", "char_c"],
+        "char_a",
+    )[:2] == (None, "stop")
+
+    # Low should_followup + high choice_p >= 0.68 overrides to select peer
+    assert interpret_followup_decision(
+        {
+            "should_followup": DecisionAnswer(type="noul", noul=0.40),
+            "next_speaker": DecisionAnswer(type="choice", choice="c1", probabilities=[0.12, 0.75, 0.13]),
+            "followup_style": DecisionAnswer(type="choice", choice="answer"),
+        },
+        ["char_b", "char_c"],
+        "char_a",
+    )[:2] == ("char_c", "answer")
+
+    # Anti-self-consecutive & ineligible target hard block
+    for bad_choice, elig in (
+        ("char_a", ["char_b", "char_c"]),
+        ("c0", ["char_a", "char_b"]),
+        ("char_ghost", ["char_b", "char_c"]),
+        ("c9", ["char_b", "char_c"]),
+    ):
+        nxt, st, _ = interpret_followup_decision(
+            {
+                "should_followup": {"noul": 0.99},
+                "next_speaker": {"choice": bad_choice, "probabilities": {bad_choice: 0.99}},
+                "followup_style": {"choice": "banter"},
+            },
+            elig,
+            "char_a",
+        )
+        assert (nxt, st) == (None, "stop")
 
 
 # ---------------------------------------------------------------------------
@@ -322,10 +522,16 @@ def test_pure_helpers_silent_clamp_and_json_parser() -> None:
 
 @pytest.mark.asyncio
 async def test_m3_01_zero_ms_rules_ordering_and_edge_cases(tmp_path: Path) -> None:
-    settings, db, _, _, _, timeline, _ = await _setup_env(tmp_path)
+    settings, db, _, _, canary_llm, timeline, _ = await _setup_env(tmp_path)
     try:
-        stub = RecordingStubJudgeClient()
-        coord = AirCoordinator(db=db, settings=settings, llm_client=stub, timeline_service=timeline)
+        stub = RecordingStubDecisionClient()
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=stub,
+        )
         present = ["char_a", "char_b"]
 
         # Level 1: @角色B -> ONLY char_b, 0 judge calls
@@ -376,8 +582,6 @@ async def test_m3_01_zero_ms_rules_ordering_and_edge_cases(tmp_path: Path) -> No
         assert dec3_ascii.level == "level3_alias_mention"
 
         # Negative ASCII boundary check: "Also" must NOT trigger alias "Al" (falls through to Level 4)
-        from app.chat.air_coordinator import match_alias_mentions
-
         profiles_ab = [
             CharacterProfile(id="char_a", name="角色A", aliases=["林晚", "晚晚", "Al"], sort_order=0),
             CharacterProfile(id="char_b", name="角色B", aliases=["苏晴", "晴晴", "Bea"], sort_order=1),
@@ -395,6 +599,7 @@ async def test_m3_01_zero_ms_rules_ordering_and_edge_cases(tmp_path: Path) -> No
 
         # Zero judge calls across all 0ms rule matches!
         assert len(stub.calls) == 0
+        assert len(canary_llm.complete_calls) == 0
     finally:
         await db.close()
 
@@ -405,10 +610,16 @@ async def test_m3_01_sequential_execution_second_speaker_sees_first_reply(tmp_pa
     and when A builds its real PromptComposer context & reads blackboard, B's complete
     reply is 100% present.
     """
-    settings, db, _, _, _, timeline, composer = await _setup_env(tmp_path)
+    settings, db, _, _, canary_llm, timeline, composer = await _setup_env(tmp_path)
     try:
-        stub = RecordingStubJudgeClient()
-        coord = AirCoordinator(db=db, settings=settings, llm_client=stub, timeline_service=timeline)
+        stub = RecordingStubDecisionClient()
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=stub,
+        )
 
         room_key = "room:home_living"
         present = ["char_a", "char_b"]
@@ -489,8 +700,9 @@ async def test_m3_01_sequential_execution_second_speaker_sees_first_reply(tmp_pa
         # Character A MUST see character B's full reply in BOTH real PromptComposer messages and blackboard!
         assert any(unique_b_reply in msg for msg in a_saw_prompt_messages)
         assert unique_b_reply in a_saw_blackboard_text
-        # Zero air_judge LLM calls!
+        # Zero air_judge decision/LLM calls!
         assert len(stub.calls) == 0
+        assert len(canary_llm.complete_calls) == 0
     finally:
         await db.close()
 
@@ -502,9 +714,15 @@ async def test_m3_01_sequential_execution_second_speaker_sees_first_reply(tmp_pa
 
 @pytest.mark.asyncio
 async def test_room_lock_serializes_same_room_but_allows_parallel_rooms(tmp_path: Path) -> None:
-    settings, db, _, _, _, timeline, _ = await _setup_env(tmp_path)
+    settings, db, _, _, canary_llm, timeline, _ = await _setup_env(tmp_path)
     try:
-        coord = AirCoordinator(db=db, settings=settings, llm_client=RecordingStubJudgeClient(), timeline_service=timeline)
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=RecordingStubDecisionClient(),
+        )
 
         assert coord.get_room_lock("room:a") is coord.get_room_lock("room:a")
         assert coord.get_room_lock("room:a") is not coord.get_room_lock("room:b")
@@ -660,34 +878,52 @@ async def test_shared_blackboard_strict_isolation_limit_and_presence_window(tmp_
 
 
 # ---------------------------------------------------------------------------
-# 4. M3-02: Dual-model concurrent race, invalid-JSON failover, timeout fallback
+# 4. M3-02: Dual-route decision race, invalid failover, timeout/legacy fallback
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_m3_02_dual_judge_race_fast_wins_and_cancels_slow(tmp_path: Path) -> None:
-    settings, db, _, _, _, timeline, _ = await _setup_env(tmp_path)
+    settings, db, _, _, canary_llm, timeline, _ = await _setup_env(tmp_path)
     try:
-        async def slow_judge(**kwargs: Any) -> LLMResult:
+        async def slow_judge(**kwargs: Any) -> DecisionResult:
             await asyncio.sleep(5.0)
-            return LLMResult(
-                content='{"targets":["char_a"],"followup":false,"reason":"slow"}',
-                thought_content="",
-                raw_reasoning="",
+            return DecisionResult(
+                answers={
+                    "primary_speaker": DecisionAnswer(type="choice", choice="c0", probabilities={"c0": 0.9, "c1": 0.1}),
+                    "speak_0": DecisionAnswer(type="noul", noul=0.9),
+                    "speak_1": DecisionAnswer(type="noul", noul=0.1),
+                    "allow_followup": DecisionAnswer(type="noul", noul=0.2),
+                },
+                model_id="jev-latest",
+                provider_id="prov_judge_a",
+                protocol="decision_systemone",
                 trace_id="tr_slow_a",
             )
 
-        async def fast_judge(**kwargs: Any) -> LLMResult:
+        async def fast_judge(**kwargs: Any) -> DecisionResult:
             await asyncio.sleep(0.05)
-            return LLMResult(
-                content='{"targets":["char_b"],"followup":true,"reason":"咖啡话题更适合角色B"}',
-                thought_content="",
-                raw_reasoning="",
+            return DecisionResult(
+                answers={
+                    "primary_speaker": DecisionAnswer(type="choice", choice="c1", probabilities=[0.14, 0.86]),
+                    "speak_0": DecisionAnswer(type="noul", noul=0.22),
+                    "speak_1": DecisionAnswer(type="noul", noul=0.88),
+                    "allow_followup": DecisionAnswer(type="noul", noul=0.72),
+                },
+                model_id="gemini-decision-preview",
+                provider_id="prov_judge_b",
+                protocol="decision_gemini",
                 trace_id="tr_fast_b",
             )
 
-        stub = RecordingStubJudgeClient({"air_judge_a": slow_judge, "air_judge_b": fast_judge})
-        coord = AirCoordinator(db=db, settings=settings, llm_client=stub, timeline_service=timeline)
+        stub = RecordingStubDecisionClient({"air_judge_a": slow_judge, "air_judge_b": fast_judge})
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=stub,
+        )
 
         t0 = time.monotonic()
         decision = await coord.decide_speakers(
@@ -703,23 +939,28 @@ async def test_m3_02_dual_judge_race_fast_wins_and_cancels_slow(tmp_path: Path) 
         assert decision.level == "level4_judge"
         assert decision.fallback_used is False
         assert decision.judge_trace_ids == ["tr_fast_b"]
+        assert len(canary_llm.complete_calls) == 0
 
-        # Verify BOTH judges were dispatched concurrently and the slow judge WAS cancelled!
+        # Verify BOTH decision routes were dispatched concurrently and the slow branch WAS cancelled!
         called_purposes = {c["purpose"] for c in stub.calls}
         assert called_purposes == {"air_judge_a", "air_judge_b"}
         assert "air_judge_a" in stub.cancelled_purposes
         assert stub.cancel_events["air_judge_a"].is_set() is True
 
-        # Verify judge request params and compact prompt constraints (temperature=0.0, max_tokens=220, bio<=120)
+        # Verify structured decision payload constraints (ASCII keys, state contents, bio <= 120 chars)
         for call in stub.calls:
-            assert call["params"]["temperature"] == 0.0
-            assert call["params"]["max_tokens"] == 220
-            user_prompt = call["messages"][0]["content"]
-            assert "ID=char_a" in user_prompt and "ID=char_b" in user_prompt
-            assert "这咖啡怎么这么苦呀" in user_prompt
+            assert set(call["questions"].keys()) == {"primary_speaker", "speak_0", "speak_1", "allow_followup"}
+            assert call["questions"]["primary_speaker"]["type"] == "choice"
+            assert list(call["questions"]["primary_speaker"]["criteria"].keys()) == ["c0", "c1"]
+            assert call["questions"]["speak_0"]["type"] == "noul"
+            assert call["questions"]["speak_1"]["type"] == "noul"
+            assert call["questions"]["allow_followup"]["type"] == "noul"
+            state_text = call["state"]
+            assert "[c0] 角色A" in state_text and "[c1] 角色B" in state_text
+            assert "这咖啡怎么这么苦呀" in state_text
             # Confirm over-long bio of char_a was truncated to <= 120 chars
-            bio_line = [ln for ln in user_prompt.splitlines() if "ID=char_a" in ln][0]
-            bio_part = bio_line.split("简介=")[1]
+            bio_line = [ln for ln in state_text.splitlines() if "[c0] 角色A" in ln][0]
+            bio_part = bio_line.split("｜", 1)[1]
             assert len(bio_part) <= 120
     finally:
         await db.close()
@@ -730,28 +971,45 @@ async def test_m3_02_first_route_invalid_json_waits_for_second_route(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    settings, db, _, _, _, timeline, _ = await _setup_env(tmp_path)
+    """Fast route returning malformed/invalid decision answers triggers warning and failover to 2nd route."""
+    settings, db, _, _, canary_llm, timeline, _ = await _setup_env(tmp_path)
     try:
-        async def bad_fast(**kwargs: Any) -> LLMResult:
+        async def bad_fast(**kwargs: Any) -> DecisionResult:
             await asyncio.sleep(0.02)
-            return LLMResult(
-                content="抱歉我不知道怎么输出JSON",
-                thought_content="",
-                raw_reasoning="",
+            # Hallucinated primary_speaker + missing speak_* scores -> interpret_initial_air_decision raises ValueError
+            return DecisionResult(
+                answers={
+                    "primary_speaker": DecisionAnswer(type="choice", choice="ghost_key"),
+                },
+                model_id="jev-latest",
+                provider_id="prov_judge_a",
+                protocol="decision_systemone",
                 trace_id="tr_invalid_a",
             )
 
-        async def good_second(**kwargs: Any) -> LLMResult:
+        async def good_second(**kwargs: Any) -> DecisionResult:
             await asyncio.sleep(0.08)
-            return LLMResult(
-                content='{"targets":["char_a"],"followup":false,"reason":"角色A更合适"}',
-                thought_content="",
-                raw_reasoning="",
+            return DecisionResult(
+                answers={
+                    "primary_speaker": DecisionAnswer(type="choice", choice="c0", probabilities=[0.83, 0.17]),
+                    "speak_0": DecisionAnswer(type="noul", noul=0.89),
+                    "speak_1": DecisionAnswer(type="noul", noul=0.25),
+                    "allow_followup": DecisionAnswer(type="noul", noul=0.20),
+                },
+                model_id="gemini-decision-preview",
+                provider_id="prov_judge_b",
+                protocol="decision_gemini",
                 trace_id="tr_valid_b",
             )
 
-        stub = RecordingStubJudgeClient({"air_judge_a": bad_fast, "air_judge_b": good_second})
-        coord = AirCoordinator(db=db, settings=settings, llm_client=stub, timeline_service=timeline)
+        stub = RecordingStubDecisionClient({"air_judge_a": bad_fast, "air_judge_b": good_second})
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=stub,
+        )
 
         with caplog.at_level(logging.WARNING, logger="app.chat.air_coordinator"):
             decision = await coord.decide_speakers(
@@ -766,6 +1024,7 @@ async def test_m3_02_first_route_invalid_json_waits_for_second_route(
         assert "tr_valid_b" in decision.judge_trace_ids
         assert "tr_invalid_a" in decision.judge_trace_ids
         assert any("failed/invalid" in rec.message for rec in caplog.records)
+        assert len(canary_llm.complete_calls) == 0
     finally:
         await db.close()
 
@@ -775,7 +1034,7 @@ async def test_m3_02_both_timeout_and_errors_trigger_fallback_recent_with_warnin
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    settings, db, _, _, _, timeline, _ = await _setup_env(tmp_path)
+    settings, db, _, _, canary_llm, timeline, _ = await _setup_env(tmp_path)
     try:
         room_key = "room:home_living"
         present = ["char_a", "char_b"]
@@ -801,16 +1060,23 @@ async def test_m3_02_both_timeout_and_errors_trigger_fallback_recent_with_warnin
             content="我刚刚说完话",
         )
 
-        async def always_slow(**kwargs: Any) -> LLMResult:
+        async def always_slow(**kwargs: Any) -> DecisionResult:
             await asyncio.sleep(5.0)
-            return LLMResult(content="{}", thought_content="", raw_reasoning="", trace_id="tr_never")
+            return DecisionResult(
+                answers={},
+                model_id="jev-latest",
+                provider_id="prov_judge_a",
+                protocol="decision_systemone",
+                trace_id="tr_never",
+            )
 
-        stub = RecordingStubJudgeClient({"air_judge_a": always_slow, "air_judge_b": always_slow})
+        stub = RecordingStubDecisionClient({"air_judge_a": always_slow, "air_judge_b": always_slow})
         coord = AirCoordinator(
             db=db,
             settings=settings,
-            llm_client=stub,
+            llm_client=canary_llm,
             timeline_service=timeline,
+            decision_client=stub,
             judge_timeout_s=0.2,
         )
 
@@ -829,11 +1095,17 @@ async def test_m3_02_both_timeout_and_errors_trigger_fallback_recent_with_warnin
         # In a brand-new room with NO speaking history, fallback_recent selects first by sort_order (char_a).
         caplog.clear()
 
-        async def always_fail(**kwargs: Any) -> LLMResult:
+        async def always_fail(**kwargs: Any) -> DecisionResult:
             raise RuntimeError("upstream 503 boom")
 
-        stub_err = RecordingStubJudgeClient({"air_judge_a": always_fail, "air_judge_b": always_fail})
-        coord_err = AirCoordinator(db=db, settings=settings, llm_client=stub_err, timeline_service=timeline)
+        stub_err = RecordingStubDecisionClient({"air_judge_a": always_fail, "air_judge_b": always_fail})
+        coord_err = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=stub_err,
+        )
 
         with caplog.at_level(logging.WARNING, logger="app.chat.air_coordinator"):
             dec_fresh = await coord_err.decide_speakers("room:cafe_bar", "随便聊聊", present)
@@ -842,129 +1114,263 @@ async def test_m3_02_both_timeout_and_errors_trigger_fallback_recent_with_warnin
         assert dec_fresh.level == "fallback_recent"
         assert dec_fresh.fallback_used is True
         assert any("fallback_recent=char_a" in rec.message for rec in caplog.records)
+        assert len(canary_llm.complete_calls) == 0
     finally:
         await db.close()
 
 
-@pytest.mark.skipif(not _HAS_RESPX, reason="respx not installed in local environment")
 @pytest.mark.asyncio
 async def test_m3_02_real_llm_client_wire_inspector_and_single_route_degradation(tmp_path: Path) -> None:
-    """Real integration with LLMClient + WireInspector + respx HTTP mock (verifying cheap routes & traces)."""
-    settings, db, _, wire, llm_client, timeline, _ = await _setup_env(tmp_path)
+    """[STUB: HTTP upstream] Real DecisionClient + WireInspector + MockTransport (trust_env=False):
+    1) Dual-route concurrent race across `decision_systemone` (air_judge_a) and `decision_gemini` (air_judge_b);
+    2) Single-route degradation when air_judge_b is cleared;
+    3) Legacy `openai_chat` bound on air_judge_a is ignored with 0 HTTP calls;
+    4) `chat_main` and `utility_default` receive strictly 0 calls across all scenarios.
+    """
+    settings, db, secrets, wire, canary_llm, timeline, _ = await _setup_env(tmp_path)
+    http_client: httpx.AsyncClient | None = None
     try:
-        coord = AirCoordinator(db=db, settings=settings, llm_client=llm_client, timeline_service=timeline)
+        phase = {"mode": "dual_race"}
+        seen_urls: list[str] = []
+        systemone_calls = 0
+        gemini_calls = 0
+        forbidden_calls = 0
 
-        with respx.mock(assert_all_called=False) as mock_http:
-            main_route = mock_http.post("http://main-rp.test/v1/chat/completions").mock(
-                return_value=httpx.Response(500, text="chat_main must NEVER be called for air_judge")
-            )
+        async def _mock_http(request: httpx.Request) -> httpx.Response:
+            nonlocal systemone_calls, gemini_calls, forbidden_calls
+            url_str = str(request.url)
+            seen_urls.append(url_str)
 
-            async def _slow_a(request: httpx.Request) -> httpx.Response:
-                body = json.loads(request.content.decode("utf-8"))
-                assert body["temperature"] == 0.0
-                assert body["max_tokens"] == 220
-                await asyncio.sleep(2.0)
+            # Ordinary chat / utility routes must NEVER be hit by AirCoordinator
+            if "main-rp.test" in url_str or "util.test" in url_str or "/chat/completions" in url_str:
+                forbidden_calls += 1
+                return httpx.Response(500, text="chat_main / utility_default must NEVER be called for air_judge")
+
+            body = json.loads(request.content.decode("utf-8"))
+
+            if url_str == "http://judge-a.test/v1/systemone":
+                systemone_calls += 1
+                assert request.headers.get("authorization") == "Bearer sk-ja"
+                assert body["model"] == "jev-latest"
+                assert "state" in body and "questions" in body
+                assert set(body["questions"].keys()) == {"primary_speaker", "speak_0", "speak_1", "allow_followup"}
+                if phase["mode"] == "dual_race":
+                    await asyncio.sleep(2.0)
                 return httpx.Response(
                     200,
-                    headers={"Content-Type": "text/event-stream"},
-                    content=_sse_openai_json({"targets": ["char_a"], "followup": False, "reason": "slow"}),
+                    json={
+                        "model": "jev-latest",
+                        "answers": {
+                            "primary_speaker": {
+                                "type": "choice",
+                                "choice": "c0",
+                                "probabilities": {"c0": 0.85, "c1": 0.15},
+                            },
+                            "speak_0": {"type": "noul", "noul": 0.90},
+                            "speak_1": {"type": "noul", "noul": 0.20},
+                            "allow_followup": {"type": "noul", "noul": 0.25},
+                        },
+                        "usage": {"input_tokens": 96, "output_tokens": 0},
+                    },
                 )
 
-            async def _fast_b(request: httpx.Request) -> httpx.Response:
-                body = json.loads(request.content.decode("utf-8"))
-                assert body["temperature"] == 0.0
-                assert body["max_tokens"] == 220
+            if url_str == "http://judge-b.test/v1beta/decisions":
+                gemini_calls += 1
+                assert request.headers.get("x-goog-api-key") == "sk-jb"
+                assert body["model"] == "gemini-decision-preview"
+                assert "input" in body and "questions" in body
+                assert set(body["questions"].keys()) == {"primary_speaker", "speak_0", "speak_1", "allow_followup"}
                 return httpx.Response(
                     200,
-                    headers={"Content-Type": "text/event-stream"},
-                    content=_sse_openai_json({"targets": ["char_b"], "followup": False, "reason": "B接话"}),
+                    json={
+                        "answers": {
+                            "primary_speaker": {
+                                "type": "choice",
+                                "choice": "c1",
+                                "probabilities": {"c0": 0.18, "c1": 0.82},
+                            },
+                            "speak_0": {"type": "noul", "noul": 0.24},
+                            "speak_1": {"type": "noul", "noul": 0.89},
+                            "allow_followup": {"type": "noul", "noul": 0.30},
+                        },
+                        "usage": {"initialInputTokens": 88, "totalInputTokens": 92},
+                    },
                 )
 
-            mock_http.post("http://judge-a.test/v1/chat/completions").mock(side_effect=_slow_a)
-            mock_http.post("http://judge-b.test/v1/chat/completions").mock(side_effect=_fast_b)
+            return httpx.Response(404, json={"error": f"unexpected url {url_str}"})
 
-            t0 = time.monotonic()
-            dec = await coord.decide_speakers("room:home_living", "这杯美式好苦", ["char_a", "char_b"])
-            elapsed = time.monotonic() - t0
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(_mock_http),
+            trust_env=False,
+        )
+        decision_client = DecisionClient(
+            db=db,
+            settings=settings,
+            secrets=secrets,
+            wire_inspector=wire,
+            http_client=http_client,
+        )
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=decision_client,
+        )
 
-            assert elapsed < 0.8
-            assert dec.targets == ["char_b"]
-            assert dec.level == "level4_judge"
-            assert len(dec.judge_trace_ids) >= 1
-            assert not main_route.called
+        # 1. Dual-route concurrent race: slow SystemOne (air_judge_a) vs fast Gemini Decisions (air_judge_b)
+        t0 = time.monotonic()
+        dec = await coord.decide_speakers("room:home_living", "这杯美式好苦", ["char_a", "char_b"])
+        elapsed = time.monotonic() - t0
 
-            # Verify WireInspector persisted trace under cheap air_judge_b route
-            trace = await wire.get_trace(dec.judge_trace_ids[0])
-            assert trace is not None
-            assert trace["purpose"] == "air_judge_b"
-            assert trace["provider_id"] == "prov_judge_b"
-            assert trace["model_id"] == "judge-model-b"
-            assert trace["wire_request"]["body"]["temperature"] == 0.0
-            assert trace["wire_request"]["body"]["max_tokens"] == 220
+        assert elapsed < 0.8
+        assert dec.targets == ["char_b"]
+        assert dec.followup is False
+        assert dec.level == "level4_judge"
+        assert dec.fallback_used is False
+        assert len(dec.judge_trace_ids) >= 1
+        assert forbidden_calls == 0
 
-        # Single-route degradation: clear air_judge_b -> only air_judge_a is called!
+        # Verify WireInspector persisted trace under air_judge_b (decision_gemini) with redacted key
+        trace = await wire.get_trace(dec.judge_trace_ids[0])
+        assert trace is not None
+        assert trace["purpose"] == "air_judge_b"
+        assert trace["provider_id"] == "prov_judge_b"
+        assert trace["model_id"] == "gemini-decision-preview"
+        assert trace["wire_request"]["protocol"] == "decision_gemini"
+        assert trace["wire_request"]["url"] == "http://judge-b.test/v1beta/decisions"
+        assert "这杯美式好苦" in trace["wire_request"]["body"]["input"]
+        assert trace["wire_request"]["headers"].get("x-goog-api-key") != "sk-jb"
+
+        # 2. Single-route degradation: clear air_judge_b -> only air_judge_a (SystemOne) is called!
+        phase["mode"] = "single_route"
+        systemone_calls = 0
+        gemini_calls = 0
         await db.execute_write(
             "UPDATE model_routes SET provider_id = NULL, model_id = NULL WHERE purpose = 'air_judge_b'"
         )
-        with respx.mock(assert_all_called=False) as mock_http:
-            route_a = mock_http.post("http://judge-a.test/v1/chat/completions").mock(
-                return_value=httpx.Response(
-                    200,
-                    headers={"Content-Type": "text/event-stream"},
-                    content=_sse_openai_json({"targets": ["char_a"], "followup": False, "reason": "单路裁判"}),
-                )
-            )
-            route_b = mock_http.post("http://judge-b.test/v1/chat/completions").mock(
-                return_value=httpx.Response(500, text="should not be called")
-            )
-            dec_single_route = await coord.decide_speakers("room:home_living", "外面下雨了", ["char_a", "char_b"])
-            assert dec_single_route.targets == ["char_a"]
-            assert dec_single_route.level == "level4_judge"
-            assert route_a.call_count == 1
-            assert route_b.call_count == 0
+        dec_single_route = await coord.decide_speakers("room:home_living", "外面下雨了", ["char_a", "char_b"])
+        assert dec_single_route.targets == ["char_a"]
+        assert dec_single_route.level == "level4_judge"
+        assert systemone_calls == 1
+        assert gemini_calls == 0
+        assert forbidden_calls == 0
+
+        trace_a = await wire.get_trace(dec_single_route.judge_trace_ids[0])
+        assert trace_a is not None
+        assert trace_a["purpose"] == "air_judge_a"
+        assert trace_a["provider_id"] == "prov_judge_a"
+        assert trace_a["model_id"] == "jev-latest"
+        assert trace_a["wire_request"]["protocol"] == "decision_systemone"
+        assert trace_a["wire_request"]["url"] == "http://judge-a.test/v1/systemone"
+        assert trace_a["wire_request"]["headers"].get("Authorization") != "Bearer sk-ja"
+
+        # 3. Legacy `openai_chat` bound to air_judge_a -> rejected cleanly, 0 HTTP calls, fallback_recent!
+        systemone_calls = 0
+        gemini_calls = 0
+        await db.execute_write(
+            "UPDATE model_routes SET provider_id = 'prov_util', model_id = 'util-chat-model' WHERE purpose = 'air_judge_a'"
+        )
+        dec_legacy = await coord.decide_speakers("room:home_living", "窗台有点凉", ["char_a", "char_b"])
+        assert dec_legacy.level == "fallback_recent"
+        assert dec_legacy.fallback_used is True
+        assert dec_legacy.targets == ["char_a"]
+        assert systemone_calls == 0
+        assert gemini_calls == 0
+        assert forbidden_calls == 0
+        assert len(canary_llm.complete_calls) == 0
     finally:
+        if http_client is not None:
+            await http_client.aclose()
         await db.close()
 
 
 # ---------------------------------------------------------------------------
-# 5. Level 5 silence decision
+# 5. Zero-bubble silence & cancellation guards
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_level5_silent_judge_decision_emits_zero_bubbles(tmp_path: Path) -> None:
-    settings, db, _, _, _, timeline, _ = await _setup_env(tmp_path)
+    """Verify zero-bubble paths under pure decision models:
+    1) Pre-cancelled turn returns empty targets (level='cancelled'), 0 decision calls, 0 speaker invocations;
+    2) Level 4 selected speaker returning `[SILENT]` has its bubble swallowed cleanly (0 persisted messages, 0 followups).
+    """
+    settings, db, _, _, canary_llm, timeline, _ = await _setup_env(tmp_path)
     try:
-        async def silent_judge(**kwargs: Any) -> LLMResult:
-            return LLMResult(
-                content='{"targets": [], "followup": false, "reason": "用户在自言自语"}',
-                thought_content="",
-                raw_reasoning="",
-                trace_id="tr_l5",
+        async def pick_a_no_followup(**kwargs: Any) -> DecisionResult:
+            return DecisionResult(
+                answers={
+                    "primary_speaker": DecisionAnswer(type="choice", choice="c0", probabilities={"c0": 0.72, "c1": 0.28}),
+                    "speak_0": DecisionAnswer(type="noul", noul=0.45),
+                    "speak_1": DecisionAnswer(type="noul", noul=0.20),
+                    "allow_followup": DecisionAnswer(type="noul", noul=0.10),
+                },
+                model_id="jev-latest",
+                provider_id="prov_judge_a",
+                protocol="decision_systemone",
+                trace_id="tr_silent_turn",
             )
 
-        stub = RecordingStubJudgeClient({"air_judge_a": silent_judge, "air_judge_b": silent_judge})
-        coord = AirCoordinator(db=db, settings=settings, llm_client=stub, timeline_service=timeline)
+        stub = RecordingStubDecisionClient({"air_judge_a": pick_a_no_followup, "air_judge_b": pick_a_no_followup})
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=stub,
+        )
 
-        called = False
+        # 1. Pre-cancelled turn -> empty targets, generate_for_char NEVER invoked
+        called_when_cancelled = False
 
-        async def gen(char_id: str, is_followup: bool = False) -> str:
-            nonlocal called
-            called = True
+        async def gen_never(char_id: str, is_followup: bool = False) -> str:
+            nonlocal called_when_cancelled
+            called_when_cancelled = True
             return "不该触发"
 
-        res = await coord.run_multi_character_turn(
+        pre_cancel = asyncio.Event()
+        pre_cancel.set()
+        res_cancel = await coord.run_multi_character_turn(
             room_key="room:home_living",
             user_message="（只是顺手放下钥匙）",
             present_characters=["char_a", "char_b"],
-            generate_for_char=gen,
+            generate_for_char=gen_never,
+            cancel_event=pre_cancel,
         )
-        assert res.decision.targets == []
-        assert res.decision.level == "level5_silent"
-        assert res.decision.fallback_used is False
-        assert called is False
-        assert res.outcomes == []
-        assert res.visible_replies == []
+        assert res_cancel.decision.targets == []
+        assert res_cancel.decision.level == "cancelled"
+        assert res_cancel.decision.fallback_used is False
+        assert called_when_cancelled is False
+        assert res_cancel.outcomes == []
+        assert res_cancel.visible_replies == []
+        assert len(stub.calls) == 0
+
+        # 2. Level 4 decision picks char_a, char_a chooses `[SILENT]` -> zero visible bubbles, zero persisted rows
+        gen_calls: list[tuple[str, bool]] = []
+
+        async def gen_silent(char_id: str, is_followup: bool = False) -> str:
+            gen_calls.append((char_id, is_followup))
+            return "  [SILENT] \n"
+
+        res_silent = await coord.run_multi_character_turn(
+            room_key="room:home_living",
+            user_message="（只是顺手放下钥匙）",
+            present_characters=["char_a", "char_b"],
+            generate_for_char=gen_silent,
+            persist_if_missing=True,
+            followup_mode="rule",
+        )
+        assert res_silent.decision.level == "level4_judge"
+        assert res_silent.decision.targets == ["char_a"]
+        assert gen_calls == [("char_a", False)]
+        assert len(res_silent.outcomes) == 1
+        assert res_silent.outcomes[0].silent is True
+        assert res_silent.visible_replies == []
+        assert res_silent.spoken_character_ids == []
+        assert res_silent.bot_chain_count == 0
+        assert await timeline.list_messages(room_key="room:home_living") == []
+        assert len(canary_llm.complete_calls) == 0
     finally:
         await db.close()
 
@@ -976,9 +1382,15 @@ async def test_level5_silent_judge_decision_emits_zero_bubbles(tmp_path: Path) -
 
 @pytest.mark.asyncio
 async def test_m3_03_followup_chain_cap_1_and_human_reset(tmp_path: Path) -> None:
-    settings, db, _, _, _, timeline, _ = await _setup_env(tmp_path)
+    settings, db, _, _, canary_llm, timeline, _ = await _setup_env(tmp_path)
     try:
-        coord = AirCoordinator(db=db, settings=settings, llm_client=RecordingStubJudgeClient(), timeline_service=timeline)
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=RecordingStubDecisionClient(),
+        )
         room_key = "room:home_living"
         present = ["char_a", "char_b"]
 
@@ -1038,9 +1450,15 @@ async def test_m3_03_followup_chain_cap_1_and_human_reset(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_m3_03_silent_reply_swallows_bubble_and_stops_chain(tmp_path: Path) -> None:
-    settings, db, _, _, _, timeline, _ = await _setup_env(tmp_path)
+    settings, db, _, _, canary_llm, timeline, _ = await _setup_env(tmp_path)
     try:
-        coord = AirCoordinator(db=db, settings=settings, llm_client=RecordingStubJudgeClient(), timeline_service=timeline)
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=RecordingStubDecisionClient(),
+        )
         room_key = "room:home_living"
         present = ["char_a", "char_b"]
 
@@ -1108,7 +1526,13 @@ async def test_m3_03_max_bot_chain_99_hard_clamped_to_4_and_2char_no_ping_pong(t
                     (cid, now_iso, now_iso),
                 )
 
-        coord = AirCoordinator(db=db, settings=settings, llm_client=RecordingStubJudgeClient(), timeline_service=timeline)
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=_ForbidChatLLMStub(),
+            timeline_service=timeline,
+            decision_client=RecordingStubDecisionClient(),
+        )
         room_key = "room:home_living"
         present_6 = ["char_a", "char_b", "char_c", "char_d", "char_e", "char_f"]
         next_mention_map = {
@@ -1285,20 +1709,32 @@ async def test_m3_03_max_bot_chain_99_hard_clamped_to_4_and_2char_no_ping_pong(t
 
 @pytest.mark.asyncio
 async def test_m3_03_initial_followup_flag_and_self_mention_safety(tmp_path: Path) -> None:
-    settings, db, _, _, _, timeline, _ = await _setup_env(tmp_path)
+    settings, db, _, _, canary_llm, timeline, _ = await _setup_env(tmp_path)
     try:
-        # 1. Judge returns single target with followup=True -> B chimes in once even if A doesn't name B,
-        #    and does NOT bounce back to A on hop 1 when neither mentions the other.
-        async def judge_with_followup(**kwargs: Any) -> LLMResult:
-            return LLMResult(
-                content='{"targets":["char_a"],"followup":true,"reason":"A先说B补一句"}',
-                thought_content="",
-                raw_reasoning="",
+        # 1. Decision model returns single target with allow_followup >= 0.55 (followup=True)
+        #    -> B chimes in once even if A doesn't name B, and does NOT bounce back to A on hop 1.
+        async def judge_with_followup(**kwargs: Any) -> DecisionResult:
+            return DecisionResult(
+                answers={
+                    "primary_speaker": DecisionAnswer(type="choice", choice="c0", probabilities={"c0": 0.85, "c1": 0.15}),
+                    "speak_0": DecisionAnswer(type="noul", noul=0.88),
+                    "speak_1": DecisionAnswer(type="noul", noul=0.25),
+                    "allow_followup": DecisionAnswer(type="noul", noul=0.82),
+                },
+                model_id="jev-latest",
+                provider_id="prov_judge_a",
+                protocol="decision_systemone",
                 trace_id="tr_fu",
             )
 
-        stub = RecordingStubJudgeClient({"air_judge_a": judge_with_followup, "air_judge_b": judge_with_followup})
-        coord = AirCoordinator(db=db, settings=settings, llm_client=stub, timeline_service=timeline)
+        stub = RecordingStubDecisionClient({"air_judge_a": judge_with_followup, "air_judge_b": judge_with_followup})
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=stub,
+        )
 
         calls: list[tuple[str, bool]] = []
 
@@ -1317,6 +1753,7 @@ async def test_m3_03_initial_followup_flag_and_self_mention_safety(tmp_path: Pat
         )
         assert calls == [("char_a", False), ("char_b", True)]
         assert res.bot_chain_count == 1
+        assert len(canary_llm.complete_calls) == 0
 
         # 2. Self-mention substring protection: "小晚晴" saying her own name must NOT trigger "小晚"!
         overlap_profiles = [

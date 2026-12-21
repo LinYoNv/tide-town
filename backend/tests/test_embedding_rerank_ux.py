@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -20,7 +21,9 @@ from app.db.crypto import SecretManager
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import SCHEMA_VERSION, run_migrations
 from app.llm.client import LLMClient
+from app.llm.decision_client import DecisionClient
 from app.llm.wire_inspector import WireInspector
+from app.main import create_app
 from app.memory.retriever import EmbeddingClient, MemoryRetriever
 from app.runtime import AppContainer
 
@@ -29,6 +32,7 @@ async def _setup_stack(
     tmp_path: Path,
     *,
     attach_memory_retriever: bool = True,
+    attach_decision_client: bool = True,
     http_client: httpx.AsyncClient | None = None,
 ) -> tuple[FastAPI, AppContainer, Database, SecretManager]:
     cfg = Settings(data_dir=tmp_path / "data")
@@ -39,6 +43,17 @@ async def _setup_stack(
     secrets = SecretManager(cfg.secret_path)
     wire = WireInspector(db=db, settings=cfg)
     llm_client = LLMClient(db=db, secrets=secrets, wire_inspector=wire, settings=cfg, http_client=http_client)
+    decision_client = (
+        DecisionClient(
+            db=db,
+            settings=cfg,
+            secrets=secrets,
+            wire_inspector=wire,
+            http_client=http_client,
+        )
+        if attach_decision_client
+        else None
+    )
     retriever = (
         MemoryRetriever(db=db, settings=cfg, llm_client=llm_client)
         if attach_memory_retriever
@@ -50,6 +65,7 @@ async def _setup_stack(
         secrets=secrets,
         wire_inspector=wire,
         llm_client=llm_client,
+        decision_client=decision_client,
         memory_retriever=retriever,
     )
 
@@ -1027,21 +1043,23 @@ async def test_schema_v10_to_v11_providers_rebuild_is_lossless_and_idempotent(tm
 
 
 # ---------------------------------------------------------------------------
-# 6. Five-protocol provider CRUD & protocol/purpose route validation
+# 6. Seven-protocol provider CRUD & protocol/purpose route validation
 # ---------------------------------------------------------------------------
 
-_FIVE_PROVIDERS: tuple[tuple[str, str, str], ...] = (
+_SEVEN_PROVIDERS: tuple[tuple[str, str, str], ...] = (
     ("p_chat", "openai_chat", "https://chat.example.test/v1"),
     ("p_resp", "openai_responses", "https://resp.example.test/v1"),
     ("p_gem", "gemini_native", "https://gem.example.test/v1beta"),
     ("p_emb", "openai_embeddings", "https://emb.example.test/v1"),
     ("p_rr", "openai_rerank", "https://rr.example.test/v1"),
+    ("p_sys1", "decision_systemone", "https://sys1.example.test/v1"),
+    ("p_dgem", "decision_gemini", "https://dgem.example.test/v1beta"),
 )
 
 
-async def _create_five_providers(api: httpx.AsyncClient) -> None:
-    """Create one provider per protocol through the real API, each with an enabled + a disabled key group."""
-    for pid, protocol, base_url in _FIVE_PROVIDERS:
+async def _create_all_protocol_providers(api: httpx.AsyncClient) -> None:
+    """Create one provider per protocol through the real API, each with enabled + disabled key groups."""
+    for pid, protocol, base_url in _SEVEN_PROVIDERS:
         resp = await api.post(
             "/api/providers",
             json={
@@ -1074,20 +1092,20 @@ async def test_five_protocol_provider_crud_and_route_protocol_validation(tmp_pat
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
-            await _create_five_providers(api)
+            await _create_all_protocol_providers(api)
             listed = {p["id"]: p["protocol"] for p in (await api.get("/api/providers")).json()["providers"]}
-            assert listed == {pid: protocol for pid, protocol, _ in _FIVE_PROVIDERS}
+            assert listed == {pid: protocol for pid, protocol, _ in _SEVEN_PROVIDERS}
 
             # Update keeps the new protocols; unbound providers may switch into/out of them freely.
             r_upd = await api.put("/api/providers/p_emb", json={"name": "SiliconFlow Embeddings"})
             assert r_upd.status_code == 200 and r_upd.json()["protocol"] == "openai_embeddings"
-            for new_protocol in ("openai_rerank", "openai_embeddings"):
+            for new_protocol in ("openai_rerank", "decision_systemone", "decision_gemini", "openai_embeddings"):
                 r_sw = await api.put("/api/providers/p_emb", json={"protocol": new_protocol})
                 assert r_sw.status_code == 200 and r_sw.json()["protocol"] == new_protocol
             r_bad = await api.put("/api/providers/p_emb", json={"protocol": "anthropic_messages"})
             assert r_bad.status_code == 422
 
-            async def put_route(purpose: str, pid: str, **extra: Any) -> httpx.Response:
+            async def put_route(purpose: str, pid: str | None, **extra: Any) -> httpx.Response:
                 return await api.put(
                     "/api/model-routes", json={"purpose": purpose, "provider_id": pid, "model_id": "m-1", **extra}
                 )
@@ -1103,10 +1121,30 @@ async def test_five_protocol_provider_crud_and_route_protocol_validation(tmp_pat
                 assert err["detail"]["protocol"] == (protocol or listed[pid])
 
             matrix = {
-                "chat_main": {"accept": ("p_chat", "p_resp", "p_gem"), "reject": ("p_emb", "p_rr")},
-                "utility_default": {"accept": ("p_chat", "p_resp", "p_gem"), "reject": ("p_emb", "p_rr")},
-                "embedding": {"accept": ("p_emb", "p_gem", "p_chat", "p_resp"), "reject": ("p_rr",)},
-                "rerank": {"accept": ("p_rr", "p_chat", "p_resp"), "reject": ("p_emb", "p_gem")},
+                "chat_main": {
+                    "accept": ("p_chat", "p_resp", "p_gem"),
+                    "reject": ("p_emb", "p_rr", "p_sys1", "p_dgem"),
+                },
+                "utility_default": {
+                    "accept": ("p_chat", "p_resp", "p_gem"),
+                    "reject": ("p_emb", "p_rr", "p_sys1", "p_dgem"),
+                },
+                "embedding": {
+                    "accept": ("p_emb", "p_gem", "p_chat", "p_resp"),
+                    "reject": ("p_rr", "p_sys1", "p_dgem"),
+                },
+                "rerank": {
+                    "accept": ("p_rr", "p_chat", "p_resp"),
+                    "reject": ("p_emb", "p_gem", "p_sys1", "p_dgem"),
+                },
+                "air_judge_a": {
+                    "accept": ("p_sys1", "p_dgem"),
+                    "reject": ("p_chat", "p_resp", "p_gem", "p_emb", "p_rr"),
+                },
+                "air_judge_b": {
+                    "accept": ("p_sys1", "p_dgem"),
+                    "reject": ("p_chat", "p_resp", "p_gem", "p_emb", "p_rr"),
+                },
             }
             for purpose, spec in matrix.items():
                 for pid in spec["accept"]:
@@ -1118,14 +1156,26 @@ async def test_five_protocol_provider_crud_and_route_protocol_validation(tmp_pat
                     assert_mismatch(await put_route(purpose, pid), purpose, "provider_id", pid)
                     assert await _route_row(db, purpose) == saved, (purpose, pid)
 
-            # Fallback routes are chat-only.
+            # Fallback routes match their purpose's allowed protocol family:
+            # chat routes -> chat-only fallback; air_judge_a/b -> decision-only fallback.
             await put_route("chat_main", "p_chat", fallback_provider_id="p_resp", fallback_model_id="fb-1")
             saved_main = await _route_row(db, "chat_main")
             assert saved_main == ("p_chat", "m-1", "p_resp", "fb-1")
-            for pid in ("p_emb", "p_rr"):
+            for pid in ("p_emb", "p_rr", "p_sys1", "p_dgem"):
                 resp = await put_route("chat_main", "p_chat", fallback_provider_id=pid, fallback_model_id="fb-x")
                 assert_mismatch(resp, "chat_main", "fallback_provider_id", pid)
                 assert await _route_row(db, "chat_main") == saved_main
+
+            r_air_fb = await put_route(
+                "air_judge_a", "p_sys1", fallback_provider_id="p_dgem", fallback_model_id="gemini-decision-2"
+            )
+            assert r_air_fb.status_code == 200, r_air_fb.text
+            saved_air_a = await _route_row(db, "air_judge_a")
+            assert saved_air_a == ("p_sys1", "m-1", "p_dgem", "gemini-decision-2")
+            for pid in ("p_chat", "p_resp", "p_gem", "p_emb", "p_rr"):
+                resp = await put_route("air_judge_a", "p_sys1", fallback_provider_id=pid, fallback_model_id="fb-x")
+                assert_mismatch(resp, "air_judge_a", "fallback_provider_id", pid)
+                assert await _route_row(db, "air_judge_a") == saved_air_a
 
             # A batch with one mismatched item is rejected atomically.
             saved_emb = await _route_row(db, "embedding")
@@ -1146,21 +1196,51 @@ async def test_five_protocol_provider_crud_and_route_protocol_validation(tmp_pat
             assert_mismatch(r_main, "chat_main", "provider_id", "p_chat", "openai_rerank")
             r_fb = await api.put("/api/providers/p_resp", json={"protocol": "openai_embeddings"})
             assert_mismatch(r_fb, "chat_main", "fallback_provider_id", "p_resp", "openai_embeddings")
+            r_dec_bad = await api.put("/api/providers/p_sys1", json={"protocol": "openai_chat"})
+            assert_mismatch(r_dec_bad, "air_judge_a", "provider_id", "p_sys1", "openai_chat")
+            r_dec_fb_bad = await api.put("/api/providers/p_dgem", json={"protocol": "gemini_native"})
+            assert_mismatch(r_dec_fb_bad, "air_judge_a", "fallback_provider_id", "p_dgem", "gemini_native")
             stored = {
                 r["id"]: r["protocol"] for r in await db.fetchall("SELECT id, protocol FROM providers")
             }
             assert stored["p_chat"] == "openai_chat" and stored["p_resp"] == "openai_responses"
+            assert stored["p_sys1"] == "decision_systemone" and stored["p_dgem"] == "decision_gemini"
 
-            # ...while a switch every bound route still accepts goes through.
+            # ...while a switch every bound route still accepts goes through (including decision <-> decision).
+            r_dec_ok = await api.put("/api/providers/p_sys1", json={"protocol": "decision_gemini"})
+            assert r_dec_ok.status_code == 200 and r_dec_ok.json()["protocol"] == "decision_gemini"
+            assert (await api.put("/api/providers/p_sys1", json={"protocol": "decision_systemone"})).status_code == 200
             assert (await put_route("rerank", "p_rr")).status_code == 200
             r_ok = await api.put("/api/providers/p_rr", json={"protocol": "openai_chat"})
             assert r_ok.status_code == 200 and r_ok.json()["protocol"] == "openai_chat"
+
+            # Legacy DB compatibility: an old DB row binding air_judge_b to a chat provider must not block
+            # saving unrelated routes when air_judge_b is omitted, and explicit clearing (provider_id=None) works.
+            await _set_route(db, purpose="air_judge_b", provider_id="p_chat", model_id="legacy-chat-judge")
+            r_unrelated = await api.put(
+                "/api/model-routes",
+                json={"routes": [{"purpose": "chat_main", "provider_id": "p_chat", "model_id": "gpt-4o"}]},
+            )
+            assert r_unrelated.status_code == 200
+            assert (await _route_row(db, "air_judge_b"))[:2] == ("p_chat", "legacy-chat-judge")
+            r_clear_legacy = await api.put(
+                "/api/model-routes",
+                json={
+                    "purpose": "air_judge_b",
+                    "provider_id": None,
+                    "model_id": None,
+                    "fallback_provider_id": None,
+                    "fallback_model_id": None,
+                },
+            )
+            assert r_clear_legacy.status_code == 200
+            assert await _route_row(db, "air_judge_b") == (None, None, None, None)
     finally:
         await db.close()
 
 
 # ---------------------------------------------------------------------------
-# 7. POST /api/providers/{id}/test-model across all 5 protocols
+# 7. POST /api/providers/{id}/test-model across all 7 protocols
 # ---------------------------------------------------------------------------
 
 _TEST_MODEL_RESULT_KEYS = frozenset(
@@ -1182,6 +1262,23 @@ _TEST_MODEL_RESULT_KEYS = frozenset(
     }
 )
 
+_DECISION_OK_BODY: dict[str, Any] = {
+    "answers": {
+        "check_choice": {
+            "type": "choice",
+            "choice": "yes",
+            "probabilities": {"yes": 0.94, "no": 0.06},
+            "confidence": 0.94,
+        },
+        "check_noul": {
+            "type": "noul",
+            "noul": 0.88,
+            "confidence": 0.88,
+        },
+    },
+    "usage": {"input_tokens": 24, "output_tokens": 0},
+}
+
 # Canonical upstream success bodies keyed by URL path suffix.
 _UPSTREAM_OK_REPLIES: tuple[tuple[str, dict[str, Any]], ...] = (
     ("/chat/completions", {"choices": [{"message": {"role": "assistant", "content": "OK"}}]}),
@@ -1190,6 +1287,8 @@ _UPSTREAM_OK_REPLIES: tuple[tuple[str, dict[str, Any]], ...] = (
     (":batchEmbedContents", {"embeddings": [{"values": [0.5, 0.5]}]}),
     ("/embeddings", {"data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}]}),
     ("/rerank", {"results": [{"index": 0, "relevance_score": 0.91234}, {"index": 1, "relevance_score": 0.1}]}),
+    ("/systemone", _DECISION_OK_BODY),
+    ("/v1beta/decisions", _DECISION_OK_BODY),
 )
 
 
@@ -1223,7 +1322,7 @@ async def _setup_test_model_stack(
     upstream = httpx.AsyncClient(transport=httpx.MockTransport(stub))
     app, _, db, _ = await _setup_stack(tmp_path, http_client=upstream)
     api = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
-    await _create_five_providers(api)
+    await _create_all_protocol_providers(api)
     return api, upstream, db, stub
 
 
@@ -1244,6 +1343,10 @@ async def test_api_test_model_dispatches_every_protocol_to_its_real_endpoint(tmp
             ("p_gem", "gemini-2.5-flash", "auto", "chat", ":generateContent", "x-goog-api-key", {"reply_preview": "OK"}),
             ("p_emb", "BAAI/bge-m3", "auto", "embedding", "/embeddings", "authorization", {"dimensions": 3}),
             ("p_rr", "bge-reranker-v2-m3", "auto", "rerank", "/rerank", "authorization", {"top_score": 0.9123, "scored_count": 2}),
+            ("p_sys1", "jev-latest", "auto", "decision", "/systemone", "authorization", {"reply_preview": "choice=yes (p=0.94), noul=0.88"}),
+            ("p_sys1", "jev-latest", "decision", "decision", "/systemone", "authorization", {"reply_preview": "choice=yes (p=0.94), noul=0.88"}),
+            ("p_dgem", "gemini-decision-2", "auto", "decision", "/v1beta/decisions", "x-goog-api-key", {"reply_preview": "choice=yes (p=0.94), noul=0.88"}),
+            ("p_dgem", "gemini-decision-2", "decision", "decision", "/v1beta/decisions", "x-goog-api-key", {"reply_preview": "choice=yes (p=0.94), noul=0.88"}),
             # Explicit cross-mode dispatch on multi-capability protocols.
             ("p_chat", "text-embedding-3-small", "embedding", "embedding", "/embeddings", "authorization", {"dimensions": 3}),
             ("p_resp", "jina-reranker-v2", "rerank", "rerank", "/rerank", "authorization", {"top_score": 0.9123, "scored_count": 2}),
@@ -1321,7 +1424,7 @@ async def test_api_test_model_chat_retries_once_without_sampling_params(tmp_path
 async def test_api_test_model_http_200_error_body_is_failure_for_every_protocol(tmp_path: Path) -> None:
     api, upstream, db, stub = await _setup_test_model_stack(tmp_path)
     try:
-        for pid, _protocol, _ in _FIVE_PROVIDERS:
+        for pid, _protocol, _ in _SEVEN_PROVIDERS:
             stub.requests.clear()
             stub.queue = [httpx.Response(200, json={"error": {"message": "quota exceeded for today"}})]
             resp = await api.post(f"/api/providers/{pid}/test-model", json={"model_id": "any-model"})
@@ -1348,12 +1451,28 @@ async def test_api_test_model_rejections_and_secret_redaction(tmp_path: Path) ->
             if code is not None:
                 assert resp.json()["error"]["code"] == code
 
-        for pid, test_mode in (("p_emb", "chat"), ("p_emb", "rerank"), ("p_rr", "embedding"), ("p_gem", "rerank")):
+        for pid, test_mode in (
+            ("p_emb", "chat"),
+            ("p_emb", "rerank"),
+            ("p_emb", "decision"),
+            ("p_rr", "embedding"),
+            ("p_rr", "decision"),
+            ("p_gem", "rerank"),
+            ("p_gem", "decision"),
+            ("p_chat", "decision"),
+            ("p_resp", "decision"),
+            ("p_sys1", "chat"),
+            ("p_sys1", "embedding"),
+            ("p_sys1", "rerank"),
+            ("p_dgem", "chat"),
+            ("p_dgem", "embedding"),
+            ("p_dgem", "rerank"),
+        ):
             await expect_error(pid, {"model_id": "m", "test_mode": test_mode}, 400, "ERR_PROTOCOL_PURPOSE_MISMATCH")
         await expect_error("p_chat", {"model_id": "m", "test_mode": "image"}, 422, None)
         await expect_error("p_chat", {"model_id": "m", "key_id": "no_such_key"}, 404, "ERR_PROVIDER_KEY_NOT_FOUND")
         await expect_error("p_chat", {"model_id": "m", "key_id": "p_resp_k_main"}, 404, "ERR_PROVIDER_KEY_NOT_FOUND")
-        for pid in ("p_chat", "p_emb", "p_rr"):
+        for pid in ("p_chat", "p_emb", "p_rr", "p_sys1", "p_dgem"):
             await expect_error(pid, {"model_id": "m", "key_id": f"{pid}_k_off"}, 400, "ERR_PROVIDER_KEY_DISABLED")
         await expect_error("p_chat", {"model_id": "   "}, 400, "ERR_INVALID_PAYLOAD")
         await expect_error("p_missing", {"model_id": "m"}, 404, "ERR_PROVIDER_NOT_FOUND")
@@ -1361,10 +1480,13 @@ async def test_api_test_model_rejections_and_secret_redaction(tmp_path: Path) ->
 
         # Query-string secrets reach the upstream but never the response.
         query_secret = "q-secret-31337"
-        for pid in ("p_emb", "p_rr"):
-            r_put = await api.put(
-                f"/api/providers/{pid}", json={"base_url": f"https://{pid}.example.test/v1?api_key={query_secret}"}
+        for pid in ("p_emb", "p_rr", "p_sys1", "p_dgem"):
+            base = (
+                f"https://{pid}.example.test/v1beta?api_key={query_secret}"
+                if pid == "p_dgem"
+                else f"https://{pid}.example.test/v1?api_key={query_secret}"
             )
+            r_put = await api.put(f"/api/providers/{pid}", json={"base_url": base})
             assert r_put.status_code == 200
             stub.requests.clear()
             resp = await api.post(f"/api/providers/{pid}/test-model", json={"model_id": "m"})
@@ -1385,4 +1507,390 @@ async def test_api_test_model_rejections_and_secret_redaction(tmp_path: Path) ->
     finally:
         await api.aclose()
         await upstream.aclose()
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Decision route test API, apply-utility-default isolation & lifespan wiring
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_api_apply_utility_default_never_pollutes_decision_or_vector_routes(tmp_path: Path) -> None:
+    app, _, db, _ = await _setup_stack(tmp_path)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+            await _create_all_protocol_providers(api)
+
+            # Configure utility_default (chat), air_judge_a (decision), air_judge_b (unset), embedding & rerank.
+            r_setup = await api.put(
+                "/api/model-routes",
+                json={
+                    "routes": [
+                        {
+                            "purpose": "utility_default",
+                            "provider_id": "p_chat",
+                            "provider_key_id": "p_chat_k_main",
+                            "model_id": "gpt-4o-mini",
+                            "params": {"temperature": 0.2},
+                        },
+                        {
+                            "purpose": "air_judge_a",
+                            "provider_id": "p_sys1",
+                            "provider_key_id": "p_sys1_k_main",
+                            "model_id": "jev-latest",
+                        },
+                        {
+                            "purpose": "embedding",
+                            "provider_id": "p_emb",
+                            "model_id": "BAAI/bge-m3",
+                        },
+                        {
+                            "purpose": "rerank",
+                            "provider_id": "p_rr",
+                            "model_id": "bge-reranker-v2-m3",
+                        },
+                    ]
+                },
+            )
+            assert r_setup.status_code == 200, r_setup.text
+
+            r_apply = await api.post("/api/model-routes/apply-utility-default")
+            assert r_apply.status_code == 200, r_apply.text
+            data = r_apply.json()
+
+            expected_applied = {
+                "schedule_planner",
+                "schedule_revisor",
+                "memory_summarizer",
+                "persona_judge",
+                "backstage",
+                "chat_image_prompt",
+            }
+            assert set(data["applied_purposes"]) == expected_applied
+            assert data["applied_count"] == len(expected_applied)
+            assert "air_judge_a" not in data["applied_purposes"]
+            assert "air_judge_b" not in data["applied_purposes"]
+
+            by_purpose = {r["purpose"]: r for r in data["routes"]}
+            for purpose in expected_applied:
+                assert by_purpose[purpose]["provider_id"] == "p_chat", purpose
+                assert by_purpose[purpose]["provider_key_id"] == "p_chat_k_main", purpose
+                assert by_purpose[purpose]["model_id"] == "gpt-4o-mini", purpose
+
+            # air_judge_a, air_judge_b, embedding, rerank remain completely untouched!
+            assert by_purpose["air_judge_a"]["provider_id"] == "p_sys1"
+            assert by_purpose["air_judge_a"]["model_id"] == "jev-latest"
+            assert by_purpose["air_judge_b"]["provider_id"] is None
+            assert by_purpose["air_judge_b"]["model_id"] is None
+            assert by_purpose["embedding"]["provider_id"] == "p_emb"
+            assert by_purpose["rerank"]["provider_id"] == "p_rr"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_api_decision_route_test_saved_draft_errors_and_transient_client(tmp_path: Path) -> None:
+    app, _, db, secrets = await _setup_stack(tmp_path, attach_decision_client=False)
+    try:
+        secret_q = "dec-query-secret-909"
+        sys1_key = "sk-sys1-route-111"
+        dgem_key = "dgem-route-key-222"
+        await _insert_provider(
+            db,
+            secrets,
+            provider_id="prov_sys1_route",
+            protocol="decision_systemone",
+            base_url=f"https://sys1-route.example.test/v1?api_key={secret_q}",
+            api_key=sys1_key,
+        )
+        await _insert_provider(
+            db,
+            secrets,
+            provider_id="prov_dgem_route",
+            protocol="decision_gemini",
+            base_url=f"https://dgem-route.example.test/v1beta?key={secret_q}",
+            api_key=dgem_key,
+        )
+        await _set_route(
+            db,
+            purpose="air_judge_a",
+            provider_id="prov_sys1_route",
+            model_id="jev-latest",
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+            # 1) Saved air_judge_a (decision_systemone) succeeds via transient DecisionClient (when container.decision_client is None)
+            with respx.mock(assert_all_called=True) as mock_http:
+                mock_http.post(
+                    f"https://sys1-route.example.test/v1/systemone?api_key={secret_q}"
+                ).mock(return_value=httpx.Response(200, json=_DECISION_OK_BODY))
+                r_a = await api.post("/api/model-routes/air_judge_a/test")
+
+            assert r_a.status_code == 200, r_a.text
+            body_a = r_a.json()
+            assert body_a["ok"] is True
+            assert body_a["purpose"] == "air_judge_a"
+            assert body_a["mode"] == "decision"
+            assert body_a["protocol"] == "decision_systemone"
+            assert body_a["provider_id"] == "prov_sys1_route"
+            assert body_a["model_id"] == "jev-latest"
+            assert body_a["status_code"] == 200
+            assert body_a["reply_preview"] == "choice=yes (p=0.94), noul=0.88"
+            assert body_a["endpoint_url"] == "https://sys1-route.example.test/v1/systemone?api_key=[REDACTED]"
+            assert secret_q not in r_a.text and sys1_key not in r_a.text
+
+            # 2) Draft override on air_judge_b (decision_gemini) succeeds without mutating DB
+            with respx.mock(assert_all_called=True) as mock_http:
+                mock_http.post(
+                    f"https://dgem-route.example.test/v1beta/decisions?key={secret_q}"
+                ).mock(return_value=httpx.Response(200, json=_DECISION_OK_BODY))
+                r_b = await api.post(
+                    "/api/model-routes/air_judge_b/test",
+                    json={"provider_id": "prov_dgem_route", "model_id": "gemini-decision-2"},
+                )
+
+            assert r_b.status_code == 200, r_b.text
+            body_b = r_b.json()
+            assert body_b["ok"] is True
+            assert body_b["purpose"] == "air_judge_b"
+            assert body_b["protocol"] == "decision_gemini"
+            assert body_b["endpoint_url"] == "https://dgem-route.example.test/v1beta/decisions?key=[REDACTED]"
+            assert secret_q not in r_b.text and dgem_key not in r_b.text
+            assert (await _route_row(db, "air_judge_b"))[:2] == (None, None)
+
+            # 3) Unconfigured air_judge_b & upstream 503 return ok=False (never 500)
+            r_uncfg = await api.post("/api/model-routes/air_judge_b/test")
+            assert r_uncfg.status_code == 200
+            assert r_uncfg.json()["ok"] is False
+            assert r_uncfg.json()["purpose"] == "air_judge_b"
+
+            with respx.mock(assert_all_called=True) as mock_http:
+                mock_http.post(
+                    f"https://sys1-route.example.test/v1/systemone?api_key={secret_q}"
+                ).mock(return_value=httpx.Response(503, json={"error": {"message": "decision service busy"}}))
+                r_503 = await api.post("/api/model-routes/air_judge_a/test")
+            assert r_503.status_code == 200
+            d_503 = r_503.json()
+            assert d_503["ok"] is False
+            assert d_503["status_code"] == 503
+            assert "decision service busy" in d_503["error"]
+
+            assert await _trace_count(db) == 0
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_create_app_lifespan_wires_and_closes_decision_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RP_TOWN_DISABLE_SCHEDULER", "1")
+    cfg = Settings(
+        data_dir=tmp_path / "lifespan_data",
+        admin_password="DecisionLifespanPass!2026",
+        frontend_dist_dir=tmp_path / "missing_dist",
+    )
+    app = create_app(settings=cfg)
+    aclose_called = False
+
+    async with app.router.lifespan_context(app):
+        container = app.state.container
+        dc = container.decision_client
+        assert isinstance(dc, DecisionClient)
+        assert app.state.decision_client is dc
+        assert container.air_coordinator is not None
+        assert container.air_coordinator.decision_client is dc
+        assert dc.wire_inspector is container.wire_inspector
+
+        orig_aclose = dc.aclose
+
+        async def _spy_aclose() -> None:
+            nonlocal aclose_called
+            aclose_called = True
+            await orig_aclose()
+
+        dc.aclose = _spy_aclose  # type: ignore[method-assign]
+
+    assert aclose_called is True
+
+
+# ---------------------------------------------------------------------------
+# 9. P2-04: Atomic provider protocol switch / route save / apply-utility-default
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_p2_04_provider_protocol_switch_and_route_save_are_atomic_under_concurrency(
+    tmp_path: Path,
+) -> None:
+    """Provider protocol updates, route saves, and apply-utility-default run atomically inside write_transaction()."""
+    app, _, db, _ = await _setup_stack(tmp_path)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+            await _create_all_protocol_providers(api)
+
+            # 1) Direct post-switch rejection: once p_sys1 is switched to openai_chat, binding air_judge_a MUST fail (400).
+            r_to_chat = await api.put("/api/providers/p_sys1", json={"protocol": "openai_chat"})
+            assert r_to_chat.status_code == 200 and r_to_chat.json()["protocol"] == "openai_chat"
+            r_bind_bad = await api.put(
+                "/api/model-routes",
+                json={"purpose": "air_judge_a", "provider_id": "p_sys1", "model_id": "jev-latest"},
+            )
+            assert r_bind_bad.status_code == 400
+            assert r_bind_bad.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+            assert (await _route_row(db, "air_judge_a"))[0] is None
+
+            # 2) Direct bound-provider guard: once air_judge_a is bound to p_sys1 (decision_systemone),
+            # switching p_sys1 to openai_chat MUST fail (400) and preserve both rows intact.
+            r_back_dec = await api.put("/api/providers/p_sys1", json={"protocol": "decision_systemone"})
+            assert r_back_dec.status_code == 200
+            r_bind_ok = await api.put(
+                "/api/model-routes",
+                json={"purpose": "air_judge_a", "provider_id": "p_sys1", "model_id": "jev-latest"},
+            )
+            assert r_bind_ok.status_code == 200
+            r_switch_bad = await api.put("/api/providers/p_sys1", json={"protocol": "openai_chat"})
+            assert r_switch_bad.status_code == 400
+            assert r_switch_bad.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+            p_sys1_row = await db.fetchone("SELECT protocol FROM providers WHERE id = 'p_sys1'")
+            assert p_sys1_row is not None and p_sys1_row["protocol"] == "decision_systemone"
+            assert (await _route_row(db, "air_judge_a"))[:2] == ("p_sys1", "jev-latest")
+
+            # 3) Real concurrency race (Direction A: switch-to-chat vs bind-air_judge_b while _write_lock is contested).
+            # Before P2-04, both requests ran SELECT validation outside write_transaction() and BOTH committed (200+200),
+            # stranding an openai_chat provider on air_judge_b.
+            r_create_race1 = await api.post(
+                "/api/providers",
+                json={
+                    "id": "p_race_1",
+                    "name": "Race Provider 1",
+                    "protocol": "decision_systemone",
+                    "base_url": "https://race1.example.test/v1",
+                },
+            )
+            assert r_create_race1.status_code == 201
+
+            async with db._write_lock:
+                switch_task = asyncio.create_task(
+                    api.put("/api/providers/p_race_1", json={"protocol": "openai_chat"})
+                )
+                await asyncio.sleep(0.03)
+                bind_task = asyncio.create_task(
+                    api.put(
+                        "/api/model-routes",
+                        json={"purpose": "air_judge_b", "provider_id": "p_race_1", "model_id": "jev-race-1"},
+                    )
+                )
+                await asyncio.sleep(0.03)
+
+            r_switch_1, r_bind_1 = await asyncio.gather(switch_task, bind_task)
+            assert sorted((r_switch_1.status_code, r_bind_1.status_code)) == [200, 400], (
+                r_switch_1.status_code,
+                r_switch_1.text,
+                r_bind_1.status_code,
+                r_bind_1.text,
+            )
+            loser_1 = r_bind_1 if r_bind_1.status_code == 400 else r_switch_1
+            assert loser_1.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+
+            race1_prov = await db.fetchone("SELECT protocol FROM providers WHERE id = 'p_race_1'")
+            race1_route = await _route_row(db, "air_judge_b")
+            assert race1_prov is not None
+            if race1_prov["protocol"] == "openai_chat":
+                assert race1_route[0] != "p_race_1", "Stranded openai_chat provider on air_judge_b!"
+            else:
+                assert race1_prov["protocol"] == "decision_systemone"
+                assert race1_route[:2] == ("p_race_1", "jev-race-1")
+
+            # 4) Real concurrency race (Direction B: bind-air_judge_b first, switch-to-chat second).
+            r_clear_b = await api.put(
+                "/api/model-routes",
+                json={"purpose": "air_judge_b", "provider_id": None, "model_id": None},
+            )
+            assert r_clear_b.status_code == 200
+            r_create_race2 = await api.post(
+                "/api/providers",
+                json={
+                    "id": "p_race_2",
+                    "name": "Race Provider 2",
+                    "protocol": "decision_systemone",
+                    "base_url": "https://race2.example.test/v1",
+                },
+            )
+            assert r_create_race2.status_code == 201
+
+            async with db._write_lock:
+                bind_task_2 = asyncio.create_task(
+                    api.put(
+                        "/api/model-routes",
+                        json={"purpose": "air_judge_b", "provider_id": "p_race_2", "model_id": "jev-race-2"},
+                    )
+                )
+                await asyncio.sleep(0.03)
+                switch_task_2 = asyncio.create_task(
+                    api.put("/api/providers/p_race_2", json={"protocol": "openai_chat"})
+                )
+                await asyncio.sleep(0.03)
+
+            r_bind_2, r_switch_2 = await asyncio.gather(bind_task_2, switch_task_2)
+            assert sorted((r_bind_2.status_code, r_switch_2.status_code)) == [200, 400], (
+                r_bind_2.status_code,
+                r_bind_2.text,
+                r_switch_2.status_code,
+                r_switch_2.text,
+            )
+            loser_2 = r_switch_2 if r_switch_2.status_code == 400 else r_bind_2
+            assert loser_2.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+
+            race2_prov = await db.fetchone("SELECT protocol FROM providers WHERE id = 'p_race_2'")
+            race2_route = await _route_row(db, "air_judge_b")
+            assert race2_prov is not None
+            if race2_prov["protocol"] == "openai_chat":
+                assert race2_route[0] != "p_race_2", "Stranded openai_chat provider on air_judge_b!"
+            else:
+                assert race2_prov["protocol"] == "decision_systemone"
+                assert race2_route[:2] == ("p_race_2", "jev-race-2")
+
+            # 5) Concurrent apply_utility_default atomicity:
+            # Start POST /api/model-routes/apply-utility-default while _write_lock is held, then commit
+            # clearing utility_default before releasing _write_lock. Under pre-P2-04 code, apply-utility-default
+            # cached default_row before acquiring _write_lock and still returned 200, polluting all 6 text routes.
+            r_set_util = await api.put(
+                "/api/model-routes",
+                json={"purpose": "utility_default", "provider_id": "p_chat", "model_id": "gpt-4o-mini"},
+            )
+            assert r_set_util.status_code == 200
+
+            async with db._write_lock:
+                apply_util_task = asyncio.create_task(api.post("/api/model-routes/apply-utility-default"))
+                await asyncio.sleep(0.05)
+                await db.conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    await db.conn.execute(
+                        "UPDATE model_routes SET provider_id = NULL, provider_key_id = NULL, model_id = NULL "
+                        "WHERE purpose = 'utility_default'"
+                    )
+                    await db.conn.execute("COMMIT;")
+                except BaseException:
+                    await db.conn.execute("ROLLBACK;")
+                    raise
+
+            r_apply_util = await apply_util_task
+            assert r_apply_util.status_code == 400, r_apply_util.text
+            assert r_apply_util.json()["error"]["code"] == "ERR_UTILITY_DEFAULT_UNCONFIGURED"
+            for p_name in (
+                "schedule_planner",
+                "schedule_revisor",
+                "memory_summarizer",
+                "persona_judge",
+                "backstage",
+                "chat_image_prompt",
+            ):
+                assert (await _route_row(db, p_name))[0] is None, p_name
+    finally:
         await db.close()
