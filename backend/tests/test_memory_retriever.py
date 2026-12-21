@@ -16,6 +16,7 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import numpy as np
@@ -34,6 +35,10 @@ from app.memory.classifier import (
     default_durability,
     detect_imprint_level,
     detect_polarity,
+    extract_explicit_event_date,
+    extract_memory_date_tag,
+    extract_planned_target_date,
+    normalize_and_validate_event_time,
     resolve_relative_dates,
     tokenize_zh,
 )
@@ -47,6 +52,7 @@ from app.memory.retriever import (
     MemoryRecallResult,
     MemoryRetriever,
     VectorStore,
+    _extract_memory_date_tag,
     encode_vector,
     normalize_vector,
 )
@@ -808,6 +814,155 @@ async def test_memory_date_tags_preserved_for_soft_echo_self_exp_and_created_at_
         assert m_today_plan in r_loop.recalled_ids
         assert "（2026-12-21）约定今晚一起在客厅看新电影" in r_loop.memory_briefing_text
         assert "2026-12-16晚饭后回房间过夜" not in r_loop.memory_briefing_text
+    finally:
+        await db.close()
+
+
+def test_canonical_memory_date_helpers_timezone_and_validation() -> None:
+    """Verify single-source date helpers in classifier.py: timezone consistency, validation, and no created_at bleed."""
+    assert _extract_memory_date_tag is extract_memory_date_tag
+
+    sh_tz = ZoneInfo("Asia/Shanghai")
+    utc_tz = ZoneInfo("UTC")
+
+    # 1. Timezone consistency: '2026-12-20T18:00:00Z' -> '2026-12-21' for both local_tz=None and Asia/Shanghai
+    utc_row = {"event_time": "2026-12-20T18:00:00Z", "created_at": "2026-12-10T01:00:00Z", "content": "夜聊"}
+    assert extract_explicit_event_date(utc_row, local_tz=None) == "2026-12-21"
+    assert extract_explicit_event_date(utc_row, local_tz=sh_tz) == "2026-12-21"
+    assert extract_explicit_event_date(utc_row, local_tz=utc_tz) == "2026-12-20"
+    assert extract_planned_target_date(utc_row, local_tz=None) == "2026-12-21"
+    assert extract_planned_target_date(utc_row, local_tz=sh_tz) == "2026-12-21"
+    assert extract_memory_date_tag(utc_row, local_tz=None) == "2026-12-21"
+    assert extract_memory_date_tag(utc_row, local_tz=sh_tz) == "2026-12-21"
+
+    # 2. Invalid calendar dates rejected; extract_explicit_event_date NEVER falls back to created_at
+    for bad_ev in ("2026-02-30", "2026-99-99", "2026-02-29", "昨天", None, "   "):
+        row_bad = {"event_time": bad_ev, "created_at": "2026-12-16T10:50:00Z", "content": "下次有空一起去海边看日落"}
+        assert extract_explicit_event_date(row_bad) == ""
+        assert extract_planned_target_date(row_bad) == ""
+        # Display helper safely falls back to created_at local date
+        assert extract_memory_date_tag(row_bad) == "2026-12-16"
+
+    # 3. Legacy planned content date scanning picks max valid date and ignores invalid dates
+    legacy_single = {"event_time": None, "created_at": "2026-12-10T01:00:00Z", "content": "2026-12-16晚饭后回房间过夜"}
+    assert extract_explicit_event_date(legacy_single) == ""
+    assert extract_planned_target_date(legacy_single) == "2026-12-16"
+
+    legacy_multi = {"event_time": None, "created_at": "2026-12-10T01:00:00Z", "content": "2026-12-16约定2026-12-25去看雪"}
+    assert extract_planned_target_date(legacy_multi) == "2026-12-25"
+
+    legacy_invalid_content = {"event_time": None, "created_at": "2026-12-16T01:00:00Z", "content": "2026-02-30去火星"}
+    assert extract_planned_target_date(legacy_invalid_content) == ""
+
+    # 4. Display priority: diary_date (only when tier=='diary' & valid) -> event_time -> created_at
+    diary_row = {
+        "tier": "diary",
+        "diary_date": "2026-11-30",
+        "event_time": "2026-12-01",
+        "created_at": "2026-12-02T01:00:00Z",
+    }
+    assert extract_memory_date_tag(diary_row) == "2026-11-30"
+    non_diary_row = {**diary_row, "tier": "atom"}
+    assert extract_memory_date_tag(non_diary_row) == "2026-12-01"
+    bad_diary_row = {**diary_row, "diary_date": "2026-02-30"}
+    assert extract_memory_date_tag(bad_diary_row) == "2026-12-01"
+
+    # 5. normalize_and_validate_event_time
+    assert normalize_and_validate_event_time(None) is None
+    assert normalize_and_validate_event_time("") is None
+    assert normalize_and_validate_event_time("   ") is None
+    assert normalize_and_validate_event_time("2026-12-21") == "2026-12-21"
+    assert normalize_and_validate_event_time("2026-12-20T18:00:00Z") == "2026-12-20T18:00:00Z"
+    assert normalize_and_validate_event_time("2026-12-21T02:00:00+08:00") == "2026-12-21T02:00:00+08:00"
+    for invalid in ("2026/12/21", "2026-02-30", "2026-99-99", "昨天", "20261221", "2026-12-20 18:00:00"):
+        with pytest.raises(ValueError, match="YYYY-MM-DD"):
+            normalize_and_validate_event_time(invalid)
+
+
+@pytest.mark.asyncio
+async def test_open_loop_followup_keeps_open_ended_plans_and_skips_many_expired_plans(tmp_path: Path) -> None:
+    """Open-ended planned promises must survive open_loop_followup; >8 expired plans must not crowd out valid plans."""
+    db, cfg, _, _, llm = await _setup_env(tmp_path)
+    try:
+        now_utc = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+        old_created = "2026-12-16T10:50:00Z"
+
+        # Seed 12 high-importance EXPIRED planned memories (>8): half explicit event_time, half legacy content-only date
+        expired_ids: list[int] = []
+        for i in range(12):
+            if i % 2 == 0:
+                mid = await _insert_memory(
+                    db,
+                    character_id="char_a",
+                    content=f"约定2026-12-16去旧码头看船编号{i:02d}",
+                    atom_type="planned",
+                    durability="pinned",
+                    imprint_level="imprint",
+                    event_time="2026-12-16",
+                    importance=0.99 - i * 0.005,
+                    created_at=old_created,
+                )
+            else:
+                mid = await _insert_memory(
+                    db,
+                    character_id="char_a",
+                    content=f"2026-12-16晚饭后回房间过夜编号{i:02d}",
+                    atom_type="planned",
+                    durability="pinned",
+                    imprint_level="imprint",
+                    event_time=None,
+                    importance=0.99 - i * 0.005,
+                    created_at=old_created,
+                )
+            expired_ids.append(mid)
+
+        # Open-ended promise created 5 days ago (event_time=None, no explicit date in content, lower importance)
+        m_open = await _insert_memory(
+            db,
+            character_id="char_a",
+            content="下次有空一起去海边看日落",
+            atom_type="planned",
+            durability="short",
+            event_time=None,
+            importance=0.62,
+            created_at=old_created,
+        )
+
+        # Today's active plan (lower importance than all 12 expired plans)
+        m_today = await _insert_memory(
+            db,
+            character_id="char_a",
+            content="约定今晚一起在客厅拼拼图",
+            atom_type="planned",
+            durability="short",
+            event_time="2026-12-21",
+            importance=0.60,
+            created_at=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+
+        retriever = MemoryRetriever(db=db, settings=cfg, llm_client=llm)
+
+        # 1. open_loop_followup: skips all 12 expired plans, surfaces BOTH open-ended and today plans with date tags
+        r_loop = await retriever.recall("char_a", "我们之前约好了什么还没做吗？", now=now_utc)
+        assert r_loop.route_layer == "open_loop_followup"
+        assert m_open in r_loop.recalled_ids
+        assert m_today in r_loop.recalled_ids
+        assert "（2026-12-16）下次有空一起去海边看日落" in r_loop.memory_briefing_text
+        assert "（2026-12-21）约定今晚一起在客厅拼拼图" in r_loop.memory_briefing_text
+        assert "旧码头看船" not in r_loop.memory_briefing_text
+        assert "回房间过夜" not in r_loop.memory_briefing_text
+        _assert_clean_prompt_text(r_loop)
+
+        # 2. Standard topic recall still finds past events (both explicit event_time & legacy content-date) with date tag
+        r_dock = await retriever.recall("char_a", "旧码头看船编号00", now=now_utc)
+        assert expired_ids[0] in r_dock.recalled_ids
+        assert "（2026-12-16）" in r_dock.relevant_memories_text
+        assert "旧码头看船编号00" in r_dock.relevant_memories_text
+
+        r_legacy = await retriever.recall("char_a", "回房间过夜编号01", now=now_utc)
+        assert expired_ids[1] in r_legacy.recalled_ids
+        assert "（2026-12-16）" in r_legacy.relevant_memories_text
+        assert "回房间过夜编号01" in r_legacy.relevant_memories_text
     finally:
         await db.close()
 

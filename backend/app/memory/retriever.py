@@ -39,7 +39,12 @@ from app.db.crypto import redact_headers
 from app.db.database import Database, utc_now_iso
 from app.llm.client import normalize_gemini_base_url, resolve_provider_key
 from app.llm.wire_inspector import redact_url_secrets
-from app.memory.classifier import build_fts_query, tokenize_zh
+from app.memory.classifier import (
+    build_fts_query,
+    extract_memory_date_tag,
+    extract_planned_target_date,
+    tokenize_zh,
+)
 from app.memory.lifecycle import (
     compute_emotion_modulation,
     compute_freshness_multiplier,
@@ -87,42 +92,12 @@ _TONE_CAUTION_RE = re.compile(
     r"(?:伤心|难过|自卑|失利|背叛|孤立|分手|去世|吵架|害怕|过敏|讨厌|忌口|雷区|底线|委屈|创伤|伤痕|噩梦)"
 )
 _OPEN_LOOP_CUE_RE = re.compile(r"(?:约定|承诺|答应|计划|一起去|下次|说好|未完|挂念)")
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _RECALL_BOUNDARY_HEADER = (
     "以下是你过往留下的零散回忆（仅作背景参考，以当下对话与用户的最新说法为准，不代表今天刚发生）："
 )
 
-
-def _extract_memory_date_tag(row: Any, local_tz: ZoneInfo | None = None) -> str:
-    """Resolve the canonical YYYY-MM-DD date tag for a memory row (diary_date -> event_time -> created_at)."""
-    tier = str(_get_row_val(row, "tier", "") or "")
-    diary_date = _get_row_val(row, "diary_date")
-    if tier == "diary" and diary_date:
-        d = str(diary_date).strip()[:10]
-        if _ISO_DATE_RE.fullmatch(d):
-            return d
-
-    raw_ev = str(_get_row_val(row, "event_time", "") or "").strip()
-    if raw_ev:
-        if _ISO_DATE_RE.fullmatch(raw_ev):
-            return raw_ev
-        if "T" in raw_ev and local_tz is not None:
-            ev_dt = _parse_iso_utc(raw_ev)
-            if ev_dt is not None:
-                return ev_dt.astimezone(local_tz).date().isoformat()
-        if len(raw_ev) >= 10 and _ISO_DATE_RE.fullmatch(raw_ev[:10]):
-            return raw_ev[:10]
-
-    raw_created = _get_row_val(row, "created_at")
-    if raw_created:
-        cr_dt = _parse_iso_utc(raw_created)
-        if cr_dt is not None:
-            tz = local_tz or ZoneInfo("Asia/Shanghai")
-            return cr_dt.astimezone(tz).date().isoformat()
-        s = str(raw_created).strip()[:10]
-        if _ISO_DATE_RE.fullmatch(s):
-            return s
-    return ""
+# Backwards-compatible module-level alias pointing to classifier.py single source of truth.
+_extract_memory_date_tag = extract_memory_date_tag
 
 
 def _get_row_val(row: Any, key: str, default: Any = None) -> Any:
@@ -134,6 +109,26 @@ def _get_row_val(row: Any, key: str, default: Any = None) -> Any:
         return row[key]
     except (KeyError, IndexError, TypeError):
         return getattr(row, key, default)
+
+
+def _is_past_dated_planned(
+    row_or_dict: Any,
+    today_local_str: str,
+    local_tz: ZoneInfo | None = None,
+) -> bool:
+    """Return True iff item is a 'planned' memory with no explicit valid_to and an explicit target date < today."""
+    if not today_local_str:
+        return False
+    if str(_get_row_val(row_or_dict, "atom_type", "") or "").strip() != "planned":
+        return False
+    if str(_get_row_val(row_or_dict, "valid_to", "") or "").strip():
+        return False
+    cached_plan_date = _get_row_val(row_or_dict, "plan_date")
+    if isinstance(cached_plan_date, str):
+        plan_date = cached_plan_date.strip()
+    else:
+        plan_date = extract_planned_target_date(row_or_dict, local_tz=local_tz)
+    return bool(plan_date and plan_date < today_local_str)
 
 
 def _parse_iso_utc(value: str | datetime | None) -> datetime | None:
@@ -2658,6 +2653,7 @@ class MemoryRetriever:
         assert now_dt is not None
         tz_name = str(await self.db.get_config("system_timezone", self.settings.system_timezone))
         local_tz = _resolve_tz(tz_name)
+        today_local_str = now_dt.astimezone(local_tz).date().isoformat()
 
         core_cards, core_cards_text = await self.load_core_cards(character_id)
         decision: TurnRouteDecision = route_turn(query_text, tz_name=tz_name, now_utc=now_dt)
@@ -2884,14 +2880,26 @@ class MemoryRetriever:
                       AND status = 'active'
                       AND (atom_type = 'planned' OR tier = 'pinned')
                     ORDER BY importance DESC, created_at DESC
-                    LIMIT 8
+                    LIMIT 24
                     """,
                     (character_id,),
                 )
+                registered_loops = 0
                 for row in loop_rows:
+                    if _is_past_dated_planned(row, today_local_str, local_tz):
+                        logger.debug(
+                            "Skipped past-dated planned memory id=%s in open_loop_followup (today=%s) for char=%s",
+                            row["id"],
+                            today_local_str,
+                            character_id,
+                        )
+                        continue
                     if inspect_and_register(row):
                         mid = int(row["id"])
                         fts_scores[mid] = max(fts_scores.get(mid, 0.0), 0.65)
+                        registered_loops += 1
+                        if registered_loops >= 8:
+                            break
 
             # Present-state guard: ensure active stale daily logs are explicitly intercepted
             if decision.route_layer == "current_state_guard" and not any(
@@ -2994,8 +3002,13 @@ class MemoryRetriever:
                 base += 0.04
             elif str(row["tier"] or "") == "pinned":
                 base += 0.03
-            if decision.route_layer == "open_loop_followup" and (
-                str(row["atom_type"] or "") == "planned" or _OPEN_LOOP_CUE_RE.search(str(row["content"] or ""))
+            if (
+                decision.route_layer == "open_loop_followup"
+                and not _is_past_dated_planned(row, today_local_str, local_tz)
+                and (
+                    str(row["atom_type"] or "") == "planned"
+                    or _OPEN_LOOP_CUE_RE.search(str(row["content"] or ""))
+                )
             ):
                 base += 0.08
 
@@ -3082,7 +3095,9 @@ class MemoryRetriever:
                     "imprint_level": str(row["imprint_level"]),
                     "mention_policy": str(row["mention_policy"]),
                     "event_time": row["event_time"],
-                    "date_tag": _extract_memory_date_tag(row, local_tz=local_tz),
+                    "valid_to": row["valid_to"],
+                    "date_tag": extract_memory_date_tag(row, local_tz=local_tz),
+                    "plan_date": extract_planned_target_date(row, local_tz=local_tz),
                     "content": str(row["content"]),
                     "evidence_excerpt": row["evidence_excerpt"],
                     "score": item["score"],
@@ -3118,14 +3133,13 @@ class MemoryRetriever:
                     )
 
             if decision.route_layer == "open_loop_followup":
-                today_local_str = now_dt.astimezone(local_tz).date().isoformat()
                 open_loop_texts: list[str] = []
                 for r in recalled:
                     if not (r["atom_type"] == "planned" or _OPEN_LOOP_CUE_RE.search(str(r["content"]))):
                         continue
-                    r_date = str(r.get("date_tag") or "").strip()
-                    if r["atom_type"] == "planned" and r_date and r_date < today_local_str:
+                    if _is_past_dated_planned(r, today_local_str, local_tz):
                         continue
+                    r_date = str(r.get("date_tag") or "").strip()
                     item_txt = _clean_single_line(str(r["content"]))
                     if r_date:
                         item_txt = f"（{r_date}）{item_txt}"

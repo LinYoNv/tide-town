@@ -7,13 +7,17 @@ Covers:
 - `resolve_relative_dates(text, base_local_date)` (absolute YYYY-MM-DD normalization)
 - `check_anti_pollution(content, raw_source_text)` (blocks third-party hearsay, transient states, joke instructions)
 - `detect_polarity(content, explicit)` (affirm/negate with double-negation awareness)
+- Canonical memory date helpers (`extract_explicit_event_date`, `extract_planned_target_date`,
+  `extract_memory_date_tag`, `normalize_and_validate_event_time`)
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
 
 try:
     import jieba
@@ -350,7 +354,7 @@ _CN_NUM_MAP: dict[str, int] = {
     "十": 10,
 }
 
-_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
 _REL_WEEKDAY_RE = re.compile(r"(下周|下星期|下礼拜|这周|本周|这星期|上周|上星期|上礼拜)([一二三四五六日天])")
 _REL_N_DAYS_RE = re.compile(r"(\d{1,2}|[一二两三四五六七八九十])天(后|前)")
 _REL_DAY_WORD_RE = re.compile(r"(大前天|前天|昨天|昨日|大后天|后天|明天|明日|今天|今日)")
@@ -418,9 +422,10 @@ def resolve_relative_dates(text: str, base_local_date: date) -> tuple[str, str |
     if resolved_dates:
         return out, resolved_dates[0]
 
-    existing_iso = _ISO_DATE_RE.search(out)
-    if existing_iso:
-        return out, existing_iso.group(1)
+    for match in _ISO_DATE_RE.finditer(out):
+        valid_iso = _parse_valid_iso_date(match.group(1))
+        if valid_iso:
+            return out, valid_iso
 
     return out, None
 
@@ -578,4 +583,157 @@ def detect_polarity(content: str, explicit: str | None = None) -> str:
     if norm_explicit in VALID_POLARITIES:
         return norm_explicit
     return "affirm"
+
+
+# ---------------------------------------------------------------------------
+# 7. Canonical memory date helpers (single source of truth)
+# ---------------------------------------------------------------------------
+
+_DEFAULT_LOCAL_TZ = ZoneInfo("Asia/Shanghai")
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EVENT_TIME_VALIDATION_ERROR = "日期标签格式无效，请使用 YYYY-MM-DD（例如 2026-12-21）"
+
+
+def _get_row_val(row: Any, key: str, default: Any = None) -> Any:
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return getattr(row, key, default)
+
+
+def _parse_valid_iso_date(raw: str) -> str:
+    """Return canonical YYYY-MM-DD if `raw` is a valid calendar date, else ''."""
+    if not _STRICT_ISO_DATE_RE.fullmatch(raw):
+        return ""
+    try:
+        return date.fromisoformat(raw).isoformat()
+    except ValueError:
+        return ""
+
+
+def _to_utc_datetime(dt: datetime) -> datetime:
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def extract_explicit_event_date(row: Any, local_tz: ZoneInfo | None = None) -> str:
+    """Extract canonical YYYY-MM-DD strictly from `row['event_time']` (never falls back to created_at)."""
+    raw_ev = _get_row_val(row, "event_time")
+    if raw_ev is None:
+        return ""
+    tz = local_tz or _DEFAULT_LOCAL_TZ
+    if isinstance(raw_ev, datetime):
+        return _to_utc_datetime(raw_ev).astimezone(tz).date().isoformat()
+    if isinstance(raw_ev, date):
+        return raw_ev.isoformat()
+
+    cleaned = str(raw_ev).strip()
+    if not cleaned:
+        return ""
+    if _STRICT_ISO_DATE_RE.fullmatch(cleaned):
+        return _parse_valid_iso_date(cleaned)
+
+    has_t = "T" in cleaned or "t" in cleaned
+    iso_str = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+    try:
+        ev_dt = datetime.fromisoformat(iso_str)
+    except ValueError:
+        ev_dt = None
+    if ev_dt is not None and (ev_dt.tzinfo is not None or has_t):
+        return _to_utc_datetime(ev_dt).astimezone(tz).date().isoformat()
+
+    if len(cleaned) >= 10 and (len(cleaned) == 10 or not cleaned[10].isdigit()):
+        return _parse_valid_iso_date(cleaned[:10])
+    return ""
+
+
+def extract_planned_target_date(row: Any, local_tz: ZoneInfo | None = None) -> str:
+    """Extract explicit target YYYY-MM-DD for a planned memory (event_time -> max valid content date; never created_at)."""
+    explicit = extract_explicit_event_date(row, local_tz=local_tz)
+    if explicit:
+        return explicit
+
+    content = str(_get_row_val(row, "content", "") or "")
+    if not content:
+        return ""
+    valid_dates = [
+        valid
+        for cand in _ISO_DATE_RE.findall(content)
+        if (valid := _parse_valid_iso_date(cand))
+    ]
+    return max(valid_dates) if valid_dates else ""
+
+
+def extract_memory_date_tag(row: Any, local_tz: ZoneInfo | None = None) -> str:
+    """Resolve display YYYY-MM-DD tag: diary_date (if tier=='diary') -> event_time -> created_at."""
+    tz = local_tz or _DEFAULT_LOCAL_TZ
+    tier = str(_get_row_val(row, "tier", "") or "").strip()
+    if tier == "diary":
+        diary_date = _get_row_val(row, "diary_date")
+        if isinstance(diary_date, datetime):
+            return _to_utc_datetime(diary_date).astimezone(tz).date().isoformat()
+        if isinstance(diary_date, date):
+            return diary_date.isoformat()
+        if diary_date:
+            d = _parse_valid_iso_date(str(diary_date).strip()[:10])
+            if d:
+                return d
+
+    ev_date = extract_explicit_event_date(row, local_tz=tz)
+    if ev_date:
+        return ev_date
+
+    raw_created = _get_row_val(row, "created_at")
+    if raw_created is not None:
+        if isinstance(raw_created, datetime):
+            return _to_utc_datetime(raw_created).astimezone(tz).date().isoformat()
+        if isinstance(raw_created, date):
+            return raw_created.isoformat()
+        cleaned_cr = str(raw_created).strip()
+        if cleaned_cr:
+            exact = _parse_valid_iso_date(cleaned_cr)
+            if exact:
+                return exact
+            iso_cr = cleaned_cr[:-1] + "+00:00" if cleaned_cr.endswith(("Z", "z")) else cleaned_cr
+            try:
+                cr_dt = datetime.fromisoformat(iso_cr)
+            except ValueError:
+                cr_dt = None
+            if cr_dt is not None:
+                return _to_utc_datetime(cr_dt).astimezone(tz).date().isoformat()
+            if len(cleaned_cr) >= 10 and (len(cleaned_cr) == 10 or not cleaned_cr[10].isdigit()):
+                prefix = _parse_valid_iso_date(cleaned_cr[:10])
+                if prefix:
+                    return prefix
+    return ""
+
+
+def normalize_and_validate_event_time(raw: str | None) -> str | None:
+    """Normalize and validate `event_time` API inputs.
+
+    Accepts None/blank (-> None), exact valid `YYYY-MM-DD`, or valid ISO-8601 datetime with 'T'.
+    Raises ValueError with user-facing message on invalid inputs.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(_EVENT_TIME_VALIDATION_ERROR)
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if _STRICT_ISO_DATE_RE.fullmatch(cleaned):
+        if not _parse_valid_iso_date(cleaned):
+            raise ValueError(_EVENT_TIME_VALIDATION_ERROR)
+        return cleaned
+    if len(cleaned) > 11 and cleaned[10] in ("T", "t") and _STRICT_ISO_DATE_RE.fullmatch(cleaned[:10]):
+        iso_str = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+        try:
+            datetime.fromisoformat(iso_str)
+        except ValueError as exc:
+            raise ValueError(_EVENT_TIME_VALIDATION_ERROR) from exc
+        return cleaned
+    raise ValueError(_EVENT_TIME_VALIDATION_ERROR)
 

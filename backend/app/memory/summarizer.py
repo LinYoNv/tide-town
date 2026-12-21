@@ -39,6 +39,7 @@ from app.memory.classifier import (
     default_durability,
     detect_imprint_level,
     detect_polarity,
+    normalize_and_validate_event_time,
     resolve_relative_dates,
     tokenize_zh,
 )
@@ -1421,15 +1422,27 @@ class MemorySummarizer:
                     continue
 
                 resolved_content, resolved_date = resolve_relative_dates(raw_content, base_local_date)
+                atom_type = classify_atom_type(resolved_content, fact.get("atom_type"))
                 raw_event_time = fact.get("event_time")
                 event_time: str | None = None
-                if isinstance(raw_event_time, str) and raw_event_time.strip():
+                if (
+                    isinstance(raw_event_time, str)
+                    and raw_event_time.strip()
+                    and raw_event_time.strip().lower() not in ("null", "none")
+                ):
                     ev_resolved, ev_date = resolve_relative_dates(raw_event_time.strip(), base_local_date)
-                    event_time = ev_date or ev_resolved
-                elif resolved_date:
-                    event_time = resolved_date
-                else:
-                    event_time = base_local_date.isoformat()
+                    if ev_date:
+                        event_time = ev_date
+                    else:
+                        try:
+                            event_time = normalize_and_validate_event_time(ev_resolved)
+                        except ValueError:
+                            event_time = None
+                if event_time is None:
+                    if resolved_date:
+                        event_time = resolved_date
+                    elif atom_type != "planned":
+                        event_time = base_local_date.isoformat()
 
                 try:
                     importance = max(0.0, min(1.0, float(fact.get("importance", 0.55))))
@@ -1451,7 +1464,6 @@ class MemorySummarizer:
                         resolved_content, max_chars=240
                     )
 
-                atom_type = classify_atom_type(resolved_content, fact.get("atom_type"))
                 tier = "pinned" if str(fact.get("tier") or "").strip() == "pinned" else "atom"
                 durability = default_durability(atom_type, tier=tier, imprint_level=imprint_level)
                 if fact.get("_tv_guarded") or str(fact.get("durability") or "").strip() == "short":
@@ -1502,7 +1514,7 @@ class MemorySummarizer:
             if summary_text:
                 allowed, reject_reason = check_anti_pollution(summary_text, raw_source_text)
                 if allowed:
-                    res_summary, res_date = resolve_relative_dates(summary_text, base_local_date)
+                    res_summary, _ = resolve_relative_dates(summary_text, base_local_date)
                     sum_imprint = (
                         "normal"
                         if parsed_payload.get("_tv_summary_guarded")
@@ -1553,7 +1565,7 @@ class MemorySummarizer:
             if self_exp_text:
                 exp_allowed, exp_reject = check_anti_pollution(self_exp_text, raw_source_text)
                 if exp_allowed:
-                    res_exp, res_exp_date = resolve_relative_dates(self_exp_text, base_local_date)
+                    res_exp, _ = resolve_relative_dates(self_exp_text, base_local_date)
                     exp_durability = (
                         "short"
                         if parsed_payload.get("_tv_self_experience_guarded")
@@ -2353,7 +2365,7 @@ class MemorySummarizer:
                                 imp,
                                 imp,
                                 mp,
-                                res_date or base_local_date.isoformat(),
+                                res_date if atype == "planned" else (res_date or base_local_date.isoformat()),
                                 json.dumps(src_ids),
                                 now_iso,
                                 now_iso,
@@ -2464,7 +2476,7 @@ class MemorySummarizer:
                             imp,
                             imp,
                             mp,
-                            res_date or base_local_date.isoformat(),
+                            res_date if atype == "planned" else (res_date or base_local_date.isoformat()),
                             json.dumps(src_ids),
                             now_iso,
                             now_iso,

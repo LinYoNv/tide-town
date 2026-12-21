@@ -1590,3 +1590,235 @@ async def test_m3_06b_cancel_pending_for_character_aborts_inflight_summary(tmp_p
     finally:
         await db.close()
 
+
+@pytest.mark.asyncio
+async def test_summarizer_and_curator_preserve_none_event_time_for_open_ended_planned(tmp_path: Path) -> None:
+    """Open-ended planned facts must keep event_time=None (never stamped with base_local_date), while non-planned & dated plans keep dates."""
+    db, cfg = await _init_standalone_db(tmp_path)
+    try:
+        timeline = TimelineService(db=db, settings=cfg)
+        retriever = MemoryRetriever(db=db, settings=cfg, embedding_client=DeterministicEmbeddingClient(dim=16))
+
+        await _append_msg(
+            timeline,
+            visible_char_ids=["char_a"],
+            content="下次有空一起去海边看日落吧，顺便以后一起去灯塔听潮汐，另外约定2026-12-25去山顶看雪，我平时喜欢喝乌龙茶。",
+        )
+
+        summary_json = json.dumps(
+            {
+                "summary": "聊了几个未来的出游念头和喜欢的茶。",
+                "self_experience": "记下了这些温柔的约定，等着下次一起实现。",
+                "key_facts": [
+                    {
+                        "subject": "林游",
+                        "polarity": "affirm",
+                        "content": "下次有空一起去海边看日落",
+                        "atom_type": "planned",
+                        "importance": 0.8,
+                        "event_time": None,
+                        "topics": ["海边", "日落"],
+                    },
+                    {
+                        "subject": "林游",
+                        "polarity": "affirm",
+                        "content": "下次一起去灯塔听潮汐",
+                        "atom_type": None,
+                        "importance": 0.75,
+                        "event_time": None,
+                        "topics": ["灯塔"],
+                    },
+                    {
+                        "subject": "林游",
+                        "polarity": "affirm",
+                        "content": "约定2026-12-25去山顶看雪",
+                        "atom_type": "planned",
+                        "importance": 0.85,
+                        "event_time": None,
+                        "topics": ["看雪"],
+                    },
+                    {
+                        "subject": "林游",
+                        "polarity": "affirm",
+                        "content": "林游平时喜欢喝乌龙茶",
+                        "atom_type": "preference",
+                        "importance": 0.7,
+                        "event_time": None,
+                        "topics": ["乌龙茶"],
+                    },
+                ],
+                "entities_relations": [],
+            },
+            ensure_ascii=False,
+        )
+
+        fixed_now = datetime(2026, 12, 1, 6, 0, 0, tzinfo=timezone.utc)  # 2026-12-01 Asia/Shanghai
+        llm = ScriptedLLMClient([summary_json])
+        summarizer = MemorySummarizer(db=db, settings=cfg, llm_client=llm, retriever=retriever)
+
+        res = await summarizer.summarize_character_batch("char_a", force=True, now=fixed_now)
+        assert res["ok"] is True
+
+        rows = await db.fetchall("SELECT * FROM memories WHERE character_id = 'char_a' ORDER BY id ASC")
+        by_kw = {
+            "海边": next(r for r in rows if "海边看日落" in r["content"] and r["tier"] == "atom"),
+            "灯塔": next(r for r in rows if "灯塔听潮汐" in r["content"] and r["tier"] == "atom"),
+            "看雪": next(r for r in rows if "山顶看雪" in r["content"] and r["tier"] == "atom"),
+            "乌龙茶": next(r for r in rows if "乌龙茶" in r["content"] and r["tier"] == "atom"),
+        }
+        assert by_kw["海边"]["atom_type"] == "planned"
+        assert by_kw["海边"]["event_time"] is None
+        assert by_kw["灯塔"]["atom_type"] == "planned"
+        assert by_kw["灯塔"]["event_time"] is None
+        assert by_kw["看雪"]["atom_type"] == "planned"
+        assert by_kw["看雪"]["event_time"] == "2026-12-25"
+        assert by_kw["乌龙茶"]["atom_type"] == "preference"
+        assert by_kw["乌龙茶"]["event_time"] == "2026-12-01"
+
+        # Curator: supersede & add_pinned also keep event_time=None for open-ended planned, while setting date for dated/non-planned
+        llm._responses.append(
+            json.dumps(
+                {
+                    "should_mutate": True,
+                    "summary": "更新并补充开放式与定日约定",
+                    "operations": [
+                        {
+                            "action": "supersede",
+                            "target_memory_id": int(by_kw["海边"]["id"]),
+                            "new_content": "下次有空一起去海边看日落和晚霞",
+                            "atom_type": "planned",
+                            "polarity": "affirm",
+                            "importance": 0.85,
+                        },
+                        {
+                            "action": "add_pinned",
+                            "new_content": "以后有空一起去天文台看星星",
+                            "atom_type": "planned",
+                            "polarity": "affirm",
+                            "importance": 0.9,
+                        },
+                        {
+                            "action": "add_pinned",
+                            "new_content": "约定2026-12-30去温泉旅馆跨年",
+                            "atom_type": "planned",
+                            "polarity": "affirm",
+                            "importance": 0.9,
+                        },
+                        {
+                            "action": "add_pinned",
+                            "new_content": "林游不爱吃苦瓜",
+                            "atom_type": "preference",
+                            "polarity": "negate",
+                            "importance": 0.9,
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+        cur = await summarizer.curate_from_correction("char_a", "记住这些约定和忌口")
+        assert cur["ok"] is True and cur["mutated"] is True and len(cur["created_ids"]) == 4
+
+        curated_rows = await db.fetchall(
+            f"SELECT * FROM memories WHERE id IN ({','.join('?' for _ in cur['created_ids'])})",
+            tuple(cur["created_ids"]),
+        )
+        cur_map = {str(r["content"]): r for r in curated_rows}
+        assert cur_map["下次有空一起去海边看日落和晚霞"]["event_time"] is None
+        assert cur_map["以后有空一起去天文台看星星"]["event_time"] is None
+        assert cur_map["约定2026-12-30去温泉旅馆跨年"]["event_time"] == "2026-12-30"
+        assert cur_map["林游不爱吃苦瓜"]["event_time"] is not None
+    finally:
+        await db.close()
+
+
+def test_memory_api_event_time_validation_and_normalization(tmp_path: Path) -> None:
+    """POST /api/memories and PUT /api/memories/{id} validate & normalize event_time and reject malformed dates with 400 ERR_VALIDATION."""
+    app = _build_memory_test_app(
+        tmp_path / "event_time_api_data",
+        llm_client=ScriptedLLMClient([]),
+        embedding_client=DeterministicEmbeddingClient(dim=8),
+    )
+
+    with TestClient(app) as client:
+        _login(client)
+        _seed_characters(client)
+
+        # 1. POST accepts valid YYYY-MM-DD, ISO datetime (Z and offset), and normalizes blank string to None
+        r_date = client.post(
+            "/api/memories",
+            json={"character_id": "char_a", "content": "定日约定测试", "atom_type": "planned", "event_time": "2026-12-21"},
+        )
+        assert r_date.status_code == 201 and r_date.json()["event_time"] == "2026-12-21"
+        mem_id = r_date.json()["id"]
+
+        r_iso_z = client.post(
+            "/api/memories",
+            json={"character_id": "char_a", "content": "UTC时间约定测试", "event_time": "2026-12-20T18:00:00Z"},
+        )
+        assert r_iso_z.status_code == 201 and r_iso_z.json()["event_time"] == "2026-12-20T18:00:00Z"
+
+        r_iso_off = client.post(
+            "/api/memories",
+            json={"character_id": "char_a", "content": "偏移时间测试", "event_time": "2026-12-21T02:00:00+08:00"},
+        )
+        assert r_iso_off.status_code == 201 and r_iso_off.json()["event_time"] == "2026-12-21T02:00:00+08:00"
+
+        r_blank = client.post(
+            "/api/memories",
+            json={"character_id": "char_a", "content": "开放式约定留空测试", "atom_type": "planned", "event_time": "   "},
+        )
+        assert r_blank.status_code == 201 and r_blank.json()["event_time"] is None
+
+        # 2. POST rejects invalid event_time with 400 ERR_VALIDATION
+        for bad in ("2026/12/21", "2026-02-30", "昨天"):
+            resp = client.post(
+                "/api/memories",
+                json={"character_id": "char_a", "content": "非法日期测试", "event_time": bad},
+            )
+            assert resp.status_code == 400, f"Expected 400 for event_time={bad!r}, got {resp.status_code}"
+            assert resp.json()["error"]["code"] == "ERR_VALIDATION"
+
+        # 3. PUT validates when event_time is provided, normalizes empty string to None, and rejects invalid formats
+        u_iso = client.put(
+            f"/api/memories/{mem_id}?character_id=char_a",
+            json={"event_time": "2026-12-20T18:00:00Z"},
+        )
+        assert u_iso.status_code == 200 and u_iso.json()["event_time"] == "2026-12-20T18:00:00Z"
+
+        u_clear = client.put(
+            f"/api/memories/{mem_id}?character_id=char_a",
+            json={"event_time": ""},
+        )
+        assert u_clear.status_code == 200 and u_clear.json()["event_time"] is None
+
+        u_date = client.put(
+            f"/api/memories/{mem_id}?character_id=char_a",
+            json={"event_time": "2026-12-25"},
+        )
+        assert u_date.status_code == 200 and u_date.json()["event_time"] == "2026-12-25"
+
+        for bad in ("2026/12/21", "2026-02-30", "昨天"):
+            resp = client.put(
+                f"/api/memories/{mem_id}?character_id=char_a",
+                json={"event_time": bad},
+            )
+            assert resp.status_code == 400, f"Expected 400 on PUT for event_time={bad!r}, got {resp.status_code}"
+            assert resp.json()["error"]["code"] == "ERR_VALIDATION"
+            assert resp.json()["error"]["message"] == "日期标签格式无效，请使用 YYYY-MM-DD（例如 2026-12-21）"
+
+        # 4. PUT omitting event_time preserves existing value without re-validating untouched legacy rows
+        container = app.state.container
+        asyncio.run(
+            container.db.execute_write(
+                "UPDATE memories SET event_time = '历史遗留文本' WHERE id = ? AND character_id = 'char_a'",
+                (mem_id,),
+            )
+        )
+        u_untouched = client.put(
+            f"/api/memories/{mem_id}?character_id=char_a",
+            json={"content": "仅修改正文不改日期标签"},
+        )
+        assert u_untouched.status_code == 200
+        assert u_untouched.json()["event_time"] == "历史遗留文本"
+

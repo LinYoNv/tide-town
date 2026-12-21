@@ -1136,3 +1136,74 @@ async def test_planned_memories_filter_past_event_time_and_render_date_tag(tmp_p
         assert continuity["active_plans"] == ["（2026-12-21）晚上一起在客厅看电影"]
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_planned_memories_open_ended_legacy_content_and_future_date_rules(tmp_path: Path) -> None:
+    """Verify planner continuity rules: open-ended plans survive past created_at, legacy content dates expire, and future plans do not steal today's slots unless valid_from overrides."""
+    db, settings = await _init_world_db(tmp_path)
+    try:
+        target_date = "2026-12-21"
+        now_dt = datetime(2026, 12, 21, 8, 0, tzinfo=TZ)
+        now_utc = now_dt.astimezone(timezone.utc)
+        now_iso = _utc_iso(now_utc)
+        old_created = "2026-12-16T10:50:00Z"  # 2026-12-16 18:50 Asia/Shanghai
+
+        async def _insert_plan(
+            content: str,
+            *,
+            importance: float,
+            event_time: str | None = None,
+            valid_from: str | None = None,
+            valid_to: str | None = None,
+            created_at: str = now_iso,
+        ) -> None:
+            await db.execute_write(
+                """
+                INSERT INTO memories (
+                  character_id, tier, atom_type, durability, imprint_level,
+                  subject, polarity, content, tokenized_content,
+                  topics_json, importance, salience, event_time, valid_from, valid_to, status, created_at, updated_at
+                )
+                VALUES ('char_a', 'atom', 'planned', 'short', 'normal', '', 'affirm', ?, ?, '["约定"]', ?, ?, ?, ?, ?, 'active', ?, ?)
+                """,
+                (content, tokenize_zh(content), importance, importance, event_time, valid_from, valid_to, created_at, created_at),
+            )
+
+        # 1. Legacy past plan (event_time=None, date embedded in content) -> MUST be skipped
+        await _insert_plan("2026-12-16晚饭后回房间过夜", importance=0.99, event_time=None, created_at=old_created)
+
+        # 2. Explicit past plan -> MUST be skipped
+        await _insert_plan("去港口老书摊挑明信片", importance=0.985, event_time="2026-12-16", created_at=old_created)
+
+        # 3. Future plan (event_time=2026-12-25, valid_from=None, high importance) -> MUST NOT steal today's 2 slots
+        await _insert_plan("圣诞夜去港口看烟花", importance=0.98, event_time="2026-12-25", valid_from=None, created_at=old_created)
+
+        # 4. Open-ended plan created 5 days ago (event_time=None, no date in content) -> MUST survive & show created_at date tag
+        await _insert_plan("下次有空一起去海边看日落", importance=0.72, event_time=None, created_at=old_created)
+
+        # 5. Today's active plan -> MUST fill the 2nd slot
+        await _insert_plan("今晚在客厅一起煮热红酒", importance=0.65, event_time="2026-12-21", created_at=now_iso)
+
+        sched_svc = ScheduleService(db=db, settings=settings, llm_client=_StubLLM([_valid_planner_json()]))
+        continuity = await sched_svc._load_planner_continuity_context("char_a", target_date, now_utc)
+        assert continuity["active_plans"] == [
+            "（2026-12-16）下次有空一起去海边看日落",
+            "（2026-12-21）今晚在客厅一起煮热红酒",
+        ]
+
+        # 6. Future plan with explicit valid_from='2026-12-20' MUST honor valid_from override and be included
+        await _insert_plan(
+            "提前准备圣诞树装饰",
+            importance=0.995,
+            event_time="2026-12-25",
+            valid_from="2026-12-20",
+            created_at=old_created,
+        )
+        continuity_with_vf = await sched_svc._load_planner_continuity_context("char_a", target_date, now_utc)
+        assert continuity_with_vf["active_plans"] == [
+            "（2026-12-25）提前准备圣诞树装饰",
+            "（2026-12-16）下次有空一起去海边看日落",
+        ]
+    finally:
+        await db.close()

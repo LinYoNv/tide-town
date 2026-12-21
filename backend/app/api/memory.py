@@ -30,6 +30,7 @@ from app.memory.classifier import (
     default_durability,
     detect_imprint_level,
     detect_polarity,
+    normalize_and_validate_event_time,
     tokenize_zh,
 )
 from app.memory.retriever import MemoryRetriever
@@ -706,6 +707,10 @@ async def create_memory(
         raise AppError("ERR_VALIDATION", f"无效的 imprint_level：{body.imprint_level}", status_code=400)
     if body.polarity is not None and body.polarity not in VALID_POLARITIES:
         raise AppError("ERR_VALIDATION", f"无效的 polarity：{body.polarity}", status_code=400)
+    try:
+        event_time = normalize_and_validate_event_time(body.event_time)
+    except ValueError as exc:
+        raise AppError("ERR_VALIDATION", str(exc), status_code=400) from exc
 
     db = get_container(request).db
     await _ensure_character_exists(db, cid)
@@ -755,7 +760,7 @@ async def create_memory(
                 float(body.importance),
                 salience,
                 body.mention_policy,
-                body.event_time,
+                event_time,
                 body.valid_from,
                 body.valid_to,
                 json.dumps([int(x) for x in body.source_msg_ids]),
@@ -899,7 +904,13 @@ async def update_memory(
     )
     importance = float(patch["importance"]) if "importance" in patch and patch["importance"] is not None else float(existing["importance"])
     salience = float(patch["salience"]) if "salience" in patch and patch["salience"] is not None else float(existing["salience"])
-    event_time = patch["event_time"] if "event_time" in patch else existing["event_time"]
+    if "event_time" in patch:
+        try:
+            event_time = normalize_and_validate_event_time(patch["event_time"])
+        except ValueError as exc:
+            raise AppError("ERR_VALIDATION", str(exc), status_code=400) from exc
+    else:
+        event_time = existing["event_time"]
     valid_from = patch["valid_from"] if "valid_from" in patch else existing["valid_from"]
     valid_to = patch["valid_to"] if "valid_to" in patch else existing["valid_to"]
 

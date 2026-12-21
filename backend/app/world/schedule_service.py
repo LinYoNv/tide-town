@@ -34,6 +34,7 @@ import httpx
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
+from app.memory.classifier import extract_memory_date_tag, extract_planned_target_date
 from app.world import wardrobe_store
 from app.world.calendar_context import build_calendar_summary, get_calendar_context, get_local_now
 from app.world.map_service import get_active_world_id
@@ -3970,39 +3971,32 @@ class ScheduleService:
                             )
                             continue
 
-                raw_ev = str(row["event_time"] or "").strip()
-                ev_date_str = ""
-                if raw_ev:
-                    if _DATE_RE.fullmatch(raw_ev):
-                        ev_date_str = raw_ev
-                    else:
-                        ev_dt = _parse_iso_utc(raw_ev)
-                        if ev_dt is not None:
-                            ev_date_str = ev_dt.astimezone(local_tz).date().isoformat()
-                        elif len(raw_ev) >= 10 and _DATE_RE.fullmatch(raw_ev[:10]):
-                            ev_date_str = raw_ev[:10]
-                if not ev_date_str:
-                    raw_created = str(row["created_at"] or "").strip()
-                    created_dt = _parse_iso_utc(raw_created)
-                    if created_dt is not None:
-                        ev_date_str = created_dt.astimezone(local_tz).date().isoformat()
-                    elif len(raw_created) >= 10 and _DATE_RE.fullmatch(raw_created[:10]):
-                        ev_date_str = raw_created[:10]
-
-                if not raw_vt and ev_date_str and ev_date_str < target_date:
+                plan_date = extract_planned_target_date(row, local_tz=local_tz)
+                if not raw_vt and plan_date and plan_date < target_date:
                     skipped_expired += 1
                     logger.debug(
-                        "Skipped past-dated planned memory id=%s (event_time=%s < %s) for char=%s",
+                        "Skipped past-dated planned memory id=%s (plan_date=%s < %s) for char=%s",
                         row["id"],
-                        raw_ev,
+                        plan_date,
+                        target_date,
+                        character_id,
+                    )
+                    continue
+                if not raw_vf and plan_date and plan_date > target_date:
+                    skipped_not_yet_valid += 1
+                    logger.debug(
+                        "Skipped future-dated planned memory id=%s (plan_date=%s > %s) for char=%s",
+                        row["id"],
+                        plan_date,
                         target_date,
                         character_id,
                     )
                     continue
 
+                display_date = extract_memory_date_tag(row, local_tz=local_tz)
                 text = _truncate_clean(str(row["content"] or ""), 60)
                 if text:
-                    tagged = f"（{ev_date_str}）{text}" if ev_date_str else text
+                    tagged = f"（{display_date}）{text}" if display_date else text
                     if tagged not in active_plans:
                         active_plans.append(tagged)
                 if len(active_plans) >= 2:

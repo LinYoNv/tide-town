@@ -28,6 +28,12 @@ import {
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { StorybookAvatar } from '../components/TownMapSvg';
 import { api } from '../lib/api';
+import {
+  INVALID_EVENT_TIME_ERROR,
+  normalizeEventTimeForInput,
+  resolveMemoryDateBadge,
+  validateEventTimeInput,
+} from '../lib/memoryDateHelpers';
 import type {
   Character,
   CharacterCoreCard,
@@ -946,6 +952,8 @@ function MemoryLibraryPanel({
 }) {
   const pushToast = useAppStore((s) => s.pushToast);
   const pushApiError = useAppStore((s) => s.pushApiError);
+  const eventTimeInputId = useId();
+  const eventTimeInputRef = useRef<HTMLInputElement | null>(null);
 
   const [searchText, setSearchText] = useState('');
   const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({});
@@ -1016,7 +1024,7 @@ function MemoryLibraryPanel({
         ? m.imprint_level
         : 'normal') as MemoryImprintLevel,
       diary_date: m.diary_date ?? '',
-      event_time: m.event_time ?? '',
+      event_time: normalizeEventTimeForInput(m.event_time),
       subject: m.subject,
       polarity: m.polarity === 'negate' ? 'negate' : 'affirm',
       content: m.content,
@@ -1037,6 +1045,21 @@ function MemoryLibraryPanel({
       pushToast({ type: 'error', code: 'VALIDATION', message: '记忆内容不能为空' });
       return;
     }
+    if (eventTimeInputRef.current?.validity.badInput) {
+      pushToast({
+        type: 'error',
+        code: 'VALIDATION',
+        message: INVALID_EVENT_TIME_ERROR,
+      });
+      eventTimeInputRef.current.focus();
+      return;
+    }
+    const eventTimeCheck = validateEventTimeInput(form.event_time);
+    if (!eventTimeCheck.ok) {
+      pushToast({ type: 'error', code: 'VALIDATION', message: eventTimeCheck.error });
+      eventTimeInputRef.current?.focus();
+      return;
+    }
     const importanceClamped = Math.max(0, Math.min(1, Number(form.importance) || 0.5));
     const payload: MemoryUpsertPayload = {
       character_id: character.id,
@@ -1045,7 +1068,7 @@ function MemoryLibraryPanel({
       durability: form.tier === 'pinned' || form.imprint_level === 'imprint' ? 'pinned' : form.durability,
       imprint_level: form.imprint_level,
       diary_date: form.tier === 'diary' && form.diary_date.trim() ? form.diary_date.trim() : null,
-      event_time: form.event_time.trim() ? form.event_time.trim() : null,
+      event_time: eventTimeCheck.value,
       subject: form.subject.trim(),
       polarity: form.polarity,
       content: form.content,
@@ -1380,19 +1403,43 @@ function MemoryLibraryPanel({
               />
             </label>
 
-            <label className="block space-y-1 min-w-0">
-              <span className="text-[11px] font-medium text-[#6E6259]">
-                日期标签（event_time，YYYY-MM-DD）
-              </span>
-              <input
-                type="text"
-                data-testid="memory-event-time-input"
-                value={form.event_time}
-                onChange={(e) => setForm((p) => ({ ...p, event_time: e.target.value }))}
-                placeholder="例如：2026-12-21"
-                className={`w-full min-w-0 px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono ${INPUT_FOCUS_WARM}`}
-              />
-            </label>
+            <div className="space-y-1 min-w-0">
+              <label
+                htmlFor={eventTimeInputId}
+                className="block text-[11px] font-medium text-[#6E6259]"
+              >
+                日期标签（可选，用于标注发生或约定日期）
+              </label>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <input
+                  ref={eventTimeInputRef}
+                  id={eventTimeInputId}
+                  type="date"
+                  data-testid="memory-event-time-input"
+                  value={form.event_time}
+                  onChange={(e) => setForm((p) => ({ ...p, event_time: e.target.value }))}
+                  className={`flex-1 min-w-0 px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-base sm:text-xs text-[#2C2520] font-mono ${INPUT_FOCUS_WARM}`}
+                />
+                {form.event_time && (
+                  <button
+                    type="button"
+                    data-testid="memory-event-time-clear-btn"
+                    onClick={() => {
+                      setForm((p) => ({ ...p, event_time: '' }));
+                      if (eventTimeInputRef.current) {
+                        eventTimeInputRef.current.value = '';
+                        eventTimeInputRef.current.focus();
+                      }
+                    }}
+                    aria-label="清空日期标签"
+                    title="清空日期标签"
+                    className={`shrink-0 px-2.5 py-2 rounded-xl border border-[#E8E0D5] bg-white text-xs text-[#6E6259] hover:bg-[#F5EFE6] hover:text-[#2C2520] transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
 
           <div className="flex items-center justify-end gap-2 pt-1">
@@ -1440,6 +1487,7 @@ function MemoryLibraryPanel({
             const isBusy = busyId === m.id;
             const isPinned = m.tier === 'pinned';
             const isSuperseded = m.status === 'superseded';
+            const dateBadge = resolveMemoryDateBadge(m);
 
             return (
               <article
@@ -1480,18 +1528,19 @@ function MemoryLibraryPanel({
                         已替代{m.superseded_by ? ` → #${m.superseded_by}` : ''}
                       </span>
                     )}
-                    {m.diary_date ? (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-[#FDF4E2] text-[#9A6520] font-mono">
-                        {m.diary_date}
-                      </span>
-                    ) : (m.event_time || m.created_at) ? (
+                    {dateBadge && (
                       <span
-                        title={m.event_time ? `事件日期：${m.event_time}` : `记录日期：${m.created_at}`}
-                        className="text-[10px] px-1.5 py-0.5 rounded-md bg-[#F4EFE6] text-[#6E6259] border border-[#E8E0D5] font-mono"
+                        data-testid={`memory-date-badge-${m.id}`}
+                        title={dateBadge.title}
+                        className={
+                          dateBadge.kind === 'diary'
+                            ? 'text-[10px] px-1.5 py-0.5 rounded-md bg-[#FDF4E2] text-[#9A6520] font-mono'
+                            : 'text-[10px] px-1.5 py-0.5 rounded-md bg-[#F4EFE6] text-[#6E6259] border border-[#E8E0D5] font-mono'
+                        }
                       >
-                        {(m.event_time || m.created_at).slice(0, 10)}
+                        {dateBadge.text}
                       </span>
-                    ) : null}
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
