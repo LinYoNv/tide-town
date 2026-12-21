@@ -551,19 +551,21 @@ async def test_m3_06_batch_summarize_imprint_polarity_antipollution_and_json_ret
         src_ids = json.loads(soda["source_msg_ids_json"])
         assert set(src_ids) == {m1["id"], m2["id"], m3["id"]}
 
-        # 2. Negated preference keeps polarity='negate'
+        # 2. Negated preference keeps polarity='negate' and receives default date tag from base_local_date
         coriander = next(r for r in rows if "香菜" in r["content"])
         assert coriander["polarity"] == "negate"
+        assert coriander["event_time"] == "2026-12-01"
 
         # 3. Relative date '明天' resolved to absolute '2026-12-02'
         plan = next(r for r in rows if "露台" in r["content"] and r["tier"] == "atom")
         assert "2026-12-02" in plan["content"]
         assert plan["event_time"] == "2026-12-02"
 
-        # 4. Self-experience stored as first-person tier='self_experience'
+        # 4. Self-experience stored as first-person tier='self_experience' with date tag
         self_exps = [r for r in rows if r["tier"] == "self_experience"]
         assert len(self_exps) == 1
         assert 40 <= len(self_exps[0]["content"]) <= 120
+        assert self_exps[0]["event_time"] == "2026-12-01"
 
         # 5. Graph edges: valid edge kept, hearsay edge ('榴莲') rejected
         edges = await db.fetchall("SELECT * FROM memory_graph_edges WHERE character_id = 'char_a'")

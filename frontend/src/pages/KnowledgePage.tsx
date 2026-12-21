@@ -903,6 +903,7 @@ interface MemoryFormState {
   durability: MemoryDurability;
   imprint_level: MemoryImprintLevel;
   diary_date: string;
+  event_time: string;
   subject: string;
   polarity: MemoryPolarity;
   content: string;
@@ -918,6 +919,7 @@ const DEFAULT_MEMORY_FORM: MemoryFormState = {
   durability: 'normal',
   imprint_level: 'normal',
   diary_date: '',
+  event_time: '',
   subject: '',
   polarity: 'affirm',
   content: '',
@@ -1014,6 +1016,7 @@ function MemoryLibraryPanel({
         ? m.imprint_level
         : 'normal') as MemoryImprintLevel,
       diary_date: m.diary_date ?? '',
+      event_time: m.event_time ?? '',
       subject: m.subject,
       polarity: m.polarity === 'negate' ? 'negate' : 'affirm',
       content: m.content,
@@ -1042,6 +1045,7 @@ function MemoryLibraryPanel({
       durability: form.tier === 'pinned' || form.imprint_level === 'imprint' ? 'pinned' : form.durability,
       imprint_level: form.imprint_level,
       diary_date: form.tier === 'diary' && form.diary_date.trim() ? form.diary_date.trim() : null,
+      event_time: form.event_time.trim() ? form.event_time.trim() : null,
       subject: form.subject.trim(),
       polarity: form.polarity,
       content: form.content,
@@ -1349,7 +1353,7 @@ function MemoryLibraryPanel({
             />
           </label>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <label className="block space-y-1 min-w-0">
               <span className="text-[11px] font-medium text-[#6E6259]">
                 刻骨原话摘录（evidence_excerpt，可选）
@@ -1373,6 +1377,20 @@ function MemoryLibraryPanel({
                 onChange={(e) => setForm((p) => ({ ...p, topics_text: e.target.value }))}
                 placeholder="例如：饮食偏好, 天台约定"
                 className={`w-full min-w-0 px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs ${INPUT_FOCUS_WARM}`}
+              />
+            </label>
+
+            <label className="block space-y-1 min-w-0">
+              <span className="text-[11px] font-medium text-[#6E6259]">
+                日期标签（event_time，YYYY-MM-DD）
+              </span>
+              <input
+                type="text"
+                data-testid="memory-event-time-input"
+                value={form.event_time}
+                onChange={(e) => setForm((p) => ({ ...p, event_time: e.target.value }))}
+                placeholder="例如：2026-12-21"
+                className={`w-full min-w-0 px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-mono ${INPUT_FOCUS_WARM}`}
               />
             </label>
           </div>
@@ -1462,11 +1480,18 @@ function MemoryLibraryPanel({
                         已替代{m.superseded_by ? ` → #${m.superseded_by}` : ''}
                       </span>
                     )}
-                    {m.diary_date && (
+                    {m.diary_date ? (
                       <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-[#FDF4E2] text-[#9A6520] font-mono">
                         {m.diary_date}
                       </span>
-                    )}
+                    ) : (m.event_time || m.created_at) ? (
+                      <span
+                        title={m.event_time ? `事件日期：${m.event_time}` : `记录日期：${m.created_at}`}
+                        className="text-[10px] px-1.5 py-0.5 rounded-md bg-[#F4EFE6] text-[#6E6259] border border-[#E8E0D5] font-mono"
+                      >
+                        {(m.event_time || m.created_at).slice(0, 10)}
+                      </span>
+                    ) : null}
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">

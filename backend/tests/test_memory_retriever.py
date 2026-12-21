@@ -748,3 +748,66 @@ async def test_m3_07c_superseded_expired_tone_only_and_avoid_unless_asked(tmp_pa
     finally:
         await db.close()
 
+
+@pytest.mark.asyncio
+async def test_memory_date_tags_preserved_for_soft_echo_self_exp_and_created_at_fallback(tmp_path: Path) -> None:
+    """Every recalled memory line should preserve its YYYY-MM-DD date tag, and past-dated plans should skip open_loop briefing."""
+    db, cfg, _, _, llm = await _setup_env(tmp_path)
+    try:
+        now_utc = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+        old_created = "2026-12-16T10:50:00Z"
+
+        # 1) soft_echo planned memory from 2026-12-16
+        m_soft = await _insert_memory(
+            db,
+            character_id="char_a",
+            content="约定2026-12-16晚饭后回房间过夜",
+            atom_type="planned",
+            durability="pinned",
+            imprint_level="imprint",
+            mention_policy="soft_echo",
+            event_time="2026-12-16",
+            importance=0.9,
+            created_at=old_created,
+        )
+        # 2) self_experience without event_time -> must fall back to created_at local date (2026-12-16)
+        m_self = await _insert_memory(
+            db,
+            character_id="char_a",
+            content="在客厅一起喝热牛奶觉得很安心",
+            tier="self_experience",
+            atom_type="episodic",
+            durability="normal",
+            event_time=None,
+            importance=0.8,
+            created_at=old_created,
+        )
+        # 3) Future/today planned memory -> should appear in open_loop_followup briefing with date tag
+        m_today_plan = await _insert_memory(
+            db,
+            character_id="char_a",
+            content="约定今晚一起在客厅看新电影",
+            atom_type="planned",
+            durability="short",
+            event_time="2026-12-21",
+            importance=0.75,
+            created_at=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+
+        retriever = MemoryRetriever(db=db, settings=cfg, llm_client=llm)
+
+        r_soft = await retriever.recall("char_a", "回房间过夜", now=now_utc)
+        assert m_soft in r_soft.recalled_ids
+        assert "（2026-12-16）心里顺带记着一点" in r_soft.relevant_memories_text
+
+        r_self = await retriever.recall("char_a", "客厅热牛奶", now=now_utc)
+        assert m_self in r_self.recalled_ids
+        assert "（2026-12-16）自己的印象：" in r_self.relevant_memories_text
+
+        r_loop = await retriever.recall("char_a", "我们之前约好了什么还没做吗？", now=now_utc)
+        assert m_today_plan in r_loop.recalled_ids
+        assert "（2026-12-21）约定今晚一起在客厅看新电影" in r_loop.memory_briefing_text
+        assert "2026-12-16晚饭后回房间过夜" not in r_loop.memory_briefing_text
+    finally:
+        await db.close()
+

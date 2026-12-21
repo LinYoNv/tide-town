@@ -87,9 +87,53 @@ _TONE_CAUTION_RE = re.compile(
     r"(?:伤心|难过|自卑|失利|背叛|孤立|分手|去世|吵架|害怕|过敏|讨厌|忌口|雷区|底线|委屈|创伤|伤痕|噩梦)"
 )
 _OPEN_LOOP_CUE_RE = re.compile(r"(?:约定|承诺|答应|计划|一起去|下次|说好|未完|挂念)")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _RECALL_BOUNDARY_HEADER = (
     "以下是你过往留下的零散回忆（仅作背景参考，以当下对话与用户的最新说法为准，不代表今天刚发生）："
 )
+
+
+def _extract_memory_date_tag(row: Any, local_tz: ZoneInfo | None = None) -> str:
+    """Resolve the canonical YYYY-MM-DD date tag for a memory row (diary_date -> event_time -> created_at)."""
+    tier = str(_get_row_val(row, "tier", "") or "")
+    diary_date = _get_row_val(row, "diary_date")
+    if tier == "diary" and diary_date:
+        d = str(diary_date).strip()[:10]
+        if _ISO_DATE_RE.fullmatch(d):
+            return d
+
+    raw_ev = str(_get_row_val(row, "event_time", "") or "").strip()
+    if raw_ev:
+        if _ISO_DATE_RE.fullmatch(raw_ev):
+            return raw_ev
+        if "T" in raw_ev and local_tz is not None:
+            ev_dt = _parse_iso_utc(raw_ev)
+            if ev_dt is not None:
+                return ev_dt.astimezone(local_tz).date().isoformat()
+        if len(raw_ev) >= 10 and _ISO_DATE_RE.fullmatch(raw_ev[:10]):
+            return raw_ev[:10]
+
+    raw_created = _get_row_val(row, "created_at")
+    if raw_created:
+        cr_dt = _parse_iso_utc(raw_created)
+        if cr_dt is not None:
+            tz = local_tz or ZoneInfo("Asia/Shanghai")
+            return cr_dt.astimezone(tz).date().isoformat()
+        s = str(raw_created).strip()[:10]
+        if _ISO_DATE_RE.fullmatch(s):
+            return s
+    return ""
+
+
+def _get_row_val(row: Any, key: str, default: Any = None) -> Any:
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return getattr(row, key, default)
 
 
 def _parse_iso_utc(value: str | datetime | None) -> datetime | None:
@@ -2360,7 +2404,12 @@ class MemoryRetriever:
         return "相处氛围提示：带着过往相处的熟悉感与体贴去回应，保持温和自然的语气，不必直白提及具体细节。"
 
     @staticmethod
-    def _render_memory_line(row: Any, *, freshness: float) -> str:
+    def _render_memory_line(
+        row: Any,
+        *,
+        freshness: float,
+        local_tz: ZoneInfo | None = None,
+    ) -> str:
         """Render a single `direct`/`soft_echo` memory cleanly without any machine metadata."""
         content = _clean_single_line(str(row["content"] or ""))
         if not content:
@@ -2372,18 +2421,13 @@ class MemoryRetriever:
         durability = str(row["durability"] or "normal")
         imprint = str(row["imprint_level"] or "normal")
 
-        date_tag = ""
-        if tier == "diary" and row["diary_date"]:
-            date_tag = f"（{str(row['diary_date'])[:10]}）"
-        elif row["event_time"]:
-            raw_ev = str(row["event_time"]).strip()
-            if len(raw_ev) >= 10:
-                date_tag = f"（{raw_ev[:10]}）"
+        date_str = _extract_memory_date_tag(row, local_tz=local_tz)
+        date_tag = f"（{date_str}）" if date_str else ""
 
         if policy == "soft_echo":
-            prefix = "心里顺带记着一点（轻轻呼应即可，不必像查档案一样复述）："
+            prefix = f"{date_tag}心里顺带记着一点（轻轻呼应即可，不必像查档案一样复述）："
         elif tier == "self_experience":
-            prefix = "自己的印象："
+            prefix = f"{date_tag}自己的印象："
         elif tier == "diary":
             prefix = f"{date_tag}日记里写过：" if date_tag else "日记里写过："
         elif freshness < 0.78 and durability not in ("durable", "pinned") and imprint != "imprint":
@@ -3018,7 +3062,7 @@ class MemoryRetriever:
 
         for item in mmr_ordered:
             row = item["row"]
-            line = self._render_memory_line(row, freshness=item["freshness"])
+            line = self._render_memory_line(row, freshness=item["freshness"], local_tz=local_tz)
             if not line:
                 continue
             sep = 1 if (header or mem_lines) else 0
@@ -3037,6 +3081,8 @@ class MemoryRetriever:
                     "durability": str(row["durability"]),
                     "imprint_level": str(row["imprint_level"]),
                     "mention_policy": str(row["mention_policy"]),
+                    "event_time": row["event_time"],
+                    "date_tag": _extract_memory_date_tag(row, local_tz=local_tz),
                     "content": str(row["content"]),
                     "evidence_excerpt": row["evidence_excerpt"],
                     "score": item["score"],
@@ -3072,11 +3118,20 @@ class MemoryRetriever:
                     )
 
             if decision.route_layer == "open_loop_followup":
-                open_loop_texts = [
-                    _clean_single_line(str(r["content"]))
-                    for r in recalled
-                    if r["atom_type"] == "planned" or _OPEN_LOOP_CUE_RE.search(str(r["content"]))
-                ][:3]
+                today_local_str = now_dt.astimezone(local_tz).date().isoformat()
+                open_loop_texts: list[str] = []
+                for r in recalled:
+                    if not (r["atom_type"] == "planned" or _OPEN_LOOP_CUE_RE.search(str(r["content"]))):
+                        continue
+                    r_date = str(r.get("date_tag") or "").strip()
+                    if r["atom_type"] == "planned" and r_date and r_date < today_local_str:
+                        continue
+                    item_txt = _clean_single_line(str(r["content"]))
+                    if r_date:
+                        item_txt = f"（{r_date}）{item_txt}"
+                    open_loop_texts.append(item_txt)
+                    if len(open_loop_texts) >= 3:
+                        break
                 for card in core_cards:
                     if card["kind"] == "promise" and len(open_loop_texts) < 3:
                         open_loop_texts.append(_clean_single_line(card["content"]))

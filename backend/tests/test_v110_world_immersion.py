@@ -1077,17 +1077,62 @@ async def test_p2_planned_memories_filter_expired_and_future_before_limit(tmp_pa
         sched_svc = ScheduleService(db=db, settings=settings, llm_client=stub_llm)
         continuity = await sched_svc._load_planner_continuity_context("char_a", target_date, now_utc)
         assert continuity["active_plans"] == [
-            "有效低优约定一：下午去旧书市集淘黑胶",
-            "有效低优约定二：傍晚一起在港口长椅看海鸥",
+            "（2026-12-18）有效低优约定一：下午去旧书市集淘黑胶",
+            "（2026-12-18）有效低优约定二：傍晚一起在港口长椅看海鸥",
         ]
 
         await sched_svc.generate_daily_schedule("char_a", local_date=target_date, now=now_dt)
         assert len(stub_llm.calls) == 1
         prompt = stub_llm.calls[0]["messages"][-1]["content"]
-        assert "有效低优约定一：下午去旧书市集淘黑胶" in prompt
-        assert "有效低优约定二：傍晚一起在港口长椅看海鸥" in prompt
+        assert "（2026-12-18）有效低优约定一：下午去旧书市集淘黑胶" in prompt
+        assert "（2026-12-18）有效低优约定二：傍晚一起在港口长椅看海鸥" in prompt
         assert "过期高优约定_" not in prompt
         assert "未来尚未生效约定_" not in prompt
         assert "刚好到期边界约定_等于now" not in prompt
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_planned_memories_filter_past_event_time_and_render_date_tag(tmp_path: Path) -> None:
+    """Past-dated planned memories (event_time < target_date, valid_to NULL) must NOT repeat in daily planner."""
+    db, settings = await _init_world_db(tmp_path)
+    try:
+        target_date = "2026-12-21"
+        now_dt = datetime(2026, 12, 21, 0, 30, tzinfo=TZ)
+        now_utc = now_dt.astimezone(timezone.utc)
+        now_iso = _utc_iso(now_utc)
+
+        # Past-dated pinned planned memory (simulating 12-16 promise with valid_to=NULL)
+        past_plan = "2026-12-16晚饭后回房间过夜"
+        await db.execute_write(
+            """
+            INSERT INTO memories (
+              character_id, tier, atom_type, durability, imprint_level,
+              subject, polarity, content, tokenized_content,
+              topics_json, importance, salience, event_time, valid_from, valid_to, status, created_at, updated_at
+            )
+            VALUES ('char_a', 'atom', 'planned', 'pinned', 'imprint', '', 'affirm', ?, ?, '["约定"]', 0.95, 0.95, '2026-12-16', NULL, NULL, 'active', ?, ?)
+            """,
+            (past_plan, tokenize_zh(past_plan), now_iso, now_iso),
+        )
+
+        # Today-dated planned memory (lower importance, must still be included with date tag)
+        today_plan = "晚上一起在客厅看电影"
+        await db.execute_write(
+            """
+            INSERT INTO memories (
+              character_id, tier, atom_type, durability, imprint_level,
+              subject, polarity, content, tokenized_content,
+              topics_json, importance, salience, event_time, valid_from, valid_to, status, created_at, updated_at
+            )
+            VALUES ('char_a', 'atom', 'planned', 'short', 'normal', '', 'affirm', ?, ?, '["约定"]', 0.70, 0.70, '2026-12-21', NULL, NULL, 'active', ?, ?)
+            """,
+            (today_plan, tokenize_zh(today_plan), now_iso, now_iso),
+        )
+
+        sched_svc = ScheduleService(db=db, settings=settings, llm_client=_StubLLM([_valid_planner_json()]))
+        continuity = await sched_svc._load_planner_continuity_context("char_a", target_date, now_utc)
+        assert continuity["active_plans"] == ["（2026-12-21）晚上一起在客厅看电影"]
     finally:
         await db.close()
