@@ -1428,6 +1428,8 @@ class MemorySummarizer:
                     event_time = ev_date or ev_resolved
                 elif resolved_date:
                     event_time = resolved_date
+                else:
+                    event_time = base_local_date.isoformat()
 
                 try:
                     importance = max(0.0, min(1.0, float(fact.get("importance", 0.55))))
@@ -1534,7 +1536,7 @@ class MemorySummarizer:
                             "importance": 0.6,
                             "salience": 0.6,
                             "mention_policy": "direct",
-                            "event_time": res_date,
+                            "event_time": base_local_date.isoformat(),
                         }
                     )
                 else:
@@ -1571,7 +1573,7 @@ class MemorySummarizer:
                             "importance": 0.55,
                             "salience": 0.55,
                             "mention_policy": "soft_echo",
-                            "event_time": res_exp_date,
+                            "event_time": base_local_date.isoformat(),
                         }
                     )
                 else:
@@ -1801,6 +1803,7 @@ class MemorySummarizer:
                                 UPDATE memories
                                 SET importance = ?, salience = ?, imprint_level = ?, durability = ?,
                                     evidence_excerpt = ?, tokenized_content = ?, topics_json = ?,
+                                    event_time = COALESCE(NULLIF(TRIM(event_time), ''), ?),
                                     source_msg_ids_json = ?, updated_at = ?
                                 WHERE id = ? AND character_id = ?
                                 """,
@@ -1812,6 +1815,7 @@ class MemorySummarizer:
                                     eff_excerpt,
                                     eff_tok,
                                     json.dumps(new_topics, ensure_ascii=False),
+                                    cand.get("event_time"),
                                     json.dumps(new_sources),
                                     now_iso,
                                     merge_id,
@@ -2349,7 +2353,7 @@ class MemorySummarizer:
                                 imp,
                                 imp,
                                 mp,
-                                res_date,
+                                res_date or base_local_date.isoformat(),
                                 json.dumps(src_ids),
                                 now_iso,
                                 now_iso,
@@ -2460,7 +2464,7 @@ class MemorySummarizer:
                             imp,
                             imp,
                             mp,
-                            res_date,
+                            res_date or base_local_date.isoformat(),
                             json.dumps(src_ids),
                             now_iso,
                             now_iso,

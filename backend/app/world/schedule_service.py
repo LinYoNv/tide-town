@@ -3905,9 +3905,10 @@ class ScheduleService:
             logger.warning("Failed loading yesterday diary for planner (char=%s): %s", character_id, exc)
 
         try:
+            local_tz = await self._get_timezone()
             plan_rows = await self.db.fetchall(
                 """
-                SELECT id, content, valid_from, valid_to
+                SELECT id, content, event_time, created_at, valid_from, valid_to
                 FROM memories
                 WHERE character_id = ?
                   AND status = 'active'
@@ -3968,9 +3969,42 @@ class ScheduleService:
                                 character_id,
                             )
                             continue
+
+                raw_ev = str(row["event_time"] or "").strip()
+                ev_date_str = ""
+                if raw_ev:
+                    if _DATE_RE.fullmatch(raw_ev):
+                        ev_date_str = raw_ev
+                    else:
+                        ev_dt = _parse_iso_utc(raw_ev)
+                        if ev_dt is not None:
+                            ev_date_str = ev_dt.astimezone(local_tz).date().isoformat()
+                        elif len(raw_ev) >= 10 and _DATE_RE.fullmatch(raw_ev[:10]):
+                            ev_date_str = raw_ev[:10]
+                if not ev_date_str:
+                    raw_created = str(row["created_at"] or "").strip()
+                    created_dt = _parse_iso_utc(raw_created)
+                    if created_dt is not None:
+                        ev_date_str = created_dt.astimezone(local_tz).date().isoformat()
+                    elif len(raw_created) >= 10 and _DATE_RE.fullmatch(raw_created[:10]):
+                        ev_date_str = raw_created[:10]
+
+                if not raw_vt and ev_date_str and ev_date_str < target_date:
+                    skipped_expired += 1
+                    logger.debug(
+                        "Skipped past-dated planned memory id=%s (event_time=%s < %s) for char=%s",
+                        row["id"],
+                        raw_ev,
+                        target_date,
+                        character_id,
+                    )
+                    continue
+
                 text = _truncate_clean(str(row["content"] or ""), 60)
-                if text and text not in active_plans:
-                    active_plans.append(text)
+                if text:
+                    tagged = f"（{ev_date_str}）{text}" if ev_date_str else text
+                    if tagged not in active_plans:
+                        active_plans.append(tagged)
                 if len(active_plans) >= 2:
                     break
             if skipped_expired > 0 or skipped_not_yet_valid > 0:
