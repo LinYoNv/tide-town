@@ -2,13 +2,17 @@ import { useId, useMemo, useRef, useState, type ClipboardEvent, type FormEvent }
 import { AlertCircle, Check, Loader2, PlugZap, Plus, Radar, Search, Trash2, X } from 'lucide-react';
 import {
   CAPABILITY_LABELS,
+  DECISION_CAPABILITY_SCOPE_LABEL,
+  extractModelTestWarning,
   formatModelTestBadge,
+  formatModelTestFailureDiagnostic,
   getDecisionProtocolEndpointHint,
   getProtocolCapabilities,
   getProtocolOption,
   inferDecisionProtocolForModel,
   mergeModelIds,
   parseModelIds,
+  redactDiagnosticText,
   resolveModelCapability,
   type ModelCapability,
 } from '../../lib/providerProtocolHelpers';
@@ -47,6 +51,16 @@ export interface ProviderModelListProps {
    * sharing a model id stay unique. Single-owner lists keep the provider-scoped ids.
    */
   keyId?: string;
+  /**
+   * Optional quick-bind callback for `capability === 'decision'` rows to populate the
+   * `decision_default` route draft without manually re-selecting provider and model.
+   */
+  onSetAsDefaultDecision?: (modelId: string) => void;
+  /**
+   * Currently bound `decision_default` model ID on this owner (provider + keyId),
+   * rendered as an active indicator instead of a redundant quick-bind button.
+   */
+  activeDefaultDecisionModelId?: string | null;
 }
 
 type SavingAction = { kind: 'add' } | { kind: 'probe' } | { kind: 'remove'; modelId: string };
@@ -91,9 +105,11 @@ function describeProbeError(error: ProviderProbeResponse['error']): string {
 
 function buildTestTitle(result: ProviderModelTestResult): string {
   const previewLabel = result.mode === 'decision' ? '决策摘要' : '回复';
+  const warningText = result.ok ? extractModelTestWarning(result) : null;
   return [
     result.ok ? result.reply_preview && `${previewLabel}：${result.reply_preview}` : result.error || result.message,
-    result.endpoint_url,
+    warningText && `注意：${warningText}`,
+    result.endpoint_url && redactDiagnosticText(result.endpoint_url),
     '点击重新测试',
   ]
     .filter(Boolean)
@@ -139,6 +155,8 @@ export function ProviderModelList({
   onTestModel,
   testIds,
   keyId,
+  onSetAsDefaultDecision,
+  activeDefaultDecisionModelId,
 }: ProviderModelListProps) {
   const uid = useId();
   const headingId = `${uid}-heading`;
@@ -623,9 +641,17 @@ export function ProviderModelList({
             const isTesting = testState?.status === 'testing';
             const result = testState?.status === 'done' ? testState.result : null;
             const isRemoving = saving?.kind === 'remove' && saving.modelId === modelId;
+            const isActiveDefaultDecision =
+              capability === 'decision' &&
+              Boolean(activeDefaultDecisionModelId) &&
+              activeDefaultDecisionModelId === modelId;
+            const successWarning =
+              result && result.ok ? extractModelTestWarning(result) : null;
+            const failureDiag =
+              result && !result.ok ? formatModelTestFailureDiagnostic(result) : null;
             return (
               <li key={modelId} className="flex items-start gap-2 px-3 py-2 min-w-0">
-                <div className="flex-1 min-w-0 space-y-1 pt-1.5">
+                <div className="flex-1 min-w-0 space-y-1.5 pt-1.5">
                   <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                     <span className="font-mono text-xs sm:text-sm font-medium text-[#2C2520] break-all">
                       {modelId}
@@ -633,8 +659,10 @@ export function ProviderModelList({
                     <span
                       title={
                         decisionEndpointHint
-                          ? `读空气决策模型 · 将自动走 ${decisionEndpointHint}`
-                          : undefined
+                          ? `${DECISION_CAPABILITY_SCOPE_LABEL} · 将自动走 ${decisionEndpointHint}`
+                          : capability === 'decision'
+                            ? DECISION_CAPABILITY_SCOPE_LABEL
+                            : undefined
                       }
                       className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${CAPABILITY_TAG_CLASS[capability]}`}
                     >
@@ -642,12 +670,32 @@ export function ProviderModelList({
                     </span>
                     {isCrossProtocolDecision && (
                       <span
-                        title={`通用协议下自动识别为决策模型，测试与读空气将自动走 ${decisionEndpointHint}`}
+                        title={`通用协议下自动识别为${DECISION_CAPABILITY_SCOPE_LABEL}，将自动走 ${decisionEndpointHint}`}
                         className="px-1.5 py-0.5 rounded bg-[#F5F9F8] border border-[#CBE5DE] text-[#1E5A50] text-[10px] font-mono shrink-0"
                       >
                         将自动走 {decisionEndpointHint}
                       </span>
                     )}
+                    {capability === 'decision' &&
+                      onSetAsDefaultDecision &&
+                      (isActiveDefaultDecision ? (
+                        <span
+                          data-testid={`model-default-decision-active-${rowTestIdScope}-${modelId}`}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#E7F4F1] border border-[#B7DDD3] text-[#1E5A50] text-[10px] font-semibold shrink-0"
+                        >
+                          <Check className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                          <span>当前默认决策</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid={`model-set-default-decision-${rowTestIdScope}-${modelId}`}
+                          onClick={() => onSetAsDefaultDecision(modelId)}
+                          className={`inline-flex items-center gap-1 min-h-[26px] pointer-coarse:min-h-11 px-2 py-0.5 rounded-md bg-[#F5F9F8] hover:bg-[#E7F4F1] border border-[#CBE5DE] text-[#1E5A50] text-[10px] font-medium shrink-0 motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
+                        >
+                          <span>设为默认决策</span>
+                        </button>
+                      ))}
                   </div>
                   <div role="status" aria-live="polite" className="empty:sr-only">
                     {isTesting ? (
@@ -655,20 +703,62 @@ export function ProviderModelList({
                         <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" />
                         测试中…
                       </span>
-                    ) : result ? (
-                      <button
-                        type="button"
-                        onClick={() => void handleTest(modelId)}
-                        title={buildTestTitle(result)}
-                        aria-label={`${formatModelTestBadge(result)}，点击重新测试`}
-                        className={`max-w-full px-1.5 py-0.5 rounded-md border text-[11px] font-medium tabular-nums text-left break-words cursor-pointer ${FOCUS_RING} ${
-                          result.ok
-                            ? 'bg-[#ECF4EE] border-[#C9E0CF] text-[#2F543E]'
-                            : 'bg-[#FDF0EF] border-[#F3C4C1] text-[#9E2F2A]'
-                        }`}
+                    ) : result && result.ok ? (
+                      <div className="space-y-1 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleTest(modelId)}
+                          title={buildTestTitle(result)}
+                          aria-label={`${formatModelTestBadge(result)}${successWarning ? `，${successWarning}` : ''}，点击重新测试`}
+                          className={`max-w-full px-1.5 py-0.5 rounded-md border text-[11px] font-medium tabular-nums text-left break-words cursor-pointer bg-[#ECF4EE] border-[#C9E0CF] text-[#2F543E] ${FOCUS_RING}`}
+                        >
+                          {formatModelTestBadge(result)}
+                        </button>
+                        {successWarning && (
+                          <p
+                            data-testid={`model-test-warning-${rowTestIdScope}-${modelId}`}
+                            className="flex items-start gap-1.5 rounded-lg bg-[#FEF6E7] border border-[#ECC88B] px-2 py-1 text-[11px] leading-snug text-[#7C4612] break-words"
+                          >
+                            <AlertCircle
+                              className="w-3.5 h-3.5 text-[#B86A14] shrink-0 mt-0.5"
+                              aria-hidden="true"
+                            />
+                            <span>{successWarning}</span>
+                          </p>
+                        )}
+                      </div>
+                    ) : failureDiag ? (
+                      <div
+                        data-testid={`model-test-error-${rowTestIdScope}-${modelId}`}
+                        className="rounded-lg bg-[#FDF0EF] border border-[#F3C4C1] px-2.5 py-2 text-[11px] text-[#9E2F2A] space-y-1 min-w-0"
                       >
-                        {formatModelTestBadge(result)}
-                      </button>
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span className="font-semibold">测试失败</span>
+                            {failureDiag.statusLabel && (
+                              <span className="px-1.5 py-px rounded bg-white/80 border border-[#F3C4C1] font-mono text-[10px] font-semibold tabular-nums">
+                                {failureDiag.statusLabel}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleTest(modelId)}
+                            className={`px-1.5 py-0.5 rounded bg-white/80 hover:bg-white border border-[#EAB7B3] text-[10px] font-medium text-[#9E2F2A] shrink-0 cursor-pointer ${FOCUS_RING}`}
+                          >
+                            重试
+                          </button>
+                        </div>
+                        <p className="leading-relaxed break-words whitespace-pre-wrap text-[#7E231F]">
+                          {failureDiag.errorText}
+                        </p>
+                        {failureDiag.endpointUrl && (
+                          <p className="font-mono text-[10px] leading-snug text-[#8C4A46] break-all">
+                            端点：{failureDiag.endpointUrl}
+                          </p>
+                        )}
+                      </div>
                     ) : null}
                   </div>
                 </div>

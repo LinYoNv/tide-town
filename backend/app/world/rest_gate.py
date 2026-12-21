@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
 import re
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
+from app.llm.decision_client import DecisionQuestion
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +26,11 @@ DEFAULT_WAKEUP_MAX_AGE_HOURS: int = 18
 DEFAULT_WAKEUP_LIMIT_PER_ROOM: int = 20
 MANUAL_WAKE_HOLD_CONFIG_KEY: str = "in_person_manual_wake_timestamps"
 DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES: int = 20
+PHONE_EMERGENCY_DECISION_THRESHOLD: float = 0.78
+DEFAULT_PHONE_EMERGENCY_DECISION_TIMEOUT_S: float = 2.5
+_DECISION_ROUTE_UNCONFIGURED_CODES: frozenset[str] = frozenset(
+    {"ERR_DECISION_ROUTE_UNCONFIGURED", "ERR_PROTOCOL_PURPOSE_MISMATCH"}
+)
 
 _TRUE_STRINGS: frozenset[str] = frozenset({"true", "1", "yes", "on", "y", "t"})
 _FALSE_STRINGS: frozenset[str] = frozenset({"false", "0", "no", "off", "n", "f", "", "none", "null"})
@@ -90,6 +99,10 @@ def _is_sleep_closing_message(text: str) -> bool:
     if _SLEEP_ANTI_CLOSING_RE.search(raw):
         return False
     return bool(_SLEEP_CLOSING_RE.search(raw))
+
+
+# Public single-source-of-truth alias shared with background_life.py.
+is_sleep_closing_message = _is_sleep_closing_message
 
 
 def _ensure_utc(dt: datetime | None) -> datetime:
@@ -416,11 +429,182 @@ def is_emergency_message(text: str) -> bool:
 class RestGate:
     """Zero-new-table sleep gate & wakeup unread collector."""
 
-    def __init__(self, db: Database, settings: Settings) -> None:
+    def __init__(
+        self,
+        db: Database,
+        settings: Settings,
+        decision_client: Any = None,
+    ) -> None:
         self.db = db
         self.settings = settings
+        self.decision_client = decision_client
 
-    async def evaluate_phone_message(self, character_id: str, text: str) -> dict[str, Any]:
+    async def _has_active_decision_route(self, client: Any) -> bool:
+        if client is None or not callable(getattr(client, "decide", None)):
+            return False
+        has_fn = getattr(client, "has_active_decision_route", None)
+        if callable(has_fn):
+            try:
+                active = has_fn("decision_default")
+                if inspect.isawaitable(active):
+                    active = await active
+                return bool(active)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("RestGate has_active_decision_route check failed: %s", exc)
+                return False
+        resolve_fn = getattr(client, "resolve_decision_route", None)
+        if callable(resolve_fn):
+            try:
+                resolved = resolve_fn("decision_default")
+                if inspect.isawaitable(resolved):
+                    resolved = await resolved
+                if resolved is None:
+                    return False
+                if isinstance(resolved, Mapping) and resolved.get("enabled") is False:
+                    return False
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("RestGate resolve_decision_route check failed: %s", exc)
+                return False
+        return True
+
+    async def evaluate_phone_emergency_decision(
+        self,
+        text: str,
+        *,
+        recent_context: str = "",
+        timeout_s: float | None = None,
+        decision_client: Any = None,
+    ) -> bool | None:
+        """Semantically verify whether a phone message to sleeping resident(s) is a genuine emergency.
+
+        Returns ``True`` (wake & break through sleep gate) when ``is_genuine_emergency`` noul >= 0.78,
+        ``False`` when below threshold (blocking figurative jokes like "笑得肚子疼死了"), or
+        ``None`` when unconfigured, timed out, or errored (so callers fall back to 0ms keywords).
+        """
+        raw = (text or "").strip()
+        if not raw:
+            return False
+
+        dc = decision_client if decision_client is not None else self.decision_client
+        if not await self._has_active_decision_route(dc):
+            return None
+
+        state_parts = ["【场景】角色正在熟睡，用户发来一条手机消息。"]
+        clean_ctx = " ".join(str(recent_context or "").split()).strip()
+        if clean_ctx:
+            state_parts.append(f"【近期上下文】{clean_ctx[:240]}")
+        state_parts.append(f"【用户手机消息】{raw[:500]}")
+        state_text = "\n".join(state_parts)
+
+        questions = {
+            "is_genuine_emergency": DecisionQuestion(
+                type="noul",
+                instructions=(
+                    "判断这条手机消息是否属于必须立刻破门吵醒熟睡者的**真实紧急状况**"
+                    "（例如：真实受伤、下楼崴脚动不了、高烧/急病、火灾/煤气泄漏、迷路遇险、钥匙丢了被锁门外回不去、真诚紧急求助）。\n"
+                    "严格排除夸张玩笑、网络热梗、比喻或轻松吐槽（例如「笑得肚子疼死了」「快救命这题太难了」「气得要昏倒了」「累死了」），"
+                    "这类非真实紧急情况必须给极低分。"
+                ),
+            )
+        }
+
+        eff_timeout = max(
+            0.2,
+            float(DEFAULT_PHONE_EMERGENCY_DECISION_TIMEOUT_S if timeout_s is None else timeout_s),
+        )
+        decide_fn = dc.decide
+        sig = inspect.signature(decide_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        candidate_kwargs: dict[str, Any] = {
+            "purpose": "decision_default",
+            "state": state_text,
+            "questions": questions,
+            "timeout_s": eff_timeout,
+            "manifest": {
+                "component": "rest_gate",
+                "task": "phone_sleep_emergency",
+                "channel": "phone",
+            },
+            "task": "phone_sleep_emergency",
+        }
+        call_kwargs = (
+            candidate_kwargs
+            if has_var_kw
+            else {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+        )
+        outer_timeout = eff_timeout + min(0.15, eff_timeout * 0.25)
+
+        try:
+            result = await asyncio.wait_for(decide_fn(**call_kwargs), timeout=outer_timeout)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Phone sleep emergency decision timed out after %.2fs; falling back to 0ms keywords",
+                eff_timeout,
+            )
+            return None
+        except AppError as exc:
+            if exc.code in _DECISION_ROUTE_UNCONFIGURED_CODES:
+                logger.info(
+                    "Phone sleep emergency decision route unconfigured (%s); falling back to 0ms keywords",
+                    exc.code,
+                )
+                return None
+            logger.warning(
+                "Phone sleep emergency decision failed (code=%s): %s; falling back to 0ms keywords",
+                exc.code,
+                exc.message,
+            )
+            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Phone sleep emergency decision raised %s: %s; falling back to 0ms keywords",
+                type(exc).__name__,
+                exc,
+            )
+            return None
+
+        raw_answers = (
+            result.get("answers")
+            if isinstance(result, Mapping)
+            else getattr(result, "answers", None)
+        )
+        ans = raw_answers.get("is_genuine_emergency") if isinstance(raw_answers, Mapping) else None
+        raw_noul = (
+            ans.get("noul")
+            if isinstance(ans, Mapping)
+            else getattr(ans, "noul", None)
+        )
+        if not isinstance(raw_noul, (int, float)) or isinstance(raw_noul, bool):
+            logger.warning(
+                "Phone sleep emergency decision missing valid noul value; falling back to 0ms keywords"
+            )
+            return None
+
+        noul_val = float(raw_noul)
+        is_emerg = noul_val >= PHONE_EMERGENCY_DECISION_THRESHOLD
+        trace_id = (
+            result.get("trace_id")
+            if isinstance(result, Mapping)
+            else getattr(result, "trace_id", None)
+        )
+        logger.info(
+            "Phone sleep emergency decision evaluated: noul=%.4f threshold=%.2f is_emergency=%s trace_id=%s",
+            noul_val,
+            PHONE_EMERGENCY_DECISION_THRESHOLD,
+            is_emerg,
+            trace_id,
+        )
+        return is_emerg
+
+    async def evaluate_phone_message(
+        self,
+        character_id: str,
+        text: str,
+        *,
+        emergency_override: bool | None = None,
+        allow_decision: bool = True,
+    ) -> dict[str, Any]:
         """Evaluate whether a phone message should reply now, wake the character, or defer while asleep."""
         gate_enabled = await is_sleep_gate_enabled(self.db)
         if not gate_enabled:
@@ -434,7 +618,24 @@ class RestGate:
         if sleep_state != "asleep":
             return {"action": "reply_now", "reason": "awake_or_disabled"}
 
-        if is_emergency_message(text):
+        should_wake_emergency = False
+        wake_reason = "emergency_keyword"
+        if emergency_override is not None:
+            should_wake_emergency = bool(emergency_override)
+            wake_reason = "emergency_decision"
+        elif allow_decision:
+            decision_verdict = await self.evaluate_phone_emergency_decision(text)
+            if decision_verdict is not None:
+                should_wake_emergency = decision_verdict
+                wake_reason = "emergency_decision"
+            else:
+                should_wake_emergency = is_emergency_message(text)
+                wake_reason = "emergency_keyword"
+        else:
+            should_wake_emergency = is_emergency_message(text)
+            wake_reason = "emergency_keyword"
+
+        if should_wake_emergency:
             now = utc_now_iso()
             async with self.db.write_transaction() as conn:
                 await conn.execute(
@@ -452,10 +653,11 @@ class RestGate:
                     now_iso=now,
                 )
             logger.info(
-                "Emergency keyword woke asleep character_id=%s; transitioning sleep_state -> awake with wake hold",
+                "Phone emergency (%s) woke asleep character_id=%s; transitioning sleep_state -> awake with wake hold",
+                wake_reason,
                 character_id,
             )
-            return {"action": "wake_and_reply", "reason": "emergency_keyword"}
+            return {"action": "wake_and_reply", "reason": wake_reason}
 
         logger.info(
             "Deferred phone message while character_id=%s is asleep (global read cursor preserved)",

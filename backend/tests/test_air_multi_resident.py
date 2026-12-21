@@ -591,14 +591,16 @@ async def test_2117_level4_three_resident_decision_protocol_antispam_cap_and_rel
                 "speak_2": {"type": "noul", "noul": 0.85},
                 "allow_followup": {"type": "noul", "noul": 0.80},
             }
-        # Followup stage: remaining unspoken peer is 白桃 (c0) -> natural add_on relay!
-        assert set(questions.keys()) == {"should_followup", "next_speaker", "followup_style"}
-        assert list(questions["next_speaker"]["criteria"].keys()) == ["c0", "STOP"]
-        assert "白桃" in questions["next_speaker"]["criteria"]["c0"]
+        # Followup stage: remaining unspoken peer is 白桃 (single eligible peer -> merged 4-way followup_action)!
+        assert set(questions.keys()) == {"followup_action"}
+        assert list(questions["followup_action"]["criteria"].keys()) == ["STOP", "banter", "add_on", "answer"]
+        assert "白桃" in questions["followup_action"]["instructions"]
         return {
-            "should_followup": {"type": "noul", "noul": 0.84},
-            "next_speaker": {"type": "choice", "choice": "c0", "probabilities": {"c0": 0.82, "STOP": 0.18}},
-            "followup_style": {"type": "choice", "choice": "add_on"},
+            "followup_action": {
+                "type": "choice",
+                "choice": "add_on",
+                "probabilities": {"STOP": 0.12, "banter": 0.06, "add_on": 0.76, "answer": 0.06},
+            },
         }
 
     def _stream(call: dict[str, Any], _idx: int) -> str:
@@ -630,7 +632,11 @@ async def test_2117_level4_three_resident_decision_protocol_antispam_cap_and_rel
         # Strictly 0 ordinary-chat llm.complete() calls!
         assert len(llm.complete_calls) == 0
         init_reqs = [r for r in decision_requests if "primary_speaker" in r["body"]["questions"]]
-        fu_reqs = [r for r in decision_requests if "should_followup" in r["body"]["questions"]]
+        fu_reqs = [
+            r
+            for r in decision_requests
+            if "followup_action" in r["body"]["questions"] or "should_followup" in r["body"]["questions"]
+        ]
         assert len(init_reqs) >= 1
         assert len(fu_reqs) == 1
         assert fu_reqs[0]["url"] == "http://judge-b.test/v1beta/decisions"
@@ -749,7 +755,7 @@ async def test_two_initial_speakers_mention_third_resident_triggers_followup_wit
             "primary_speaker": {
                 "type": "choice",
                 "choice": "c0",
-                "probabilities": {"c0": 0.76, "c1": 0.18, "c2": 0.06},
+                "probabilities": {"c0": 0.72, "c1": 0.22, "c2": 0.06},
             },
             "speak_0": {"type": "noul", "noul": 0.88},
             "speak_1": {"type": "noul", "noul": 0.74},
@@ -1582,7 +1588,7 @@ async def test_structured_info_logs_air_decision_and_air_followup(
             assert f"targets=['{CHAR_LINXI}', '{CHAR_BAITAO}']" in air_dec_logs[0]
             assert "followup=False" in air_dec_logs[0]
             assert f"reason=decision:primary={CHAR_LINXI}" in air_dec_logs[0]
-            assert f"secondary={CHAR_BAITAO}(speak=0.75)" in air_dec_logs[0]
+            assert f"secondary={CHAR_BAITAO}(speak=0.75,p=0.22)" in air_dec_logs[0]
             assert len(env["llm"].complete_calls) == 0
 
             assert len(orch_fu_logs) == 1

@@ -200,7 +200,7 @@ async def _running_live_uvicorn_app(
 
         base_url = f"http://127.0.0.1:{port}"
         container = app.state.container
-        async with AsyncClient(base_url=base_url, timeout=10.0) as client:
+        async with AsyncClient(base_url=base_url, timeout=10.0, trust_env=False) as client:
             headers = await _bootstrap_auth_and_provider(client)
             yield app, container, base_url, client, headers
     finally:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -23,6 +24,13 @@ from app.chat.air_coordinator import (
     normalize_followup_mode,
 )
 from app.chat.move_tag import StreamingMoveTagSplitter, parse_move_tags
+from app.chat.post_turn_decision import (
+    POST_TURN_STATUS_OK,
+    POST_TURN_STATUS_STALE_OR_RECALLED,
+    PostTurnDecisionBundle,
+    evaluate_post_turn_decisions,
+    has_active_decision_route_safe,
+)
 from app.chat.timeline_service import TimelineService
 from app.chat.voice_tag import (
     VOICE_MAX_CHARS_DEFAULT,
@@ -38,11 +46,13 @@ from app.chat.voice_tag import (
 )
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
+from app.image_gen import chat_image as _chat_image_mod
 from app.image_gen.chat_image import (
     detect_chat_image_intent,
     generate_image_for_message,
     resolve_chat_image_target,
 )
+from app.llm.decision_client import DecisionQuestion
 from app.prompt.composer import ComposedPrompt, PromptComposer, format_voice_directive
 from app.world.encounter_service import (
     EncounterTriggerContext,
@@ -56,6 +66,7 @@ from app.world.rest_gate import (
     is_sleep_gate_enabled,
     record_manual_wake_hold,
 )
+from app.world.state_service import classify_emotion_target
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +153,20 @@ def _get_followup_hint(style: str | None) -> str:
 _DEFAULT_MULTI_CHAR_REPLY_MODE = "serial"
 
 _IN_PERSON_ASLEEP_DEFAULT_NOTICE = "她正在熟睡，没有吵醒她"
+_IN_PERSON_SLEEP_DECISION_TIMEOUT_S: float = 2.5
+_IN_PERSON_SLEEP_WAKE_CHAR_THRESHOLD: float = 0.55
+_SLEEP_DECISION_CANCELLED = "__cancelled__"
+_VALID_SLEEP_WAKE_ACTIONS: frozenset[str] = frozenset(
+    {"quiet_care_keep_asleep", "wake_named_or_all", "emergency_wake_all"}
+)
+# Lightweight 0ms cue for mixed rooms (awake + asleep): only run semantic sleep-wake decision when
+# the message mentions a sleeping resident or touches sleep/wake/disturb semantics (0ms TTFT for normal chat).
+# Narrow `起来` via negative lookbehind so everyday compounds ("看起来不错", "听起来挺好", "我想起来") never match.
+_MIXED_ROOM_SLEEP_CUE_RE = re.compile(
+    r"(?:睡|醒|起床"
+    r"|(?<![看听想笑哭说聊拿站坐跑跳飞亮黑热冷忙急好坏多少大小高低长短慢重轻难易收藏放叠裹卷缩蜷盖拉合连加算比用做写画唱玩吃喝买装关锁躲围聚凑举抬提挂竖撑支垫架堆搭建燃烧飘吹刮下涨肿鼓皱乱闹打没不别未])起来"
+    r"|赖床|懒虫|太阳晒|被子|被窝|晚安|早安|早上好|叫她|叫他|喊她|喊他|拍她|拍他|推她|推他|摇她|摇他|晃她|晃他|吵醒|弄醒|盖好|掖好)"
+)
 
 # Explicit "do not wake / don't disturb" guard: prevents waking when user explicitly intends not to disturb
 # (emergencies still override this guard because is_emergency_message runs first).
@@ -614,6 +639,50 @@ def _preview_text(text: str, max_chars: int = 40) -> str:
     return compact[:max_chars]
 
 
+def _apply_post_turn_image_decision_safe(
+    pre_decision: Any,
+    fallback_mode: str | None,
+    fallback_reason: str,
+) -> tuple[str | None, str, str | None]:
+    """Delegate to ``chat_image.apply_post_turn_image_decision`` when available, with identical contract fallback."""
+    shared_fn = getattr(_chat_image_mod, "apply_post_turn_image_decision", None)
+    if callable(shared_fn):
+        return shared_fn(pre_decision, fallback_mode, fallback_reason)
+    if pre_decision is None:
+        return fallback_mode, fallback_reason, None
+    should_gen = (
+        pre_decision.get("should_generate")
+        if isinstance(pre_decision, dict)
+        else getattr(pre_decision, "should_generate", None)
+    )
+    if should_gen is False:
+        logger.info(
+            "Auto chat image rejected by post-turn decision (fallback_mode=%s, fallback_reason=%s)",
+            fallback_mode,
+            fallback_reason,
+        )
+        return None, "decision_rejected", None
+    if should_gen is True:
+        raw_mode = (
+            pre_decision.get("image_mode")
+            if isinstance(pre_decision, dict)
+            else getattr(pre_decision, "image_mode", None)
+        )
+        eff_mode = raw_mode if raw_mode in ("selfie", "scene") else (fallback_mode or "scene")
+        raw_target = (
+            pre_decision.get("target_char_id")
+            if isinstance(pre_decision, dict)
+            else getattr(pre_decision, "target_char_id", None)
+        )
+        pref_target = (
+            str(raw_target).strip()
+            if isinstance(raw_target, str) and raw_target.strip()
+            else None
+        )
+        return eff_mode, "decision_confirmed", pref_target
+    return fallback_mode, fallback_reason, None
+
+
 def _parse_attachments_json(raw: Any) -> list[dict[str, Any]]:
     if isinstance(raw, list):
         return [item for item in raw if isinstance(item, dict)]
@@ -727,6 +796,7 @@ class TurnOrchestrator:
         transit_service: Any = None,
         tv_service: Any = None,
         encounter_service: Any = None,
+        decision_client: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -747,9 +817,15 @@ class TurnOrchestrator:
         self.transit_service = transit_service
         self.tv_service = tv_service
         self.encounter_service = encounter_service
+        self.decision_client = decision_client
 
         self._room_turns: dict[str, _ActiveTurn] = {}
         self._room_turn_counter: dict[str, int] = {}
+        self._room_turn_ingress_seq: dict[str, int] = {}
+        self._room_ingress_seq: dict[str, int] = {}
+        self._room_ingress_tail: dict[str, asyncio.Event] = {}
+        self._room_sleep_decision_cancels: dict[str, set[asyncio.Event]] = {}
+        self._room_pending_superseded_merge: set[str] = set()
         self._room_locks: dict[str, asyncio.Lock] = {}
         self._room_runs: dict[str, list[_RoomGenerationRun]] = {}
         self._encounter_tasks: dict[str, set[_ActiveEncounterEntry]] = {}
@@ -768,6 +844,10 @@ class TurnOrchestrator:
         """Bind or update the optional RoomEncounterService instance."""
         self.encounter_service = encounter_service
 
+    def set_decision_client(self, decision_client: Any) -> None:
+        """Bind or update the optional DecisionClient instance."""
+        self.decision_client = decision_client
+
     def is_room_busy(self, room_key: str) -> bool:
         """Return True if `room_key` currently holds its room lock or has any active uncancelled run."""
         lock = self._get_room_lock(room_key)
@@ -778,8 +858,33 @@ class TurnOrchestrator:
             return True
         return False
 
-    def _cancel_room_encounters(self, room_key: str, *, reason: str = "user_room_message") -> int:
+    def _cancel_room_encounters(
+        self,
+        room_key: str,
+        *,
+        room_id: str | None = None,
+        reason: str = "user_room_message",
+    ) -> int:
         """Non-blocking immediate cancellation of any pending/running room encounter turns for `room_key`."""
+        # Immediately cancel any in-flight encounter decision in RoomEncounterService before
+        # any async sleep-wake wait or DB persist, without resetting persisted unanswered counters.
+        if self.encounter_service is not None:
+            clean_room_id = str(room_id or "").strip()
+            if not clean_room_id and isinstance(room_key, str) and room_key.startswith("room:"):
+                clean_room_id = room_key[len("room:") :].strip()
+            cancel_dec_fn = getattr(self.encounter_service, "cancel_pending_room_decision", None)
+            if clean_room_id and callable(cancel_dec_fn):
+                try:
+                    if _accepts_kwarg(cancel_dec_fn, "reason"):
+                        cancel_dec_fn(clean_room_id, reason=reason)
+                    else:
+                        cancel_dec_fn(clean_room_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "encounter_service.cancel_pending_room_decision failed (room_id=%s): %s",
+                        clean_room_id,
+                        exc,
+                    )
         entries = self._encounter_tasks.pop(room_key, None)
         if not entries:
             return 0
@@ -1627,7 +1732,13 @@ class TurnOrchestrator:
         reply_content: str = "",
         voice_plan: dict[str, Any] | None = None,
         skip_schedule_revisor: bool = False,
-    ) -> None:
+        pre_schedule_decision: Any = None,
+        pre_emotion: Any = None,
+        pre_curation: Any = None,
+        allow_standalone_decision: bool = True,
+        include_immediate_hooks: bool = True,
+        include_decision_hooks: bool = True,
+    ) -> asyncio.Task[Any] | None:
         if (
             self.state_service is None
             and self.schedule_service is None
@@ -1636,7 +1747,7 @@ class TurnOrchestrator:
             and self.tts_service is None
             and self.image_gen_service is None
         ):
-            return
+            return None
 
         manifest_snapshot = manifest or {}
         recalled_ids = [
@@ -1645,6 +1756,12 @@ class TurnOrchestrator:
             if isinstance(mid, int) or str(mid).isdigit()
         ]
         should_curate = bool(manifest_snapshot.get("should_curate", False))
+        pre_curation_needs = (
+            bool(pre_curation.get("needs_curation"))
+            if isinstance(pre_curation, dict)
+            else bool(getattr(pre_curation, "needs_curation", False))
+        ) if pre_curation is not None else False
+        effective_should_curate = bool(should_curate or pre_curation_needs)
         schedule_reply_content = clean_reply_for_schedule(reply_content)
         if reply_content.strip() and not schedule_reply_content:
             logger.info(
@@ -1686,7 +1803,11 @@ class TurnOrchestrator:
             await self.memory_retriever.reinforce_memories(char_id, recalled_ids)
 
         async def _hook_mood() -> None:
-            await self.state_service.settle_interaction(char_id, user_text)
+            settle_fn = self.state_service.settle_interaction
+            if pre_emotion is not None and _accepts_kwarg(settle_fn, "pre_emotion"):
+                await settle_fn(char_id, user_text, pre_emotion=pre_emotion)
+            else:
+                await settle_fn(char_id, user_text)
 
         async def _hook_schedule_revisor() -> None:
             revise_fn = self.schedule_service.revise_from_interaction
@@ -1709,6 +1830,10 @@ class TurnOrchestrator:
                 in_person_room_id = room_key[len("room:") :].strip()
                 if in_person_room_id:
                     revise_kwargs["current_room_id"] = in_person_room_id
+            if pre_schedule_decision is not None and _accepts_kwarg(revise_fn, "pre_decision"):
+                revise_kwargs["pre_decision"] = pre_schedule_decision
+            if not allow_standalone_decision and _accepts_kwarg(revise_fn, "allow_standalone_decision"):
+                revise_kwargs["allow_standalone_decision"] = False
             res = await revise_fn(char_id, user_text, **revise_kwargs)
             if isinstance(res, dict):
                 if res.get("revised"):
@@ -1736,12 +1861,28 @@ class TurnOrchestrator:
                     )
 
         async def _hook_curate() -> None:
+            curate_fn = self.memory_summarizer.curate_from_correction
+            accepts_pre = _accepts_kwarg(curate_fn, "pre_decision")
+            if pre_curation is not None and not pre_curation_needs and not accepts_pre:
+                logger.info(
+                    "Post-turn hook 'curate' skipped by post-turn decision (needs_curation=False): "
+                    "char=%s room_key=%s trigger_msg=%s",
+                    char_id,
+                    room_key,
+                    trigger_message_id,
+                )
+                return
             curate_msg_id = reply_message_id or trigger_message_id
-            cur_res = await self.memory_summarizer.curate_from_correction(
+            curate_kwargs: dict[str, Any] = {
+                "recent_injected_ids": recalled_ids,
+                "message_id": curate_msg_id,
+            }
+            if pre_curation is not None and accepts_pre:
+                curate_kwargs["pre_decision"] = pre_curation
+            cur_res = await curate_fn(
                 char_id,
                 user_text,
-                recent_injected_ids=recalled_ids,
-                message_id=curate_msg_id,
+                **curate_kwargs,
             )
             # Broadcast only if summarizer doesn't hold ws_hub itself (avoid duplicate frames)
             if (
@@ -2033,56 +2174,59 @@ class TurnOrchestrator:
             summary_timeout = float(self.post_turn_summary_timeout_s)
             coros: list[Any] = []
 
-            # 1. Reinforce ONLY memory IDs that actually entered final PromptManifest
-            if self.memory_retriever is not None and recalled_ids:
-                coros.append(_run_hook("reinforce", _hook_reinforce(), hook_timeout))
+            if include_immediate_hooks:
+                # 1. Reinforce ONLY memory IDs that actually entered final PromptManifest
+                if self.memory_retriever is not None and recalled_ids:
+                    coros.append(_run_hook("reinforce", _hook_reinforce(), hook_timeout))
 
-            # 2. M2 mood attribution settle
-            if self.state_service is not None and user_text.strip():
-                coros.append(_run_hook("mood", _hook_mood(), hook_timeout))
+            if include_decision_hooks:
+                # 2. M2 mood attribution settle
+                if self.state_service is not None and user_text.strip():
+                    coros.append(_run_hook("mood", _hook_mood(), hook_timeout))
 
-            # 3. M2 interactive schedule revisor (trigger_message_id-fenced, scans both user_text and reply_content)
-            if self.schedule_service is not None:
-                if skip_schedule_revisor:
-                    logger.info(
-                        "Post-turn hook 'schedule_revisor' skipped by caller flag "
-                        "(char=%s room_key=%s channel=%s reply_msg=%s)",
-                        char_id,
-                        room_key,
-                        channel,
-                        reply_message_id,
-                    )
-                elif user_text.strip() or schedule_reply_content.strip():
-                    coros.append(_run_hook("schedule_revisor", _hook_schedule_revisor(), hook_timeout))
-                else:
-                    logger.info(
-                        "Post-turn hook 'schedule_revisor' skipped: empty user_text and reply_content "
-                        "(char=%s room_key=%s channel=%s trigger_msg=%s)",
-                        char_id,
-                        room_key,
-                        channel,
-                        trigger_message_id,
-                    )
+                # 3. M2 interactive schedule revisor (trigger_message_id-fenced, scans both user_text and reply_content)
+                if self.schedule_service is not None:
+                    if skip_schedule_revisor:
+                        logger.info(
+                            "Post-turn hook 'schedule_revisor' skipped by caller flag "
+                            "(char=%s room_key=%s channel=%s reply_msg=%s)",
+                            char_id,
+                            room_key,
+                            channel,
+                            reply_message_id,
+                        )
+                    elif user_text.strip() or schedule_reply_content.strip():
+                        coros.append(_run_hook("schedule_revisor", _hook_schedule_revisor(), hook_timeout))
+                    else:
+                        logger.info(
+                            "Post-turn hook 'schedule_revisor' skipped: empty user_text and reply_content "
+                            "(char=%s room_key=%s channel=%s trigger_msg=%s)",
+                            char_id,
+                            room_key,
+                            channel,
+                            trigger_message_id,
+                        )
 
-            # 4. M3 one-sentence memory curation (when turn_router flagged correction_or_explicit)
-            if (
-                self.memory_summarizer is not None
-                and should_curate
-                and not is_followup
-                and user_text.strip()
-            ):
-                coros.append(_run_hook("curate", _hook_curate(), hook_timeout))
+                # 4. M3 one-sentence memory curation (0ms turn_router OR post-turn decision recall)
+                if (
+                    self.memory_summarizer is not None
+                    and effective_should_curate
+                    and not is_followup
+                    and user_text.strip()
+                ):
+                    coros.append(_run_hook("curate", _hook_curate(), hook_timeout))
 
-            # 5. M3 async batch summarization when unsummarized visible messages reach batch_size
-            if self.memory_summarizer is not None and char_id not in self._summarizing_chars:
-                coros.append(_run_hook("memory_summarizer", _hook_memory_summarize(), summary_timeout))
+            if include_immediate_hooks:
+                # 5. M3 async batch summarization when unsummarized visible messages reach batch_size
+                if self.memory_summarizer is not None and char_id not in self._summarizing_chars:
+                    coros.append(_run_hook("memory_summarizer", _hook_memory_summarize(), summary_timeout))
 
-            # 6. M4 voice-tool / explicit L3 synthesis OR legacy auto_voice_in_phone (mutually exclusive -> zero double billing)
-            if self.tts_service is not None and reply_message_id is not None:
-                if voice_plan is not None:
-                    coros.append(_hook_voice_tts(hook_timeout))
-                elif reply_content.strip():
-                    coros.append(_run_hook("auto_tts", _hook_auto_tts(), hook_timeout))
+                # 6. M4 voice-tool / explicit L3 synthesis OR legacy auto_voice_in_phone (mutually exclusive -> zero double billing)
+                if self.tts_service is not None and reply_message_id is not None:
+                    if voice_plan is not None:
+                        coros.append(_hook_voice_tts(hook_timeout))
+                    elif reply_content.strip():
+                        coros.append(_run_hook("auto_tts", _hook_auto_tts(), hook_timeout))
 
             if coros:
                 results = await asyncio.gather(*coros, return_exceptions=True)
@@ -2099,6 +2243,7 @@ class TurnOrchestrator:
         task = asyncio.create_task(_runner())
         self._post_turn_tasks.add(task)
         task.add_done_callback(self._on_post_turn_task_done)
+        return task
 
     def _schedule_room_wardrobe_turn(
         self,
@@ -2106,10 +2251,12 @@ class TurnOrchestrator:
         room_key: str,
         room_char_ids: list[str],
         outcomes: list[dict[str, Any]],
-    ) -> None:
+        pre_decision: Any = None,
+        allow_standalone_decision: bool = True,
+    ) -> asyncio.Task[Any] | None:
         """Schedule exactly ONE room-level async wardrobe/gift extraction task per completed turn."""
         if self.wardrobe_service is None:
-            return
+            return None
 
         valid_outcomes = [
             o
@@ -2121,7 +2268,7 @@ class TurnOrchestrator:
             and o.get("saved_msg") is not None
         ]
         if not valid_outcomes:
-            return
+            return None
 
         reply_items = [
             {
@@ -2133,7 +2280,7 @@ class TurnOrchestrator:
             if str(o.get("content") or "").strip()
         ]
         if not reply_items:
-            return
+            return None
 
         clean_room_char_ids = _dedupe_str_ids(list(room_char_ids))
         if not clean_room_char_ids:
@@ -2198,16 +2345,91 @@ class TurnOrchestrator:
                     )
                     return
 
-                res = wardrobe_fn(
-                    room_key=room_key,
-                    room_char_ids=clean_room_char_ids,
-                    trigger_message_id=trigger_message_id,
-                    user_text=user_text,
-                    user_attachments=user_attachments,
-                    reply_items=reply_items,
-                )
-                if inspect.isawaitable(res):
-                    await res
+                call_kwargs: dict[str, Any] = {
+                    "room_key": room_key,
+                    "room_char_ids": clean_room_char_ids,
+                    "trigger_message_id": trigger_message_id,
+                    "user_text": user_text,
+                    "user_attachments": user_attachments,
+                    "reply_items": reply_items,
+                }
+                accepts_pre = _accepts_kwarg(wardrobe_fn, "pre_decision")
+                accepts_dc = _accepts_kwarg(wardrobe_fn, "decision_client")
+                accepts_standalone = _accepts_kwarg(wardrobe_fn, "allow_standalone_decision")
+                if accepts_pre and pre_decision is not None:
+                    call_kwargs["pre_decision"] = pre_decision
+                if accepts_dc and self.decision_client is not None and allow_standalone_decision:
+                    call_kwargs["decision_client"] = self.decision_client
+                if accepts_standalone and not allow_standalone_decision:
+                    call_kwargs["allow_standalone_decision"] = False
+
+                # Production WardrobeService.process_chat_turn is a thin facade over
+                # wardrobe_ai.process_chat_outfit_turn; if the facade signature doesn't yet forward
+                # pre_decision/decision_client/allow_standalone_decision (and hasn't been monkeypatched
+                # in a test), invoke wardrobe_ai.process_chat_outfit_turn directly so bundled verdicts
+                # and storm-prevention flags actually take effect.
+                # Keep try/except strictly around import/facade/signature probing so any runtime
+                # exception from ai_fn propagates to the outer warning handler instead of falling
+                # through and executing wardrobe_fn a second time.
+                direct_bridge_fn: Any = None
+                direct_bridge_kwargs: dict[str, Any] = {}
+                ws_for_bridge: Any = None
+                if (
+                    not accepts_pre
+                    and (
+                        pre_decision is not None
+                        or not allow_standalone_decision
+                        or self.decision_client is not None
+                    )
+                ):
+                    try:
+                        from app.world import wardrobe_ai as _wardrobe_ai_mod
+                        from app.world.wardrobe_service import WardrobeService as _WardrobeServiceCls
+
+                        ws = self.wardrobe_service
+                        ws_dict = getattr(ws, "__dict__", {})
+                        is_unmodified_facade = (
+                            isinstance(ws, _WardrobeServiceCls)
+                            and type(ws).process_chat_turn is _WardrobeServiceCls.process_chat_turn
+                            and "process_chat_turn" not in ws_dict
+                            and "process_chat_outfit_turn" not in ws_dict
+                        )
+                        ai_fn = getattr(_wardrobe_ai_mod, "process_chat_outfit_turn", None)
+                        if is_unmodified_facade and callable(ai_fn) and _accepts_kwarg(ai_fn, "pre_decision"):
+                            ai_kwargs = dict(call_kwargs)
+                            if pre_decision is not None:
+                                ai_kwargs["pre_decision"] = pre_decision
+                            if (
+                                allow_standalone_decision
+                                and self.decision_client is not None
+                                and _accepts_kwarg(ai_fn, "decision_client")
+                            ):
+                                ai_kwargs["decision_client"] = self.decision_client
+                            if not allow_standalone_decision and _accepts_kwarg(
+                                ai_fn, "allow_standalone_decision"
+                            ):
+                                ai_kwargs["allow_standalone_decision"] = False
+                            direct_bridge_fn = ai_fn
+                            direct_bridge_kwargs = ai_kwargs
+                            ws_for_bridge = ws
+                    except Exception as bridge_exc:  # noqa: BLE001
+                        logger.debug(
+                            "Wardrobe direct pre_decision bridge probe skipped; falling back to facade: %r",
+                            bridge_exc,
+                        )
+
+                if direct_bridge_fn is not None:
+                    await direct_bridge_fn(
+                        ws_for_bridge.db,
+                        ws_for_bridge.llm_client,
+                        ws_for_bridge.settings,
+                        ws_for_bridge.ws_hub,
+                        **direct_bridge_kwargs,
+                    )
+                else:
+                    res = wardrobe_fn(**call_kwargs)
+                    if inspect.isawaitable(res):
+                        await res
             except Exception as exc:
                 logger.warning(
                     "Post-turn room wardrobe task failed for room_key=%s trigger_msg=%s: %s",
@@ -2219,6 +2441,7 @@ class TurnOrchestrator:
         task = asyncio.create_task(_wardrobe_runner())
         self._post_turn_tasks.add(task)
         task.add_done_callback(self._post_turn_tasks.discard)
+        return task
 
     async def _load_recent_room_messages_for_image_intent(
         self,
@@ -2294,6 +2517,7 @@ class TurnOrchestrator:
                     "sender_type": str(r["sender_type"] or ""),
                     "sender_id": str(r["sender_id"] or ""),
                     "sender_name": r["sender_name"],
+                    "visible_char_ids": sorted(row_vis),
                     "content": str(r["content"] or ""),
                     "created_at": r["created_at"],
                 }
@@ -2309,6 +2533,7 @@ class TurnOrchestrator:
             quoted_id = reply_to.get("id")
             if quoted_id is not None and not any(m.get("id") == quoted_id for m in recent):
                 quote_visible = False
+                qvis: set[str] = set()
                 try:
                     qrow = await self.db.fetchone(
                         """
@@ -2360,12 +2585,58 @@ class TurnOrchestrator:
                         "sender_type": str(reply_to.get("sender_type") or ""),
                         "sender_id": str(reply_to.get("sender_id") or ""),
                         "sender_name": reply_to.get("sender_name"),
+                        "visible_char_ids": sorted(qvis),
                         "content": str(reply_to.get("excerpt") or ""),
                         "created_at": reply_to.get("created_at"),
                     }
                     recent = [quoted_item, *recent[-(safe_limit - 1) :]]
 
         return recent
+
+    async def _check_image_gen_enabled(self) -> tuple[bool, str]:
+        """Check whether `image_gen_service` is configured and enabled BEFORE running intent or decision."""
+        if self.image_gen_service is None:
+            return False, "image_gen_service_none"
+        get_raw_cfg = getattr(self.image_gen_service, "get_raw_config", None)
+        if not callable(get_raw_cfg):
+            return False, "missing_get_raw_config"
+        try:
+            raw_cfg = get_raw_cfg()
+            if inspect.isawaitable(raw_cfg):
+                raw_cfg = await raw_cfg
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed checking image_gen_service.get_raw_config(): %s", exc)
+            return False, "config_read_error"
+        if not isinstance(raw_cfg, dict) or not raw_cfg.get("enabled"):
+            return False, "image_gen_disabled"
+        return True, "enabled"
+
+    @staticmethod
+    def _collect_room_image_outcomes(
+        outcomes: list[dict[str, Any]],
+        followup_outcomes: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Collect unified primary + explicit follow-up outcomes for image decision and execution."""
+        valid_primary = [
+            o
+            for o in outcomes
+            if isinstance(o, dict)
+            and not o.get("is_followup")
+            and not o.get("aborted")
+            and not o.get("silent")
+            and isinstance(o.get("saved_msg"), dict)
+            and o["saved_msg"].get("id") is not None
+        ]
+        valid_followups = [
+            o
+            for o in (followup_outcomes or [])
+            if isinstance(o, dict)
+            and not o.get("aborted")
+            and not o.get("silent")
+            and isinstance(o.get("saved_msg"), dict)
+            and o["saved_msg"].get("id") is not None
+        ]
+        return valid_primary, valid_followups, [*valid_primary, *valid_followups]
 
     def _schedule_room_image_turn(
         self,
@@ -2377,7 +2648,13 @@ class TurnOrchestrator:
         user_text_override: str | None = None,
         channel: str | None = None,
         reply_to: dict[str, Any] | None = None,
-    ) -> None:
+        pre_decision: Any = None,
+        pre_checked_enabled: bool = False,
+        pre_detected_mode: str | None = None,
+        pre_detected_reason: str | None = None,
+        pre_recent_messages: list[dict[str, Any]] | None = None,
+        pre_reply_to: dict[str, Any] | None = None,
+    ) -> asyncio.Task[Any] | None:
         """Schedule at most ONE non-blocking room-level auto image generation per completed turn."""
         inferred_channel = (channel or "").strip()
         if not inferred_channel:
@@ -2397,28 +2674,13 @@ class TurnOrchestrator:
                 "image_gen_service_none",
                 preview_hint,
             )
-            return
+            return None
 
-        valid_outcomes = [
-            o
-            for o in outcomes
-            if isinstance(o, dict)
-            and not o.get("is_followup")
-            and not o.get("aborted")
-            and not o.get("silent")
-            and o.get("saved_msg") is not None
-        ]
-        used_followup_fallback = False
-        if not valid_outcomes and followup_outcomes:
-            valid_outcomes = [
-                o
-                for o in followup_outcomes
-                if isinstance(o, dict)
-                and not o.get("aborted")
-                and not o.get("silent")
-                and o.get("saved_msg") is not None
-            ]
-            used_followup_fallback = bool(valid_outcomes)
+        valid_primary, valid_followups, valid_outcomes = self._collect_room_image_outcomes(
+            outcomes,
+            followup_outcomes,
+        )
+        used_followup_fallback = bool(not valid_primary and valid_followups)
 
         if not valid_outcomes:
             fallback_text = user_text_override or next(
@@ -2433,7 +2695,7 @@ class TurnOrchestrator:
                 "no_valid_outcomes",
                 _preview_text(fallback_text),
             )
-            return
+            return None
 
         reply_items: list[dict[str, Any]] = []
         for o in valid_outcomes:
@@ -2459,10 +2721,10 @@ class TurnOrchestrator:
                 "no_reply_items",
                 preview_hint,
             )
-            return
+            return None
 
         effective_channel: str | None = inferred_channel or None
-        anchor = valid_outcomes[-1]
+        anchor = valid_primary[-1] if valid_primary else valid_outcomes[-1]
         trigger_message_id: int | None = anchor.get("trigger_message_id")
         user_text = (
             user_text_override
@@ -2481,15 +2743,36 @@ class TurnOrchestrator:
             if o.get("character_id") and o.get("expected_epoch") is not None
         }
         initial_reply_to: dict[str, Any] | None = (
-            dict(reply_to)
-            if isinstance(reply_to, dict) and not reply_to.get("recalled")
-            else None
+            dict(pre_reply_to)
+            if isinstance(pre_reply_to, dict) and not pre_reply_to.get("recalled")
+            else (
+                dict(reply_to)
+                if isinstance(reply_to, dict) and not reply_to.get("recalled")
+                else None
+            )
         )
 
         async def _image_runner() -> None:
             mode: str | None = None
             intent_reason = "no_match"
+            preferred_target_char_id: str | None = None
             try:
+                # Guard 0: verify image generation engine is enabled FIRST (zero overhead when disabled!)
+                if not pre_checked_enabled:
+                    img_enabled, disabled_reason = await self._check_image_gen_enabled()
+                    if not img_enabled:
+                        logger.info(
+                            "Auto chat image skipped: room_key=%s channel=%s mode=%s reason=%s "
+                            "user_text_preview=%r trigger_msg=%s",
+                            room_key,
+                            effective_channel,
+                            None,
+                            disabled_reason,
+                            user_text_preview,
+                            trigger_message_id,
+                        )
+                        return
+
                 effective_reply_to = initial_reply_to
                 if effective_reply_to is None and trigger_message_id is not None:
                     try:
@@ -2508,23 +2791,30 @@ class TurnOrchestrator:
                             exc,
                         )
 
-                # Load latest 2~4 visible room messages (excluding current trigger user message)
-                # so follow-up prompts like "照片呢" can leverage the prior turn's context.
-                recent_messages = await self._load_recent_room_messages_for_image_intent(
-                    room_key=room_key,
-                    visible_char_ids=clean_room_char_ids,
-                    exclude_message_id=trigger_message_id,
-                    reply_to=effective_reply_to,
-                    limit=4,
-                )
+                if pre_recent_messages is not None:
+                    recent_messages = list(pre_recent_messages)
+                else:
+                    # Load latest 2~4 visible room messages (excluding current trigger user message)
+                    # so follow-up prompts like "照片呢" can leverage the prior turn's context.
+                    recent_messages = await self._load_recent_room_messages_for_image_intent(
+                        room_key=room_key,
+                        visible_char_ids=clean_room_char_ids,
+                        exclude_message_id=trigger_message_id,
+                        reply_to=effective_reply_to,
+                        limit=4,
+                    )
 
-                intent_kwargs: dict[str, Any] = {}
-                if _accepts_kwarg(detect_chat_image_intent, "channel"):
-                    intent_kwargs["channel"] = effective_channel
-                if _accepts_kwarg(detect_chat_image_intent, "recent_messages"):
-                    intent_kwargs["recent_messages"] = recent_messages
+                if pre_detected_reason is not None:
+                    mode, intent_reason = pre_detected_mode, pre_detected_reason
+                else:
+                    intent_kwargs: dict[str, Any] = {}
+                    if _accepts_kwarg(detect_chat_image_intent, "channel"):
+                        intent_kwargs["channel"] = effective_channel
+                    if _accepts_kwarg(detect_chat_image_intent, "recent_messages"):
+                        intent_kwargs["recent_messages"] = recent_messages
 
-                mode, intent_reason = detect_chat_image_intent(user_text, **intent_kwargs)
+                    mode, intent_reason = detect_chat_image_intent(user_text, **intent_kwargs)
+
                 if not mode:
                     logger.info(
                         "Auto chat image skipped: room_key=%s channel=%s mode=%s reason=%s "
@@ -2539,6 +2829,25 @@ class TurnOrchestrator:
                     )
                     return
 
+                # Apply Gate 2 post-turn decision verdict when available
+                if pre_decision is not None:
+                    mode, intent_reason, preferred_target_char_id = _apply_post_turn_image_decision_safe(
+                        pre_decision, mode, intent_reason
+                    )
+                    if not mode:
+                        logger.info(
+                            "Auto chat image skipped: room_key=%s channel=%s mode=%s reason=%s "
+                            "user_text_preview=%r trigger_msg=%s recent_ctx=%d",
+                            room_key,
+                            effective_channel,
+                            None,
+                            intent_reason or "decision_rejected",
+                            user_text_preview,
+                            trigger_message_id,
+                            len(recent_messages),
+                        )
+                        return
+
                 logger.info(
                     "Auto chat image intent matched: room_key=%s channel=%s mode=%s reason=%s "
                     "user_text_preview=%r trigger_msg=%s followup_fallback=%s recent_ctx=%d",
@@ -2551,35 +2860,6 @@ class TurnOrchestrator:
                     used_followup_fallback,
                     len(recent_messages),
                 )
-
-                # Guard 1: verify image generation engine is enabled BEFORE calling chat_main
-                get_raw_cfg = getattr(self.image_gen_service, "get_raw_config", None)
-                if not callable(get_raw_cfg):
-                    logger.info(
-                        "Auto chat image skipped: room_key=%s channel=%s mode=%s reason=%s "
-                        "user_text_preview=%r",
-                        room_key,
-                        effective_channel,
-                        mode,
-                        "missing_get_raw_config",
-                        user_text_preview,
-                    )
-                    return
-                raw_cfg = get_raw_cfg()
-                if inspect.isawaitable(raw_cfg):
-                    raw_cfg = await raw_cfg
-                if not isinstance(raw_cfg, dict) or not raw_cfg.get("enabled"):
-                    logger.info(
-                        "Auto chat image skipped: room_key=%s channel=%s mode=%s reason=%s "
-                        "user_text_preview=%r trigger_msg=%s",
-                        room_key,
-                        effective_channel,
-                        mode,
-                        "image_gen_disabled",
-                        user_text_preview,
-                        trigger_message_id,
-                    )
-                    return
 
                 # Recall-race fence 1: verify none of the responding characters' input_epoch advanced
                 if expected_epochs:
@@ -2664,6 +2944,10 @@ class TurnOrchestrator:
                 target_kwargs: dict[str, Any] = {}
                 if _accepts_kwarg(resolve_chat_image_target, "reply_to"):
                     target_kwargs["reply_to"] = effective_reply_to
+                if preferred_target_char_id and _accepts_kwarg(
+                    resolve_chat_image_target, "preferred_target_char_id"
+                ):
+                    target_kwargs["preferred_target_char_id"] = preferred_target_char_id
                 target = resolve_chat_image_target(
                     mode,
                     user_text,
@@ -2754,6 +3038,579 @@ class TurnOrchestrator:
         task = asyncio.create_task(_image_runner())
         self._post_turn_tasks.add(task)
         task.add_done_callback(self._post_turn_tasks.discard)
+        return task
+
+    async def _detect_schedule_gate1_candidates(
+        self,
+        *,
+        specs: list[dict[str, Any]],
+        channel: str,
+    ) -> list[str]:
+        """0ms schedule Gate 1 pre-filter identifying which characters need schedule decision questions."""
+        if self.schedule_service is None or not specs:
+            return []
+
+        try:
+            from app.world import schedule_service as _sched_mod
+
+            match_user_fn = getattr(_sched_mod, "_match_schedule_revision_trigger", None)
+            match_reply_fn = getattr(_sched_mod, "_match_reply_schedule_revision_trigger", None)
+            build_names_fn = getattr(_sched_mod, "_build_place_room_match_names", None)
+        except Exception:  # noqa: BLE001
+            match_user_fn = None
+            match_reply_fn = None
+            build_names_fn = None
+
+        if not callable(match_user_fn):
+            return _dedupe_str_ids(
+                [
+                    str(s["char_id"])
+                    for s in specs
+                    if not s.get("skip_schedule_revisor")
+                    and (str(s.get("user_text") or "").strip() or str(s.get("reply_content") or "").strip())
+                ]
+            )
+
+        place_room_names: tuple[str, ...] | list[str] = ()
+        try:
+            load_rooms = getattr(self.schedule_service, "_load_valid_rooms", None)
+            if callable(load_rooms) and callable(build_names_fn):
+                valid_rooms = await load_rooms()
+                place_room_names = build_names_fn(valid_rooms)
+            else:
+                wid = await get_active_world_id(self.db)
+                rrows = await self.db.fetchall(
+                    """
+                    SELECT r.name AS room_name, tp.name AS place_name
+                    FROM rooms r
+                    JOIN town_places tp ON tp.id = r.place_id
+                    WHERE r.enabled = 1 AND tp.enabled = 1 AND tp.world_id = ?
+                    """,
+                    (wid,),
+                )
+                names: list[str] = []
+                for rr in rrows:
+                    for col in ("room_name", "place_name"):
+                        val = str(rr[col] or "").strip()
+                        if len(val) >= 2 and val not in names:
+                            names.append(val)
+                place_room_names = names
+        except Exception:  # noqa: BLE001
+            place_room_names = ()
+
+        user_room_id = ""
+        char_room_map: dict[str, str] = {}
+        if channel == "phone":
+            try:
+                raw_ur = await self.db.get_config("user_room_id")
+                user_room_id = str(raw_ur).strip() if isinstance(raw_ur, str) and raw_ur.strip() else ""
+                cids = _dedupe_str_ids([str(s["char_id"]) for s in specs])
+                if cids and user_room_id:
+                    ph = ",".join("?" for _ in cids)
+                    srows = await self.db.fetchall(
+                        f"SELECT character_id, room_id FROM character_states WHERE character_id IN ({ph})",
+                        cids,
+                    )
+                    char_room_map = {str(r["character_id"]): str(r["room_id"] or "").strip() for r in srows}
+            except Exception:  # noqa: BLE001
+                user_room_id = ""
+                char_room_map = {}
+
+        candidates: list[str] = []
+        for spec in specs:
+            if spec.get("skip_schedule_revisor"):
+                continue
+            cid = str(spec.get("char_id") or "").strip()
+            if not cid or cid in candidates:
+                continue
+            utext = str(spec.get("user_text") or "")
+            rtext = clean_reply_for_schedule(str(spec.get("reply_content") or ""))
+            if not utext.strip() and not rtext.strip():
+                continue
+            hit = match_user_fn(utext, place_room_names)
+            if hit is None and channel == "phone" and user_room_id:
+                char_room = char_room_map.get(cid, "")
+                if char_room and char_room != user_room_id:
+                    hit = match_user_fn(
+                        utext,
+                        place_room_names,
+                        include_phone_cross_room_summon=True,
+                    )
+            if hit is None and rtext and callable(match_reply_fn):
+                hit = match_reply_fn(rtext, place_room_names)
+            if hit is not None:
+                candidates.append(cid)
+        return candidates
+
+    async def _load_single_char_wardrobe_items_for_decision(
+        self,
+        char_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Load compact non-accessory, non-archived wardrobe items for single-character direct switch."""
+        cid = str(char_id or "").strip()
+        if not cid or self.db is None:
+            return []
+        try:
+            rows = await self.db.fetchall(
+                """
+                SELECT id, name, category, description, archived
+                FROM wardrobe_items
+                WHERE character_id = ? AND archived = 0 AND category != 'accessory'
+                ORDER BY is_favorite DESC, updated_at DESC, created_at DESC
+                LIMIT ?
+                """,
+                (cid, max(1, min(int(limit), 20))),
+            )
+            return [
+                {
+                    "id": str(r["id"]),
+                    "name": str(r["name"] or ""),
+                    "category": str(r["category"] or ""),
+                    "description": str(r["description"] or ""),
+                    "archived": bool(r["archived"]),
+                }
+                for r in rows
+            ]
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Skipped loading single-char wardrobe items for post-turn decision (char=%s): %r", cid, exc)
+            return []
+
+    def _flush_aborted_turn_deferred_hooks(self, outcomes: list[dict[str, Any]]) -> None:
+        """Flush deferred per-character hooks for replies that already persisted before a mid-turn abort."""
+        for outcome in outcomes:
+            if not isinstance(outcome, dict):
+                continue
+            spec = outcome.pop("post_turn_spec", None)
+            if not isinstance(spec, dict):
+                continue
+            self._schedule_post_turn(
+                **spec,
+                include_immediate_hooks=False,
+                include_decision_hooks=True,
+            )
+
+    def _schedule_room_post_turn_bundle(
+        self,
+        *,
+        room_key: str,
+        room_char_ids: list[str],
+        outcomes: list[dict[str, Any]],
+        followup_outcomes: list[dict[str, Any]] | None = None,
+        user_text_override: str | None = None,
+        channel: str = "",
+        allow_auto_image: bool = True,
+        reply_to: dict[str, Any] | None = None,
+    ) -> asyncio.Task[Any] | None:
+        """Schedule ONE non-blocking room-level background task that evaluates post-turn decisions once
+        and fans out verdicts to schedule, mood, curation, wardrobe, and image hooks (0ms TTFT)."""
+        all_outcomes: list[dict[str, Any]] = [
+            o for o in outcomes if isinstance(o, dict)
+        ] + [
+            o for o in (followup_outcomes or []) if isinstance(o, dict)
+        ]
+        deferred_specs: list[dict[str, Any]] = []
+        for outcome in all_outcomes:
+            spec = outcome.pop("post_turn_spec", None)
+            if isinstance(spec, dict):
+                deferred_specs.append(spec)
+
+        valid_primary, _valid_followups, valid_image_outcomes = self._collect_room_image_outcomes(
+            outcomes,
+            followup_outcomes,
+        )
+        valid_any = [
+            o
+            for o in all_outcomes
+            if not o.get("aborted") and not o.get("silent") and o.get("saved_msg") is not None
+        ]
+        if not deferred_specs and not valid_any:
+            return None
+
+        inferred_channel = (channel or "").strip()
+        if not inferred_channel:
+            if room_key.startswith("phone:"):
+                inferred_channel = "phone"
+            elif room_key.startswith("room:"):
+                inferred_channel = "in_person"
+
+        clean_room_char_ids = _dedupe_str_ids(list(room_char_ids))
+        if not clean_room_char_ids:
+            clean_room_char_ids = _dedupe_str_ids(
+                [str(o.get("character_id") or "") for o in valid_any if o.get("character_id")]
+            )
+
+        anchor = valid_primary[-1] if valid_primary else (valid_any[-1] if valid_any else None)
+        trigger_message_id: int | None = anchor.get("trigger_message_id") if anchor else None
+        effective_user_text = (
+            user_text_override
+            if (isinstance(user_text_override, str) and user_text_override.strip())
+            else (
+                str(anchor.get("user_text") or "")
+                if anchor is not None
+                else (str(deferred_specs[-1].get("user_text") or "") if deferred_specs else "")
+            )
+        )
+        user_attachments = list(anchor.get("user_attachments") or []) if anchor is not None else []
+        expected_epochs: dict[str, int] = {}
+        for o in valid_any:
+            cid = str(o.get("character_id") or "").strip()
+            if cid and o.get("expected_epoch") is not None:
+                expected_epochs[cid] = int(o["expected_epoch"])
+        for spec in deferred_specs:
+            cid = str(spec.get("char_id") or "").strip()
+            if cid and spec.get("expected_epoch") is not None:
+                expected_epochs.setdefault(cid, int(spec["expected_epoch"]))
+
+        async def _bundle_runner() -> None:
+            bundle: PostTurnDecisionBundle | None = None
+            pre_checked_img_enabled = False
+            image_enabled = False
+            pre_img_mode: str | None = None
+            pre_img_reason: str | None = None
+            pre_img_recent: list[dict[str, Any]] | None = None
+            pre_img_reply_to: dict[str, Any] | None = (
+                dict(reply_to)
+                if isinstance(reply_to, dict) and not reply_to.get("recalled")
+                else None
+            )
+            attempted_schedule_chars: set[str] = set()
+            attempted_wardrobe_text = False
+            bundle_decision_attempted = False
+
+            try:
+                # Check image_gen enabled FIRST (0 overhead when disabled, never enters decision questions)
+                if allow_auto_image and self.image_gen_service is not None:
+                    image_enabled, _img_reason = await self._check_image_gen_enabled()
+                    pre_checked_img_enabled = True
+
+                has_active_route = await has_active_decision_route_safe(
+                    self.decision_client, "decision_default"
+                )
+                if has_active_route:
+                    # Resolve effective_reply_to & common-visible recent messages once for image + bundle
+                    if pre_img_reply_to is None and trigger_message_id is not None and image_enabled:
+                        try:
+                            trig_msg = await self.timeline_service.get_message(int(trigger_message_id))
+                            if (
+                                isinstance(trig_msg, dict)
+                                and isinstance(trig_msg.get("reply_to"), dict)
+                                and not trig_msg["reply_to"].get("recalled")
+                            ):
+                                pre_img_reply_to = dict(trig_msg["reply_to"])
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "Failed loading trigger reply_to in post-turn bundle (trigger_msg=%s room_key=%s): %s",
+                                trigger_message_id,
+                                room_key,
+                                exc,
+                            )
+
+                    # Image subdomain candidate (ONLY when image_enabled == True AND Gate 1 hits)
+                    check_image = False
+                    if image_enabled and valid_image_outcomes:
+                        pre_img_recent = await self._load_recent_room_messages_for_image_intent(
+                            room_key=room_key,
+                            visible_char_ids=clean_room_char_ids,
+                            exclude_message_id=trigger_message_id,
+                            reply_to=pre_img_reply_to,
+                            limit=4,
+                        )
+                        intent_kwargs: dict[str, Any] = {}
+                        if _accepts_kwarg(detect_chat_image_intent, "channel"):
+                            intent_kwargs["channel"] = inferred_channel or None
+                        if _accepts_kwarg(detect_chat_image_intent, "recent_messages"):
+                            intent_kwargs["recent_messages"] = pre_img_recent
+                        pre_img_mode, pre_img_reason = detect_chat_image_intent(
+                            effective_user_text, **intent_kwargs
+                        )
+                        check_image = bool(pre_img_mode)
+
+                    # Schedule subdomain candidates (0ms Gate 1 per character)
+                    schedule_candidates = await self._detect_schedule_gate1_candidates(
+                        specs=deferred_specs,
+                        channel=inferred_channel,
+                    )
+                    attempted_schedule_chars = set(schedule_candidates)
+
+                    # Pure-text wardrobe subdomain candidate (STRICTLY excluded when images/lookback present)
+                    check_wardrobe_text = False
+                    single_char_wardrobe_items: list[dict[str, Any]] | None = None
+                    if self.wardrobe_service is not None and valid_primary:
+                        has_direct_images = any(
+                            isinstance(att, dict)
+                            and bool(att.get("upload_id") or att.get("id") or att.get("path") or att.get("url"))
+                            for att in user_attachments
+                        )
+                        try:
+                            from app.world.wardrobe_store import (
+                                needs_outfit_processing as _needs_outfit_proc,
+                                needs_photo_lookback as _needs_photo_lb,
+                            )
+
+                            has_lookback = _needs_photo_lb(effective_user_text or "")
+                            if not has_direct_images and not has_lookback:
+                                primary_reply_texts = [
+                                    str(o.get("content") or "").strip()
+                                    for o in valid_primary
+                                    if str(o.get("content") or "").strip()
+                                ]
+                                matched_w, _w_reason = _needs_outfit_proc(
+                                    effective_user_text or "",
+                                    primary_reply_texts,
+                                    False,
+                                )
+                                if matched_w:
+                                    check_wardrobe_text = True
+                                    if len(clean_room_char_ids) == 1:
+                                        single_char_wardrobe_items = (
+                                            await self._load_single_char_wardrobe_items_for_decision(
+                                                clean_room_char_ids[0]
+                                            )
+                                        )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("Wardrobe text candidate pre-check failed: %r", exc)
+                    attempted_wardrobe_text = bool(check_wardrobe_text)
+
+                    # Memory curation subdomain candidate (0ms router OR non-trivial user text for recall)
+                    non_followup_specs = [s for s in deferred_specs if not s.get("is_followup")]
+                    is_code_or_error = bool(
+                        effective_user_text.strip()
+                        and classify_emotion_target(effective_user_text).category == "code_or_error"
+                    )
+                    any_router_curate = any(
+                        bool((s.get("manifest") or {}).get("should_curate", False))
+                        for s in non_followup_specs
+                    )
+                    check_curation = bool(
+                        self.memory_summarizer is not None
+                        and non_followup_specs
+                        and effective_user_text.strip()
+                        and (any_router_curate or (not is_code_or_error and len(effective_user_text.strip()) >= 4))
+                    )
+
+                    # Emotion attribution subdomain candidates (NEVER active on code_or_error)
+                    emotion_candidates: list[str] = []
+                    if (
+                        self.state_service is not None
+                        and effective_user_text.strip()
+                        and not is_code_or_error
+                    ):
+                        emotion_candidates = _dedupe_str_ids(
+                            [
+                                str(s["char_id"])
+                                for s in deferred_specs
+                                if str(s.get("user_text") or "").strip()
+                            ]
+                        )
+
+                    bundle_reply_outcomes = valid_image_outcomes if valid_image_outcomes else valid_any
+                    reply_items_for_bundle = [
+                        {
+                            "character_id": str(o["character_id"]),
+                            "character_name": str(o.get("character_name") or ""),
+                            "content": clean_reply_for_schedule(str(o.get("content") or ""))
+                            or str(o.get("content") or ""),
+                        }
+                        for o in bundle_reply_outcomes
+                        if o.get("character_id") and str(o.get("content") or "").strip()
+                    ]
+                    char_names = await self._load_character_names(
+                        _dedupe_str_ids(
+                            [
+                                *clean_room_char_ids,
+                                *schedule_candidates,
+                                *emotion_candidates,
+                                *(r["character_id"] for r in reply_items_for_bundle),
+                            ]
+                        )
+                    )
+
+                    if (
+                        schedule_candidates
+                        or check_wardrobe_text
+                        or (check_image and image_enabled)
+                        or check_curation
+                        or emotion_candidates
+                    ):
+                        bundle_decision_attempted = True
+
+                    bundle = await evaluate_post_turn_decisions(
+                        self.decision_client,
+                        db=self.db,
+                        room_key=room_key,
+                        channel=inferred_channel,
+                        user_text=effective_user_text,
+                        reply_items=reply_items_for_bundle,
+                        recent_messages=pre_img_recent,
+                        target_char_ids=clean_room_char_ids,
+                        char_names=char_names,
+                        schedule_candidate_char_ids=schedule_candidates,
+                        check_wardrobe_text=check_wardrobe_text,
+                        single_char_wardrobe_items=single_char_wardrobe_items,
+                        check_image=check_image,
+                        image_enabled=image_enabled,
+                        check_curation=check_curation,
+                        emotion_candidate_char_ids=emotion_candidates,
+                        trigger_message_id=trigger_message_id,
+                        expected_epochs=expected_epochs,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Post-turn room decision pre-evaluation failed (room_key=%s trigger_msg=%s): %s; "
+                    "continuing with native post-turn hooks",
+                    room_key,
+                    trigger_message_id,
+                    exc,
+                    exc_info=True,
+                )
+                bundle = None
+
+            # Abort entire fan-out immediately if decision gateway explicitly detected recall or stale epoch.
+            if bundle is not None and (
+                bundle.aborted_stale or bundle.status == POST_TURN_STATUS_STALE_OR_RECALLED
+            ):
+                logger.info(
+                    "Post-turn room bundle fan-out aborted: decision bundle marked stale/recalled "
+                    "(room_key=%s trigger_msg=%s status=%s)",
+                    room_key,
+                    trigger_message_id,
+                    bundle.status,
+                )
+                return
+            if bundle is not None and bundle.status != POST_TURN_STATUS_OK:
+                bundle = None
+
+            # Recall & input_epoch fences before fan-out: if trigger user message was recalled OR any
+            # responding character's input_epoch advanced (e.g. newer message / regenerate), abort ALL
+            # post-turn hooks (including mood/curate/schedule/wardrobe/image) even when decision_client
+            # is unconfigured or timed out.
+            if trigger_message_id is not None:
+                try:
+                    trig_row = await self.db.fetchone(
+                        "SELECT recalled_at FROM timeline_messages WHERE id = ?",
+                        (int(trigger_message_id),),
+                    )
+                    if trig_row is None or trig_row["recalled_at"] is not None:
+                        logger.info(
+                            "Post-turn room bundle fan-out aborted: trigger_message_id=%s recalled/missing (room_key=%s)",
+                            trigger_message_id,
+                            room_key,
+                        )
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Post-turn room bundle recall fence check failed (room_key=%s trigger_msg=%s): %s",
+                        room_key,
+                        trigger_message_id,
+                        exc,
+                    )
+
+            if expected_epochs:
+                try:
+                    ep_char_ids = list(expected_epochs.keys())
+                    ep_placeholders = ",".join("?" for _ in ep_char_ids)
+                    ep_rows = await self.db.fetchall(
+                        f"SELECT character_id, input_epoch FROM character_states WHERE character_id IN ({ep_placeholders})",
+                        ep_char_ids,
+                    )
+                    current_epochs = {str(r["character_id"]): int(r["input_epoch"]) for r in ep_rows}
+                    for cid, exp_ep in expected_epochs.items():
+                        cur_ep = current_epochs.get(cid, 0)
+                        if cur_ep != exp_ep:
+                            logger.info(
+                                "Post-turn room bundle fan-out aborted: stale input_epoch "
+                                "(room_key=%s trigger_msg=%s char=%s expected=%d current=%d)",
+                                room_key,
+                                trigger_message_id,
+                                cid,
+                                exp_ep,
+                                cur_ep,
+                            )
+                            return
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Post-turn room bundle input_epoch fence check failed (room_key=%s trigger_msg=%s): %s",
+                        room_key,
+                        trigger_message_id,
+                        exc,
+                    )
+
+            spawned: list[asyncio.Task[Any]] = []
+            for spec in deferred_specs:
+                cid = str(spec["char_id"])
+                sched_verdict = bundle.schedule_by_char.get(cid) if bundle is not None else None
+                emo_verdict = bundle.emotion_by_char.get(cid) if bundle is not None else None
+                cur_verdict = bundle.curation if bundle is not None else None
+                allow_sched_standalone = not (
+                    bundle is None and (bundle_decision_attempted or cid in attempted_schedule_chars)
+                )
+                t = self._schedule_post_turn(
+                    **spec,
+                    pre_schedule_decision=sched_verdict,
+                    pre_emotion=emo_verdict,
+                    pre_curation=cur_verdict,
+                    allow_standalone_decision=allow_sched_standalone,
+                    include_immediate_hooks=False,
+                    include_decision_hooks=True,
+                )
+                if isinstance(t, asyncio.Task):
+                    spawned.append(t)
+
+            allow_wardrobe_standalone = not (
+                bundle is None and (bundle_decision_attempted or attempted_wardrobe_text)
+            )
+            wt = self._schedule_room_wardrobe_turn(
+                room_key=room_key,
+                room_char_ids=clean_room_char_ids,
+                outcomes=outcomes,
+                pre_decision=bundle.wardrobe if bundle is not None else None,
+                allow_standalone_decision=allow_wardrobe_standalone,
+            )
+            if isinstance(wt, asyncio.Task):
+                spawned.append(wt)
+
+            if allow_auto_image:
+                if pre_checked_img_enabled and not image_enabled:
+                    logger.info(
+                        "Auto chat image skipped: room_key=%s channel=%s mode=%s reason=%s "
+                        "user_text_preview=%r trigger_msg=%s",
+                        room_key,
+                        inferred_channel or None,
+                        None,
+                        "image_gen_disabled",
+                        _preview_text(effective_user_text),
+                        trigger_message_id,
+                    )
+                else:
+                    it = self._schedule_room_image_turn(
+                        room_key=room_key,
+                        room_char_ids=clean_room_char_ids,
+                        outcomes=outcomes,
+                        followup_outcomes=followup_outcomes,
+                        user_text_override=user_text_override,
+                        channel=inferred_channel or None,
+                        reply_to=reply_to,
+                        pre_decision=bundle.image if bundle is not None else None,
+                        pre_checked_enabled=pre_checked_img_enabled and image_enabled,
+                        pre_detected_mode=pre_img_mode,
+                        pre_detected_reason=pre_img_reason,
+                        pre_recent_messages=pre_img_recent,
+                        pre_reply_to=pre_img_reply_to,
+                    )
+                    if isinstance(it, asyncio.Task):
+                        spawned.append(it)
+
+            if spawned:
+                await asyncio.gather(*spawned, return_exceptions=True)
+
+        task = asyncio.create_task(_bundle_runner())
+        self._post_turn_tasks.add(task)
+        task.add_done_callback(self._on_post_turn_task_done)
+        return task
 
     # ------------------------------------------------------------------
     # Room locks, phone turn registry & same-room guard
@@ -2791,14 +3648,47 @@ class TurnOrchestrator:
             )
         return prev
 
+    def _cancel_room_sleep_decisions(self, room_key: str) -> int:
+        """Signal any in-flight remote sleep-wake decisions for `room_key` to yield to a newer user message."""
+        events = list(self._room_sleep_decision_cancels.get(room_key, ()))
+        cancelled = 0
+        for ev in events:
+            if not ev.is_set():
+                ev.set()
+                cancelled += 1
+        return cancelled
+
     def _register_room_turn(
         self,
         room_key: str,
         run: _RoomGenerationRun,
         *,
         cancel_reason: str = "interrupted_by_new_message",
+        ingress_seq: int | None = None,
     ) -> tuple[_ActiveTurn | None, _ActiveTurn]:
         """Register a new room-level turn (covering both `in_person` and `phone`) and interrupt any prior turn."""
+        if ingress_seq is not None:
+            latest_registered = self._room_turn_ingress_seq.get(room_key, 0)
+            if ingress_seq < latest_registered:
+                logger.warning(
+                    "Refusing to preempt newer room turn with stale ingress_seq: "
+                    "room_key=%s ingress_seq=%d latest_registered=%d run_id=%s",
+                    room_key,
+                    ingress_seq,
+                    latest_registered,
+                    run.run_id,
+                )
+                run.superseded = True
+                run.cancel_reason = cancel_reason
+                run.cancel_event.set()
+                stale_turn = _ActiveTurn(
+                    turn_id=self._room_turn_counter.get(room_key, 0),
+                    cancel_event=run.cancel_event,
+                    run=run,
+                )
+                return None, stale_turn
+            self._room_turn_ingress_seq[room_key] = ingress_seq
+
         prev = self._cancel_room_turn(room_key, reason=cancel_reason)
         next_id = self._room_turn_counter.get(room_key, 0) + 1
         self._room_turn_counter[room_key] = next_id
@@ -3118,6 +4008,276 @@ class TurnOrchestrator:
             verified.append(cid)
         return verified
 
+    async def _evaluate_in_person_sleep_decision(
+        self,
+        *,
+        room_key: str,
+        content: str,
+        awake_infos: list[dict[str, Any]],
+        asleep_infos: list[dict[str, Any]],
+        timeout_s: float | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> tuple[str, list[str]] | None:
+        """Semantically disambiguate ambiguous in-person sleeping-room messages via decision_default.
+
+        Returns ``(action, target_wake_ids)`` where ``action`` is one of
+        ``"quiet_care_keep_asleep" | "wake_named_or_all" | "emergency_wake_all"``
+        (or ``_SLEEP_DECISION_CANCELLED`` when cancelled by a newer concurrent user message),
+        or ``None`` when unconfigured, timed out, or errored (falling back to 0ms regex).
+        """
+        if not asleep_infos or not (content or "").strip():
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            logger.info(
+                "In-person sleep wake decision skipped before dispatch: superseded by newer message (room_key=%s)",
+                room_key,
+            )
+            return _SLEEP_DECISION_CANCELLED, []
+        if not await has_active_decision_route_safe(self.decision_client, "decision_default"):
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            logger.info(
+                "In-person sleep wake decision skipped after route check: superseded by newer message (room_key=%s)",
+                room_key,
+            )
+            return _SLEEP_DECISION_CANCELLED, []
+
+        awake_names = [info["name"] or info["id"] for info in awake_infos]
+        asleep_lines = [
+            f"- 熟睡角色 c{idx}: {info['name'] or info['id']}"
+            + (f"（别名：{'、'.join(info['aliases'])}）" if info.get("aliases") else "")
+            for idx, info in enumerate(asleep_infos)
+        ]
+        state_lines = [
+            f"【场景】当面房间（{room_key}）存在正在熟睡的角色。",
+            f"【清醒在场角色】{'、'.join(awake_names) if awake_names else '无（全员熟睡）'}",
+            "【熟睡中角色】",
+            *asleep_lines,
+            f"【本轮用户发言/动作】{(content or '').strip()[:500]}",
+        ]
+        state_text = "\n".join(state_lines)
+
+        questions: dict[str, DecisionQuestion] = {
+            "sleep_wake_action": DecisionQuestion(
+                type="choice",
+                instructions=(
+                    "判断用户在有熟睡角色的房间里发出的这句话/动作，真实意图是保持熟睡不吵醒、主动叫醒，还是紧急状况必须叫醒所有人？\n"
+                    "- 轻声道晚安/好好睡/悄悄看望/盖被子/自言自语/只和清醒同伴聊天 → quiet_care_keep_asleep（即使叫了熟睡者名字道晚安，如「苏晴，晚安，好好睡吧」，也应保持熟睡！）\n"
+                    "- 调侃赖床/催起床/呼唤叫醒/肢体弄醒（如「太阳晒屁股啦小懒虫」「起来吃早饭啦」「轻拍她叫醒」） → wake_named_or_all\n"
+                    "- 真实突发危机/受伤/急病/求助 → emergency_wake_all"
+                ),
+                criteria={
+                    "quiet_care_keep_asleep": "轻声道晚安、悄悄看望、盖被子、或只与清醒同伴交谈，无意吵醒熟睡角色",
+                    "wake_named_or_all": "主动呼唤、叫醒、催起床、调侃赖床或肢体弄醒指定或全部熟睡角色",
+                    "emergency_wake_all": "真实紧急状况或突发危险，必须立刻唤醒房间内所有熟睡角色",
+                },
+            )
+        }
+        if len(asleep_infos) >= 2:
+            for idx, info in enumerate(asleep_infos):
+                cname = info["name"] or info["id"]
+                questions[f"wake_c{idx}"] = DecisionQuestion(
+                    type="noul",
+                    instructions=(
+                        f"如果用户意在叫醒熟睡角色，是否意在叫醒「{cname}」？"
+                        "（仅针对点名或面向该角色时给高分；若同时叫醒全部熟睡者则均给高分；若不吵醒该角色则给低分）"
+                    ),
+                )
+
+        eff_timeout = max(
+            0.2,
+            float(_IN_PERSON_SLEEP_DECISION_TIMEOUT_S if timeout_s is None else timeout_s),
+        )
+        decide_fn = self.decision_client.decide
+        sig = inspect.signature(decide_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        candidate_kwargs: dict[str, Any] = {
+            "purpose": "decision_default",
+            "state": state_text,
+            "questions": questions,
+            "timeout_s": eff_timeout,
+            "manifest": {
+                "component": "in_person_sleep_isolation",
+                "task": "in_person_sleep_wake",
+                "room_key": room_key,
+                "asleep_count": len(asleep_infos),
+                "awake_count": len(awake_infos),
+            },
+            "character_id": asleep_infos[0]["id"] if len(asleep_infos) == 1 else None,
+            "task": "in_person_sleep_wake",
+        }
+        if cancel_event is not None:
+            candidate_kwargs["cancel_event"] = cancel_event
+        call_kwargs = (
+            candidate_kwargs
+            if has_var_kw
+            else {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+        )
+        outer_timeout = eff_timeout + min(0.15, eff_timeout * 0.25)
+
+        decide_task: asyncio.Task[Any] | None = None
+        cancel_task: asyncio.Task[Any] | None = None
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                logger.info(
+                    "In-person sleep wake decision cancelled before request (room_key=%s)",
+                    room_key,
+                )
+                return _SLEEP_DECISION_CANCELLED, []
+            decide_task = asyncio.create_task(decide_fn(**call_kwargs))
+            if cancel_event is not None:
+                cancel_task = asyncio.create_task(cancel_event.wait())
+                done, _pending = await asyncio.wait(
+                    {decide_task, cancel_task},
+                    timeout=outer_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    raise asyncio.TimeoutError
+                if cancel_task in done and cancel_event.is_set():
+                    if not decide_task.done():
+                        decide_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await decide_task
+                    logger.info(
+                        "In-person sleep wake decision cancelled in-flight by newer message (room_key=%s)",
+                        room_key,
+                    )
+                    return _SLEEP_DECISION_CANCELLED, []
+                result = decide_task.result()
+            else:
+                result = await asyncio.wait_for(decide_task, timeout=outer_timeout)
+        except asyncio.TimeoutError:
+            if decide_task is not None and not decide_task.done():
+                decide_task.cancel()
+            if decide_task is not None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await decide_task
+            logger.warning(
+                "In-person sleep wake decision timed out after %.2fs (room_key=%s); falling back to 0ms regex",
+                eff_timeout,
+                room_key,
+            )
+            return None
+        except asyncio.CancelledError:
+            if decide_task is not None and not decide_task.done():
+                decide_task.cancel()
+            if decide_task is not None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await decide_task
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if cancel_event is not None and cancel_event.is_set():
+                logger.info(
+                    "In-person sleep wake decision aborted after cancel (%s, room_key=%s)",
+                    type(exc).__name__,
+                    room_key,
+                )
+                return _SLEEP_DECISION_CANCELLED, []
+            logger.warning(
+                "In-person sleep wake decision failed (%s, room_key=%s): %s; falling back to 0ms regex",
+                type(exc).__name__,
+                room_key,
+                exc,
+            )
+            return None
+        finally:
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await cancel_task
+
+        raw_answers = (
+            result.get("answers")
+            if isinstance(result, dict)
+            else getattr(result, "answers", None)
+        )
+        if not isinstance(raw_answers, dict):
+            return None
+
+        action_ans = raw_answers.get("sleep_wake_action")
+        raw_action = (
+            action_ans.get("choice")
+            if isinstance(action_ans, dict)
+            else getattr(action_ans, "choice", None)
+        )
+        action = str(raw_action or "").strip()
+        if action not in _VALID_SLEEP_WAKE_ACTIONS:
+            logger.warning(
+                "In-person sleep wake decision returned invalid action=%r (room_key=%s); falling back to 0ms regex",
+                raw_action,
+                room_key,
+            )
+            return None
+
+        asleep_ids = [info["id"] for info in asleep_infos]
+        trace_id = (
+            result.get("trace_id")
+            if isinstance(result, dict)
+            else getattr(result, "trace_id", None)
+        )
+
+        if action == "quiet_care_keep_asleep":
+            logger.info(
+                "In-person sleep wake decision: action=quiet_care_keep_asleep room_key=%s asleep=%s trace_id=%s",
+                room_key,
+                asleep_ids,
+                trace_id,
+            )
+            return action, []
+
+        if action == "emergency_wake_all":
+            logger.info(
+                "In-person sleep wake decision: action=emergency_wake_all room_key=%s wake=%s trace_id=%s",
+                room_key,
+                asleep_ids,
+                trace_id,
+            )
+            return action, list(asleep_ids)
+
+        # action == "wake_named_or_all"
+        if len(asleep_infos) == 1:
+            to_wake = list(asleep_ids)
+        else:
+            scored: list[tuple[str, float]] = []
+            picked: list[str] = []
+            for idx, info in enumerate(asleep_infos):
+                ans_i = raw_answers.get(f"wake_c{idx}")
+                noul_i = (
+                    ans_i.get("noul")
+                    if isinstance(ans_i, dict)
+                    else getattr(ans_i, "noul", None)
+                )
+                if isinstance(noul_i, (int, float)) and not isinstance(noul_i, bool):
+                    val = float(noul_i)
+                    scored.append((info["id"], val))
+                    if val >= _IN_PERSON_SLEEP_WAKE_CHAR_THRESHOLD:
+                        picked.append(info["id"])
+            if picked:
+                to_wake = picked
+            else:
+                unique_suffixes = _build_unique_short_suffixes(asleep_infos + awake_infos)
+                named = [
+                    info["id"]
+                    for info in asleep_infos
+                    if _matches_character_mention(content, info, unique_suffixes)
+                ]
+                if named:
+                    to_wake = named
+                elif scored:
+                    best_cid, best_val = max(scored, key=lambda pair: pair[1])
+                    to_wake = [best_cid] if best_val >= 0.40 else list(asleep_ids)
+                else:
+                    to_wake = list(asleep_ids)
+
+        logger.info(
+            "In-person sleep wake decision: action=wake_named_or_all room_key=%s wake=%s trace_id=%s",
+            room_key,
+            to_wake,
+            trace_id,
+        )
+        return action, to_wake
+
     async def _evaluate_in_person_sleep_isolation(
         self,
         *,
@@ -3125,6 +4285,7 @@ class TurnOrchestrator:
         room_key: str,
         present_char_ids: list[str],
         content: str,
+        cancel_event: asyncio.Event | None = None,
     ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
         """Enforce same-room sleep isolation for in_person turns.
 
@@ -3139,36 +4300,45 @@ class TurnOrchestrator:
             return [], [], []
 
         placeholders = ",".join("?" for _ in clean_present)
-        rows = await self.db.fetchall(
-            f"""
-            SELECT c.id, c.name, c.aliases_json, COALESCE(cs.sleep_state, 'awake') AS sleep_state
-            FROM characters c
-            LEFT JOIN character_states cs ON cs.character_id = c.id
-            WHERE c.id IN ({placeholders})
-            """,
-            clean_present,
-        )
-        row_by_id = {str(r["id"]): r for r in rows}
 
-        awake_ids: list[str] = []
-        asleep_infos: list[dict[str, Any]] = []
-        all_infos: list[dict[str, Any]] = []
-        for cid in clean_present:
-            row = row_by_id.get(cid)
-            if row is None:
-                awake_ids.append(cid)
-                continue
-            info = {
-                "id": cid,
-                "name": str(row["name"] or "").strip(),
-                "aliases": _parse_str_list_json(row["aliases_json"]),
-                "sleep_state": str(row["sleep_state"] or "awake"),
-            }
-            all_infos.append(info)
-            if info["sleep_state"] == "asleep":
-                asleep_infos.append(info)
-            else:
-                awake_ids.append(cid)
+        async def _load_sleep_snapshot() -> tuple[
+            list[str], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]
+        ]:
+            rows = await self.db.fetchall(
+                f"""
+                SELECT c.id, c.name, c.aliases_json, COALESCE(cs.sleep_state, 'awake') AS sleep_state
+                FROM characters c
+                LEFT JOIN character_states cs ON cs.character_id = c.id
+                WHERE c.id IN ({placeholders})
+                """,
+                clean_present,
+            )
+            row_by_id = {str(r["id"]): r for r in rows}
+            cur_awake_ids: list[str] = []
+            cur_awake_infos: list[dict[str, Any]] = []
+            cur_asleep_infos: list[dict[str, Any]] = []
+            cur_all_infos: list[dict[str, Any]] = []
+            for cid in clean_present:
+                row = row_by_id.get(cid)
+                if row is None:
+                    cur_awake_ids.append(cid)
+                    cur_awake_infos.append({"id": cid, "name": "", "aliases": [], "sleep_state": "awake"})
+                    continue
+                info = {
+                    "id": cid,
+                    "name": str(row["name"] or "").strip(),
+                    "aliases": _parse_str_list_json(row["aliases_json"]),
+                    "sleep_state": str(row["sleep_state"] or "awake"),
+                }
+                cur_all_infos.append(info)
+                if info["sleep_state"] == "asleep":
+                    cur_asleep_infos.append(info)
+                else:
+                    cur_awake_ids.append(cid)
+                    cur_awake_infos.append(info)
+            return cur_awake_ids, cur_awake_infos, cur_asleep_infos, cur_all_infos
+
+        awake_ids, awake_infos, asleep_infos, all_infos = await _load_sleep_snapshot()
 
         if not asleep_infos:
             return awake_ids, list(awake_ids), []
@@ -3206,9 +4376,105 @@ class TurnOrchestrator:
                 )
             return notices
 
-        emergency = is_emergency_message(content)
-        wake_intent = is_in_person_wake_message(content)
+        raw_content = (content or "").strip()
+        emergency = is_emergency_message(raw_content)
+        do_not_wake = bool(raw_content and _IN_PERSON_DO_NOT_WAKE_RE.search(raw_content))
+        wake_intent = is_in_person_wake_message(raw_content)
         unique_suffixes = _build_unique_short_suffixes(all_infos)
+        mentioned_asleep_ids = [
+            info["id"]
+            for info in asleep_infos
+            if _matches_character_mention(raw_content, info, unique_suffixes)
+        ]
+
+        # 0ms deterministic fast paths (NEVER wait for decision model):
+        # 1) Strong emergency -> wake all immediately;
+        # 2) Strong do-not-wake guard -> skip decision unless a multi-sleeper message has a separate
+        #    non-do-not-wake clause addressing another sleeping resident (e.g. "苏晴起来啦，林雪先让她多睡会儿");
+        # 3) Empty content (e.g. TV companion / room encounter probe) -> never wake.
+        has_competing_wake_clause = False
+        if do_not_wake and len(asleep_infos) >= 2 and len(mentioned_asleep_ids) >= 2:
+            non_dnw_clauses = [
+                cl.strip()
+                for cl in re.split(r"[，,。！!？?；;\n]+", raw_content)
+                if cl.strip() and not _IN_PERSON_DO_NOT_WAKE_RE.search(cl)
+            ]
+            dnw_clauses = [
+                cl.strip()
+                for cl in re.split(r"[，,。！!？?；;\n]+", raw_content)
+                if cl.strip() and _IN_PERSON_DO_NOT_WAKE_RE.search(cl)
+            ]
+            if non_dnw_clauses and dnw_clauses:
+                non_dnw_text = " ".join(non_dnw_clauses)
+                dnw_text = " ".join(dnw_clauses)
+                addressed_outside_dnw = {
+                    info["id"]
+                    for info in asleep_infos
+                    if _matches_character_mention(non_dnw_text, info, unique_suffixes)
+                    and not _matches_character_mention(dnw_text, info, unique_suffixes)
+                }
+                has_competing_wake_clause = bool(addressed_outside_dnw)
+
+        do_not_wake_blocks_all = do_not_wake and not has_competing_wake_clause
+        if raw_content and not emergency and not do_not_wake_blocks_all and self.decision_client is not None:
+            should_consult_decision = not awake_ids
+            if not should_consult_decision:
+                # Mixed room: only consult decision when message touches a sleeping resident or sleep/wake cue
+                # (keeps 0ms TTFT for ordinary conversation with awake companions).
+                should_consult_decision = bool(
+                    mentioned_asleep_ids or wake_intent or _MIXED_ROOM_SLEEP_CUE_RE.search(raw_content)
+                )
+
+            if should_consult_decision:
+                decision_out = await self._evaluate_in_person_sleep_decision(
+                    room_key=room_key,
+                    content=raw_content,
+                    awake_infos=awake_infos,
+                    asleep_infos=asleep_infos,
+                    cancel_event=cancel_event,
+                )
+                # Always re-read latest sleep_state from DB after the async decision wait
+                # (never apply stale pre-HTTP snapshots if another message/manual wake changed state!).
+                awake_ids, awake_infos, asleep_infos, all_infos = await _load_sleep_snapshot()
+                asleep_ids = [c["id"] for c in asleep_infos]
+                unique_suffixes = _build_unique_short_suffixes(all_infos)
+                if not asleep_infos:
+                    return awake_ids, list(awake_ids), []
+
+                if decision_out is not None:
+                    dec_action, dec_wake_ids = decision_out
+                    if dec_action == _SLEEP_DECISION_CANCELLED:
+                        # Newer concurrent user message arrived while this ambiguous message was
+                        # awaiting remote decision; keep currently-sleeping characters asleep so
+                        # we never false-wake via 0ms regex fallback and let the newer turn decide.
+                        return list(awake_ids), list(awake_ids), []
+                    if dec_action == "quiet_care_keep_asleep":
+                        if not awake_ids:
+                            return [], [], _build_deferred_notices(asleep_infos)
+                        return list(awake_ids), list(awake_ids), []
+                    wake_source = (
+                        "in_person_emergency"
+                        if dec_action == "emergency_wake_all"
+                        else "in_person_wake_decision"
+                    )
+                    asleep_id_set = set(asleep_ids)
+                    effective_wake_ids = (
+                        list(asleep_ids)
+                        if dec_action == "emergency_wake_all"
+                        else [cid for cid in dec_wake_ids if cid in asleep_id_set]
+                    )
+                    if effective_wake_ids:
+                        await self._wake_in_person_characters(
+                            effective_wake_ids,
+                            room_id=room_id,
+                            source=wake_source,
+                        )
+                    active_set = set(awake_ids) | set(effective_wake_ids)
+                    final_active = [cid for cid in clean_present if cid in active_set]
+                    if not awake_ids:
+                        skipped_infos = [info for info in asleep_infos if info["id"] not in active_set]
+                        return final_active, list(final_active), _build_deferred_notices(skipped_infos)
+                    return final_active, list(final_active), []
 
         # Case A: Room has ONLY sleeping character(s) (no awake companions)
         if not awake_ids:
@@ -3501,7 +4767,11 @@ class TurnOrchestrator:
         if channel == "in_person" and clean_room_id:
             await self._notify_tv_user_activity(channel=channel, room_id=clean_room_id)
             if content != "" or bool(attachments):
-                self._cancel_room_encounters(room_key, reason="user_room_message")
+                self._cancel_room_encounters(
+                    room_key,
+                    room_id=clean_room_id,
+                    reason="user_room_message",
+                )
 
         # Fallback early arrival & departing-walk retention for direct TurnOrchestrator callers
         # (idempotent if HTTP route already ran them).
@@ -3556,163 +4826,293 @@ class TurnOrchestrator:
 
         await self.assert_phone_allowed(channel, visible_char_ids)
 
-        # Evaluate rest_gate / in-person sleep isolation BEFORE persisting side effects
-        # (never bump input_epoch or reset proactive timers for deferred asleep characters!).
-        message_visible_ids = _dedupe_str_ids(list(visible_char_ids))
-        speaker_targets = list(message_visible_ids)
-        deferred_notices: list[dict[str, Any]] = []
-        deferred_phone_char_ids: list[str] = []
+        # Lightweight pure in-memory per-room ingress sequence / commit-order fence (NEVER holds
+        # SQLite write transactions while awaiting remote HTTP sleep decisions).
+        # Guarantees:
+        # 1. Concurrent user messages A -> B always persist in strict arrival order (seq(A) < seq(B));
+        # 2. Newer message B immediately cancels older A's slow remote sleep decision so 0ms fast paths
+        #    (e.g. emergency wake) never stall behind A's HTTP call;
+        # 3. Stale message A never registers a room turn that cancels/preempts newer message B.
+        my_ingress_seq = self._room_ingress_seq.get(room_key, 0) + 1
+        self._room_ingress_seq[room_key] = my_ingress_seq
+        prev_ingress_done = self._room_ingress_tail.get(room_key)
+        my_ingress_done = asyncio.Event()
+        self._room_ingress_tail[room_key] = my_ingress_done
+        self._cancel_room_sleep_decisions(room_key)
+        sleep_cancel_event = asyncio.Event()
+        self._room_sleep_decision_cancels.setdefault(room_key, set()).add(sleep_cancel_event)
 
-        if channel == "phone" and self.rest_gate is not None:
-            char_names = await self._load_character_names(message_visible_ids)
-            awake_targets: list[str] = []
-            for cid in message_visible_ids:
-                gate = await self.rest_gate.evaluate_phone_message(cid, content)
-                if gate.get("action") == "defer_asleep":
-                    deferred_phone_char_ids.append(cid)
-                    raw_notice = str(gate.get("notice") or DEFAULT_ASLEEP_NOTICE)
-                    deferred_notices.append(
-                        {
-                            "character_id": cid,
-                            "character_name": char_names.get(cid, ""),
-                            "notice": raw_notice,
-                        }
+        try:
+            if prev_ingress_done is not None and not prev_ingress_done.is_set():
+                await prev_ingress_done.wait()
+            if self._room_ingress_seq.get(room_key, 0) > my_ingress_seq:
+                sleep_cancel_event.set()
+
+            # Evaluate rest_gate / in-person sleep isolation BEFORE persisting side effects
+            # (never bump input_epoch or reset proactive timers for deferred asleep characters!).
+            message_visible_ids = _dedupe_str_ids(list(visible_char_ids))
+            speaker_targets = list(message_visible_ids)
+            deferred_notices: list[dict[str, Any]] = []
+            deferred_phone_char_ids: list[str] = []
+
+            if channel == "phone" and self.rest_gate is not None:
+                char_names = await self._load_character_names(message_visible_ids)
+                awake_targets: list[str] = []
+
+                # Deduplicate phone emergency decision across all sleeping recipients (including phone:group):
+                # at most 1 decision request per message, and 0 calls when all targets are awake or gate disabled.
+                phone_emergency_evaluated = False
+                phone_emergency_override: bool | None = None
+                eval_emerg_fn = getattr(self.rest_gate, "evaluate_phone_emergency_decision", None)
+                if callable(eval_emerg_fn) and message_visible_ids and await is_sleep_gate_enabled(self.db):
+                    placeholders = ",".join("?" for _ in message_visible_ids)
+                    srows = await self.db.fetchall(
+                        f"SELECT character_id, sleep_state FROM character_states WHERE character_id IN ({placeholders})",
+                        message_visible_ids,
                     )
-                else:
-                    if gate.get("action") == "wake_and_reply":
-                        await self._broadcast_ws(
-                            "character.woke_up",
+                    has_asleep_target = any(
+                        str(r["sleep_state"] or "awake") == "asleep" for r in srows
+                    )
+                    if has_asleep_target:
+                        if sleep_cancel_event.is_set():
+                            phone_emergency_override = False
+                            phone_emergency_evaluated = True
+                        else:
+                            emerg_kwargs: dict[str, Any] = {}
+                            if (
+                                getattr(self.rest_gate, "decision_client", None) is None
+                                and self.decision_client is not None
+                                and _accepts_kwarg(eval_emerg_fn, "decision_client")
+                            ):
+                                emerg_kwargs["decision_client"] = self.decision_client
+                            if _accepts_kwarg(eval_emerg_fn, "cancel_event"):
+                                emerg_kwargs["cancel_event"] = sleep_cancel_event
+                            emerg_task = asyncio.create_task(eval_emerg_fn(content, **emerg_kwargs))
+                            emerg_cancel_task = asyncio.create_task(sleep_cancel_event.wait())
+                            try:
+                                done, _pending = await asyncio.wait(
+                                    {emerg_task, emerg_cancel_task},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if emerg_cancel_task in done and sleep_cancel_event.is_set():
+                                    if not emerg_task.done():
+                                        emerg_task.cancel()
+                                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                                        await emerg_task
+                                    logger.info(
+                                        "Phone sleep emergency decision cancelled in-flight by newer message (room_key=%s)",
+                                        room_key,
+                                    )
+                                    phone_emergency_override = False
+                                else:
+                                    phone_emergency_override = emerg_task.result()
+                            finally:
+                                if not emerg_task.done():
+                                    emerg_task.cancel()
+                                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                                        await emerg_task
+                                if not emerg_cancel_task.done():
+                                    emerg_cancel_task.cancel()
+                                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                                        await emerg_cancel_task
+                            phone_emergency_evaluated = True
+
+                eval_phone_fn = self.rest_gate.evaluate_phone_message
+                accepts_override = _accepts_kwarg(eval_phone_fn, "emergency_override")
+                accepts_allow_decision = _accepts_kwarg(eval_phone_fn, "allow_decision")
+                for cid in message_visible_ids:
+                    gate_kwargs: dict[str, Any] = {}
+                    if phone_emergency_evaluated:
+                        if accepts_override:
+                            gate_kwargs["emergency_override"] = phone_emergency_override
+                        if accepts_allow_decision:
+                            gate_kwargs["allow_decision"] = False
+                    gate = await eval_phone_fn(cid, content, **gate_kwargs)
+                    if gate.get("action") == "defer_asleep":
+                        deferred_phone_char_ids.append(cid)
+                        raw_notice = str(gate.get("notice") or DEFAULT_ASLEEP_NOTICE)
+                        deferred_notices.append(
                             {
                                 "character_id": cid,
                                 "character_name": char_names.get(cid, ""),
-                                "sleep_state": "awake",
-                                "unread_count": 0,
-                                "unread_rooms": [],
-                                "unread_messages": [],
-                                "catching_up": False,
-                                "source": "phone_emergency_wake",
-                            },
+                                "notice": raw_notice,
+                            }
                         )
-                        logger.info(
-                            "Broadcast character.woke_up after phone emergency wake: character_id=%s room_key=%s",
-                            cid,
-                            room_key,
-                        )
-                    awake_targets.append(cid)
-            # Scheme 2A symmetric visibility: in phone:group (and phone:dm), BOTH user messages
-            # and awake companion replies keep the full group `message_visible_ids`; only speaker
-            # candidates / epoch bumps / proactive hooks are scoped to `awake_targets`!
-            speaker_targets = awake_targets
-        elif channel == "in_person":
-            (
-                message_visible_ids,
-                speaker_targets,
-                deferred_notices,
-            ) = await self._evaluate_in_person_sleep_isolation(
-                room_id=clean_room_id or room_id,
-                room_key=room_key,
-                present_char_ids=message_visible_ids,
-                content=content,
-            )
+                    else:
+                        if gate.get("action") == "wake_and_reply":
+                            await self._broadcast_ws(
+                                "character.woke_up",
+                                {
+                                    "character_id": cid,
+                                    "character_name": char_names.get(cid, ""),
+                                    "sleep_state": "awake",
+                                    "unread_count": 0,
+                                    "unread_rooms": [],
+                                    "unread_messages": [],
+                                    "catching_up": False,
+                                    "source": "phone_emergency_wake",
+                                },
+                            )
+                            logger.info(
+                                "Broadcast character.woke_up after phone emergency wake: character_id=%s room_key=%s",
+                                cid,
+                                room_key,
+                            )
+                        awake_targets.append(cid)
+                # Scheme 2A symmetric visibility: in phone:group (and phone:dm), BOTH user messages
+                # and awake companion replies keep the full group `message_visible_ids`; only speaker
+                # candidates / epoch bumps / proactive hooks are scoped to `awake_targets`!
+                speaker_targets = awake_targets
+            elif channel == "in_person":
+                (
+                    message_visible_ids,
+                    speaker_targets,
+                    deferred_notices,
+                ) = await self._evaluate_in_person_sleep_isolation(
+                    room_id=clean_room_id or room_id,
+                    room_key=room_key,
+                    present_char_ids=message_visible_ids,
+                    content=content,
+                    cancel_event=sleep_cancel_event,
+                )
 
-        # Persist user message verbatim (validating same-room reply_to_message_id if given)
-        # and bump input_epoch ONLY for awake speaker_targets (never deferred asleep chars).
-        user_msg = await self.timeline_service.append_message(
-            channel=channel,
-            room_key=room_key,
-            room_id=room_id,
-            sender_type="user",
-            sender_id="user",
-            visible_char_ids=message_visible_ids,
-            content=content,
-            attachments=attachments or [],
-            reply_to_message_id=reply_to_message_id,
-            bump_epoch_for=speaker_targets,
-        )
-        if channel == "in_person" and clean_room_id:
-            self._notify_encounter_user_room_message(clean_room_id)
-            user_tv_tag = await self._resolve_active_tv_tag(
+            # Persist user message verbatim (validating same-room reply_to_message_id if given)
+            # and bump input_epoch ONLY for awake speaker_targets (never deferred asleep chars).
+            user_msg = await self.timeline_service.append_message(
                 channel=channel,
-                room_id=clean_room_id,
+                room_key=room_key,
+                room_id=room_id,
+                sender_type="user",
+                sender_id="user",
+                visible_char_ids=message_visible_ids,
+                content=content,
+                attachments=attachments or [],
+                reply_to_message_id=reply_to_message_id,
+                bump_epoch_for=speaker_targets,
             )
-            if user_tv_tag is not None:
-                await self._persist_tv_message_tag(int(user_msg["id"]), user_tv_tag)
-        user_reply_to: dict[str, Any] | None = user_msg.get("reply_to")
+            if channel == "in_person" and clean_room_id:
+                self._notify_encounter_user_room_message(clean_room_id)
+                user_tv_tag = await self._resolve_active_tv_tag(
+                    channel=channel,
+                    room_id=clean_room_id,
+                )
+                if user_tv_tag is not None:
+                    await self._persist_tv_message_tag(int(user_msg["id"]), user_tv_tag)
+            user_reply_to: dict[str, Any] | None = user_msg.get("reply_to")
 
-        # Record deferred phone unread cursors AFTER user_msg has an assigned seq.
-        for cid in deferred_phone_char_ids:
-            await self._record_deferred_phone_message(cid, room_key, int(user_msg["seq"]))
+            # Record deferred phone unread cursors AFTER user_msg has an assigned seq.
+            for cid in deferred_phone_char_ids:
+                await self._record_deferred_phone_message(cid, room_key, int(user_msg["seq"]))
 
-        # M4 proactive hook: ONLY notify awake targets (never reset unanswered breaker / idle timer for asleep chars).
-        if speaker_targets:
-            await self._notify_proactive_user_message(speaker_targets, content)
+            # M4 proactive hook: ONLY notify awake targets (never reset unanswered breaker / idle timer for asleep chars).
+            if speaker_targets:
+                await self._notify_proactive_user_message(speaker_targets, content)
 
-        run = _RoomGenerationRun(
-            run_id=f"run_{uuid.uuid4().hex[:12]}",
-            room_key=room_key,
-            channel=channel,
-            kind="send",
-        )
-        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        run.subscribers.add(queue)
-        queue.put_nowait(
-            {
-                "type": "user_saved",
-                "message_id": user_msg["id"],
-                "seq": user_msg["seq"],
-                "reply_to_message_id": user_msg.get("reply_to_message_id"),
-                "reply_to": user_reply_to,
-                "message": user_msg,
-            }
-        )
-
-        # Always emit defer_asleep notices to SSE (including mixed awake+asleep phone:group turns!).
-        for item in deferred_notices:
-            defer_evt: dict[str, Any] = {
-                "type": "defer_asleep",
-                "character_id": item["character_id"],
-                "notice": item["notice"],
-                "message_id": user_msg["id"],
-            }
-            if item.get("character_name"):
-                defer_evt["character_name"] = item["character_name"]
-            if item.get("message"):
-                defer_evt["message"] = item["message"]
-            queue.put_nowait(defer_evt)
-
-        if not speaker_targets:
-            queue.put_nowait({"type": "done", "room_key": room_key})
-            run.finished = True
-            await self._broadcast_ws(
-                "chat.done",
+            run = _RoomGenerationRun(
+                run_id=f"run_{uuid.uuid4().hex[:12]}",
+                room_key=room_key,
+                channel=channel,
+                kind="send",
+            )
+            queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+            run.subscribers.add(queue)
+            queue.put_nowait(
                 {
-                    "run_id": run.run_id,
-                    "room_key": room_key,
-                    "stopped": False,
-                    "superseded": False,
-                    "reason": None,
-                },
+                    "type": "user_saved",
+                    "message_id": user_msg["id"],
+                    "seq": user_msg["seq"],
+                    "reply_to_message_id": user_msg.get("reply_to_message_id"),
+                    "reply_to": user_reply_to,
+                    "message": user_msg,
+                }
             )
-            queue.put_nowait(None)
-            run.done_event.set()
-            return run, queue
 
-        phone_debounce_enabled = bool(await self.db.get_config("phone_debounce_enabled", True))
-        phone_debounce_ms = int(await self.db.get_config("phone_debounce_ms", 1800))
+            # Always emit defer_asleep notices to SSE (including mixed awake+asleep phone:group turns!).
+            for item in deferred_notices:
+                defer_evt: dict[str, Any] = {
+                    "type": "defer_asleep",
+                    "character_id": item["character_id"],
+                    "notice": item["notice"],
+                    "message_id": user_msg["id"],
+                }
+                if item.get("character_name"):
+                    defer_evt["character_name"] = item["character_name"]
+                if item.get("message"):
+                    defer_evt["message"] = item["message"]
+                queue.put_nowait(defer_evt)
 
-        self._room_runs.setdefault(room_key, []).append(run)
-        # Always register room-level turn for BOTH `in_person` and `phone` so user interjections
-        # immediately interrupt in-flight followup judges or remaining relay hops without conflict.
-        prev_turn, current_turn = self._register_room_turn(room_key, run)
+            # If a newer concurrent user message already arrived for this room, yield gracefully
+            # without registering a room turn or cancelling/preempting the newer turn.
+            latest_ingress_seq = self._room_ingress_seq.get(room_key, 0)
+            if latest_ingress_seq > my_ingress_seq:
+                if message_visible_ids and speaker_targets:
+                    self._room_pending_superseded_merge.add(room_key)
+                run.superseded = True
+                run.cancel_reason = "interrupted_by_new_message"
+                run.cancel_event.set()
+                run.finished = True
+                logger.info(
+                    "Superseded older user turn before dispatch: room_key=%s ingress_seq=%d "
+                    "latest_ingress_seq=%d msg_seq=%s",
+                    room_key,
+                    my_ingress_seq,
+                    latest_ingress_seq,
+                    user_msg["seq"],
+                )
+                queue.put_nowait({"type": "superseded", "reason": "interrupted_by_new_message"})
+                queue.put_nowait(None)
+                run.done_event.set()
+                return run, queue
+
+            if not speaker_targets:
+                queue.put_nowait({"type": "done", "room_key": room_key})
+                run.finished = True
+                await self._broadcast_ws(
+                    "chat.done",
+                    {
+                        "run_id": run.run_id,
+                        "room_key": room_key,
+                        "stopped": False,
+                        "superseded": False,
+                        "reason": None,
+                    },
+                )
+                queue.put_nowait(None)
+                run.done_event.set()
+                return run, queue
+
+            phone_debounce_enabled = bool(await self.db.get_config("phone_debounce_enabled", True))
+            phone_debounce_ms = int(await self.db.get_config("phone_debounce_ms", 1800))
+
+            had_superseded_ingress = room_key in self._room_pending_superseded_merge
+            self._room_pending_superseded_merge.discard(room_key)
+
+            self._room_runs.setdefault(room_key, []).append(run)
+            # Always register room-level turn for BOTH `in_person` and `phone` so user interjections
+            # immediately interrupt in-flight followup judges or remaining relay hops without conflict.
+            prev_turn, current_turn = self._register_room_turn(
+                room_key,
+                run,
+                ingress_seq=my_ingress_seq,
+            )
+        finally:
+            cancel_bucket = self._room_sleep_decision_cancels.get(room_key)
+            if cancel_bucket is not None:
+                cancel_bucket.discard(sleep_cancel_event)
+                if not cancel_bucket:
+                    self._room_sleep_decision_cancels.pop(room_key, None)
+            my_ingress_done.set()
+            if self._room_ingress_tail.get(room_key) is my_ingress_done:
+                self._room_ingress_tail.pop(room_key, None)
 
         user_msg_id = int(user_msg["id"])
 
         async def _bg() -> None:
             try:
-                merged_from_superseded = False
+                merged_from_superseded = had_superseded_ingress
                 if prev_turn is not None:
                     await prev_turn.done_event.wait()
-                    merged_from_superseded = bool(
+                    merged_from_superseded = merged_from_superseded or bool(
                         prev_turn.run is not None and prev_turn.run.superseded
                     )
 
@@ -5499,10 +6899,13 @@ class TurnOrchestrator:
         first_speaker_ephemeral_images: list[dict[str, str]] | None = None,
         tv_tag: dict[str, str] | None = None,
         allow_immediate_move: bool = False,
+        defer_post_turn_decision: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Launch all target characters concurrently and interleave their stream events via a shared queue."""
         event_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         per_char_outcomes: dict[str, dict[str, Any]] = {cid: {} for cid in targets}
+        for cid in targets:
+            outcomes.append(per_char_outcomes[cid])
 
         async def _worker(cid: str, speaker_idx: int) -> None:
             outcome = per_char_outcomes[cid]
@@ -5528,6 +6931,7 @@ class TurnOrchestrator:
                     ephemeral_images=speaker_images,
                     tv_tag=tv_tag,
                     allow_immediate_move=bool(allow_immediate_move and trigger_message_id is not None),
+                    defer_post_turn_decision=defer_post_turn_decision,
                 ):
                     await event_queue.put(("event", evt))
             except asyncio.CancelledError:
@@ -5576,9 +6980,6 @@ class TurnOrchestrator:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        for cid in targets:
-            outcomes.append(per_char_outcomes[cid])
-
     async def _run_character_responses(
         self,
         *,
@@ -5597,6 +6998,62 @@ class TurnOrchestrator:
         trigger_message_id: int | None = None,
         merged_from_superseded: bool = False,
         allow_immediate_move: bool = False,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Execute character responses while guaranteeing deferred post-turn hooks flush on any exit."""
+        tracked_outcome_lists: list[list[dict[str, Any]]] = []
+        tracked_single_outcomes: list[dict[str, Any]] = []
+        inner = self._run_character_responses_inner(
+            channel=channel,
+            room_key=room_key,
+            room_id=room_id,
+            visible_char_ids=visible_char_ids,
+            target_char_ids=target_char_ids,
+            extra_dynamic=extra_dynamic,
+            cancel_event=cancel_event,
+            cancel_reason_getter=cancel_reason_getter,
+            use_air_coordinator=use_air_coordinator,
+            user_content=user_content,
+            allow_auto_image=allow_auto_image,
+            reply_to=reply_to,
+            trigger_message_id=trigger_message_id,
+            merged_from_superseded=merged_from_superseded,
+            allow_immediate_move=allow_immediate_move,
+            _tracked_outcome_lists=tracked_outcome_lists,
+            _tracked_single_outcomes=tracked_single_outcomes,
+        )
+        try:
+            async for evt in inner:
+                yield evt
+        finally:
+            try:
+                await inner.aclose()
+            except Exception:  # noqa: BLE001
+                logger.debug("Ignoring error closing inner character response stream", exc_info=True)
+            finally:
+                for outcome_list in tracked_outcome_lists:
+                    self._flush_aborted_turn_deferred_hooks(outcome_list)
+                self._flush_aborted_turn_deferred_hooks(tracked_single_outcomes)
+
+    async def _run_character_responses_inner(
+        self,
+        *,
+        channel: str,
+        room_key: str,
+        room_id: str | None,
+        visible_char_ids: list[str],
+        target_char_ids: list[str],
+        extra_dynamic: dict[str, str] | None,
+        cancel_event: asyncio.Event | None,
+        cancel_reason_getter: Callable[[], str | None] | None = None,
+        use_air_coordinator: bool = True,
+        user_content: str = "",
+        allow_auto_image: bool = True,
+        reply_to: dict[str, Any] | None = None,
+        trigger_message_id: int | None = None,
+        merged_from_superseded: bool = False,
+        allow_immediate_move: bool = False,
+        _tracked_outcome_lists: list[list[dict[str, Any]]] | None = None,
+        _tracked_single_outcomes: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         effective_allow_move = bool(allow_immediate_move and trigger_message_id is not None)
         deduped_visible = _dedupe_str_ids(list(visible_char_ids))
@@ -5648,6 +7105,8 @@ class TurnOrchestrator:
 
             if use_parallel:
                 outcomes: list[dict[str, Any]] = []
+                if _tracked_outcome_lists is not None:
+                    _tracked_outcome_lists.append(outcomes)
                 async for evt in self._execute_parallel_character_turns(
                     targets=targets,
                     channel=channel,
@@ -5663,32 +7122,31 @@ class TurnOrchestrator:
                     first_speaker_ephemeral_images=turn_ephemeral_images or None,
                     tv_tag=turn_tv_tag,
                     allow_immediate_move=effective_allow_move,
+                    defer_post_turn_decision=True,
                 ):
                     yield evt
                 if cancel_event is not None and cancel_event.is_set():
+                    self._flush_aborted_turn_deferred_hooks(outcomes)
                     if cancel_reason_getter and cancel_reason_getter() == "stopped_by_user":
                         yield {"type": "done", "room_key": room_key, "stopped": True}
                     return
-                self._schedule_room_wardrobe_turn(
+                self._schedule_room_post_turn_bundle(
                     room_key=room_key,
                     room_char_ids=deduped_targets,
                     outcomes=outcomes,
+                    user_text_override=turn_user_text or user_content,
+                    channel=channel,
+                    allow_auto_image=allow_auto_image,
+                    reply_to=reply_to,
                 )
-                if allow_auto_image:
-                    self._schedule_room_image_turn(
-                        room_key=room_key,
-                        room_char_ids=deduped_targets,
-                        outcomes=outcomes,
-                        user_text_override=turn_user_text,
-                        channel=channel,
-                        reply_to=reply_to,
-                    )
                 yield {"type": "done", "room_key": room_key}
                 return
 
             seq_outcomes: list[dict[str, Any]] = []
             for speaker_idx, char_id in enumerate(targets):
                 outcome: dict[str, Any] = {}
+                if _tracked_single_outcomes is not None:
+                    _tracked_single_outcomes.append(outcome)
                 speaker_images = (
                     list(turn_ephemeral_images)
                     if (speaker_idx == 0 and turn_ephemeral_images)
@@ -5710,9 +7168,11 @@ class TurnOrchestrator:
                     ephemeral_images=speaker_images,
                     tv_tag=turn_tv_tag,
                     allow_immediate_move=effective_allow_move,
+                    defer_post_turn_decision=True,
                 ):
                     yield evt
                 if outcome.get("aborted"):
+                    self._flush_aborted_turn_deferred_hooks(seq_outcomes)
                     if (
                         cancel_event is not None
                         and cancel_event.is_set()
@@ -5723,20 +7183,15 @@ class TurnOrchestrator:
                     return
                 seq_outcomes.append(outcome)
 
-            self._schedule_room_wardrobe_turn(
+            self._schedule_room_post_turn_bundle(
                 room_key=room_key,
                 room_char_ids=deduped_targets,
                 outcomes=seq_outcomes,
+                user_text_override=turn_user_text or user_content,
+                channel=channel,
+                allow_auto_image=allow_auto_image,
+                reply_to=reply_to,
             )
-            if allow_auto_image:
-                self._schedule_room_image_turn(
-                    room_key=room_key,
-                    room_char_ids=deduped_targets,
-                    outcomes=seq_outcomes,
-                    user_text_override=turn_user_text,
-                    channel=channel,
-                    reply_to=reply_to,
-                )
             yield {"type": "done", "room_key": room_key}
             return
 
@@ -5791,6 +7246,8 @@ class TurnOrchestrator:
             return
 
         initial_outcomes: list[dict[str, Any]] = []
+        if _tracked_outcome_lists is not None:
+            _tracked_outcome_lists.append(initial_outcomes)
         if len(decision.targets) >= 2 and reply_mode == "parallel":
             # Concurrent upstream dispatch: each character builds its isolated prompt & streams simultaneously.
             async for evt in self._execute_parallel_character_turns(
@@ -5808,9 +7265,11 @@ class TurnOrchestrator:
                 first_speaker_ephemeral_images=turn_ephemeral_images or None,
                 tv_tag=turn_tv_tag,
                 allow_immediate_move=effective_allow_move,
+                defer_post_turn_decision=True,
             ):
                 yield evt
             if cancel_event is not None and cancel_event.is_set():
+                self._flush_aborted_turn_deferred_hooks(initial_outcomes)
                 if cancel_reason_getter and cancel_reason_getter() == "stopped_by_user":
                     yield {"type": "done", "room_key": room_key, "stopped": True}
                 return
@@ -5820,6 +7279,8 @@ class TurnOrchestrator:
             # Strictly sequential execution: speaker #2 sees speaker #1's complete persisted reply.
             for speaker_idx, char_id in enumerate(decision.targets):
                 outcome = {}
+                if _tracked_single_outcomes is not None:
+                    _tracked_single_outcomes.append(outcome)
                 speaker_images = (
                     list(turn_ephemeral_images)
                     if (speaker_idx == 0 and turn_ephemeral_images)
@@ -5841,9 +7302,11 @@ class TurnOrchestrator:
                     ephemeral_images=speaker_images,
                     tv_tag=turn_tv_tag,
                     allow_immediate_move=effective_allow_move,
+                    defer_post_turn_decision=True,
                 ):
                     yield evt
                 if outcome.get("aborted"):
+                    self._flush_aborted_turn_deferred_hooks(initial_outcomes)
                     if (
                         cancel_event is not None
                         and cancel_event.is_set()
@@ -5937,6 +7400,7 @@ class TurnOrchestrator:
 
                     while True:
                         if cancel_event is not None and cancel_event.is_set():
+                            self._flush_aborted_turn_deferred_hooks(initial_outcomes + followup_outcomes)
                             reason = (
                                 cancel_reason_getter()
                                 if cancel_reason_getter
@@ -5981,6 +7445,7 @@ class TurnOrchestrator:
                         )
 
                         if cancel_event is not None and cancel_event.is_set():
+                            self._flush_aborted_turn_deferred_hooks(initial_outcomes + followup_outcomes)
                             reason = (
                                 cancel_reason_getter()
                                 if cancel_reason_getter
@@ -6035,6 +7500,8 @@ class TurnOrchestrator:
                         )
 
                         followup_outcome: dict[str, Any] = {}
+                        if _tracked_single_outcomes is not None:
+                            _tracked_single_outcomes.append(followup_outcome)
                         async for evt in self._execute_single_character_turn(
                             char_id=next_char_id,
                             channel=channel,
@@ -6051,10 +7518,12 @@ class TurnOrchestrator:
                             merged_from_superseded=merged_from_superseded,
                             tv_tag=turn_tv_tag,
                             allow_immediate_move=effective_allow_move,
+                            defer_post_turn_decision=True,
                         ):
                             yield evt
 
                         if followup_outcome.get("aborted"):
+                            self._flush_aborted_turn_deferred_hooks(initial_outcomes + followup_outcomes)
                             if (
                                 cancel_event is not None
                                 and cancel_event.is_set()
@@ -6121,6 +7590,7 @@ class TurnOrchestrator:
 
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
+                        self._flush_aborted_turn_deferred_hooks(initial_outcomes + followup_outcomes)
                         if cancel_reason_getter and cancel_reason_getter() == "stopped_by_user":
                             yield {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"}
                             yield {"type": "done", "room_key": room_key, "stopped": True}
@@ -6156,6 +7626,8 @@ class TurnOrchestrator:
                     )
 
                     followup_outcome = {}
+                    if _tracked_single_outcomes is not None:
+                        _tracked_single_outcomes.append(followup_outcome)
                     async for evt in self._execute_single_character_turn(
                         char_id=next_char_id,
                         channel=channel,
@@ -6171,10 +7643,12 @@ class TurnOrchestrator:
                         merged_from_superseded=merged_from_superseded,
                         tv_tag=turn_tv_tag,
                         allow_immediate_move=effective_allow_move,
+                        defer_post_turn_decision=True,
                     ):
                         yield evt
 
                     if followup_outcome.get("aborted"):
+                        self._flush_aborted_turn_deferred_hooks(initial_outcomes + followup_outcomes)
                         if (
                             cancel_event is not None
                             and cancel_event.is_set()
@@ -6200,21 +7674,16 @@ class TurnOrchestrator:
                     last_reply_content = str(followup_outcome.get("content") or "")
                     hop += 1
 
-        self._schedule_room_wardrobe_turn(
+        self._schedule_room_post_turn_bundle(
             room_key=room_key,
             room_char_ids=deduped_targets,
             outcomes=initial_outcomes,
+            followup_outcomes=followup_outcomes,
+            user_text_override=air_user_message,
+            channel=channel,
+            allow_auto_image=allow_auto_image,
+            reply_to=reply_to,
         )
-        if allow_auto_image:
-            self._schedule_room_image_turn(
-                room_key=room_key,
-                room_char_ids=deduped_targets,
-                outcomes=initial_outcomes,
-                followup_outcomes=followup_outcomes,
-                user_text_override=air_user_message,
-                channel=channel,
-                reply_to=reply_to,
-            )
         yield {"type": "done", "room_key": room_key}
 
     async def _execute_single_character_turn(
@@ -6245,6 +7714,7 @@ class TurnOrchestrator:
         allow_immediate_move: bool = False,
         pre_commit_check: Callable[[], Any] | None = None,
         on_commit_start: Callable[[], None] | None = None,
+        defer_post_turn_decision: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream, persist, and schedule post-turn hooks for a single character turn."""
         draft_id = f"draft_{uuid.uuid4().hex[:10]}"
@@ -7088,29 +8558,9 @@ class TurnOrchestrator:
                             exc_info=True,
                         )
 
-        done_evt = {
-            "type": "character_done",
-            "draft_id": draft_id,
-            "character_id": char_id,
-            "message_id": saved_msg["id"],
-            "seq": saved_msg["seq"],
-            "content": saved_msg["content"],
-            "thought_content": saved_msg["thought_content"],
-            "message": saved_msg,
-            "trace_id": trace_id,
-            "fallback_used": fallback_used,
-        }
-        if fallback_from_model:
-            done_evt["fallback_from_model"] = fallback_from_model
-        if fallback_to_model:
-            done_evt["fallback_to_model"] = fallback_to_model
-        if is_followup:
-            done_evt["is_followup"] = True
-            if followup_style:
-                done_evt["followup_style"] = followup_style
-        yield done_evt
-
-        # Async post-turn hooks: reinforce injected memories + M2 mood/schedule + M3 curate/summarize + M4 voice TTS
+        # Async post-turn hooks: reinforce injected memories + M2 mood/schedule + M3 curate/summarize + M4 voice TTS.
+        # Record `outcome["post_turn_spec"]` and enqueue non-blocking immediate hooks BEFORE yielding `character_done`
+        # so an abrupt SSE disconnect / GeneratorExit immediately after `character_done` can never drop them.
         epoch_row = await self.db.fetchone(
             "SELECT input_epoch FROM character_states WHERE character_id = ?",
             (char_id,),
@@ -7155,20 +8605,53 @@ class TurnOrchestrator:
         outcome["trigger_message_id"] = latest_user_msg_id
         outcome["user_text"] = latest_user_text
         outcome["user_attachments"] = latest_user_attachments
-        self._schedule_post_turn(
-            char_id=char_id,
-            room_key=room_key,
-            user_text=latest_user_text,
-            trigger_message_id=latest_user_msg_id,
-            reply_message_id=int(saved_msg["id"]),
-            expected_epoch=expected_epoch,
-            manifest=composed.manifest,
-            is_followup=is_followup,
-            channel=channel,
-            reply_content=post_turn_reply_content,
-            voice_plan=voice_plan,
-            skip_schedule_revisor=effective_skip_revisor,
-        )
+        post_turn_spec: dict[str, Any] = {
+            "char_id": char_id,
+            "room_key": room_key,
+            "user_text": latest_user_text,
+            "trigger_message_id": latest_user_msg_id,
+            "reply_message_id": int(saved_msg["id"]),
+            "expected_epoch": expected_epoch,
+            "manifest": composed.manifest,
+            "is_followup": is_followup,
+            "channel": channel,
+            "reply_content": post_turn_reply_content,
+            "voice_plan": voice_plan,
+            "skip_schedule_revisor": effective_skip_revisor,
+        }
+        if defer_post_turn_decision:
+            # Start latency-sensitive non-decision hooks (voice TTS, reinforce, batch summarizer) immediately,
+            # while deferring decision-gated hooks (mood, schedule_revisor, curate) to the room-level bundle.
+            outcome["post_turn_spec"] = post_turn_spec
+            self._schedule_post_turn(
+                **post_turn_spec,
+                include_immediate_hooks=True,
+                include_decision_hooks=False,
+            )
+        else:
+            self._schedule_post_turn(**post_turn_spec)
+
+        done_evt = {
+            "type": "character_done",
+            "draft_id": draft_id,
+            "character_id": char_id,
+            "message_id": saved_msg["id"],
+            "seq": saved_msg["seq"],
+            "content": saved_msg["content"],
+            "thought_content": saved_msg["thought_content"],
+            "message": saved_msg,
+            "trace_id": trace_id,
+            "fallback_used": fallback_used,
+        }
+        if fallback_from_model:
+            done_evt["fallback_from_model"] = fallback_from_model
+        if fallback_to_model:
+            done_evt["fallback_to_model"] = fallback_to_model
+        if is_followup:
+            done_evt["is_followup"] = True
+            if followup_style:
+                done_evt["followup_style"] = followup_style
+        yield done_evt
 
     async def _stream_llm_for_character(
         self,

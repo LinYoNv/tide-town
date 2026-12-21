@@ -28,6 +28,7 @@ from app.proactive.dispatcher import (
 from app.proactive.persona_judge import (
     PersonaJudge,
     PersonaJudgeVerdict,
+    detect_remote_location_mismatch,
     detect_unverified_self_claim,
 )
 from app.world import schedule_service as _schedule_service
@@ -117,6 +118,7 @@ _TRANSIENT_NON_JUDGE_GATES: frozenset[str] = frozenset(
         "unanswered_circuit_breaker",
         "conflicting_greeting",
         "judged_drop_cooldown",
+        "empty_precheck_draft",
     }
 )
 
@@ -870,6 +872,7 @@ class ProactiveEngine:
         persona_judge: PersonaJudge | None = None,
         dispatcher: PushDispatcher | None = None,
         llm_client: Any = None,
+        decision_client: Any = None,
         ws_hub: Any = None,
         http_client: Any = None,
         tts_service: Any = None,
@@ -878,10 +881,15 @@ class ProactiveEngine:
         self.settings = settings
         self.secrets = secrets
         self.llm_client = llm_client
+        self.decision_client = decision_client
         self.ws_hub = ws_hub
         self.tts_service = tts_service
         self.timeline_service = timeline_service or TimelineService(db=db, settings=settings)
-        self.persona_judge = persona_judge or PersonaJudge(llm_client=llm_client, settings=settings)
+        self.persona_judge = persona_judge or PersonaJudge(
+            llm_client=llm_client,
+            settings=settings,
+            decision_client=decision_client,
+        )
         self.dispatcher = dispatcher or PushDispatcher(
             db=db,
             settings=settings,
@@ -2366,6 +2374,26 @@ class ProactiveEngine:
         if pre_gate_blocked is not None:
             return pre_gate_blocked
 
+        # Defense guard: if an empty draft passed all 0ms pre-gates (e.g. a 1ms cooldown or
+        # quiet-hours expiry race between precheck_opportunity and evaluate_opportunity(draft="")),
+        # skip cleanly with zero DB writes and zero 6h judged_drop_cooldown penalty instead of
+        # falling into PersonaJudge fail_closed_empty.
+        if not (opp.draft or "").strip():
+            logger.info(
+                "Proactive opportunity skipped due to empty draft after pre-gates "
+                "(preventing fail_closed_empty cooldown poison): char=%s intent=%s dedupe=%s",
+                opp.character_id,
+                opp.intent,
+                opp.dedupe_key,
+            )
+            return ProactiveEvaluationResult(
+                allowed=False,
+                action="blocked",
+                reason="empty_precheck_draft",
+                gate="empty_precheck_draft",
+                record_id=None,
+            )
+
         window_24h_start = now_utc - timedelta(hours=24)
         daily_limit = int(cfg["daily_limit_per_char"])
 
@@ -2414,6 +2442,35 @@ class ProactiveEngine:
                 record_id=rec_id,
                 verdict=verdict,
                 detail={"claim_reason": claim_reason},
+            )
+
+        remote_reason = detect_remote_location_mismatch(opp.draft)
+        if remote_reason is not None:
+            verdict = PersonaJudgeVerdict(
+                allow=False,
+                decision="drop",
+                score=15,
+                reason=remote_reason,
+                source="remote_location_rule",
+            )
+            rec_id = await self._record_gate_outcome(
+                character_id=opp.character_id,
+                intent=opp.intent,
+                dedupe_key=opp.dedupe_key,
+                gate="remote_location_mismatch",
+                action="drop",
+                reason="remote_location_mismatch",
+                now_iso=now_iso,
+                detail={"remote_reason": remote_reason},
+            )
+            return ProactiveEvaluationResult(
+                allowed=False,
+                action="blocked",
+                reason="remote_location_mismatch",
+                gate="remote_location_mismatch",
+                record_id=rec_id,
+                verdict=verdict,
+                detail={"remote_reason": remote_reason},
             )
 
         # ------------------------------------------------------------------

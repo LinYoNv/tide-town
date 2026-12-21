@@ -339,10 +339,10 @@ def test_interpret_initial_decision_single_dual_cap_fallback_and_gemini_list_pro
     assert followup is False
     assert CHAR_B in reason and "0.81" in reason and "0.30" in reason
 
-    # 2. High scores across all 3 candidates -> anti-spam strictly caps len(targets) <= 2 (primary + top secondary)
+    # 2. High scores across all 3 candidates -> anti-spam strictly caps len(targets) <= 2 (primary + top calibrated secondary)
     targets2, followup2, reason2 = interpret_initial_air_decision(
         {
-            "primary_speaker": _StubDecisionAnswer(type="choice", choice="c0", probabilities=[0.65, 0.20, 0.15]),
+            "primary_speaker": _StubDecisionAnswer(type="choice", choice="c0", probabilities=[0.55, 0.21, 0.24]),
             "speak_0": _StubDecisionAnswer(type="noul", noul=0.88),
             "speak_1": _StubDecisionAnswer(type="noul", noul=0.71),
             "speak_2": _StubDecisionAnswer(type="noul", noul=0.84),
@@ -706,6 +706,7 @@ async def test_level4_dual_route_race_cancels_slow_branch_and_dedupes_identical_
             llm_client=canary_llm,
             timeline_service=timeline,
             decision_client=stub_race,
+            hedge_delay_s=0.0,
         )
 
         t0 = time.monotonic()
@@ -1124,6 +1125,7 @@ async def test_cancel_event_interrupts_initial_and_followup_decisions_cleanly(
             llm_client=canary_llm,
             timeline_service=timeline,
             decision_client=stub_init,
+            hedge_delay_s=0.0,
         )
 
         cancel_ev = asyncio.Event()
@@ -1408,7 +1410,7 @@ async def test_real_decision_client_wire_integration_systemone_and_gemini(
                             "primary_speaker": {
                                 "type": "choice",
                                 "choice": "c0",
-                                "probabilities": {"c0": 0.82, "c1": 0.12, "c2": 0.06},
+                                "probabilities": {"c0": 0.70, "c1": 0.24, "c2": 0.06},
                             },
                             "speak_0": {"type": "noul", "noul": 0.88},
                             "speak_1": {"type": "noul", "noul": 0.69},

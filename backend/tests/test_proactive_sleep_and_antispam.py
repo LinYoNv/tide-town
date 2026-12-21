@@ -1810,3 +1810,224 @@ async def test_persona_judge_prompt_contains_local_time_sleep_state_schedule_and
         assert "68" not in e2e_user
     finally:
         await _close_env(env)
+
+
+@pytest.mark.asyncio
+async def test_p1_3_pre_blocked_audit_sleep_self_heal_and_empty_draft_race_no_cooldown_lock(
+    tmp_path: Path,
+) -> None:
+    """[P1-3 + Wave 1 race guard]
+    1. BackgroundLifeScheduler._run_proactive_hooks Phase 1 pre_blocked invokes evaluate_opportunity(draft='')
+       so pre-gate audit rows (proactive_records) and stale character_states.sleep_state self-healing are preserved,
+       while keeping batch decision & draft LLM at 0 calls.
+    2. judged_drop_cooldown pre_blocked writes 0 extra proactive_records rows (no DB bloat).
+    3. If a transient gate (e.g. recent_chat_cooldown) expires in the 1ms window between precheck and
+       evaluate_opportunity(draft=''), engine returns gate='empty_precheck_draft' with record_id=None,
+       0 PersonaJudge calls, and NEVER locks the 6h judged_drop_cooldown.
+    """
+    env = await _init_env(
+        tmp_path,
+        proactive_cfg={
+            "enabled": True,
+            "quiet_start": "23:30",
+            "quiet_end": "08:00",
+            "cooldown_minutes": 10,
+            "daily_limit_per_char": 6,
+            "unanswered_pause_after": 4,
+            "base_interval_minutes": 30,
+        },
+    )
+    db: Database = env["db"]
+    engine: ProactiveEngine = env["engine"]
+    scheduler: BackgroundLifeScheduler = env["scheduler"]
+    stub_llm: _StubLLM = env["stub_llm"]
+
+    class _FailIfCalledDecisionClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def has_active_decision_route(self, _purpose: str = "decision_default") -> bool:
+            return True
+
+        async def decide(self, **_kwargs: Any) -> Any:
+            self.calls += 1
+            raise AssertionError("Phase 2 batch decision must NOT run for pre_blocked candidates")
+
+    dec_spy = _FailIfCalledDecisionClient()
+    scheduler.decision_client = dec_spy
+
+    try:
+        t_09_02 = datetime(2026, 12, 7, 9, 2, tzinfo=SH_TZ)
+        await _seed_24h_schedule(
+            db,
+            character_id="char_a",
+            local_date=BASE_DATE,
+            overrides={
+                9: ("home_char_a_bedroom", "深度睡眠", "拉紧窗帘补眠"),
+                14: ("home_living", "整理水彩画册", ""),
+            },
+        )
+        # Keep character_states.sleep_state='awake' (stale!) while 09:00 slot is 深度睡眠
+        await db.execute_write(
+            "UPDATE character_states SET sleep_state = 'awake', room_id = 'home_living' WHERE character_id = 'char_a'"
+        )
+        chars = await db.fetchall("SELECT * FROM characters WHERE id = 'char_a'")
+        valid_rooms = {
+            "home_living": {"place_id": "home", "place_name": "主角的家", "room_name": "客厅", "room_role": "living"},
+            "home_char_a_bedroom": {
+                "place_id": "home",
+                "place_name": "主角的家",
+                "room_name": "林汐的卧室",
+                "room_role": "char_bedroom",
+            },
+            "home_my_bedroom": {
+                "place_id": "home",
+                "place_name": "主角的家",
+                "room_name": "我的卧室",
+                "room_role": "user_bedroom",
+            },
+        }
+        moved_events = [
+            {
+                "character_id": "char_a",
+                "to_room_id": "home_living",
+                "to_place_id": "home",
+                "to_place_name": "主角的家",
+                "to_room_name": "客厅",
+                "activity_text": "整理画册",
+            }
+        ]
+
+        # Simulate crossing into the 09:00 sleep slot right before Phase 1 precheck runs:
+        # candidate enters Phase 1 -> precheck_opportunity returns character_asleep (read-only) ->
+        # Phase 1 invokes evaluate_opportunity(draft='') -> audit row written AND sleep_state self-healed!
+        orig_check_sleep = scheduler._check_proactive_sleep_block
+
+        async def _pass_initial_sleep_snapshot(*_args: Any, **_kwargs: Any) -> tuple[None, dict[str, Any]]:
+            return None, {}
+
+        scheduler._check_proactive_sleep_block = _pass_initial_sleep_snapshot  # type: ignore[method-assign]
+        try:
+            hook_res = await scheduler._run_proactive_hooks(
+                characters=chars,
+                advanced_slots=[],
+                moved_events=moved_events,
+                backstage_result=None,
+                valid_rooms=valid_rooms,
+                local_dt=t_09_02,
+                today_str=BASE_DATE,
+                current_hour=9,
+            )
+        finally:
+            scheduler._check_proactive_sleep_block = orig_check_sleep  # type: ignore[method-assign]
+
+        assert len(hook_res) == 1
+        assert hook_res[0]["allowed"] is False
+        assert hook_res[0]["gate"] == "character_asleep"
+        assert hook_res[0]["record_id"] is not None
+        assert dec_spy.calls == 0
+        assert len(stub_llm.calls) == 0
+
+        # Verify audit row persisted in proactive_records
+        rec = await db.fetchone(
+            "SELECT status, error_text, judge_result_json FROM proactive_records WHERE id = ?",
+            (hook_res[0]["record_id"],),
+        )
+        assert rec is not None
+        assert rec["status"] == "judged_drop"
+        assert rec["error_text"] == "character_asleep"
+        assert json.loads(rec["judge_result_json"])["gate"] == "character_asleep"
+
+        # Verify stale character_states.sleep_state was self-healed awake -> asleep!
+        st_row = await db.fetchone("SELECT sleep_state FROM character_states WHERE character_id = 'char_a'")
+        assert st_row is not None and st_row["sleep_state"] == "asleep"
+
+        # Case 2: judged_drop_cooldown pre_blocked writes ZERO additional proactive_records rows
+        t_14_00 = datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        await db.execute_write(
+            "UPDATE character_states SET sleep_state = 'awake', room_id = 'home_living' WHERE character_id = 'char_a'"
+        )
+        cd_dedupe = build_dedupe_key("daily_slot", "char_a", local_date=BASE_DATE, hour=14)
+        await _insert_proactive_record(
+            db,
+            character_id="char_a",
+            intent="schedule",
+            dedupe_key=cd_dedupe,
+            status="judged_drop",
+            created_at=t_14_00 - timedelta(minutes=20),
+            error_text="low_score",
+            judge_result={"allow": False, "decision": "drop", "score": 30, "source": "persona_judge_drop"},
+        )
+        cnt_before_cd = int((await db.fetchone("SELECT COUNT(*) AS cnt FROM proactive_records"))["cnt"])
+        cd_res = await scheduler._run_proactive_hooks(
+            characters=chars,
+            advanced_slots=[],
+            moved_events=moved_events,
+            backstage_result=None,
+            valid_rooms=valid_rooms,
+            local_dt=t_14_00,
+            today_str=BASE_DATE,
+            current_hour=14,
+        )
+        assert len(cd_res) == 1
+        assert cd_res[0]["gate"] == "judged_drop_cooldown"
+        assert cd_res[0]["record_id"] is None
+        cnt_after_cd = int((await db.fetchone("SELECT COUNT(*) AS cnt FROM proactive_records"))["cnt"])
+        assert cnt_after_cd == cnt_before_cd
+        assert dec_spy.calls == 0
+        assert len(stub_llm.calls) == 0
+
+        # Case 3: 1ms race where precheck saw recent_chat_cooldown, but cooldown expires before
+        # evaluate_opportunity(draft='') runs -> gate='empty_precheck_draft', 0 DB writes, 0 LLM calls,
+        # and ZERO 6h judged_drop_cooldown lock on the same dedupe_key!
+        t_14_10 = datetime(2026, 12, 7, 14, 10, tzinfo=SH_TZ)
+        race_dedupe = "race_empty_draft_key_1"
+        await engine.on_user_message_arrived("char_a", "我先去泡杯茶", now=t_14_10 - timedelta(minutes=10))
+
+        # Simulate precheck returning blocked right at 9m59.999s, then evaluate_opportunity(draft='') running at 10m00.001s
+        pre_race = await engine.precheck_opportunity(
+            character_id="char_a",
+            intent="life",
+            dedupe_key=race_dedupe,
+            now=t_14_10 - timedelta(milliseconds=1),
+        )
+        assert pre_race is not None and pre_race.gate == "recent_chat_cooldown"
+
+        cnt_before_race = int((await db.fetchone("SELECT COUNT(*) AS cnt FROM proactive_records"))["cnt"])
+        eval_race = await engine.evaluate_opportunity(
+            ProactiveOpportunity(
+                character_id="char_a",
+                intent="life",
+                draft="",
+                dedupe_key=race_dedupe,
+                event_source="schedule",
+            ),
+            now=t_14_10 + timedelta(milliseconds=1),
+        )
+        assert eval_race.allowed is False
+        assert eval_race.action == "blocked"
+        assert eval_race.gate == "empty_precheck_draft"
+        assert eval_race.reason == "empty_precheck_draft"
+        assert eval_race.record_id is None
+        assert len(stub_llm.calls) == 0
+        cnt_after_race = int((await db.fetchone("SELECT COUNT(*) AS cnt FROM proactive_records"))["cnt"])
+        assert cnt_after_race == cnt_before_race
+
+        # Immediately evaluate a real draft on the EXACT SAME dedupe_key -> must succeed (NOT locked by 6h cooldown!)
+        eval_real = await engine.evaluate_opportunity(
+            ProactiveOpportunity(
+                character_id="char_a",
+                intent="life",
+                draft="窗外光线正好，刚把画册整理完啦。",
+                dedupe_key=race_dedupe,
+                event_source="schedule",
+            ),
+            now=t_14_10 + timedelta(seconds=1),
+        )
+        assert eval_real.allowed is True
+        assert eval_real.action == "sent"
+        assert eval_real.gate == "passed"
+        assert eval_real.message_id is not None
+        assert len(stub_llm.calls) == 1
+    finally:
+        await _close_env(env)

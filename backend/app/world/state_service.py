@@ -44,6 +44,24 @@ _MOOD_WHISPER_VERY_LOW_JOY: float = 4.2
 
 _MOOD_AXES: tuple[str, ...] = ("mood_joy", "mood_anger", "mood_sorrow", "mood_fear")
 
+VALID_DECISION_EMOTION_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "neutral",
+        "third_party_vent",
+        "user_self_deprecation",
+        "apology",
+        "user_care",
+        "direct_to_char_negative",
+        "direct_to_char_positive",
+        "playful_teasing",
+    }
+)
+_EMOTION_INTENSITY_MULTIPLIERS: dict[str, float] = {
+    "mild": 0.6,
+    "moderate": 1.0,
+    "strong": 1.35,
+}
+
 # --- 0ms Local Attribution Patterns ---
 
 _CODE_OR_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -392,9 +410,15 @@ class StateService:
 
     format_mood_whisper = staticmethod(format_mood_whisper)
 
-    def __init__(self, db: Database, settings: Settings) -> None:
+    def __init__(
+        self,
+        db: Database,
+        settings: Settings,
+        decision_client: Any = None,
+    ) -> None:
         self.db = db
         self.settings = settings
+        self.decision_client = decision_client
 
     async def _ensure_state_row(self, character_id: str, now_dt: datetime | None = None) -> dict[str, Any]:
         row = await self.db.fetchone(
@@ -475,13 +499,59 @@ class StateService:
         character_id: str,
         user_text: str,
         now: datetime | None = None,
+        pre_emotion: Any = None,
     ) -> dict[str, Any]:
         """Settle 4-axis mood & short-term conditions for a user turn with 0ms attribution and <=1.5 clamp."""
         now_dt = _ensure_utc(now)
         now_iso = _to_iso(now_dt)
         state = await self._ensure_state_row(character_id, now_dt=now_dt)
 
-        attr = classify_emotion_target(user_text)
+        local_attr = classify_emotion_target(user_text)
+        attr = local_attr
+        intensity_scale = 1.0
+        used_pre_emotion = False
+
+        # Invariant: 0ms code_or_error zero-harm short-circuit NEVER gets overridden by any decision model.
+        if local_attr.category == "code_or_error":
+            if pre_emotion is not None:
+                logger.info(
+                    "Emotion attribution kept 0ms code_or_error zero-harm protection for character_id=%s "
+                    "(ignoring pre_emotion category=%r)",
+                    character_id,
+                    _row_field(pre_emotion, "category"),
+                )
+        elif pre_emotion is not None:
+            raw_cat = str(_row_field(pre_emotion, "category") or "").strip().lower()
+            raw_intensity = str(_row_field(pre_emotion, "intensity") or "moderate").strip().lower()
+            pre_trace_id = _row_field(pre_emotion, "trace_id")
+            if raw_cat in VALID_DECISION_EMOTION_CATEGORIES:
+                intensity_key = (
+                    raw_intensity if raw_intensity in _EMOTION_INTENSITY_MULTIPLIERS else "moderate"
+                )
+                intensity_scale = _EMOTION_INTENSITY_MULTIPLIERS[intensity_key]
+                attr = EmotionAttribution(
+                    category=raw_cat,
+                    reason=f"decision_model:{raw_cat}:{intensity_key}",
+                    matched_signals=(),
+                )
+                used_pre_emotion = True
+                logger.info(
+                    "Emotion attribution applied decision verdict for character_id=%s category=%s "
+                    "intensity=%s local_category=%s trace_id=%s",
+                    character_id,
+                    raw_cat,
+                    intensity_key,
+                    local_attr.category,
+                    pre_trace_id,
+                )
+            else:
+                logger.warning(
+                    "Emotion attribution ignored invalid pre_emotion category=%r for character_id=%s; "
+                    "falling back to local rule (%s)",
+                    raw_cat,
+                    character_id,
+                    local_attr.category,
+                )
 
         before = {
             "mood_joy": float(state["mood_joy"]),
@@ -503,6 +573,10 @@ class StateService:
                     attr.category,
                     attr.matched_signals,
                 )
+
+        elif attr.category == "playful_teasing":
+            # Gentle positive warmth (joy +0.35 * intensity), strictly zero anger/sorrow harm
+            raw_deltas["mood_joy"] = 0.35 * intensity_scale
 
         elif attr.category == "user_self_deprecation":
             logger.info(
@@ -529,20 +603,22 @@ class StateService:
             for neg_axis in ("mood_anger", "mood_sorrow", "mood_fear"):
                 excess = before[neg_axis] - MOOD_BASELINE
                 if excess > 0.0:
-                    step = min(MAX_MOOD_DELTA, max(excess * 0.7, min(excess, 0.8)))
+                    base_step = max(excess * 0.7, min(excess, 0.8))
+                    step = min(MAX_MOOD_DELTA, min(excess, base_step * intensity_scale))
                     raw_deltas[neg_axis] = -step
-            raw_deltas["mood_joy"] = 0.15 if has_residual_negative else 0.3
+            raw_deltas["mood_joy"] = (0.15 if has_residual_negative else 0.3) * intensity_scale
 
         elif attr.category == "user_care":
             # Accelerate recovery of negative moods toward baseline 6.0 + gentle joy & energy recovery + 5h warmth
             for neg_axis in ("mood_anger", "mood_sorrow", "mood_fear"):
                 excess = before[neg_axis] - MOOD_BASELINE
                 if excess > 0.0:
-                    step = min(MAX_MOOD_DELTA, max(excess * 0.55, min(excess, 0.6)))
+                    base_step = max(excess * 0.55, min(excess, 0.6))
+                    step = min(MAX_MOOD_DELTA, min(excess, base_step * intensity_scale))
                     raw_deltas[neg_axis] = -step
             joy_deficit = max(0.0, MOOD_BASELINE - before["mood_joy"])
-            raw_deltas["mood_joy"] = min(MAX_MOOD_DELTA, joy_deficit * 0.5 + 0.4)
-            energy_delta = 5
+            raw_deltas["mood_joy"] = min(MAX_MOOD_DELTA, (joy_deficit * 0.5 + 0.4) * intensity_scale)
+            energy_delta = max(1, int(round(5 * intensity_scale)))
             added_conditions.append(
                 {
                     "label": CARE_WARMTH_LABEL,
@@ -553,17 +629,22 @@ class StateService:
             )
 
         elif attr.category == "direct_to_char_negative":
-            intensity = min(len(attr.matched_signals), 2)
-            raw_deltas["mood_anger"] = 1.0 if intensity == 1 else 1.3
-            raw_deltas["mood_sorrow"] = 0.6 if intensity == 1 else 0.9
-            raw_deltas["mood_joy"] = -0.6 if intensity == 1 else -0.9
+            if used_pre_emotion:
+                raw_deltas["mood_anger"] = 1.0 * intensity_scale
+                raw_deltas["mood_sorrow"] = 0.6 * intensity_scale
+                raw_deltas["mood_joy"] = -0.6 * intensity_scale
+            else:
+                intensity = min(len(attr.matched_signals), 2)
+                raw_deltas["mood_anger"] = 1.0 if intensity == 1 else 1.3
+                raw_deltas["mood_sorrow"] = 0.6 if intensity == 1 else 0.9
+                raw_deltas["mood_joy"] = -0.6 if intensity == 1 else -0.9
 
         elif attr.category == "direct_to_char_positive":
-            raw_deltas["mood_joy"] = 0.8
+            raw_deltas["mood_joy"] = 0.8 * intensity_scale
             for neg_axis in ("mood_anger", "mood_sorrow", "mood_fear"):
                 excess = before[neg_axis] - MOOD_BASELINE
                 if excess > 0.0:
-                    raw_deltas[neg_axis] = -min(0.3, excess)
+                    raw_deltas[neg_axis] = -min(0.3 * intensity_scale, excess)
 
         # Enforce strict single-turn step clamp |delta| <= 1.5 and value range [1.0, 10.0]
         after: dict[str, Any] = {}

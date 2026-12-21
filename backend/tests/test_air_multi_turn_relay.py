@@ -319,16 +319,54 @@ def _build_followup_answers_from_spec(
     spec: dict[str, Any],
 ) -> dict[str, Any]:
     """Translate a concise test spec (`{'next_char_id': ..., 'style': ...}`) or raw answers dict
-    into a wire-valid SystemOne / Gemini Decisions `answers` mapping using the exact `c{i}` option keys.
+    into a wire-valid SystemOne / Gemini Decisions `answers` mapping supporting both the merged
+    single-candidate `followup_action` schema and the multi-candidate 3-question schema.
     """
-    if "should_followup" in spec or "next_speaker" in spec:
+    if "followup_action" in spec or "should_followup" in spec or "next_speaker" in spec:
         return dict(spec)
 
-    criteria: dict[str, str] = (
-        body.get("questions", {}).get("next_speaker", {}).get("criteria") or {}
-    )
+    questions = body.get("questions") or {}
     target = spec.get("next_char_id")
     style = str(spec.get("style") or ("stop" if target is None else "add_on"))
+    choice_prob = float(spec.get("choice_prob", 0.84))
+
+    if "followup_action" in questions:
+        action_spec = questions.get("followup_action") or {}
+        action_criteria: dict[str, str] = action_spec.get("criteria") or {}
+        action_instr = str(action_spec.get("instructions") or "")
+        if target is None or str(target).upper() == FOLLOWUP_STOP_OPTION_KEY:
+            other_p = round((1.0 - 0.82) / max(1, len(action_criteria) - 1), 4)
+            probs = {k: (0.82 if k == FOLLOWUP_STOP_OPTION_KEY else other_p) for k in action_criteria}
+            return {
+                "followup_action": {
+                    "type": "choice",
+                    "choice": FOLLOWUP_STOP_OPTION_KEY,
+                    "probabilities": probs,
+                }
+            }
+        target_str = str(target)
+        target_name = _CHAR_NAMES.get(target_str, target_str)
+        # Only map to a valid style if target matches the sole eligible candidate described in instructions.
+        # Otherwise (e.g. adversarial last_speaker_id / ghost ID), emit raw target_str to exercise guardrails.
+        if f"当前唯一合格候选同伴为 {target_name}" in action_instr and style in action_criteria:
+            other_p = round((1.0 - choice_prob) / max(1, len(action_criteria) - 1), 4)
+            probs = {k: (choice_prob if k == style else other_p) for k in action_criteria}
+            return {
+                "followup_action": {
+                    "type": "choice",
+                    "choice": style,
+                    "probabilities": probs,
+                }
+            }
+        return {
+            "followup_action": {
+                "type": "choice",
+                "choice": target_str,
+                "probabilities": {target_str: choice_prob},
+            }
+        }
+
+    criteria: dict[str, str] = questions.get("next_speaker", {}).get("criteria") or {}
 
     if target is None or str(target).upper() == FOLLOWUP_STOP_OPTION_KEY:
         probs = {k: (0.82 if k == FOLLOWUP_STOP_OPTION_KEY else 0.09) for k in criteria}
@@ -351,7 +389,6 @@ def _build_followup_answers_from_spec(
             break
 
     chosen_key = matched_key if matched_key is not None else target_str
-    choice_prob = float(spec.get("choice_prob", 0.84))
     probs = {k: (choice_prob if k == chosen_key else 0.08) for k in criteria}
     probs.setdefault(chosen_key, choice_prob)
     return {
@@ -813,11 +850,17 @@ async def test_2char_banter_a_b_a_cap_independent_bubbles_and_no_consecutive_sel
         assert len(decision_requests) == 3
         assert len(llm.complete_calls) == 0
 
-        # Part C: Strict anti-consecutive guard (decision model maliciously returns last_speaker_id -> blocked!)
+        # Part C: Strict anti-consecutive guard (both primary air_judge_b and cross-route failover air_judge_a
+        # maliciously return last_speaker_id -> both rejected, chain stops cleanly!)
         char_counts.clear()
         llm.reset_records()
         decision_requests.clear()
-        judge_script.append({"next_char_id": CHAR_LINXI, "style": "banter"})  # Malicious A -> A attempt!
+        judge_script.extend(
+            [
+                {"next_char_id": CHAR_LINXI, "style": "banter"},  # Malicious A -> A on air_judge_b
+                {"next_char_id": CHAR_LINXI, "style": "banter"},  # Malicious A -> A on failover air_judge_a
+            ]
+        )
         events_c = await _collect_events(
             orchestrator.send_turn(
                 channel="in_person",
@@ -830,7 +873,7 @@ async def test_2char_banter_a_b_a_cap_independent_bubbles_and_no_consecutive_sel
         dones_c = [e["character_id"] for e in events_c if e.get("type") == "character_done"]
         assert dones_c == [CHAR_LINXI]
         assert air.get_bot_chain_count("room:home_living") == 0
-        assert len(decision_requests) == 1
+        assert len(decision_requests) == 2
         assert len(llm.complete_calls) == 0
     finally:
         await _close_relay_env(env)
@@ -1050,29 +1093,48 @@ async def test_followup_judge_route_priority_fallback_with_real_llm_client(
         if url_str == "http://judge-b.test/v1beta/decisions":
             assert request.headers.get("x-goog-api-key") == "sk-prov_jb"
             assert "input" in body and "questions" in body
+            if "followup_action" in body["questions"]:
+                answers_b: dict[str, Any] = {
+                    "followup_action": {
+                        "choice": "banter",
+                        "probabilities": {"STOP": 0.10, "banter": 0.80, "add_on": 0.06, "answer": 0.04},
+                    },
+                }
+            else:
+                answers_b = {
+                    "should_followup": {"noul": 0.88},
+                    "next_speaker": {"choice": "c0", "probabilities": {"c0": 0.85, "STOP": 0.15}},
+                    "followup_style": {"choice": "banter", "probabilities": {"banter": 0.80, "add_on": 0.15, "answer": 0.05}},
+                }
             return httpx.Response(
                 200,
                 json={
-                    "answers": {
-                        "should_followup": {"noul": 0.88},
-                        "next_speaker": {"choice": "c0", "probabilities": {"c0": 0.85, "STOP": 0.15}},
-                        "followup_style": {"choice": "banter", "probabilities": {"banter": 0.80, "add_on": 0.15, "answer": 0.05}},
-                    },
+                    "answers": answers_b,
                     "usage": {"initialInputTokens": 70, "totalInputTokens": 80},
                 },
             )
         if url_str == "http://judge-a.test/v1/systemone":
             assert request.headers.get("authorization") == "Bearer sk-prov_ja"
             assert "state" in body and "questions" in body
+            if "followup_action" in body["questions"]:
+                answers_a: dict[str, Any] = {
+                    "followup_action": {
+                        "type": "choice",
+                        "choice": "banter",
+                        "probabilities": {"STOP": 0.12, "banter": 0.78, "add_on": 0.06, "answer": 0.04},
+                    },
+                }
+            else:
+                answers_a = {
+                    "should_followup": {"type": "noul", "noul": 0.86},
+                    "next_speaker": {"type": "choice", "choice": "c0", "probabilities": {"c0": 0.82, "STOP": 0.18}},
+                    "followup_style": {"type": "choice", "choice": "banter"},
+                }
             return httpx.Response(
                 200,
                 json={
                     "model": "jev-latest",
-                    "answers": {
-                        "should_followup": {"type": "noul", "noul": 0.86},
-                        "next_speaker": {"type": "choice", "choice": "c0", "probabilities": {"c0": 0.82, "STOP": 0.18}},
-                        "followup_style": {"type": "choice", "choice": "banter"},
-                    },
+                    "answers": answers_a,
                     "usage": {"input_tokens": 75, "output_tokens": 0},
                 },
             )
@@ -1121,11 +1183,13 @@ async def test_followup_judge_route_priority_fallback_with_real_llm_client(
             assert d1.path == "judge"
             assert d1.purpose == "air_judge_b"
             assert recorded_requests[-1][0] == "http://judge-b.test/v1beta/decisions"
-            assert set(recorded_requests[-1][2]["questions"].keys()) == {
-                "should_followup",
-                "next_speaker",
-                "followup_style",
-            }
+            assert set(recorded_requests[-1][2]["questions"].keys()) == {"followup_action"}
+            assert list(recorded_requests[-1][2]["questions"]["followup_action"]["criteria"].keys()) == [
+                "STOP",
+                "banter",
+                "add_on",
+                "answer",
+            ]
             assert d1.trace_id is not None
             trace1 = await wire.get_trace(d1.trace_id)
             assert trace1 is not None

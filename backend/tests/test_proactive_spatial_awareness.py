@@ -696,7 +696,7 @@ async def test_persona_judge_and_engine_block_remote_weather_and_allow_local_exp
         assert len(stub_llm.calls) == 2
         assert "同镇空间一致硬规则" in stub_llm.calls[0]["system_prompt"]
 
-        # (c) End-to-end ProactiveEngine blocks remote weather draft with 0 extra LLM calls & persists judged_drop
+        # (c) End-to-end ProactiveEngine blocks remote weather draft at Gate 8a (0ms, 0 LLM calls, no DB reservation)
         stub_llm.calls.clear()
         res_blocked = await engine.evaluate_opportunity(
             ProactiveOpportunity(
@@ -709,7 +709,7 @@ async def test_persona_judge_and_engine_block_remote_weather_and_allow_local_exp
         )
         assert res_blocked.allowed is False
         assert res_blocked.action == "blocked"
-        assert res_blocked.gate == "persona_judge"
+        assert res_blocked.gate == "remote_location_mismatch"
         assert res_blocked.verdict is not None
         assert res_blocked.verdict.source == "remote_location_rule"
         assert res_blocked.verdict.score <= 35

@@ -105,6 +105,7 @@ def _get_schedule_service(request: Request) -> ScheduleService:
             transit_service=container.transit_service,
             rest_gate=getattr(container, "rest_gate", None),
             on_character_woke_up=wakeup_cb if callable(wakeup_cb) else None,
+            decision_client=getattr(container, "decision_client", None),
         )
         container.schedule_service = svc
     return svc
@@ -128,6 +129,7 @@ def _get_background_life(request: Request) -> BackgroundLifeScheduler:
             transit_service=container.transit_service,
             turn_orchestrator=getattr(container, "turn_orchestrator", None),
             push_dispatcher=getattr(container, "push_dispatcher", None),
+            decision_client=getattr(container, "decision_client", None),
         )
         if getattr(sched_svc, "on_character_woke_up", None) is None:
             set_cb = getattr(sched_svc, "set_wakeup_callback", None)

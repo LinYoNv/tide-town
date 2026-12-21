@@ -18,6 +18,7 @@ import httpx
 from app.config import AppError, Settings
 from app.db.crypto import SecretManager, redact_headers
 from app.db.database import Database
+from app.llm.route_registry import DECISION_PURPOSES as _DECISION_ONLY_PURPOSES
 from app.llm.tunnel_compat import (
     IncrementalUTF8Decoder,
     could_be_pseudo_success_prefix,
@@ -88,16 +89,57 @@ def _normalize_gemini_decision_base_for_models(base_url: str) -> str:
         return cleaned
     parts = urlsplit(cleaned)
     path = parts.path.rstrip("/")
-    for suffix in ("/decisions:create", "/decisions"):
-        if path.endswith(suffix):
-            path = path[: -len(suffix)].rstrip("/")
+    while True:
+        stripped = False
+        for suffix in (
+            "/decisions:create",
+            "/decisions",
+            "/chat/completions",
+            "/responses",
+            "/models",
+            "/openai",
+        ):
+            if path.endswith(suffix):
+                path = path[: -len(suffix)].rstrip("/")
+                stripped = True
+                break
+        if not stripped:
             break
-    if path.endswith("/models"):
-        path = path[: -len("/models")].rstrip("/")
     if path == "/v1" or path.endswith("/v1"):
         path = f"{path[:-3]}/v1beta"
     rebuilt = urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
     return normalize_gemini_base_url(rebuilt)
+
+
+def _normalize_systemone_base_for_models(base_url: str) -> str:
+    """Strip trailing ``/systemone`` (or chat/responses endpoint suffixes) before probing ``/models``."""
+    cleaned = str(base_url or "").strip().rstrip("/")
+    if not cleaned:
+        return cleaned
+    parts = urlsplit(cleaned)
+    path = parts.path.rstrip("/")
+    while True:
+        stripped = False
+        for suffix in ("/systemone", "/chat/completions", "/responses", "/models"):
+            if path.endswith(suffix):
+                path = path[: -len(suffix)].rstrip("/")
+                stripped = True
+                break
+        if not stripped:
+            break
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _append_models_endpoint(base_url: str) -> str:
+    """Append ``/models`` to an OpenAI-style base URL while preserving query/fragment."""
+    cleaned = str(base_url or "").strip().rstrip("/")
+    if not cleaned:
+        return "/models"
+    parts = urlsplit(cleaned)
+    path = parts.path.rstrip("/")
+    if not path.endswith("/models"):
+        path = f"{path}/models"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 _DATA_URI_EXTRACT_RE = re.compile(
     r"^data:(?P<mime>[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+)(?:;[^,]*)?;base64,(?P<b64>.*)$",
@@ -127,7 +169,6 @@ _CROSS_PROTOCOL_COMMON_PARAM_KEYS = frozenset(
     }
 )
 _FALLBACK_FORBIDDEN_PURPOSES = frozenset({"embedding", "rerank"})
-_DECISION_ONLY_PURPOSES = frozenset({"air_judge_a", "air_judge_b"})
 
 
 def _reject_decision_only_purpose(purpose: str, *, caller: str) -> None:
@@ -2767,6 +2808,8 @@ class LLMClient:
             base_url = normalize_gemini_base_url(base_url)
         elif protocol == "decision_gemini":
             base_url = _normalize_gemini_decision_base_for_models(base_url)
+        elif protocol == "decision_systemone":
+            base_url = _normalize_systemone_base_for_models(base_url)
         is_aether = bool(prov_row["is_aether_tunnel"])
         extra_headers = _parse_json_dict(prov_row["extra_headers_json"])
 
@@ -2824,7 +2867,11 @@ class LLMClient:
             if api_key and not any(k.lower() == "authorization" for k in headers):
                 headers["Authorization"] = f"Bearer {api_key}"
 
-        models_url = _gemini_models_base(base_url) if is_gemini_protocol else f"{base_url}/models"
+        models_url = (
+            _gemini_models_base(base_url)
+            if is_gemini_protocol
+            else _append_models_endpoint(base_url)
+        )
         models: list[str] = []
         health_info: dict[str, Any] | None = None
         error_msg: str | None = None

@@ -3339,6 +3339,7 @@ class ScheduleService:
         transit_service: Any = None,
         rest_gate: Any = None,
         on_character_woke_up: Any = None,
+        decision_client: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -3351,6 +3352,7 @@ class ScheduleService:
         self.transit_service = transit_service
         self.rest_gate = rest_gate
         self.on_character_woke_up = on_character_woke_up
+        self.decision_client = decision_client
         self._peer_rewrite_tasks: set[asyncio.Task[Any]] = set()
         self.peer_rewrite_timeout_seconds: float = DEFAULT_PEER_REWRITE_TIMEOUT_SECONDS
 
@@ -5917,6 +5919,190 @@ class ScheduleService:
         snapped = max(15, min(60, ((val + 7) // 15) * 15))
         return snapped, snapped != val
 
+    @staticmethod
+    def _read_verdict_field(obj: Any, key: str, default: Any = None) -> Any:
+        if obj is None:
+            return default
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    @staticmethod
+    def _has_verdict_field(obj: Any, key: str) -> bool:
+        if obj is None:
+            return False
+        if isinstance(obj, dict):
+            return key in obj
+        return hasattr(obj, key)
+
+    async def _is_decision_client_active(self, purpose: str = "decision_default") -> bool:
+        client = self.decision_client
+        if client is None or not callable(getattr(client, "decide", None)):
+            return False
+        has_active_fn = getattr(client, "has_active_decision_route", None)
+        if callable(has_active_fn):
+            try:
+                res = has_active_fn(purpose)
+                if inspect.isawaitable(res):
+                    res = await res
+                return bool(res)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "schedule_revisor gate1.5 route active check failed (%s); failing open to Gate 2: %s",
+                    purpose,
+                    exc,
+                )
+                return False
+        resolve_fn = getattr(client, "resolve_decision_route", None)
+        if callable(resolve_fn):
+            try:
+                res = resolve_fn(purpose)
+                if inspect.isawaitable(res):
+                    res = await res
+                return res is not None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "schedule_revisor gate1.5 route resolution failed (%s); failing open to Gate 2: %s",
+                    purpose,
+                    exc,
+                )
+                return False
+        return True
+
+    async def _run_standalone_schedule_gate15(
+        self,
+        *,
+        character_id: str,
+        char_name: str,
+        today_str: str,
+        current_hour: int,
+        current_minute: int,
+        normalized_channel: str | None,
+        gate1_trigger: str,
+        user_text: str,
+        effective_reply: str,
+    ) -> dict[str, Any] | None:
+        """Run optional lightweight standalone Gate 1.5 when pre_decision was not provided."""
+        if not await self._is_decision_client_active("decision_default"):
+            return None
+
+        from app.llm.decision_client import DecisionQuestion
+
+        stripped_reply = strip_inner_monologue_blocks(effective_reply) if effective_reply else ""
+        reply_display = stripped_reply or effective_reply
+        state = (
+            f"目标角色：{char_name}（id={character_id}）\n"
+            f"当前本地时间：{today_str} {current_hour:02d}:{current_minute:02d}\n"
+            f"通道：{normalized_channel or 'unknown'} | 触发词：{gate1_trigger}\n"
+            f"用户发言：{_preview_llm_text(user_text or '', limit=500)}\n"
+            f"角色回复：{_preview_llm_text(reply_display or '（无）', limit=500)}"
+        )
+        questions: dict[str, DecisionQuestion] = {
+            "should_revise_schedule": DecisionQuestion(
+                type="noul",
+                instructions=(
+                    f"Did this turn establish a real schedule/room change, immediate movement, or concrete "
+                    f"future appointment for {char_name}? Answer low for casual chitchat, static mentions, "
+                    f"or playful teasing where nobody actually leaves or schedules a plan."
+                ),
+            ),
+            "revision_timing": DecisionQuestion(
+                type="choice",
+                instructions=f"If {char_name}'s schedule should be revised, what is the timing?",
+                criteria={
+                    "none": "No concrete schedule or room change is needed.",
+                    "immediate": "Character is immediately moving or changing activity right now.",
+                    "future": "Only a later/future time slot is planned; character has not moved right now.",
+                    "both": "Both immediate change right now and a later/future time slot are planned.",
+                },
+            ),
+            "should_revise_outfit": DecisionQuestion(
+                type="noul",
+                instructions=(
+                    f"Did {char_name} actually put on a different outfit in this turn "
+                    f"(not merely mentioning or complimenting what they are already wearing)?"
+                ),
+            ),
+        }
+
+        try:
+            res = await self.decision_client.decide(
+                purpose="decision_default",
+                state=state,
+                questions=questions,
+                timeout_s=3.5,
+                character_id=character_id,
+                task="schedule_revisor_gate15",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "schedule_revisor gate1.5 standalone decision failed; failing open to Gate 2: "
+                "character_id=%s err=%s",
+                character_id,
+                exc,
+            )
+            return None
+
+        answers = getattr(res, "answers", None) or {}
+        ans_sched = answers.get("should_revise_schedule")
+        ans_timing = answers.get("revision_timing")
+        ans_outfit = answers.get("should_revise_outfit")
+
+        raw_sched_noul = getattr(ans_sched, "noul", None)
+        raw_outfit_noul = getattr(ans_outfit, "noul", None)
+        timing_choice = str(getattr(ans_timing, "choice", "") or "").strip().lower()
+        if timing_choice not in ("none", "immediate", "future", "both"):
+            timing_choice = ""
+
+        # Conservative 0.42 threshold to preserve high recall on standalone Gate 1.5
+        sched_pass = (raw_sched_noul is None or float(raw_sched_noul) >= 0.42) and timing_choice != "none"
+        outfit_pass = raw_outfit_noul is not None and float(raw_outfit_noul) >= 0.42
+        return {
+            "should_revise_schedule": sched_pass,
+            "revision_timing": timing_choice or ("none" if not sched_pass else ""),
+            "should_revise_outfit": outfit_pass,
+            "noul_schedule": float(raw_sched_noul) if raw_sched_noul is not None else None,
+            "noul_outfit": float(raw_outfit_noul) if raw_outfit_noul is not None else None,
+            "trace_id": getattr(res, "trace_id", None),
+            "source": "standalone_decision",
+        }
+
+    @staticmethod
+    def _build_gate15_prior_hint(
+        *,
+        revision_timing: str,
+        should_revise_schedule: bool,
+        should_revise_outfit: bool,
+    ) -> str:
+        norm_timing = str(revision_timing or "").strip().lower()
+        if should_revise_schedule and norm_timing == "future":
+            return (
+                "前置语义预判提示：本轮对话主要涉及稍后/未来行程安排，角色尚未立刻动身换房；"
+                "除非对话明确表明此刻已起身行动，否则不要改写当前正在进行的时段（勿输出 timing='now'）。"
+            )
+        if should_revise_schedule and norm_timing == "immediate":
+            return (
+                "前置语义预判提示：本轮对话指向立刻生效的行动或即时换房，"
+                "请结合规则 1 核实是否应输出 timing='now'。"
+            )
+        if should_revise_schedule and norm_timing == "both":
+            return (
+                "前置语义预判提示：本轮对话同时涉及当前立即变动与后续未来安排，"
+                "请按规则 1 与规则 2 分别准确排程。"
+            )
+        if not should_revise_schedule and should_revise_outfit:
+            return (
+                "前置语义预判提示：本轮重点检测角色是否确实换上了新衣物（daily_outfit）；"
+                "若行程未变，revisions 保持空数组。"
+            )
+        return ""
+
     async def revise_from_interaction(
         self,
         character_id: str,
@@ -5929,6 +6115,8 @@ class ScheduleService:
         now: datetime | None = None,
         channel: str | None = None,
         current_room_id: str | None = None,
+        pre_decision: Any = None,
+        allow_standalone_decision: bool = True,
     ) -> dict[str, Any]:
         """Run the 4-gate interactive schedule revision pipeline with minute-level sub-slots and safety fences."""
         normalized_channel = str(channel).strip().lower() if isinstance(channel, str) and channel.strip() else None
@@ -6112,6 +6300,96 @@ class ScheduleService:
                     "daily_outfit": None,
                     "trace_id": None,
                 }
+
+        # Gate 1.5: Post-turn decision model pre-gate (supports pre_decision dataclass/dict or standalone decision_client)
+        gate15_info: dict[str, Any] | None = None
+        gate15_prior_hint = ""
+        if pre_decision is not None:
+            has_sched = self._has_verdict_field(pre_decision, "should_revise_schedule")
+            has_timing = self._has_verdict_field(pre_decision, "revision_timing")
+            has_outfit = self._has_verdict_field(pre_decision, "should_revise_outfit")
+            if has_sched or has_timing or has_outfit:
+                raw_sched = self._read_verdict_field(pre_decision, "should_revise_schedule", None)
+                raw_timing = str(self._read_verdict_field(pre_decision, "revision_timing", "") or "").strip().lower()
+                raw_outfit = self._read_verdict_field(pre_decision, "should_revise_outfit", False)
+                pre_trace_id = self._read_verdict_field(pre_decision, "trace_id", None)
+                pre_noul_sched = self._read_verdict_field(pre_decision, "noul_schedule", None)
+                pre_noul_outfit = self._read_verdict_field(pre_decision, "noul_outfit", None)
+
+                should_sched = (bool(raw_sched) if raw_sched is not None else True) and raw_timing != "none"
+                should_outfit = bool(raw_outfit)
+                gate15_info = {
+                    "source": "pre_decision",
+                    "should_revise_schedule": should_sched,
+                    "revision_timing": raw_timing,
+                    "should_revise_outfit": should_outfit,
+                    "noul_schedule": pre_noul_sched,
+                    "noul_outfit": pre_noul_outfit,
+                    "trace_id": pre_trace_id,
+                }
+            else:
+                logger.warning(
+                    "schedule_revisor gate1.5 ignored malformed pre_decision without expected fields: character_id=%s",
+                    character_id,
+                )
+        elif allow_standalone_decision and self.decision_client is not None:
+            gate15_info = await self._run_standalone_schedule_gate15(
+                character_id=character_id,
+                char_name=char_name,
+                today_str=today_str,
+                current_hour=current_hour,
+                current_minute=current_minute,
+                normalized_channel=normalized_channel,
+                gate1_trigger=gate1_trigger,
+                user_text=user_text,
+                effective_reply=effective_reply,
+            )
+        elif not allow_standalone_decision and self.decision_client is not None:
+            logger.debug(
+                "schedule_revisor skipped standalone gate1.5 (allow_standalone_decision=False): character_id=%s",
+                character_id,
+            )
+
+        if gate15_info is not None:
+            g15_sched = bool(gate15_info.get("should_revise_schedule"))
+            g15_timing = str(gate15_info.get("revision_timing") or "").strip().lower()
+            g15_outfit = bool(gate15_info.get("should_revise_outfit"))
+            g15_trace_id = gate15_info.get("trace_id")
+            if (not g15_sched or g15_timing == "none") and not g15_outfit:
+                logger.info(
+                    "schedule_revisor skipped at gate1.5: reason=decision_no_revision "
+                    "character_id=%s source=%s timing=%s noul_schedule=%r noul_outfit=%r trace_id=%s",
+                    character_id,
+                    gate15_info.get("source"),
+                    g15_timing or "none",
+                    gate15_info.get("noul_schedule"),
+                    gate15_info.get("noul_outfit"),
+                    g15_trace_id,
+                )
+                return {
+                    "revised": False,
+                    "skipped_reason": "decision_no_revision",
+                    "applied": [],
+                    "skipped": [],
+                    "moved": None,
+                    "daily_outfit": None,
+                    "trace_id": g15_trace_id,
+                }
+            gate15_prior_hint = self._build_gate15_prior_hint(
+                revision_timing=g15_timing,
+                should_revise_schedule=g15_sched,
+                should_revise_outfit=g15_outfit,
+            )
+            logger.info(
+                "schedule_revisor passed gate1.5: character_id=%s source=%s timing=%s "
+                "should_schedule=%s should_outfit=%s trace_id=%s",
+                character_id,
+                gate15_info.get("source"),
+                g15_timing or "unspecified",
+                g15_sched,
+                g15_outfit,
+                g15_trace_id,
+            )
 
         if trigger_message_id is not None:
             rev_base_row = await self.db.fetchone(
@@ -6318,13 +6596,15 @@ class ScheduleService:
         ]
         if user_room_id:
             location_context_lines.append(f"用户当前所在房间：{_fmt_room_label(user_room_id)}")
+        prior_hint_block = f"{gate15_prior_hint}\n" if gate15_prior_hint else ""
         user_prompt = (
             f"当前目标角色：{char_name}（id={character_id}）\n"
             f"当前本地时间：{today_str} {current_hour:02d}:{current_minute:02d}"
             f"（当前15分钟刻度：{current_hour:02d}:{current_bucket_start:02d}，本小时剩余 {remaining_in_hour} 分钟）\n"
             + "\n".join(location_context_lines)
             + "\n"
-            f"最近对话：\n" + "\n".join(dialogue_lines) + "\n\n"
+            + prior_hint_block
+            + f"最近对话：\n" + "\n".join(dialogue_lines) + "\n\n"
             f"当前及后续未锁定日程：\n" + ("\n".join(slot_lines) if slot_lines else "（暂无已排槽位）") + "\n\n"
             f"合法房间列表：\n" + "\n".join(room_lines)
         )
@@ -6350,6 +6630,8 @@ class ScheduleService:
                 {"slot_key": "revisor_input", "rendered_text": user_prompt},
             ],
         }
+        if gate15_info is not None:
+            manifest["gate15_decision"] = gate15_info
 
         trace_id: str | None = None
         raw_revisor_content = ""

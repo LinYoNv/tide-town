@@ -29,9 +29,11 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import random
 import re
 import time
+from collections.abc import Mapping
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any, Callable
 from urllib.parse import quote
@@ -61,7 +63,7 @@ from app.tv.models import TV_CONFIG_KEY, TvConfig
 from app.world import schedule_service as _schedule_service
 from app.world.calendar_context import get_calendar_context
 from app.world.map_service import get_active_world_id
-from app.world.rest_gate import parse_bool_config
+from app.world.rest_gate import _is_sleep_closing_message, parse_bool_config
 from app.world.transit_service import RoomArrivalEvent
 from app.world.schedule_service import (
     DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES,
@@ -106,18 +108,90 @@ _TV_BROWSE_LEISURE_ACTIVITY_RE = re.compile(
     r"喝水|喝茶|喝咖啡|闲着|无聊|窝在沙发|躺沙发|晒太阳|打发时间|悠闲|放松)"
 )
 
-_SLEEP_ANTI_CLOSING_RE = re.compile(
-    r"(?:别|不要|不准|不许|还没|没|不想|睡不着|别直接|差点|醒醒|醒了没|睡了吗|睡着了吗|再聊|陪我聊|别关灯|还早)"
-    r"|[？?]"
-)
-_SLEEP_CLOSING_RE = re.compile(
-    r"(?:"
-    r"晚安(?:啦|呀|哦|呢|安|咯|好梦|吧)?"
-    r"|做个好梦|好梦(?:呀|啦|哦)?"
-    r"|(?:那我|我先|我也|咱们|我们|一起|那就|关灯|熄灯|闭上眼|闭眼|躺好|盖好被子)?(?:先)?(?:去)?(?:睡觉|睡了|睡啦|睡吧|入睡|安睡)(?:了|啦|吧|哦|呀)?"
-    r"|已经(?:睡着|入睡|熟睡)了"
-    r")"
-)
+PROACTIVE_BATCH_PRE_GATE_TIMEOUT_S: float = 5.0
+PROACTIVE_BATCH_INITIATE_THRESHOLD: float = 0.55
+TV_BROWSE_PICK_SHARER_TIMEOUT_S: float = 4.0
+
+_PROACTIVE_BATCH_GATE_SOURCES: frozenset[str] = frozenset({"schedule", "idle_care", "backstage"})
+_PROACTIVE_BATCH_ANGLES: frozenset[str] = frozenset({"share_moment", "warm_care", "follow_recent", "skip"})
+_PROACTIVE_ANGLE_HINTS: dict[str, str] = {
+    "share_moment": "顺手分享此刻手头安排、所处环境或刚经历的轻松日常瞬间",
+    "warm_care": "自然温和地表达惦记或关心对方的近况，轻松不施压",
+    "follow_recent": "自然承接最近互动语境延伸一句新话题（绝不复读未回复消息）",
+}
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _extract_decision_unit_noul(answer: Any) -> float | None:
+    if answer is None:
+        return None
+    raw = answer.get("noul") if isinstance(answer, Mapping) else getattr(answer, "noul", None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < -1e-6 or val > 1.0 + 1e-6:
+        return None
+    return max(0.0, min(1.0, val))
+
+
+def _extract_decision_choice(answer: Any, allowed: set[str] | frozenset[str]) -> str | None:
+    if answer is None:
+        return None
+    fold_map = {k.lower(): k for k in allowed}
+    raw_choice = answer.get("choice") if isinstance(answer, Mapping) else getattr(answer, "choice", None)
+    if isinstance(raw_choice, str):
+        cleaned = raw_choice.strip()
+        if cleaned in allowed:
+            return cleaned
+        folded = fold_map.get(cleaned.lower())
+        if folded is not None:
+            return folded
+    probs = answer.get("probabilities") if isinstance(answer, Mapping) else getattr(answer, "probabilities", None)
+    if isinstance(probs, Mapping) and probs:
+        best_key: str | None = None
+        best_prob = -1.0
+        for raw_k, raw_p in probs.items():
+            if isinstance(raw_p, bool):
+                continue
+            cand_k = str(raw_k).strip()
+            mapped = cand_k if cand_k in allowed else fold_map.get(cand_k.lower())
+            if mapped is None:
+                continue
+            try:
+                p = float(raw_p)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(p) and 0.0 <= p <= 1.0 and p > best_prob:
+                best_prob = p
+                best_key = mapped
+        if best_key is not None:
+            return best_key
+    return None
+
+
+def _extract_decision_answers_and_trace(raw_result: Any) -> tuple[Mapping[str, Any] | None, str | None]:
+    if raw_result is None:
+        return None, None
+    if isinstance(raw_result, Mapping):
+        raw_tid = raw_result.get("trace_id")
+        answers = raw_result.get("answers")
+    else:
+        raw_tid = getattr(raw_result, "trace_id", None)
+        answers = getattr(raw_result, "answers", None)
+    trace_id = str(raw_tid).strip() if raw_tid else None
+    return (answers if isinstance(answers, Mapping) else None), trace_id
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -135,16 +209,6 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
         return dt.astimezone(timezone.utc)
     except ValueError:
         return None
-
-
-def _is_sleep_closing_message(text: str) -> bool:
-    """Return True only when an in-person message clearly expresses going to sleep / goodnight closing."""
-    raw = (text or "").strip()
-    if not raw:
-        return False
-    if _SLEEP_ANTI_CLOSING_RE.search(raw):
-        return False
-    return bool(_SLEEP_CLOSING_RE.search(raw))
 
 
 DEFAULT_IN_PERSON_ROOM_PROTECT_MINUTES: int = 20
@@ -342,6 +406,7 @@ class BackgroundLifeScheduler:
         backstage_service: Any = None,
         proactive_engine: Any = None,
         llm_client: Any = None,
+        decision_client: Any = None,
         schedule_char_timeout_seconds: float | None = None,
         transit_service: Any = None,
         turn_orchestrator: Any = None,
@@ -367,6 +432,7 @@ class BackgroundLifeScheduler:
         self.backstage_service = backstage_service
         self.proactive_engine = proactive_engine
         self.llm_client = llm_client
+        self.decision_client = decision_client
         self.schedule_char_timeout_seconds = (
             max(0.05, float(schedule_char_timeout_seconds))
             if schedule_char_timeout_seconds is not None
@@ -416,6 +482,43 @@ class BackgroundLifeScheduler:
             if candidate is not None and callable(getattr(candidate, "complete", None)):
                 return candidate
         return None
+
+    async def _has_active_decision_route(self, purpose: str = "decision_default") -> bool:
+        """Return True iff ``self.decision_client`` is attached and has an active decision route."""
+        dc = self.decision_client
+        if dc is None or not callable(getattr(dc, "decide", None)):
+            return False
+        has_fn = getattr(dc, "has_active_decision_route", None)
+        if callable(has_fn):
+            try:
+                res = has_fn(purpose)
+                if inspect.isawaitable(res):
+                    res = await res
+                return bool(res)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "BackgroundLifeScheduler has_active_decision_route(%s) failed (%s: %s); falling back",
+                    purpose,
+                    type(exc).__name__,
+                    exc,
+                )
+                return False
+        resolve_fn = getattr(dc, "resolve_decision_route", None)
+        if callable(resolve_fn):
+            try:
+                res = resolve_fn(purpose)
+                if inspect.isawaitable(res):
+                    res = await res
+                return res is not None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "BackgroundLifeScheduler resolve_decision_route(%s) failed (%s: %s); falling back",
+                    purpose,
+                    type(exc).__name__,
+                    exc,
+                )
+                return False
+        return True
 
     async def _broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
         if self.ws_hub is None:
@@ -1232,6 +1335,7 @@ class BackgroundLifeScheduler:
         detail_note: str = "",
         sleep_state: str = "awake",
         spatial_relation: str = "",
+        suggested_angle: str | None = None,
     ) -> str | None:
         """Draft 1 short natural proactive message via fast LLM (utility_default -> backstage).
 
@@ -1352,6 +1456,9 @@ class BackgroundLifeScheduler:
                 "注意：上方标有 [你之前主动发过·对方尚未回复] 的消息对方还没回复，"
                 "严禁复读其中提过的物品、话题或梗；若无合适新话题请直接回复 [SKIP]。"
             )
+        angle_hint = _PROACTIVE_ANGLE_HINTS.get(str(suggested_angle or "").strip().lower(), "")
+        if angle_hint:
+            lines.append(f"建议切入角度（自然融入人设口吻即可，不必生硬照搬）：{angle_hint}")
         lines.append("请用你的口吻自然写 1 句简短主动消息（若不适合打扰请直接输出 [SKIP]）：")
         user_prompt = "\n".join(lines)
 
@@ -1374,6 +1481,7 @@ class BackgroundLifeScheduler:
                         params={
                             "temperature": 0.75,
                             "timeout_s": DEFAULT_PROACTIVE_DRAFT_TIMEOUT_SECONDS,
+                            "disable_thinking": True,
                         },
                     ),
                     timeout=DEFAULT_PROACTIVE_DRAFT_TIMEOUT_SECONDS,
@@ -1469,6 +1577,183 @@ class BackgroundLifeScheduler:
             "slot_hour": slot_hour,
             "slot_activity": slot_activity,
         }
+
+    async def _run_proactive_batch_pre_gate(
+        self,
+        *,
+        gate_targets: list[tuple[int, dict[str, Any]]],
+        char_map: dict[str, dict[str, Any]],
+        weather_text: str,
+        local_dt: datetime,
+    ) -> tuple[dict[int, dict[str, Any]], dict[int, str]]:
+        """Run 1 cross-character decision call for non-rigid proactive candidates (schedule/idle_care/backstage).
+
+        Returns ``(skipped_results_by_idx, chosen_angles_by_idx)``.
+        Skipped candidates never invoke draft LLM or PersonaJudge and NEVER trigger 6h ``judged_drop_cooldown``.
+        On unconfigured route / timeout / error, returns ``({}, {})`` so all candidates fall through seamlessly.
+        """
+        if not gate_targets or not await self._has_active_decision_route("decision_default"):
+            return {}, {}
+
+        dc = self.decision_client
+        decide_fn = getattr(dc, "decide", None)
+        if not callable(decide_fn):
+            return {}, {}
+
+        user_name = await self._load_user_display_name()
+        state_lines: list[str] = [
+            "【小镇主动消息跨角色合批预门控】",
+            f"当前本地时间：{local_dt.strftime('%Y-%m-%d %H:%M')}",
+        ]
+        if weather_text:
+            state_lines.append(f"小镇今日共享天气：{weather_text}")
+        state_lines.append(f"本轮待评估非刚性候选共 {len(gate_targets)} 位（各自仅基于本人可见语境）：")
+
+        questions: dict[str, dict[str, Any]] = {}
+        for batch_i, (_orig_idx, cand) in enumerate(gate_targets):
+            cid = cand["character_id"]
+            cinfo = char_map.get(cid) or {"id": cid, "name": cid}
+            cname = str(cinfo.get("name") or cid)
+            bio = " ".join(str(cinfo.get("short_bio") or "").split()).strip()[:100]
+            persona_brief = _extract_persona_profile(str(cinfo.get("persona_text") or ""), max_chars=140)
+            recent_snippet = await self._load_recent_chat_snippet(
+                cid,
+                cname,
+                limit=3,
+                user_name=user_name,
+            )
+            has_unanswered = "[你之前主动发过·对方尚未回复]" in recent_snippet
+            activity_desc = str(cand.get("activity_text") or "").strip() or "自由休息"
+            detail_note = " ".join(str(cand.get("detail_note") or "").split()).strip()[:60]
+            if detail_note:
+                activity_desc = f"{activity_desc}（{detail_note}）"
+
+            state_lines.append("")
+            state_lines.append(f"[候选 {batch_i}] 角色：{cname} | 来源：{cand['event_source']} | 意图：{cand['intent']}")
+            if bio or persona_brief:
+                state_lines.append(f"  人设：{bio or persona_brief}")
+            state_lines.append(
+                f"  位置与空间：{cand['natural_room']}（{cand.get('spatial_relation') or '同镇'}） | 当前安排：{activity_desc}"
+            )
+            state_lines.append(f"  触发情境：{cand['context_summary']}")
+            if recent_snippet:
+                compact_recent = " / ".join(line.strip() for line in recent_snippet.splitlines() if line.strip())[:240]
+                state_lines.append(f"  该角色近期可见互动：{compact_recent}")
+            if has_unanswered:
+                state_lines.append("  提示：该角色上一条主动消息对方尚未回复，应提高发消息门槛避免刷屏复读。")
+
+            questions[f"initiate_{batch_i}"] = {
+                "type": "noul",
+                "instructions": (
+                    f"判断[候选 {batch_i}]（{cname}，来源={cand['event_source']}）此刻是否值得主动给对方发一条日常手机消息："
+                    "考虑人设风格、当前情境是否自然有新鲜感、以及是否会造成打扰或复读未回复消息。"
+                ),
+            }
+            questions[f"angle_{batch_i}"] = {
+                "type": "choice",
+                "instructions": (
+                    f"为[候选 {batch_i}]（{cname}）选择最自然的切入角度；若此刻不适合发消息或无合适切入点，请选择 skip。"
+                ),
+                "criteria": {
+                    "share_moment": "顺手分享此刻所处地点/手头日程/刚发生的轻松日常瞬间",
+                    "warm_care": "自然温和地表达惦记或关心对方近况（轻松不施压）",
+                    "follow_recent": "自然承接最近互动语境延伸一句新话题（不复读未回复内容）",
+                    "skip": "此刻不适合打扰或无合适新话题，直接跳过本次主动消息",
+                },
+            }
+
+        call_kwargs: dict[str, Any] = {
+            "purpose": "decision_default",
+            "state": "\n".join(state_lines),
+            "questions": questions,
+            "timeout_s": PROACTIVE_BATCH_PRE_GATE_TIMEOUT_S,
+            "task": "proactive_batch_pre_gate",
+            "character_id": gate_targets[0][1]["character_id"] if len(gate_targets) == 1 else None,
+            "manifest": {
+                "source": "proactive_batch_pre_gate",
+                "candidate_count": len(gate_targets),
+                "character_ids": [c["character_id"] for _, c in gate_targets],
+            },
+        }
+        filtered_kwargs = {k: v for k, v in call_kwargs.items() if _accepts_kwarg(decide_fn, k)}
+
+        try:
+            raw_res = await decide_fn(**filtered_kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Proactive batch pre-gate decision failed (%s: %s); falling back to draft for %d candidate(s)",
+                type(exc).__name__,
+                exc,
+                len(gate_targets),
+            )
+            return {}, {}
+
+        answers, trace_id = _extract_decision_answers_and_trace(raw_res)
+        if not answers:
+            logger.warning(
+                "Proactive batch pre-gate returned empty answers (trace_id=%s); falling back to draft",
+                trace_id,
+            )
+            return {}, {}
+
+        skipped_by_idx: dict[int, dict[str, Any]] = {}
+        angles_by_idx: dict[int, str] = {}
+
+        for batch_i, (orig_idx, cand) in enumerate(gate_targets):
+            cid = cand["character_id"]
+            intent = cand["intent"]
+            init_p = _extract_decision_unit_noul(answers.get(f"initiate_{batch_i}"))
+            angle = _extract_decision_choice(answers.get(f"angle_{batch_i}"), _PROACTIVE_BATCH_ANGLES)
+            if init_p is None and angle is None:
+                logger.warning(
+                    "Proactive batch pre-gate missing answers for batch_i=%d char=%s trace_id=%s; falling back",
+                    batch_i,
+                    cid,
+                    trace_id,
+                )
+                continue
+
+            if angle == "skip" or (init_p is not None and init_p < PROACTIVE_BATCH_INITIATE_THRESHOLD):
+                skip_reason = "decision_pre_gate_angle_skip" if angle == "skip" else "decision_pre_gate_low_prob"
+                logger.info(
+                    "Proactive batch pre-gate skipped candidate (0 draft LLM, no cooldown): "
+                    "char=%s source=%s intent=%s initiate=%s angle=%s threshold=%.2f trace_id=%s",
+                    cid,
+                    cand["event_source"],
+                    intent,
+                    f"{init_p:.3f}" if init_p is not None else "None",
+                    angle,
+                    PROACTIVE_BATCH_INITIATE_THRESHOLD,
+                    trace_id,
+                )
+                skipped_by_idx[orig_idx] = {
+                    "character_id": cid,
+                    "intent": intent,
+                    "allowed": False,
+                    "action": "blocked",
+                    "reason": skip_reason,
+                    "gate": "decision_batch_pre_gate",
+                    "decision_trace_id": trace_id,
+                    "initiate_prob": init_p,
+                    "angle": angle,
+                }
+            else:
+                if angle in _PROACTIVE_ANGLE_HINTS:
+                    angles_by_idx[orig_idx] = angle
+                logger.info(
+                    "Proactive batch pre-gate passed candidate: char=%s source=%s intent=%s "
+                    "initiate=%s angle=%s trace_id=%s",
+                    cid,
+                    cand["event_source"],
+                    intent,
+                    f"{init_p:.3f}" if init_p is not None else "None",
+                    angle,
+                    trace_id,
+                )
+
+        return skipped_by_idx, angles_by_idx
 
     async def _run_proactive_hooks(
         self,
@@ -2036,13 +2321,15 @@ class BackgroundLifeScheduler:
                 )
                 queued_chars.add(cid)
 
-        results: list[dict[str, Any]] = []
-        for cand in candidates:
+        results_by_idx: dict[int, dict[str, Any]] = {}
+        passed_entries: list[tuple[int, dict[str, Any]]] = []
+
+        # Phase 1: 0ms pre-gate check BEFORE calling decision/draft LLM so quiet_hours/rest_silence/sleep/
+        # dedupe/judged_drop_cooldown never waste a single decision or LLM draft token.
+        for idx, cand in enumerate(candidates):
             cid = cand["character_id"]
             intent = cand["intent"]
             try:
-                # 0ms pre-gate check BEFORE calling draft LLM so quiet_hours/rest_silence/sleep/dedupe/
-                # judged_drop_cooldown never waste a single LLM draft token.
                 pre_blocked = None
                 if callable(precheck_fn):
                     pre_blocked = await self._maybe_await(
@@ -2056,6 +2343,31 @@ class BackgroundLifeScheduler:
                     )
 
                 if pre_blocked is not None:
+                    pre_gate = (
+                        pre_blocked.get("gate")
+                        if isinstance(pre_blocked, dict)
+                        else getattr(pre_blocked, "gate", None)
+                    )
+                    pre_action = (
+                        pre_blocked.get("action")
+                        if isinstance(pre_blocked, dict)
+                        else getattr(pre_blocked, "action", None)
+                    )
+                    pre_reason = (
+                        pre_blocked.get("reason")
+                        if isinstance(pre_blocked, dict)
+                        else getattr(pre_blocked, "reason", None)
+                    )
+                    logger.info(
+                        "Proactive precheck blocked opportunity (recording audit via evaluate_opportunity(draft=''), skipping batch decision & draft LLM): "
+                        "char=%s intent=%s dedupe=%s gate=%s action=%s reason=%s",
+                        cid,
+                        intent,
+                        cand["dedupe_key"],
+                        pre_gate,
+                        pre_action,
+                        pre_reason,
+                    )
                     opp = ProactiveOpportunity(
                         character_id=cid,
                         intent=intent,
@@ -2067,63 +2379,115 @@ class BackgroundLifeScheduler:
                         respect_interval_pacing=cand["respect_interval_pacing"],
                     )
                     eval_res = await self._maybe_await(evaluate_fn(opp, now=eval_now))
+                    if hasattr(eval_res, "to_dict") and callable(eval_res.to_dict):
+                        results_by_idx[idx] = {"character_id": cid, "intent": intent, **eval_res.to_dict()}
+                    elif isinstance(eval_res, dict):
+                        results_by_idx[idx] = {"character_id": cid, "intent": intent, **eval_res}
+                    elif hasattr(pre_blocked, "to_dict") and callable(pre_blocked.to_dict):
+                        results_by_idx[idx] = {"character_id": cid, "intent": intent, **pre_blocked.to_dict()}
+                    elif isinstance(pre_blocked, dict):
+                        results_by_idx[idx] = {"character_id": cid, "intent": intent, **pre_blocked}
                 else:
-                    draft_dt = _resolve_local_dt(local_dt.tzinfo, None) if use_wall_clock else effective_dt
-                    draft_text = await self._draft_proactive_message(
-                        char_info=char_map[cid],
-                        intent=intent,
-                        natural_room=cand["natural_room"],
-                        activity_text=cand["activity_text"],
-                        weather_text=weather_text,
-                        context_summary=cand["context_summary"],
-                        has_execution_receipt=cand["has_execution_receipt"],
-                        local_dt=draft_dt,
-                        detail_note=cand.get("detail_note", ""),
-                        sleep_state=cand.get("sleep_state", "awake"),
-                        spatial_relation=cand.get("spatial_relation", ""),
-                    )
-                    if draft_text == PROACTIVE_DRAFT_SKIP_TOKEN:
-                        results.append(
-                            {
-                                "character_id": cid,
-                                "intent": intent,
-                                "allowed": False,
-                                "action": "blocked",
-                                "reason": "draft_skipped_by_llm",
-                                "gate": "dynamic_draft",
-                            }
-                        )
-                        continue
-                    if not draft_text:
-                        results.append(
-                            {
-                                "character_id": cid,
-                                "intent": intent,
-                                "allowed": False,
-                                "action": "blocked",
-                                "reason": "draft_failed",
-                                "gate": "dynamic_draft",
-                            }
-                        )
-                        continue
+                    passed_entries.append((idx, cand))
+            except Exception as exc:
+                logger.warning(
+                    "proactive_engine.precheck_opportunity(%s, intent=%s) failed during tick: %s",
+                    cid,
+                    intent,
+                    exc,
+                )
+                results_by_idx[idx] = {
+                    "character_id": cid,
+                    "intent": intent,
+                    "allowed": False,
+                    "action": "failed",
+                    "reason": "hook_error",
+                    "gate": "background_tick",
+                    "error": str(exc),
+                }
 
-                    opp = ProactiveOpportunity(
-                        character_id=cid,
-                        intent=intent,
-                        draft=draft_text,
-                        dedupe_key=cand["dedupe_key"],
-                        event_source=cand["event_source"],
-                        has_execution_receipt=cand["has_execution_receipt"],
-                        context_summary=cand["context_summary"],
-                        respect_interval_pacing=cand["respect_interval_pacing"],
-                    )
-                    eval_res = await self._maybe_await(evaluate_fn(opp, now=eval_now))
+        # Phase 2: Single cross-character decision pre-gate for non-rigid passed candidates
+        # (schedule / idle_care / backstage). High-certainty anniversary & care_followup bypass cleanly.
+        gate_targets = [
+            (idx, cand)
+            for idx, cand in passed_entries
+            if cand.get("event_source") in _PROACTIVE_BATCH_GATE_SOURCES
+        ]
+        batch_skipped_by_idx: dict[int, dict[str, Any]] = {}
+        chosen_angles_by_idx: dict[int, str] = {}
+        if gate_targets:
+            batch_skipped_by_idx, chosen_angles_by_idx = await self._run_proactive_batch_pre_gate(
+                gate_targets=gate_targets,
+                char_map=char_map,
+                weather_text=weather_text,
+                local_dt=effective_dt,
+            )
+            results_by_idx.update(batch_skipped_by_idx)
+
+        # Phase 3: Draft & evaluate surviving candidates
+        draft_accepts_angle = _accepts_kwarg(self._draft_proactive_message, "suggested_angle")
+        for idx, cand in passed_entries:
+            if idx in results_by_idx:
+                continue
+            cid = cand["character_id"]
+            intent = cand["intent"]
+            try:
+                draft_dt = _resolve_local_dt(local_dt.tzinfo, None) if use_wall_clock else effective_dt
+                draft_kwargs: dict[str, Any] = {
+                    "char_info": char_map[cid],
+                    "intent": intent,
+                    "natural_room": cand["natural_room"],
+                    "activity_text": cand["activity_text"],
+                    "weather_text": weather_text,
+                    "context_summary": cand["context_summary"],
+                    "has_execution_receipt": cand["has_execution_receipt"],
+                    "local_dt": draft_dt,
+                    "detail_note": cand.get("detail_note", ""),
+                    "sleep_state": cand.get("sleep_state", "awake"),
+                    "spatial_relation": cand.get("spatial_relation", ""),
+                }
+                if draft_accepts_angle and idx in chosen_angles_by_idx:
+                    draft_kwargs["suggested_angle"] = chosen_angles_by_idx[idx]
+
+                draft_text = await self._draft_proactive_message(**draft_kwargs)
+                if draft_text == PROACTIVE_DRAFT_SKIP_TOKEN:
+                    results_by_idx[idx] = {
+                        "character_id": cid,
+                        "intent": intent,
+                        "allowed": False,
+                        "action": "blocked",
+                        "reason": "draft_skipped_by_llm",
+                        "gate": "dynamic_draft",
+                    }
+                    continue
+                if not draft_text:
+                    results_by_idx[idx] = {
+                        "character_id": cid,
+                        "intent": intent,
+                        "allowed": False,
+                        "action": "blocked",
+                        "reason": "draft_failed",
+                        "gate": "dynamic_draft",
+                    }
+                    continue
+
+                opp = ProactiveOpportunity(
+                    character_id=cid,
+                    intent=intent,
+                    draft=draft_text,
+                    dedupe_key=cand["dedupe_key"],
+                    event_source=cand["event_source"],
+                    has_execution_receipt=cand["has_execution_receipt"],
+                    context_summary=cand["context_summary"],
+                    respect_interval_pacing=cand["respect_interval_pacing"],
+                )
+                eval_res = await self._maybe_await(evaluate_fn(opp, now=eval_now))
 
                 if hasattr(eval_res, "to_dict") and callable(eval_res.to_dict):
                     payload = eval_res.to_dict()
-                    results.append({"character_id": cid, "intent": intent, **payload})
+                    results_by_idx[idx] = {"character_id": cid, "intent": intent, **payload}
                 elif isinstance(eval_res, dict):
-                    results.append({"character_id": cid, "intent": intent, **eval_res})
+                    results_by_idx[idx] = {"character_id": cid, "intent": intent, **eval_res}
             except Exception as exc:
                 logger.warning(
                     "proactive_engine.evaluate_opportunity(%s, intent=%s) failed during tick: %s",
@@ -2131,18 +2495,17 @@ class BackgroundLifeScheduler:
                     intent,
                     exc,
                 )
-                results.append(
-                    {
-                        "character_id": cid,
-                        "intent": intent,
-                        "allowed": False,
-                        "action": "failed",
-                        "reason": "hook_error",
-                        "gate": "background_tick",
-                        "error": str(exc),
-                    }
-                )
-        return results
+                results_by_idx[idx] = {
+                    "character_id": cid,
+                    "intent": intent,
+                    "allowed": False,
+                    "action": "failed",
+                    "reason": "hook_error",
+                    "gate": "background_tick",
+                    "error": str(exc),
+                }
+
+        return [results_by_idx[i] for i in range(len(candidates)) if i in results_by_idx]
 
     async def _ensure_daily_schedules(
         self,
@@ -4818,6 +5181,127 @@ class BackgroundLifeScheduler:
             "record_id": record_id,
         }
 
+    async def _pick_tv_browse_sharer_via_decision(
+        self,
+        *,
+        candidates: list[dict[str, Any]],
+        tv_room_id: str,
+        tv_room_name: str,
+        local_dt: datetime,
+        same_room_with_user: bool,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Select the best awake resident in the TV room to browse & share a video (c0..c{N-1} + none).
+
+        Returns ``(outcome, chosen_candidate)`` where ``outcome`` is ``"picked"``, ``"none"``, or ``"fallback"``.
+        """
+        dc = self.decision_client
+        decide_fn = getattr(dc, "decide", None)
+        if not candidates or not callable(decide_fn):
+            return "fallback", None
+
+        criteria: dict[str, str] = {}
+        cand_lines: list[str] = []
+        for idx, cand in enumerate(candidates):
+            key = f"c{idx}"
+            act = str(cand.get("slot_activity") or "").strip() or "在电视房待着"
+            detail = str(cand.get("slot_detail") or "").strip()[:60]
+            act_full = f"{act}（{detail}）" if detail else act
+            bio = " ".join(str(cand.get("short_bio") or "").split()).strip()[:90]
+            if not bio:
+                bio = _extract_persona_profile(str(cand.get("persona_text") or ""), max_chars=110)
+            criteria[key] = f"由 {cand['name']} 顺手刷视频并挑选分享（当前：{act[:36]}）"
+            line = f"[{key}] {cand['name']} | 当前活动：{act_full}"
+            if bio:
+                line += f" | 人设：{bio}"
+            cand_lines.append(line)
+        criteria["none"] = "在场居民此刻都在专心忙碌或不适合刷视频分享，本次跳过"
+
+        state_lines = [
+            "【电视房自主刷片选人决策】",
+            f"当前本地时间：{local_dt.strftime('%Y-%m-%d %H:%M')}",
+            f"电视房间：{tv_room_name}（对方{'也在同一房间' if same_room_with_user else '目前不在该房间'}）",
+            f"清醒在场且满足基础门槛的居民共 {len(candidates)} 位：",
+            *cand_lines,
+        ]
+        questions: dict[str, dict[str, Any]] = {
+            "best_sharer": {
+                "type": "choice",
+                "instructions": (
+                    "结合每位在场居民此刻的真实活动忙闲状态（区分真正在专注工作/做饭/家务与悠闲休息/刚忙完放松）"
+                    "和人设性格，选出唯一最自然适合顺手刷会儿 B 站并分享视频给对方的居民（c0..cN-1）；"
+                    "如果大家此刻都在忙或都不适合刷视频，请选择 none。"
+                ),
+                "criteria": criteria,
+            }
+        }
+        call_kwargs: dict[str, Any] = {
+            "purpose": "decision_default",
+            "state": "\n".join(state_lines),
+            "questions": questions,
+            "timeout_s": TV_BROWSE_PICK_SHARER_TIMEOUT_S,
+            "task": "tv_browse_pick_sharer",
+            "character_id": candidates[0]["id"] if len(candidates) == 1 else None,
+            "manifest": {
+                "source": "tv_browse_pick_sharer",
+                "room_id": tv_room_id,
+                "candidate_count": len(candidates),
+            },
+        }
+        filtered_kwargs = {k: v for k, v in call_kwargs.items() if _accepts_kwarg(decide_fn, k)}
+
+        try:
+            raw_res = await decide_fn(**filtered_kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "TV auto browse best_sharer decision failed (%s: %s); falling back to heuristic selection",
+                type(exc).__name__,
+                exc,
+            )
+            return "fallback", None
+
+        answers, trace_id = _extract_decision_answers_and_trace(raw_res)
+        if not answers:
+            logger.warning(
+                "TV auto browse best_sharer returned empty answers (trace_id=%s); falling back",
+                trace_id,
+            )
+            return "fallback", None
+
+        picked_key = _extract_decision_choice(answers.get("best_sharer"), set(criteria.keys()))
+        if picked_key is None:
+            logger.warning(
+                "TV auto browse best_sharer returned invalid choice (trace_id=%s); falling back",
+                trace_id,
+            )
+            return "fallback", None
+
+        if picked_key == "none":
+            logger.info(
+                "TV auto browse share skipped by decision gate (best_sharer=none): room=%s candidates=%s trace_id=%s",
+                tv_room_id,
+                [c["id"] for c in candidates],
+                trace_id,
+            )
+            return "none", None
+
+        if not picked_key.startswith("c") or not picked_key[1:].isdigit():
+            return "fallback", None
+        idx = int(picked_key[1:])
+        if not (0 <= idx < len(candidates)):
+            return "fallback", None
+
+        chosen = candidates[idx]
+        logger.info(
+            "TV auto browse best_sharer decision picked %s (%s) in room=%s (trace_id=%s)",
+            picked_key,
+            chosen["id"],
+            tv_room_id,
+            trace_id,
+        )
+        return "picked", chosen
+
     async def _run_tv_auto_browse_share(
         self,
         now_utc: datetime,
@@ -4980,8 +5464,9 @@ class BackgroundLifeScheduler:
         )
         curve_weight = ACTIVITY_CURVE_24H[max(0, min(23, local_hour))]
         base_prob = float(cfg.auto_browse_probability)
+        decision_active = await self._has_active_decision_route("decision_default")
 
-        eligible: list[dict[str, Any]] = []
+        hard_eligible: list[dict[str, Any]] = []
         for row in residents:
             cid = str(row["id"])
             cname = str(row["name"] or cid).strip() or cid
@@ -5038,7 +5523,7 @@ class BackgroundLifeScheduler:
                 continue
 
             activity_blob = f"{slot_activity} {slot_detail}".strip()
-            if activity_blob and _TV_BROWSE_BUSY_ACTIVITY_RE.search(activity_blob):
+            if not decision_active and activity_blob and _TV_BROWSE_BUSY_ACTIVITY_RE.search(activity_blob):
                 logger.info(
                     "TV auto browse share candidate skipped (busy_activity=%r): char=%s",
                     slot_activity,
@@ -5113,40 +5598,79 @@ class BackgroundLifeScheduler:
             leisure_mult = 1.4 if (activity_blob and _TV_BROWSE_LEISURE_ACTIVITY_RE.search(activity_blob)) else 1.0
             adjusted_base = min(0.95, base_prob * leisure_mult) if leisure_mult > 1.0 else base_prob
             effective_p = min(0.95, max(0.0, adjusted_base * curve_weight))
-            eligible.append(
+            hard_eligible.append(
                 {
                     "id": cid,
                     "name": cname,
                     "short_bio": str(row["short_bio"] or ""),
                     "persona_text": str(row["persona_text"] or ""),
                     "slot_activity": slot_activity,
+                    "slot_detail": slot_detail,
+                    "activity_blob": activity_blob,
                     "effective_p": effective_p,
                 }
             )
 
-        if not eligible:
+        if not hard_eligible:
             logger.info("TV auto browse share skipped: no_eligible_candidates (room=%s)", tv_room_id)
             return {"triggered": False, "skipped_reason": "no_eligible_candidates"}
 
-        # Gate 5: Probability-weighted lottery (at most 1 character per tick)
+        # Gate 5: Strictly preserve auto_browse_probability * ACTIVITY_CURVE_24H frequency gate FIRST.
         rand = rng or random
-        shuffled = list(eligible)
-        rand.shuffle(shuffled)
         chosen: dict[str, Any] | None = None
-        for cand in shuffled:
+        if decision_active:
+            tick_prob = min(0.95, max(0.0, base_prob * curve_weight))
             roll = rand.random()
-            if roll < cand["effective_p"]:
-                chosen = cand
-                break
-            logger.info(
-                "TV auto browse share candidate skipped (probability_miss roll=%.3f >= p=%.3f): char=%s",
-                roll,
-                cand["effective_p"],
-                cand["id"],
-            )
+            if roll >= tick_prob:
+                logger.info(
+                    "TV auto browse share skipped (probability_miss roll=%.3f >= p=%.3f): room=%s candidates=%d",
+                    roll,
+                    tick_prob,
+                    tv_room_id,
+                    len(hard_eligible),
+                )
+                return {"triggered": False, "skipped_reason": "probability_miss"}
 
-        if chosen is None:
-            return {"triggered": False, "skipped_reason": "probability_miss"}
+            pick_outcome, decision_chosen = await self._pick_tv_browse_sharer_via_decision(
+                candidates=hard_eligible,
+                tv_room_id=tv_room_id,
+                tv_room_name=tv_room_name,
+                local_dt=local_dt,
+                same_room_with_user=same_room_initial,
+            )
+            if pick_outcome == "none":
+                return {"triggered": False, "skipped_reason": "decision_no_suitable_sharer"}
+            if pick_outcome == "picked" and decision_chosen is not None:
+                chosen = decision_chosen
+            else:
+                # Decision errored/malformed after frequency roll succeeded: fall back cleanly to regex filter + pick.
+                non_busy = [
+                    c
+                    for c in hard_eligible
+                    if not (c["activity_blob"] and _TV_BROWSE_BUSY_ACTIVITY_RE.search(c["activity_blob"]))
+                ]
+                if not non_busy:
+                    logger.info("TV auto browse share skipped after fallback: no_eligible_candidates (room=%s)", tv_room_id)
+                    return {"triggered": False, "skipped_reason": "no_eligible_candidates"}
+                rand.shuffle(non_busy)
+                chosen = non_busy[0]
+        else:
+            shuffled = list(hard_eligible)
+            rand.shuffle(shuffled)
+            for cand in shuffled:
+                roll = rand.random()
+                if roll < cand["effective_p"]:
+                    chosen = cand
+                    break
+                logger.info(
+                    "TV auto browse share candidate skipped (probability_miss roll=%.3f >= p=%.3f): char=%s",
+                    roll,
+                    cand["effective_p"],
+                    cand["id"],
+                )
+
+            if chosen is None:
+                return {"triggered": False, "skipped_reason": "probability_miss"}
 
         cid = chosen["id"]
         char_name = chosen["name"]
@@ -5186,10 +5710,16 @@ class BackgroundLifeScheduler:
         }
         try:
             pick_sig = inspect.signature(discover_service.pick_and_draft_share)
-            if "should_abort" in pick_sig.parameters or any(
+            pick_has_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in pick_sig.parameters.values()
-            ):
+            )
+            if "should_abort" in pick_sig.parameters or pick_has_var_kw:
                 pick_kwargs["should_abort"] = _should_abort_discover
+            if (
+                self.decision_client is not None
+                and ("decision_client" in pick_sig.parameters or pick_has_var_kw)
+            ):
+                pick_kwargs["decision_client"] = self.decision_client
         except (TypeError, ValueError):
             pass
 

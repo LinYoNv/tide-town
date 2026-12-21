@@ -24,6 +24,7 @@ import logging
 import math
 import re
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol, runtime_checkable
@@ -55,6 +56,9 @@ DEFAULT_UNANSWERED_CASUAL_LIMIT: int = 2
 DEFAULT_APPOINTMENT_WAIT_IF_BUSY_SECONDS: float = 8.0
 MAX_APPOINTMENT_PER_BATCH: int = 2
 MAX_CASUAL_PER_BATCH: int = 1
+ENCOUNTER_DECISION_TIMEOUT_S: float = 3.5
+ENCOUNTER_SHOULD_GREET_THRESHOLD: float = 0.50
+_ENCOUNTER_MAX_CASUAL_DECISION_CANDIDATES: int = 8
 
 _DEDUPE_RETENTION_SECONDS: float = 86400.0
 _DEDUPE_MAX_ENTRIES: int = 1024
@@ -279,6 +283,105 @@ def _compact_clause(text: str | None, max_chars: int = 80) -> str:
     return cleaned[: max_chars - 1].rstrip("，、；：,. ") + "…"
 
 
+def _extract_decision_unit_noul(answer: Any) -> float | None:
+    if answer is None:
+        return None
+    raw = answer.get("noul") if isinstance(answer, Mapping) else getattr(answer, "noul", None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < -1e-6 or val > 1.0 + 1e-6:
+        return None
+    return max(0.0, min(1.0, val))
+
+
+def _extract_decision_choice(answer: Any, allowed: set[str]) -> str | None:
+    if answer is None:
+        return None
+    fold_map = {k.lower(): k for k in allowed}
+    raw_choice = answer.get("choice") if isinstance(answer, Mapping) else getattr(answer, "choice", None)
+    if isinstance(raw_choice, str):
+        cleaned = raw_choice.strip()
+        if cleaned in allowed:
+            return cleaned
+        folded = fold_map.get(cleaned.lower())
+        if folded is not None:
+            return folded
+    probs = answer.get("probabilities") if isinstance(answer, Mapping) else getattr(answer, "probabilities", None)
+    if isinstance(probs, Mapping) and probs:
+        best_key: str | None = None
+        best_prob = -1.0
+        for raw_k, raw_p in probs.items():
+            if isinstance(raw_p, bool):
+                continue
+            cand_k = str(raw_k).strip()
+            mapped = cand_k if cand_k in allowed else fold_map.get(cand_k.lower())
+            if mapped is None:
+                continue
+            try:
+                p = float(raw_p)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(p) and 0.0 <= p <= 1.0 and p > best_prob:
+                best_prob = p
+                best_key = mapped
+        if best_key is not None:
+            return best_key
+    return None
+
+
+def _extract_decision_answers_and_trace(raw_result: Any) -> tuple[Mapping[str, Any] | None, str | None]:
+    if raw_result is None:
+        return None, None
+    if isinstance(raw_result, Mapping):
+        raw_tid = raw_result.get("trace_id")
+        answers = raw_result.get("answers")
+    else:
+        raw_tid = getattr(raw_result, "trace_id", None)
+        answers = getattr(raw_result, "answers", None)
+    trace_id = str(raw_tid).strip() if raw_tid else None
+    return (answers if isinstance(answers, Mapping) else None), trace_id
+
+
+async def _has_active_decision_route(decision_client: Any, purpose: str = "decision_default") -> bool:
+    if decision_client is None or not callable(getattr(decision_client, "decide", None)):
+        return False
+    has_fn = getattr(decision_client, "has_active_decision_route", None)
+    if callable(has_fn):
+        try:
+            res = has_fn(purpose)
+            if inspect.isawaitable(res):
+                res = await res
+            return bool(res)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "RoomEncounterService has_active_decision_route(%s) failed (%s: %s); falling back",
+                purpose,
+                type(exc).__name__,
+                exc,
+            )
+            return False
+    resolve_fn = getattr(decision_client, "resolve_decision_route", None)
+    if callable(resolve_fn):
+        try:
+            res = resolve_fn(purpose)
+            if inspect.isawaitable(res):
+                res = await res
+            return res is not None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "RoomEncounterService resolve_decision_route(%s) failed (%s: %s); falling back",
+                purpose,
+                type(exc).__name__,
+                exc,
+            )
+            return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Prompt Helpers (consumed by TurnOrchestrator.run_room_encounter_turn)
 # ---------------------------------------------------------------------------
@@ -388,6 +491,7 @@ class RoomEncounterService:
         map_service: Any = None,
         turn_orchestrator: Any = None,
         *,
+        decision_client: Any = None,
         debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
         casual_cooldown_seconds: float = DEFAULT_CASUAL_COOLDOWN_SECONDS,
         recent_room_chat_window_seconds: float = DEFAULT_RECENT_ROOM_CHAT_WINDOW_SECONDS,
@@ -399,6 +503,7 @@ class RoomEncounterService:
         self.schedule_service = schedule_service
         self.map_service = map_service
         self.turn_orchestrator = turn_orchestrator
+        self.decision_client = decision_client
 
         self.debounce_seconds = self._sanitize_nonneg_float(debounce_seconds, DEFAULT_DEBOUNCE_SECONDS)
         self.casual_cooldown_seconds = self._sanitize_nonneg_float(
@@ -420,6 +525,7 @@ class RoomEncounterService:
         self._active_flush_tasks: set[asyncio.Task[None]] = set()
         self._active_flush_tasks_by_room: dict[str, set[asyncio.Task[None]]] = {}
         self._room_flush_locks: dict[str, asyncio.Lock] = {}
+        self._room_decision_cancel_events: dict[str, set[asyncio.Event]] = {}
 
         # Per-room & per-character anti-spam runtime memory
         self._seen_arrival_keys: dict[tuple[str, str, str], float] = {}
@@ -449,6 +555,45 @@ class RoomEncounterService:
 
     def set_map_service(self, map_service: Any) -> None:
         self.map_service = map_service
+
+    def set_decision_client(self, decision_client: Any) -> None:
+        self.decision_client = decision_client
+
+    def _cancel_room_decision_events(self, room_id: str, *, reason: str) -> int:
+        clean_room = str(room_id or "").strip()
+        if not clean_room:
+            return 0
+        events = list(self._room_decision_cancel_events.pop(clean_room, ()))
+        cancelled = 0
+        for ev in events:
+            if not ev.is_set():
+                ev.set()
+                cancelled += 1
+        if cancelled:
+            logger.info(
+                "Cancelled %d in-flight encounter decision(s) for room=%s (reason=%s)",
+                cancelled,
+                clean_room,
+                reason,
+            )
+        return cancelled
+
+    def cancel_pending_room_decision(
+        self,
+        room_id: str,
+        *,
+        reason: str = "user_room_message",
+    ) -> None:
+        """Immediately cancel and clear in-flight encounter decision(s) for ``room_id``.
+
+        Intentionally decoupled from ``notify_user_room_message`` so user speech can abort
+        in-flight encounter decisions immediately before async sleep-wake checks or DB persist,
+        without prematurely mutating persisted unanswered/cooldown counters.
+        """
+        clean_room = str(room_id or "").strip()
+        if not clean_room:
+            return
+        self._cancel_room_decision_events(clean_room, reason=reason)
 
     def _now_utc(self) -> datetime:
         if self._now_fn is not None:
@@ -494,6 +639,7 @@ class RoomEncounterService:
             self._unanswered_reset_at_by_room[clean_room] = ts
         prev_count = self._unanswered_casual_count_by_room.get(clean_room, 0)
         self._unanswered_casual_count_by_room[clean_room] = 0
+        self.cancel_pending_room_decision(clean_room, reason="user_room_message")
         logger.info(
             "Room encounter state reset by user message: room=%s prev_unanswered=%d",
             clean_room,
@@ -522,6 +668,7 @@ class RoomEncounterService:
 
         # Cancel pending debounced batch AND any in-flight flush/orchestrator turns for the vacated room immediately.
         if clean_old and clean_old != clean_new:
+            self._cancel_room_decision_events(clean_old, reason="user_left_room")
             dropped = self._pending_by_room.pop(clean_old, [])
             old_timer = self._timer_tasks.pop(clean_old, None)
             if old_timer is not None and not old_timer.done():
@@ -658,6 +805,8 @@ class RoomEncounterService:
     async def shutdown(self) -> None:
         """Gracefully cancel all pending debounce timers and active flush tasks."""
         self._stopping = True
+        for rid in list(self._room_decision_cancel_events.keys()):
+            self._cancel_room_decision_events(rid, reason="service_shutdown")
         cur_task = asyncio.current_task()
         to_cancel: list[asyncio.Task[None]] = []
         seen_ids: set[int] = set()
@@ -854,11 +1003,27 @@ class RoomEncounterService:
             else:
                 casuals.append(cand)
 
-        selected = self._select_batch_winners(room_id, appointments, casuals)
+        local_time_text = local_dt.strftime("%H:%M")
+
+        if appointments:
+            selected = self._select_batch_winners(room_id, appointments, casuals)
+        elif casuals:
+            selected = await self._select_casual_batch_with_decision(
+                room_id=room_id,
+                casuals=casuals,
+                local_time_text=local_time_text,
+            )
+        else:
+            selected = []
+
         if not selected:
             return {"room_id": room_id, "status": "filtered_out", "triggered": []}
 
-        triggered_ids = await self._dispatch_selected_candidates(room_id, selected)
+        triggered_ids = await self._dispatch_selected_candidates(
+            room_id,
+            selected,
+            local_time_text=local_time_text,
+        )
         return {
             "room_id": room_id,
             "status": "triggered" if triggered_ids else "skipped",
@@ -1221,10 +1386,468 @@ class RoomEncounterService:
 
         return []
 
+    async def _load_char_briefs_for_decision(self, char_ids: list[str]) -> dict[str, str]:
+        clean_ids = [cid for cid in dict.fromkeys(str(c).strip() for c in char_ids) if cid]
+        if not clean_ids or not self._is_db_open():
+            return {}
+        placeholders = ",".join("?" for _ in clean_ids)
+        try:
+            rows = await self.db.fetchall(
+                f"SELECT id, short_bio, persona_text FROM characters WHERE id IN ({placeholders})",
+                tuple(clean_ids),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("RoomEncounterService failed loading character briefs: %s", exc)
+            return {}
+        out: dict[str, str] = {}
+        for row in rows:
+            cid = str(row["id"])
+            bio = _compact_clause(row["short_bio"], 90)
+            persona = _compact_clause(row["persona_text"], 110)
+            if bio and persona and bio not in persona:
+                out[cid] = _compact_clause(f"{bio}；{persona}", 140)
+            else:
+                out[cid] = bio or persona
+        return out
+
+    async def _load_recent_room_messages_for_decision(
+        self,
+        room_id: str,
+        char_ids: list[str],
+        *,
+        limit: int = 4,
+    ) -> list[str]:
+        """Load latest non-recalled in-person messages in ``room_id`` commonly visible to ``char_ids``."""
+        clean_ids = [cid for cid in dict.fromkeys(str(c).strip() for c in char_ids) if cid]
+        if not clean_ids or not self._is_db_open():
+            return []
+        room_key = f"room:{room_id}"
+        try:
+            rows = await self.db.fetchall(
+                """
+                SELECT m.sender_type, m.sender_id, c.name AS sender_name,
+                       m.content, m.visible_char_ids_json
+                FROM timeline_messages m
+                LEFT JOIN characters c ON c.id = m.sender_id
+                WHERE m.room_key = ?
+                  AND m.recalled_at IS NULL
+                  AND m.sender_type IN ('user', 'character')
+                ORDER BY m.seq DESC
+                LIMIT 12
+                """,
+                (room_key,),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("RoomEncounterService failed loading recent room messages: %s", exc)
+            return []
+
+        selected_rows: list[Any] = []
+        target_set = set(clean_ids)
+        for row in rows:
+            vis = set(_parse_json_str_list(row["visible_char_ids_json"]))
+            sender_type = str(row["sender_type"] or "")
+            sender_id = str(row["sender_id"] or "")
+            if sender_type == "character" and sender_id:
+                vis.add(sender_id)
+            if not target_set.issubset(vis):
+                continue
+            selected_rows.append(row)
+            if len(selected_rows) >= max(1, int(limit)):
+                break
+
+        lines: list[str] = []
+        for row in reversed(selected_rows):
+            content = _compact_clause(row["content"], 100)
+            if not content:
+                continue
+            sender_type = str(row["sender_type"] or "")
+            speaker = "对方" if sender_type == "user" else (_compact_clause(row["sender_name"] or row["sender_id"], 24) or "同伴")
+            lines.append(f"- {speaker}：{content}")
+        return lines
+
+    async def _run_room_encounter_decision(
+        self,
+        *,
+        room_id: str,
+        earliest_arrived_at: float,
+        state_text: str,
+        questions: dict[str, dict[str, Any]],
+        character_id: str | None = None,
+        manifest_extra: dict[str, Any] | None = None,
+    ) -> tuple[str, Mapping[str, Any] | None, str | None]:
+        """Execute a cancellable decision call for room encounters with strict user-activity/leave guards.
+
+        Returns ``(status, answers, trace_id)`` where ``status`` is ``"ok"``, ``"cancelled"``, or ``"fallback"``.
+        """
+        dc = self.decision_client
+        if not await _has_active_decision_route(dc, "decision_default"):
+            return "fallback", None, None
+
+        if self._stopping or not self._is_db_open():
+            return "cancelled", None, None
+        if await self._load_user_room_id() != room_id:
+            logger.info("Room encounter decision skipped before call (user_left_room): room=%s", room_id)
+            return "cancelled", None, None
+        if earliest_arrived_at > 0.0 and await self._has_user_spoken_after(room_id, earliest_arrived_at):
+            logger.info("Room encounter decision skipped before call (user_spoke_after_arrival): room=%s", room_id)
+            return "cancelled", None, None
+
+        decide_fn = getattr(dc, "decide", None)
+        if not callable(decide_fn):
+            return "fallback", None, None
+
+        cancel_event = asyncio.Event()
+        bucket = self._room_decision_cancel_events.setdefault(room_id, set())
+        bucket.add(cancel_event)
+
+        manifest = {
+            "source": "room_encounter_gate",
+            "room_id": room_id,
+            **(manifest_extra or {}),
+        }
+        call_kwargs: dict[str, Any] = {
+            "purpose": "decision_default",
+            "state": state_text,
+            "questions": questions,
+            "timeout_s": ENCOUNTER_DECISION_TIMEOUT_S,
+            "cancel_event": cancel_event,
+            "character_id": character_id,
+            "task": "room_encounter_gate",
+            "manifest": manifest,
+        }
+        filtered_kwargs = {k: v for k, v in call_kwargs.items() if _accepts_kwarg(decide_fn, k)}
+
+        try:
+            raw_res = await decide_fn(**filtered_kwargs)
+        except asyncio.CancelledError:
+            if self._stopping:
+                raise
+            if cancel_event.is_set():
+                logger.info(
+                    "Room encounter decision aborted by cancel_event: room=%s char=%s",
+                    room_id,
+                    character_id,
+                )
+                return "cancelled", None, None
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Room encounter decision failed (%s: %s); falling back seamlessly: room=%s char=%s",
+                type(exc).__name__,
+                exc,
+                room_id,
+                character_id,
+            )
+            return "fallback", None, None
+        finally:
+            room_bucket = self._room_decision_cancel_events.get(room_id)
+            if room_bucket is not None:
+                room_bucket.discard(cancel_event)
+                if not room_bucket:
+                    self._room_decision_cancel_events.pop(room_id, None)
+
+        if self._stopping or cancel_event.is_set():
+            logger.info(
+                "Room encounter decision discarded post-call (cancelled/stopping): room=%s char=%s",
+                room_id,
+                character_id,
+            )
+            return "cancelled", None, None
+
+        # Strictly follow latest room state & latest room messages after decision completes
+        if not self._is_db_open() or await self._load_user_room_id() != room_id:
+            logger.info("Room encounter decision discarded post-call (user_left_room): room=%s", room_id)
+            return "cancelled", None, None
+        if earliest_arrived_at > 0.0 and await self._has_user_spoken_after(room_id, earliest_arrived_at):
+            logger.info("Room encounter decision discarded post-call (user_spoke_after_arrival): room=%s", room_id)
+            return "cancelled", None, None
+
+        answers, trace_id = _extract_decision_answers_and_trace(raw_res)
+        if not answers:
+            logger.warning(
+                "Room encounter decision returned empty answers (trace_id=%s); falling back: room=%s",
+                trace_id,
+                room_id,
+            )
+            return "fallback", None, trace_id
+        return "ok", answers, trace_id
+
+    async def _evaluate_single_greet_decision(
+        self,
+        *,
+        room_id: str,
+        cand: _EvaluatedCandidate,
+        local_time_text: str,
+        prior_greetings: int,
+    ) -> str:
+        """Ask ``should_greet`` (noul >= 0.50) for a single casual or 2nd+ appointment candidate.
+
+        Returns one of ``"allow"``, ``"skip"``, ``"cancelled"``, or ``"fallback"``.
+        """
+        ctx = cand.ctx
+        briefs = await self._load_char_briefs_for_decision([ctx.character_id])
+        recent_msgs = await self._load_recent_room_messages_for_decision(
+            room_id,
+            [ctx.character_id],
+            limit=4,
+        )
+        to_label = _naturalize_prompt_room_label(ctx.to_room_id, ctx.to_room_name, fallback="当前房间")
+        from_label = (
+            _naturalize_prompt_room_label(ctx.from_room_id, ctx.from_room_name, fallback="")
+            if ctx.from_room_name
+            else ""
+        )
+        scene_label = "同批第2位起赴约到场" if ctx.kind == "appointment" else "日常安排路过偶遇"
+        state_lines = [
+            f"【房间偶遇开口门控 · {scene_label}】",
+            f"本地时间：{local_time_text}",
+            f"当前房间：{to_label}",
+            f"进房角色：{ctx.character_name}" + (f"（从{from_label}过来）" if from_label else ""),
+            f"角色人设简介：{briefs.get(ctx.character_id) or '（无）'}",
+            f"角色当前安排：{_compact_clause(ctx.slot_activity, 60) or '自由活动'}",
+        ]
+        if ctx.slot_detail_note:
+            state_lines.append(f"安排细节：{_compact_clause(ctx.slot_detail_note, 80)}")
+        if ctx.kind == "appointment":
+            if ctx.revision_reason:
+                state_lines.append(f"赴约缘由：{_compact_clause(ctx.revision_reason, 80)}")
+            state_lines.append(f"同批已先行开口打招呼的同伴数：{prior_greetings}")
+        if recent_msgs:
+            state_lines.append("房间最新可见对话：")
+            state_lines.extend(recent_msgs)
+        else:
+            state_lines.append("房间最新可见对话：（近期安静，暂无对话）")
+
+        if ctx.kind == "appointment":
+            instruction = (
+                "同批赴约到场中已有同伴先开口打招呼。结合房间最新对话、角色性格与赴约情境，"
+                "判断这位随后到场的同伴此刻是否需要自然补一句打招呼/接话，而不是安静站在一旁避免多人同时刷屏。"
+            )
+        else:
+            instruction = (
+                "角色按日常安排刚走进房间偶然撞见用户。结合角色性格、当前手头打算、房间最新对话氛围与时间，"
+                "判断此刻是否适合自然顺口打声招呼，而不是安静各忙各的、不必打扰。"
+            )
+
+        status, answers, trace_id = await self._run_room_encounter_decision(
+            room_id=room_id,
+            earliest_arrived_at=cand.event.arrived_at,
+            state_text="\n".join(state_lines),
+            questions={"should_greet": {"type": "noul", "instructions": instruction}},
+            character_id=ctx.character_id,
+            manifest_extra={"encounter_kind": ctx.kind, "prior_greetings": prior_greetings},
+        )
+        if status in ("cancelled", "fallback"):
+            return status
+
+        assert answers is not None
+        greet_p = _extract_decision_unit_noul(answers.get("should_greet"))
+        if greet_p is None:
+            logger.warning(
+                "Room encounter should_greet missing valid noul (trace_id=%s); falling back: room=%s char=%s",
+                trace_id,
+                room_id,
+                ctx.character_id,
+            )
+            return "fallback"
+
+        if greet_p < ENCOUNTER_SHOULD_GREET_THRESHOLD:
+            logger.info(
+                "Room encounter skipped by decision gate (should_greet=%.3f < %.2f): "
+                "char=%s room=%s kind=%s prior_greetings=%d trace_id=%s",
+                greet_p,
+                ENCOUNTER_SHOULD_GREET_THRESHOLD,
+                ctx.character_id,
+                room_id,
+                ctx.kind,
+                prior_greetings,
+                trace_id,
+            )
+            return "skip"
+
+        logger.info(
+            "Room encounter decision gate passed (should_greet=%.3f >= %.2f): "
+            "char=%s room=%s kind=%s prior_greetings=%d trace_id=%s",
+            greet_p,
+            ENCOUNTER_SHOULD_GREET_THRESHOLD,
+            ctx.character_id,
+            room_id,
+            ctx.kind,
+            prior_greetings,
+            trace_id,
+        )
+        return "allow"
+
+    async def _select_casual_batch_with_decision(
+        self,
+        *,
+        room_id: str,
+        casuals: list[_EvaluatedCandidate],
+        local_time_text: str,
+    ) -> list[_EvaluatedCandidate]:
+        """Select 0 or 1 casual encounter speaker using DecisionClient when active, else fallback."""
+        orchestrator = self.turn_orchestrator
+        if orchestrator is None or not callable(getattr(orchestrator, "run_room_encounter_turn", None)):
+            return self._select_batch_winners(room_id, [], casuals)
+
+        room_key = f"room:{room_id}"
+        if self._is_room_busy(room_key):
+            return self._select_batch_winners(room_id, [], casuals)
+
+        ordered = sorted(
+            casuals,
+            key=lambda c: (
+                c.last_casual_ts,
+                c.last_spoke_ts,
+                c.event.arrived_at,
+                c.event.enqueue_seq,
+                c.ctx.character_id,
+            ),
+        )
+
+        # Single casual candidate: should_greet (noul >= 0.50)
+        if len(ordered) == 1:
+            cand = ordered[0]
+            verdict = await self._evaluate_single_greet_decision(
+                room_id=room_id,
+                cand=cand,
+                local_time_text=local_time_text,
+                prior_greetings=0,
+            )
+            if verdict in ("skip", "cancelled"):
+                return []
+            if verdict == "allow":
+                abort, abort_reason = await self.should_abort_encounter_after_wait(cand.ctx)
+                if abort:
+                    logger.info(
+                        "Room encounter single casual aborted after decision (%s): char=%s room=%s",
+                        abort_reason,
+                        cand.ctx.character_id,
+                        room_id,
+                    )
+                    return []
+                return [cand]
+            return self._select_batch_winners(room_id, [], ordered)
+
+        # Multi-casual batch: single best_greeter choice (c0..c{N-1} + none)
+        pool = ordered[:_ENCOUNTER_MAX_CASUAL_DECISION_CANDIDATES]
+        char_ids = [c.ctx.character_id for c in pool]
+        briefs = await self._load_char_briefs_for_decision(char_ids)
+        recent_msgs = await self._load_recent_room_messages_for_decision(
+            room_id,
+            char_ids,
+            limit=4,
+        )
+        to_label = _naturalize_prompt_room_label(
+            pool[0].ctx.to_room_id,
+            pool[0].ctx.to_room_name,
+            fallback="当前房间",
+        )
+        criteria: dict[str, str] = {}
+        cand_lines: list[str] = []
+        for idx, cand in enumerate(pool):
+            key = f"c{idx}"
+            act = _compact_clause(cand.ctx.slot_activity, 48) or "自由活动"
+            bio = briefs.get(cand.ctx.character_id) or ""
+            criteria[key] = f"由 {cand.ctx.character_name} 自然顺口打一声招呼（当前打算：{act}）"
+            line = f"[{key}] {cand.ctx.character_name} | 打算：{act}"
+            if cand.ctx.slot_detail_note:
+                line += f"（{_compact_clause(cand.ctx.slot_detail_note, 50)}）"
+            if bio:
+                line += f" | 人设：{bio}"
+            cand_lines.append(line)
+        criteria["none"] = "此刻大家各自安静忙自己的，都不必开口打招呼"
+
+        state_lines = [
+            "【房间多人偶遇选人门控】",
+            f"本地时间：{local_time_text}",
+            f"当前房间：{to_label}",
+            f"同批刚走进房间的居民共 {len(pool)} 位：",
+            *cand_lines,
+        ]
+        if recent_msgs:
+            state_lines.append("房间最新共同可见对话：")
+            state_lines.extend(recent_msgs)
+        else:
+            state_lines.append("房间最新共同可见对话：（近期安静，暂无对话）")
+
+        earliest_arrived = min((c.event.arrived_at for c in pool if c.event.arrived_at > 0.0), default=0.0)
+        status, answers, trace_id = await self._run_room_encounter_decision(
+            room_id=room_id,
+            earliest_arrived_at=earliest_arrived,
+            state_text="\n".join(state_lines),
+            questions={
+                "best_greeter": {
+                    "type": "choice",
+                    "instructions": (
+                        "多位居民几乎同时按日常安排走进同一房间撞见用户。"
+                        "选出唯一一位最自然、最适合顺口打一声招呼的居民（c0..cN-1）；"
+                        "若此刻氛围更适合安静各忙各的、不必打扰，请选择 none。"
+                    ),
+                    "criteria": criteria,
+                }
+            },
+            character_id=None,
+            manifest_extra={"encounter_kind": "casual_batch", "candidate_count": len(pool)},
+        )
+        if status == "cancelled":
+            return []
+        if status == "fallback":
+            return self._select_batch_winners(room_id, [], ordered)
+
+        assert answers is not None
+        picked_key = _extract_decision_choice(answers.get("best_greeter"), set(criteria.keys()))
+        if picked_key is None:
+            logger.warning(
+                "Room encounter best_greeter missing valid choice (trace_id=%s); falling back: room=%s",
+                trace_id,
+                room_id,
+            )
+            return self._select_batch_winners(room_id, [], ordered)
+
+        if picked_key == "none":
+            logger.info(
+                "Room encounter multi-casual batch skipped by decision gate (best_greeter=none): "
+                "room=%s candidates=%s trace_id=%s",
+                room_id,
+                char_ids,
+                trace_id,
+            )
+            return []
+
+        if not picked_key.startswith("c") or not picked_key[1:].isdigit():
+            return self._select_batch_winners(room_id, [], ordered)
+
+        winner_idx = int(picked_key[1:])
+        if not (0 <= winner_idx < len(pool)):
+            return self._select_batch_winners(room_id, [], ordered)
+
+        winner = pool[winner_idx]
+        abort, abort_reason = await self.should_abort_encounter_after_wait(winner.ctx)
+        if abort:
+            logger.info(
+                "Room encounter multi-casual winner aborted after decision (%s): char=%s room=%s",
+                abort_reason,
+                winner.ctx.character_id,
+                room_id,
+            )
+            return []
+
+        logger.info(
+            "Room encounter multi-casual decision selected %s (%s) in room=%s (trace_id=%s)",
+            picked_key,
+            winner.ctx.character_id,
+            room_id,
+            trace_id,
+        )
+        return [winner]
+
     async def _dispatch_selected_candidates(
         self,
         room_id: str,
         selected: list[_EvaluatedCandidate],
+        *,
+        local_time_text: str = "",
     ) -> list[str]:
         orchestrator = self.turn_orchestrator
         run_fn = getattr(orchestrator, "run_room_encounter_turn", None) if orchestrator is not None else None
@@ -1270,6 +1893,30 @@ class RoomEncounterService:
                     room_id,
                 )
                 continue
+
+            # First appointment speaker (spoken_in_batch == 0) stays strictly 0ms pass-through.
+            # 2nd+ appointment companion (spoken_in_batch > 0) checks should_greet before invoking chat_main.
+            if ctx.kind == "appointment" and spoken_in_batch > 0:
+                greet_verdict = await self._evaluate_single_greet_decision(
+                    room_id=room_id,
+                    cand=cand,
+                    local_time_text=local_time_text,
+                    prior_greetings=spoken_in_batch,
+                )
+                if greet_verdict == "cancelled":
+                    break
+                if greet_verdict == "skip":
+                    continue
+                if greet_verdict == "allow":
+                    abort_post, abort_post_reason = await self.should_abort_encounter_after_wait(ctx)
+                    if abort_post:
+                        logger.info(
+                            "Room encounter 2nd+ appointment aborted after decision (%s): char=%s room=%s",
+                            abort_post_reason,
+                            ctx.character_id,
+                            room_id,
+                        )
+                        continue
 
             call_kwargs: dict[str, Any] = {}
             if accepts_wait:

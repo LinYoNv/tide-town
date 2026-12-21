@@ -21,15 +21,17 @@ from zoneinfo import ZoneInfo
 from app.chat.timeline_service import TimelineService
 from app.config import AppError, Settings
 from app.db.database import Database
-from app.llm.decision_client import _redact_diagnostic_text
+from app.llm.decision_client import (
+    DECISION_PROTOCOLS,
+    _redact_diagnostic_text,
+    infer_decision_protocol_for_model,
+)
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Configurable defaults & hard safety bounds
 # ---------------------------------------------------------------------------
-
-DECISION_PROTOCOLS: frozenset[str] = frozenset({"decision_systemone", "decision_gemini"})
 
 DEFAULT_GROUP_WAKE_WORDS: tuple[str, ...] = (
     "你们俩",
@@ -71,11 +73,21 @@ SHORT_BIO_MAX_CHARS: int = 120
 SILENT_TOKEN: str = "[SILENT]"
 
 DEFAULT_INITIAL_SECONDARY_NOUL_THRESHOLD: float = 0.62
+DEFAULT_INITIAL_SECONDARY_CHOICE_PROB_THRESHOLD: float = 0.20
 DEFAULT_INITIAL_FOLLOWUP_NOUL_THRESHOLD: float = 0.55
+DEFAULT_INITIAL_FOLLOWUP_SKIP_THRESHOLD: float = 0.25
 DEFAULT_INITIAL_MAX_TARGETS: int = 2
+DEFAULT_JUDGE_HEDGE_DELAY_S: float = 0.9
 DEFAULT_FOLLOWUP_SHOULD_THRESHOLD: float = 0.52
 DEFAULT_FOLLOWUP_CHOICE_OVERRIDE_THRESHOLD: float = 0.68
+INITIAL_SILENT_OPTION_KEY: str = "SILENT"
+DEFAULT_SILENT_PROB_THRESHOLD_AMBIENT: float = 0.50
+DEFAULT_SILENT_PROB_THRESHOLD_NORMAL: float = 0.80
 FOLLOWUP_STOP_OPTION_KEY: str = "STOP"
+FOLLOWUP_ACTION_QUESTION_KEY: str = "followup_action"
+_DECISION_DEFAULT_PURPOSE: str = "decision_default"
+_TV_COMPANION_TRIGGER_MARKER: str = "[电视伴看]"
+_QUESTION_MARK_CHARS: tuple[str, str] = ("?", "？")
 
 _JUDGE_PURPOSES: tuple[str, str] = ("air_judge_a", "air_judge_b")
 _FOLLOWUP_JUDGE_PURPOSES: tuple[str, str] = ("air_judge_b", "air_judge_a")
@@ -149,6 +161,7 @@ class AirDecision:
     reason: str = ""
     judge_trace_ids: list[str] = field(default_factory=list)
     fallback_used: bool = False
+    followup_noul: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -158,6 +171,7 @@ class AirDecision:
             "reason": self.reason,
             "judge_trace_ids": list(self.judge_trace_ids),
             "fallback_used": self.fallback_used,
+            "followup_noul": self.followup_noul,
         }
 
 
@@ -771,11 +785,12 @@ def build_initial_air_decision_request(
     reply_to: dict[str, Any] | None = None,
     quoted_profile: CharacterProfile | None = None,
     trigger_context: str | None = None,
+    allow_silent: bool = False,
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     """Build a single-forward structured decision request `(state, questions)` for Level 4 initial air reading.
 
     All question keys and option keys strictly conform to ASCII `[A-Za-z0-9_-]{1,64}`:
-    - `primary_speaker` (`choice`): `c0`, `c1`, ... -> `"角色名（状态）：简介"`
+    - `primary_speaker` (`choice`): `c0`, `c1`, ... -> `"角色名（状态）：简介"` (plus optional `"SILENT"` when allowed)
     - `speak_{i}` (`noul`): per-candidate direct-response probability
     - `allow_followup` (`noul`): whether another roommate is likely to naturally chime in afterwards
     """
@@ -800,6 +815,7 @@ def build_initial_air_decision_request(
     clean_user = str(user_text or "")
     latest_text = clean_user if clean_user.strip() else "(用户发送了图片或空文本)"
     clean_trigger = str(trigger_context or "").strip()
+    effective_allow_silent = bool(allow_silent) or (_TV_COMPANION_TRIGGER_MARKER in clean_trigger)
     reply_signal = _format_reply_signal_for_judge(reply_to, quoted_profile)
 
     sections: list[str] = []
@@ -821,11 +837,22 @@ def build_initial_air_decision_request(
     if not ordered_profiles:
         return state, {}
 
+    if effective_allow_silent:
+        primary_criteria[INITIAL_SILENT_OPTION_KEY] = (
+            "当前画面或语境平淡，不需要任何角色开口，保持安静旁观即可"
+        )
+        primary_instructions = (
+            "结合当前场景、近期对话与触发语境，判断哪一位在场角色最适合第一个开口；"
+            "若当前不需要任何人搭腔，请选择 SILENT。"
+        )
+    else:
+        primary_instructions = (
+            "结合当前场景、近期对话与最新用户发言，判断哪一位在场角色最适合第一个开口接住用户这句话。"
+        )
+
     questions["primary_speaker"] = {
         "type": "choice",
-        "instructions": (
-            "结合当前场景、近期对话与最新用户发言，判断哪一位在场角色最适合第一个开口接住用户这句话。"
-        ),
+        "instructions": primary_instructions,
         "criteria": primary_criteria,
     }
 
@@ -858,13 +885,21 @@ def interpret_initial_air_decision(
     *,
     secondary_noul_threshold: float = DEFAULT_INITIAL_SECONDARY_NOUL_THRESHOLD,
     followup_noul_threshold: float = DEFAULT_INITIAL_FOLLOWUP_NOUL_THRESHOLD,
+    secondary_choice_prob_threshold: float = DEFAULT_INITIAL_SECONDARY_CHOICE_PROB_THRESHOLD,
+    allow_silent: bool = False,
+    silent_prob_threshold: float | None = None,
 ) -> tuple[list[str], bool, str]:
     """Deterministically synthesize `(targets, followup, reason)` from Level 4 decision answers.
 
     Rules:
-    - First speaker is `primary_speaker.choice` (falling back to highest `speak_{i}.noul` if missing/invalid).
-    - Anti-spam bound: at most 1 additional candidate with `speak_{i}.noul >= secondary_noul_threshold`
-      is appended when >= 2 candidates are present, guaranteeing `len(targets) <= 2`.
+    - When `allow_silent=True` and `primary_speaker.choice == "SILENT"` meets the configured silent
+      threshold (ambient TV default 0.50; strict normal-chat threshold 0.80 to avoid swallowing user
+      input), returns `([], False, "decision:silent(...)")` so Level 5 silent is reachable.
+    - Otherwise first speaker is `primary_speaker.choice` (falling back to highest `speak_{i}.noul`
+      if missing/invalid or if a borderline SILENT did not clear the threshold).
+    - Anti-spam bound & calibration: at most 1 additional candidate is appended when >= 2 candidates
+      are present, requiring BOTH `speak_{i}.noul >= secondary_noul_threshold` AND (when
+      `primary_speaker.probabilities` contains that candidate) `prob_{i} >= secondary_choice_prob_threshold`.
     - `followup = (allow_followup.noul >= followup_noul_threshold)`.
     """
     ordered_ids = _dedupe_preserve_order(str(cid).strip() for cid in candidate_ids if str(cid).strip())
@@ -894,7 +929,46 @@ def interpret_initial_air_decision(
     primary_source = "choice"
 
     if raw_primary is not None:
-        if raw_primary in option_key_to_id:
+        if allow_silent and raw_primary.upper() == INITIAL_SILENT_OPTION_KEY:
+            eff_silent_threshold = (
+                float(silent_prob_threshold)
+                if silent_prob_threshold is not None
+                else DEFAULT_SILENT_PROB_THRESHOLD_AMBIENT
+            )
+            silent_prob = _extract_choice_probability(
+                primary_ans,
+                raw_primary,
+                INITIAL_SILENT_OPTION_KEY,
+                option_index=len(ordered_ids),
+            )
+            max_speak_noul = max(speak_nouls.values()) if speak_nouls else None
+            strict_normal_guard = eff_silent_threshold >= DEFAULT_SILENT_PROB_THRESHOLD_NORMAL
+            if silent_prob is not None:
+                silent_accepted = silent_prob >= eff_silent_threshold and (
+                    not strict_normal_guard or max_speak_noul is None or max_speak_noul < 0.40
+                )
+            else:
+                silent_accepted = (
+                    (max_speak_noul is not None and max_speak_noul <= 0.25)
+                    if strict_normal_guard
+                    else (max_speak_noul is None or max_speak_noul < 0.55)
+                )
+
+            if silent_accepted:
+                return (
+                    [],
+                    False,
+                    f"decision:silent(p={_format_prob(silent_prob)},max_speak={_format_prob(max_speak_noul)})",
+                )
+
+            logger.info(
+                "Initial decision SILENT rejected by guard threshold=%.2f "
+                "(silent_p=%s, max_speak=%s); selecting best active candidate",
+                eff_silent_threshold,
+                _format_prob(silent_prob),
+                _format_prob(max_speak_noul),
+            )
+        elif raw_primary in option_key_to_id:
             primary_id = option_key_to_id[raw_primary]
             primary_opt_key = raw_primary
         elif raw_primary in id_to_index:
@@ -909,16 +983,35 @@ def interpret_initial_air_decision(
             )
 
     if primary_id is None:
-        if not speak_nouls:
-            raise ValueError(
-                f"initial decision missing valid primary_speaker ({raw_primary!r}) and speak_* scores"
+        if speak_nouls:
+            primary_id = max(
+                speak_nouls.keys(),
+                key=lambda cid: (speak_nouls[cid], -id_to_index[cid]),
             )
-        primary_id = max(
-            speak_nouls.keys(),
-            key=lambda cid: (speak_nouls[cid], -id_to_index[cid]),
-        )
-        primary_opt_key = candidate_option_key(id_to_index[primary_id])
-        primary_source = "speak_noul"
+            primary_opt_key = candidate_option_key(id_to_index[primary_id])
+            primary_source = "speak_noul"
+        else:
+            # If SILENT was rejected by a high normal-chat threshold and speak_* wasn't provided,
+            # fall back to highest non-SILENT candidate probability when present.
+            cand_probs: list[tuple[float, int, str]] = []
+            if allow_silent and raw_primary is not None and raw_primary.upper() == INITIAL_SILENT_OPTION_KEY:
+                for idx, cid in enumerate(ordered_ids):
+                    p_val = _extract_choice_probability(
+                        primary_ans,
+                        candidate_option_key(idx),
+                        cid,
+                        option_index=idx,
+                    )
+                    if p_val is not None:
+                        cand_probs.append((p_val, idx, cid))
+            if not cand_probs:
+                raise ValueError(
+                    f"initial decision missing valid primary_speaker ({raw_primary!r}) and speak_* scores"
+                )
+            cand_probs.sort(key=lambda item: (-item[0], item[1]))
+            _, best_idx, primary_id = cand_probs[0]
+            primary_opt_key = candidate_option_key(best_idx)
+            primary_source = "choice_prob"
 
     primary_prob = (
         _extract_choice_probability(
@@ -928,27 +1021,43 @@ def interpret_initial_air_decision(
             primary_id,
             option_index=id_to_index[primary_id],
         )
-        if primary_source == "choice"
+        if primary_source in ("choice", "choice_prob")
         else None
     )
 
     targets: list[str] = [primary_id]
     secondary_note = ""
 
-    # Anti-spam rule: include at most 1 extra high-confidence speaker (total targets <= 2).
+    # Anti-spam & calibration rule: include at most 1 extra high-confidence speaker (total targets <= 2),
+    # requiring BOTH speak_i.noul >= secondary_noul_threshold AND (when primary_speaker.probabilities
+    # includes that candidate) prob_i >= secondary_choice_prob_threshold (0.20).
     if len(ordered_ids) >= 2 and DEFAULT_INITIAL_MAX_TARGETS >= 2:
-        secondary_candidates = [
-            (speak_nouls[cid], id_to_index[cid], cid)
-            for cid in ordered_ids
-            if cid != primary_id
-            and cid in speak_nouls
-            and speak_nouls[cid] >= secondary_noul_threshold
-        ]
+        secondary_candidates: list[tuple[float, int, str, float | None]] = []
+        for cid in ordered_ids:
+            if cid == primary_id or cid not in speak_nouls:
+                continue
+            speak_score = speak_nouls[cid]
+            if speak_score < secondary_noul_threshold:
+                continue
+            cand_idx = id_to_index[cid]
+            cand_prob = _extract_choice_probability(
+                primary_ans,
+                candidate_option_key(cand_idx),
+                cid,
+                option_index=cand_idx,
+            )
+            if cand_prob is not None and cand_prob < secondary_choice_prob_threshold:
+                continue
+            secondary_candidates.append((speak_score, cand_idx, cid, cand_prob))
+
         if secondary_candidates:
             secondary_candidates.sort(key=lambda item: (-item[0], item[1]))
-            sec_score, _, sec_id = secondary_candidates[0]
+            sec_score, _, sec_id, sec_prob = secondary_candidates[0]
             targets.append(sec_id)
-            secondary_note = f",secondary={sec_id}(speak={sec_score:.2f})"
+            if sec_prob is not None:
+                secondary_note = f",secondary={sec_id}(speak={sec_score:.2f},p={sec_prob:.2f})"
+            else:
+                secondary_note = f",secondary={sec_id}(speak={sec_score:.2f})"
 
     followup_noul = _extract_noul(answers.get("allow_followup"))
     followup = followup_noul is not None and followup_noul >= followup_noul_threshold
@@ -956,6 +1065,8 @@ def interpret_initial_air_decision(
     primary_speak = speak_nouls.get(primary_id)
     if primary_source == "choice":
         primary_detail = f"{primary_id}(p={_format_prob(primary_prob)},speak={_format_prob(primary_speak)})"
+    elif primary_source == "choice_prob":
+        primary_detail = f"{primary_id}(from_prob={_format_prob(primary_prob)})"
     else:
         primary_detail = f"{primary_id}(from_speak={_format_prob(primary_speak)})"
 
@@ -982,9 +1093,13 @@ def build_followup_decision_request(
     """Build a single-forward structured decision request `(state, questions)` for post-reply followup.
 
     Strictly excludes `last_speaker_id` from candidate options and guarantees ASCII `[A-Za-z0-9_-]{1,64}` keys:
-    - `should_followup` (`noul`): whether another eligible roommate should chime in immediately
-    - `next_speaker` (`choice`): `c0`, `c1`, ... + `"STOP"`
-    - `followup_style` (`choice`): `"banter"`, `"add_on"`, `"answer"`
+    - Single eligible peer (`len(filtered_eligible) == 1`): merges into a single 4-way choice
+      `followup_action` (`"STOP"` / `"banter"` / `"add_on"` / `"answer"`), eliminating
+      contradictions between `should_followup` and `next_speaker`.
+    - Multiple eligible peers (`len(filtered_eligible) != 1`):
+      - `should_followup` (`noul`): whether another eligible roommate should chime in immediately
+      - `next_speaker` (`choice`): `c0`, `c1`, ... + `"STOP"`
+      - `followup_style` (`choice`): `"banter"`, `"add_on"`, `"answer"`
     """
     last_sid = str(last_speaker_id or "").strip()
     filtered_eligible: list[CharacterProfile] = []
@@ -1057,32 +1172,54 @@ def build_followup_decision_request(
     ]
     state = "\n\n".join(sections)
 
-    questions: dict[str, dict[str, Any]] = {
-        "should_followup": {
-            "type": "noul",
-            "instructions": (
-                "判断在最后发言者说完后，另一位合格候选同伴是否应该立刻自然接话、回嘴或吐槽，"
-                "而不是把话筒交还给用户。"
-            ),
-        },
-        "next_speaker": {
-            "type": "choice",
-            "instructions": (
-                "如果有同伴适合紧接着自然接话，请选择最合适的一位候选同伴；"
-                "如果对话已自然收束或应等用户回应，请选择 STOP。"
-            ),
-            "criteria": next_criteria,
-        },
-        "followup_style": {
-            "type": "choice",
-            "instructions": "如果同伴接话，选择最贴合当前氛围的接话风格。",
-            "criteria": {
-                "banter": "吐槽/调侃/拌嘴回嘴",
-                "add_on": "顺着补充/附和/搭腔",
-                "answer": "回应刚被问到的问题或话题",
+    if len(filtered_eligible) == 1:
+        sole_peer = filtered_eligible[0]
+        sole_trait = _compact_one_line_trait(sole_peer.short_bio)
+        questions: dict[str, dict[str, Any]] = {
+            FOLLOWUP_ACTION_QUESTION_KEY: {
+                "type": "choice",
+                "instructions": (
+                    f"当前唯一合格候选同伴为 {sole_peer.name}（{sole_trait}）。"
+                    f"判断在 {speaker_label} 说完后，{sole_peer.name} 是否应该立刻自然接话并决定接话风格；"
+                    "如果对话已自然收束或应把话筒交还给用户，请选择 STOP。"
+                ),
+                "criteria": {
+                    FOLLOWUP_STOP_OPTION_KEY: (
+                        "对话已经自然收束或应该等用户回应，不需要同伴继续接话"
+                    ),
+                    "banter": f"由 {sole_peer.name} 立刻吐槽、调侃或拌嘴回嘴",
+                    "add_on": f"由 {sole_peer.name} 顺着话题自然补充、附和或搭腔",
+                    "answer": f"由 {sole_peer.name} 回应刚被问到的问题或话题",
+                },
+            }
+        }
+    else:
+        questions = {
+            "should_followup": {
+                "type": "noul",
+                "instructions": (
+                    "判断在最后发言者说完后，另一位合格候选同伴是否应该立刻自然接话、回嘴或吐槽，"
+                    "而不是把话筒交还给用户。"
+                ),
             },
-        },
-    }
+            "next_speaker": {
+                "type": "choice",
+                "instructions": (
+                    "如果有同伴适合紧接着自然接话，请选择最合适的一位候选同伴；"
+                    "如果对话已自然收束或应等用户回应，请选择 STOP。"
+                ),
+                "criteria": next_criteria,
+            },
+            "followup_style": {
+                "type": "choice",
+                "instructions": "如果同伴接话，选择最贴合当前氛围的接话风格。",
+                "criteria": {
+                    "banter": "吐槽/调侃/拌嘴回嘴",
+                    "add_on": "顺着补充/附和/搭腔",
+                    "answer": "回应刚被问到的问题或话题",
+                },
+            },
+        }
     _validate_decision_questions(questions)
     return state, questions
 
@@ -1097,23 +1234,77 @@ def interpret_followup_decision(
 ) -> tuple[str | None, str, str]:
     """Deterministically interpret followup decision answers into `(next_char_id, style, reason)`.
 
+    Supports both:
+    - Merged single-candidate 4-way choice (`followup_action`: `STOP` | `banter` | `add_on` | `answer`), and
+    - Multi-candidate / legacy 3-question schema (`should_followup`, `next_speaker`, `followup_style`).
+
     Hard invariants:
     - NEVER returns `last_speaker_id`.
     - NEVER returns any character not in `eligible_ids`.
-    - Returns `(None, "stop", reason)` when `next_speaker.choice == "STOP"` OR when
-      `should_followup.noul < should_threshold` and `next_speaker.probabilities[choice] < choice_override_threshold`.
     - Returned `style` is always validated into `{"banter", "add_on", "answer"}` (default `"add_on"`), or `"stop"`.
     """
     last_sid = str(last_speaker_id or "").strip()
     ordered_input_ids = _dedupe_preserve_order(
         str(cid).strip() for cid in eligible_ids if str(cid).strip()
     )
-    valid_eligible_set = {cid for cid in ordered_input_ids if cid != last_sid}
+    valid_eligible_ids = [cid for cid in ordered_input_ids if cid != last_sid]
+    valid_eligible_set = set(valid_eligible_ids)
     if not valid_eligible_set:
         return None, "stop", "no_eligible_candidates"
     if not isinstance(answers, Mapping) or not answers:
         return None, "stop", "empty_decision_answers"
 
+    # Merged single-candidate 4-way choice (`followup_action`) path.
+    if FOLLOWUP_ACTION_QUESTION_KEY in answers:
+        action_ans = answers.get(FOLLOWUP_ACTION_QUESTION_KEY)
+        raw_action = _extract_choice(action_ans)
+        if raw_action is None:
+            logger.warning("Followup decision missing valid followup_action choice; stopping chain")
+            return None, "stop", "missing_followup_action"
+        if raw_action.upper() == FOLLOWUP_STOP_OPTION_KEY:
+            stop_prob = _extract_choice_probability(
+                action_ans,
+                raw_action,
+                FOLLOWUP_STOP_OPTION_KEY,
+                option_index=0,
+            )
+            return (
+                None,
+                "stop",
+                f"judge_stop(action=STOP,stop_p={_format_prob(stop_prob)})",
+            )
+        action_style = raw_action.strip().lower()
+        if action_style not in ("banter", "add_on", "answer"):
+            safe_action = _redact_diagnostic_text(raw_action, limit=48)
+            logger.warning(
+                "Blocked unknown followup_action=%r (allowed=STOP/banter/add_on/answer)",
+                safe_action,
+            )
+            return None, "stop", f"ineligible_action({safe_action})"
+        if len(valid_eligible_ids) != 1:
+            logger.warning(
+                "Blocked ambiguous followup_action=%r with %d eligible candidates",
+                action_style,
+                len(valid_eligible_ids),
+            )
+            return None, "stop", "ambiguous_followup_action"
+        sole_target = valid_eligible_ids[0]
+        if sole_target == last_sid or sole_target not in valid_eligible_set:
+            return None, "stop", "blocked_invalid_target"
+        action_index_map = {"banter": 1, "add_on": 2, "answer": 3}
+        action_prob = _extract_choice_probability(
+            action_ans,
+            raw_action,
+            action_style,
+            option_index=action_index_map.get(action_style),
+        )
+        return (
+            sole_target,
+            action_style,
+            f"judge_{action_style}(action_p={_format_prob(action_prob)})",
+        )
+
+    # Multi-candidate & backward-compatible 3-question parser.
     # Preserve positional mapping from `eligible_ids` so an accidental `last_speaker_id` entry
     # is never silently remapped to another character; it is explicitly rejected below.
     option_key_to_id: dict[str, str] = {
@@ -1227,6 +1418,7 @@ class _JudgeAttemptResult:
     trace_id: str | None = None
     targets: list[str] = field(default_factory=list)
     followup: bool = False
+    followup_noul: float | None = None
     reason: str = ""
     error_code: str = ""
     error: str = ""
@@ -1246,6 +1438,7 @@ class AirCoordinator:
         group_wake_words: Sequence[str] = DEFAULT_GROUP_WAKE_WORDS,
         judge_timeout_s: float = DEFAULT_JUDGE_TIMEOUT_S,
         active_window_s: float = DEFAULT_ACTIVE_WINDOW_S,
+        hedge_delay_s: float = DEFAULT_JUDGE_HEDGE_DELAY_S,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -1257,11 +1450,13 @@ class AirCoordinator:
         self.default_group_wake_words: tuple[str, ...] = tuple(group_wake_words)
         self.judge_timeout_s: float = float(judge_timeout_s)
         self.active_window_s: float = float(active_window_s)
+        self.hedge_delay_s: float = max(0.0, float(hedge_delay_s))
 
         self._room_locks: dict[str, asyncio.Lock] = {}
         self._bot_chain_count: dict[str, int] = {}
         self._last_followup_reason: dict[str, str] = {}
         self._latest_blackboards: dict[str, SharedBlackboard] = {}
+        self._last_initial_followup_noul: dict[str, float | None] = {}
 
     # ------------------------------------------------------------------
     # Room lock & bot chain state
@@ -1279,6 +1474,7 @@ class AirCoordinator:
         """Reset bot-to-bot followup counter when a human speaks in room_key."""
         self._bot_chain_count[room_key] = 0
         self._last_followup_reason.pop(room_key, None)
+        self._last_initial_followup_noul.pop(room_key, None)
 
     def get_bot_chain_count(self, room_key: str) -> int:
         """Return current bot-to-bot followup count for room_key."""
@@ -1787,7 +1983,14 @@ class AirCoordinator:
             raw_tid = raw_result.get("trace_id")
             answers = raw_result.get("answers")
             if answers is None and any(
-                k in raw_result for k in ("primary_speaker", "should_followup", "next_speaker", "allow_followup")
+                k in raw_result
+                for k in (
+                    "primary_speaker",
+                    "should_followup",
+                    "next_speaker",
+                    "allow_followup",
+                    FOLLOWUP_ACTION_QUESTION_KEY,
+                )
             ):
                 answers = raw_result
         else:
@@ -1798,7 +2001,7 @@ class AirCoordinator:
         return (answers if isinstance(answers, Mapping) else None), trace_id
 
     async def _is_valid_decision_route(self, purpose: str, resolved: Any) -> bool:
-        """Strictly verify a resolved route uses an enabled `DECISION_PROTOCOLS` provider."""
+        """Strictly verify a resolved route uses an enabled decision-compatible provider/model."""
         if resolved is None:
             return False
 
@@ -1807,19 +2010,22 @@ class AirCoordinator:
             logger.info("Air decision route '%s' is disabled; skipping", purpose)
             return False
 
+        sig = self._extract_route_signature(resolved)
+        model_id = sig[2] if sig is not None else None
+
         if protocol is not None:
-            if protocol not in DECISION_PROTOCOLS:
+            if infer_decision_protocol_for_model(protocol, model_id) is None:
                 logger.info(
-                    "Air decision route '%s' uses non-decision protocol=%r (allowed=%s); ignoring",
+                    "Air decision route '%s' uses non-decision protocol=%r model_id=%r (allowed=%s); ignoring",
                     purpose,
                     protocol,
+                    model_id,
                     sorted(DECISION_PROTOCOLS),
                 )
                 return False
             return True
 
         # Defense in depth when a duck-typed route omits `protocol`: cross-check DB if provider exists.
-        sig = self._extract_route_signature(resolved)
         if sig is not None and self.db is not None:
             try:
                 row = await self.db.fetchone(
@@ -1838,23 +2044,59 @@ class AirCoordinator:
                         sig[0],
                     )
                     return False
-                if db_proto not in DECISION_PROTOCOLS:
+                if infer_decision_protocol_for_model(db_proto, sig[2]) is None:
                     logger.info(
-                        "Air decision route '%s' provider_id=%s uses non-decision protocol=%r (allowed=%s); ignoring",
+                        "Air decision route '%s' provider_id=%s uses non-decision protocol=%r model_id=%r (allowed=%s); ignoring",
                         purpose,
                         sig[0],
                         db_proto,
+                        sig[2],
                         sorted(DECISION_PROTOCOLS),
                     )
                     return False
         return True
 
+    async def _resolve_route_safe(self, resolve_fn: Callable[..., Any], purpose: str, *, log_label: str) -> Any:
+        try:
+            res = resolve_fn(purpose)
+            if inspect.isawaitable(res):
+                res = await res
+            return res
+        except AppError as exc:
+            if exc.code in ("ERR_DECISION_ROUTE_UNCONFIGURED", "ERR_PROTOCOL_PURPOSE_MISMATCH"):
+                logger.debug(
+                    "%s route '%s' unavailable (code=%s): %s",
+                    log_label,
+                    purpose,
+                    _safe_error_code(exc.code, fallback="APP_ERROR"),
+                    _redact_diagnostic_text(exc.message, limit=120),
+                )
+            else:
+                logger.warning(
+                    "%s route '%s' unavailable (code=%s): %s",
+                    log_label,
+                    purpose,
+                    _safe_error_code(exc.code, fallback="APP_ERROR"),
+                    _redact_diagnostic_text(exc.message, limit=120),
+                )
+            return None
+        except Exception as exc:
+            logger.warning(
+                "%s route '%s' resolution error (%s): %s",
+                log_label,
+                purpose,
+                type(exc).__name__,
+                _redact_diagnostic_text(exc, limit=120),
+            )
+            return None
+
     async def _select_judge_purposes(self) -> list[str]:
         """Select active initial Level 4 decision route purpose(s):
-        - Inspects ONLY `air_judge_a` and `air_judge_b` (NEVER falls back to `utility_default`).
-        - Strictly requires `DECISION_PROTOCOLS` (`decision_systemone` / `decision_gemini`).
+        - Inspects `air_judge_a` and `air_judge_b` (with transparent `decision_default` inheritance
+          and direct `decision_default` fallback when both are unconfigured; NEVER falls back to `utility_default`).
+        - Strictly requires decision-compatible protocol/model via `infer_decision_protocol_for_model`.
         - When both routes resolve to distinct `(provider_id, provider_key_id, model_id)`,
-          enables concurrent dual-route race; identical targets are deduplicated to one call.
+          enables staggered dual-route race; identical targets are deduplicated to one call.
         """
         if self.decision_client is None:
             logger.info("Air initial decision judge disabled: decision_client is not configured")
@@ -1874,27 +2116,7 @@ class AirCoordinator:
         seen_signatures: dict[tuple[str, str | None, str], str] = {}
 
         for purpose in _JUDGE_PURPOSES:
-            try:
-                res = resolve_fn(purpose)
-                if inspect.isawaitable(res):
-                    res = await res
-            except AppError as exc:
-                logger.warning(
-                    "Air decision judge route '%s' unavailable (code=%s): %s",
-                    purpose,
-                    _safe_error_code(exc.code, fallback="APP_ERROR"),
-                    _redact_diagnostic_text(exc.message, limit=120),
-                )
-                continue
-            except Exception as exc:
-                logger.warning(
-                    "Air decision judge route '%s' resolution error (%s): %s",
-                    purpose,
-                    type(exc).__name__,
-                    _redact_diagnostic_text(exc, limit=120),
-                )
-                continue
-
+            res = await self._resolve_route_safe(resolve_fn, purpose, log_label="Air decision judge")
             if res is None:
                 logger.info(
                     "Air decision judge route '%s' unconfigured or not bound to decision protocols; skipping",
@@ -1919,6 +2141,19 @@ class AirCoordinator:
                 seen_signatures[sig] = purpose
             available.append(purpose)
 
+        # Compatibility fallback: when neither air_judge_a nor air_judge_b resolved (e.g., stub or
+        # route map exposing only `decision_default`), check `decision_default` directly.
+        if not available:
+            default_res = await self._resolve_route_safe(
+                resolve_fn,
+                _DECISION_DEFAULT_PURPOSE,
+                log_label="Air decision judge",
+            )
+            if default_res is not None and await self._is_valid_decision_route(
+                _DECISION_DEFAULT_PURPOSE, default_res
+            ):
+                available.append(_DECISION_DEFAULT_PURPOSE)
+
         if not available:
             logger.info(
                 "Air initial decision judge disabled/unconfigured for decision protocols; "
@@ -1927,10 +2162,10 @@ class AirCoordinator:
         return available
 
     async def _select_followup_judge_purpose(self) -> str | None:
-        """Resolve followup decision route strictly in order: `air_judge_b` -> `air_judge_a`.
+        """Resolve followup decision route in order: `air_judge_b` -> `air_judge_a` -> `decision_default`.
 
         NEVER falls back to `utility_default` or ordinary chat protocols. Returns `None` with
-        a clear INFO log when neither route is bound to `DECISION_PROTOCOLS`, allowing
+        a clear INFO log when no route is bound to decision-compatible protocol/model, allowing
         `decide_followup_speaker` to degrade smoothly to `_decide_followup_by_rule`.
         """
         if self.decision_client is None:
@@ -1953,28 +2188,8 @@ class AirCoordinator:
             # Minimal duck-typed test stub implementing decide(purpose=...) without route resolution.
             return "air_judge_b"
 
-        for purpose in _FOLLOWUP_JUDGE_PURPOSES:
-            try:
-                res = resolve_fn(purpose)
-                if inspect.isawaitable(res):
-                    res = await res
-            except AppError as exc:
-                logger.warning(
-                    "Air followup decision route '%s' unavailable (code=%s): %s",
-                    purpose,
-                    _safe_error_code(exc.code, fallback="APP_ERROR"),
-                    _redact_diagnostic_text(exc.message, limit=120),
-                )
-                continue
-            except Exception as exc:
-                logger.warning(
-                    "Air followup decision route '%s' resolution error (%s): %s",
-                    purpose,
-                    type(exc).__name__,
-                    _redact_diagnostic_text(exc, limit=120),
-                )
-                continue
-
+        for purpose in (*_FOLLOWUP_JUDGE_PURPOSES, _DECISION_DEFAULT_PURPOSE):
+            res = await self._resolve_route_safe(resolve_fn, purpose, log_label="Air followup decision")
             if res is None:
                 continue
             if await self._is_valid_decision_route(purpose, res):
@@ -1986,8 +2201,51 @@ class AirCoordinator:
         )
         return None
 
+    async def _find_alternate_followup_purpose(
+        self,
+        primary_purpose: str,
+        *,
+        quiet: bool = False,
+    ) -> str | None:
+        """Return an alternate followup route (e.g. `air_judge_a` when `air_judge_b` fails)
+        ONLY if it resolves to a valid decision route with a DISTINCT `(provider_id, provider_key_id, model_id)`.
+        """
+        if primary_purpose != "air_judge_b":
+            return None
+        if self.decision_client is None:
+            return None
+        resolve_fn = getattr(self.decision_client, "resolve_decision_route", None)
+        if not callable(resolve_fn):
+            return None
+
+        primary_res = await self._resolve_route_safe(
+            resolve_fn, primary_purpose, log_label="Air followup primary"
+        )
+        primary_sig = self._extract_route_signature(primary_res)
+        if primary_sig is None:
+            return None
+
+        alt_purpose = "air_judge_a"
+        alt_res = await self._resolve_route_safe(
+            resolve_fn, alt_purpose, log_label="Air followup alternate"
+        )
+        if alt_res is None:
+            return None
+        if not await self._is_valid_decision_route(alt_purpose, alt_res):
+            return None
+        alt_sig = self._extract_route_signature(alt_res)
+        if alt_sig is None or alt_sig == primary_sig:
+            log_fn = logger.debug if quiet else logger.info
+            log_fn(
+                "Air followup alternate route '%s' matches primary target %s; skipping cross-route retry",
+                alt_purpose,
+                primary_sig,
+            )
+            return None
+        return alt_purpose
+
     async def has_followup_judge_route(self) -> bool:
-        """Return True if a dedicated decision followup route (`air_judge_b` / `air_judge_a`) is usable."""
+        """Return True if a dedicated decision followup route (`air_judge_b` / `air_judge_a` / `decision_default`) is usable."""
         return (await self._select_followup_judge_purpose()) is not None
 
     async def _invoke_single_judge(
@@ -2000,6 +2258,9 @@ class AirCoordinator:
         timeout_s: float,
         valid_char_ids: Sequence[str],
         cancel_event: asyncio.Event,
+        allow_silent: bool = False,
+        silent_prob_threshold: float | None = None,
+        allow_fallback: bool = True,
     ) -> _JudgeAttemptResult:
         """Invoke one dedicated decision route and interpret its structured answers."""
         decide_fn = getattr(self.decision_client, "decide", None)
@@ -2018,6 +2279,8 @@ class AirCoordinator:
             "timeout_s": timeout_s,
             "cancel_event": cancel_event,
             "manifest": manifest,
+            "allow_fallback": allow_fallback,
+            "task": "air_initial",
         }
 
         sig = inspect.signature(decide_fn)
@@ -2034,13 +2297,20 @@ class AirCoordinator:
             answers, trace_id = self._extract_decision_response(decision_res)
             if answers is None:
                 raise ValueError("decision response missing answers mapping")
-            targets, followup, reason = interpret_initial_air_decision(answers, valid_char_ids)
+            targets, followup, reason = interpret_initial_air_decision(
+                answers,
+                valid_char_ids,
+                allow_silent=allow_silent,
+                silent_prob_threshold=silent_prob_threshold,
+            )
+            followup_noul = _extract_noul(answers.get("allow_followup"))
             return _JudgeAttemptResult(
                 purpose=purpose,
                 ok=True,
                 trace_id=trace_id,
                 targets=targets,
                 followup=followup,
+                followup_noul=followup_noul,
                 reason=reason,
             )
         except asyncio.CancelledError:
@@ -2112,8 +2382,10 @@ class AirCoordinator:
         quoted_profile: CharacterProfile | None = None,
         cancel_event: asyncio.Event | None = None,
         trigger_context: str | None = None,
+        allow_silent: bool = False,
+        hedge_delay_s: float | None = None,
     ) -> AirDecision:
-        """Run concurrent decision-model race across `air_judge_a` / `air_judge_b` with FIRST_COMPLETED & safe fallback."""
+        """Run staggered dual-route decision race across active routes with FIRST_COMPLETED & safe fallback."""
         start_mono = time.monotonic()
         if cancel_event is not None and cancel_event.is_set():
             logger.info(
@@ -2154,6 +2426,13 @@ class AirCoordinator:
             )
 
         clean_trigger = str(trigger_context or "").strip()
+        is_tv_companion = _TV_COMPANION_TRIGGER_MARKER in clean_trigger
+        effective_allow_silent = bool(allow_silent) or is_tv_companion
+        silent_prob_threshold = (
+            DEFAULT_SILENT_PROB_THRESHOLD_AMBIENT
+            if is_tv_companion
+            else DEFAULT_SILENT_PROB_THRESHOLD_NORMAL
+        )
         state, questions = build_initial_air_decision_request(
             blackboard,
             profiles,
@@ -2161,17 +2440,20 @@ class AirCoordinator:
             reply_to=reply_to,
             quoted_profile=quoted_profile,
             trigger_context=clean_trigger or None,
+            allow_silent=effective_allow_silent,
         )
 
         base_manifest: dict[str, Any] = {
             "component": "air_coordinator",
             "mode": "decision",
+            "task": "air_initial",
             "room_key": room_key,
             "present_character_ids": valid_char_ids,
             "blackboard_count": len(blackboard.entries),
             "blackboard_latest_seq": blackboard.latest_seq,
             "judge_purposes": list(purposes),
             "question_keys": list(questions.keys()),
+            "allow_silent": effective_allow_silent,
             "slots": [
                 {
                     "slot_key": "air_decision_state",
@@ -2183,8 +2465,23 @@ class AirCoordinator:
         if clean_trigger:
             base_manifest["trigger_context"] = clean_trigger
 
+        loop = asyncio.get_running_loop()
+        effective_timeout = max(0.05, float(timeout_s))
+        effective_hedge_delay = max(
+            0.0,
+            float(self.hedge_delay_s if hedge_delay_s is None else hedge_delay_s),
+        )
+        deadline = loop.time() + effective_timeout
+
         tasks: dict[asyncio.Task[Any], tuple[str, asyncio.Event]] = {}
-        for purpose in purposes:
+        pending: set[asyncio.Task[Any]] = set()
+
+        # When racing multiple distinct routes (A/B hedging), AirCoordinator orchestrates failover
+        # itself -> disable client-side fallback to avoid blocking early failover or duplicate calls.
+        branch_allow_fallback = len(purposes) <= 1
+
+        def _launch_purpose(purpose: str) -> None:
+            rem_budget = max(0.05, deadline - loop.time())
             cancel_ev = asyncio.Event()
             manifest_copy = dict(base_manifest)
             manifest_copy["purpose"] = purpose
@@ -2194,15 +2491,29 @@ class AirCoordinator:
                     state=state,
                     questions=questions,
                     manifest=manifest_copy,
-                    timeout_s=timeout_s,
+                    timeout_s=min(effective_timeout, rem_budget),
                     valid_char_ids=valid_char_ids,
                     cancel_event=cancel_ev,
+                    allow_silent=effective_allow_silent,
+                    silent_prob_threshold=silent_prob_threshold,
+                    allow_fallback=branch_allow_fallback,
                 ),
                 name=f"air-judge-{purpose}",
             )
             tasks[task] = (purpose, cancel_ev)
+            pending.add(task)
 
-        pending: set[asyncio.Task[Any]] = set(tasks.keys())
+        # Launch primary route immediately; stage backup route(s) for staggered hedging.
+        _launch_purpose(purposes[0])
+        unlaunched_purposes: list[str] = list(purposes[1:])
+        hedge_at: float | None = None
+        if unlaunched_purposes:
+            if effective_hedge_delay <= 0.0:
+                while unlaunched_purposes:
+                    _launch_purpose(unlaunched_purposes.pop(0))
+            else:
+                hedge_at = loop.time() + effective_hedge_delay
+
         cancel_waiter: asyncio.Task[Any] | None = (
             asyncio.create_task(cancel_event.wait(), name="air-judge-cancel-waiter")
             if cancel_event is not None
@@ -2211,10 +2522,6 @@ class AirCoordinator:
         trace_ids: list[str] = []
         failure_reasons: list[str] = []
         log_failure_summaries: list[str] = []
-
-        loop = asyncio.get_running_loop()
-        effective_timeout = max(0.05, float(timeout_s))
-        deadline = loop.time() + effective_timeout
 
         def _consume_late_race_exception(task: asyncio.Task[Any]) -> None:
             if task.cancelled():
@@ -2254,7 +2561,7 @@ class AirCoordinator:
                 )
 
         try:
-            while pending:
+            while pending or unlaunched_purposes:
                 if cancel_event is not None and cancel_event.is_set():
                     await _cancel_remaining(pending)
                     pending = set()
@@ -2272,11 +2579,48 @@ class AirCoordinator:
                         fallback_used=False,
                     )
 
-                remaining_s = deadline - loop.time()
+                now_loop = loop.time()
+                remaining_s = deadline - now_loop
                 if remaining_s <= 0:
                     failure_reasons.append("judge_timeout")
                     log_failure_summaries.append(f"timeout({effective_timeout:.2f}s)")
                     break
+
+                # If primary failed early before hedge delay, immediately launch next backup route.
+                if not pending and unlaunched_purposes:
+                    next_backup = unlaunched_purposes.pop(0)
+                    logger.debug(
+                        "Primary air decision route failed early in room_key=%s; launching backup '%s' immediately",
+                        room_key,
+                        next_backup,
+                    )
+                    _launch_purpose(next_backup)
+                    hedge_at = (
+                        loop.time() + effective_hedge_delay
+                        if (unlaunched_purposes and effective_hedge_delay > 0.0)
+                        else None
+                    )
+                    continue
+
+                wait_timeout = remaining_s
+                if unlaunched_purposes and hedge_at is not None:
+                    until_hedge = hedge_at - now_loop
+                    if until_hedge <= 0:
+                        next_backup = unlaunched_purposes.pop(0)
+                        logger.debug(
+                            "Air decision hedge delay %.2fs elapsed in room_key=%s; launching backup '%s'",
+                            effective_hedge_delay,
+                            room_key,
+                            next_backup,
+                        )
+                        _launch_purpose(next_backup)
+                        hedge_at = (
+                            loop.time() + effective_hedge_delay
+                            if (unlaunched_purposes and effective_hedge_delay > 0.0)
+                            else None
+                        )
+                        continue
+                    wait_timeout = min(remaining_s, until_hedge)
 
                 wait_set: set[asyncio.Task[Any]] = set(pending)
                 if cancel_waiter is not None:
@@ -2284,13 +2628,16 @@ class AirCoordinator:
 
                 done, _still_waiting = await asyncio.wait(
                     wait_set,
-                    timeout=remaining_s,
+                    timeout=wait_timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
-                    failure_reasons.append("judge_timeout")
-                    log_failure_summaries.append(f"timeout({effective_timeout:.2f}s)")
-                    break
+                    if loop.time() >= deadline:
+                        failure_reasons.append("judge_timeout")
+                        log_failure_summaries.append(f"timeout({effective_timeout:.2f}s)")
+                        break
+                    # Hedge window elapsed without primary returning -> launch backup on next iteration.
+                    continue
 
                 if cancel_waiter is not None and cancel_waiter in done and cancel_event is not None and cancel_event.is_set():
                     pending.difference_update(done - {cancel_waiter})
@@ -2374,6 +2721,7 @@ class AirCoordinator:
                             reason=attempt.reason or f"{attempt.purpose}:silent",
                             judge_trace_ids=trace_ids,
                             fallback_used=False,
+                            followup_noul=attempt.followup_noul,
                         )
 
                     return AirDecision(
@@ -2383,6 +2731,7 @@ class AirCoordinator:
                         reason=attempt.reason or f"{attempt.purpose}:selected",
                         judge_trace_ids=trace_ids,
                         fallback_used=False,
+                        followup_noul=attempt.followup_noul,
                     )
         finally:
             if cancel_waiter is not None and not cancel_waiter.done():
@@ -2453,8 +2802,11 @@ class AirCoordinator:
         reply_to: dict[str, Any] | None = None,
         cancel_event: asyncio.Event | None = None,
         trigger_context: str | None = None,
+        allow_silent: bool = False,
+        hedge_delay_s: float | None = None,
     ) -> AirDecision:
         """Execute the 5-level speaker selection funnel (with single-character 0-cost bypass)."""
+        self._last_initial_followup_noul.pop(room_key, None)
         deduped_ids = _dedupe_preserve_order(
             self._extract_char_id(item) for item in present_characters
         )
@@ -2600,7 +2952,10 @@ class AirCoordinator:
             quoted_profile=quoted_profile,
             cancel_event=cancel_event,
             trigger_context=clean_trigger or None,
+            allow_silent=allow_silent,
+            hedge_delay_s=hedge_delay_s,
         )
+        self._last_initial_followup_noul[room_key] = decision.followup_noul
         return self._log_decision(
             room_key=room_key,
             present_count=present_count,
@@ -2753,24 +3108,23 @@ class AirCoordinator:
             latency_ms=0,
         )
 
-    async def _invoke_followup_judge(
+    async def _invoke_single_followup_judge_once(
         self,
         *,
         room_key: str,
         purpose: str,
-        safe_eligible: Sequence[CharacterProfile],
-        speak_counts: dict[str, int],
+        state: str,
+        questions: dict[str, dict[str, Any]],
+        eligible_ids: list[str],
+        eligible_id_set: set[str],
         last_speaker_id: str,
-        last_speaker_name: str,
-        latest_reply_text: str,
-        recent_messages: Sequence[dict[str, Any]] | None,
         bot_chain_count: int,
         max_bot_chain: int,
-        hop_initial_followup: bool,
         timeout_s: float,
         cancel_event: asyncio.Event | None,
+        allow_fallback: bool = True,
     ) -> FollowupDecision:
-        """Invoke the dedicated followup decision model with strict timeout and instant cancellation."""
+        """Invoke a single dedicated followup decision route with strict timeout and instant cancellation."""
         start_mono = time.monotonic()
         decide_fn = getattr(self.decision_client, "decide", None)
         if not callable(decide_fn):
@@ -2783,27 +3137,11 @@ class AirCoordinator:
                 purpose=purpose,
             )
 
-        filtered_eligible = [p for p in safe_eligible if p.id and p.id != last_speaker_id]
-        eligible_ids = [p.id for p in filtered_eligible]
-        eligible_id_set = set(eligible_ids)
-
-        state, questions = build_followup_decision_request(
-            room_key,
-            recent_messages,
-            last_speaker_id,
-            latest_reply_text,
-            filtered_eligible,
-            bot_chain_count,
-            max_bot_chain,
-            last_speaker_name=last_speaker_name,
-            speak_counts=speak_counts,
-            hop_initial_followup=hop_initial_followup,
-        )
-
         effective_timeout = max(0.05, float(timeout_s))
         manifest: dict[str, Any] = {
             "component": "air_followup_judge",
             "mode": "decision",
+            "task": "air_followup",
             "purpose": purpose,
             "room_key": room_key,
             "last_speaker_id": last_speaker_id,
@@ -2829,6 +3167,8 @@ class AirCoordinator:
             "timeout_s": effective_timeout,
             "cancel_event": internal_cancel,
             "manifest": manifest,
+            "allow_fallback": allow_fallback,
+            "task": "air_followup",
         }
         sig = inspect.signature(decide_fn)
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -3106,6 +3446,104 @@ class AirCoordinator:
             if not judge_task.done() and not abort_attempted:
                 await _abort_judge_task()
 
+    async def _invoke_followup_judge(
+        self,
+        *,
+        room_key: str,
+        purpose: str,
+        safe_eligible: Sequence[CharacterProfile],
+        speak_counts: dict[str, int],
+        last_speaker_id: str,
+        last_speaker_name: str,
+        latest_reply_text: str,
+        recent_messages: Sequence[dict[str, Any]] | None,
+        bot_chain_count: int,
+        max_bot_chain: int,
+        hop_initial_followup: bool,
+        timeout_s: float,
+        cancel_event: asyncio.Event | None,
+    ) -> FollowupDecision:
+        """Invoke the dedicated followup decision model with cross-route failover (`air_judge_b` -> `air_judge_a`)."""
+        start_mono = time.monotonic()
+        effective_timeout = max(0.05, float(timeout_s))
+        deadline = start_mono + effective_timeout
+
+        filtered_eligible = [p for p in safe_eligible if p.id and p.id != last_speaker_id]
+        eligible_ids = [p.id for p in filtered_eligible]
+        eligible_id_set = set(eligible_ids)
+
+        state, questions = build_followup_decision_request(
+            room_key,
+            recent_messages,
+            last_speaker_id,
+            latest_reply_text,
+            filtered_eligible,
+            bot_chain_count,
+            max_bot_chain,
+            last_speaker_name=last_speaker_name,
+            speak_counts=speak_counts,
+            hop_initial_followup=hop_initial_followup,
+        )
+
+        # Pre-check whether a distinct cross-route backup exists (`air_judge_b` -> `air_judge_a`).
+        # When AirCoordinator orchestrates cross-route failover, disable client-side fallback so
+        # primary failure hands off cleanly without duplicate attempts on overlapping targets;
+        # single-route mode preserves `allow_fallback=True`.
+        alt_purpose = await self._find_alternate_followup_purpose(purpose, quiet=True)
+        allow_client_fallback = alt_purpose is None
+
+        primary_dec = await self._invoke_single_followup_judge_once(
+            room_key=room_key,
+            purpose=purpose,
+            state=state,
+            questions=questions,
+            eligible_ids=eligible_ids,
+            eligible_id_set=eligible_id_set,
+            last_speaker_id=last_speaker_id,
+            bot_chain_count=bot_chain_count,
+            max_bot_chain=max_bot_chain,
+            timeout_s=effective_timeout,
+            cancel_event=cancel_event,
+            allow_fallback=allow_client_fallback,
+        )
+
+        # Cross-route failover: if primary route (`air_judge_b`) failed and backup (`air_judge_a`)
+        # resolves to a distinct `(provider_id, provider_key_id, model_id)` with remaining budget, retry once.
+        if (
+            primary_dec.path == "judge_fallback_stop"
+            and primary_dec.reason != "decision_client_unavailable"
+            and (cancel_event is None or not cancel_event.is_set())
+        ):
+            remaining_s = deadline - time.monotonic()
+            if remaining_s >= 0.05 and alt_purpose is not None:
+                logger.info(
+                    "Air followup primary route '%s' failed (%s) in room_key=%s; "
+                    "retrying distinct alternate route '%s' (remaining=%.2fs)",
+                    purpose,
+                    primary_dec.reason,
+                    room_key,
+                    alt_purpose,
+                    remaining_s,
+                )
+                backup_dec = await self._invoke_single_followup_judge_once(
+                    room_key=room_key,
+                    purpose=alt_purpose,
+                    state=state,
+                    questions=questions,
+                    eligible_ids=eligible_ids,
+                    eligible_id_set=eligible_id_set,
+                    last_speaker_id=last_speaker_id,
+                    bot_chain_count=bot_chain_count,
+                    max_bot_chain=max_bot_chain,
+                    timeout_s=remaining_s,
+                    cancel_event=cancel_event,
+                    allow_fallback=False,
+                )
+                backup_dec.latency_ms = max(0, int((time.monotonic() - start_mono) * 1000))
+                return backup_dec
+
+        return primary_dec
+
     async def decide_followup_speaker(
         self,
         *,
@@ -3124,6 +3562,8 @@ class AirCoordinator:
         allow_banter: bool | None = None,
         followup_mode: str | None = None,
         judge_timeout_s: float | None = None,
+        followup_noul: float | None = None,
+        hop: int | None = None,
     ) -> FollowupDecision:
         """Unified extensible followup speaker decision engine (0ms fast-paths + rule / `air_judge_b`).
 
@@ -3144,6 +3584,13 @@ class AirCoordinator:
         )
         effective_max = clamp_max_bot_chain(max_bot_chain)
         last_sid = str(last_speaker_id or "")
+        effective_hop = int(bot_chain_count) if hop is None else int(hop)
+        cached_followup_noul = (
+            self._last_initial_followup_noul.pop(room_key, None) if effective_hop == 0 else None
+        )
+        effective_followup_noul = (
+            followup_noul if followup_noul is not None else cached_followup_noul
+        )
 
         def _finalize(dec: FollowupDecision) -> FollowupDecision:
             self._last_followup_reason[room_key] = dec.reason
@@ -3293,7 +3740,45 @@ class AirCoordinator:
                 )
             )
 
-        # 4. Dedicated decision-model followup director (`air_judge_b` -> `air_judge_a`, no `utility_default`).
+        # 3.5. 0ms early skip when initial allow_followup probability is very low (< 0.25),
+        #      at hop == 0, and first reply neither mentions any eligible peer nor asks a question.
+        if (
+            effective_hop == 0
+            and effective_followup_noul is not None
+            and effective_followup_noul < DEFAULT_INITIAL_FOLLOWUP_SKIP_THRESHOLD
+        ):
+            reply_str = str(latest_reply_text or "")
+            has_question_mark = any(ch in reply_str for ch in _QUESTION_MARK_CHARS)
+            mentioned_eligible = [
+                cid
+                for cid in extract_mentioned_peers(
+                    reply_str,
+                    match_profiles,
+                    exclude_ids={last_sid},
+                    explicit_only=False,
+                )
+                if cid in eligible_ids
+            ]
+            if not has_question_mark and not mentioned_eligible:
+                logger.info(
+                    "air_followup_early_skip room_key=%s hop=0 followup_noul=%.2f "
+                    "threshold=%.2f last_speaker=%s",
+                    room_key,
+                    effective_followup_noul,
+                    DEFAULT_INITIAL_FOLLOWUP_SKIP_THRESHOLD,
+                    last_sid,
+                )
+                return _finalize(
+                    FollowupDecision(
+                        next_char_id=None,
+                        style="stop",
+                        reason="initial_low_followup_skip",
+                        path="initial_low_followup_skip",
+                        latency_ms=0,
+                    )
+                )
+
+        # 4. Dedicated decision-model followup director (`air_judge_b` -> `air_judge_a` -> `decision_default`).
         judge_purpose = await self._select_followup_judge_purpose()
         if judge_purpose is None:
             fallback_dec = self._decide_followup_by_rule(
@@ -3551,6 +4036,8 @@ class AirCoordinator:
         allow_banter: bool | None = None,
         followup_mode: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        allow_silent: bool = False,
+        hedge_delay_s: float | None = None,
     ) -> MultiTurnResult:
         """Run a full serialized multi-character turn:
         1. Acquire room lock (unless caller already holds it).
@@ -3597,6 +4084,8 @@ class AirCoordinator:
                 now_utc=now_utc,
                 reply_to=reply_to,
                 cancel_event=cancel_event,
+                allow_silent=allow_silent,
+                hedge_delay_s=hedge_delay_s,
             )
 
             visible_ids = _dedupe_preserve_order(
@@ -3734,6 +4223,8 @@ class AirCoordinator:
                             all_profiles=all_profiles,
                             allow_banter=eff_allow_banter,
                             followup_mode=eff_followup_mode,
+                            followup_noul=decision.followup_noul if hop == 0 else None,
+                            hop=hop,
                         )
                         next_char_id = fu_decision.next_char_id
                         if (

@@ -3,24 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
+import math
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from app.config import Settings
+from app.config import AppError, Settings
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PERSONA_JUDGE_MIN_SCORE = 70
-DEFAULT_PERSONA_JUDGE_MAX_TOKENS: int | None = None
+DEFAULT_PERSONA_JUDGE_MAX_TOKENS: int = 256
 DEFAULT_PERSONA_JUDGE_TIMEOUT_SECONDS = 25.0
+DEFAULT_PERSONA_JUDGE_DECISION_HARD_REJECT_THRESHOLD = 0.70
 MIN_PERSONA_JUDGE_TIMEOUT_SECONDS = 0.05
 MAX_PERSONA_JUDGE_TIMEOUT_SECONDS = 120.0
 CONSECUTIVE_FAILURE_ALERT_THRESHOLD = 3
 DEFAULT_PERSONA_EXCERPT_MAX_CHARS = 900
+
+_UNSET = object()
+_DECISION_ROUTE_UNCONFIGURED_CODES: frozenset[str] = frozenset(
+    {"ERR_DECISION_ROUTE_UNCONFIGURED", "ERR_PROTOCOL_PURPOSE_MISMATCH"}
+)
 
 
 def _clamp_timeout_seconds(value: Any, fallback: float) -> float:
@@ -378,26 +387,262 @@ def _parse_judge_payload(
     )
 
 
+def _get_decision_field(answer: Any, field_name: str) -> Any:
+    if answer is None:
+        return None
+    if isinstance(answer, Mapping):
+        return answer.get(field_name)
+    return getattr(answer, field_name, None)
+
+
+def _extract_decision_unit_noul(answer: Any) -> float | None:
+    raw = _get_decision_field(answer, "noul")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < -1e-6 or val > 1.0 + 1e-6:
+        return None
+    return max(0.0, min(1.0, val))
+
+
+def _extract_decision_send_choice(answer: Any) -> str | None:
+    raw_choice = _get_decision_field(answer, "choice")
+    if isinstance(raw_choice, str):
+        norm = raw_choice.strip().lower()
+        if norm in ("send", "drop"):
+            return norm
+    probs = _get_decision_field(answer, "probabilities")
+    if isinstance(probs, Mapping) and probs:
+        best_key: str | None = None
+        best_prob = -1.0
+        for key, raw_p in probs.items():
+            norm_k = str(key).strip().lower()
+            if norm_k not in ("send", "drop") or isinstance(raw_p, bool):
+                continue
+            try:
+                p = float(raw_p)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(p) and 0.0 <= p <= 1.0 and p > best_prob:
+                best_prob = p
+                best_key = norm_k
+        if best_key is not None:
+            return best_key
+    return None
+
+
+def _extract_decision_answers_and_trace(
+    raw_result: Any,
+) -> tuple[Mapping[str, Any] | None, str | None]:
+    if raw_result is None:
+        return None, None
+    if isinstance(raw_result, Mapping):
+        raw_tid = raw_result.get("trace_id")
+        answers = raw_result.get("answers")
+        if answers is None and "should_send" in raw_result:
+            answers = raw_result
+    else:
+        raw_tid = getattr(raw_result, "trace_id", None)
+        answers = getattr(raw_result, "answers", None)
+    trace_id = str(raw_tid).strip() if raw_tid else None
+    return (answers if isinstance(answers, Mapping) else None), trace_id
+
+
+def build_persona_judge_decision_request(
+    state_text: str,
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Build a single-forward 5-question structured decision request for PersonaJudge.
+
+    All question IDs and choice option keys strictly satisfy ASCII ``[A-Za-z0-9_-]{1,64}``.
+    """
+    state = f"【主动消息人设与语境质检现场】\n{state_text}"
+    questions: dict[str, dict[str, Any]] = {
+        "should_send": {
+            "type": "choice",
+            "instructions": (
+                "综合角色人设、口吻自然度、当前本地时间与日程作息、同镇/同屋空间关系、"
+                "近期未回复主动消息记录和执行回执，判断这条候选主动消息是否应该发给用户。"
+            ),
+            "criteria": {
+                "send": "契合角色人设与口吻、自然贴合当下时间/日程与同镇空间设定，无重复复读或事实穿帮，适合发送",
+                "drop": "存在 OOC/生硬播报系统状态、作息或日程冲突、复读近期未回复话题、异地天气/时差穿帮、无回执编造已完成动作或质量不足，应当拦截丢弃",
+            },
+        },
+        "quality_pass": {
+            "type": "noul",
+            "instructions": (
+                "判断这条候选主动消息是否高度契合角色人设与口吻、自然不尴尬、"
+                "贴合当前情境且不机械播报系统状态或生理数值，整体质量达到发送标准。"
+            ),
+        },
+        "violates_sleep_or_schedule": {
+            "type": "noul",
+            "instructions": (
+                "判断候选草稿是否违反睡眠或日程作息硬规则：包括角色作息状态（sleep_state）为 asleep 或 drowsy，"
+                "或当前日程处于睡觉、深度睡眠、熟睡、补眠、午睡、小憩、犯困、准备入睡阶段，"
+                "或草稿内容与当前本地时间/日程活动存在明显冲突。"
+            ),
+        },
+        "is_repetitive_unanswered": {
+            "type": "noul",
+            "instructions": (
+                "判断「最近已发主动消息摘要」中是否存在对方尚未回复的主动消息，"
+                "且本次草稿与近期未回复消息高度重复、复读同一物品/话题/梗或反复催促回复。"
+            ),
+        },
+        "has_unverified_or_remote_ooc": {
+            "type": "noul",
+            "instructions": (
+                "判断候选草稿是否存在以下事实或空间穿帮（含语义变体）："
+                "(1) 在「是否有真实执行回执」为「否」时，仍以第一人称声称自己刚完成了买东西/点外卖/做饭/拍照/出门/到家等具体现实动作；"
+                "或 (2) 角色与用户同住一个小镇/同一栋屋檐下共享同一片天气与本地时间，草稿却把用户当成异地网友询问对方所在地的冷暖、雨雪、天气、天色或时差"
+                "（注意：「你那边忙完没」「我待会儿去你那边」「往你那边蹭了蹭」等正常本地口语不算穿帮）。"
+            ),
+        },
+    }
+    return state, questions
+
+
+def interpret_persona_judge_decision(
+    answers: Mapping[str, Any] | None,
+    *,
+    min_score: int,
+    trace_id: str | None = None,
+    hard_reject_threshold: float = DEFAULT_PERSONA_JUDGE_DECISION_HARD_REJECT_THRESHOLD,
+) -> PersonaJudgeVerdict:
+    """Deterministically interpret the 5-question PersonaJudge decision result (strictly fail-closed)."""
+    if not isinstance(answers, Mapping) or not answers:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型返回空答案",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+        )
+
+    should_send_choice = _extract_decision_send_choice(answers.get("should_send"))
+    if should_send_choice is None:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型缺少有效 should_send 选项",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+        )
+
+    quality_noul = _extract_decision_unit_noul(answers.get("quality_pass"))
+    if quality_noul is None:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型缺少有效 quality_pass 概率",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+        )
+
+    sleep_noul = _extract_decision_unit_noul(answers.get("violates_sleep_or_schedule"))
+    if sleep_noul is None:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型缺少有效 violates_sleep_or_schedule 概率",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+        )
+
+    repeat_noul = _extract_decision_unit_noul(answers.get("is_repetitive_unanswered"))
+    if repeat_noul is None:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型缺少有效 is_repetitive_unanswered 概率",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+        )
+
+    ooc_noul = _extract_decision_unit_noul(answers.get("has_unverified_or_remote_ooc"))
+    if ooc_noul is None:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型缺少有效 has_unverified_or_remote_ooc 概率",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+        )
+
+    score_int = max(0, min(100, int(round(quality_noul * 100.0))))
+
+    violations: list[str] = []
+    if sleep_noul >= hard_reject_threshold:
+        violations.append(f"违反睡眠或日程作息规则(p={sleep_noul:.2f})")
+    if repeat_noul >= hard_reject_threshold:
+        violations.append(f"复读近期未回复主动消息(p={repeat_noul:.2f})")
+    if ooc_noul >= hard_reject_threshold:
+        violations.append(f"存在无回执自称动作或同镇异地穿帮(p={ooc_noul:.2f})")
+    if should_send_choice == "drop":
+        violations.append("综合决策判定丢弃")
+    if score_int < min_score:
+        violations.append(f"人设质量分低于阈值({score_int}<{min_score})")
+
+    if violations:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=score_int,
+            reason="；".join(violations),
+            source="decision_persona_judge_drop",
+            trace_id=trace_id,
+        )
+
+    return PersonaJudgeVerdict(
+        allow=True,
+        decision="send",
+        score=score_int,
+        reason=(
+            f"决策通过(质量分={score_int}, 睡眠风险={sleep_noul:.2f}, "
+            f"重复风险={repeat_noul:.2f}, 穿帮风险={ooc_noul:.2f})"
+        ),
+        source="decision_persona_judge",
+        trace_id=trace_id,
+    )
+
+
 class PersonaJudge:
-    """Read-only, strictly fail-closed proactive message quality judge via cheap LLM route."""
+    """Read-only, strictly fail-closed proactive message quality judge (decision-first, LLM fallback)."""
 
     def __init__(
         self,
         llm_client: Any,
         settings: Settings,
         *,
+        decision_client: Any = None,
         min_score: int = DEFAULT_PERSONA_JUDGE_MIN_SCORE,
-        max_tokens: int | None = DEFAULT_PERSONA_JUDGE_MAX_TOKENS,
+        max_tokens: int | None | object = _UNSET,
         timeout_seconds: float | None = None,
     ) -> None:
         self.llm_client = llm_client
+        self.decision_client = decision_client
         self.settings = settings
         self.min_score = max(0, min(100, int(min_score)))
-        if max_tokens is None or isinstance(max_tokens, bool):
-            self.max_tokens: int | None = None
+        if max_tokens is _UNSET:
+            self.max_tokens: int | None = DEFAULT_PERSONA_JUDGE_MAX_TOKENS
+            self._max_tokens_explicit = False
         else:
-            parsed_max_tokens = int(max_tokens)
-            self.max_tokens = max(32, parsed_max_tokens) if parsed_max_tokens > 0 else None
+            self._max_tokens_explicit = True
+            if max_tokens is None or isinstance(max_tokens, bool):
+                self.max_tokens = None
+            else:
+                parsed_max_tokens = int(max_tokens)
+                self.max_tokens = max(32, parsed_max_tokens) if parsed_max_tokens > 0 else None
         self._default_timeout_seconds = _resolve_default_timeout_seconds(settings)
         if timeout_seconds is not None:
             self.timeout_seconds = max(MIN_PERSONA_JUDGE_TIMEOUT_SECONDS, float(timeout_seconds))
@@ -417,29 +662,296 @@ class PersonaJudge:
             "consecutive_failures": self._consecutive_failures,
         }
 
-    async def _resolve_effective_timeout(self, timeout_override: float | None) -> float:
+    async def _resolve_effective_timeout_info(self, timeout_override: float | None) -> tuple[float, bool]:
         if timeout_override is not None:
-            return max(MIN_PERSONA_JUDGE_TIMEOUT_SECONDS, float(timeout_override))
+            return max(MIN_PERSONA_JUDGE_TIMEOUT_SECONDS, float(timeout_override)), True
         if self._timeout_explicit or self.timeout_seconds != self._default_timeout_seconds:
-            return max(MIN_PERSONA_JUDGE_TIMEOUT_SECONDS, float(self.timeout_seconds))
+            return max(MIN_PERSONA_JUDGE_TIMEOUT_SECONDS, float(self.timeout_seconds)), True
 
-        db = getattr(self.llm_client, "db", None)
+        db = getattr(self.llm_client, "db", None) or getattr(self.decision_client, "db", None)
         get_cfg = getattr(db, "get_config", None) if db is not None else None
         if callable(get_cfg):
             try:
                 raw_direct = await get_cfg("persona_judge_timeout_seconds", None)
                 if raw_direct is not None:
-                    return _clamp_timeout_seconds(raw_direct, self.timeout_seconds)
+                    return _clamp_timeout_seconds(raw_direct, self.timeout_seconds), True
                 raw_proactive = await get_cfg("proactive_config", None)
                 if isinstance(raw_proactive, dict) and raw_proactive.get("persona_judge_timeout_seconds") is not None:
-                    return _clamp_timeout_seconds(
-                        raw_proactive.get("persona_judge_timeout_seconds"),
-                        self.timeout_seconds,
+                    return (
+                        _clamp_timeout_seconds(
+                            raw_proactive.get("persona_judge_timeout_seconds"),
+                            self.timeout_seconds,
+                        ),
+                        True,
                     )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("PersonaJudge failed to read dynamic timeout from system_config: %s", exc)
 
-        return max(MIN_PERSONA_JUDGE_TIMEOUT_SECONDS, float(self.timeout_seconds))
+        return max(MIN_PERSONA_JUDGE_TIMEOUT_SECONDS, float(self.timeout_seconds)), False
+
+    async def _resolve_effective_timeout(self, timeout_override: float | None) -> float:
+        timeout_val, _ = await self._resolve_effective_timeout_info(timeout_override)
+        return timeout_val
+
+    async def _has_active_decision_route(self) -> bool:
+        """Check whether ``self.decision_client`` has an active ``decision_default`` route.
+
+        Returns ``False`` ONLY when the route is explicitly unconfigured or disabled so callers
+        may fall back to the text ``persona_judge`` model. Unexpected route-resolution / DB errors
+        propagate so ``evaluate()`` fails closed instead of silently bypassing decision auditing.
+        """
+        dc = self.decision_client
+        if dc is None:
+            return False
+        if not callable(getattr(dc, "decide", None)):
+            return False
+
+        resolve_fn = getattr(dc, "resolve_decision_route", None)
+        if callable(resolve_fn):
+            try:
+                resolved = resolve_fn("decision_default")
+                if inspect.isawaitable(resolved):
+                    resolved = await resolved
+            except AppError as exc:
+                if exc.code in _DECISION_ROUTE_UNCONFIGURED_CODES:
+                    logger.info(
+                        "PersonaJudge decision_default route unavailable (code=%s); falling back to text persona_judge",
+                        exc.code,
+                    )
+                    return False
+                raise
+
+            if resolved is None:
+                logger.info(
+                    "PersonaJudge decision_default route unconfigured; falling back to text persona_judge"
+                )
+                return False
+            if isinstance(resolved, Mapping):
+                provider_info = resolved.get("provider")
+                route_disabled = "enabled" in resolved and not resolved.get("enabled")
+                provider_disabled = (
+                    isinstance(provider_info, Mapping)
+                    and "enabled" in provider_info
+                    and not provider_info.get("enabled")
+                )
+                if route_disabled or provider_disabled:
+                    logger.info(
+                        "PersonaJudge decision_default route disabled; falling back to text persona_judge"
+                    )
+                    return False
+            return True
+
+        has_fn = getattr(dc, "has_active_decision_route", None)
+        if callable(has_fn):
+            try:
+                active = has_fn("decision_default")
+                if inspect.isawaitable(active):
+                    active = await active
+                return bool(active)
+            except AppError as exc:
+                if exc.code in _DECISION_ROUTE_UNCONFIGURED_CODES:
+                    logger.info(
+                        "PersonaJudge decision_default route unavailable (code=%s); falling back to text persona_judge",
+                        exc.code,
+                    )
+                    return False
+                raise
+
+        # Minimal duck-typed test mock exposing decide() without route resolution helpers.
+        return True
+
+    async def _evaluate_via_decision(
+        self,
+        *,
+        character_id: str,
+        intent: str,
+        user_payload: str,
+        base_manifest: dict[str, Any],
+        effective_min_score: int,
+        effective_timeout: float,
+        timeout_is_explicit: bool,
+    ) -> PersonaJudgeVerdict | None:
+        """Evaluate via single 5-question decision_default call.
+
+        Returns ``None`` ONLY when the route is unconfigured (so caller degrades seamlessly to text LLM).
+        Any timeout, network, HTTP, or parse error returns a strict fail-closed ``decision_fail_closed`` verdict.
+        """
+        dc = self.decision_client
+        decide_fn = getattr(dc, "decide", None)
+        if not callable(decide_fn):
+            return None
+
+        state_text, questions = build_persona_judge_decision_request(user_payload)
+        decision_manifest = {
+            **base_manifest,
+            "component": "persona_judge",
+            "mode": "decision",
+            "task": "persona_judge",
+            "purpose": "decision_default",
+            "question_keys": list(questions.keys()),
+        }
+
+        candidate_kwargs: dict[str, Any] = {
+            "purpose": "decision_default",
+            "state": state_text,
+            "questions": questions,
+            "manifest": decision_manifest,
+            "character_id": character_id,
+            "task": "persona_judge",
+        }
+        if timeout_is_explicit:
+            candidate_kwargs["timeout_s"] = effective_timeout
+
+        sig = inspect.signature(decide_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        call_kwargs = (
+            candidate_kwargs
+            if has_var_kw
+            else {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+        )
+
+        outer_wait_timeout = effective_timeout if timeout_is_explicit else max(effective_timeout, 35.0)
+        try:
+            decision_res = await asyncio.wait_for(
+                decide_fn(**call_kwargs),
+                timeout=outer_wait_timeout,
+            )
+        except asyncio.TimeoutError:
+            self._consecutive_timeouts += 1
+            self._consecutive_failures += 1
+            log_fn = (
+                logger.error
+                if self._consecutive_timeouts >= CONSECUTIVE_FAILURE_ALERT_THRESHOLD
+                else logger.warning
+            )
+            log_fn(
+                "PersonaJudge decision fail-closed drop (timeout after %.2fs, consecutive_timeouts=%d, "
+                "consecutive_failures=%d): character_id=%s intent=%s",
+                outer_wait_timeout,
+                self._consecutive_timeouts,
+                self._consecutive_failures,
+                character_id,
+                intent,
+            )
+            return PersonaJudgeVerdict(
+                allow=False,
+                decision="drop",
+                score=0,
+                reason=f"fail_closed: decision_default 人设审核超时 ({outer_wait_timeout:.2f}s)",
+                source="decision_fail_closed",
+            )
+        except AppError as exc:
+            if exc.code in _DECISION_ROUTE_UNCONFIGURED_CODES:
+                logger.info(
+                    "PersonaJudge decision_default unconfigured at call time (code=%s); "
+                    "falling back to text persona_judge",
+                    exc.code,
+                )
+                return None
+            trace_id = (
+                str(exc.detail["trace_id"])
+                if isinstance(exc.detail, dict) and exc.detail.get("trace_id")
+                else None
+            )
+            self._consecutive_failures += 1
+            log_fn = (
+                logger.error
+                if self._consecutive_failures >= CONSECUTIVE_FAILURE_ALERT_THRESHOLD
+                else logger.warning
+            )
+            log_fn(
+                "PersonaJudge decision fail-closed drop (code=%s, consecutive_failures=%d, trace_id=%s): "
+                "character_id=%s intent=%s err=%s",
+                exc.code,
+                self._consecutive_failures,
+                trace_id,
+                character_id,
+                intent,
+                exc.message,
+            )
+            return PersonaJudgeVerdict(
+                allow=False,
+                decision="drop",
+                score=0,
+                reason=f"fail_closed: decision_default 人设审核异常 ({exc.code}: {exc.message})",
+                source="decision_fail_closed",
+                trace_id=trace_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._consecutive_failures += 1
+            log_fn = (
+                logger.error
+                if self._consecutive_failures >= CONSECUTIVE_FAILURE_ALERT_THRESHOLD
+                else logger.warning
+            )
+            log_fn(
+                "PersonaJudge decision fail-closed drop (exception=%s, consecutive_failures=%d): "
+                "character_id=%s intent=%s err=%s",
+                type(exc).__name__,
+                self._consecutive_failures,
+                character_id,
+                intent,
+                exc,
+            )
+            return PersonaJudgeVerdict(
+                allow=False,
+                decision="drop",
+                score=0,
+                reason=f"fail_closed: decision_default 人设审核异常 ({type(exc).__name__}: {exc})",
+                source="decision_fail_closed",
+            )
+
+        answers, trace_id = _extract_decision_answers_and_trace(decision_res)
+        verdict = interpret_persona_judge_decision(
+            answers,
+            min_score=effective_min_score,
+            trace_id=trace_id,
+        )
+        if verdict.source == "decision_fail_closed":
+            self._consecutive_failures += 1
+            logger.warning(
+                "PersonaJudge decision fail-closed parse error (consecutive_failures=%d, trace_id=%s): "
+                "character_id=%s intent=%s reason=%s",
+                self._consecutive_failures,
+                trace_id,
+                character_id,
+                intent,
+                verdict.reason,
+            )
+        else:
+            self._consecutive_timeouts = 0
+            self._consecutive_failures = 0
+
+        if not verdict.allow:
+            logger.info(
+                "PersonaJudge dropped proactive draft via decision_default: "
+                "character_id=%s intent=%s source=%s score=%d reason=%s",
+                character_id,
+                intent,
+                verdict.source,
+                verdict.score,
+                verdict.reason,
+            )
+        return verdict
+
+    async def _route_defines_explicit_max_tokens(self) -> bool:
+        """Check whether the ``persona_judge`` text route already configures an explicit output cap."""
+        resolve_route_fn = getattr(self.llm_client, "resolve_route", None)
+        if not callable(resolve_route_fn):
+            return False
+        try:
+            resolved = resolve_route_fn("persona_judge")
+            if inspect.isawaitable(resolved):
+                resolved = await resolved
+        except Exception:  # noqa: BLE001
+            return False
+        r_params = getattr(resolved, "params", None)
+        if not isinstance(r_params, Mapping):
+            return False
+        return any(
+            r_params.get(key) is not None
+            for key in ("max_tokens", "max_output_tokens", "maxOutputTokens")
+        )
 
     async def evaluate(
         self,
@@ -467,7 +979,9 @@ class PersonaJudge:
         effective_min_score = (
             max(0, min(100, int(min_score))) if min_score is not None else self.min_score
         )
-        effective_timeout = await self._resolve_effective_timeout(timeout_seconds)
+        effective_timeout, timeout_is_explicit = await self._resolve_effective_timeout_info(
+            timeout_seconds
+        )
 
         if not draft or not draft.strip():
             logger.warning(
@@ -515,20 +1029,6 @@ class PersonaJudge:
                 source="remote_location_rule",
             )
 
-        if self.llm_client is None:
-            logger.warning(
-                "PersonaJudge fail-closed drop (llm_client unavailable): character_id=%s intent=%s",
-                character_id,
-                intent,
-            )
-            return PersonaJudgeVerdict(
-                allow=False,
-                decision="drop",
-                score=0,
-                reason="fail_closed: LLMClient 不可用",
-                source="fail_closed_error",
-            )
-
         persona_snippet = (persona_excerpt or "")[:DEFAULT_PERSONA_EXCERPT_MAX_CHARS]
         bio_snippet = (short_bio or "")[:160]
         ctx_snippet = (context_summary or "")[:650]
@@ -573,13 +1073,99 @@ class PersonaJudge:
             "recent_proactive_count": recent_count,
         }
 
+        # Preferred path: dedicated decision_default route (single 5-question forward pass).
+        try:
+            has_decision_route = await self._has_active_decision_route()
+        except AppError as exc:
+            trace_id = (
+                str(exc.detail["trace_id"])
+                if isinstance(exc.detail, dict) and exc.detail.get("trace_id")
+                else None
+            )
+            self._consecutive_failures += 1
+            log_fn = (
+                logger.error
+                if self._consecutive_failures >= CONSECUTIVE_FAILURE_ALERT_THRESHOLD
+                else logger.warning
+            )
+            log_fn(
+                "PersonaJudge decision fail-closed drop during route resolution "
+                "(code=%s, consecutive_failures=%d, trace_id=%s): character_id=%s intent=%s err=%s",
+                exc.code,
+                self._consecutive_failures,
+                trace_id,
+                character_id,
+                intent,
+                exc.message,
+            )
+            return PersonaJudgeVerdict(
+                allow=False,
+                decision="drop",
+                score=0,
+                reason=f"fail_closed: decision_default 路由解析异常 ({exc.code}: {exc.message})",
+                source="decision_fail_closed",
+                trace_id=trace_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._consecutive_failures += 1
+            log_fn = (
+                logger.error
+                if self._consecutive_failures >= CONSECUTIVE_FAILURE_ALERT_THRESHOLD
+                else logger.warning
+            )
+            log_fn(
+                "PersonaJudge decision fail-closed drop during route resolution "
+                "(exception=%s, consecutive_failures=%d): character_id=%s intent=%s err=%s",
+                type(exc).__name__,
+                self._consecutive_failures,
+                character_id,
+                intent,
+                exc,
+            )
+            return PersonaJudgeVerdict(
+                allow=False,
+                decision="drop",
+                score=0,
+                reason=f"fail_closed: decision_default 路由解析异常 ({type(exc).__name__}: {exc})",
+                source="decision_fail_closed",
+            )
+
+        if has_decision_route:
+            decision_verdict = await self._evaluate_via_decision(
+                character_id=character_id,
+                intent=intent,
+                user_payload=user_payload,
+                base_manifest=manifest,
+                effective_min_score=effective_min_score,
+                effective_timeout=effective_timeout,
+                timeout_is_explicit=timeout_is_explicit,
+            )
+            if decision_verdict is not None:
+                return decision_verdict
+
+        # Seamless fallback: text LLM persona_judge route when decision_default is unconfigured.
+        if self.llm_client is None:
+            logger.warning(
+                "PersonaJudge fail-closed drop (llm_client unavailable): character_id=%s intent=%s",
+                character_id,
+                intent,
+            )
+            return PersonaJudgeVerdict(
+                allow=False,
+                decision="drop",
+                score=0,
+                reason="fail_closed: LLMClient 不可用",
+                source="fail_closed_error",
+            )
+
         judge_params: dict[str, Any] = {
             "temperature": 0.0,
             "timeout_s": effective_timeout,
             "disable_thinking": True,
         }
         if self.max_tokens is not None:
-            judge_params["max_tokens"] = self.max_tokens
+            if self._max_tokens_explicit or not await self._route_defines_explicit_max_tokens():
+                judge_params["max_tokens"] = self.max_tokens
 
         try:
             llm_result = await asyncio.wait_for(

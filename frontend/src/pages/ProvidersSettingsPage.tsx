@@ -54,6 +54,8 @@ import {
   Monitor,
   RefreshCw,
   Smartphone,
+  Check,
+  PlugZap,
 } from 'lucide-react';
 import { api, buildApiUrl } from '../lib/api';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
@@ -64,6 +66,9 @@ import type {
   ImportantDateItem,
   ModelPurpose,
   ModelRoute,
+  ModelRouteTestPayload,
+  ModelRouteTestPurpose,
+  ModelRouteTestResult,
   MultiCharReplyMode,
   Provider,
   ProviderKeyGroup,
@@ -82,16 +87,24 @@ import { ImageLightbox } from '../components/ImageLightbox';
 import { ModelCombobox, type ModelComboboxGroup } from '../components/ModelCombobox';
 import { ProviderModelList } from '../components/settings/ProviderModelList';
 import {
+  DECISION_CAPABILITY_SCOPE_LABEL,
+  DECISION_PURPOSES,
   PROTOCOL_CATEGORY_GROUPS,
+  extractModelTestWarning,
+  formatModelTestFailureDiagnostic,
   formatProtocolBadge,
+  formatRouteTestSuccessBadge,
   getDecisionProtocolEndpointHint,
   getProtocolOption,
   getProviderDecisionModels,
+  hasAnyDecisionModelSource,
   inferDecisionProtocolForModel,
   isDecisionProtocol,
   isProviderModelCompatibleWithPurpose,
   parseModelIds,
   partitionProvidersForPurpose,
+  redactDiagnosticText,
+  resolveDecisionReadiness,
   resolveSingleOwnerWriteTarget,
   type ModelCapability,
 } from '../lib/providerProtocolHelpers';
@@ -252,6 +265,13 @@ function normalizeModelRouteEntry(item: ModelRoute): ModelRoute {
     fallback_model_id: item.fallback_model_id ?? null,
     fallback_provider_name: item.fallback_provider_name ?? null,
     fallback_provider_key_label: item.fallback_provider_key_label ?? null,
+    ...(item.effective_decision_protocol !== undefined
+      ? { effective_decision_protocol: item.effective_decision_protocol }
+      : {}),
+    ...(item.resolved_from_purpose !== undefined
+      ? { resolved_from_purpose: item.resolved_from_purpose }
+      : {}),
+    ...(item.inherited !== undefined ? { inherited: item.inherited } : {}),
     params: item.params ?? {},
     updated_at: item.updated_at,
   };
@@ -525,6 +545,23 @@ function parseSettingsTab(raw: string | null): SettingsTab | null {
   return null;
 }
 
+const AIR_JUDGE_OVERRIDE_SUBTASKS: Array<{
+  purpose: 'air_judge_a' | 'air_judge_b';
+  label: string;
+  desc: string;
+}> = [
+  {
+    purpose: 'air_judge_a',
+    label: '读空气裁判 A · 初始选人',
+    desc: '留空自动继承默认决策模型；仅需为群聊初始发言选人单独指定模型时填写',
+  },
+  {
+    purpose: 'air_judge_b',
+    label: '读空气裁判 B · 接力协调',
+    desc: '留空自动继承默认决策模型；仅需为回复后接力与插话协调单独指定模型时填写',
+  },
+];
+
 const UTILITY_SUBTASKS: Array<{
   purpose: ModelPurpose;
   label: string;
@@ -532,24 +569,10 @@ const UTILITY_SUBTASKS: Array<{
   isTextUtility: boolean;
   taskKind: 'text' | 'decision' | 'retrieval';
 }> = [
-  {
-    purpose: 'air_judge_a',
-    label: '读空气裁判 A',
-    desc: '初始发言选人裁判 · 支持专用决策协议，也支持在通用协议供应商中直接混挂 gemini-decision-*（自动走 /v1beta/decisions）与 jev-* / Decider-Flash（自动走 /systemone）；普通对话模型不参与读空气，留空时自动退回 0ms 本地规则',
-    isTextUtility: false,
-    taskKind: 'decision',
-  },
-  {
-    purpose: 'air_judge_b',
-    label: '读空气裁判 B',
-    desc: '回复后接力与插话协调裁判 · 支持专用决策协议，也支持在通用协议供应商中直接混挂 gemini-decision-*（自动走 /v1beta/decisions）与 jev-* / Decider-Flash（自动走 /systemone）；普通对话模型不参与读空气，留空时自动退回 0ms 本地规则',
-    isTextUtility: false,
-    taskKind: 'decision',
-  },
   { purpose: 'schedule_planner', label: '日程规划师', desc: 'M2 每日 24 小时作息生成', isTextUtility: true, taskKind: 'text' },
   { purpose: 'schedule_revisor', label: '日程动态改写', desc: 'M2 根据聊天约定实时修改日程；同时负责衣柜/赠衣识图，建议配置支持视觉图片输入的模型（不支持时自动回退主力对话模型）', isTextUtility: true, taskKind: 'text' },
-  { purpose: 'memory_summarizer', label: '长期记忆提炼', desc: 'M3 对话摘要与五层记忆归档', isTextUtility: true, taskKind: 'text' },
-  { purpose: 'persona_judge', label: '人设一致性审核', desc: '辅助检查人设偏移与记忆纠偏', isTextUtility: true, taskKind: 'text' },
+  { purpose: 'memory_summarizer', label: '长期记忆提炼', desc: '长期记忆批量沉淀与一句话纠偏（不含睡前日记）', isTextUtility: true, taskKind: 'text' },
+  { purpose: 'persona_judge', label: '人设一致性审核', desc: '主动消息人设审核（已配置默认决策模型时优先自动走决策模型，未配置时回退此文本模型）', isTextUtility: true, taskKind: 'text' },
   { purpose: 'backstage', label: '幕后小剧场', desc: 'M2 角色离线日常互动与日记', isTextUtility: true, taskKind: 'text' },
   {
     purpose: 'chat_image_prompt',
@@ -599,25 +622,45 @@ const UTILITY_APPLY_PURPOSES: readonly ModelPurpose[] = [
   ...TEXT_UTILITY_PURPOSES,
 ];
 
-const DECISION_PURPOSES = new Set<ModelPurpose>(['air_judge_a', 'air_judge_b']);
+const PURPOSES_WITH_FALLBACK_EDITOR = new Set<ModelPurpose>([
+  'chat_main',
+  'utility_default',
+  'decision_default',
+]);
 
-const PURPOSES_WITH_FALLBACK_EDITOR = new Set<ModelPurpose>(['chat_main', 'utility_default']);
+const TESTABLE_ROUTE_PURPOSES = new Set<ModelRouteTestPurpose>([
+  'decision_default',
+  'air_judge_a',
+  'air_judge_b',
+  'embedding',
+  'rerank',
+]);
+
+type RouteTestState =
+  | { status: 'testing' }
+  | { status: 'done'; result: ModelRouteTestResult };
 
 const ALL_PURPOSES: ModelPurpose[] = [
   'chat_main',
   'utility_default',
+  'decision_default',
+  ...AIR_JUDGE_OVERRIDE_SUBTASKS.map((t) => t.purpose),
   ...UTILITY_SUBTASKS.map((t) => t.purpose),
 ];
 
 function getPurposeDisplayLabel(purpose: ModelPurpose): string {
   if (purpose === 'chat_main') return '主对话模型';
   if (purpose === 'utility_default') return '默认便宜小模型';
+  if (purpose === 'decision_default') return '默认决策模型';
+  const airJudge = AIR_JUDGE_OVERRIDE_SUBTASKS.find((t) => t.purpose === purpose);
+  if (airJudge) return airJudge.label;
   return UTILITY_SUBTASKS.find((t) => t.purpose === purpose)?.label ?? purpose;
 }
 
 function getFallbackDisplayLabel(purpose: ModelPurpose): string {
   if (purpose === 'chat_main') return '主对话回退模型';
   if (purpose === 'utility_default') return '小功能回退模型';
+  if (purpose === 'decision_default') return '默认决策回退模型';
   return `${getPurposeDisplayLabel(purpose)} 回退模型`;
 }
 
@@ -759,7 +802,7 @@ function buildRouteInvalidNoticeText(
   } else if (issues.primaryIncompatibleProvider) {
     if (isDecision) {
       reasons.push(
-        `原绑定「${issues.primaryIncompatibleProvider.name}」的协议（${formatProtocolBadge(issues.primaryIncompatibleProvider.protocol)}）不支持决策模型，已不再用于读空气`,
+        `原绑定「${issues.primaryIncompatibleProvider.name}」的协议（${formatProtocolBadge(issues.primaryIncompatibleProvider.protocol)}）不支持专职决策模型`,
       );
     } else {
       reasons.push(
@@ -770,11 +813,11 @@ function buildRouteInvalidNoticeText(
     const { provider, modelId } = issues.primaryIncompatibleDecisionModel;
     if (provider.protocol === 'gemini_native') {
       reasons.push(
-        `原绑定「${provider.name}」下的模型「${modelId}」不是 Gemini Native 支持的决策模型，已不再用于读空气`,
+        `原绑定「${provider.name}」下的模型「${modelId}」不是 Gemini Native 支持的决策模型`,
       );
     } else {
       reasons.push(
-        `原绑定「${provider.name}」下的模型「${modelId}」不是决策模型，已不再用于读空气`,
+        `原绑定「${provider.name}」下的模型「${modelId}」不是专职决策模型`,
       );
     }
   }
@@ -802,7 +845,11 @@ function buildRouteInvalidNoticeText(
       issues.primaryIncompatibleDecisionModel?.provider.protocol === 'gemini_native'
         ? '请切换为决策模型（如 gemini-decision-2）或专职决策供应商，或点击「一键清空」后保存。'
         : '请切换为决策模型（如 gemini-decision-2 / jev-latest）或专职决策供应商，或点击「一键清空」后保存。';
-    return `当前${reasons.join('，且')}（现自动退回 0ms 本地规则）；${suggestion}`;
+    const runtimeNote =
+      purpose === 'decision_default'
+        ? '现自动退回 0ms 本地规则 / 文本兜底'
+        : '留空将自动继承默认决策模型，无默认模型时退回 0ms 本地规则';
+    return `当前${reasons.join('，且')}（${runtimeNote}）；${suggestion}`;
   }
   return `当前${reasons.join('，且')}，保存该路由时会被拒绝；请改选兼容供应商或点击「一键清空」后保存。`;
 }
@@ -1055,9 +1102,13 @@ export function ProvidersSettingsPage() {
   const [chatMainTimeoutBadInput, setChatMainTimeoutBadInput] = useState(false);
   const [chatMainTimeoutTouched, setChatMainTimeoutTouched] = useState(false);
   const chatMainFirstTokenTimeoutInputRef = useRef<HTMLInputElement | null>(null);
-  const [loadingProviders, setLoadingProviders] = useState(() => initialTab === 'providers');
+  const [loadingProviders, setLoadingProviders] = useState(
+    () => initialTab === 'providers' || initialTab === 'profile',
+  );
   const providersLoadedRef = useRef(false);
   const providersFetchingRef = useRef(false);
+  const providerFormRef = useRef<HTMLFormElement | null>(null);
+  const decisionDefaultCardRef = useRef<HTMLDivElement | null>(null);
   const [providerFormOpen, setProviderFormOpen] = useState(false);
   const [providerForm, setProviderForm] = useState<ProviderFormState>(EMPTY_PROVIDER_FORM);
   const [savingProvider, setSavingProvider] = useState(false);
@@ -1068,6 +1119,11 @@ export function ProvidersSettingsPage() {
   const [savingRoutes, setSavingRoutes] = useState(false);
   const [applyingUtility, setApplyingUtility] = useState(false);
   const [subtasksExpanded, setSubtasksExpanded] = useState(true);
+  const [airJudgeOverridesExpanded, setAirJudgeOverridesExpanded] = useState(false);
+  const [routeTests, setRouteTests] = useState<
+    Partial<Record<ModelRouteTestPurpose, RouteTestState>>
+  >({});
+  const routeTestSeqRef = useRef<Partial<Record<ModelRouteTestPurpose, number>>>({});
   const [deleteConfirm, setDeleteConfirm] = useState<ProviderDeleteConfirmState | null>(null);
   const routesMapRef = useRef(routesMap);
   routesMapRef.current = routesMap;
@@ -1077,24 +1133,56 @@ export function ProvidersSettingsPage() {
   const persistingRoutesRef = useRef(false);
   const isPersistingRoutes = savingRoutes || applyingUtility;
 
-  const bumpRouteMutationSeq = useCallback((purpose: ModelPurpose) => {
-    routeMutationSeqRef.current += 1;
-    routePurposeSeqRef.current[purpose] = routeMutationSeqRef.current;
+  const clearRouteTestResult = useCallback((purpose: ModelPurpose) => {
+    if (!TESTABLE_ROUTE_PURPOSES.has(purpose as ModelRouteTestPurpose)) return;
+    const tp = purpose as ModelRouteTestPurpose;
+    routeTestSeqRef.current[tp] = (routeTestSeqRef.current[tp] ?? 0) + 1;
+    setRouteTests((prev) => {
+      if (!(tp in prev)) return prev;
+      const next = { ...prev };
+      delete next[tp];
+      return next;
+    });
   }, []);
+
+  const bumpRouteMutationSeq = useCallback(
+    (purpose: ModelPurpose) => {
+      routeMutationSeqRef.current += 1;
+      routePurposeSeqRef.current[purpose] = routeMutationSeqRef.current;
+      clearRouteTestResult(purpose);
+      // Editing decision_default can also change inherited air_judge_a / b tests.
+      if (purpose === 'decision_default') {
+        clearRouteTestResult('air_judge_a');
+        clearRouteTestResult('air_judge_b');
+      }
+    },
+    [clearRouteTestResult],
+  );
 
   const bumpChatMainTimeoutMutationSeq = useCallback(() => {
     routeMutationSeqRef.current += 1;
     chatMainTimeoutMutationSeqRef.current = routeMutationSeqRef.current;
   }, []);
 
-  const applyRoutesListToState = useCallback((list: ModelRoute[]) => {
-    const next = routesListToMap(list);
-    setRoutesMap(next);
-    setSavedRoutesMap(next);
-    setChatMainFirstTokenTimeoutInput(readFirstTokenTimeoutInput(next.chat_main?.params));
-    setChatMainTimeoutBadInput(false);
-    setChatMainTimeoutTouched(false);
+  const clearAllRouteTestResults = useCallback(() => {
+    for (const tp of TESTABLE_ROUTE_PURPOSES) {
+      routeTestSeqRef.current[tp] = (routeTestSeqRef.current[tp] ?? 0) + 1;
+    }
+    setRouteTests({});
   }, []);
+
+  const applyRoutesListToState = useCallback(
+    (list: ModelRoute[]) => {
+      const next = routesListToMap(list);
+      setRoutesMap(next);
+      setSavedRoutesMap(next);
+      setChatMainFirstTokenTimeoutInput(readFirstTokenTimeoutInput(next.chat_main?.params));
+      setChatMainTimeoutBadInput(false);
+      setChatMainTimeoutTouched(false);
+      clearAllRouteTestResults();
+    },
+    [clearAllRouteTestResults],
+  );
 
   const captureRouteSubmissionSnapshot = useCallback(
     (purposes: readonly ModelPurpose[]): RouteSubmissionSnapshot => {
@@ -1213,7 +1301,7 @@ export function ProvidersSettingsPage() {
   }, [applyRoutesListToState, pushApiError]);
 
   useEffect(() => {
-    if (isLegacyCharactersRedirect || activeTab !== 'providers') return;
+    if (isLegacyCharactersRedirect || (activeTab !== 'providers' && activeTab !== 'profile')) return;
     if (providersLoadedRef.current) return;
     void loadProvidersAndRoutes();
   }, [activeTab, isLegacyCharactersRedirect, loadProvidersAndRoutes]);
@@ -1221,6 +1309,18 @@ export function ProvidersSettingsPage() {
   const providerById = useMemo(
     () => new Map(providers.map((p) => [p.id, p])),
     [providers],
+  );
+
+  const hasDecisionSource = useMemo(() => hasAnyDecisionModelSource(providers), [providers]);
+
+  const savedDecisionReadiness = useMemo(
+    () => resolveDecisionReadiness(savedRoutesMap, providers),
+    [savedRoutesMap, providers],
+  );
+
+  const draftDecisionReadiness = useMemo(
+    () => resolveDecisionReadiness(routesMap, providers),
+    [routesMap, providers],
   );
 
   const providersSummary = useMemo(() => {
@@ -1270,6 +1370,113 @@ export function ProvidersSettingsPage() {
     }
     setProviderForm({ ...EMPTY_PROVIDER_FORM });
     setProviderFormOpen(true);
+  };
+
+  const openNewDecisionProviderForm = () => {
+    if (providersSectionCollapsed) {
+      setProvidersSectionCollapsedPersisted(false);
+    }
+    setProviderForm({
+      ...EMPTY_PROVIDER_FORM,
+      protocol: 'decision_gemini',
+    });
+    setProviderFormOpen(true);
+    requestAnimationFrame(() => {
+      providerFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  };
+
+  const handleJumpToDecisionRouteConfig = () => {
+    if (activeTab !== 'providers') {
+      handleTabChange('providers');
+    }
+    window.setTimeout(() => {
+      decisionDefaultCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 80);
+  };
+
+  const handleSetAsDefaultDecision = (
+    provider: Provider,
+    keyId: string | null,
+    modelId: string,
+  ) => {
+    const enabledGroups = getEnabledKeyGroups(provider);
+    const isMultiKey = enabledGroups.length >= 2;
+    const matchedGroup = keyId
+      ? (provider.key_groups ?? []).find((g) => g.id === keyId)
+      : undefined;
+    const resolvedKeyId = isMultiKey ? (matchedGroup?.id ?? keyId ?? null) : null;
+    const resolvedKeyLabel = isMultiKey ? (matchedGroup?.name ?? null) : null;
+
+    bumpRouteMutationSeq('decision_default');
+    setRoutesMap((prev) => {
+      const curr = prev.decision_default ?? createEmptyModelRoute('decision_default');
+      return {
+        ...prev,
+        decision_default: patchRouteSlot(curr, 'primary', {
+          providerId: provider.id,
+          providerName: provider.name,
+          keyId: resolvedKeyId,
+          keyLabel: resolvedKeyLabel,
+          modelId,
+        }),
+      };
+    });
+
+    const isDisabled = !provider.enabled || Boolean(matchedGroup && !matchedGroup.enabled);
+    pushToast({
+      type: 'success',
+      message: isDisabled
+        ? `已填入「默认决策模型」草稿（${provider.name} / ${modelId}），请先启用该供应商/分组并点击「保存模型分配」生效`
+        : `已填入「默认决策模型」草稿（${provider.name} / ${modelId}），请点击「保存模型分配」生效`,
+    });
+  };
+
+  const handleTestModelRoute = async (purpose: ModelRouteTestPurpose) => {
+    const ownRoute = routesMap[purpose];
+    const ownPid = ownRoute?.provider_id?.trim() || null;
+    const ownMid = ownRoute?.model_id?.trim() || null;
+
+    // For air_judge_a / air_judge_b left blank, test the current decision_default draft
+    // so users can verify the effective inherited model before saving.
+    const shouldInheritDecisionDraft =
+      (purpose === 'air_judge_a' || purpose === 'air_judge_b') && !ownPid && !ownMid;
+    const effectiveRoute = shouldInheritDecisionDraft ? routesMap.decision_default : ownRoute;
+    const pid = effectiveRoute?.provider_id?.trim() || null;
+    const mid = effectiveRoute?.model_id?.trim() || null;
+    const keyId = effectiveRoute?.provider_key_id?.trim() || null;
+
+    const seq = (routeTestSeqRef.current[purpose] ?? 0) + 1;
+    routeTestSeqRef.current[purpose] = seq;
+    setRouteTests((prev) => ({ ...prev, [purpose]: { status: 'testing' } }));
+
+    let result: ModelRouteTestResult;
+    try {
+      const payload: ModelRouteTestPayload =
+        pid || mid
+          ? {
+              provider_id: pid,
+              provider_key_id: pid ? keyId : null,
+              model_id: mid,
+            }
+          : {};
+      result = await api.testModelRoute(purpose, payload);
+    } catch (err) {
+      const status = (err as { status?: unknown } | null)?.status;
+      result = {
+        ok: false,
+        purpose,
+        provider_id: pid,
+        model_id: mid,
+        endpoint_url: null,
+        latency_ms: null,
+        status_code: typeof status === 'number' && status > 0 ? status : null,
+        error: err instanceof Error && err.message ? err.message : '测试连通失败，请检查网络或配置',
+      };
+    }
+
+    if (routeTestSeqRef.current[purpose] !== seq) return;
+    setRouteTests((prev) => ({ ...prev, [purpose]: { status: 'done', result } }));
   };
 
   const openEditProviderForm = (p: Provider) => {
@@ -1364,6 +1571,7 @@ export function ProvidersSettingsPage() {
         };
         setRoutesMap(syncProviderName);
         setSavedRoutesMap(syncProviderName);
+        clearAllRouteTestResults();
         pushToast({ type: 'success', message: `供应商「${updated.name}」已更新` });
       } else {
         const payload: ProviderUpsertPayload = {
@@ -1437,6 +1645,7 @@ export function ProvidersSettingsPage() {
       }
       setRoutesMap(cleanupDeletedProvider);
       setSavedRoutesMap(cleanupDeletedProvider);
+      clearAllRouteTestResults();
       pushToast({ type: 'success', message: `已删除供应商「${p.name}」` });
     } catch (err) {
       pushApiError(err, '删除供应商失败');
@@ -1561,6 +1770,7 @@ export function ProvidersSettingsPage() {
         };
         setRoutesMap(syncRenamedKeyGroup);
         setSavedRoutesMap(syncRenamedKeyGroup);
+        clearAllRouteTestResults();
         pushToast({ type: 'success', message: `Key 分组「${res.key_group.name}」已更新` });
       } else {
         const payload: ProviderKeyGroupCreatePayload = {
@@ -1621,6 +1831,7 @@ export function ProvidersSettingsPage() {
       }
       setRoutesMap(cleanupDeletedKeyGroup);
       setSavedRoutesMap(cleanupDeletedKeyGroup);
+      clearAllRouteTestResults();
       pushToast({ type: 'success', message: `已删除 Key 分组「${g.name}」` });
     } catch (err) {
       pushApiError(err, `删除 Key 分组「${g.name}」失败`);
@@ -2012,14 +2223,14 @@ export function ProvidersSettingsPage() {
       if (issues.fallbackIncompatibleProvider) {
         return {
           error: isDecision
-            ? `「${label}」的回退模型不支持协议「${formatProtocolBadge(issues.fallbackIncompatibleProvider.protocol)}」，请点击「一键清空」或切换决策供应商后再保存`
+            ? `「${label}」的回退模型不支持协议「${formatProtocolBadge(issues.fallbackIncompatibleProvider.protocol)}」，请点击「${PURPOSES_WITH_FALLBACK_EDITOR.has(p) ? '清空' : '一键清空'}」或切换决策供应商后再保存`
             : `「${fbLabel}」所选供应商「${issues.fallbackIncompatibleProvider.name}」的协议不适用于此用途，请改选或清空后再保存`,
         };
       }
       if (issues.fallbackIncompatibleDecisionModel) {
         const { provider, modelId } = issues.fallbackIncompatibleDecisionModel;
         return {
-          error: `「${label}」的回退模型「${modelId}」（供应商「${provider.name}」）不是决策模型，请点击「一键清空」或改选决策模型后再保存`,
+          error: `「${label}」的回退模型「${modelId}」（供应商「${provider.name}」）不是决策模型，请点击「${PURPOSES_WITH_FALLBACK_EDITOR.has(p) ? '清空' : '一键清空'}」或改选决策模型后再保存`,
         };
       }
       if (issues.fallbackIncomplete) {
@@ -2150,7 +2361,7 @@ export function ProvidersSettingsPage() {
       mergeRoutesFromServerResponse(applied, utilDirty ? textUtilitiesSnapshot : applyAllSnapshot);
       pushToast({
         type: 'success',
-        message: `已将默认便宜小模型一键套用到全部 ${TEXT_UTILITY_COUNT} 项文本小功能（不含读空气决策裁判、向量化与重排）`,
+        message: `已将默认便宜小模型一键套用到全部 ${TEXT_UTILITY_COUNT} 项文本小功能（不含专职决策模型、向量化与重排）`,
       });
     } catch (err) {
       pushApiError(err, '一键套用默认便宜小模型失败');
@@ -2939,6 +3150,151 @@ export function ProvidersSettingsPage() {
     }
   };
 
+  const renderRouteTestAction = (purpose: 'decision_default' | 'air_judge_a' | 'air_judge_b') => {
+    const ownRoute = routesMap[purpose];
+    const ownConfigured = Boolean(ownRoute?.provider_id?.trim() && ownRoute?.model_id?.trim());
+    const inheritedConfigured =
+      purpose !== 'decision_default' &&
+      !ownRoute?.provider_id?.trim() &&
+      !ownRoute?.model_id?.trim() &&
+      Boolean(
+        routesMap.decision_default?.provider_id?.trim() &&
+          routesMap.decision_default?.model_id?.trim(),
+      );
+    const canTest = ownConfigured || inheritedConfigured;
+    const testState = routeTests[purpose];
+    const isTesting = testState?.status === 'testing';
+    const buttonTitle = !canTest
+      ? purpose === 'decision_default'
+        ? '请先选择供应商并填写决策模型 ID'
+        : '请先配置默认决策模型，或在此处填写覆盖模型'
+      : inheritedConfigured
+        ? '实测当前继承的默认决策模型草稿（无需先保存）'
+        : '直接实测当前草稿连通性（无需先保存）';
+
+    return (
+      <button
+        type="button"
+        data-testid={`route-test-btn-${purpose}`}
+        disabled={isTesting || loadingProviders || !canTest}
+        aria-busy={isTesting || undefined}
+        title={buttonTitle}
+        onClick={() => void handleTestModelRoute(purpose)}
+        className="shrink-0 inline-flex items-center gap-1.5 min-h-[32px] pointer-coarse:min-h-11 px-3 py-1.5 rounded-xl bg-[#ECF7F4] hover:bg-[#DDF0EB] border border-[#BDE0D6] text-xs font-medium text-[#1E5A50] disabled:opacity-45 disabled:cursor-not-allowed motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2F6F62] cursor-pointer"
+      >
+        {isTesting ? (
+          <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
+        ) : (
+          <PlugZap className="w-3.5 h-3.5" aria-hidden="true" />
+        )}
+        <span>{isTesting ? '测试中…' : '测试连通'}</span>
+      </button>
+    );
+  };
+
+  const renderRouteTestFeedback = (
+    purpose: 'decision_default' | 'air_judge_a' | 'air_judge_b',
+  ) => {
+    const testState = routeTests[purpose];
+    if (!testState) return null;
+
+    if (testState.status === 'testing') {
+      return (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid={`route-test-result-${purpose}`}
+          className="inline-flex items-center gap-1.5 text-[11px] text-[#5C5048]"
+        >
+          <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin text-[#2F6F62]" aria-hidden="true" />
+          <span>正在向决策端点发送轻量探针…</span>
+        </div>
+      );
+    }
+
+    const { result } = testState;
+    if (result.ok) {
+      const endpointText =
+        typeof result.endpoint_url === 'string' && result.endpoint_url.trim()
+          ? redactDiagnosticText(result.endpoint_url.trim())
+          : null;
+      const warningText = extractModelTestWarning(result);
+      return (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid={`route-test-result-${purpose}`}
+          className="rounded-xl bg-[#ECF4EE] border border-[#C9E0CF] px-3 py-2 text-[11px] text-[#2F543E] space-y-1.5 min-w-0"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold tabular-nums break-words">
+              {formatRouteTestSuccessBadge(result)}
+            </span>
+            {result.protocol && (
+              <span className="px-1.5 py-px rounded bg-white/80 border border-[#C9E0CF] font-mono text-[10px] text-[#1E5A50] shrink-0">
+                {result.protocol}
+              </span>
+            )}
+          </div>
+          {warningText && (
+            <div
+              data-testid={`route-test-warning-${purpose}`}
+              className="flex items-start gap-1.5 rounded-lg bg-[#FEF6E7] border border-[#ECC88B] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#7C4612] break-words"
+            >
+              <AlertCircle
+                className="w-3.5 h-3.5 text-[#B86A14] shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <span>{warningText}</span>
+            </div>
+          )}
+          {endpointText && (
+            <p className="font-mono text-[10px] text-[#456B54] break-all leading-snug">
+              端点：{endpointText}
+            </p>
+          )}
+        </div>
+      );
+    }
+
+    const diag = formatModelTestFailureDiagnostic(result);
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        data-testid={`route-test-result-${purpose}`}
+        className="rounded-xl bg-[#FDF0EF] border border-[#F3C4C1] px-3 py-2.5 text-[11px] text-[#9E2F2A] space-y-1 min-w-0"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="font-semibold">连通测试失败</span>
+            {diag.statusLabel && (
+              <span className="px-1.5 py-px rounded bg-white/80 border border-[#F3C4C1] font-mono text-[10px] font-semibold tabular-nums">
+                {diag.statusLabel}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleTestModelRoute(purpose)}
+            className="px-2 py-0.5 rounded-lg bg-white/85 hover:bg-white border border-[#EAB7B3] text-[10px] font-medium text-[#9E2F2A] shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+          >
+            重试
+          </button>
+        </div>
+        <p className="leading-relaxed break-words whitespace-pre-wrap text-[#7E231F]">
+          {diag.errorText}
+        </p>
+        {diag.endpointUrl && (
+          <p className="font-mono text-[10px] text-[#8C4A46] break-all leading-snug">
+            端点：{diag.endpointUrl}
+          </p>
+        )}
+      </div>
+    );
+  };
+
   // Helper to render provider + model selector row for any ModelPurpose (4A multi-key + 1B fallback)
   const renderRouteSelectors = (
     purpose: ModelPurpose,
@@ -3082,6 +3438,19 @@ export function ProvidersSettingsPage() {
       </span>
     ) : null;
 
+    const modelCountHint = isGeneralDecisionProvider
+      ? selectableModels.length > 0
+        ? `${selectableModels.length} 个可用`
+        : savedModels.length > 0
+          ? '可手输'
+          : null
+      : savedModels.length > 0
+        ? `已存 ${savedModels.length}`
+        : null;
+    const hasModelMetaBadges = Boolean(
+      crossProtocolDecisionEndpoint || hasSlotIncompatibleDecisionModel || effectiveGroupBadge,
+    );
+
     return (
       <>
       <div className={`grid grid-cols-1 ${stacked ? 'gap-3' : 'sm:grid-cols-2 gap-2.5'}`}>
@@ -3108,9 +3477,11 @@ export function ProvidersSettingsPage() {
             <option value="">
               {target === 'fallback'
                 ? '（不启用回退）'
-                : isDecisionPurpose
-                  ? '（未分配 · 退回 0ms 本地规则）'
-                  : '（未分配）'}
+                : purpose === 'decision_default'
+                  ? '（未分配 · 退回 0ms 本地规则 / 文本兜底）'
+                  : isDecisionPurpose
+                    ? '（留空 · 自动继承默认决策模型）'
+                    : '（未分配）'}
             </option>
             {slotMissingProviderId && (
               <option value={slotMissingProviderId}>
@@ -3150,36 +3521,15 @@ export function ProvidersSettingsPage() {
         </div>
 
         <div className="min-w-0">
-          <div className="flex items-center justify-between gap-1.5 mb-1 min-w-0">
-            <span className="text-[11px] text-[#6E6259] truncate">
-              模型 ID{' '}
-              {isGeneralDecisionProvider
-                ? selectableModels.length > 0
-                  ? `(可选决策模型 ${selectableModels.length} 个)`
-                  : savedModels.length > 0
-                    ? '(暂无已存决策模型，可手输)'
-                    : ''
-                : savedModels.length > 0
-                  ? `(已存 ${savedModels.length} 个)`
-                  : ''}
+          <div className="flex items-center justify-between gap-2 mb-1 min-w-0">
+            <span className="text-[11px] text-[#6E6259] whitespace-nowrap">
+              模型 ID
             </span>
-            <div className="flex items-center gap-1 shrink-0 min-w-0">
-              {crossProtocolDecisionEndpoint && (
-                <span
-                  data-testid={`${testIdPrefix}-decision-endpoint-badge-${purpose}`}
-                  title={`通用协议下自动识别为决策模型，将自动走 ${crossProtocolDecisionEndpoint}`}
-                  className="px-1.5 py-0.5 rounded-md bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-mono font-medium shrink-0"
-                >
-                  决策 · {crossProtocolDecisionEndpoint}
-                </span>
-              )}
-              {hasSlotIncompatibleDecisionModel && (
-                <span className="px-1.5 py-0.5 rounded-md bg-[#FEF3E6] border border-[#F3D1A7] text-[#8F4B0C] text-[10px] font-medium shrink-0">
-                  非决策模型
-                </span>
-              )}
-              {effectiveGroupBadge}
-            </div>
+            {modelCountHint && (
+              <span className="text-[10px] text-[#8C7F74] tabular-nums whitespace-nowrap shrink-0">
+                {modelCountHint}
+              </span>
+            )}
           </div>
           <ModelCombobox
             value={slot.modelId ?? ''}
@@ -3212,6 +3562,28 @@ export function ProvidersSettingsPage() {
             }
             ariaLabel={`${slotLabelPrefix} 模型 ID`}
           />
+          {hasModelMetaBadges && (
+            <div
+              data-testid={`${testIdPrefix}-model-meta-${purpose}`}
+              className="mt-1.5 flex flex-wrap items-center gap-1.5 min-w-0"
+            >
+              {crossProtocolDecisionEndpoint && (
+                <span
+                  data-testid={`${testIdPrefix}-decision-endpoint-badge-${purpose}`}
+                  title={`通用协议下自动识别为${DECISION_CAPABILITY_SCOPE_LABEL}，将自动走 ${crossProtocolDecisionEndpoint}`}
+                  className="px-1.5 py-0.5 rounded-md bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-mono font-medium shrink-0"
+                >
+                  决策 · {crossProtocolDecisionEndpoint}
+                </span>
+              )}
+              {hasSlotIncompatibleDecisionModel && (
+                <span className="px-1.5 py-0.5 rounded-md bg-[#FEF3E6] border border-[#F3D1A7] text-[#8F4B0C] text-[10px] font-medium shrink-0">
+                  非决策模型
+                </span>
+              )}
+              {effectiveGroupBadge}
+            </div>
+          )}
           {showInlineKeyGroupPicker && (
             <div className="mt-1.5 flex items-center gap-1.5 min-w-0">
               <label
@@ -3282,16 +3654,42 @@ export function ProvidersSettingsPage() {
             {selectedProv.protocol === 'gemini_native'
               ? '如 gemini-decision-2，将自动走 /v1beta/decisions'
               : '如 gemini-decision-2 自动走 /v1beta/decisions，jev-latest / Decider-Flash 自动走 /systemone'}
-            ）；普通对话模型不可用于读空气。
+            ）；普通对话模型不可用于专职决策。
           </p>
         )}
       {target === 'primary' &&
-        isDecisionPurpose &&
+        purpose === 'decision_default' &&
+        !loadingProviders &&
         !showInvalidNotice &&
-        providerOptions.groups.length === 0 && (
-          <p className="text-[11px] leading-relaxed text-[#6E6259]">
-            尚未添加可用于读空气决策的供应商（可在上方「新增供应商」选择「决策 · SystemOne / Jev」或「决策 · Gemini Decisions」，或在通用协议供应商中添加 gemini-decision-* / jev-* 模型）；留空时将自动使用 0ms 本地规则。
-          </p>
+        !hasDecisionSource &&
+        !(selectedProv && inferredDecisionProtocol) && (
+          <div
+            data-testid="decision-onboarding-guide"
+            className="rounded-xl bg-[#F3FAF7] border border-[#CBE5DE] px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+          >
+            <div className="flex items-start gap-2 min-w-0 text-[11px] leading-relaxed text-[#255249]">
+              <Info className="w-4 h-4 text-[#2F6F62] shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-semibold text-[#1E5A50]">
+                  尚未检测到专职决策供应商或已存决策模型
+                </p>
+                <p className="text-[#3C6A60]">
+                  可一键新增「决策 · Gemini Decisions」或「决策 · SystemOne / Jev」供应商，或在通用协议供应商下添加{' '}
+                  <span className="font-mono">gemini-decision-*</span> /{' '}
+                  <span className="font-mono">jev-*</span> 模型；未配置时将自动退回 0ms 本地规则或文本兜底。
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="decision-onboarding-add-provider-btn"
+              onClick={openNewDecisionProviderForm}
+              className="shrink-0 self-end sm:self-center inline-flex items-center gap-1.5 min-h-[34px] pointer-coarse:min-h-11 px-3 py-1.5 rounded-xl bg-[#2F6F62] hover:bg-[#24594E] text-white text-xs font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2F6F62] cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>新增决策供应商</span>
+            </button>
+          </div>
         )}
       {target === 'primary' && !isDecisionPurpose && selectedProv?.protocol === 'gemini_native' && (
         <label className="flex items-start gap-2 rounded-xl border border-[#E8E0D5] bg-[#FAF7F2] px-3 py-2 text-xs text-[#4E443D]">
@@ -3636,6 +4034,7 @@ export function ProvidersSettingsPage() {
 
               return (
               <form
+                ref={providerFormRef}
                 data-testid="provider-form"
                 onSubmit={handleSaveProvider}
                 className="rounded-2xl bg-[#FAF7F2] border border-[#E5DBC9] p-4 sm:p-5 space-y-4"
@@ -3694,7 +4093,7 @@ export function ProvidersSettingsPage() {
                             </span>
                             {group.category === 'decision' && (
                               <span className="px-1.5 py-0.5 rounded bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-medium">
-                                读空气专职裁判
+                                {DECISION_CAPABILITY_SCOPE_LABEL}
                               </span>
                             )}
                           </div>
@@ -3765,7 +4164,7 @@ export function ProvidersSettingsPage() {
                       data-testid="provider-protocol-endpoint-hint"
                       className="text-[11px] leading-relaxed text-[#6E6259]"
                     >
-                      对话模型选第一行（也支持直接混挂向量 / 重排 / gemini-decision-* / jev-* 决策模型自动分流）；专用向量与重排选第二行；专用读空气决策模型选第三行（后端自动按协议拼接对应后缀，不会重复拼接）。
+                      对话模型选第一行（也支持直接混挂向量 / 重排 / gemini-decision-* / jev-* 决策模型自动分流）；专用向量与重排选第二行；专用决策模型（读空气 / 质检 / 门控）选第三行（后端自动按协议拼接对应后缀，不会重复拼接）。
                     </p>
                   </fieldset>
 
@@ -4192,6 +4591,14 @@ export function ProvidersSettingsPage() {
                           onTestModel={(modelId, mode) =>
                             testProviderModel(p.id, compactKeyId, modelId, mode)
                           }
+                          onSetAsDefaultDecision={(modelId) =>
+                            handleSetAsDefaultDecision(p, compactKeyId, modelId)
+                          }
+                          activeDefaultDecisionModelId={
+                            routesMap.decision_default?.provider_id === p.id
+                              ? (routesMap.decision_default.model_id?.trim() || null)
+                              : null
+                          }
                           testIds={{
                             probe: `provider-probe-${p.id}`,
                             probePanel: `provider-probe-panel-${p.id}`,
@@ -4437,6 +4844,22 @@ export function ProvidersSettingsPage() {
                                     onTestModel={(modelId, mode) =>
                                       testProviderModel(p.id, g.id, modelId, mode)
                                     }
+                                    onSetAsDefaultDecision={(modelId) =>
+                                      handleSetAsDefaultDecision(p, g.id, modelId)
+                                    }
+                                    activeDefaultDecisionModelId={(() => {
+                                      const decRoute = routesMap.decision_default;
+                                      const decMid = decRoute?.model_id?.trim() || null;
+                                      if (decRoute?.provider_id !== p.id || !decMid) return null;
+                                      if (decRoute.provider_key_id === g.id) return decMid;
+                                      if (
+                                        !decRoute.provider_key_id &&
+                                        resolveEffectiveKeyId(p, null, decMid) === g.id
+                                      ) {
+                                        return decMid;
+                                      }
+                                      return null;
+                                    })()}
                                     testIds={{
                                       probe: `provider-key-probe-${g.id}`,
                                       probePanel: `provider-key-probe-panel-${g.id}`,
@@ -4479,7 +4902,7 @@ export function ProvidersSettingsPage() {
                   )}
                 </div>
                 <p className="text-xs text-[#6E6259] mt-0.5">
-                  主对话统一走全局唯一的 chat_main，小功能可指向便宜快速的轻量模型；支持配置主对话与小功能回退模型
+                  主对话（chat_main）、便宜小模型（utility_default）与默认决策模型（decision_default）各自独立，均支持配置可选回退模型
                 </p>
               </div>
 
@@ -4520,6 +4943,30 @@ export function ProvidersSettingsPage() {
               const utilityFallbackSameAsPrimary = isRouteFallbackSameAsPrimary(
                 utilityRoute,
                 providerById,
+              );
+              const decisionRoute = routesMap.decision_default;
+              const hasDecisionFallback = Boolean(
+                decisionRoute?.fallback_provider_id ||
+                  decisionRoute?.fallback_provider_key_id ||
+                  decisionRoute?.fallback_model_id,
+              );
+              const decisionFallbackSameAsPrimary = isRouteFallbackSameAsPrimary(
+                decisionRoute,
+                providerById,
+              );
+              const decisionDefaultSummary =
+                decisionRoute?.provider_id && decisionRoute?.model_id
+                  ? `${providerById.get(decisionRoute.provider_id)?.name ?? decisionRoute.provider_id} / ${decisionRoute.model_id}`
+                  : null;
+              const airJudgeCustomCount = AIR_JUDGE_OVERRIDE_SUBTASKS.filter(
+                (t) =>
+                  Boolean(
+                    routesMap[t.purpose]?.provider_id?.trim() ||
+                      routesMap[t.purpose]?.model_id?.trim(),
+                  ),
+              ).length;
+              const airJudgeHasIssue = AIR_JUDGE_OVERRIDE_SUBTASKS.some(
+                (t) => inspectRouteBindingIssues(t.purpose, routesMap[t.purpose], providerById).hasAnyIssue,
               );
               const chatMainTimeoutHintId = 'chat-main-first-token-timeout-hint';
               const chatMainTimeoutErrorId = 'chat-main-first-token-timeout-error';
@@ -4707,12 +5154,13 @@ export function ProvidersSettingsPage() {
                     </div>
                   </div>
 
-                  {/* SECONDARY COLUMN: utility_default (+ compact fallback) + 10 sub-tasks */}
-                  <div
-                    data-testid="route-section-utilities"
-                    className="lg:col-span-7 rounded-2xl bg-[#FCFBF8] border border-[#E8E0D5] p-4 sm:p-5 space-y-4 min-w-0"
-                  >
-                    <div className="space-y-3 pb-4 border-b border-[#EFE8DC]">
+                  {/* SECONDARY COLUMN: utility_default, decision_default (+ fallback & air_judge overrides), & 8 subtasks */}
+                  <div className="lg:col-span-7 space-y-5 min-w-0">
+                    {/* 1. Utility Default Primary Card */}
+                    <div
+                      data-testid="route-section-utilities"
+                      className="rounded-2xl bg-[#FCFBF8] border border-[#E8E0D5] p-4 sm:p-5 space-y-3.5 min-w-0"
+                    >
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div>
                           <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#ECF4EE] text-[#355A44] text-[11px] font-semibold mb-1">
@@ -4742,7 +5190,7 @@ export function ProvidersSettingsPage() {
                       </div>
 
                       <p className="text-[11px] leading-relaxed text-[#6E6259]">
-                        兼作记忆召回查询改写（限时 ≤3 秒，超时自动回退原查询词），建议配置低延迟快速模型。一键套用仅作用于 {TEXT_UTILITY_COUNT} 项文本小功能，不会覆盖读空气决策裁判、向量化与重排。
+                        兼作记忆召回查询改写（限时 ≤3 秒，超时自动回退原查询词），建议配置低延迟快速模型。一键套用仅作用于 {TEXT_UTILITY_COUNT} 项文本小功能，不会覆盖专职决策模型、向量化与重排。
                       </p>
                       {renderRouteSelectors('utility_default')}
 
@@ -4768,7 +5216,7 @@ export function ProvidersSettingsPage() {
                               )}
                             </div>
                             <p className="text-[11px] text-[#6E6259] leading-relaxed">
-                              统一兜底 {TEXT_UTILITY_COUNT} 项文本小功能；读空气决策裁判（air_judge_a / b）、向量化（Embedding）与重排（Rerank）不参与
+                              统一兜底 {TEXT_UTILITY_COUNT} 项文本小功能；专职决策模型（decision_default / air_judge_a / b）、向量化（Embedding）与重排（Rerank）不参与
                             </p>
                           </div>
 
@@ -4798,8 +5246,202 @@ export function ProvidersSettingsPage() {
                       </div>
                     </div>
 
-                    {/* 10 Subtasks (total 12 model routes including chat_main & utility_default) */}
-                    <div className="space-y-3">
+                    {/* 2. Decision Default Primary Card (+ Fallback + Collapsible Air Judge Overrides) */}
+                    <div
+                      ref={decisionDefaultCardRef}
+                      data-testid="route-section-decision-default"
+                      className="rounded-2xl bg-[#F9FCFB] border-2 border-[#CBE5DE] p-4 sm:p-5 space-y-3.5 min-w-0"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2.5">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[11px] font-semibold">
+                              <span>专职决策模型 · decision_default</span>
+                            </span>
+                            {savedDecisionReadiness.ready ? (
+                              <span
+                                data-testid="decision-default-status-pill"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#ECF4EE] border border-[#C9E0CF] text-[#2F543E] text-[10px] font-medium"
+                              >
+                                <Check className="w-2.5 h-2.5" aria-hidden="true" />
+                                <span>
+                                  {isRoutePurposeDirty('decision_default') ? '已生效（草稿已修改）' : '已生效'}
+                                </span>
+                              </span>
+                            ) : draftDecisionReadiness.ready ? (
+                              <span
+                                data-testid="decision-default-status-pill"
+                                className="px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#E8BFA9] text-[#B35B3D] text-[10px] font-medium"
+                              >
+                                草稿待保存
+                              </span>
+                            ) : savedDecisionReadiness.hasDisabledOrInvalidBinding ||
+                              draftDecisionReadiness.hasDisabledOrInvalidBinding ? (
+                              <span
+                                data-testid="decision-default-status-pill"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FEF6E7] border border-[#ECC88B] text-[#7C4612] text-[10px] font-medium"
+                              >
+                                <AlertCircle className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                <span>路由未生效 · 自动退回规则</span>
+                              </span>
+                            ) : (
+                              <span
+                                data-testid="decision-default-status-pill"
+                                className="px-2 py-0.5 rounded-full bg-[#F2ECE3] border border-[#E5DBC9] text-[#6E6259] text-[10px] font-medium"
+                              >
+                                未配置 · 自动退回规则
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="text-sm font-semibold text-[#2C2520]">默认决策模型</h3>
+                        </div>
+
+                        {renderRouteTestAction('decision_default')}
+                      </div>
+
+                      <p className="text-[11px] leading-relaxed text-[#4D635E]">
+                        全局专职决策模型（用于群聊读空气、主动消息人设质检、日程/换装/生图/情绪智能门控、电视伴看选片等结构化判读，0 思考输出，延迟约 1~2 秒）。支持专职决策协议或在通用协议中直接混挂{' '}
+                        <span className="font-mono text-[#1E5A50]">gemini-decision-*</span> /{' '}
+                        <span className="font-mono text-[#1E5A50]">jev-*</span>，点击「测试连通」可直接实测当前草稿。
+                      </p>
+
+                      {renderRouteSelectors('decision_default')}
+                      {renderRouteTestFeedback('decision_default')}
+
+                      {/* Decision Default Optional Fallback Slot */}
+                      <div
+                        data-testid="route-fallback-decision_default"
+                        className="rounded-xl bg-[#F1F8F6] border border-[#D1E8E2] p-3 sm:p-3.5 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="space-y-0.5 min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <h4 className="text-xs font-semibold text-[#2C2520] inline-flex items-center gap-1.5">
+                                <RotateCcw
+                                  className="w-3.5 h-3.5 text-[#2F6F62] shrink-0"
+                                  aria-hidden="true"
+                                />
+                                <span>默认决策回退模型（可选）</span>
+                              </h4>
+                              {hasDecisionFallback && (
+                                <span className="px-1.5 py-0.5 rounded-full bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-medium">
+                                  已配置
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#556B66] leading-relaxed">
+                              主决策模型报错、超时或触发短暂熔断时，自动切换此备用决策模型（同步兜底未单独配回退的群聊裁判）
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            data-testid="route-fallback-clear-decision_default"
+                            aria-label="清空默认决策回退模型"
+                            disabled={!hasDecisionFallback || isPersistingRoutes}
+                            onClick={() => clearRouteFallback('decision_default')}
+                            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-[#E7F4F1] border border-[#CBE5DE] text-[11px] font-medium text-[#2F5E54] hover:text-[#1E5A50] disabled:opacity-40 disabled:cursor-not-allowed motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2F6F62] cursor-pointer"
+                          >
+                            <X className="w-3 h-3" aria-hidden="true" />
+                            <span>清空</span>
+                          </button>
+                        </div>
+
+                        {renderRouteSelectors('decision_default', false, 'fallback')}
+
+                        {decisionFallbackSameAsPrimary && (
+                          <p
+                            role="status"
+                            className="text-[11px] text-[#A85D16] bg-[#FEF3E6] border border-[#F3D1A7] rounded-lg px-2.5 py-1.5 leading-relaxed"
+                          >
+                            当前回退模型与默认决策模型指向相同端点，运行时将自动跳过回退，建议更换其他供应商或决策模型。
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Collapsible Advanced: Air Judge Dual-Path Overrides (air_judge_a / air_judge_b) */}
+                      <div className="pt-2 border-t border-[#DCEEE9] space-y-2.5">
+                        <button
+                          type="button"
+                          data-testid="air-judge-overrides-toggle"
+                          aria-expanded={airJudgeOverridesExpanded}
+                          onClick={() => setAirJudgeOverridesExpanded((v) => !v)}
+                          className="w-full flex flex-wrap items-center justify-between gap-2 py-1 text-left text-xs font-semibold text-[#3C5C55] hover:text-[#1E5A50] rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2F6F62] cursor-pointer"
+                        >
+                          <span className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span>高级 · 群聊双路竞速覆盖（可选，留空自动继承默认决策模型）</span>
+                            {airJudgeCustomCount > 0 && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-medium">
+                                已自定义 {airJudgeCustomCount}/2
+                              </span>
+                            )}
+                            {airJudgeHasIssue && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-[#FEF3E6] border border-[#F3D1A7] text-[#A85D16] text-[10px] font-medium">
+                                有待修正绑定
+                              </span>
+                            )}
+                          </span>
+                          {airJudgeOverridesExpanded ? (
+                            <ChevronUp className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          )}
+                        </button>
+
+                        {airJudgeOverridesExpanded && (
+                          <div
+                            data-testid="air-judge-overrides-panel"
+                            className="space-y-3"
+                          >
+                            {AIR_JUDGE_OVERRIDE_SUBTASKS.map((task) => {
+                              const ownBound = Boolean(
+                                routesMap[task.purpose]?.provider_id?.trim() ||
+                                  routesMap[task.purpose]?.model_id?.trim(),
+                              );
+                              return (
+                                <div
+                                  key={task.purpose}
+                                  data-testid={`route-row-${task.purpose}`}
+                                  className="p-3 rounded-2xl bg-white border border-[#DCEEE9] space-y-2.5 min-w-0"
+                                >
+                                  <div className="flex flex-wrap items-start justify-between gap-2">
+                                    <div className="min-w-0 space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="text-xs font-semibold text-[#2C2520]">
+                                          {task.label}
+                                        </span>
+                                        <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#5C5048] text-[10px] font-mono">
+                                          {task.purpose}
+                                        </span>
+                                        {!ownBound && decisionDefaultSummary && (
+                                          <span className="px-1.5 py-0.5 rounded bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-medium">
+                                            继承默认决策
+                                          </span>
+                                        )}
+                                      </div>
+                                      <p className="text-[11px] text-[#6E6259] leading-relaxed">
+                                        {task.desc}
+                                      </p>
+                                    </div>
+
+                                    {renderRouteTestAction(task.purpose)}
+                                  </div>
+
+                                  {renderRouteSelectors(task.purpose)}
+                                  {renderRouteTestFeedback(task.purpose)}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 3. Remaining 8 Utility & Retrieval Subtasks */}
+                    <div
+                      data-testid="route-section-subtasks"
+                      className="rounded-2xl bg-[#FCFBF8] border border-[#E8E0D5] p-4 sm:p-5 space-y-3 min-w-0"
+                    >
                       <button
                         type="button"
                         aria-expanded={subtasksExpanded}
@@ -4843,15 +5485,9 @@ export function ProvidersSettingsPage() {
                                     <span className="px-1.5 py-0.5 rounded bg-[#F2ECE3] text-[#5C5048] text-[10px] font-mono">
                                       {task.purpose}
                                     </span>
-                                    {task.taskKind === 'decision' ? (
-                                      <span className="px-1.5 py-0.5 rounded bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-medium">
-                                        决策模型专用
-                                      </span>
-                                    ) : (
-                                      <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[#3F566E] text-[10px]">
-                                        专用模型
-                                      </span>
-                                    )}
+                                    <span className="px-1.5 py-0.5 rounded bg-[#EEF1F5] text-[#3F566E] text-[10px]">
+                                      专用模型
+                                    </span>
                                   </div>
                                   <p className="text-[11px] text-[#6E6259] leading-relaxed">{task.desc}</p>
                                 </div>
@@ -5485,10 +6121,8 @@ export function ProvidersSettingsPage() {
                         接力裁决模式
                       </legend>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <label
-                          className={`flex items-start gap-2.5 p-3 rounded-xl border motion-safe:transition-colors ${
-                            profileFormBusy ? 'cursor-not-allowed' : 'cursor-pointer'
-                          } ${
+                        <div
+                          className={`flex flex-col gap-2 p-3 rounded-xl border motion-safe:transition-colors ${
                             airFollowupMode === 'judge'
                               ? 'bg-white border-[#C86D4E] ring-1 ring-[#C86D4E]/15'
                               : profileFormBusy
@@ -5496,30 +6130,77 @@ export function ProvidersSettingsPage() {
                                 : 'bg-[#FCFBF8] border-[#E8E0D5] hover:bg-white'
                           }`}
                         >
-                          <input
-                            type="radio"
-                            name="air_followup_mode"
-                            value="judge"
-                            data-testid="air-followup-mode-judge"
-                            checked={airFollowupMode === 'judge'}
-                            disabled={profileFormBusy}
-                            onChange={() => setAirFollowupMode('judge')}
-                            className="w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
-                          />
-                          <div className="text-xs min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-semibold text-[#2C2520]">
-                                智能决策裁判（推荐）
-                              </span>
-                              <span className="px-1.5 py-0.5 rounded-md bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-medium font-mono">
-                                air_judge_b / air_judge_a
-                              </span>
+                          <label
+                            className={`flex items-start gap-2.5 ${
+                              profileFormBusy ? 'cursor-not-allowed' : 'cursor-pointer'
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="air_followup_mode"
+                              value="judge"
+                              data-testid="air-followup-mode-judge"
+                              checked={airFollowupMode === 'judge'}
+                              disabled={profileFormBusy}
+                              onChange={() => setAirFollowupMode('judge')}
+                              className="w-4 h-4 mt-0.5 accent-[#C86D4E] shrink-0 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                            />
+                            <div className="text-xs min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-semibold text-[#2C2520]">
+                                  智能决策裁判（推荐）
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded-md bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-medium font-mono">
+                                  decision_default
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-[#6E6259] mt-0.5 leading-relaxed">
+                                专职决策模型（优先走默认决策模型，支持群聊双路覆盖；0 思考快速裁决，未配置时自动退回规则模式）
+                              </p>
                             </div>
-                            <p className="text-[11px] text-[#6E6259] mt-0.5 leading-relaxed">
-                              专职决策模型（复用 air_judge_b / air_judge_a，零思考毫秒级裁决；未配决策模型时自动退回规则模式）
-                            </p>
+                          </label>
+
+                          <div className="pl-6 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#EFE8DC]">
+                            {!providersLoadedRef.current && loadingProviders ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] text-[#6E6259]">
+                                <Loader2 className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" />
+                                <span>检测决策路由状态…</span>
+                              </span>
+                            ) : savedDecisionReadiness.ready ? (
+                              <span
+                                data-testid="air-followup-decision-readiness-badge"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#ECF4EE] border border-[#C9E0CF] text-[#2F543E] text-[10px] font-medium max-w-full"
+                              >
+                                <Check className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                <span className="truncate">
+                                  已就绪 · {savedDecisionReadiness.modelId}
+                                </span>
+                              </span>
+                            ) : (
+                              <span
+                                data-testid="air-followup-decision-readiness-badge"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FEF6E7] border border-[#ECC88B] text-[#7C4612] text-[10px] font-medium"
+                              >
+                                <AlertCircle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                <span>
+                                  {savedDecisionReadiness.hasDisabledOrInvalidBinding
+                                    ? '路由未生效 · 将退回规则'
+                                    : '未配置 · 将退回规则'}
+                                </span>
+                              </span>
+                            )}
+
+                            <button
+                              type="button"
+                              data-testid="air-followup-goto-decision-config-btn"
+                              onClick={handleJumpToDecisionRouteConfig}
+                              className="inline-flex items-center gap-1 min-h-[28px] pointer-coarse:min-h-11 px-2.5 py-0.5 rounded-lg bg-[#F5F9F8] hover:bg-[#E7F4F1] border border-[#CBE5DE] text-[11px] font-medium text-[#1E5A50] shrink-0 motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2F6F62] cursor-pointer"
+                            >
+                              <span>{savedDecisionReadiness.ready ? '去调整' : '去配置'}</span>
+                              <ArrowRight className="w-3 h-3" aria-hidden="true" />
+                            </button>
                           </div>
-                        </label>
+                        </div>
 
                         <label
                           className={`flex items-start gap-2.5 p-3 rounded-xl border motion-safe:transition-colors ${

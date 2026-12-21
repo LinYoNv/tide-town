@@ -847,23 +847,24 @@ async def test_providers_api_secret_isolation_probe_readonly_and_routes(tmp_path
             assert after_probe_row is not None
             assert json.loads(after_probe_row["models_json"]) == ["saved-only-model"]
 
-            # 6) Model routes: 12 fixed routes + invalid purpose rejected + apply-utility-default does not touch chat_main
+            # 6) Model routes: 13 fixed routes + invalid purpose rejected + apply-utility-default does not touch chat_main
             r_routes = await api.get("/api/model-routes")
             assert r_routes.status_code == 200
             routes = r_routes.json()["routes"]
             assert [r["purpose"] for r in routes] == [
                 "chat_main",
                 "utility_default",
+                "decision_default",
                 "air_judge_a",
                 "air_judge_b",
                 "schedule_planner",
                 "schedule_revisor",
                 "memory_summarizer",
-                "embedding",
-                "rerank",
                 "persona_judge",
                 "backstage",
                 "chat_image_prompt",
+                "embedding",
+                "rerank",
             ]
 
             r_bad = await api.put(

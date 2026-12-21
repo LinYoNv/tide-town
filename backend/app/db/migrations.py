@@ -8,11 +8,12 @@ import secrets as py_secrets
 from typing import Any
 
 from app.db.database import Database, utc_now_iso
+from app.llm.route_registry import DEFAULT_MODEL_PURPOSES
 from app.tv.models import DEFAULT_TV_CONFIG, TV_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 BUILTIN_TIDE_TOWN_WORLD_ID = "tide_town"
 BUILTIN_TIDE_TOWN_META: dict[str, Any] = {
@@ -30,6 +31,7 @@ BUILTIN_TIDE_TOWN_META: dict[str, Any] = {
 }
 
 _BASEMENT_FLOOR_RE = re.compile(r"^b\d+f?$", re.IGNORECASE)
+_LEGACY_PURPOSE_ENUM_CHECK_RE = re.compile(r"\bpurpose\s+in\s*\(", re.IGNORECASE)
 
 # Single source of truth for the `providers` table body: shared by SCHEMA_SQL (cold start)
 # and the v11/v14 rebuilds of legacy tables, so all paths always produce an identical DDL.
@@ -59,6 +61,57 @@ _PROVIDERS_COLUMNS: tuple[str, ...] = (
     "enabled",
     "created_at",
     "updated_at",
+)
+
+# Single source of truth for `model_routes` & `llm_call_traces` (v15 relaxed purpose CHECK).
+_MODEL_ROUTES_COLUMNS_DDL = """
+  purpose                   TEXT PRIMARY KEY CHECK (LENGTH(TRIM(purpose)) > 0),
+  provider_id               TEXT REFERENCES providers(id) ON DELETE SET NULL,
+  provider_key_id           TEXT REFERENCES provider_keys(id) ON DELETE SET NULL,
+  model_id                  TEXT,
+  params_json               TEXT NOT NULL DEFAULT '{}',
+  updated_at                TEXT NOT NULL,
+  fallback_provider_id      TEXT REFERENCES providers(id) ON DELETE SET NULL,
+  fallback_provider_key_id  TEXT REFERENCES provider_keys(id) ON DELETE SET NULL,
+  fallback_model_id         TEXT
+"""
+
+_MODEL_ROUTES_COLUMNS: tuple[str, ...] = (
+    "purpose",
+    "provider_id",
+    "provider_key_id",
+    "model_id",
+    "params_json",
+    "updated_at",
+    "fallback_provider_id",
+    "fallback_provider_key_id",
+    "fallback_model_id",
+)
+
+_LLM_CALL_TRACES_COLUMNS_DDL = """
+  id                  TEXT PRIMARY KEY,
+  purpose             TEXT NOT NULL CHECK (LENGTH(TRIM(purpose)) > 0),
+  character_id        TEXT,
+  provider_id         TEXT,
+  model_id            TEXT,
+  manifest_json       TEXT NOT NULL,
+  wire_request_json   TEXT NOT NULL,
+  wire_response_meta  TEXT NOT NULL DEFAULT '{}',
+  status              TEXT NOT NULL CHECK (status IN ('ok', 'error', 'aborted')),
+  created_at          TEXT NOT NULL
+"""
+
+_LLM_CALL_TRACES_COLUMNS: tuple[str, ...] = (
+    "id",
+    "purpose",
+    "character_id",
+    "provider_id",
+    "model_id",
+    "manifest_json",
+    "wire_request_json",
+    "wire_response_meta",
+    "status",
+    "created_at",
 )
 
 SCHEMA_SQL = """
@@ -93,24 +146,7 @@ CREATE TABLE IF NOT EXISTS provider_keys (
 CREATE INDEX IF NOT EXISTS idx_provider_keys_provider ON provider_keys(provider_id, sort_order, id);
 
 -- 3. 分用途模型路由
-CREATE TABLE IF NOT EXISTS model_routes (
-  purpose                   TEXT PRIMARY KEY CHECK (purpose IN (
-                              'chat_main', 'utility_default',
-                              'air_judge_a', 'air_judge_b',
-                              'schedule_planner', 'schedule_revisor',
-                              'memory_summarizer', 'embedding', 'rerank',
-                              'persona_judge', 'backstage',
-                              'chat_image_prompt'
-                            )),
-  provider_id               TEXT REFERENCES providers(id) ON DELETE SET NULL,
-  provider_key_id           TEXT REFERENCES provider_keys(id) ON DELETE SET NULL,
-  model_id                  TEXT,
-  params_json               TEXT NOT NULL DEFAULT '{}',
-  updated_at                TEXT NOT NULL,
-  fallback_provider_id      TEXT REFERENCES providers(id) ON DELETE SET NULL,
-  fallback_provider_key_id  TEXT REFERENCES provider_keys(id) ON DELETE SET NULL,
-  fallback_model_id         TEXT
-);
+CREATE TABLE IF NOT EXISTS model_routes (""" + _MODEL_ROUTES_COLUMNS_DDL + """);
 
 -- 4. 角色表
 CREATE TABLE IF NOT EXISTS characters (
@@ -411,25 +447,7 @@ CREATE TABLE IF NOT EXISTS prompt_slots (
 );
 
 -- 19. 两层观测抓包表
-CREATE TABLE IF NOT EXISTS llm_call_traces (
-  id                  TEXT PRIMARY KEY,
-  purpose             TEXT NOT NULL CHECK (purpose IN (
-                        'chat_main', 'utility_default',
-                        'air_judge_a', 'air_judge_b',
-                        'schedule_planner', 'schedule_revisor',
-                        'memory_summarizer', 'embedding', 'rerank',
-                        'persona_judge', 'backstage',
-                        'chat_image_prompt'
-                      )),
-  character_id        TEXT,
-  provider_id         TEXT,
-  model_id            TEXT,
-  manifest_json       TEXT NOT NULL,
-  wire_request_json   TEXT NOT NULL,
-  wire_response_meta  TEXT NOT NULL DEFAULT '{}',
-  status              TEXT NOT NULL CHECK (status IN ('ok', 'error', 'aborted')),
-  created_at          TEXT NOT NULL
-);
+CREATE TABLE IF NOT EXISTS llm_call_traces (""" + _LLM_CALL_TRACES_COLUMNS_DDL + """);
 CREATE INDEX IF NOT EXISTS idx_traces_created ON llm_call_traces(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_purpose_created ON llm_call_traces(purpose, created_at DESC);
 
@@ -881,21 +899,6 @@ DEFAULT_PROMPT_SLOTS: list[tuple[str, str, str, str, int, int, str | None, int |
     ("slot_current_state_peer", "current_state_peer", "同伴未读动态与时间线 (<current_state>)", "dynamic_tail", 120, 1, None, 1200),
 ]
 
-DEFAULT_MODEL_PURPOSES: list[str] = [
-    "chat_main",
-    "utility_default",
-    "air_judge_a",
-    "air_judge_b",
-    "schedule_planner",
-    "schedule_revisor",
-    "memory_summarizer",
-    "embedding",
-    "rerank",
-    "persona_judge",
-    "backstage",
-    "chat_image_prompt",
-]
-
 DEFAULT_SYSTEM_CONFIG: dict[str, Any] = {
     "active_world_id": BUILTIN_TIDE_TOWN_WORLD_ID,
     "system_timezone": "Asia/Shanghai",
@@ -1097,7 +1100,7 @@ async def _upgrade_v5(conn: Any) -> None:
 
     # 2. Expand model_routes.purpose CHECK to allow 'chat_image_prompt' (legacy table rebuild if needed)
     mr_sql = await _get_table_ddl(conn, "model_routes")
-    if mr_sql and "check" in mr_sql.lower() and "'chat_image_prompt'" not in mr_sql:
+    if mr_sql and _LEGACY_PURPOSE_ENUM_CHECK_RE.search(mr_sql) and "'chat_image_prompt'" not in mr_sql:
         logger.info("v5 migration: rebuilding model_routes to allow purpose='chat_image_prompt'")
         await conn.execute("DROP TABLE IF EXISTS model_routes__v5_new")
         await conn.execute(
@@ -1173,7 +1176,7 @@ async def _upgrade_v5(conn: Any) -> None:
 
     # 4. Expand llm_call_traces.purpose CHECK to allow 'utility_default' & 'chat_image_prompt'
     lt_sql = await _get_table_ddl(conn, "llm_call_traces")
-    if lt_sql and "check" in lt_sql.lower() and (
+    if lt_sql and _LEGACY_PURPOSE_ENUM_CHECK_RE.search(lt_sql) and (
         "'utility_default'" not in lt_sql or "'chat_image_prompt'" not in lt_sql
     ):
         logger.info("v5 migration: rebuilding llm_call_traces to allow 'utility_default' & 'chat_image_prompt'")
@@ -1983,8 +1986,8 @@ async def _rebuild_providers_table(
 
     logger.info(log_message)
     columns = ", ".join(_PROVIDERS_COLUMNS)
-    await conn.execute("PRAGMA foreign_keys = OFF")
     try:
+        await conn.execute("PRAGMA foreign_keys = OFF")
         async with conn.execute("PRAGMA foreign_keys") as cur:
             fk_row = await cur.fetchone()
         if fk_row is None or int(fk_row[0]) != 0:
@@ -2109,14 +2112,270 @@ async def _migrate_v12_to_v13(conn: Any) -> None:
         await conn.execute("ALTER TABLE timeline_messages ADD COLUMN metadata_json TEXT")
 
 
+def _needs_v15_purpose_rebuild(ddl: str) -> bool:
+    """Return True if a table DDL still uses legacy hardcoded `purpose IN (...)` CHECK or lacks v15 CHECK."""
+    if not ddl:
+        return False
+    if _LEGACY_PURPOSE_ENUM_CHECK_RE.search(ddl):
+        return True
+    norm = " ".join(ddl.lower().split())
+    return "length(trim(purpose))" not in norm
+
+
+async def _rebuild_v15_tables(conn: Any) -> None:
+    """Idempotently rebuild `model_routes` & `llm_call_traces` with v15 relaxed `purpose` CHECK.
+
+    Runs outside any open transaction with `PRAGMA foreign_keys = OFF`, row-count & FK integrity
+    checks, cancellation-shielded rollback, and verified `PRAGMA foreign_keys = ON` restoration.
+    """
+    mr_ddl = await _get_table_ddl(conn, "model_routes")
+    lt_ddl = await _get_table_ddl(conn, "llm_call_traces")
+    rebuild_mr = _needs_v15_purpose_rebuild(mr_ddl)
+    rebuild_lt = _needs_v15_purpose_rebuild(lt_ddl)
+    if not rebuild_mr and not rebuild_lt:
+        return
+
+    migration_label = "v15 migration"
+    if _is_in_transaction(conn):
+        raise RuntimeError(f"{migration_label}: table rebuild requires no open transaction")
+
+    logger.info(
+        "%s: rebuilding legacy purpose CHECK tables (model_routes=%s, llm_call_traces=%s)",
+        migration_label,
+        rebuild_mr,
+        rebuild_lt,
+    )
+    try:
+        await conn.execute("PRAGMA foreign_keys = OFF")
+        async with conn.execute("PRAGMA foreign_keys") as cur:
+            fk_row = await cur.fetchone()
+        if fk_row is None or int(fk_row[0]) != 0:
+            raise RuntimeError(
+                f"{migration_label}: failed to disable foreign_keys; v15 rebuild aborted"
+            )
+
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            baseline_violations = await _fetch_foreign_key_violations(conn)
+
+            if rebuild_mr:
+                async with conn.execute("PRAGMA table_info(model_routes)") as cur:
+                    existing_mr_cols = {str(r["name"]) for r in await cur.fetchall()}
+                select_exprs = [
+                    col
+                    if col in existing_mr_cols
+                    else ("'{}'" if col == "params_json" else "NULL")
+                    for col in _MODEL_ROUTES_COLUMNS
+                ]
+                mr_cols_csv = ", ".join(_MODEL_ROUTES_COLUMNS)
+                mr_select_csv = ", ".join(select_exprs)
+
+                await conn.execute("DROP TABLE IF EXISTS model_routes__v15_new")
+                await conn.execute(f"CREATE TABLE model_routes__v15_new ({_MODEL_ROUTES_COLUMNS_DDL})")
+                await conn.execute(
+                    f"INSERT INTO model_routes__v15_new ({mr_cols_csv}) "
+                    f"SELECT {mr_select_csv} FROM model_routes"
+                )
+                async with conn.execute(
+                    "SELECT (SELECT COUNT(*) FROM model_routes) AS old_cnt, "
+                    "(SELECT COUNT(*) FROM model_routes__v15_new) AS new_cnt"
+                ) as cur:
+                    cnt_row = await cur.fetchone()
+                if int(cnt_row["old_cnt"]) != int(cnt_row["new_cnt"]):
+                    raise RuntimeError(
+                        f"{migration_label}: model_routes row count mismatch "
+                        f"(old={cnt_row['old_cnt']}, new={cnt_row['new_cnt']})"
+                    )
+                await conn.execute("DROP TABLE model_routes")
+                await conn.execute("ALTER TABLE model_routes__v15_new RENAME TO model_routes")
+
+            if rebuild_lt:
+                lt_cols_csv = ", ".join(_LLM_CALL_TRACES_COLUMNS)
+                await conn.execute("DROP TABLE IF EXISTS llm_call_traces__v15_new")
+                await conn.execute(
+                    f"CREATE TABLE llm_call_traces__v15_new ({_LLM_CALL_TRACES_COLUMNS_DDL})"
+                )
+                await conn.execute(
+                    f"INSERT INTO llm_call_traces__v15_new ({lt_cols_csv}) "
+                    f"SELECT {lt_cols_csv} FROM llm_call_traces"
+                )
+                async with conn.execute(
+                    "SELECT (SELECT COUNT(*) FROM llm_call_traces) AS old_cnt, "
+                    "(SELECT COUNT(*) FROM llm_call_traces__v15_new) AS new_cnt"
+                ) as cur:
+                    cnt_row = await cur.fetchone()
+                if int(cnt_row["old_cnt"]) != int(cnt_row["new_cnt"]):
+                    raise RuntimeError(
+                        f"{migration_label}: llm_call_traces row count mismatch "
+                        f"(old={cnt_row['old_cnt']}, new={cnt_row['new_cnt']})"
+                    )
+                await conn.execute("DROP TABLE llm_call_traces")
+                await conn.execute("ALTER TABLE llm_call_traces__v15_new RENAME TO llm_call_traces")
+                await conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_traces_created ON llm_call_traces(created_at DESC)"
+                )
+                await conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_traces_purpose_created "
+                    "ON llm_call_traces(purpose, created_at DESC)"
+                )
+
+            new_violations = await _fetch_foreign_key_violations(conn) - baseline_violations
+            if new_violations:
+                raise RuntimeError(
+                    f"{migration_label}: v15 rebuild introduced foreign key violations: "
+                    f"{sorted(new_violations, key=repr)[:10]}"
+                )
+            if baseline_violations:
+                logger.warning(
+                    "%s: %d pre-existing foreign key violation(s) left untouched",
+                    migration_label,
+                    len(baseline_violations),
+                )
+            await conn.execute("COMMIT")
+        except BaseException:
+            await _shield_rollback_conn(conn, migration_label=migration_label)
+            raise
+    finally:
+        if _is_in_transaction(conn):
+            await _shield_rollback_conn(conn, migration_label=migration_label)
+
+        async def _restore_and_verify_fk() -> int | None:
+            await conn.execute("PRAGMA foreign_keys = ON")
+            async with conn.execute("PRAGMA foreign_keys") as cur:
+                row = await cur.fetchone()
+            return int(row[0]) if row is not None else None
+
+        fk_after = await _await_shielded(_restore_and_verify_fk())
+        if fk_after != 1:
+            logger.error(
+                "%s: PRAGMA foreign_keys failed to restore to 1 after v15 rebuild "
+                "(actual=%r, in_transaction=%s)",
+                migration_label,
+                fk_after,
+                _is_in_transaction(conn),
+            )
+            raise RuntimeError(
+                f"{migration_label}: PRAGMA foreign_keys failed to restore to 1 (got {fk_after!r})"
+            )
+
+
+async def _backfill_decision_default_v15(conn: Any, now: str) -> bool:
+    """Lossless one-time v15 backfill: populate unset `decision_default` from `air_judge_a` -> `air_judge_b`.
+
+    Preserves source `air_judge_a`/`air_judge_b` rows intact and skips disabled or non-decision bindings.
+    """
+    await conn.execute(
+        """
+        INSERT OR IGNORE INTO model_routes
+          (purpose, provider_id, provider_key_id, model_id, params_json, updated_at)
+        VALUES ('decision_default', NULL, NULL, NULL, '{}', ?)
+        """,
+        (now,),
+    )
+    async with conn.execute(
+        "SELECT provider_id FROM model_routes WHERE purpose = 'decision_default'"
+    ) as cur:
+        cur_default = await cur.fetchone()
+    if cur_default is not None and cur_default["provider_id"] is not None and str(cur_default["provider_id"]).strip():
+        return False
+
+    from app.llm.decision_client import infer_decision_protocol_for_model
+
+    for src_purpose in ("air_judge_a", "air_judge_b"):
+        async with conn.execute(
+            """
+            SELECT mr.provider_id, mr.provider_key_id, mr.model_id,
+                   mr.fallback_provider_id, mr.fallback_provider_key_id, mr.fallback_model_id,
+                   mr.params_json, p.protocol AS provider_protocol, p.enabled AS provider_enabled
+            FROM model_routes mr
+            JOIN providers p ON p.id = mr.provider_id
+            WHERE mr.purpose = ?
+            """,
+            (src_purpose,),
+        ) as cur:
+            src_row = await cur.fetchone()
+        if src_row is None:
+            continue
+        if int(src_row["provider_enabled"] or 0) != 1:
+            continue
+        pid = str(src_row["provider_id"] or "").strip()
+        mid = str(src_row["model_id"] or "").strip()
+        if not pid or not mid:
+            continue
+        if infer_decision_protocol_for_model(str(src_row["provider_protocol"] or ""), mid) is None:
+            continue
+
+        await conn.execute(
+            """
+            UPDATE model_routes
+            SET provider_id = ?,
+                provider_key_id = ?,
+                model_id = ?,
+                fallback_provider_id = ?,
+                fallback_provider_key_id = ?,
+                fallback_model_id = ?,
+                params_json = ?,
+                updated_at = ?
+            WHERE purpose = 'decision_default' AND provider_id IS NULL
+            """,
+            (
+                pid,
+                src_row["provider_key_id"],
+                mid,
+                src_row["fallback_provider_id"],
+                src_row["fallback_provider_key_id"],
+                src_row["fallback_model_id"],
+                src_row["params_json"] if src_row["params_json"] is not None else "{}",
+                now,
+            ),
+        )
+        logger.info(
+            "v15 migration: backfilled decision_default from %s (provider=%s, model=%s)",
+            src_purpose,
+            pid,
+            mid,
+        )
+        return True
+    return False
+
+
+async def _upgrade_v15(
+    conn: Any,
+    now: str | None = None,
+    *,
+    v15_applied: bool = False,
+) -> None:
+    """Idempotent v14 -> v15 upgrade: relax purpose CHECKs and backfill `decision_default`."""
+    ts = now or utc_now_iso()
+    await _rebuild_v15_tables(conn)
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        await conn.execute(
+            """
+            INSERT OR IGNORE INTO model_routes
+              (purpose, provider_id, provider_key_id, model_id, params_json, updated_at)
+            VALUES ('decision_default', NULL, NULL, NULL, '{}', ?)
+            """,
+            (ts,),
+        )
+        if not v15_applied:
+            await _backfill_decision_default_v15(conn, ts)
+        await conn.execute("COMMIT")
+    except BaseException:
+        await _shield_rollback_conn(conn, migration_label="v15 migration")
+        raise
+
+
 async def run_migrations(db: Database) -> None:
-    """Idempotently initialize all business tables + FTS5 + triggers + v2..v14 upgrades + defaults."""
+    """Idempotently initialize all business tables + FTS5 + triggers + v2..v15 upgrades + defaults."""
     now = utc_now_iso()
     async with db._write_lock:
         await db.conn.executescript(SCHEMA_SQL)
-        # v10 -> v11 and v13 -> v14 run before write_transaction(): they must toggle foreign_keys outside a transaction.
+        # v10 -> v11, v13 -> v14, and v14 -> v15 table rebuilds run before write_transaction()
+        # because SQLite only honors PRAGMA foreign_keys outside an active transaction.
         await _rebuild_providers_for_v11(db.conn)
         await _rebuild_providers_for_v14(db.conn)
+        await _rebuild_v15_tables(db.conn)
         await db.conn.execute("PRAGMA foreign_keys=ON;")
 
     async with db.write_transaction() as conn:
@@ -2126,6 +2385,8 @@ async def run_migrations(db: Database) -> None:
             v7_applied = (await cur.fetchone()) is not None
         async with conn.execute("SELECT 1 FROM schema_migrations WHERE version >= 10 LIMIT 1") as cur:
             v10_applied = (await cur.fetchone()) is not None
+        async with conn.execute("SELECT 1 FROM schema_migrations WHERE version >= 15 LIMIT 1") as cur:
+            v15_applied = (await cur.fetchone()) is not None
 
         # Idempotent v1 -> v2 upgrade: add character_states.current_outfit_json if missing
         async with conn.execute("PRAGMA table_info(character_states)") as cur:
@@ -2239,6 +2500,11 @@ async def run_migrations(db: Database) -> None:
                 "INSERT OR IGNORE INTO model_routes (purpose, provider_id, provider_key_id, model_id, params_json, updated_at) VALUES (?, NULL, NULL, NULL, '{}', ?)",
                 (purpose, now),
             )
+
+        # One-time lossless v15 backfill: copy first enabled decision route (air_judge_a -> air_judge_b)
+        # into decision_default if decision_default is currently unset.
+        if not v15_applied:
+            await _backfill_decision_default_v15(conn, now)
 
         # Anti-resurrection guard: seed default Tide Town 4 places + 12 rooms ONLY on genuine fresh cold start.
         # If legacy DB already has tide_town places, mark seeded='1' immediately so user-deleted defaults never resurrect.

@@ -414,10 +414,10 @@ def test_pure_helpers_silent_clamp_and_decision_protocol() -> None:
     assert fu_single is True
     assert "char_b" in reason_single and "0.80" in reason_single
 
-    # Anti-spam hard bound: all 3 >= 0.62 -> strictly <= 2 (primary + highest secondary)
+    # Anti-spam hard bound: all 3 >= 0.62 -> strictly <= 2 (primary + highest calibrated secondary)
     targets_cap, fu_cap, _ = interpret_initial_air_decision(
         {
-            "primary_speaker": DecisionAnswer(type="choice", choice="c0", probabilities=[0.60, 0.22, 0.18]),
+            "primary_speaker": DecisionAnswer(type="choice", choice="c0", probabilities=[0.52, 0.22, 0.26]),
             "speak_0": DecisionAnswer(type="noul", noul=0.92),
             "speak_1": DecisionAnswer(type="noul", noul=0.70),
             "speak_2": DecisionAnswer(type="noul", noul=0.86),
@@ -923,6 +923,7 @@ async def test_m3_02_dual_judge_race_fast_wins_and_cancels_slow(tmp_path: Path) 
             llm_client=canary_llm,
             timeline_service=timeline,
             decision_client=stub,
+            hedge_delay_s=0.0,
         )
 
         t0 = time.monotonic()
@@ -1078,6 +1079,7 @@ async def test_m3_02_both_timeout_and_errors_trigger_fallback_recent_with_warnin
             timeline_service=timeline,
             decision_client=stub,
             judge_timeout_s=0.2,
+            hedge_delay_s=0.0,
         )
 
         t0 = time.monotonic()
@@ -1216,6 +1218,7 @@ async def test_m3_02_real_llm_client_wire_inspector_and_single_route_degradation
             llm_client=canary_llm,
             timeline_service=timeline,
             decision_client=decision_client,
+            hedge_delay_s=0.0,
         )
 
         # 1. Dual-route concurrent race: slow SystemOne (air_judge_a) vs fast Gemini Decisions (air_judge_b)

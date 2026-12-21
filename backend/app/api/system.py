@@ -21,6 +21,7 @@ from app.auth.service import AuthSessionInfo
 from app.config import APP_VERSION, AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID, DEFAULT_SYSTEM_CONFIG
+from app.llm.route_registry import DECISION_PURPOSES, RETRIEVAL_PURPOSES
 from app.world.calendar_context import get_calendar_context, get_local_now, solar_to_lunar
 from app.world.map_service import get_active_world_id, resolve_room_bg_url
 from app.world.rest_gate import (
@@ -1694,6 +1695,26 @@ def _extract_trace_metrics(raw_meta: Any) -> tuple[float | None, int, int, int]:
     return latency_ms, prompt_tokens, completion_tokens, cached_tokens
 
 
+def _classify_trace_mode(purpose: str, raw_manifest: Any) -> str:
+    """Classify a trace row into one of ``'chat'``, ``'decision'``, or ``'retrieval'``."""
+    manifest_mode = ""
+    if isinstance(raw_manifest, dict):
+        manifest_mode = str(raw_manifest.get("mode") or "").strip().lower()
+    elif isinstance(raw_manifest, str) and raw_manifest.strip():
+        try:
+            parsed = json.loads(raw_manifest)
+            if isinstance(parsed, dict):
+                manifest_mode = str(parsed.get("mode") or "").strip().lower()
+        except (TypeError, ValueError):
+            manifest_mode = ""
+
+    if manifest_mode == "decision" or purpose in DECISION_PURPOSES:
+        return "decision"
+    if manifest_mode == "retrieval" or purpose in RETRIEVAL_PURPOSES:
+        return "retrieval"
+    return "chat"
+
+
 def _finalize_llm_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
     lat_count = int(bucket["latency_count"])
     avg_latency_ms = round(bucket["latency_sum"] / lat_count, 1) if lat_count > 0 else 0.0
@@ -1703,6 +1724,7 @@ def _finalize_llm_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
     return {
         "call_count": int(bucket["call_count"]),
         "error_count": int(bucket["error_count"]),
+        "aborted_count": int(bucket["aborted_count"]),
         "avg_latency_ms": avg_latency_ms,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": int(bucket["completion_tokens"]),
@@ -1776,7 +1798,7 @@ async def get_system_llm_stats(
 
     rows = await container.db.fetchall(
         """
-        SELECT purpose, status, wire_response_meta
+        SELECT purpose, status, manifest_json, wire_response_meta
         FROM llm_call_traces
         WHERE created_at >= ?
         """,
@@ -1787,6 +1809,7 @@ async def get_system_llm_stats(
         return {
             "call_count": 0,
             "error_count": 0,
+            "aborted_count": 0,
             "latency_sum": 0.0,
             "latency_count": 0,
             "prompt_tokens": 0,
@@ -1796,19 +1819,28 @@ async def get_system_llm_stats(
 
     total_bucket = _new_bucket()
     by_route: dict[str, dict[str, Any]] = {}
+    by_mode: dict[str, dict[str, Any]] = {
+        "chat": _new_bucket(),
+        "decision": _new_bucket(),
+        "retrieval": _new_bucket(),
+    }
 
     for row in rows:
         route_name = str(row["purpose"] or "unknown")
         status = str(row["status"] or "")
+        mode_key = _classify_trace_mode(route_name, row["manifest_json"])
         latency_ms, prompt_tokens, completion_tokens, cached_tokens = _extract_trace_metrics(
             row["wire_response_meta"]
         )
         route_bucket = by_route.setdefault(route_name, _new_bucket())
-        for bucket in (total_bucket, route_bucket):
+        mode_bucket = by_mode[mode_key]
+        for bucket in (total_bucket, route_bucket, mode_bucket):
             bucket["call_count"] += 1
             if status == "error":
                 bucket["error_count"] += 1
-            if latency_ms is not None:
+            elif status == "aborted":
+                bucket["aborted_count"] += 1
+            if status != "aborted" and latency_ms is not None:
                 bucket["latency_sum"] += latency_ms
                 bucket["latency_count"] += 1
             bucket["prompt_tokens"] += prompt_tokens
@@ -1822,6 +1854,10 @@ async def get_system_llm_stats(
             key=lambda kv: (-int(kv[1]["call_count"]), kv[0]),
         )
     ]
+    by_mode_out = {mode_name: _finalize_llm_bucket(bucket) for mode_name, bucket in by_mode.items()}
+    total_out = _finalize_llm_bucket(total_bucket)
+    # Prevent 0-cache decision/retrieval traffic from diluting overall KV-cache hit rate.
+    total_out["cache_hit_ratio"] = by_mode_out["chat"]["cache_hit_ratio"]
 
     return {
         "hours": hours,
@@ -1830,8 +1866,9 @@ async def get_system_llm_stats(
         "trace_max_rows": trace_max_rows,
         "may_be_truncated": may_be_truncated,
         "oldest_retained_at": oldest_retained_at,
-        "total": _finalize_llm_bucket(total_bucket),
+        "total": total_out,
         "routes": routes_out,
+        "by_mode": by_mode_out,
     }
 
 

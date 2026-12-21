@@ -222,7 +222,7 @@ async def _seed_character(db: Database, char_id: str = "char_sunny", name: str =
 
 @pytest.mark.asyncio
 async def test_schema_v13_cold_start_and_legacy_v12_idempotent_upgrade(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 14
+    assert SCHEMA_VERSION == 15
 
     # 1) Cold-start DB directly produces latest schema with metadata_json & updated default tv_config
     settings = Settings(data_dir=tmp_path / "cold")

@@ -668,19 +668,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             secrets=secrets,
             wire_inspector=wire_inspector,
         )
-        tv_service = TvService(
-            db=db,
-            settings=cfg,
-            secrets=secrets,
-            llm_client=llm_client,
-            ws_hub=ws_hub,
-            http_client=shared_http_client,
-        )
-        tv_discover_service = TvDiscoverService(
-            db=db,
-            resolver=tv_service._get_resolver(),
-            llm_client=llm_client,
-        )
+        tv_kwargs: dict[str, Any] = {
+            "db": db,
+            "settings": cfg,
+            "secrets": secrets,
+            "llm_client": llm_client,
+            "ws_hub": ws_hub,
+            "http_client": shared_http_client,
+        }
+        if _accepts_kwarg(TvService, "decision_client"):
+            tv_kwargs["decision_client"] = decision_client
+        tv_service = TvService(**tv_kwargs)
+        if getattr(tv_service, "decision_client", None) is None:
+            setattr(tv_service, "decision_client", decision_client)
+
+        tv_discover_kwargs: dict[str, Any] = {
+            "db": db,
+            "resolver": tv_service._get_resolver(),
+            "llm_client": llm_client,
+        }
+        if _accepts_kwarg(TvDiscoverService, "decision_client"):
+            tv_discover_kwargs["decision_client"] = decision_client
+        tv_discover_service = TvDiscoverService(**tv_discover_kwargs)
+        if getattr(tv_discover_service, "decision_client", None) is None:
+            setattr(tv_discover_service, "decision_client", decision_client)
         tv_service.discover_service = tv_discover_service
 
         timeline_service = TimelineService(db=db, settings=cfg)
@@ -712,8 +723,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if getattr(world_service, "tv_service", None) is None:
             setattr(world_service, "tv_service", tv_service)
         calendar_context = CalendarContextService(db=db, settings=cfg)
-        state_service = StateService(db=db, settings=cfg)
-        rest_gate = RestGate(db=db, settings=cfg)
+        state_kwargs: dict[str, Any] = {"db": db, "settings": cfg}
+        if _accepts_kwarg(StateService, "decision_client"):
+            state_kwargs["decision_client"] = decision_client
+        state_service = StateService(**state_kwargs)
+        if getattr(state_service, "decision_client", None) is None:
+            setattr(state_service, "decision_client", decision_client)
+
+        rest_gate_kwargs: dict[str, Any] = {"db": db, "settings": cfg}
+        if _accepts_kwarg(RestGate, "decision_client"):
+            rest_gate_kwargs["decision_client"] = decision_client
+        rest_gate = RestGate(**rest_gate_kwargs)
+        if getattr(rest_gate, "decision_client", None) is None:
+            setattr(rest_gate, "decision_client", decision_client)
+
         wardrobe_service = WardrobeService(
             db=db,
             settings=cfg,
@@ -734,11 +757,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             schedule_kwargs["transit_service"] = transit_service
         if _accepts_kwarg(ScheduleService, "rest_gate"):
             schedule_kwargs["rest_gate"] = rest_gate
+        if _accepts_kwarg(ScheduleService, "decision_client"):
+            schedule_kwargs["decision_client"] = decision_client
         schedule_service = ScheduleService(**schedule_kwargs)
         if getattr(schedule_service, "transit_service", None) is None:
             setattr(schedule_service, "transit_service", transit_service)
         if getattr(schedule_service, "rest_gate", None) is None:
             setattr(schedule_service, "rest_gate", rest_gate)
+        if getattr(schedule_service, "decision_client", None) is None:
+            setattr(schedule_service, "decision_client", decision_client)
 
         # M3 services: Worldbook, Character-Isolated Long-Term Memory, AirCoordinator, optional BackstageService
         worldbook_engine = WorldbookEngine(db=db, settings=cfg)
@@ -790,10 +817,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings=cfg,
             secrets=secrets,
         )
-        persona_judge = PersonaJudge(
-            llm_client=llm_client,
-            settings=cfg,
-        )
+        persona_judge_kwargs: dict[str, Any] = {
+            "llm_client": llm_client,
+            "settings": cfg,
+        }
+        if _accepts_kwarg(PersonaJudge, "decision_client"):
+            persona_judge_kwargs["decision_client"] = decision_client
+        persona_judge = PersonaJudge(**persona_judge_kwargs)
+        if getattr(persona_judge, "decision_client", None) is None:
+            setattr(persona_judge, "decision_client", decision_client)
         push_dispatcher = PushDispatcher(
             db=db,
             settings=cfg,
@@ -815,7 +847,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         if _accepts_kwarg(ProactiveEngine, "tts_service"):
             proactive_kwargs["tts_service"] = tts_service
+        if _accepts_kwarg(ProactiveEngine, "decision_client"):
+            proactive_kwargs["decision_client"] = decision_client
         proactive_engine = ProactiveEngine(**proactive_kwargs)
+        if getattr(proactive_engine, "decision_client", None) is None:
+            setattr(proactive_engine, "decision_client", decision_client)
 
         composer_kwargs: dict[str, Any] = {
             "db": db,
@@ -867,19 +903,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             orchestrator_kwargs["transit_service"] = transit_service
         if _accepts_kwarg(TurnOrchestrator, "tv_service"):
             orchestrator_kwargs["tv_service"] = tv_service
+        if _accepts_kwarg(TurnOrchestrator, "decision_client"):
+            orchestrator_kwargs["decision_client"] = decision_client
         turn_orchestrator = TurnOrchestrator(**orchestrator_kwargs)
         if getattr(turn_orchestrator, "transit_service", None) is None:
             setattr(turn_orchestrator, "transit_service", transit_service)
         if getattr(turn_orchestrator, "tv_service", None) is None:
             setattr(turn_orchestrator, "tv_service", tv_service)
+        if getattr(turn_orchestrator, "decision_client", None) is None:
+            setattr(turn_orchestrator, "decision_client", decision_client)
         tv_service.turn_orchestrator = turn_orchestrator
 
-        encounter_service = RoomEncounterService(
-            db=db,
-            schedule_service=schedule_service,
-            map_service=map_service,
-            turn_orchestrator=turn_orchestrator,
-        )
+        encounter_kwargs: dict[str, Any] = {
+            "db": db,
+            "schedule_service": schedule_service,
+            "map_service": map_service,
+            "turn_orchestrator": turn_orchestrator,
+        }
+        if _accepts_kwarg(RoomEncounterService, "decision_client"):
+            encounter_kwargs["decision_client"] = decision_client
+        encounter_service = RoomEncounterService(**encounter_kwargs)
+        if getattr(encounter_service, "decision_client", None) is None:
+            setattr(encounter_service, "decision_client", decision_client)
         set_encounter_fn = getattr(turn_orchestrator, "set_encounter_service", None)
         if callable(set_encounter_fn):
             set_encounter_fn(encounter_service)
@@ -925,6 +970,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             bg_kwargs["push_dispatcher"] = push_dispatcher
         if "tv_service" in bg_sig.parameters or bg_has_var_kw:
             bg_kwargs["tv_service"] = tv_service
+        if "decision_client" in bg_sig.parameters or bg_has_var_kw:
+            bg_kwargs["decision_client"] = decision_client
         if "minute_sync_interval_seconds" in bg_sig.parameters or bg_has_var_kw:
             raw_minute_sync = os.environ.get(
                 "RP_TOWN_MINUTE_SYNC_INTERVAL_S",
@@ -949,6 +996,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             setattr(background_life, "push_dispatcher", push_dispatcher)
         if getattr(background_life, "tv_service", None) is None:
             setattr(background_life, "tv_service", tv_service)
+        if getattr(background_life, "decision_client", None) is None:
+            setattr(background_life, "decision_client", decision_client)
         set_wakeup_cb = getattr(schedule_service, "set_wakeup_callback", None)
         if callable(set_wakeup_cb):
             set_wakeup_cb(background_life.handle_external_wakeup)

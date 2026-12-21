@@ -242,9 +242,9 @@ async def test_v13_to_v14_lossless_idempotent_migration(tmp_path: Path) -> None:
         await run_migrations(db)
         await run_migrations(db)
 
-        assert SCHEMA_VERSION == 14
+        assert SCHEMA_VERSION == 15
         versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
-        assert versions == set(range(1, 15))
+        assert versions == set(range(1, 16))
 
         # Foreign keys must be ON and have zero violations
         fk_enabled_row = await db.fetchone("PRAGMA foreign_keys")
@@ -1271,7 +1271,7 @@ async def test_test_decision_success_and_error_structures(tmp_path: Path) -> Non
 
 def test_public_constants_contract() -> None:
     assert DECISION_PROTOCOLS == frozenset({"decision_systemone", "decision_gemini"})
-    assert DECISION_PURPOSES == frozenset({"air_judge_a", "air_judge_b"})
+    assert DECISION_PURPOSES == frozenset({"decision_default", "air_judge_a", "air_judge_b"})
     assert DEFAULT_DECISION_TIMEOUT_S == 6.0
 
 
@@ -1739,10 +1739,10 @@ async def test_p2_02_boundary_guards_on_llm_client_and_decision_client(
         wi = WireInspector(db, settings)
         llm_client = LLMClient(db, secrets, wi, settings)
 
-        # Generic LLMClient MUST reject air_judge_a / air_judge_b at resolve_route & resolve_fallback_route
+        # Generic LLMClient MUST reject decision_default / air_judge_a / air_judge_b at resolve_route & resolve_fallback_route
         caplog.clear()
         with caplog.at_level(logging.INFO, logger="app.llm.client"):
-            for air_purpose in ("air_judge_a", "air_judge_b"):
+            for air_purpose in ("decision_default", "air_judge_a", "air_judge_b"):
                 with pytest.raises(AppError) as exc_route:
                     await llm_client.resolve_route(air_purpose)
                 assert exc_route.value.code == "ERR_PROTOCOL_PURPOSE_MISMATCH"
@@ -1959,6 +1959,16 @@ async def test_p2_06_concurrent_in_flight_request_survives_pool_retirement_and_d
         assert len(created_clients) == 2
         assert created_clients[0].is_closed is False
         assert created_clients[1].is_closed is False
+
+        # 3 consecutive ConnectErrors also open the per-(provider, model) circuit; reset to test pool_1 routing.
+        with pytest.raises(AppError) as exc_circuit:
+            await client.decide(
+                purpose="air_judge_a",
+                state="BLOCKED_BY_CIRCUIT",
+                questions={"q1": DecisionQuestion(type="noul", instructions="Proceed?")},
+            )
+        assert exc_circuit.value.code == "ERR_DECISION_CIRCUIT_OPEN"
+        client.reset_circuit(provider_id="prov_drain")
 
         # New request routes to fresh pool_1 immediately
         new_res = await client.decide(
@@ -2445,5 +2455,957 @@ async def test_2b_generic_provider_auto_routing_end_to_end_and_guardrails(
             resolved_bad_fb = await client.resolve_decision_route("air_judge_a")
             assert resolved_bad_fb is not None
             assert resolved_bad_fb["fallback"] is None
+        finally:
+            await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 18. Wave 1 v15 Upgrades: URL Strip, Bidirectional Inheritance, Circuit Breaker,
+#     Transient Retry, Semaphore, Probabilities/Cached Usage, Parse Tolerances
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("protocol", "base_url", "expected"),
+    [
+        # decision_gemini strips /openai, /chat/completions, /responses, /models
+        (
+            "decision_gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+        ),
+        (
+            "decision_gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+        ),
+        (
+            "decision_gemini",
+            "https://relay.example.test/v1/chat/completions",
+            "https://relay.example.test/v1beta/decisions",
+        ),
+        (
+            "decision_gemini",
+            "https://relay.example.test/v1/responses",
+            "https://relay.example.test/v1beta/decisions",
+        ),
+        (
+            "decision_gemini",
+            "https://relay.example.test/v1/openai/models",
+            "https://relay.example.test/v1beta/decisions",
+        ),
+        # decision_systemone strips /chat/completions and /responses
+        (
+            "decision_systemone",
+            "https://sys1.example.test/v1/chat/completions",
+            "https://sys1.example.test/v1/systemone",
+        ),
+        (
+            "decision_systemone",
+            "https://sys1.example.test/v1/responses",
+            "https://sys1.example.test/v1/systemone",
+        ),
+    ],
+)
+def test_v15_build_decision_endpoint_url_strips_openai_and_chat_suffixes(
+    protocol: str,
+    base_url: str,
+    expected: str,
+) -> None:
+    assert build_decision_endpoint_url(protocol, base_url) == expected
+
+
+@pytest.mark.asyncio
+async def test_v15_probe_provider_strips_systemone_and_gemini_openai_suffixes(
+    tmp_path: Path,
+) -> None:
+    db, settings, secrets = await _setup_db_and_secrets(tmp_path)
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if "googleapis" in str(request.url):
+            return httpx.Response(200, json={"models": [{"name": "models/gemini-decision-2"}]})
+        return httpx.Response(200, json={"data": [{"id": "jev-latest"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as stub_http:  # [STUB]
+        try:
+            k_s1 = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_s1_suffix",
+                name="SysOne Suffix",
+                protocol="decision_systemone",
+                base_url="https://sys1.example.test/v1/systemone",
+                api_key="sk-sys1-probe-01",
+                models=[],
+            )
+            k_gm = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_gm_openai",
+                name="Gemini OpenAI Suffix",
+                protocol="decision_gemini",
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                api_key="AIzaFakeProbeKey0003",
+                models=[],
+            )
+            wi = WireInspector(db, settings)
+            llm_client = LLMClient(db, secrets, wi, settings, http_client=stub_http)
+
+            r_s1 = await llm_client.probe_provider("prov_s1_suffix", key_id=k_s1)
+            assert r_s1["ok"] is True
+            assert r_s1["models"] == ["jev-latest"]
+
+            r_gm = await llm_client.probe_provider("prov_gm_openai", key_id=k_gm)
+            assert r_gm["ok"] is True
+            assert r_gm["models"] == ["gemini-decision-2"]
+
+            assert seen_urls == [
+                "https://sys1.example.test/v1/models",
+                "https://generativelanguage.googleapis.com/v1beta/models",
+            ]
+        finally:
+            await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v15_decision_default_bidirectional_inheritance_fallback_dedup_and_active_check(
+    tmp_path: Path,
+) -> None:
+    db, settings, secrets = await _setup_db_and_secrets(tmp_path)
+    try:
+        k1 = await _insert_provider(
+            db,
+            secrets,
+            provider_id="prov_d1",
+            name="D1",
+            protocol="decision_gemini",
+            base_url="https://d1.example.test/v1beta",
+            models=["gemini-decision-2"],
+        )
+        k2 = await _insert_provider(
+            db,
+            secrets,
+            provider_id="prov_d2",
+            name="D2",
+            protocol="decision_systemone",
+            base_url="https://d2.example.test/v1",
+            models=["jev-latest"],
+        )
+        k_chat = await _insert_provider(
+            db,
+            secrets,
+            provider_id="prov_chat",
+            name="Chat",
+            protocol="openai_chat",
+            base_url="https://chat.example.test/v1",
+            models=["gpt-4o"],
+        )
+        # utility_default configured, decision routes all unset -> has_active_decision_route is False
+        await _set_route(db, purpose="utility_default", provider_id="prov_chat", provider_key_id=k_chat, model_id="gpt-4o")
+        client = DecisionClient(db, settings, secrets=secrets)
+        assert await client.has_active_decision_route() is False
+        assert await client.has_active_decision_route("air_judge_a") is False
+
+        # 1) Legacy compatibility: only air_judge_b configured -> decision_default inherits air_judge_b,
+        #    while air_judge_a does NOT cross-inherit air_judge_b!
+        await _set_route(db, purpose="air_judge_b", provider_id="prov_d2", provider_key_id=k2, model_id="jev-latest")
+        dd_from_b = await client.resolve_decision_route("decision_default")
+        assert dd_from_b is not None
+        assert dd_from_b["inherited"] is True
+        assert dd_from_b["resolved_from_purpose"] == "air_judge_b"
+        assert dd_from_b["provider_id"] == "prov_d2"
+        assert await client.resolve_decision_route("air_judge_a") is None
+        assert await client.has_active_decision_route("decision_default") is True
+
+        # Legacy priority: air_judge_a takes priority over air_judge_b when decision_default is unset
+        await _set_route(db, purpose="air_judge_a", provider_id="prov_d1", provider_key_id=k1, model_id="gemini-decision-2")
+        dd_from_a = await client.resolve_decision_route("decision_default")
+        assert dd_from_a is not None
+        assert dd_from_a["inherited"] is True
+        assert dd_from_a["resolved_from_purpose"] == "air_judge_a"
+        assert dd_from_a["provider_id"] == "prov_d1"
+
+        # 2) Configure decision_default (with fallback=prov_d2) & clear air_judge_a -> air_judge_a inherits decision_default
+        await _set_route(
+            db,
+            purpose="decision_default",
+            provider_id="prov_d1",
+            provider_key_id=k1,
+            model_id="gemini-decision-2",
+            fallback_provider_id="prov_d2",
+            fallback_provider_key_id=k2,
+            fallback_model_id="jev-latest",
+        )
+        await _set_route(db, purpose="air_judge_a", provider_id=None, model_id=None)
+        aj_a_inh = await client.resolve_decision_route("air_judge_a")
+        assert aj_a_inh is not None
+        assert aj_a_inh["inherited"] is True
+        assert aj_a_inh["resolved_from_purpose"] == "decision_default"
+        assert aj_a_inh["provider_id"] == "prov_d1"
+        assert aj_a_inh["fallback"] is not None
+        assert aj_a_inh["fallback"]["provider_id"] == "prov_d2"
+
+        # 3) air_judge_b configured with prov_d2 (same as decision_default's fallback) & no own fallback ->
+        #    fallback inheritance MUST deduplicate to prevent self-loop!
+        aj_b_self_dedup = await client.resolve_decision_route("air_judge_b")
+        assert aj_b_self_dedup is not None
+        assert aj_b_self_dedup["inherited"] is False
+        assert aj_b_self_dedup["provider_id"] == "prov_d2"
+        assert aj_b_self_dedup["fallback"] is None
+
+        # 4) air_judge_a configured with a distinct model & no own fallback -> transparently inherits decision_default fallback!
+        await _set_route(
+            db,
+            purpose="air_judge_a",
+            provider_id="prov_d1",
+            provider_key_id=k1,
+            model_id="gemini-decision-custom",
+        )
+        aj_a_own = await client.resolve_decision_route("air_judge_a")
+        assert aj_a_own is not None
+        assert aj_a_own["inherited"] is False
+        assert aj_a_own["model_id"] == "gemini-decision-custom"
+        assert aj_a_own["fallback"] is not None
+        assert aj_a_own["fallback"]["provider_id"] == "prov_d2"
+        assert aj_a_own["fallback"]["model_id"] == "jev-latest"
+    finally:
+        await db.close()
+
+
+def test_v15_parse_decision_response_casefold_bool_and_cached_tokens(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    expected = {
+        "q_case": DecisionQuestion(type="choice", instructions="Pick", criteria={"yes": "Yes", "no": "No"}),
+        "q_bool": DecisionQuestion(type="choice", instructions="Bool", criteria={"true": "T", "false": "F"}),
+    }
+    raw = {
+        "answers": {
+            "q_case": {"type": "choice", "choice": "YES", "probabilities": {"yes": 0.87654, "no": 0.12346}},
+            "q_bool": {"type": "choice", "choice": True},
+        },
+        "usage": {
+            "prompt_tokens": 200,
+            "completion_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 120},
+        },
+    }
+    with caplog.at_level(logging.INFO, logger="app.llm.decision_client"):
+        answers, usage = parse_decision_response(raw, expected)
+
+    assert answers["q_case"].choice == "yes"
+    assert answers["q_bool"].choice == "true"
+    assert usage == {"input_tokens": 200, "output_tokens": 0, "total_tokens": 200, "cached_tokens": 120}
+    assert any("case-fold" in r.message for r in caplog.records)
+
+    # Ambiguous case-fold MUST fail
+    with pytest.raises(AppError) as exc_amb:
+        parse_decision_response(
+            {"answers": {"q_amb": {"choice": "YES"}}},
+            {"q_amb": DecisionQuestion(type="choice", instructions="Pick", criteria={"Yes": "1", "yes": "2"})},
+        )
+    assert exc_amb.value.code == "ERR_DECISION_PARSE_ERROR"
+
+    # JSON bool MUST still fail when "true"/"false" not in criteria
+    with pytest.raises(AppError) as exc_bool:
+        parse_decision_response(
+            {"answers": {"q_yn": {"choice": True}}},
+            {"q_yn": DecisionQuestion(type="choice", instructions="Pick", criteria={"yes": "Y", "no": "N"})},
+        )
+    assert exc_bool.value.code == "ERR_DECISION_PARSE_ERROR"
+
+    # Gemini usageMetadata cachedContentTokenCount preserved
+    _, gem_usage = parse_decision_response(
+        {
+            "answers": {"q_n": {"noul": 0.5}},
+            "usageMetadata": {
+                "promptTokenCount": 300,
+                "candidatesTokenCount": 0,
+                "totalTokenCount": 300,
+                "cachedContentTokenCount": 180,
+            },
+        },
+        {"q_n": DecisionQuestion(type="noul", instructions="N?")},
+    )
+    assert gem_usage["cached_tokens"] == 180
+
+
+@pytest.mark.asyncio
+async def test_v15_decide_character_id_task_probabilities_fallback_429_408_parse_and_deadline(
+    tmp_path: Path,
+) -> None:
+    db, settings, secrets = await _setup_db_and_secrets(tmp_path)
+    primary_behavior = {"mode": "429"}
+    seen_timeouts: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        read_to = request.extensions.get("timeout", {}).get("read")
+        if isinstance(read_to, (int, float)):
+            seen_timeouts.append(float(read_to))
+        if "primary.example.test" in url:
+            if primary_behavior["mode"] == "429":
+                return httpx.Response(429, json={"error": {"message": "rate limited"}})
+            if primary_behavior["mode"] == "408":
+                return httpx.Response(408, json={"error": {"message": "request timeout"}})
+            if primary_behavior["mode"] == "bad_json":
+                return httpx.Response(200, text="<html>not json</html>")
+            return httpx.Response(403, json={"error": {"message": "forbidden"}})
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "should_send": {
+                        "type": "choice",
+                        "choice": "send",
+                        "probabilities": {"send": 0.91234, "drop": 0.08766},
+                        "confidence": 0.91234,
+                    }
+                },
+                "usage": {"input_tokens": 110, "output_tokens": 0, "cached_tokens": 40},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as stub_http:  # [STUB]
+        try:
+            k1 = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_p1",
+                name="P1",
+                protocol="decision_systemone",
+                base_url="https://primary.example.test/v1",
+                models=["jev-1"],
+            )
+            k2 = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_fb2",
+                name="FB2",
+                protocol="decision_gemini",
+                base_url="https://fallback.example.test/v1beta",
+                models=["gemini-decision-2"],
+            )
+            await _set_route(
+                db,
+                purpose="decision_default",
+                provider_id="prov_p1",
+                provider_key_id=k1,
+                model_id="jev-1",
+                fallback_provider_id="prov_fb2",
+                fallback_provider_key_id=k2,
+                fallback_model_id="gemini-decision-2",
+                params={"timeout_s": 9.0},
+            )
+            wi = WireInspector(db, settings)
+            client = DecisionClient(db, settings, secrets=secrets, wire_inspector=wi, http_client=stub_http)
+            qs = {
+                "should_send": DecisionQuestion(
+                    type="choice", instructions="Send?", criteria={"send": "Yes", "drop": "No"}
+                )
+            }
+
+            # 1) 429 triggers fallback; route timeout_s=9.0 used when timeout_s=None; task & character_id persisted
+            res_429 = await client.decide(
+                purpose="decision_default",
+                state="Proactive draft",
+                questions=qs,
+                character_id="char_alpha",
+                task="persona_judge",
+            )
+            assert res_429.provider_id == "prov_fb2"
+            assert res_429.usage["cached_tokens"] == 40
+            assert seen_timeouts[0] == pytest.approx(9.0, abs=0.15)
+            assert seen_timeouts[0] <= 9.0
+            assert seen_timeouts[1] >= 1.5
+
+            fb_trace = await wi.get_trace(res_429.trace_id)
+            assert fb_trace is not None
+            assert fb_trace["character_id"] == "char_alpha"
+            assert fb_trace["manifest"]["task"] == "persona_judge"
+            assert fb_trace["response_meta"]["answers"]["should_send"]["probabilities"] == {
+                "send": 0.9123,
+                "drop": 0.0877,
+            }
+            primary_tid = fb_trace["response_meta"]["fallback_from_trace_id"]
+            primary_trace = await wi.get_trace(primary_tid)
+            assert primary_trace is not None
+            assert primary_trace["character_id"] == "char_alpha"
+            assert primary_trace["response_meta"]["fallback_triggered"] is True
+
+            # 2) 408 and ERR_DECISION_PARSE_ERROR also trigger fallback; explicit timeout_s=2.0 overrides route param
+            for mode in ("408", "bad_json"):
+                seen_timeouts.clear()
+                primary_behavior["mode"] = mode
+                res = await client.decide(
+                    purpose="decision_default",
+                    state="Draft",
+                    questions=qs,
+                    timeout_s=2.0,
+                )
+                assert res.provider_id == "prov_fb2"
+                assert seen_timeouts[0] == pytest.approx(2.0, abs=0.15)
+                assert seen_timeouts[0] <= 2.0
+                assert seen_timeouts[1] >= 1.5
+
+            # 3) 403 does NOT trigger fallback
+            primary_behavior["mode"] = "403"
+            with pytest.raises(AppError) as exc_403:
+                await client.decide(purpose="decision_default", state="Draft", questions=qs)
+            assert exc_403.value.code == "ERR_DECISION_UPSTREAM_HTTP"
+            assert exc_403.value.status_code == 403
+        finally:
+            await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v15_circuit_breaker_transient_retry_semaphore_and_disabled_test_notice(
+    tmp_path: Path,
+) -> None:
+    db, settings, secrets = await _setup_db_and_secrets(tmp_path)
+    state = {"mode": "fail_503", "primary_hits": 0, "fallback_hits": 0, "transient_attempts": 0}
+    in_flight = 0
+    max_observed = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_observed
+        url = str(request.url)
+        if "sem.example.test" in url:
+            in_flight += 1
+            max_observed = max(max_observed, in_flight)
+            try:
+                await asyncio.sleep(0.05)
+                return httpx.Response(200, json={"answers": {"q1": {"noul": 0.5}}})
+            finally:
+                in_flight -= 1
+
+        if "transient.example.test" in url:
+            state["transient_attempts"] += 1
+            if state["transient_attempts"] == 1:
+                raise httpx.RemoteProtocolError("server disconnected mid-stream [STUB]")
+            return httpx.Response(200, json={"answers": {"q1": {"noul": 0.88}}})
+
+        if "fallback.example.test" in url:
+            state["fallback_hits"] += 1
+            return httpx.Response(200, json={"answers": {"q1": {"noul": 0.77}}})
+
+        if "disabled.example.test" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "check_choice": {"choice": "yes", "probabilities": {"yes": 0.9, "no": 0.1}},
+                        "check_noul": {"noul": 0.85},
+                    }
+                },
+            )
+
+        state["primary_hits"] += 1
+        if state["mode"] == "fail_503":
+            return httpx.Response(503, json={"error": {"message": "down"}})
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "q1": {"noul": 0.65},
+                    "check_choice": {"choice": "yes", "probabilities": {"yes": 0.9, "no": 0.1}},
+                    "check_noul": {"noul": 0.85},
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as stub_http:  # [STUB]
+        try:
+            k_p = await _insert_provider(
+                db, secrets, provider_id="prov_cb_p", name="CB Primary",
+                protocol="decision_systemone", base_url="https://cb.example.test/v1", models=["jev-cb"],
+            )
+            k_fb = await _insert_provider(
+                db, secrets, provider_id="prov_cb_fb", name="CB FB",
+                protocol="decision_gemini", base_url="https://fallback.example.test/v1beta", models=["gemini-decision-2"],
+            )
+            k_tr = await _insert_provider(
+                db, secrets, provider_id="prov_tr", name="Transient",
+                protocol="decision_systemone", base_url="https://transient.example.test/v1", models=["jev-tr"],
+            )
+            k_sem = await _insert_provider(
+                db, secrets, provider_id="prov_sem", name="Sem",
+                protocol="decision_systemone", base_url="https://sem.example.test/v1", models=["jev-sem"],
+            )
+            k_dis = await _insert_provider(
+                db, secrets, provider_id="prov_dis", name="Disabled Dec",
+                protocol="decision_systemone", base_url="https://disabled.example.test/v1", models=["jev-dis"],
+                enabled=0,
+            )
+
+            wi = WireInspector(db, settings)
+            client = DecisionClient(
+                db,
+                settings,
+                secrets=secrets,
+                wire_inspector=wi,
+                http_client=stub_http,
+                max_concurrent=2,
+                circuit_failure_threshold=3,
+                circuit_cooldown_s=0.08,
+            )
+            q_noul = {"q1": DecisionQuestion(type="noul", instructions="Go?")}
+
+            # 1) Circuit breaker: 3 failures -> OPEN -> 4th call fails fast with 0 HTTP calls
+            await _set_route(db, purpose="decision_default", provider_id="prov_cb_p", provider_key_id=k_p, model_id="jev-cb")
+            for _ in range(3):
+                with pytest.raises(AppError) as e:
+                    await client.decide(purpose="decision_default", state="S", questions=q_noul)
+                assert e.value.code == "ERR_DECISION_UPSTREAM_HTTP"
+            assert state["primary_hits"] == 3
+
+            with pytest.raises(AppError) as e_open:
+                await client.decide(purpose="decision_default", state="S", questions=q_noul)
+            assert e_open.value.code == "ERR_DECISION_CIRCUIT_OPEN"
+            assert state["primary_hits"] == 3  # 0 extra HTTP calls while OPEN
+
+            # With a distinct fallback configured, OPEN primary immediately routes to fallback!
+            await _set_route(
+                db,
+                purpose="decision_default",
+                provider_id="prov_cb_p",
+                provider_key_id=k_p,
+                model_id="jev-cb",
+                fallback_provider_id="prov_cb_fb",
+                fallback_provider_key_id=k_fb,
+                fallback_model_id="gemini-decision-2",
+            )
+            res_fb = await client.decide(purpose="decision_default", state="S", questions=q_noul)
+            assert res_fb.provider_id == "prov_cb_fb"
+            assert state["primary_hits"] == 3
+            assert state["fallback_hits"] == 1
+
+            # Wait for cooldown expiry -> half-open probe succeeds and closes circuit
+            state["mode"] = "ok"
+            await asyncio.sleep(0.10)
+            res_rec = await client.decide(purpose="decision_default", state="S", questions=q_noul)
+            assert res_rec.provider_id == "prov_cb_p"
+            assert state["primary_hits"] == 4
+
+            # Re-open circuit and verify test_decision success clears circuit immediately
+            state["mode"] = "fail_503"
+            for _ in range(3):
+                with pytest.raises(AppError):
+                    await client.decide(purpose="decision_default", state="S", questions=q_noul, allow_fallback=False)
+            assert client._check_circuit_open("prov_cb_p", "jev-cb") is not None
+            state["mode"] = "ok"
+            td_ok = await client.test_decision(provider_id="prov_cb_p", model_id="jev-cb", provider_key_id=k_p)
+            assert td_ok["ok"] is True
+            assert client._check_circuit_open("prov_cb_p", "jev-cb") is None
+
+            # 2) Transient RemoteProtocolError fast-retries once and succeeds
+            await _set_route(db, purpose="decision_default", provider_id="prov_tr", provider_key_id=k_tr, model_id="jev-tr")
+            res_tr = await client.decide(purpose="decision_default", state="S", questions=q_noul, timeout_s=4.0)
+            assert res_tr.answers["q1"].noul == pytest.approx(0.88)
+            assert state["transient_attempts"] == 2
+            tr_trace = await wi.get_trace(res_tr.trace_id)
+            assert tr_trace is not None and tr_trace["response_meta"]["retries"] == 1
+
+            # 3) Semaphore bounds max concurrent in-flight calls to 2
+            await _set_route(db, purpose="decision_default", provider_id="prov_sem", provider_key_id=k_sem, model_id="jev-sem")
+            await asyncio.gather(
+                *(client.decide(purpose="decision_default", state=f"S{i}", questions=q_noul) for i in range(6))
+            )
+            assert max_observed == 2
+
+            # 4) test_decision on disabled provider attaches clear notice
+            td_dis = await client.test_decision(provider_id="prov_dis", model_id="jev-dis", provider_key_id=k_dis)
+            assert td_dis["ok"] is True
+            assert td_dis["provider_enabled"] is False
+            assert "已停用" in str(td_dis["message"])
+            assert "已停用" in str(td_dis["warning"])
+        finally:
+            await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v15_task_cancel_writes_shielded_aborted_trace_without_tripping_circuit(
+    tmp_path: Path,
+) -> None:
+    db, settings, secrets = await _setup_db_and_secrets(tmp_path)
+    started = asyncio.Event()
+
+    async def slow_handler(_request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.sleep(5.0)
+        return httpx.Response(200, json={"answers": {"q1": {"noul": 0.5}}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow_handler)) as stub_http:  # [STUB]
+        try:
+            k1 = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_shield",
+                name="Shield",
+                protocol="decision_systemone",
+                base_url="https://shield.example.test/v1",
+                models=["jev-shield"],
+            )
+            await _set_route(
+                db,
+                purpose="decision_default",
+                provider_id="prov_shield",
+                provider_key_id=k1,
+                model_id="jev-shield",
+            )
+            wi = WireInspector(db, settings)
+            client = DecisionClient(db, settings, secrets=secrets, wire_inspector=wi, http_client=stub_http)
+
+            task = asyncio.create_task(
+                client.decide(
+                    purpose="decision_default",
+                    state="Wait",
+                    questions={"q1": DecisionQuestion(type="noul", instructions="Go?")},
+                    character_id="char_cancel",
+                    task="shield_test",
+                )
+            )
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            # Allow shielded write to settle and verify aborted trace persisted & circuit NOT tripped
+            await asyncio.sleep(0.05)
+            traces = await wi.list_traces(purpose="decision_default", limit=5)
+            assert len(traces) == 1
+            assert traces[0]["status"] == "aborted"
+            assert traces[0]["character_id"] == "char_cancel"
+            assert traces[0]["manifest"]["task"] == "shield_test"
+            assert client._circuit_failures == {}
+        finally:
+            await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 19. Codex Review Regression Tests: P1-2 (Semaphore Deadline) & P2-1 (Half-Open Single Probe)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_p1_2_semaphore_queue_timeout_post_acquire_budget_and_first_attempt_remaining(
+    tmp_path: Path,
+) -> None:
+    db, settings, secrets = await _setup_db_and_secrets(tmp_path)
+    primary_started = asyncio.Event()
+    release_primary = asyncio.Event()
+    hits = {"primary": 0, "fallback": 0}
+    seen_read_timeouts: list[float] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        read_to = request.extensions.get("timeout", {}).get("read")
+        if isinstance(read_to, (int, float)):
+            seen_read_timeouts.append(float(read_to))
+        if "fallback.example.test" in url:
+            hits["fallback"] += 1
+            return httpx.Response(200, json={"answers": {"q1": {"noul": 0.9}}})
+        hits["primary"] += 1
+        if hits["primary"] == 1:
+            primary_started.set()
+            await release_primary.wait()
+        return httpx.Response(200, json={"answers": {"q1": {"noul": 0.6}}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as stub_http:  # [STUB]
+        try:
+            k_p = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_p12",
+                name="P12 Primary",
+                protocol="decision_systemone",
+                base_url="https://p12.example.test/v1",
+                models=["jev-p12"],
+            )
+            k_fb = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_p12_fb",
+                name="P12 Fallback",
+                protocol="decision_gemini",
+                base_url="https://fallback.example.test/v1beta",
+                models=["gemini-decision-2"],
+            )
+            await _set_route(
+                db,
+                purpose="decision_default",
+                provider_id="prov_p12",
+                provider_key_id=k_p,
+                model_id="jev-p12",
+                fallback_provider_id="prov_p12_fb",
+                fallback_provider_key_id=k_fb,
+                fallback_model_id="gemini-decision-2",
+            )
+            wi = WireInspector(db, settings)
+            client = DecisionClient(
+                db,
+                settings,
+                secrets=secrets,
+                wire_inspector=wi,
+                http_client=stub_http,
+                max_concurrent=1,
+                circuit_failure_threshold=2,
+                circuit_cooldown_s=30.0,
+            )
+            q_noul = {"q1": DecisionQuestion(type="noul", instructions="Go?")}
+
+            # Case A: Semaphore saturated -> queued caller fails fast on deadline,
+            # does NOT trigger >=1.5s fallback, does NOT pollute circuit breaker!
+            holder_task = asyncio.create_task(
+                client.decide(purpose="decision_default", state="Hold", questions=q_noul, timeout_s=5.0)
+            )
+            await primary_started.wait()
+
+            t0 = time.monotonic()
+            with pytest.raises(AppError) as exc_q:
+                await client.decide(
+                    purpose="decision_default",
+                    state="QueuedTimeout",
+                    questions=q_noul,
+                    timeout_s=0.5,
+                )
+            elapsed_q = time.monotonic() - t0
+            assert exc_q.value.code == "ERR_DECISION_QUEUE_TIMEOUT"
+            assert exc_q.value.status_code == 504
+            assert elapsed_q < 1.1, f"Local queue timeout should fail fast without fallback stall (took {elapsed_q:.2f}s)"
+            assert hits == {"primary": 1, "fallback": 0}
+            assert client._circuit_failures == {}
+            assert client._circuit_open_until == {}
+
+            q_trace_id = exc_q.value.detail["trace_id"]
+            q_trace = await wi.get_trace(q_trace_id)
+            assert q_trace is not None
+            assert q_trace["status"] == "error"
+            assert q_trace["response_meta"]["error_code"] == "ERR_DECISION_QUEUE_TIMEOUT"
+
+            release_primary.set()
+            holder_res = await holder_task
+            assert holder_res.provider_id == "prov_p12"
+
+            # Case B: Permit acquired right before deadline (remaining_s <= 0.05) -> fails fast with 0 HTTP & 0 circuit pollution
+            await client._concurrency_sem.acquire()
+
+            async def _release_just_before_expiry() -> None:
+                await asyncio.sleep(0.47)
+                client._concurrency_sem.release()
+
+            rel_task = asyncio.create_task(_release_just_before_expiry())
+            try:
+                with pytest.raises(AppError) as exc_post:
+                    await client.decide(
+                        purpose="decision_default",
+                        state="PostSemExhausted",
+                        questions=q_noul,
+                        timeout_s=0.5,
+                    )
+            finally:
+                await rel_task
+            assert exc_post.value.code == "ERR_DECISION_QUEUE_TIMEOUT"
+            assert exc_post.value.detail["stage"] in ("semaphore_queue", "post_semaphore_budget")
+            assert hits == {"primary": 1, "fallback": 0}
+            assert client._circuit_failures == {}
+
+            # Case C: Permit held 0.6s out of timeout_s=2.0 -> first attempt uses remaining budget (~1.4s), NOT full 2.0s!
+            seen_read_timeouts.clear()
+            await client._concurrency_sem.acquire()
+
+            async def _release_after_06s() -> None:
+                await asyncio.sleep(0.6)
+                client._concurrency_sem.release()
+
+            rel_task_c = asyncio.create_task(_release_after_06s())
+            try:
+                res_c = await client.decide(
+                    purpose="decision_default",
+                    state="RemainingBudget",
+                    questions=q_noul,
+                    timeout_s=2.0,
+                )
+            finally:
+                await rel_task_c
+            assert res_c.provider_id == "prov_p12"
+            assert len(seen_read_timeouts) == 1
+            assert 0.5 <= seen_read_timeouts[0] <= 1.6, (
+                f"Expected first attempt timeout to reflect remaining budget (~1.4s), got {seen_read_timeouts[0]:.3f}s"
+            )
+            assert not client._concurrency_sem.locked()
+        finally:
+            release_primary.set()
+            await db.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_1_half_open_single_probe_anti_herd_cancel_release_and_post_semaphore_recheck(
+    tmp_path: Path,
+) -> None:
+    db, settings, secrets = await _setup_db_and_secrets(tmp_path)
+    behavior: dict[str, Any] = {
+        "mode": "503",
+        "hits": 0,
+        "gate": None,
+        "started": None,
+    }
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        behavior["hits"] += 1
+        started_ev = behavior.get("started")
+        if isinstance(started_ev, asyncio.Event):
+            started_ev.set()
+        gate_ev = behavior.get("gate")
+        if isinstance(gate_ev, asyncio.Event):
+            await gate_ev.wait()
+        if behavior["mode"] == "503":
+            return httpx.Response(503, json={"error": {"message": "upstream down"}})
+        return httpx.Response(200, json={"answers": {"q1": {"noul": 0.72}}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as stub_http:  # [STUB]
+        try:
+            k_p = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_ho",
+                name="HalfOpen Primary",
+                protocol="decision_systemone",
+                base_url="https://ho.example.test/v1",
+                models=["jev-ho"],
+            )
+            await _set_route(
+                db,
+                purpose="decision_default",
+                provider_id="prov_ho",
+                provider_key_id=k_p,
+                model_id="jev-ho",
+            )
+            wi = WireInspector(db, settings)
+            client = DecisionClient(
+                db,
+                settings,
+                secrets=secrets,
+                wire_inspector=wi,
+                http_client=stub_http,
+                max_concurrent=4,
+                circuit_failure_threshold=2,
+                circuit_cooldown_s=0.06,
+            )
+            q_noul = {"q1": DecisionQuestion(type="noul", instructions="Probe?")}
+
+            # 1) Trip circuit OPEN with 2 failures, then wait for cooldown expiry
+            for _ in range(2):
+                with pytest.raises(AppError) as e:
+                    await client.decide(purpose="decision_default", state="Fail", questions=q_noul)
+                assert e.value.code == "ERR_DECISION_UPSTREAM_HTTP"
+            assert behavior["hits"] == 2
+            assert client._check_circuit_open("prov_ho", "jev-ho") is not None
+
+            await asyncio.sleep(0.08)
+
+            # 2) Anti-thundering-herd: 4 concurrent calls after cooldown -> ONLY 1 probe reaches upstream!
+            probe_started = asyncio.Event()
+            probe_gate = asyncio.Event()
+            behavior["mode"] = "ok"
+            behavior["started"] = probe_started
+            behavior["gate"] = probe_gate
+
+            probe_tasks = [
+                asyncio.create_task(
+                    client.decide(purpose="decision_default", state=f"Herd{i}", questions=q_noul)
+                )
+                for i in range(4)
+            ]
+            await probe_started.wait()
+            await asyncio.sleep(0.03)
+
+            assert behavior["hits"] == 3, f"Expected strictly 1 half-open probe, got {behavior['hits'] - 2}"
+            assert ("prov_ho", "jev-ho") in client._circuit_probe_in_flight
+
+            probe_gate.set()
+            outcomes = await asyncio.gather(*probe_tasks, return_exceptions=True)
+            successes = [o for o in outcomes if isinstance(o, DecisionResult)]
+            circuit_errs = [
+                o for o in outcomes if isinstance(o, AppError) and o.code == "ERR_DECISION_CIRCUIT_OPEN"
+            ]
+            assert len(successes) == 1
+            assert len(circuit_errs) == 3
+            assert all(e.detail.get("probe_in_flight") is True for e in circuit_errs)
+            assert client._circuit_probe_in_flight == set()
+            assert client._check_circuit_open("prov_ho", "jev-ho") is None
+
+            # 3) Half-open probe CancelledError MUST release probe_in_flight without closing or stalling circuit
+            behavior["mode"] = "503"
+            behavior["started"] = None
+            behavior["gate"] = None
+            for _ in range(2):
+                with pytest.raises(AppError):
+                    await client.decide(purpose="decision_default", state="FailAgain", questions=q_noul)
+            await asyncio.sleep(0.08)
+
+            cancel_started = asyncio.Event()
+            cancel_gate = asyncio.Event()
+            behavior["started"] = cancel_started
+            behavior["gate"] = cancel_gate
+
+            cancel_probe = asyncio.create_task(
+                client.decide(purpose="decision_default", state="CancelProbe", questions=q_noul)
+            )
+            await cancel_started.wait()
+            assert ("prov_ho", "jev-ho") in client._circuit_probe_in_flight
+            cancel_probe.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_probe
+            assert client._circuit_probe_in_flight == set()
+
+            # Next request can now probe and recover cleanly
+            behavior["mode"] = "ok"
+            behavior["started"] = None
+            behavior["gate"] = None
+            rec = await client.decide(purpose="decision_default", state="RecoverAfterCancel", questions=q_noul)
+            assert rec.answers["q1"].noul == pytest.approx(0.72)
+            assert client._circuit_probe_in_flight == set()
+
+            # 4) Post-semaphore circuit re-check: queued waiter MUST NOT send HTTP if circuit opened while waiting!
+            client_one = DecisionClient(
+                db,
+                settings,
+                secrets=secrets,
+                wire_inspector=wi,
+                http_client=stub_http,
+                max_concurrent=1,
+                circuit_failure_threshold=1,
+                circuit_cooldown_s=5.0,
+            )
+            behavior["hits"] = 0
+            behavior["mode"] = "503"
+            s1 = asyncio.Event()
+            g1 = asyncio.Event()
+            behavior["started"] = s1
+            behavior["gate"] = g1
+
+            first_task = asyncio.create_task(
+                client_one.decide(purpose="decision_default", state="FirstFails", questions=q_noul)
+            )
+            await s1.wait()
+
+            # Second task enters while circuit is still closed, queues on semaphore
+            second_task = asyncio.create_task(
+                client_one.decide(purpose="decision_default", state="QueuedBehind", questions=q_noul)
+            )
+            await asyncio.sleep(0.03)
+            g1.set()
+
+            with pytest.raises(AppError) as e_first:
+                await first_task
+            assert e_first.value.code == "ERR_DECISION_UPSTREAM_HTTP"
+
+            with pytest.raises(AppError) as e_second:
+                await second_task
+            assert e_second.value.code == "ERR_DECISION_CIRCUIT_OPEN"
+            assert behavior["hits"] == 1, "Queued waiter must re-check circuit after semaphore acquire and send 0 HTTP"
         finally:
             await db.close()

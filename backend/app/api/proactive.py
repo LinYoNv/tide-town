@@ -100,7 +100,12 @@ def _get_proactive_engine(request: Request) -> ProactiveEngine:
         return cached
 
     dispatcher = _get_push_dispatcher(request)
-    judge = PersonaJudge(llm_client=container.llm_client, settings=container.settings)
+    decision_client = getattr(container, "decision_client", None)
+    judge = PersonaJudge(
+        llm_client=container.llm_client,
+        settings=container.settings,
+        decision_client=decision_client,
+    )
     engine = ProactiveEngine(
         db=container.db,
         settings=container.settings,
@@ -110,6 +115,7 @@ def _get_proactive_engine(request: Request) -> ProactiveEngine:
         dispatcher=dispatcher,
         llm_client=container.llm_client,
         ws_hub=container.ws_hub,
+        decision_client=decision_client,
     )
     request.app.state.proactive_engine = engine
     return engine

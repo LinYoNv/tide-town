@@ -38,12 +38,12 @@ from app.config import AppError, Settings
 from app.db.crypto import SecretManager, redact_headers
 from app.db.database import Database
 from app.llm.client import normalize_gemini_base_url, redact_url_secrets, resolve_provider_key
+from app.llm.route_registry import DECISION_PURPOSES
 from app.llm.wire_inspector import WireInspector
 
 logger = logging.getLogger(__name__)
 
 DECISION_PROTOCOLS: frozenset[str] = frozenset({"decision_systemone", "decision_gemini"})
-DECISION_PURPOSES: frozenset[str] = frozenset({"air_judge_a", "air_judge_b"})
 _GENERIC_OPENAI_DECISION_COMPAT_PROTOCOLS: frozenset[str] = frozenset(
     {"openai_chat", "openai_responses"}
 )
@@ -57,6 +57,14 @@ SYSTEMONE_DECISION_MODEL_RE: re.Pattern[str] = re.compile(
 )
 _SUPPORTED_DECISION_QUESTION_TYPES: frozenset[str] = frozenset({"noul", "choice", "score"})
 DEFAULT_DECISION_TIMEOUT_S: float = 6.0
+DECISION_ROUTE_MIN_TIMEOUT_S: float = 1.0
+DECISION_ROUTE_MAX_TIMEOUT_S: float = 30.0
+DECISION_FALLBACK_MIN_TIMEOUT_S: float = 1.5
+DECISION_MAX_CONCURRENT_REQUESTS: int = 12
+DECISION_CIRCUIT_FAILURE_THRESHOLD: int = 3
+DECISION_CIRCUIT_COOLDOWN_S: float = 30.0
+DECISION_TRANSIENT_RETRY_DELAY_S: float = 0.12
+DECISION_TRANSIENT_RETRY_MIN_REMAINING_S: float = 1.5
 
 DECISION_HTTP_MAX_CONNECTIONS: int = 24
 DECISION_HTTP_MAX_KEEPALIVE_CONNECTIONS: int = 12
@@ -445,6 +453,15 @@ def build_decision_endpoint_url(protocol: str, base_url: str) -> str:
     path = parts.path.rstrip("/")
 
     if clean_protocol == "decision_systemone":
+        while True:
+            stripped = False
+            for suffix in ("/chat/completions", "/responses"):
+                if path.endswith(suffix):
+                    path = path[: -len(suffix)].rstrip("/")
+                    stripped = True
+                    break
+            if not stripped:
+                break
         if not path.endswith("/systemone"):
             path = f"{path}/systemone"
         return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
@@ -453,9 +470,16 @@ def build_decision_endpoint_url(protocol: str, base_url: str) -> str:
     if path.endswith("/decisions") or path.endswith("/decisions:create"):
         return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
-    # Strip accidental trailing `/models` segment so Gemini base URLs resolve cleanly to `/v1beta/decisions`.
-    if path.endswith("/models"):
-        path = path[: -len("/models")].rstrip("/")
+    # Strip trailing OpenAI-compat/chat/models segments so Gemini base URLs resolve cleanly to `/v1beta/decisions`.
+    while True:
+        stripped = False
+        for suffix in ("/chat/completions", "/responses", "/models", "/openai"):
+            if path.endswith(suffix):
+                path = path[: -len(suffix)].rstrip("/")
+                stripped = True
+                break
+        if not stripped:
+            break
 
     # Google Decisions API lives under v1beta; upgrade trailing `/v1` base paths to `/v1beta`.
     if path == "/v1" or path.endswith("/v1"):
@@ -531,8 +555,8 @@ def _parse_unit_probability(
 def _normalize_decision_usage(data: dict[str, Any]) -> dict[str, int]:
     """Allowlist-normalize SystemOne (`usage`) and Gemini (`usage` / `usageMetadata`) token counters.
 
-    Strictly retains only non-negative integer ``input_tokens``, ``output_tokens``, and ``total_tokens``;
-    never copies arbitrary unknown upstream fields.
+    Strictly retains only non-negative integer ``input_tokens``, ``output_tokens``, ``total_tokens``,
+    and optional ``cached_tokens`` (only when reported by upstream); never copies unknown fields.
     """
     usage: dict[str, int] = {}
     raw_usage = data.get("usage")
@@ -555,6 +579,7 @@ def _normalize_decision_usage(data: dict[str, Any]) -> dict[str, int]:
     in_tokens: int | None = None
     out_tokens: int | None = None
     total_tokens: int | None = None
+    cached_tokens: int | None = None
 
     if isinstance(raw_usage, dict):
         for k in (
@@ -585,6 +610,28 @@ def _normalize_decision_usage(data: dict[str, Any]) -> dict[str, int]:
             if parsed is not None:
                 total_tokens = parsed
                 break
+        prompt_details = (
+            raw_usage.get("prompt_tokens_details")
+            if isinstance(raw_usage.get("prompt_tokens_details"), dict)
+            else {}
+        )
+        input_details = (
+            raw_usage.get("input_tokens_details")
+            if isinstance(raw_usage.get("input_tokens_details"), dict)
+            else {}
+        )
+        for cand in (
+            raw_usage.get("cached_tokens"),
+            raw_usage.get("cachedContentTokenCount"),
+            prompt_details.get("cached_tokens"),
+            input_details.get("cached_tokens"),
+            raw_usage.get("prompt_cache_hit_tokens"),
+            raw_usage.get("cache_read_input_tokens"),
+        ):
+            parsed = _as_int(cand)
+            if parsed is not None:
+                cached_tokens = parsed
+                break
 
     if isinstance(raw_meta, dict):
         if in_tokens is None:
@@ -593,6 +640,15 @@ def _normalize_decision_usage(data: dict[str, Any]) -> dict[str, int]:
             out_tokens = _as_int(raw_meta.get("candidatesTokenCount"))
         if total_tokens is None:
             total_tokens = _as_int(raw_meta.get("totalTokenCount"))
+        if cached_tokens is None:
+            for cand in (
+                raw_meta.get("cachedContentTokenCount"),
+                raw_meta.get("cached_tokens"),
+            ):
+                parsed = _as_int(cand)
+                if parsed is not None:
+                    cached_tokens = parsed
+                    break
 
     if in_tokens is not None:
         usage["input_tokens"] = in_tokens
@@ -604,6 +660,8 @@ def _normalize_decision_usage(data: dict[str, Any]) -> dict[str, int]:
         usage["total_tokens"] = total_tokens
     elif in_tokens is not None:
         usage["total_tokens"] = in_tokens + (out_tokens or 0)
+    if cached_tokens is not None:
+        usage["cached_tokens"] = cached_tokens
 
     return usage
 
@@ -760,25 +818,45 @@ def parse_decision_response(
                 secrets_to_redact=secrets_to_redact,
             )
 
+        allowed_choices = _expected_question_criteria(expected_map.get(qid))
+
         choice_val: str | None = None
         if raw_ans.get("choice") is not None:
             raw_choice = raw_ans["choice"]
-            if isinstance(raw_choice, (dict, list, bool)):
+            if isinstance(raw_choice, (dict, list)):
                 raise AppError(
                     "ERR_DECISION_PARSE_ERROR",
                     f"决策问题 '{qid}' 的 choice 字段类型无效",
                     status_code=502,
                     detail={"question_id": qid, "field": "choice"},
                 )
-            choice_str = str(raw_choice).strip()
-            if not choice_str:
-                raise AppError(
-                    "ERR_DECISION_PARSE_ERROR",
-                    f"决策问题 '{qid}' 的 choice 字段不能为空",
-                    status_code=502,
-                    detail={"question_id": qid, "field": "choice"},
-                )
-            choice_val = choice_str
+            if isinstance(raw_choice, bool):
+                bool_str = "true" if raw_choice else "false"
+                if allowed_choices is not None and bool_str in allowed_choices:
+                    logger.info(
+                        "Decision choice for question '%s' coerced JSON bool %r -> %r",
+                        qid,
+                        raw_choice,
+                        bool_str,
+                    )
+                    choice_val = bool_str
+                else:
+                    raise AppError(
+                        "ERR_DECISION_PARSE_ERROR",
+                        f"决策问题 '{qid}' 的 choice 字段类型无效",
+                        status_code=502,
+                        detail={"question_id": qid, "field": "choice"},
+                    )
+            else:
+                choice_str = str(raw_choice).strip()
+                if not choice_str:
+                    raise AppError(
+                        "ERR_DECISION_PARSE_ERROR",
+                        f"决策问题 '{qid}' 的 choice 字段不能为空",
+                        status_code=502,
+                        detail={"question_id": qid, "field": "choice"},
+                    )
+                choice_val = choice_str
 
         score_val: float | None = None
         if raw_ans.get("score") is not None:
@@ -844,22 +922,32 @@ def parse_decision_response(
                     status_code=502,
                     detail={"question_id": qid, "expected_type": "choice"},
                 )
-            allowed_choices = _expected_question_criteria(expected_map.get(qid))
             if allowed_choices is not None and choice_val not in allowed_choices:
-                safe_choice = _redact_diagnostic_text(
-                    choice_val, limit=48, secrets_to_redact=secrets_to_redact
-                )
-                raise AppError(
-                    "ERR_DECISION_PARSE_ERROR",
-                    f"choice 决策问题 '{qid}' 返回了非法选项 '{safe_choice}'",
-                    status_code=502,
-                    detail={
-                        "question_id": qid,
-                        "expected_type": "choice",
-                        "choice": safe_choice,
-                        "allowed_choices": sorted(allowed_choices),
-                    },
-                )
+                cf_matches = [c for c in allowed_choices if c.casefold() == choice_val.casefold()]
+                if len(cf_matches) == 1:
+                    canonical_choice = cf_matches[0]
+                    logger.info(
+                        "Decision choice for question '%s' matched via case-fold: %r -> %r",
+                        qid,
+                        choice_val,
+                        canonical_choice,
+                    )
+                    choice_val = canonical_choice
+                else:
+                    safe_choice = _redact_diagnostic_text(
+                        choice_val, limit=48, secrets_to_redact=secrets_to_redact
+                    )
+                    raise AppError(
+                        "ERR_DECISION_PARSE_ERROR",
+                        f"choice 决策问题 '{qid}' 返回了非法选项 '{safe_choice}'",
+                        status_code=502,
+                        detail={
+                            "question_id": qid,
+                            "expected_type": "choice",
+                            "choice": safe_choice,
+                            "allowed_choices": sorted(allowed_choices),
+                        },
+                    )
         if ans_type == "score" and score_val is None:
             raise AppError(
                 "ERR_DECISION_PARSE_ERROR",
@@ -889,6 +977,13 @@ def _summarize_answers_for_trace(answers: dict[str, DecisionAnswer]) -> dict[str
             item["noul"] = round(ans.noul, 4)
         if ans.choice is not None:
             item["choice"] = ans.choice
+        if ans.probabilities is not None:
+            if isinstance(ans.probabilities, dict):
+                item["probabilities"] = {
+                    str(k): round(float(v), 4) for k, v in ans.probabilities.items()
+                }
+            elif isinstance(ans.probabilities, list):
+                item["probabilities"] = [round(float(v), 4) for v in ans.probabilities]
         if ans.score is not None:
             item["score"] = round(ans.score, 4)
         if ans.confidence is not None:
@@ -949,6 +1044,9 @@ class DecisionClient:
         wire_inspector: WireInspector | None = None,
         http_client: httpx.AsyncClient | None = None,
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        max_concurrent: int = DECISION_MAX_CONCURRENT_REQUESTS,
+        circuit_failure_threshold: int = DECISION_CIRCUIT_FAILURE_THRESHOLD,
+        circuit_cooldown_s: float = DECISION_CIRCUIT_COOLDOWN_S,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -965,6 +1063,212 @@ class DecisionClient:
             http_client_factory if http_client_factory is not None else build_decision_http_client
         )
         self._pool_lock = asyncio.Lock()
+        self._concurrency_sem = asyncio.Semaphore(max(1, int(max_concurrent)))
+        self._circuit_failure_threshold = max(1, int(circuit_failure_threshold))
+        self._circuit_cooldown_s = max(0.0, float(circuit_cooldown_s))
+        self._circuit_failures: dict[tuple[str, str], int] = {}
+        self._circuit_open_until: dict[tuple[str, str], float] = {}
+        self._circuit_probe_in_flight: set[tuple[str, str]] = set()
+        self._circuit_probe_tokens: dict[tuple[str, str], object] = {}
+
+    def reset_circuit(
+        self,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+    ) -> None:
+        """Reset lightweight per-(provider_id, model_id) circuit breaker state."""
+        if provider_id is None:
+            self._circuit_failures.clear()
+            self._circuit_open_until.clear()
+            self._circuit_probe_in_flight.clear()
+            self._circuit_probe_tokens.clear()
+            return
+        clean_pid = str(provider_id).strip()
+        if model_id is not None:
+            key = (clean_pid, str(model_id).strip())
+            self._circuit_failures.pop(key, None)
+            self._circuit_open_until.pop(key, None)
+            self._circuit_probe_in_flight.discard(key)
+            self._circuit_probe_tokens.pop(key, None)
+            return
+        for key in [k for k in self._circuit_failures if k[0] == clean_pid]:
+            self._circuit_failures.pop(key, None)
+        for key in [k for k in self._circuit_open_until if k[0] == clean_pid]:
+            self._circuit_open_until.pop(key, None)
+        for key in [k for k in self._circuit_probe_in_flight if k[0] == clean_pid]:
+            self._circuit_probe_in_flight.discard(key)
+        for key in [k for k in self._circuit_probe_tokens if k[0] == clean_pid]:
+            self._circuit_probe_tokens.pop(key, None)
+
+    def _check_circuit_open(self, provider_id: str, model_id: str) -> float | None:
+        """Read-only check: return remaining cooldown seconds if OPEN or half-open probe is in flight, else None."""
+        key = (provider_id, model_id)
+        if key in self._circuit_probe_in_flight:
+            return 0.0
+        open_until = self._circuit_open_until.get(key)
+        if open_until is None:
+            return None
+        remaining = open_until - time.monotonic()
+        if remaining > 0:
+            return remaining
+        return None
+
+    def _try_acquire_circuit_slot(
+        self,
+        provider_id: str,
+        model_id: str,
+    ) -> tuple[float | None, object | None]:
+        """Atomically check circuit state before HTTP send and claim the single half-open probe slot if due.
+
+        Returns ``(retry_after_s, probe_token)``:
+        - ``(retry_after_s, None)`` when blocked (OPEN cooldown or another half-open probe is already in flight).
+        - ``(None, probe_token)`` when this caller owns the single half-open probe slot.
+        - ``(None, None)`` when circuit is CLOSED.
+        """
+        key = (provider_id, model_id)
+        if key in self._circuit_probe_in_flight:
+            return 0.0, None
+        open_until = self._circuit_open_until.get(key)
+        if open_until is None:
+            return None, None
+        remaining = open_until - time.monotonic()
+        if remaining > 0:
+            return remaining, None
+        # Cooldown elapsed -> allow strictly one half-open probe; another failure re-opens immediately.
+        token = object()
+        self._circuit_probe_in_flight.add(key)
+        self._circuit_probe_tokens[key] = token
+        self._circuit_failures[key] = max(0, self._circuit_failure_threshold - 1)
+        return None, token
+
+    def _release_circuit_probe(
+        self,
+        provider_id: str,
+        model_id: str,
+        probe_token: object | None,
+    ) -> None:
+        """Release a half-open probe slot owned by ``probe_token`` (idempotent & reset-safe)."""
+        if probe_token is None:
+            return
+        key = (provider_id, model_id)
+        if self._circuit_probe_tokens.get(key) is probe_token:
+            self._circuit_probe_tokens.pop(key, None)
+            self._circuit_probe_in_flight.discard(key)
+
+    def _record_circuit_success(self, provider_id: str, model_id: str) -> None:
+        key = (provider_id, model_id)
+        self._circuit_failures.pop(key, None)
+        self._circuit_open_until.pop(key, None)
+        self._circuit_probe_in_flight.discard(key)
+        self._circuit_probe_tokens.pop(key, None)
+
+    def _record_circuit_failure(self, provider_id: str, model_id: str, *, reason: str) -> None:
+        key = (provider_id, model_id)
+        count = self._circuit_failures.get(key, 0) + 1
+        self._circuit_failures[key] = count
+        if count >= self._circuit_failure_threshold and self._circuit_cooldown_s > 0:
+            self._circuit_open_until[key] = time.monotonic() + self._circuit_cooldown_s
+            logger.warning(
+                "Decision circuit OPEN for (%s, %s) after %d consecutive failure(s) (%s); "
+                "cooling down for %.1fs",
+                provider_id,
+                model_id,
+                count,
+                reason,
+                self._circuit_cooldown_s,
+            )
+
+    @staticmethod
+    def _should_trip_circuit_for_http_status(status_code: int) -> bool:
+        return status_code >= 500 or status_code in (401, 403)
+
+    @staticmethod
+    async def _sleep_cancellable(seconds: float, cancel_event: asyncio.Event | None) -> None:
+        if seconds <= 0:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Decision call cancelled")
+            return
+        if cancel_event is None:
+            await asyncio.sleep(seconds)
+            return
+        if cancel_event.is_set():
+            raise asyncio.CancelledError("Decision call cancelled")
+        try:
+            await asyncio.wait_for(cancel_event.wait(), timeout=seconds)
+            raise asyncio.CancelledError("Decision call cancelled during retry backoff")
+        except asyncio.TimeoutError:
+            return
+
+    @staticmethod
+    async def _acquire_semaphore_cancellable(
+        sem: asyncio.Semaphore,
+        cancel_event: asyncio.Event | None,
+        timeout_s: float | None = None,
+    ) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Decision call cancelled before semaphore acquire")
+        if timeout_s is not None and timeout_s <= 0:
+            raise asyncio.TimeoutError("Decision call timed out waiting for concurrency semaphore")
+        if not sem.locked():
+            await sem.acquire()
+            return
+        if cancel_event is None and timeout_s is None:
+            await sem.acquire()
+            return
+
+        acq_task = asyncio.create_task(sem.acquire())
+        cancel_task: asyncio.Task[bool] | None = (
+            asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+        )
+        wait_set: set[asyncio.Task[Any]] = {acq_task}
+        if cancel_task is not None:
+            wait_set.add(cancel_task)
+
+        acquired = False
+        try:
+            done, _pending = await asyncio.wait(
+                wait_set,
+                timeout=timeout_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if acq_task in done and not acq_task.cancelled() and acq_task.exception() is None:
+                acquired = True
+            if (
+                cancel_task is not None
+                and cancel_task in done
+                and cancel_event is not None
+                and cancel_event.is_set()
+            ):
+                raise asyncio.CancelledError("Decision call cancelled while waiting for semaphore")
+            if not done:
+                raise asyncio.TimeoutError(
+                    "Decision call timed out waiting for concurrency semaphore"
+                )
+            if not acquired:
+                await acq_task
+                acquired = True
+            if cancel_task is not None:
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
+        except BaseException:
+            if not acq_task.done():
+                acq_task.cancel()
+                try:
+                    await acq_task
+                    acquired = True
+                except BaseException:
+                    pass
+            elif not acquired and not acq_task.cancelled() and acq_task.exception() is None:
+                acquired = True
+            if cancel_task is not None:
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
+            if acquired:
+                sem.release()
+                acquired = False
+            raise
 
     @property
     def _http_client(self) -> httpx.AsyncClient | None:
@@ -1308,18 +1612,9 @@ class DecisionClient:
             "model_id": model_id,
         }
 
-    async def resolve_decision_route(self, purpose: str) -> dict[str, Any] | None:
-        """Resolve an explicit decision-model route (and optional decision fallback) for ``purpose``.
-
-        Strictly requires ``purpose in DECISION_PURPOSES``, ``provider.enabled == 1``, and a valid
-        effective decision protocol from ``infer_decision_protocol_for_model(provider.protocol, model_id)``.
-        If unconfigured, disabled, or bound to an incompatible protocol/model (e.g. ordinary chat model
-        on ``openai_responses``), logs a clear INFO message and returns ``None`` — NEVER falls back to
-        ``utility_default`` or regular chat endpoints.
-        """
-        purpose = _validate_decision_purpose(purpose, caller="resolve_decision_route")
+    async def _fetch_route_row(self, purpose: str) -> Any:
         try:
-            route_row = await self.db.fetchone(
+            return await self.db.fetchone(
                 """
                 SELECT purpose, provider_id, provider_key_id, model_id,
                        fallback_provider_id, fallback_provider_key_id, fallback_model_id,
@@ -1331,15 +1626,125 @@ class DecisionClient:
             )
         except sqlite3.OperationalError as exc:
             if "no such column" in str(exc).lower():
-                route_row = await self.db.fetchone(
-                    "SELECT purpose, provider_id, provider_key_id, model_id, params_json FROM model_routes WHERE purpose = ?",
+                return await self.db.fetchone(
+                    "SELECT purpose, provider_id, provider_key_id, model_id, params_json "
+                    "FROM model_routes WHERE purpose = ?",
                     (purpose,),
                 )
-            else:
-                raise
+            raise
 
+    async def _resolve_fallback_from_row(
+        self,
+        route_row: Any,
+        *,
+        purpose: str,
+        primary: dict[str, Any],
+        quiet: bool = False,
+    ) -> dict[str, Any] | None:
+        """Resolve a valid, deduplicated decision fallback entry from a `model_routes` row."""
         if route_row is None:
-            logger.info(
+            return None
+        row_keys = set(route_row.keys()) if hasattr(route_row, "keys") else set()
+        fb_pid = (
+            str(route_row["fallback_provider_id"] or "").strip() or None
+            if "fallback_provider_id" in row_keys
+            else None
+        )
+        fb_pkid = (
+            str(route_row["fallback_provider_key_id"] or "").strip() or None
+            if "fallback_provider_key_id" in row_keys
+            else None
+        )
+        fb_mid = (
+            str(route_row["fallback_model_id"] or "").strip() or None
+            if "fallback_model_id" in row_keys
+            else None
+        )
+        log_fn = logger.debug if quiet else logger.info
+
+        if bool(fb_pid) != bool(fb_mid):
+            log_fn(
+                "Decision route '%s' has incomplete fallback config (provider_id=%r, model_id=%r); ignoring fallback",
+                purpose,
+                fb_pid,
+                fb_mid,
+            )
+            return None
+        if not fb_pid or not fb_mid:
+            return None
+
+        fb_prov_row = await self.db.fetchone("SELECT * FROM providers WHERE id = ?", (fb_pid,))
+        if fb_prov_row is None or not fb_prov_row["enabled"]:
+            log_fn(
+                "Decision route '%s' fallback provider '%s' is missing or disabled; ignoring fallback",
+                purpose,
+                fb_pid,
+            )
+            return None
+
+        fb_raw_protocol = str(fb_prov_row["protocol"] or "").strip()
+        fb_effective_protocol = infer_decision_protocol_for_model(fb_raw_protocol, fb_mid)
+        if fb_effective_protocol is None:
+            log_fn(
+                "Decision route '%s' fallback provider '%s' uses non-decision protocol/model "
+                "(protocol='%s', model='%s'); ignoring fallback",
+                purpose,
+                fb_pid,
+                fb_raw_protocol,
+                fb_mid,
+            )
+            return None
+
+        if fb_effective_protocol != fb_raw_protocol:
+            logger.debug(
+                "Decision route '%s' fallback auto-routed provider '%s' (%s -> %s) for model '%s'",
+                purpose,
+                fb_pid,
+                fb_raw_protocol,
+                fb_effective_protocol,
+                fb_mid,
+            )
+
+        candidate_fb = await self._build_target_entry(
+            fb_prov_row,
+            model_id=fb_mid,
+            purpose=f"{purpose}:fallback",
+            requested_key_id=fb_pkid,
+            effective_protocol=fb_effective_protocol,
+        )
+        if candidate_fb is None:
+            return None
+
+        primary_triple = (
+            primary["provider_id"],
+            primary["provider_key_id"],
+            primary["model_id"],
+        )
+        fb_triple = (
+            candidate_fb["provider_id"],
+            candidate_fb["provider_key_id"],
+            candidate_fb["model_id"],
+        )
+        if primary_triple == fb_triple:
+            log_fn(
+                "Decision route '%s' fallback matches primary target %s; ignoring fallback",
+                purpose,
+                fb_triple,
+            )
+            return None
+        return candidate_fb
+
+    async def _resolve_direct_decision_route(
+        self,
+        purpose: str,
+        *,
+        quiet: bool = False,
+    ) -> dict[str, Any] | None:
+        """Resolve only the direct `model_routes` binding for `purpose` (without inheritance)."""
+        log_fn = logger.debug if quiet else logger.info
+        route_row = await self._fetch_route_row(purpose)
+        if route_row is None:
+            log_fn(
                 "Decision route '%s' not found in model_routes; skipping decision model (no utility_default fallback)",
                 purpose,
             )
@@ -1351,7 +1756,7 @@ class DecisionClient:
         route_params = _parse_json_dict(route_row["params_json"])
 
         if not provider_id or not model_id:
-            logger.info(
+            log_fn(
                 "Decision route '%s' is unconfigured (provider_id=%r, model_id=%r); "
                 "skipping decision model (no utility_default fallback)",
                 purpose,
@@ -1362,14 +1767,14 @@ class DecisionClient:
 
         prov_row = await self.db.fetchone("SELECT * FROM providers WHERE id = ?", (provider_id,))
         if prov_row is None:
-            logger.info(
+            log_fn(
                 "Decision route '%s' references missing provider '%s'; skipping decision model",
                 purpose,
                 provider_id,
             )
             return None
         if not prov_row["enabled"]:
-            logger.info(
+            log_fn(
                 "Decision route '%s' provider '%s' (%s) is disabled; skipping decision model",
                 purpose,
                 provider_id,
@@ -1380,7 +1785,7 @@ class DecisionClient:
         raw_protocol = str(prov_row["protocol"] or "").strip()
         effective_protocol = infer_decision_protocol_for_model(raw_protocol, model_id)
         if effective_protocol is None:
-            logger.info(
+            log_fn(
                 "Decision route '%s' is bound to non-decision protocol/model "
                 "(protocol='%s', model='%s', provider='%s'); "
                 "skipping decision model (no utility_default fallback)",
@@ -1411,95 +1816,89 @@ class DecisionClient:
         if primary is None:
             return None
 
-        # Optional fallback route: must ALSO be enabled and resolve to a valid decision wire protocol.
-        fallback_entry: dict[str, Any] | None = None
-        row_keys = set(route_row.keys()) if hasattr(route_row, "keys") else set()
-        fb_pid = (
-            str(route_row["fallback_provider_id"] or "").strip() or None
-            if "fallback_provider_id" in row_keys
-            else None
+        fallback_entry = await self._resolve_fallback_from_row(
+            route_row,
+            purpose=purpose,
+            primary=primary,
+            quiet=quiet,
         )
-        fb_pkid = (
-            str(route_row["fallback_provider_key_id"] or "").strip() or None
-            if "fallback_provider_key_id" in row_keys
-            else None
-        )
-        fb_mid = (
-            str(route_row["fallback_model_id"] or "").strip() or None
-            if "fallback_model_id" in row_keys
-            else None
-        )
-
-        if bool(fb_pid) != bool(fb_mid):
-            logger.info(
-                "Decision route '%s' has incomplete fallback config (provider_id=%r, model_id=%r); ignoring fallback",
-                purpose,
-                fb_pid,
-                fb_mid,
-            )
-        elif fb_pid and fb_mid:
-            fb_prov_row = await self.db.fetchone("SELECT * FROM providers WHERE id = ?", (fb_pid,))
-            if fb_prov_row is None or not fb_prov_row["enabled"]:
-                logger.info(
-                    "Decision route '%s' fallback provider '%s' is missing or disabled; ignoring fallback",
-                    purpose,
-                    fb_pid,
-                )
-            else:
-                fb_raw_protocol = str(fb_prov_row["protocol"] or "").strip()
-                fb_effective_protocol = infer_decision_protocol_for_model(fb_raw_protocol, fb_mid)
-                if fb_effective_protocol is None:
-                    logger.info(
-                        "Decision route '%s' fallback provider '%s' uses non-decision protocol/model "
-                        "(protocol='%s', model='%s'); ignoring fallback",
-                        purpose,
-                        fb_pid,
-                        fb_raw_protocol,
-                        fb_mid,
-                    )
-                else:
-                    if fb_effective_protocol != fb_raw_protocol:
-                        logger.debug(
-                            "Decision route '%s' fallback auto-routed provider '%s' (%s -> %s) for model '%s'",
-                            purpose,
-                            fb_pid,
-                            fb_raw_protocol,
-                            fb_effective_protocol,
-                            fb_mid,
-                        )
-                    candidate_fb = await self._build_target_entry(
-                        fb_prov_row,
-                        model_id=fb_mid,
-                        purpose=f"{purpose}:fallback",
-                        requested_key_id=fb_pkid,
-                        effective_protocol=fb_effective_protocol,
-                    )
-                    if candidate_fb is not None:
-                        primary_triple = (
-                            primary["provider_id"],
-                            primary["provider_key_id"],
-                            primary["model_id"],
-                        )
-                        fb_triple = (
-                            candidate_fb["provider_id"],
-                            candidate_fb["provider_key_id"],
-                            candidate_fb["model_id"],
-                        )
-                        if primary_triple == fb_triple:
-                            logger.info(
-                                "Decision route '%s' fallback matches primary target %s; ignoring fallback",
-                                purpose,
-                                fb_triple,
-                            )
-                        else:
-                            fallback_entry = candidate_fb
-
         return {
             "purpose": purpose,
             **primary,
             "params": route_params,
             "fallback": fallback_entry,
+            "inherited": False,
+            "resolved_from_purpose": purpose,
         }
+
+    async def _resolve_decision_route_internal(
+        self,
+        purpose: str,
+        *,
+        quiet: bool = False,
+        caller: str = "resolve_decision_route",
+    ) -> dict[str, Any] | None:
+        purpose = _validate_decision_purpose(purpose, caller=caller)
+        direct = await self._resolve_direct_decision_route(purpose, quiet=quiet)
+
+        if purpose != "decision_default":
+            if direct is not None:
+                if direct["fallback"] is None:
+                    default_row = await self._fetch_route_row("decision_default")
+                    inherited_fb = await self._resolve_fallback_from_row(
+                        default_row,
+                        purpose=f"{purpose}<-decision_default",
+                        primary=direct,
+                        quiet=True,
+                    )
+                    if inherited_fb is not None:
+                        direct["fallback"] = inherited_fb
+                return direct
+
+            default_route = await self._resolve_direct_decision_route("decision_default", quiet=True)
+            if default_route is not None:
+                return {
+                    **default_route,
+                    "purpose": purpose,
+                    "inherited": True,
+                    "resolved_from_purpose": "decision_default",
+                }
+            return None
+
+        # purpose == "decision_default"
+        if direct is not None:
+            return direct
+
+        for legacy_purpose in ("air_judge_a", "air_judge_b"):
+            legacy_route = await self._resolve_direct_decision_route(legacy_purpose, quiet=True)
+            if legacy_route is not None:
+                return {
+                    **legacy_route,
+                    "purpose": "decision_default",
+                    "inherited": True,
+                    "resolved_from_purpose": legacy_purpose,
+                }
+        return None
+
+    async def resolve_decision_route(self, purpose: str) -> dict[str, Any] | None:
+        """Resolve an effective decision-model route (with transparent `decision_default` inheritance).
+
+        Strictly requires ``purpose in DECISION_PURPOSES``, ``provider.enabled == 1``, and a valid
+        effective decision protocol from ``infer_decision_protocol_for_model(provider.protocol, model_id)``.
+        - ``air_judge_a`` / ``air_judge_b`` inherit from ``decision_default`` when unconfigured, and
+          inherit ``decision_default``'s deduplicated fallback when their own fallback is unset.
+        - ``decision_default`` falls back to ``air_judge_a`` -> ``air_judge_b`` for legacy compatibility.
+        - NEVER falls back to ``utility_default`` or regular chat endpoints.
+        """
+        return await self._resolve_decision_route_internal(purpose, quiet=False)
+
+    async def has_active_decision_route(self, purpose: str = "decision_default") -> bool:
+        """Lightweight read-only check for whether a valid decision route is active for ``purpose``."""
+        return (
+            await self._resolve_decision_route_internal(
+                purpose, quiet=True, caller="has_active_decision_route"
+            )
+        ) is not None
 
     @staticmethod
     def _build_decision_request(
@@ -1551,6 +1950,7 @@ class DecisionClient:
         *,
         trace_id: str,
         purpose: str,
+        character_id: str | None = None,
         provider_id: str,
         model_id: str,
         manifest: dict[str, Any],
@@ -1562,7 +1962,7 @@ class DecisionClient:
             return await self.wire_inspector.record_trace(
                 trace_id=trace_id,
                 purpose=purpose,
-                character_id=None,
+                character_id=character_id,
                 provider_id=provider_id,
                 model_id=model_id,
                 manifest=manifest,
@@ -1580,10 +1980,44 @@ class DecisionClient:
             )
             return trace_id
 
+    async def _record_aborted_trace_shielded(
+        self,
+        *,
+        trace_id: str,
+        purpose: str,
+        character_id: str | None,
+        provider_id: str,
+        model_id: str,
+        manifest: dict[str, Any],
+        wire_request: dict[str, Any],
+        response_meta: dict[str, Any],
+    ) -> None:
+        """Write an aborted trace protected by ``asyncio.shield`` without masking caller cancellation."""
+        try:
+            await asyncio.shield(
+                self._record_trace_safe(
+                    trace_id=trace_id,
+                    purpose=purpose,
+                    character_id=character_id,
+                    provider_id=provider_id,
+                    model_id=model_id,
+                    manifest=manifest,
+                    wire_request=wire_request,
+                    response_meta=response_meta,
+                    status="aborted",
+                )
+            )
+        except (asyncio.CancelledError, Exception):
+            pass
+
     @staticmethod
     def _is_fallback_eligible(exc: AppError) -> bool:
-        """Network errors, timeouts, and 5xx HTTP responses trigger fallback; 4xx never retries."""
-        if exc.code == "ERR_DECISION_NETWORK":
+        """Network/circuit/parse errors and HTTP 5xx/429/408 trigger fallback; other 4xx never retries."""
+        if exc.code in (
+            "ERR_DECISION_NETWORK",
+            "ERR_DECISION_CIRCUIT_OPEN",
+            "ERR_DECISION_PARSE_ERROR",
+        ):
             return True
         if exc.code == "ERR_DECISION_UPSTREAM_HTTP":
             detail = exc.detail if isinstance(exc.detail, dict) else {}
@@ -1592,7 +2026,7 @@ class DecisionClient:
                 status_int = int(raw_status) if raw_status is not None else exc.status_code
             except (TypeError, ValueError):
                 return False
-            return status_int >= 500
+            return status_int >= 500 or status_int in (429, 408)
         return False
 
     async def _execute_single_attempt(
@@ -1608,12 +2042,13 @@ class DecisionClient:
         base_manifest: dict[str, Any],
         trace_id: str,
         extra_meta: dict[str, Any],
+        character_id: str | None = None,
+        error_trace_sink: dict[str, Any] | None = None,
     ) -> DecisionResult:
         protocol = str(target["protocol"])
         provider_protocol = str(target.get("provider_protocol") or protocol)
         provider_id = str(target["provider_id"])
         model_id = str(target["model_id"])
-        req_timeout = _build_decision_timeout(eff_timeout)
         url, headers, body = self._build_decision_request(
             target,
             state=state,
@@ -1640,251 +2075,465 @@ class DecisionClient:
         if provider_protocol != protocol:
             trace_manifest["provider_protocol"] = provider_protocol
 
-        start = time.monotonic()
-        try:
-            resp = await self._post_json_cancellable(
-                url,
-                headers=headers,
-                body=body,
-                req_timeout=req_timeout,
-                cancel_event=cancel_event,
-            )
-        except asyncio.CancelledError:
-            latency_ms = int((time.monotonic() - start) * 1000)
+        async def _emit_error_trace(response_meta: dict[str, Any]) -> None:
+            if error_trace_sink is not None:
+                error_trace_sink.clear()
+                error_trace_sink.update(
+                    {
+                        "trace_id": trace_id,
+                        "purpose": purpose,
+                        "character_id": character_id,
+                        "provider_id": provider_id,
+                        "model_id": model_id,
+                        "manifest": trace_manifest,
+                        "wire_request": wire_request,
+                        "response_meta": response_meta,
+                        "status": "error",
+                    }
+                )
+                return
             await self._record_trace_safe(
                 trace_id=trace_id,
                 purpose=purpose,
+                character_id=character_id,
                 provider_id=provider_id,
                 model_id=model_id,
                 manifest=trace_manifest,
                 wire_request=wire_request,
-                response_meta={
+                response_meta=response_meta,
+                status="error",
+            )
+
+        async def _raise_circuit_open(
+            retry_after: float,
+            *,
+            probe_busy: bool,
+            latency_ms: int,
+        ) -> None:
+            safe_retry = round(max(0.0, float(retry_after)), 2)
+            msg = (
+                f"决策模型 ({provider_id}/{model_id}) 处于半开熔断探测中，暂拒并发请求"
+                if probe_busy
+                else f"决策模型 ({provider_id}/{model_id}) 连续失败已触发熔断冷却（剩余 {safe_retry:.1f}s）"
+            )
+            err = AppError(
+                "ERR_DECISION_CIRCUIT_OPEN",
+                msg,
+                status_code=503,
+                detail={
+                    "purpose": purpose,
+                    "provider_id": provider_id,
+                    "model_id": model_id,
+                    "protocol": protocol,
+                    "retry_after_s": safe_retry,
+                    "probe_in_flight": probe_busy,
+                    "trace_id": trace_id,
+                },
+            )
+            await _emit_error_trace(
+                {
                     **extra_meta,
                     "protocol": protocol,
                     "latency_ms": latency_ms,
-                    "reason": "cancelled",
-                },
-                status="aborted",
+                    "error_code": err.code,
+                    "retry_after_s": safe_retry,
+                    "probe_in_flight": probe_busy,
+                    "error": err.message,
+                }
             )
-            raise
-        except httpx.TimeoutException as exc:
-            latency_ms = int((time.monotonic() - start) * 1000)
+            raise err
+
+        async def _raise_local_queue_timeout(
+            exc: BaseException | None,
+            *,
+            message: str,
+            stage: str,
+            latency_ms: int,
+        ) -> None:
             err = AppError(
-                "ERR_DECISION_NETWORK",
-                f"决策模型请求超时（{eff_timeout:g}s，{type(exc).__name__}）",
+                "ERR_DECISION_QUEUE_TIMEOUT",
+                message,
                 status_code=504,
                 detail={
                     "purpose": purpose,
                     "provider_id": provider_id,
                     "model_id": model_id,
                     "protocol": protocol,
-                    "error_type": type(exc).__name__,
+                    "error_type": "TimeoutError",
+                    "stage": stage,
                     "trace_id": trace_id,
                 },
             )
-            await self._record_trace_safe(
-                trace_id=trace_id,
-                purpose=purpose,
-                provider_id=provider_id,
-                model_id=model_id,
-                manifest=trace_manifest,
-                wire_request=wire_request,
-                response_meta={
+            await _emit_error_trace(
+                {
+                    **extra_meta,
+                    "protocol": protocol,
+                    "latency_ms": latency_ms,
+                    "error_code": err.code,
+                    "error_type": "TimeoutError",
+                    "stage": stage,
+                    "error": err.message,
+                }
+            )
+            if exc is not None:
+                raise err from exc
+            raise err
+
+        circuit_retry_after = self._check_circuit_open(provider_id, model_id)
+        if circuit_retry_after is not None:
+            await _raise_circuit_open(
+                circuit_retry_after,
+                probe_busy=(provider_id, model_id) in self._circuit_probe_in_flight,
+                latency_ms=0,
+            )
+
+        start = time.monotonic()
+        attempt_deadline = start + max(0.5, float(eff_timeout))
+        retries_done = 0
+        resp: httpx.Response | None = None
+        probe_token: object | None = None
+
+        try:
+            sem_acquired = False
+            try:
+                sem_timeout = attempt_deadline - time.monotonic()
+                try:
+                    await self._acquire_semaphore_cancellable(
+                        self._concurrency_sem,
+                        cancel_event,
+                        timeout_s=sem_timeout,
+                    )
+                    sem_acquired = True
+                except asyncio.TimeoutError as exc:
+                    await _raise_local_queue_timeout(
+                        exc,
+                        message=f"决策模型本地并发排队超时（{eff_timeout:g}s，TimeoutError）",
+                        stage="semaphore_queue",
+                        latency_ms=int((time.monotonic() - start) * 1000),
+                    )
+
+                try:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError(
+                            "Decision call cancelled after semaphore acquire"
+                        )
+
+                    remaining_after_sem = attempt_deadline - time.monotonic()
+                    if remaining_after_sem <= 0.05:
+                        self._concurrency_sem.release()
+                        sem_acquired = False
+                        await _raise_local_queue_timeout(
+                            None,
+                            message=f"决策模型排队后剩余超时预算不足（{eff_timeout:g}s，TimeoutError）",
+                            stage="post_semaphore_budget",
+                            latency_ms=int((time.monotonic() - start) * 1000),
+                        )
+
+                    # Re-check circuit breaker AFTER acquiring semaphore & atomically claim single half-open probe.
+                    recheck_retry_after, probe_token = self._try_acquire_circuit_slot(
+                        provider_id, model_id
+                    )
+                    if recheck_retry_after is not None:
+                        probe_busy = (provider_id, model_id) in self._circuit_probe_in_flight
+                        self._concurrency_sem.release()
+                        sem_acquired = False
+                        await _raise_circuit_open(
+                            recheck_retry_after,
+                            probe_busy=probe_busy,
+                            latency_ms=int((time.monotonic() - start) * 1000),
+                        )
+
+                    for retry_idx in range(2):
+                        remaining_s = attempt_deadline - time.monotonic()
+                        if remaining_s <= 0.05:
+                            if retry_idx == 0:
+                                self._release_circuit_probe(provider_id, model_id, probe_token)
+                                probe_token = None
+                                self._concurrency_sem.release()
+                                sem_acquired = False
+                                await _raise_local_queue_timeout(
+                                    None,
+                                    message=f"决策模型排队后剩余超时预算不足（{eff_timeout:g}s，TimeoutError）",
+                                    stage="post_semaphore_budget",
+                                    latency_ms=int((time.monotonic() - start) * 1000),
+                                )
+                            raise httpx.ReadTimeout("Decision retry budget exhausted before resend")
+                        cur_timeout = min(eff_timeout, max(0.5, remaining_s))
+                        req_timeout = _build_decision_timeout(cur_timeout)
+                        try:
+                            resp = await self._post_json_cancellable(
+                                url,
+                                headers=headers,
+                                body=body,
+                                req_timeout=req_timeout,
+                                cancel_event=cancel_event,
+                            )
+                            break
+                        except (httpx.RemoteProtocolError, httpx.ReadError) as transient_exc:
+                            remaining_after = attempt_deadline - time.monotonic()
+                            if (
+                                retry_idx == 0
+                                and remaining_after > DECISION_TRANSIENT_RETRY_MIN_REMAINING_S
+                                and not (cancel_event is not None and cancel_event.is_set())
+                            ):
+                                logger.warning(
+                                    "Decision transient %s (purpose=%s, provider=%s, model=%s); "
+                                    "fast-retrying once after %.2fs (remaining=%.2fs)",
+                                    type(transient_exc).__name__,
+                                    purpose,
+                                    provider_id,
+                                    model_id,
+                                    DECISION_TRANSIENT_RETRY_DELAY_S,
+                                    remaining_after,
+                                )
+                                await self._sleep_cancellable(
+                                    DECISION_TRANSIENT_RETRY_DELAY_S, cancel_event
+                                )
+                                retries_done = 1
+                                continue
+                            raise
+                finally:
+                    if sem_acquired:
+                        self._concurrency_sem.release()
+                        sem_acquired = False
+            except asyncio.CancelledError:
+                self._release_circuit_probe(provider_id, model_id, probe_token)
+                probe_token = None
+                latency_ms = int((time.monotonic() - start) * 1000)
+                await self._record_aborted_trace_shielded(
+                    trace_id=trace_id,
+                    purpose=purpose,
+                    character_id=character_id,
+                    provider_id=provider_id,
+                    model_id=model_id,
+                    manifest=trace_manifest,
+                    wire_request=wire_request,
+                    response_meta={
+                        **extra_meta,
+                        "protocol": protocol,
+                        "latency_ms": latency_ms,
+                        "reason": "cancelled",
+                    },
+                )
+                raise
+            except httpx.TimeoutException as exc:
+                latency_ms = int((time.monotonic() - start) * 1000)
+                self._record_circuit_failure(provider_id, model_id, reason=type(exc).__name__)
+                self._release_circuit_probe(provider_id, model_id, probe_token)
+                probe_token = None
+                err = AppError(
+                    "ERR_DECISION_NETWORK",
+                    f"决策模型请求超时（{eff_timeout:g}s，{type(exc).__name__}）",
+                    status_code=504,
+                    detail={
+                        "purpose": purpose,
+                        "provider_id": provider_id,
+                        "model_id": model_id,
+                        "protocol": protocol,
+                        "error_type": type(exc).__name__,
+                        "trace_id": trace_id,
+                    },
+                )
+                err_meta: dict[str, Any] = {
                     **extra_meta,
                     "protocol": protocol,
                     "latency_ms": latency_ms,
                     "error_code": err.code,
                     "error_type": type(exc).__name__,
                     "error": err.message,
-                },
-                status="error",
-            )
-            raise err from exc
-        except httpx.HTTPError as exc:
-            latency_ms = int((time.monotonic() - start) * 1000)
-            err_text = _redact_diagnostic_text(exc, secrets_to_redact=req_secrets)
-            err = AppError(
-                "ERR_DECISION_NETWORK",
-                f"决策模型网络请求失败（{type(exc).__name__}）: {err_text}",
-                status_code=502,
-                detail={
-                    "purpose": purpose,
-                    "provider_id": provider_id,
-                    "model_id": model_id,
-                    "protocol": protocol,
-                    "error_type": type(exc).__name__,
-                    "trace_id": trace_id,
-                },
-            )
-            await self._record_trace_safe(
-                trace_id=trace_id,
-                purpose=purpose,
-                provider_id=provider_id,
-                model_id=model_id,
-                manifest=trace_manifest,
-                wire_request=wire_request,
-                response_meta={
+                }
+                if retries_done:
+                    err_meta["retries"] = retries_done
+                await _emit_error_trace(err_meta)
+                raise err from exc
+            except httpx.HTTPError as exc:
+                latency_ms = int((time.monotonic() - start) * 1000)
+                self._record_circuit_failure(provider_id, model_id, reason=type(exc).__name__)
+                self._release_circuit_probe(provider_id, model_id, probe_token)
+                probe_token = None
+                err_text = _redact_diagnostic_text(exc, secrets_to_redact=req_secrets)
+                err = AppError(
+                    "ERR_DECISION_NETWORK",
+                    f"决策模型网络请求失败（{type(exc).__name__}）: {err_text}",
+                    status_code=502,
+                    detail={
+                        "purpose": purpose,
+                        "provider_id": provider_id,
+                        "model_id": model_id,
+                        "protocol": protocol,
+                        "error_type": type(exc).__name__,
+                        "trace_id": trace_id,
+                    },
+                )
+                err_meta = {
                     **extra_meta,
                     "protocol": protocol,
                     "latency_ms": latency_ms,
                     "error_code": err.code,
                     "error_type": type(exc).__name__,
                     "error": _redact_diagnostic_text(err.message, secrets_to_redact=req_secrets),
-                },
-                status="error",
-            )
-            raise err from exc
+                }
+                if retries_done:
+                    err_meta["retries"] = retries_done
+                await _emit_error_trace(err_meta)
+                raise err from exc
 
-        latency_ms = int((time.monotonic() - start) * 1000)
-        if resp.status_code != 200:
-            detail_text = _extract_http_error_detail(resp, secrets_to_redact=req_secrets)
-            err_msg = (
-                f"决策模型上游返回 HTTP {resp.status_code}: {detail_text}"
-                if detail_text
-                else f"决策模型上游返回 HTTP {resp.status_code}"
-            )
-            err_msg = _redact_diagnostic_text(err_msg, limit=300, secrets_to_redact=req_secrets)
-            mapped_status = (
-                resp.status_code
-                if resp.status_code in (400, 401, 403, 404, 422, 429)
-                else 502
-            )
-            err = AppError(
-                "ERR_DECISION_UPSTREAM_HTTP",
-                err_msg,
-                status_code=mapped_status,
-                detail={
-                    "purpose": purpose,
-                    "provider_id": provider_id,
-                    "model_id": model_id,
-                    "protocol": protocol,
-                    "upstream_status": resp.status_code,
-                    "trace_id": trace_id,
-                },
-            )
-            await self._record_trace_safe(
-                trace_id=trace_id,
-                purpose=purpose,
-                provider_id=provider_id,
-                model_id=model_id,
-                manifest=trace_manifest,
-                wire_request=wire_request,
-                response_meta={
+            assert resp is not None
+            latency_ms = int((time.monotonic() - start) * 1000)
+            if resp.status_code != 200:
+                if self._should_trip_circuit_for_http_status(resp.status_code):
+                    self._record_circuit_failure(
+                        provider_id, model_id, reason=f"HTTP {resp.status_code}"
+                    )
+                self._release_circuit_probe(provider_id, model_id, probe_token)
+                probe_token = None
+                detail_text = _extract_http_error_detail(resp, secrets_to_redact=req_secrets)
+                err_msg = (
+                    f"决策模型上游返回 HTTP {resp.status_code}: {detail_text}"
+                    if detail_text
+                    else f"决策模型上游返回 HTTP {resp.status_code}"
+                )
+                err_msg = _redact_diagnostic_text(err_msg, limit=300, secrets_to_redact=req_secrets)
+                mapped_status = (
+                    resp.status_code
+                    if resp.status_code in (400, 401, 403, 404, 408, 422, 429)
+                    else 502
+                )
+                err = AppError(
+                    "ERR_DECISION_UPSTREAM_HTTP",
+                    err_msg,
+                    status_code=mapped_status,
+                    detail={
+                        "purpose": purpose,
+                        "provider_id": provider_id,
+                        "model_id": model_id,
+                        "protocol": protocol,
+                        "upstream_status": resp.status_code,
+                        "trace_id": trace_id,
+                    },
+                )
+                err_meta = {
                     **extra_meta,
                     "protocol": protocol,
                     "status_code": resp.status_code,
                     "latency_ms": latency_ms,
                     "error_code": err.code,
                     "error": err_msg,
-                },
-                status="error",
-            )
-            raise err
+                }
+                if retries_done:
+                    err_meta["retries"] = retries_done
+                await _emit_error_trace(err_meta)
+                raise err
 
-        try:
-            payload = resp.json()
-        except Exception as exc:
-            err = AppError(
-                "ERR_DECISION_PARSE_ERROR",
-                "决策模型上游返回 200 但响应不是合法 JSON",
-                status_code=502,
-                detail={
-                    "purpose": purpose,
-                    "provider_id": provider_id,
-                    "model_id": model_id,
-                    "protocol": protocol,
-                    "trace_id": trace_id,
-                },
-            )
-            await self._record_trace_safe(
-                trace_id=trace_id,
-                purpose=purpose,
-                provider_id=provider_id,
-                model_id=model_id,
-                manifest=trace_manifest,
-                wire_request=wire_request,
-                response_meta={
-                    **extra_meta,
-                    "protocol": protocol,
-                    "status_code": 200,
-                    "latency_ms": latency_ms,
-                    "error_code": err.code,
-                    "error": err.message,
-                },
-                status="error",
-            )
-            raise err from exc
+            try:
+                payload = resp.json()
+            except Exception as exc:
+                self._release_circuit_probe(provider_id, model_id, probe_token)
+                probe_token = None
+                err = AppError(
+                    "ERR_DECISION_PARSE_ERROR",
+                    "决策模型上游返回 200 但响应不是合法 JSON",
+                    status_code=502,
+                    detail={
+                        "purpose": purpose,
+                        "provider_id": provider_id,
+                        "model_id": model_id,
+                        "protocol": protocol,
+                        "trace_id": trace_id,
+                    },
+                )
+                await _emit_error_trace(
+                    {
+                        **extra_meta,
+                        "protocol": protocol,
+                        "status_code": 200,
+                        "latency_ms": latency_ms,
+                        "error_code": err.code,
+                        "error": err.message,
+                    }
+                )
+                raise err from exc
 
-        try:
-            answers, usage = parse_decision_response(
-                payload,
-                expected_questions,
-                secrets_to_redact=req_secrets,
-            )
-        except AppError as exc:
-            safe_parse_err = _redact_diagnostic_text(
-                exc.message, limit=300, secrets_to_redact=req_secrets
-            )
-            exc.message = safe_parse_err
-            await self._record_trace_safe(
-                trace_id=trace_id,
-                purpose=purpose,
-                provider_id=provider_id,
-                model_id=model_id,
-                manifest=trace_manifest,
-                wire_request=wire_request,
-                response_meta={
-                    **extra_meta,
-                    "protocol": protocol,
-                    "status_code": 200,
-                    "latency_ms": latency_ms,
-                    "error_code": exc.code,
-                    "error": safe_parse_err,
-                },
-                status="error",
-            )
-            raise
+            try:
+                answers, usage = parse_decision_response(
+                    payload,
+                    expected_questions,
+                    secrets_to_redact=req_secrets,
+                )
+            except AppError as exc:
+                self._release_circuit_probe(provider_id, model_id, probe_token)
+                probe_token = None
+                safe_parse_err = _redact_diagnostic_text(
+                    exc.message, limit=300, secrets_to_redact=req_secrets
+                )
+                exc.message = safe_parse_err
+                await _emit_error_trace(
+                    {
+                        **extra_meta,
+                        "protocol": protocol,
+                        "status_code": 200,
+                        "latency_ms": latency_ms,
+                        "error_code": exc.code,
+                        "error": safe_parse_err,
+                    }
+                )
+                raise
 
-        await self._record_trace_safe(
-            trace_id=trace_id,
-            purpose=purpose,
-            provider_id=provider_id,
-            model_id=model_id,
-            manifest=trace_manifest,
-            wire_request=wire_request,
-            response_meta={
+            self._record_circuit_success(provider_id, model_id)
+            probe_token = None
+            ok_meta: dict[str, Any] = {
                 **extra_meta,
                 "protocol": protocol,
                 "status_code": 200,
                 "latency_ms": latency_ms,
                 "usage": usage,
                 "answers": _summarize_answers_for_trace(answers),
-            },
-            status="ok",
-        )
-        return DecisionResult(
-            answers=answers,
-            model_id=model_id,
-            provider_id=provider_id,
-            protocol=protocol,
-            trace_id=trace_id,
-            usage=usage,
-            latency_ms=latency_ms,
-        )
+            }
+            if retries_done:
+                ok_meta["retries"] = retries_done
+            await self._record_trace_safe(
+                trace_id=trace_id,
+                purpose=purpose,
+                character_id=character_id,
+                provider_id=provider_id,
+                model_id=model_id,
+                manifest=trace_manifest,
+                wire_request=wire_request,
+                response_meta=ok_meta,
+                status="ok",
+            )
+            return DecisionResult(
+                answers=answers,
+                model_id=model_id,
+                provider_id=provider_id,
+                protocol=protocol,
+                trace_id=trace_id,
+                usage=usage,
+                latency_ms=latency_ms,
+            )
+        finally:
+            self._release_circuit_probe(provider_id, model_id, probe_token)
 
     @staticmethod
-    def _resolve_effective_timeout(timeout_s: float, route_params: dict[str, Any]) -> float:
-        eff_timeout = max(0.5, float(timeout_s))
-        if timeout_s == DEFAULT_DECISION_TIMEOUT_S and "timeout_s" in route_params:
+    def _resolve_effective_timeout(
+        timeout_s: float | None,
+        route_params: dict[str, Any],
+    ) -> float:
+        if timeout_s is not None:
+            return max(0.5, float(timeout_s))
+        if "timeout_s" in route_params:
             raw_param = route_params.get("timeout_s")
             if raw_param is not None and not isinstance(raw_param, bool):
                 try:
                     parsed = float(raw_param)
-                    if math.isfinite(parsed) and parsed > 0:
-                        eff_timeout = max(0.5, min(60.0, parsed))
+                    if (
+                        math.isfinite(parsed)
+                        and DECISION_ROUTE_MIN_TIMEOUT_S <= parsed <= DECISION_ROUTE_MAX_TIMEOUT_S
+                    ):
+                        return parsed
                 except (TypeError, ValueError):
                     pass
-        return eff_timeout
+        return DEFAULT_DECISION_TIMEOUT_S
 
     async def decide(
         self,
@@ -1892,10 +2541,12 @@ class DecisionClient:
         purpose: str,
         state: str,
         questions: dict[str, DecisionQuestion | dict[str, Any]],
-        timeout_s: float = DEFAULT_DECISION_TIMEOUT_S,
+        timeout_s: float | None = None,
         cancel_event: asyncio.Event | None = None,
         manifest: dict[str, Any] | None = None,
         allow_fallback: bool = True,
+        character_id: str | None = None,
+        task: str | None = None,
     ) -> DecisionResult:
         """Execute a structured decision query against the configured decision model route."""
         purpose = _validate_decision_purpose(purpose, caller="decide")
@@ -1913,8 +2564,19 @@ class DecisionClient:
             )
 
         eff_timeout = self._resolve_effective_timeout(timeout_s, route.get("params") or {})
+        overall_deadline = time.monotonic() + eff_timeout
         base_manifest = dict(manifest) if isinstance(manifest, dict) else {}
+        if isinstance(task, str) and task.strip():
+            base_manifest["task"] = task.strip()
+        if route.get("inherited") and route.get("resolved_from_purpose"):
+            base_manifest.setdefault("resolved_from_purpose", route["resolved_from_purpose"])
+
+        clean_char_id = (
+            str(character_id).strip() or None if character_id is not None else None
+        )
         primary_trace_id = f"tr_{uuid.uuid4().hex[:16]}"
+        fallback_target = route.get("fallback") if allow_fallback else None
+        primary_error_sink: dict[str, Any] | None = {} if fallback_target is not None else None
 
         try:
             return await self._execute_single_attempt(
@@ -1928,23 +2590,60 @@ class DecisionClient:
                 base_manifest=base_manifest,
                 trace_id=primary_trace_id,
                 extra_meta={"attempt_role": "primary"},
+                character_id=clean_char_id,
+                error_trace_sink=primary_error_sink,
             )
         except AppError as primary_exc:
-            fallback_target = route.get("fallback") if allow_fallback else None
-            if fallback_target is None or not self._is_fallback_eligible(primary_exc):
+            can_fallback = fallback_target is not None and self._is_fallback_eligible(primary_exc)
+            if (
+                can_fallback
+                and primary_exc.code == "ERR_DECISION_CIRCUIT_OPEN"
+                and (fallback_target["provider_id"], fallback_target["model_id"])
+                == (route["provider_id"], route["model_id"])
+            ):
+                can_fallback = False
+
+            cancelled_before_fb = bool(cancel_event is not None and cancel_event.is_set())
+
+            if primary_error_sink:
+                primary_meta = dict(primary_error_sink["response_meta"])
+                if can_fallback and not cancelled_before_fb and fallback_target is not None:
+                    primary_meta["fallback_triggered"] = True
+                    primary_meta["fallback_target"] = {
+                        "provider_id": fallback_target["provider_id"],
+                        "model_id": fallback_target["model_id"],
+                    }
+                await self._record_trace_safe(
+                    trace_id=primary_error_sink["trace_id"],
+                    purpose=primary_error_sink["purpose"],
+                    character_id=primary_error_sink["character_id"],
+                    provider_id=primary_error_sink["provider_id"],
+                    model_id=primary_error_sink["model_id"],
+                    manifest=primary_error_sink["manifest"],
+                    wire_request=primary_error_sink["wire_request"],
+                    response_meta=primary_meta,
+                    status=primary_error_sink["status"],
+                )
+
+            if not can_fallback or fallback_target is None:
                 raise
-            if cancel_event is not None and cancel_event.is_set():
+            if cancelled_before_fb:
                 raise asyncio.CancelledError("Decision call cancelled before fallback")
 
+            fallback_timeout = max(
+                DECISION_FALLBACK_MIN_TIMEOUT_S,
+                overall_deadline - time.monotonic(),
+            )
             logger.warning(
                 "Decision primary route failed for purpose='%s' (provider=%s, model=%s, code=%s); "
-                "switching once to fallback (provider=%s, model=%s)",
+                "switching once to fallback (provider=%s, model=%s, timeout=%.2fs)",
                 purpose,
                 route["provider_id"],
                 route["model_id"],
                 primary_exc.code,
                 fallback_target["provider_id"],
                 fallback_target["model_id"],
+                fallback_timeout,
             )
             fallback_trace_id = f"tr_{uuid.uuid4().hex[:16]}"
             try:
@@ -1954,7 +2653,7 @@ class DecisionClient:
                     state=state,
                     wire_questions=wire_questions,
                     expected_questions=questions,
-                    eff_timeout=eff_timeout,
+                    eff_timeout=fallback_timeout,
                     cancel_event=cancel_event,
                     base_manifest=base_manifest,
                     trace_id=fallback_trace_id,
@@ -1966,6 +2665,7 @@ class DecisionClient:
                         "primary_model_id": route["model_id"],
                         "primary_error_code": primary_exc.code,
                     },
+                    character_id=clean_char_id,
                 )
             except AppError as fb_exc:
                 detail = dict(fb_exc.detail) if isinstance(fb_exc.detail, dict) else {}
@@ -1991,6 +2691,9 @@ class DecisionClient:
             if provider_key_id is not None and str(provider_key_id).strip()
             else None
         )
+        explicit_override = clean_pid is not None or clean_mid is not None
+        inherited = False
+        resolved_from_purpose: str | None = purpose if (purpose and explicit_override) else None
 
         if purpose and (clean_pid is None or clean_mid is None):
             route_row = await self.db.fetchone(
@@ -2012,6 +2715,60 @@ class DecisionClient:
                 if route_row is not None and route_row["model_id"]
                 else None
             )
+
+            if not explicit_override and saved_pid is None and saved_mid is None and purpose in DECISION_PURPOSES:
+                # Mirror resolve_decision_route inheritance order for empty-body route connectivity tests:
+                # - air_judge_a / air_judge_b -> decision_default
+                # - decision_default -> air_judge_a -> air_judge_b
+                fallback_purposes: tuple[str, ...] = (
+                    ("air_judge_a", "air_judge_b")
+                    if purpose == "decision_default"
+                    else ("decision_default",)
+                )
+                # First prefer an active (enabled + decision-compatible) inherited route.
+                for cand_purpose in fallback_purposes:
+                    active_route = await self._resolve_direct_decision_route(
+                        cand_purpose, quiet=True
+                    )
+                    if active_route is not None:
+                        saved_pid = str(active_route["provider_id"])
+                        saved_kid = active_route.get("provider_key_id")
+                        saved_mid = str(active_route["model_id"])
+                        inherited = True
+                        resolved_from_purpose = cand_purpose
+                        break
+                # If no candidate is active (e.g. disabled provider), still surface the configured inherited target
+                # so the connectivity probe can report clear disabled/protocol diagnostics.
+                if not inherited:
+                    for cand_purpose in fallback_purposes:
+                        cand_row = await self.db.fetchone(
+                            "SELECT provider_id, provider_key_id, model_id FROM model_routes WHERE purpose = ?",
+                            (cand_purpose,),
+                        )
+                        cand_pid = (
+                            str(cand_row["provider_id"]).strip()
+                            if cand_row is not None and cand_row["provider_id"]
+                            else None
+                        )
+                        cand_mid = (
+                            str(cand_row["model_id"]).strip()
+                            if cand_row is not None and cand_row["model_id"]
+                            else None
+                        )
+                        if cand_pid and cand_mid:
+                            saved_pid = cand_pid
+                            saved_kid = (
+                                str(cand_row["provider_key_id"]).strip()
+                                if cand_row["provider_key_id"]
+                                else None
+                            )
+                            saved_mid = cand_mid
+                            inherited = True
+                            resolved_from_purpose = cand_purpose
+                            break
+            elif saved_pid is not None or saved_mid is not None:
+                resolved_from_purpose = purpose
+
             eff_pid = clean_pid if clean_pid is not None else saved_pid
             if clean_pid is not None and clean_pid != saved_pid:
                 eff_kid = clean_kid
@@ -2026,6 +2783,8 @@ class DecisionClient:
             "key_id": clean_kid,
             "model_id": clean_mid,
             "protocol": None,
+            "inherited": inherited,
+            "resolved_from_purpose": resolved_from_purpose,
         }
         if not clean_pid:
             return None, "尚未选择决策供应商", None, meta
@@ -2095,6 +2854,8 @@ class DecisionClient:
             effective_key_id = resolved.provider_key_id
 
         meta["key_id"] = effective_key_id
+        provider_enabled = bool(prov_row["enabled"])
+        meta["provider_enabled"] = provider_enabled
         target: dict[str, Any] = {
             "provider_id": str(prov_row["id"]),
             "provider_name": str(prov_row["name"]),
@@ -2105,6 +2866,7 @@ class DecisionClient:
             "provider_key_id": effective_key_id,
             "extra_headers": _parse_json_dict(prov_row["extra_headers_json"]),
             "model_id": clean_mid,
+            "provider_enabled": provider_enabled,
         }
         return target, None, None, meta
 
@@ -2158,11 +2920,19 @@ class DecisionClient:
             key_id=meta.get("key_id"),
             model_id=meta.get("model_id"),
         )
+        if validated_purpose is not None:
+            result["inherited"] = bool(meta.get("inherited", False))
+            result["resolved_from_purpose"] = meta.get("resolved_from_purpose")
         if target is None:
             result.update(error=err_msg, status_code=err_status)
             if meta.get("error_code"):
                 result["error_code"] = meta["error_code"]
             return result
+
+        provider_enabled = bool(target.get("provider_enabled", True))
+        if not provider_enabled:
+            result["provider_enabled"] = False
+            result["warning"] = "该供应商当前已停用，启用后才会参与运行期决策路由"
 
         wire_questions = _serialize_questions(_DECISION_TEST_QUESTIONS)
         base_secrets = _collect_request_secrets(
@@ -2247,10 +3017,17 @@ class DecisionClient:
             )
             return result
 
+        self.reset_circuit(
+            provider_id=str(target["provider_id"]),
+            model_id=str(target["model_id"]),
+        )
         preview = _format_decision_test_preview(answers)
+        ok_msg = f"已连通 · {latency_ms} ms（{preview}）"
+        if not provider_enabled:
+            ok_msg += " · 注意：该供应商当前已停用，启用后才会生效"
         result.update(
             ok=True,
             reply_preview=preview,
-            message=f"已连通 · {latency_ms} ms（{preview}）",
+            message=ok_msg,
         )
         return result

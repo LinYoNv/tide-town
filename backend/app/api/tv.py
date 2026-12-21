@@ -55,6 +55,7 @@ def _get_tv_service(request: Request) -> TvService:
         ws_hub=getattr(container, "ws_hub", None),
         turn_orchestrator=getattr(container, "turn_orchestrator", None),
         http_client=getattr(request.app.state, "shared_http_client", None),
+        decision_client=getattr(container, "decision_client", None),
     )
     request.app.state.tv_service = svc
     return svc

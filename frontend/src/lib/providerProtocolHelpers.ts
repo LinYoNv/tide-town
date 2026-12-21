@@ -7,6 +7,8 @@
  */
 import type {
   ModelPurpose,
+  ModelRoute,
+  ModelRouteTestResult,
   Provider,
   ProviderKeyGroup,
   ProviderModelTestResult,
@@ -33,6 +35,19 @@ export const DECISION_PROTOCOLS: ReadonlySet<ProviderProtocol> = new Set<Provide
   'decision_systemone',
   'decision_gemini',
 ]);
+
+/** All model route purposes served exclusively by decision-capable models. */
+export const DECISION_PURPOSES: ReadonlySet<ModelPurpose> = new Set<ModelPurpose>([
+  'decision_default',
+  'air_judge_a',
+  'air_judge_b',
+]);
+
+export const DECISION_CAPABILITY_SCOPE_LABEL = '专职决策模型（读空气 / 质检 / 门控）';
+
+export function isDecisionPurpose(purpose: ModelPurpose): boolean {
+  return DECISION_PURPOSES.has(purpose);
+}
 
 /**
  * Matches Gemini Decisions model IDs (e.g. `gemini-decision-2`, `gemini-decision-1`,
@@ -164,7 +179,7 @@ export const PROTOCOL_OPTIONS: readonly ProtocolOption[] = [
     category: 'decision',
     label: '决策 · SystemOne / Jev',
     hint: '/systemone',
-    subtitle: '自动拼接 /systemone（OpenAI Bearer，支持 Jev / Decider Flash 等）',
+    subtitle: '自动拼接 /systemone（专职决策模型：读空气 / 质检 / 门控，支持 Jev / Decider Flash 等）',
     baseUrlPlaceholder: 'https://api.example.com/v1',
     baseUrlHelp: '填到根地址或 /v1 即可，后端会自动拼接 /systemone（不会重复拼接）',
     modelPlaceholder: '例如 jev-latest, jev-1.14.0, Decider-Flash-v1.3',
@@ -174,7 +189,7 @@ export const PROTOCOL_OPTIONS: readonly ProtocolOption[] = [
     category: 'decision',
     label: '决策 · Gemini Decisions',
     hint: '/v1beta/decisions',
-    subtitle: '自动拼接 /v1beta/decisions（Google 原生，支持 Gemini Decision 2 / 1）',
+    subtitle: '自动拼接 /v1beta/decisions（专职决策模型：读空气 / 质检 / 门控，支持 Gemini Decision 2 / 1）',
     baseUrlPlaceholder: 'https://generativelanguage.googleapis.com/v1beta',
     baseUrlHelp: '可填根地址或带 /v1beta，后端会自动拼接 /v1beta/decisions（不会重复拼接）',
     modelPlaceholder: '例如 gemini-decision-2, gemini-decision-1',
@@ -301,13 +316,13 @@ export function resolveModelCapability(
 export function getPurposeCapability(purpose: ModelPurpose): ModelCapability {
   if (purpose === 'embedding') return 'embedding';
   if (purpose === 'rerank') return 'rerank';
-  if (purpose === 'air_judge_a' || purpose === 'air_judge_b') return 'decision';
+  if (DECISION_PURPOSES.has(purpose)) return 'decision';
   return 'chat';
 }
 
 /**
  * Joint `(protocol, modelId)` compatibility check for a model route purpose.
- * For `air_judge_a / air_judge_b`:
+ * For `decision_default / air_judge_a / air_judge_b`:
  * - When `modelId` is non-empty, requires `inferDecisionProtocolForModel(protocol, modelId) !== null`.
  * - When `modelId` is not chosen yet, accepts any protocol with `decision` capability.
  * For all other purposes, delegates to `getProtocolCapabilities(protocol)[capability]`.
@@ -351,6 +366,82 @@ export function getProviderDecisionModels(provider: Provider): string[] {
   return out;
 }
 
+/**
+ * Returns `true` when at least one provider uses a dedicated decision protocol
+ * OR any general-protocol provider already has at least one saved decision model.
+ * Used to decide whether to show the decision-provider onboarding guidance card.
+ */
+export function hasAnyDecisionModelSource(providers: readonly Provider[]): boolean {
+  return providers.some(
+    (p) => isDecisionProtocol(p.protocol) || getProviderDecisionModels(p).length > 0,
+  );
+}
+
+export type DecisionRoutePurpose = 'decision_default' | 'air_judge_a' | 'air_judge_b';
+
+export interface DecisionRouteReadiness {
+  ready: boolean;
+  sourcePurpose: DecisionRoutePurpose | null;
+  providerName: string | null;
+  modelId: string | null;
+  decisionProtocol: DecisionProtocol | null;
+  hasDisabledOrInvalidBinding: boolean;
+}
+
+const DECISION_READINESS_ORDER: readonly DecisionRoutePurpose[] = [
+  'decision_default',
+  'air_judge_a',
+  'air_judge_b',
+];
+
+/**
+ * Evaluates whether any active decision route is ready for runtime dispatch,
+ * mirroring backend `resolve_decision_route` precedence:
+ * `decision_default` -> `air_judge_a` -> `air_judge_b`, requiring an enabled
+ * provider and a valid decision protocol for the bound model ID.
+ */
+export function resolveDecisionReadiness(
+  routesMap: Partial<Record<ModelPurpose, ModelRoute>>,
+  providers: readonly Provider[],
+): DecisionRouteReadiness {
+  const providerById = new Map(providers.map((p) => [p.id, p]));
+  let hasDisabledOrInvalidBinding = false;
+
+  for (const purpose of DECISION_READINESS_ORDER) {
+    const route = routesMap[purpose];
+    const pid = route?.provider_id?.trim() || '';
+    const mid = route?.model_id?.trim() || '';
+    if (!pid && !mid) continue;
+    const provider = pid ? providerById.get(pid) : undefined;
+    if (!provider || !provider.enabled || !mid) {
+      hasDisabledOrInvalidBinding = true;
+      continue;
+    }
+    const decisionProtocol = inferDecisionProtocolForModel(provider.protocol, mid);
+    if (!decisionProtocol) {
+      hasDisabledOrInvalidBinding = true;
+      continue;
+    }
+    return {
+      ready: true,
+      sourcePurpose: purpose,
+      providerName: provider.name,
+      modelId: mid,
+      decisionProtocol,
+      hasDisabledOrInvalidBinding: false,
+    };
+  }
+
+  return {
+    ready: false,
+    sourcePurpose: null,
+    providerName: null,
+    modelId: null,
+    decisionProtocol: null,
+    hasDisabledOrInvalidBinding,
+  };
+}
+
 export interface ProviderOptionGroup {
   key: 'dedicated' | 'compatible' | 'all';
   /** `null` means render the options flat (no `<optgroup>`). */
@@ -367,7 +458,7 @@ export interface PartitionedProviders {
 /**
  * Filters & groups providers for a route `<select>`:
  * - text purposes (and their fallbacks): chat-capable protocols only, flat.
- * - air_judge_a / air_judge_b: dedicated decision protocols first (`专用 · 决策模型`),
+ * - decision_default / air_judge_a / air_judge_b: dedicated decision protocols first (`专用 · 决策模型`),
  *   then general compatible protocols (`通用兼容`), prioritising general providers
  *   that already have at least one recognisable decision model configured.
  * - embedding / rerank: dedicated protocol first, general compatible protocols after.
@@ -442,6 +533,131 @@ const FAILURE_SUMMARY_MAX_CHARS = 48;
 
 function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+export interface ModelConnectivityTestLike {
+  ok: boolean;
+  mode?: 'chat' | 'embedding' | 'rerank' | 'decision';
+  purpose?: ModelRouteTestResult['purpose'];
+  protocol?: ProviderProtocol | string | null;
+  endpoint_url?: string | null;
+  latency_ms?: number | null;
+  status_code?: number | null;
+  dimensions?: number | null;
+  top_score?: number | null;
+  scored_count?: number | null;
+  reply_preview?: string | null;
+  message?: string | null;
+  error?: string | null;
+  provider_enabled?: boolean | null;
+  warning?: string | null;
+}
+
+export interface ModelTestFailureDiagnostic {
+  /** e.g. `HTTP 401`, or `null` when no HTTP status code is available. */
+  statusLabel: string | null;
+  /** Full (untruncated) sanitized error message suitable for wrapping inline display. */
+  errorText: string;
+  /** Sanitized endpoint URL probed by the backend, if available. */
+  endpointUrl: string | null;
+  /** Combined single-string summary for aria-label / screen readers. */
+  summary: string;
+}
+
+const QUERY_SECRET_RE = /([?&](?:key|api_key|apikey|token|access_token)=)([^&\s]+)/gi;
+const BEARER_SECRET_RE = /(\bBearer\s+)([^\s,;'"`]+)/gi;
+const DISABLED_PROVIDER_MESSAGE_RE =
+  /(?:注意[：:]\s*)?(该供应商当前已停用[^。\n]*|供应商[^。\n]*已停用[^。\n]*)/;
+
+/** Conservatively redacts secret query params and Bearer tokens in diagnostic text. */
+export function redactDiagnosticText(raw: string): string {
+  return raw
+    .replace(QUERY_SECRET_RE, '$1***')
+    .replace(BEARER_SECRET_RE, '$1***');
+}
+
+/**
+ * Extracts a non-fatal warning from a connectivity test result (e.g. a probe succeeded
+ * against a disabled provider that will not participate in runtime routing until enabled).
+ * Handles both route-level payloads (`warning` / `provider_enabled === false`) and
+ * unified single-model payloads carrying the disabled-provider notice in `message`.
+ */
+export function extractModelTestWarning(
+  result: ModelConnectivityTestLike,
+): string | null {
+  const explicitWarning =
+    typeof result.warning === 'string' ? result.warning.trim() : '';
+  if (explicitWarning) {
+    return redactDiagnosticText(explicitWarning);
+  }
+  const msg = typeof result.message === 'string' ? result.message.trim() : '';
+  if (msg) {
+    const match = msg.match(DISABLED_PROVIDER_MESSAGE_RE);
+    if (match?.[1]) {
+      return redactDiagnosticText(match[1].trim());
+    }
+  }
+  if (result.provider_enabled === false) {
+    return '该供应商当前已停用，启用后才会参与运行期路由';
+  }
+  return null;
+}
+
+/**
+ * Structured, non-truncating failure diagnostic for both single-model and
+ * route-level connectivity tests (readable on mobile and desktop alike).
+ */
+export function formatModelTestFailureDiagnostic(
+  result: ModelConnectivityTestLike,
+): ModelTestFailureDiagnostic {
+  const statusLabel =
+    typeof result.status_code === 'number' &&
+    Number.isFinite(result.status_code) &&
+    result.status_code > 0
+      ? `HTTP ${Math.round(result.status_code)}`
+      : null;
+  const rawError = (result.error || result.message || '').trim();
+  const errorText = rawError
+    ? redactDiagnosticText(rawError)
+    : '连通失败，请检查 Base URL、密钥与模型 ID';
+  const rawEndpoint = typeof result.endpoint_url === 'string' ? result.endpoint_url.trim() : '';
+  const endpointUrl = rawEndpoint ? redactDiagnosticText(rawEndpoint) : null;
+  const summary = [statusLabel, errorText].filter(Boolean).join(' · ');
+  return {
+    statusLabel,
+    errorText,
+    endpointUrl,
+    summary,
+  };
+}
+
+/**
+ * Concise success badge for route-level connectivity tests (`api.testModelRoute`).
+ */
+export function formatRouteTestSuccessBadge(result: ModelRouteTestResult): string {
+  const mode: ProviderModelTestResult['mode'] =
+    result.purpose === 'embedding'
+      ? 'embedding'
+      : result.purpose === 'rerank'
+        ? 'rerank'
+        : 'decision';
+  return formatModelTestBadge({
+    ok: result.ok,
+    mode,
+    provider_id: result.provider_id ?? null,
+    key_id: null,
+    model_id: result.model_id ?? null,
+    protocol: result.protocol ?? null,
+    endpoint_url: result.endpoint_url ?? null,
+    latency_ms: result.latency_ms ?? null,
+    status_code: result.status_code ?? null,
+    dimensions: result.dimensions ?? null,
+    top_score: result.top_score ?? null,
+    scored_count: result.scored_count ?? null,
+    reply_preview: result.reply_preview ?? null,
+    message: result.message ?? null,
+    error: result.error ?? null,
+  });
 }
 
 /**

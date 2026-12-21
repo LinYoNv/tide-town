@@ -1,29 +1,40 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DECISION_CAPABILITY_SCOPE_LABEL,
   DECISION_PROTOCOLS,
+  DECISION_PURPOSES,
   GEMINI_DECISION_MODEL_RE,
   PROTOCOL_CATEGORY_GROUPS,
   PROTOCOL_OPTIONS,
   PROVIDER_PROTOCOLS,
   SYSTEMONE_DECISION_MODEL_RE,
+  extractModelTestWarning,
   formatModelTestBadge,
+  formatModelTestFailureDiagnostic,
   formatProtocolBadge,
+  formatRouteTestSuccessBadge,
   getDecisionProtocolEndpointHint,
   getProtocolCapabilities,
   getProviderDecisionModels,
   getPurposeCapability,
+  hasAnyDecisionModelSource,
   inferDecisionProtocolForModel,
   isDecisionProtocol,
+  isDecisionPurpose,
   isProviderModelCompatibleWithPurpose,
   isProviderProtocol,
   mergeModelIds,
   parseModelIds,
   partitionProvidersForPurpose,
+  redactDiagnosticText,
+  resolveDecisionReadiness,
   resolveModelCapability,
   resolveSingleOwnerWriteTarget,
 } from './providerProtocolHelpers.ts';
 import type {
+  ModelRoute,
+  ModelRouteTestResult,
   Provider,
   ProviderKeyGroup,
   ProviderModelTestResult,
@@ -322,7 +333,15 @@ test('getProviderDecisionModels extracts only protocol-valid decision models fro
   assert.deepEqual(getProviderDecisionModels(multiKey), ['Decider-Flash -v1.3']);
 });
 
-test('getPurposeCapability routes air_judge_a / air_judge_b exclusively to decision', () => {
+test('getPurposeCapability routes decision_default / air_judge_a / air_judge_b exclusively to decision', () => {
+  assert.deepEqual([...DECISION_PURPOSES], ['decision_default', 'air_judge_a', 'air_judge_b']);
+  assert.equal(DECISION_CAPABILITY_SCOPE_LABEL, '专职决策模型（读空气 / 质检 / 门控）');
+  assert.equal(isDecisionPurpose('decision_default'), true);
+  assert.equal(isDecisionPurpose('air_judge_a'), true);
+  assert.equal(isDecisionPurpose('air_judge_b'), true);
+  assert.equal(isDecisionPurpose('utility_default'), false);
+  assert.equal(isDecisionPurpose('persona_judge'), false);
+  assert.equal(getPurposeCapability('decision_default'), 'decision');
   assert.equal(getPurposeCapability('air_judge_a'), 'decision');
   assert.equal(getPurposeCapability('air_judge_b'), 'decision');
   assert.equal(getPurposeCapability('embedding'), 'embedding');
@@ -330,6 +349,160 @@ test('getPurposeCapability routes air_judge_a / air_judge_b exclusively to decis
   assert.equal(getPurposeCapability('chat_main'), 'chat');
   assert.equal(getPurposeCapability('utility_default'), 'chat');
   assert.equal(getPurposeCapability('schedule_planner'), 'chat');
+  assert.equal(getPurposeCapability('persona_judge'), 'chat');
+});
+
+test('decision_default shares full protocol inference, compatibility, and provider partitioning with air_judge_*', () => {
+  // Compatibility & inference for decision_default
+  assert.equal(isProviderModelCompatibleWithPurpose('decision_gemini', 'custom-dec', 'decision_default'), true);
+  assert.equal(isProviderModelCompatibleWithPurpose('decision_systemone', 'custom-jev', 'decision_default'), true);
+  assert.equal(isProviderModelCompatibleWithPurpose('openai_responses', 'gemini-decision-2', 'decision_default'), true);
+  assert.equal(isProviderModelCompatibleWithPurpose('openai_chat', 'jev-latest', 'decision_default'), true);
+  assert.equal(isProviderModelCompatibleWithPurpose('gemini_native', 'gemini-decision-2', 'decision_default'), true);
+  assert.equal(isProviderModelCompatibleWithPurpose('gemini_native', 'jev-latest', 'decision_default'), false);
+  assert.equal(isProviderModelCompatibleWithPurpose('openai_chat', 'gpt-4o-mini', 'decision_default'), false);
+  assert.equal(isProviderModelCompatibleWithPurpose('openai_embeddings', 'gemini-decision-2', 'decision_default'), false);
+  assert.equal(isProviderModelCompatibleWithPurpose('openai_rerank', null, 'decision_default'), false);
+
+  const list = [
+    makeProvider('chat-only', 'openai_chat', { models: ['gpt-4o-mini'] }),
+    makeProvider('emb', 'openai_embeddings', { models: ['bge-m3'] }),
+    makeProvider('relay-dec', 'openai_responses', { models: ['gpt-4o', 'gemini-decision-2'] }),
+    makeProvider('dgem', 'decision_gemini', { models: ['gemini-decision-2'] }),
+    makeProvider('sys1', 'decision_systemone', { models: ['jev-latest'] }),
+  ];
+  const res = partitionProvidersForPurpose(list, 'decision_default', 'dgem');
+  assert.deepEqual(
+    res.groups.map((g) => [g.key, g.label, ids(g.providers)]),
+    [
+      ['dedicated', '专用 · 决策模型', ['dgem', 'sys1']],
+      ['compatible', '通用兼容', ['relay-dec', 'chat-only']],
+    ],
+  );
+  assert.equal(res.mismatch, null);
+  assert.equal(partitionProvidersForPurpose(list, 'decision_default', 'emb').mismatch?.id, 'emb');
+});
+
+test('hasAnyDecisionModelSource detects dedicated providers or saved decision models on general providers', () => {
+  assert.equal(hasAnyDecisionModelSource([]), false);
+  assert.equal(
+    hasAnyDecisionModelSource([
+      makeProvider('chat', 'openai_chat', { models: ['gpt-4o', 'claude-3.5-sonnet'] }),
+      makeProvider('gem', 'gemini_native', { models: ['gemini-2.5-flash', 'jev-latest'] }),
+    ]),
+    false,
+  );
+  assert.equal(
+    hasAnyDecisionModelSource([
+      makeProvider('chat', 'openai_chat', { models: ['gpt-4o'] }),
+      makeProvider('dgem', 'decision_gemini', { models: [] }),
+    ]),
+    true,
+  );
+  assert.equal(
+    hasAnyDecisionModelSource([
+      makeProvider('relay', 'openai_responses', { models: ['gpt-4o', 'gemini-decision-2'] }),
+    ]),
+    true,
+  );
+  // Multi-key general provider only counts enabled groups
+  assert.equal(
+    hasAnyDecisionModelSource([
+      makeProvider('mk', 'openai_chat', {
+        models: ['gemini-decision-2'],
+        key_groups: [makeGroup('g1', ['gemini-decision-2'], false)],
+      }),
+    ]),
+    false,
+  );
+  assert.equal(
+    hasAnyDecisionModelSource([
+      makeProvider('mk', 'openai_chat', {
+        models: [],
+        key_groups: [makeGroup('g1', ['jev-latest'], true)],
+      }),
+    ]),
+    true,
+  );
+});
+
+test('resolveDecisionReadiness mirrors backend decision_default -> air_judge_a -> air_judge_b precedence', () => {
+  const dgem = makeProvider('dgem', 'decision_gemini', { name: 'Gemini Dec', models: ['gemini-decision-2'] });
+  const relay = makeProvider('relay', 'openai_responses', { name: 'Relay', models: ['gemini-decision-2', 'gpt-4o'] });
+  const disabledProv = makeProvider('off', 'decision_systemone', { name: 'Off', enabled: false });
+
+  const makeRoute = (purpose: ModelRoute['purpose'], provider_id: string | null, model_id: string | null): ModelRoute => ({
+    purpose,
+    provider_id,
+    model_id,
+  });
+
+  // 1. No decision routes configured
+  assert.deepEqual(resolveDecisionReadiness({}, [dgem, relay]), {
+    ready: false,
+    sourcePurpose: null,
+    providerName: null,
+    modelId: null,
+    decisionProtocol: null,
+    hasDisabledOrInvalidBinding: false,
+  });
+
+  // 2. decision_default active takes precedence
+  assert.deepEqual(
+    resolveDecisionReadiness(
+      {
+        decision_default: makeRoute('decision_default', 'dgem', 'gemini-decision-2'),
+        air_judge_a: makeRoute('air_judge_a', 'relay', 'gemini-decision-2'),
+      },
+      [dgem, relay],
+    ),
+    {
+      ready: true,
+      sourcePurpose: 'decision_default',
+      providerName: 'Gemini Dec',
+      modelId: 'gemini-decision-2',
+      decisionProtocol: 'decision_gemini',
+      hasDisabledOrInvalidBinding: false,
+    },
+  );
+
+  // 3. Legacy air_judge_a fallback when decision_default is empty
+  assert.deepEqual(
+    resolveDecisionReadiness(
+      {
+        decision_default: makeRoute('decision_default', null, null),
+        air_judge_a: makeRoute('air_judge_a', 'relay', 'gemini-decision-2'),
+      },
+      [dgem, relay],
+    ),
+    {
+      ready: true,
+      sourcePurpose: 'air_judge_a',
+      providerName: 'Relay',
+      modelId: 'gemini-decision-2',
+      decisionProtocol: 'decision_gemini',
+      hasDisabledOrInvalidBinding: false,
+    },
+  );
+
+  // 4. Disabled provider or non-decision model on general provider is NOT ready
+  assert.deepEqual(
+    resolveDecisionReadiness(
+      {
+        decision_default: makeRoute('decision_default', 'off', 'jev-latest'),
+        air_judge_a: makeRoute('air_judge_a', 'relay', 'gpt-4o'),
+      },
+      [disabledProv, relay],
+    ),
+    {
+      ready: false,
+      sourcePurpose: null,
+      providerName: null,
+      modelId: null,
+      decisionProtocol: null,
+      hasDisabledOrInvalidBinding: true,
+    },
+  );
 });
 
 test('partitionProvidersForPurpose: text purposes keep chat protocols only, excluding decision', () => {
@@ -482,6 +655,130 @@ test('formatModelTestBadge: short failure summary with status and first error li
     formatModelTestBadge(makeResult({ ok: false, status_code: 0, error: null, message: null })),
     '✗ 连通失败',
   );
+});
+
+test('formatModelTestFailureDiagnostic preserves full error without 48-char truncation and redacts secrets', () => {
+  const longError =
+    'Upstream rejected decision payload because model "gemini-decision-2" is not enabled on this project quota (region=us-central1, code=PERMISSION_DENIED)';
+  const diag = formatModelTestFailureDiagnostic(
+    makeResult({
+      ok: false,
+      mode: 'decision',
+      status_code: 403,
+      error: `${longError} Bearer sk-secret-token-123456`,
+      endpoint_url: 'https://generativelanguage.googleapis.com/v1beta/decisions?key=AIzaFakeSecret123&alt=json',
+    }),
+  );
+  assert.equal(diag.statusLabel, 'HTTP 403');
+  assert.ok(diag.errorText.includes(longError), 'must preserve full untruncated error message');
+  assert.ok(!diag.errorText.includes('sk-secret-token-123456'), 'must redact Bearer tokens');
+  assert.ok(diag.errorText.includes('Bearer ***'));
+  assert.equal(
+    diag.endpointUrl,
+    'https://generativelanguage.googleapis.com/v1beta/decisions?key=***&alt=json',
+  );
+  assert.ok(diag.summary.startsWith('HTTP 403 · '));
+
+  // Network/timeout error without status code uses fallback text when error/message empty
+  const netDiag = formatModelTestFailureDiagnostic({
+    ok: false,
+    status_code: null,
+    error: null,
+    message: null,
+    endpoint_url: '  ',
+  });
+  assert.equal(netDiag.statusLabel, null);
+  assert.equal(netDiag.endpointUrl, null);
+  assert.match(netDiag.errorText, /连通失败/);
+  assert.equal(redactDiagnosticText('plain error without secrets'), 'plain error without secrets');
+});
+
+test('extractModelTestWarning surfaces disabled-provider notices from warning, provider_enabled, or unified message', () => {
+  // 1. Explicit warning + provider_enabled=false from route-level test_decision
+  assert.equal(
+    extractModelTestWarning({
+      ok: true,
+      purpose: 'decision_default',
+      provider_enabled: false,
+      warning: '该供应商当前已停用，启用后才会参与运行期决策路由',
+      message: '已连通 · 85 ms（noul=0.92） · 注意：该供应商当前已停用，启用后才会生效',
+    }),
+    '该供应商当前已停用，启用后才会参与运行期决策路由',
+  );
+
+  // 2. Fallback when only provider_enabled=false is provided
+  assert.equal(
+    extractModelTestWarning({
+      ok: true,
+      purpose: 'decision_default',
+      provider_enabled: false,
+      message: '已连通 · 85 ms',
+    }),
+    '该供应商当前已停用，启用后才会参与运行期路由',
+  );
+
+  // 3. Unified single-model test payload carrying disabled notice in `message`
+  assert.equal(
+    extractModelTestWarning(
+      makeResult({
+        ok: true,
+        mode: 'decision',
+        message: '已连通 · 90 ms（noul=0.95） · 注意：该供应商当前已停用，启用后才会生效',
+      }),
+    ),
+    '该供应商当前已停用，启用后才会生效',
+  );
+
+  // 4. Normal enabled provider returns null
+  assert.equal(
+    extractModelTestWarning(
+      makeResult({
+        ok: true,
+        mode: 'decision',
+        message: '已连通 · 90 ms（noul=0.95）',
+      }),
+    ),
+    null,
+  );
+
+  // 5. Redacts accidental secrets in warning text
+  assert.equal(
+    extractModelTestWarning({
+      ok: true,
+      warning: '该供应商已停用 Bearer sk-topsecret123',
+    }),
+    '该供应商已停用 Bearer ***',
+  );
+});
+
+test('formatRouteTestSuccessBadge formats decision_default, embedding, and rerank route tests', () => {
+  const decResult: ModelRouteTestResult = {
+    ok: true,
+    purpose: 'decision_default',
+    provider_id: 'p1',
+    model_id: 'gemini-decision-2',
+    protocol: 'decision_gemini',
+    endpoint_url: 'https://example.test/v1beta/decisions',
+    reply_preview: 'noul=0.95',
+    latency_ms: 142.3,
+  };
+  assert.equal(formatRouteTestSuccessBadge(decResult), '✓ noul=0.95 · 142ms');
+
+  const embResult: ModelRouteTestResult = {
+    ok: true,
+    purpose: 'embedding',
+    dimensions: 1536,
+    latency_ms: 88,
+  };
+  assert.equal(formatRouteTestSuccessBadge(embResult), '✓ 1536维 · 88ms');
+
+  const rerankResult: ModelRouteTestResult = {
+    ok: true,
+    purpose: 'rerank',
+    top_score: 0.912,
+    latency_ms: 63,
+  };
+  assert.equal(formatRouteTestSuccessBadge(rerankResult), '✓ 首项 0.91 · 63ms');
 });
 
 test('resolveSingleOwnerWriteTarget: 0 / 1 / ≥2 key groups', () => {

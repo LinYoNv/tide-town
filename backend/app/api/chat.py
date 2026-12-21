@@ -1507,6 +1507,7 @@ def _get_orchestrator(request: Request) -> TurnOrchestrator:
             wardrobe_service=container.wardrobe_service,
             image_gen_service=container.image_gen_service,
             transit_service=getattr(container, "transit_service", None),
+            decision_client=getattr(container, "decision_client", None),
         )
     return container.turn_orchestrator
 

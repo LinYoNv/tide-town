@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -12,9 +13,23 @@ from app.auth.deps import get_container, require_auth
 from app.auth.service import AuthSessionInfo
 from app.config import AppError
 from app.db.database import utc_now_iso
+from app.llm.route_registry import DECISION_PURPOSES, RETRIEVAL_PURPOSES
 from app.prompt.composer import PromptComposer
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["prompt"])
+
+_SAFE_MANIFEST_MODE_SQL = (
+    "CASE WHEN json_valid(manifest_json) THEN json_extract(manifest_json, '$.mode') ELSE NULL END"
+)
+_SAFE_MANIFEST_TASK_SQL = (
+    "CASE WHEN json_valid(manifest_json) THEN json_extract(manifest_json, '$.task') ELSE NULL END"
+)
+_DECISION_PURPOSES_SQL = ", ".join(f"'{p}'" for p in sorted(DECISION_PURPOSES))
+_RETRIEVAL_PURPOSES_SQL = ", ".join(f"'{p}'" for p in sorted(RETRIEVAL_PURPOSES))
+_NON_CHAT_PURPOSES_SQL = ", ".join(
+    f"'{p}'" for p in sorted(DECISION_PURPOSES | RETRIEVAL_PURPOSES)
+)
 
 
 class PromptSlotItemUpdate(BaseModel):
@@ -105,6 +120,8 @@ async def list_traces(
     request: Request,
     purpose: str | None = None,
     character_id: str | None = None,
+    mode: str | None = None,
+    purpose_group: str | None = None,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     _: AuthSessionInfo = Depends(require_auth),
@@ -119,6 +136,56 @@ async def list_traces(
     if character_id:
         conditions.append("character_id = ?")
         params.append(character_id)
+
+    clean_mode = mode.strip().lower() if isinstance(mode, str) and mode.strip() else None
+    if clean_mode:
+        if clean_mode == "decision":
+            conditions.append(f"{_SAFE_MANIFEST_MODE_SQL} = 'decision'")
+        elif clean_mode == "retrieval":
+            conditions.append(
+                f"(purpose IN ({_RETRIEVAL_PURPOSES_SQL}) OR {_SAFE_MANIFEST_MODE_SQL} = 'retrieval')"
+            )
+        elif clean_mode == "chat":
+            conditions.append(
+                f"(purpose NOT IN ({_NON_CHAT_PURPOSES_SQL}) "
+                f"AND COALESCE({_SAFE_MANIFEST_MODE_SQL}, '') NOT IN ('decision', 'retrieval'))"
+            )
+        else:
+            conditions.append(f"{_SAFE_MANIFEST_MODE_SQL} = ?")
+            params.append(clean_mode)
+
+    clean_group = (
+        purpose_group.strip().lower()
+        if isinstance(purpose_group, str) and purpose_group.strip()
+        else None
+    )
+    if clean_group and clean_group != "all":
+        if clean_group == "chat_main":
+            conditions.append("purpose = 'chat_main'")
+        elif clean_group == "schedule":
+            conditions.append(
+                "(purpose IN ('schedule_planner', 'schedule_revisor') "
+                f"OR {_SAFE_MANIFEST_TASK_SQL} IN ('schedule_revisor_gate15'))"
+            )
+        elif clean_group == "memory":
+            conditions.append("(purpose = 'memory_summarizer' OR purpose LIKE 'memory_%')")
+        elif clean_group == "air_judge":
+            conditions.append("purpose IN ('air_judge_a', 'air_judge_b')")
+        elif clean_group == "decision":
+            conditions.append(
+                f"(purpose IN ({_DECISION_PURPOSES_SQL}) OR {_SAFE_MANIFEST_MODE_SQL} = 'decision')"
+            )
+        elif clean_group == "proactive":
+            conditions.append(
+                "(purpose = 'persona_judge' "
+                f"OR {_SAFE_MANIFEST_TASK_SQL} IN ('persona_judge', 'proactive_draft', 'proactive_pregate', 'proactive_batch_pre_gate'))"
+            )
+        elif clean_group == "retrieval":
+            conditions.append(f"purpose IN ({_RETRIEVAL_PURPOSES_SQL})")
+        else:
+            logger.info("GET /api/traces falling back to exact purpose match for unknown purpose_group=%r", clean_group)
+            conditions.append("purpose = ?")
+            params.append(clean_group)
 
     where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 

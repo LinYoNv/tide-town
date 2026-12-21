@@ -14,11 +14,13 @@ Design guarantees:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import inspect
 import io
 import json
 import logging
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -40,6 +42,7 @@ from app.world.wardrobe_store import (
     format_outfit_one_line,
     get_current_outfit,
     get_wardrobe_item,
+    list_wardrobe_items,
     needs_outfit_processing,
     needs_photo_lookback,
     resolve_wardrobe_asset,
@@ -1440,6 +1443,246 @@ async def _load_room_characters(db: Database, room_char_ids: list[str]) -> list[
     return [by_id[cid] for cid in deduped if cid in by_id]
 
 
+WARDROBE_DIRECT_SWITCH_MIN_CONFIDENCE = 0.80
+
+
+def _verdict_field(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _has_verdict_field(obj: Any, key: str) -> bool:
+    if obj is None:
+        return False
+    if isinstance(obj, dict):
+        return key in obj
+    return hasattr(obj, key)
+
+
+def _safe_confidence_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+async def _is_wardrobe_decision_client_active(
+    decision_client: Any,
+    purpose: str = "decision_default",
+) -> bool:
+    if decision_client is None or not callable(getattr(decision_client, "decide", None)):
+        return False
+    has_active_fn = getattr(decision_client, "has_active_decision_route", None)
+    if callable(has_active_fn):
+        try:
+            res = has_active_fn(purpose)
+            if inspect.isawaitable(res):
+                res = await res
+            return bool(res)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "process_chat_outfit_turn gate1.5 route active check failed (%s); failing open: %s",
+                purpose,
+                exc,
+            )
+            return False
+    resolve_fn = getattr(decision_client, "resolve_decision_route", None)
+    if callable(resolve_fn):
+        try:
+            res = resolve_fn(purpose)
+            if inspect.isawaitable(res):
+                res = await res
+            return res is not None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "process_chat_outfit_turn gate1.5 route resolution failed (%s); failing open: %s",
+                purpose,
+                exc,
+            )
+            return False
+    return True
+
+
+def _parse_wardrobe_pre_decision(pre_decision: Any) -> dict[str, Any] | None:
+    if pre_decision is None:
+        return None
+    has_change = _has_verdict_field(pre_decision, "has_outfit_change")
+    has_gift = _has_verdict_field(pre_decision, "has_text_gift")
+    if not has_change and not has_gift:
+        return None
+    raw_change = _verdict_field(pre_decision, "has_outfit_change", False)
+    raw_gift = _verdict_field(pre_decision, "has_text_gift", False)
+    raw_item_id = _verdict_field(pre_decision, "matched_item_id", None)
+    matched_item_id = str(raw_item_id).strip() if isinstance(raw_item_id, str) and raw_item_id.strip() else None
+    matched_confidence = _safe_confidence_float(_verdict_field(pre_decision, "matched_confidence", None))
+    is_plain_switch = _parse_bool(_verdict_field(pre_decision, "is_plain_switch", False), False)
+    raw_trace = _verdict_field(pre_decision, "trace_id", None)
+    trace_id = str(raw_trace).strip() if isinstance(raw_trace, str) and raw_trace.strip() else None
+    return {
+        "has_outfit_change": _parse_bool(raw_change, False),
+        "has_text_gift": _parse_bool(raw_gift, False),
+        "matched_item_id": matched_item_id,
+        "matched_confidence": matched_confidence,
+        "is_plain_switch": is_plain_switch,
+        "trace_id": trace_id,
+        "source": "pre_decision",
+    }
+
+
+async def _run_standalone_wardrobe_gate15(
+    db: Database,
+    decision_client: Any,
+    *,
+    room_key: str,
+    clean_room_chars: list[dict[str, Any]],
+    user_text: str,
+    normalized_replies: list[dict[str, str]],
+) -> dict[str, Any] | None:
+    """Optional standalone text-only Gate 1.5 when pre_decision is absent and decision_client is active."""
+    if not await _is_wardrobe_decision_client_active(decision_client, "decision_default"):
+        return None
+
+    from app.llm.decision_client import DecisionQuestion
+
+    clean_char_ids = [c["id"] for c in clean_room_chars]
+    solo_cid = clean_char_ids[0] if len(clean_char_ids) == 1 else None
+
+    char_lines: list[str] = []
+    for ch in clean_room_chars:
+        cur = await get_current_outfit(db, ch["id"])
+        cur_line = format_outfit_one_line(cur) if cur else "暂无记录"
+        char_lines.append(f"- {ch['name']}({ch['id']}): 当前穿着={cur_line}")
+
+    choice_key_to_item_id: dict[str, str] = {}
+    choice_criteria: dict[str, str] = {}
+    if solo_cid is not None:
+        items = await list_wardrobe_items(db, solo_cid, include_archived=False)
+        non_acc = [
+            it
+            for it in items
+            if str(it.get("category") or "").strip().lower() != "accessory" and not it.get("archived")
+        ][:20]
+        for idx, it in enumerate(non_acc):
+            key = f"w{idx}"
+            choice_key_to_item_id[key] = str(it["id"])
+            choice_criteria[key] = _clean_text(f"{it.get('name', '')}: {it.get('description', '')}", 90)
+        if choice_criteria:
+            choice_criteria["none"] = "No exact existing wardrobe outfit matches (custom change or no change)."
+
+    reply_text = (
+        "\n".join(
+            f"- {r['character_name']}({r['character_id']}): {_clean_text(r['content'], 320)}"
+            for r in normalized_replies
+        )
+        if normalized_replies
+        else "（无）"
+    )
+    state = (
+        f"房间：{room_key}\n"
+        f"在场角色与当前穿着：\n" + "\n".join(char_lines) + "\n"
+        f"用户发言：{_clean_text(user_text or '', 500)}\n"
+        f"角色回复：\n{reply_text}"
+    )
+
+    questions: dict[str, DecisionQuestion] = {
+        "has_outfit_change": DecisionQuestion(
+            type="noul",
+            instructions=(
+                "Did any present character actually change clothes, put on/take off garments or accessories, "
+                "or undergo an explicit clothing state change in this turn (not mere praise, casual chat, "
+                "or talking about future outfits)?"
+            ),
+        ),
+        "has_text_gift": DecisionQuestion(
+            type="noul",
+            instructions=(
+                "Did the user explicitly buy or gift a new clothing item or accessory to be added into a "
+                "character's wardrobe in this text-only turn?"
+            ),
+        ),
+    }
+    if solo_cid is not None and choice_criteria:
+        questions["is_plain_switch"] = DecisionQuestion(
+            type="noul",
+            instructions=(
+                "Is the character simply switching cleanly into one existing wardrobe outfit without extra "
+                "custom accessories, custom clothing details, or special wet/wrinkled state notes?"
+            ),
+        )
+        questions["matched_item"] = DecisionQuestion(
+            type="choice",
+            instructions="Which existing wardrobe outfit did the character switch into, if any?",
+            criteria=choice_criteria,
+        )
+
+    try:
+        res = await decision_client.decide(
+            purpose="decision_default",
+            state=state,
+            questions=questions,
+            timeout_s=3.5,
+            character_id=solo_cid,
+            task="wardrobe_text_gate15",
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "process_chat_outfit_turn standalone gate1.5 decision failed; failing open to text LLM: "
+            "room_key=%s err=%s",
+            room_key,
+            exc,
+        )
+        return None
+
+    answers = getattr(res, "answers", None) or {}
+    ans_change = answers.get("has_outfit_change")
+    ans_gift = answers.get("has_text_gift")
+    ans_plain = answers.get("is_plain_switch")
+    ans_match = answers.get("matched_item")
+
+    change_noul = _safe_confidence_float(getattr(ans_change, "noul", None))
+    gift_noul = _safe_confidence_float(getattr(ans_gift, "noul", None))
+    plain_noul = _safe_confidence_float(getattr(ans_plain, "noul", None))
+
+    # Conservative 0.45 threshold to preserve high recall
+    has_change = True if change_noul is None else (change_noul >= 0.45)
+    has_gift = False if gift_noul is None else (gift_noul >= 0.45)
+    is_plain = plain_noul is not None and plain_noul >= 0.70
+
+    matched_item_id: str | None = None
+    matched_confidence: float | None = None
+    if ans_match is not None:
+        raw_choice = str(getattr(ans_match, "choice", "") or "").strip()
+        if raw_choice in choice_key_to_item_id:
+            matched_item_id = choice_key_to_item_id[raw_choice]
+            probs = getattr(ans_match, "probabilities", None)
+            if isinstance(probs, dict) and raw_choice in probs:
+                matched_confidence = _safe_confidence_float(probs.get(raw_choice))
+            if matched_confidence is None:
+                matched_confidence = _safe_confidence_float(getattr(ans_match, "confidence", None))
+
+    return {
+        "has_outfit_change": has_change,
+        "has_text_gift": has_gift,
+        "matched_item_id": matched_item_id,
+        "matched_confidence": matched_confidence,
+        "is_plain_switch": is_plain,
+        "trace_id": getattr(res, "trace_id", None),
+        "source": "standalone_decision",
+    }
+
+
 async def process_chat_outfit_turn(
     db: Database,
     llm_client: Any,
@@ -1452,6 +1695,9 @@ async def process_chat_outfit_turn(
     user_text: str,
     user_attachments: list[Any] | None = None,
     reply_items: list[dict[str, Any]] | None = None,
+    pre_decision: Any = None,
+    decision_client: Any = None,
+    allow_standalone_decision: bool = True,
 ) -> dict[str, Any]:
     """Post-turn wardrobe & outfit processor supporting vision lookback and Plan B gift confirmation."""
     from app.world.schedule_service import _preview_llm_text
@@ -1510,17 +1756,6 @@ async def process_chat_outfit_turn(
             "pending_gift": None,
         }
 
-    if llm_client is None:
-        logger.warning("process_chat_outfit_turn skipped: llm_client is None (room_key=%s)", room_key)
-        return {
-            "processed": False,
-            "skipped_reason": "llm_client_unconfigured",
-            "gate_reason": gate_reason,
-            "changes": [],
-            "gifts": [],
-            "pending_gift": None,
-        }
-
     ambiguous, target_char_ids, attribution_reason = resolve_chat_outfit_attribution(
         room_key=room_key,
         room_chars=clean_room_chars,
@@ -1548,6 +1783,156 @@ async def process_chat_outfit_turn(
         target_char_ids,
         attribution_reason,
     )
+
+    # Gate 1.5 (strictly text-only turns; image turns ALWAYS go straight to VLM _complete_with_vision_fallback)
+    if effective_images:
+        if pre_decision is not None:
+            logger.info(
+                "process_chat_outfit_turn bypassing pre_decision on image turn (images=%d lookback=%s room_key=%s); "
+                "preserving VLM path",
+                len(effective_images),
+                lookback_used,
+                room_key,
+            )
+    else:
+        wardrobe_verdict = _parse_wardrobe_pre_decision(pre_decision)
+        if (
+            wardrobe_verdict is None
+            and pre_decision is None
+            and allow_standalone_decision
+            and decision_client is not None
+        ):
+            wardrobe_verdict = await _run_standalone_wardrobe_gate15(
+                db,
+                decision_client,
+                room_key=room_key,
+                clean_room_chars=clean_room_chars,
+                user_text=user_text or "",
+                normalized_replies=normalized_replies,
+            )
+        elif (
+            wardrobe_verdict is None
+            and pre_decision is None
+            and not allow_standalone_decision
+            and decision_client is not None
+        ):
+            logger.debug(
+                "process_chat_outfit_turn skipped standalone gate1.5 (allow_standalone_decision=False): room_key=%s",
+                room_key,
+            )
+
+        if wardrobe_verdict is not None:
+            v_change = bool(wardrobe_verdict["has_outfit_change"])
+            v_gift = bool(wardrobe_verdict["has_text_gift"])
+            v_trace_id = wardrobe_verdict.get("trace_id")
+
+            if not v_change and not v_gift:
+                logger.info(
+                    "process_chat_outfit_turn skipped at gate1.5: reason=decision_no_outfit_change "
+                    "room_key=%s trigger_msg=%s source=%s trace_id=%s",
+                    room_key,
+                    trigger_message_id,
+                    wardrobe_verdict.get("source"),
+                    v_trace_id,
+                )
+                return {
+                    "processed": False,
+                    "skipped_reason": "decision_no_outfit_change",
+                    "gate_reason": gate_reason,
+                    "photo_lookback_used": lookback_used,
+                    "ambiguous": ambiguous,
+                    "changes": [],
+                    "gifts": [],
+                    "pending_gift": None,
+                    "trace_id": v_trace_id,
+                }
+
+            # Single-character high-confidence direct switch (0 generative LLM calls!)
+            v_item_id = wardrobe_verdict.get("matched_item_id")
+            v_conf = wardrobe_verdict.get("matched_confidence")
+            v_plain = bool(wardrobe_verdict.get("is_plain_switch"))
+            if (
+                len(clean_char_ids) == 1
+                and not ambiguous
+                and v_change
+                and not v_gift
+                and v_plain
+                and v_item_id
+                and v_conf is not None
+                and v_conf >= WARDROBE_DIRECT_SWITCH_MIN_CONFIDENCE
+            ):
+                solo_cid = clean_char_ids[0]
+                item_rec = await get_wardrobe_item(db, v_item_id, character_id=solo_cid)
+                item_cat = str(item_rec.get("category") or "").strip().lower() if item_rec else ""
+                if (
+                    item_rec is not None
+                    and item_rec.get("character_id") == solo_cid
+                    and not item_rec.get("archived")
+                    and item_cat != "accessory"
+                ):
+                    wear_res = await wear_outfit(
+                        db,
+                        solo_cid,
+                        wardrobe_item_id=v_item_id,
+                        source="chat_change",
+                        trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
+                    )
+                    cur_outfit, _log = _unpack_wear_result(wear_res)
+                    outfit_evt = {
+                        "character_id": solo_cid,
+                        "current_outfit": cur_outfit,
+                        "room_key": room_key,
+                        "source": "chat_change",
+                    }
+                    await _broadcast_ws(ws_hub, "outfit.updated", {**outfit_evt, "data": dict(outfit_evt)})
+                    logger.info(
+                        "process_chat_outfit_turn direct-switched via decision gate1.5 (0 LLM calls): "
+                        "char=%s item_id=%s conf=%.3f source=%s trace_id=%s",
+                        solo_cid,
+                        v_item_id,
+                        v_conf,
+                        wardrobe_verdict.get("source"),
+                        v_trace_id,
+                    )
+                    return {
+                        "processed": True,
+                        "gate_reason": gate_reason,
+                        "route_used": "decision_direct_switch",
+                        "photo_lookback_used": lookback_used,
+                        "image_count": 0,
+                        "ambiguous": ambiguous,
+                        "attribution_reason": attribution_reason,
+                        "target_char_ids": target_char_ids,
+                        "changes": [
+                            {
+                                "character_id": solo_cid,
+                                "action": "wear_item",
+                                "current_outfit": cur_outfit,
+                            }
+                        ],
+                        "gifts": [],
+                        "pending_gift": None,
+                        "trace_id": v_trace_id,
+                    }
+                logger.info(
+                    "process_chat_outfit_turn direct-switch candidate rejected (item_id=%r found=%s archived=%s category=%r); "
+                    "falling back to text extraction LLM",
+                    v_item_id,
+                    item_rec is not None,
+                    bool(item_rec.get("archived")) if item_rec else None,
+                    item_cat or None,
+                )
+
+    if llm_client is None:
+        logger.warning("process_chat_outfit_turn skipped: llm_client is None (room_key=%s)", room_key)
+        return {
+            "processed": False,
+            "skipped_reason": "llm_client_unconfigured",
+            "gate_reason": gate_reason,
+            "changes": [],
+            "gifts": [],
+            "pending_gift": None,
+        }
 
     # Build per-character current outfit + compact wardrobe catalog context
     char_context_blocks: list[str] = []
@@ -1669,13 +2054,16 @@ async def process_chat_outfit_turn(
             trace_id = getattr(llm_res, "trace_id", None)
         else:
             manifest["purpose"] = "schedule_revisor"
-            llm_res = await llm_client.complete(
-                purpose="schedule_revisor",
-                system_prompt=system_prompt,
-                messages=[{"role": "user", "content": user_prompt_text}],
-                manifest=manifest,
-                character_id=clean_char_ids[0] if len(clean_char_ids) == 1 else None,
-            )
+            text_complete_kwargs: dict[str, Any] = {
+                "purpose": "schedule_revisor",
+                "system_prompt": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt_text}],
+                "manifest": manifest,
+                "character_id": clean_char_ids[0] if len(clean_char_ids) == 1 else None,
+            }
+            if _accepts_kwarg(llm_client.complete, "params"):
+                text_complete_kwargs["params"] = {"disable_thinking": True}
+            llm_res = await llm_client.complete(**text_complete_kwargs)
             trace_id = getattr(llm_res, "trace_id", None)
             raw_text_for_log = str(getattr(llm_res, "content", "") or "")
             parsed = _validate_chat_outfit_payload(raw_text_for_log)

@@ -403,7 +403,7 @@ async def test_db_v7_to_v8_idempotent_migration_and_fk_set_null(tmp_path: Path) 
         fresh_routes = await fresh_db.fetchall("SELECT purpose FROM model_routes")
         fresh_purposes = {str(r["purpose"]) for r in fresh_routes}
         expected_purposes = set(DEFAULT_MODEL_PURPOSES)
-        assert len(fresh_routes) == 12
+        assert len(fresh_routes) == len(DEFAULT_MODEL_PURPOSES)
         assert fresh_purposes == expected_purposes, (
             f"model_routes purposes diff: {fresh_purposes ^ expected_purposes}"
         )
@@ -515,9 +515,9 @@ async def test_db_v7_to_v8_idempotent_migration_and_fk_set_null(tmp_path: Path) 
         upgraded_mr_info = await _table_info(legacy_db, "model_routes")
         assert upgraded_mr_info == fresh_mr_info
 
-        # Exactly 12 routes, existing chat_main preserved, new fallback_* default NULL
+        # All default routes preserved, existing chat_main preserved, new fallback_* default NULL
         all_routes = await legacy_db.fetchall("SELECT * FROM model_routes")
-        assert len(all_routes) == 12
+        assert len(all_routes) == len(DEFAULT_MODEL_PURPOSES)
         by_purpose = {str(r["purpose"]): r for r in all_routes}
         assert set(by_purpose.keys()) == expected_purposes
         cm = by_purpose["chat_main"]
@@ -639,11 +639,11 @@ async def test_model_routes_api_fallback_crud_backward_compat_and_validation(tmp
             )
             assert r_p2.status_code == 201
 
-            # 1) GET /api/model-routes exposes all 12 routes with symmetric fallback fields
+            # 1) GET /api/model-routes exposes all default routes with symmetric fallback fields
             r_get = await api.get("/api/model-routes")
             assert r_get.status_code == 200
             routes_initial = r_get.json()["routes"]
-            assert len(routes_initial) == 12
+            assert len(routes_initial) == len(DEFAULT_MODEL_PURPOSES)
             for route in routes_initial:
                 assert route["fallback_provider_id"] is None
                 assert route["fallback_provider_key_id"] is None

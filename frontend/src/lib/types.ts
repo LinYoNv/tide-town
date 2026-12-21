@@ -10,6 +10,7 @@ export type ProviderProtocol =
 export type ModelPurpose =
   | 'chat_main'
   | 'utility_default'
+  | 'decision_default'
   | 'air_judge_a'
   | 'air_judge_b'
   | 'schedule_planner'
@@ -240,6 +241,7 @@ export interface Provider {
   enabled: boolean;
   has_key: boolean;
   key_hint: string | null;
+  effective_decision_protocol?: string | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -288,11 +290,19 @@ export interface ModelRoute {
   fallback_model_id?: string | null;
   fallback_provider_name?: string | null;
   fallback_provider_key_label?: string | null;
+  effective_decision_protocol?: string | null;
+  resolved_from_purpose?: string | null;
+  inherited?: boolean;
   params?: Record<string, unknown>;
   updated_at?: string;
 }
 
-export type ModelRouteTestPurpose = 'embedding' | 'rerank' | 'air_judge_a' | 'air_judge_b';
+export type ModelRouteTestPurpose =
+  | 'embedding'
+  | 'rerank'
+  | 'decision_default'
+  | 'air_judge_a'
+  | 'air_judge_b';
 
 export interface ModelRouteTestPayload {
   provider_id?: string | null;
@@ -315,6 +325,10 @@ export interface ModelRouteTestResult {
   status_code?: number | null;
   message?: string | null;
   error?: string | null;
+  provider_enabled?: boolean | null;
+  warning?: string | null;
+  resolved_from_purpose?: string | null;
+  inherited?: boolean;
 }
 
 export type ProviderModelTestMode = 'auto' | 'chat' | 'embedding' | 'rerank' | 'decision';
@@ -343,6 +357,8 @@ export interface ProviderModelTestResult {
   reply_preview: string | null;
   message: string | null;
   error: string | null;
+  provider_enabled?: boolean | null;
+  warning?: string | null;
 }
 
 export interface CharacterDefaultRoutine {
@@ -2097,15 +2113,19 @@ export interface SystemReadinessResponse {
   ready: boolean;
 }
 
-export interface LlmRouteStatItem {
-  route_name: string;
+export interface LlmStatsBucket {
   call_count: number;
   error_count: number;
+  aborted_count?: number;
   avg_latency_ms: number;
   prompt_tokens: number;
   completion_tokens: number;
   cached_tokens: number;
   cache_hit_ratio: number;
+}
+
+export interface LlmRouteStatItem extends LlmStatsBucket {
+  route_name: string;
 }
 
 export interface LlmStatsResponse {
@@ -2115,8 +2135,13 @@ export interface LlmStatsResponse {
   trace_max_rows?: number;
   may_be_truncated?: boolean;
   oldest_retained_at?: string | null;
-  total: Omit<LlmRouteStatItem, 'route_name'>;
+  total: LlmStatsBucket;
   routes: LlmRouteStatItem[];
+  by_mode?: {
+    chat?: LlmStatsBucket;
+    decision?: LlmStatsBucket;
+    retrieval?: LlmStatsBucket;
+  };
 }
 
 export interface FridgeNote {

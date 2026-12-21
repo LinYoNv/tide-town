@@ -829,6 +829,7 @@ __all__ = [
     "NON_TRYON_OUTFIT_V45_FIDELITY",
     "CHAT_IMAGE_PROMPT_ROUTE_CHAIN",
     "ComposedImagePrompt",
+    "apply_post_turn_image_decision",
     "detect_chat_image_intent",
     "extract_scene_anchor_from_bg_prompt",
     "resolve_chat_image_target",
@@ -921,6 +922,115 @@ def _check_followup_context(
     return True, "selfie" if is_phone else "scene"
 
 
+# 0ms local negation guard: blocks explicit refusal of selfie/photo/image generation
+# (clause-scoped so "别害羞，发张自拍" or "别发自拍，画一张场景图" still work naturally).
+_IMAGE_CLAUSE_SPLIT_RE = re.compile(
+    r"[，,。！？!?;；\n]+|(?=(?:但是|但|不过|而是|改为|换成|改成|倒是可以|还是给我|可以给我))"
+)
+_IMAGE_NEGATION_RE = re.compile(
+    r"(?:"
+    r"(?:先|暂时|还是|千万|可|拜托|请|今天|这次|这回|现在|以后|都|也)?"
+    r"(?:别再|不要再|不用再|不准再|不许再|别|不要|不用|不准|不许|不需要|不必|无须|无需|停止|暂停|禁止|不想(?:再|看|要|让你|叫你|麻烦你)?)"
+    r"(?:再|老是?|总是?|一直|继续|乱|瞎|随便|特意|专门|先|多|给我|帮我|替我|发我|发给我|跟我|对我|朝我|把[^，,。！？!?;；\n]{1,8}){0,2}"
+    r"(?:"
+    r"(?:发|拍|来|给|配|生成)?(?:一张|一幅|张|个|幅|什么|任何|那些|这些|那种|这种|(?:你|她|他|你们)?的){0,2}(?:自拍照?|照片|配图|图片|生图|出图)"
+    r"|(?:发|来|配|生成)(?:一张|一幅|张|个|幅|什么|任何|那些|这些|那种|这种|(?:你|她|他|你们)?的){0,2}(?:照|图)"
+    r"|生成(?:了|啦|吧)?"
+    r"|拍(?:照|一张|张照|个照|自拍|了|啦|吧|我|你|$)"
+    r"|照(?:一张|相)"
+    r"|(?:帮我|给我)?画(?:一张|一下|一幅|个图|幅图|张图|出来|画|图|了|啦|吧|$)"
+    r"|看看你穿"
+    r")"
+    r")"
+    r"|(?:\b(?:don'?t|do\s+not|please\s+don'?t|stop|no|never)\s+"
+    r"(?:(?:sending|send|taking|take|drawing|draw|generating|generate|making|make|posting|post|showing|show|snapping|snap|creating|create)\s+)?"
+    r"(?:me\s+)?(?:a\s+|an\s+|any\s+|more\s+|your\s+)?(?:selfies?|photos?|pictures?|images?)\b)",
+    re.IGNORECASE,
+)
+
+
+def _mask_negated_image_clauses(text: str) -> tuple[str, bool]:
+    """Mask clauses expressing explicit image-generation refusal; return ``(masked_text, had_negation)``."""
+    clauses = _IMAGE_CLAUSE_SPLIT_RE.split(text)
+    had_negation = False
+    kept: list[str] = []
+    for clause in clauses:
+        if not clause:
+            continue
+        if _IMAGE_NEGATION_RE.search(clause):
+            had_negation = True
+            kept.append(" ")
+        else:
+            kept.append(clause)
+    return " ".join(kept), had_negation
+
+
+def _verdict_field(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def apply_post_turn_image_decision(
+    pre_decision: Any,
+    fallback_mode: str | None,
+    fallback_reason: str,
+) -> tuple[str | None, str, str | None]:
+    """Apply an optional PostTurnImageVerdict over the 0ms local image intent fallback.
+
+    Returns ``(effective_mode, effective_reason, preferred_target_char_id)``.
+    - When ``pre_decision`` is absent (or lacks ``should_generate``), passes through
+      ``(fallback_mode, fallback_reason, None)`` unchanged.
+    - When ``should_generate`` is False, returns ``(None, "decision_rejected", None)``.
+    - When ``should_generate`` is True, adopts ``image_mode`` (``"selfie"`` / ``"scene"``,
+      falling back to ``fallback_mode or "scene"``) and optional ``target_char_id``.
+    """
+    if pre_decision is None:
+        return fallback_mode, fallback_reason, None
+
+    raw_should = _verdict_field(pre_decision, "should_generate", None)
+    if raw_should is None:
+        return fallback_mode, fallback_reason, None
+
+    trace_id = _verdict_field(pre_decision, "trace_id", None)
+    noul_generate = _verdict_field(pre_decision, "noul_generate", None)
+
+    if not bool(raw_should):
+        logger.info(
+            "Chat image intent rejected by post-turn decision model: "
+            "fallback_mode=%r fallback_reason=%r noul_generate=%r trace_id=%r",
+            fallback_mode,
+            fallback_reason,
+            noul_generate,
+            trace_id,
+        )
+        return None, "decision_rejected", None
+
+    raw_mode = str(_verdict_field(pre_decision, "image_mode", "") or "").strip().lower()
+    if raw_mode in ("selfie", "scene"):
+        effective_mode = raw_mode
+    else:
+        fb_clean = str(fallback_mode or "").strip().lower()
+        effective_mode = fb_clean if fb_clean in ("selfie", "scene") else "scene"
+
+    raw_target = _verdict_field(pre_decision, "target_char_id", None)
+    preferred_target_char_id = (
+        str(raw_target).strip() if isinstance(raw_target, str) and raw_target.strip() else None
+    )
+    logger.info(
+        "Chat image intent confirmed by post-turn decision model: "
+        "mode=%s target_char_id=%r fallback_mode=%r noul_generate=%r trace_id=%r",
+        effective_mode,
+        preferred_target_char_id,
+        fallback_mode,
+        noul_generate,
+        trace_id,
+    )
+    return effective_mode, "decision_confirmed", preferred_target_char_id
+
+
 def detect_chat_image_intent(
     user_text: str,
     *,
@@ -929,9 +1039,10 @@ def detect_chat_image_intent(
 ) -> tuple[str | None, str]:
     """0ms local pre-filter detecting whether ``user_text`` requests a selfie or scene image.
 
-    Returns ``("selfie", reason)``, ``("scene", reason)``, or ``(None, "no_match")``.
-    Supports natural Chinese photo/outfit requests, daily "拍*" anti-false-positive masking,
-    channel-aware classification, and short follow-up nudges backed by ``recent_messages``.
+    Returns ``("selfie", reason)``, ``("scene", reason)``, ``(None, "negated")``, or ``(None, "no_match")``.
+    Supports explicit refusal negation guards, natural Chinese photo/outfit requests, daily "拍*"
+    anti-false-positive masking, channel-aware classification, and short follow-up nudges backed by
+    ``recent_messages``.
     """
     if not isinstance(user_text, str) or not user_text.strip():
         return None, "no_match"
@@ -940,19 +1051,23 @@ def detect_chat_image_intent(
     is_phone = _is_phone_channel(channel)
     is_in_person = isinstance(channel, str) and channel.strip().lower() == "in_person"
 
-    # Mask idiomatic non-photo "拍*" phrases first so "拍拍头"/"拍马屁"/"拍照技术" never false-trigger
+    # Mask idiomatic non-photo "拍*" and non-image "生成*" phrases BEFORE negation/intent matching
     pai_masked = _NON_PHOTO_PAI_RE.sub(" ", text)
+    non_img_masked = _NON_IMAGE_GENERATE_RE.sub(" ", pai_masked)
+
+    # 0ms local negation guard: mask clauses that explicitly refuse image/photo/selfie generation
+    effective_text, had_negation = _mask_negated_image_clauses(non_img_masked)
 
     # Priority 1a: explicit selfie phrases (always selfie)
     for phrase in _SELFIE_PHRASES:
-        if phrase in pai_masked:
+        if phrase in effective_text:
             return "selfie", f"selfie:{phrase}"
-    if _SELFIE_ASCII_RE.search(pai_masked):
+    if _SELFIE_ASCII_RE.search(effective_text):
         return "selfie", "selfie:selfie"
 
     # Priority 1b: natural Chinese send-photo / outfit-check phrases (always selfie)
     # Defer negative "忘发照片/怎么没发照片" nudges to Priority 2 context check so they don't false-trigger alone.
-    send_photo_candidate = _CONTEXT_ONLY_MISSING_PHOTO_RE.sub(" ", pai_masked)
+    send_photo_candidate = _CONTEXT_ONLY_MISSING_PHOTO_RE.sub(" ", effective_text)
     for phrase in _SEND_PHOTO_SELFIE_PHRASES:
         if phrase in send_photo_candidate:
             return "selfie", f"selfie:{phrase}"
@@ -970,7 +1085,7 @@ def detect_chat_image_intent(
 
     # Priority 2: short contextual follow-up nudges ("照片呢", "图呢", "怎么没发图", "忘发照片" ...)
     if len(text) <= 28:
-        followup_match = _FOLLOWUP_PHOTO_RE.search(pai_masked)
+        followup_match = _FOLLOWUP_PHOTO_RE.search(effective_text)
         if followup_match:
             has_ctx, ctx_mode = _check_followup_context(
                 text, channel=channel, recent_messages=recent_messages
@@ -978,15 +1093,17 @@ def detect_chat_image_intent(
             if has_ctx:
                 return ctx_mode, f"{ctx_mode}_followup:{followup_match.group(1)}"
 
-    # Priority 3: scene mode (mask non-image "生成*" phrases with spaces first)
-    sanitized = _NON_IMAGE_GENERATE_RE.sub(" ", pai_masked)
-
+    # Priority 3: scene mode
     for phrase in _SCENE_STRONG_PHRASES:
-        if phrase in sanitized:
+        if phrase in effective_text:
             return "scene", f"scene:{phrase}"
 
-    if "生成" in sanitized:
+    if "生成" in effective_text:
         return "scene", "scene:生成"
+
+    if had_negation:
+        logger.info("Chat image intent blocked by 0ms local negation guard: preview=%r", text[:60])
+        return None, "negated"
 
     return None, "no_match"
 
@@ -1087,6 +1204,7 @@ def resolve_chat_image_target(
     room_chars: list[dict[str, Any]] | None = None,
     *,
     reply_to: dict[str, Any] | None = None,
+    preferred_target_char_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Resolve target message, primary character, and optional companions per policy 2A.
 
@@ -1095,6 +1213,8 @@ def resolve_chat_image_target(
       target that character's reply with ``companion_char_ids = []``.
     - Else if ``reply_to`` is a non-recalled quote of a replying character,
       lock onto that quoted character with ``companion_char_ids = []``.
+    - Else if unaddressed/unquoted and ``preferred_target_char_id`` is a valid replying
+      character ID (or ``"group_scene"`` for non-selfie scenes), honor the decision hint.
     - Else if ``mode == "selfie"``, target the latest responder ``reply_items[-1]``
       with ``companion_char_ids = []`` (solo selfie).
     - Else (``mode == "scene"`` / ``"auto"``), anchor on ``reply_items[-1]`` and include all other
@@ -1191,6 +1311,42 @@ def resolve_chat_image_target(
                     "companion_char_ids": [],
                     "mode": normalized_mode,
                 }
+
+    # Case 1c: optional post-turn decision target hint (only when not explicitly named or quoted)
+    clean_preferred = (
+        str(preferred_target_char_id).strip()
+        if isinstance(preferred_target_char_id, str) and preferred_target_char_id.strip()
+        else None
+    )
+    if not mentioned_repliers and clean_preferred:
+        if clean_preferred in reply_char_set:
+            chosen = _latest_reply_for(clean_preferred)
+            return {
+                "message_id": chosen["message_id"],
+                "character_id": clean_preferred,
+                "companion_char_ids": [],
+                "mode": normalized_mode,
+            }
+        if clean_preferred == "group_scene":
+            if normalized_mode != "selfie":
+                chosen = valid_replies[-1]
+                primary_cid = chosen["character_id"]
+                companions = [cid for cid in distinct_reply_cids if cid != primary_cid]
+                return {
+                    "message_id": chosen["message_id"],
+                    "character_id": primary_cid,
+                    "companion_char_ids": companions,
+                    "mode": normalized_mode,
+                }
+            logger.debug(
+                "resolve_chat_image_target ignored preferred_target_char_id='group_scene' in solo selfie mode"
+            )
+        else:
+            logger.debug(
+                "resolve_chat_image_target ignored invalid/non-replying preferred_target_char_id=%r (repliers=%s)",
+                clean_preferred,
+                distinct_reply_cids,
+            )
 
     # Case 2: selfie mode -> always single-person selfie anchored on latest responder
     if normalized_mode == "selfie":

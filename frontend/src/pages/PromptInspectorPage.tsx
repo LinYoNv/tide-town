@@ -35,6 +35,18 @@ import {
   X,
 } from 'lucide-react';
 import { api, apiRequest } from '../lib/api';
+import {
+  TRACE_PURPOSE_FILTERS,
+  buildTraceFilterQuery,
+  extractDecisionViewModel,
+  formatDecisionDropdownPreview,
+  formatTracePurposeLabel,
+  isDecisionTrace,
+  resolveLlmStatsOverview,
+  type DecisionAnswerItem,
+  type DecisionTraceViewModel,
+  type TracePurposeFilter,
+} from '../lib/decisionTraceHelpers';
 import type {
   Character,
   LlmCallTrace,
@@ -48,7 +60,6 @@ import type {
 import { useAppStore } from '../stores/appStore';
 
 type ActiveTab = 'inspect' | 'slots';
-type PurposeFilter = 'all' | 'chat_main' | 'schedule' | 'memory' | 'air_judge';
 
 interface PromptPreviewMessage {
   role?: string;
@@ -127,14 +138,6 @@ function formatPreviewMessageContent(content: unknown): string {
   return JSON.stringify(content, null, 2);
 }
 
-const PURPOSE_FILTERS: Array<{ key: PurposeFilter; label: string }> = [
-  { key: 'all', label: '全部' },
-  { key: 'chat_main', label: '主对话 (chat_main)' },
-  { key: 'schedule', label: '日程 (schedule)' },
-  { key: 'memory', label: '记忆 (memory)' },
-  { key: 'air_judge', label: '读空气 (air_judge)' },
-];
-
 const SECTION_META: Record<
   PromptSection,
   { title: string; subtitle: string; badgeClass: string; borderClass: string }
@@ -193,12 +196,6 @@ function inferSection(slot: Pick<PromptManifestSlot, 'section' | 'slot_key'>): P
   return 'static_prefix';
 }
 
-function matchesPurposeFilter(purpose: string, filter: PurposeFilter): boolean {
-  if (filter === 'all') return true;
-  if (filter === 'chat_main') return purpose === 'chat_main';
-  return purpose === filter || purpose.startsWith(`${filter}_`);
-}
-
 function formatTraceTime(iso: string): string {
   if (!iso) return '';
   const d = new Date(iso);
@@ -219,31 +216,495 @@ function formatCompactTokens(val: number): string {
   return String(Math.round(val));
 }
 
-function formatPurposeLabel(purpose: string): string {
-  switch (purpose) {
-    case 'chat_main':
-      return '主对话';
-    case 'air_judge_a':
-      return '读空气 A';
-    case 'air_judge_b':
-      return '读空气 B';
-    case 'schedule_planner':
-      return '日程规划';
-    case 'schedule_revisor':
-      return '日程改写';
-    case 'memory_summarizer':
-      return '记忆提炼';
-    case 'persona_judge':
-      return '人设审核';
-    case 'backstage':
-      return '幕后剧场';
-    case 'chat_image_prompt':
-      return '生图提示词';
-    case 'utility_default':
-      return '默认小模型';
+function formatQuestionTypeMeta(type: string): { label: string; badgeClass: string } {
+  switch (type) {
+    case 'noul':
+      return {
+        label: 'noul · 概率判别',
+        badgeClass: 'bg-[#FCEEE8] text-[#B35B3D] border-[#F3D8CC]',
+      };
+    case 'choice':
+      return {
+        label: 'choice · 分类单选',
+        badgeClass: 'bg-[#FEF3E6] text-[#9A5517] border-[#F3D1A7]',
+      };
+    case 'score':
+      return {
+        label: 'score · 数值评分',
+        badgeClass: 'bg-[#ECF4EE] text-[#355A44] border-[#C9E0CF]',
+      };
     default:
-      return purpose;
+      return {
+        label: type || 'unknown',
+        badgeClass: 'bg-[#F2ECE3] text-[#6E6259] border-[#E4DACB]',
+      };
   }
+}
+
+function DecisionAnswerCard({ answer }: { answer: DecisionAnswerItem }) {
+  const typeMeta = formatQuestionTypeMeta(answer.type);
+  const showNoul = answer.noulPercent !== null;
+  const showChoice = answer.choice !== null;
+  const showScore = answer.score !== null;
+
+  return (
+    <div
+      data-testid={`decision-answer-${answer.qid}`}
+      className="rounded-2xl border border-[#EAE2D7] bg-[#FCFBF8] p-3.5 sm:p-4 space-y-2.5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className="font-mono text-xs sm:text-sm font-semibold text-[#2C2520] break-all">
+            {answer.qid}
+          </span>
+          <span
+            className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-medium ${typeMeta.badgeClass}`}
+          >
+            {typeMeta.label}
+          </span>
+        </div>
+        {answer.confidencePercent !== null && (
+          <span className="px-2 py-0.5 rounded-lg border border-[#D6DFEA] bg-[#EEF1F5] text-[#4C627A] text-[11px] font-medium tabular-nums shrink-0">
+            置信度 {answer.confidencePercent.toFixed(1)}%
+          </span>
+        )}
+      </div>
+
+      {/* noul: 0-100% progress bar */}
+      {showNoul && answer.noulPercent !== null && (
+        <div className="space-y-1.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <span
+              className={`text-lg font-bold tabular-nums ${
+                answer.noulPercent >= 50 ? 'text-[#B35B3D]' : 'text-[#6E6259]'
+              }`}
+            >
+              {answer.noulPercent.toFixed(1)}%
+            </span>
+            {answer.noul !== null && (
+              <span className="text-[11px] font-mono text-[#8C7F74] tabular-nums">
+                noul = {answer.noul.toFixed(4)}
+              </span>
+            )}
+          </div>
+          <div
+            role="progressbar"
+            aria-label={`${answer.qid} 概率`}
+            aria-valuenow={answer.noulPercent}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="h-2.5 w-full rounded-full bg-[#EFE8DC] overflow-hidden"
+          >
+            <div
+              className={`h-full rounded-full transition-all ${
+                answer.noulPercent >= 50 ? 'bg-[#C86D4E]' : 'bg-[#BCA895]'
+              }`}
+              style={{ width: `${Math.max(0, Math.min(100, answer.noulPercent))}%` }}
+            />
+          </div>
+          <div className="flex justify-between text-[10px] font-mono text-[#9C8F84] tabular-nums">
+            <span>0%</span>
+            <span>50%</span>
+            <span>100%</span>
+          </div>
+        </div>
+      )}
+
+      {/* choice: highlighted selection + sorted probability bars */}
+      {showChoice && answer.choice !== null && (
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              data-testid={`decision-choice-selected-${answer.qid}`}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#FCEEE8] border border-[#E7BFA9] text-[#9E4226] text-xs font-mono font-semibold break-all"
+            >
+              <Check className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>{answer.choice}</span>
+            </span>
+            {answer.choiceDescription && (
+              <span className="text-xs text-[#6E6259] break-words">{answer.choiceDescription}</span>
+            )}
+          </div>
+
+          {answer.probabilities.length > 0 && (
+            <div data-testid={`decision-prob-bars-${answer.qid}`} className="space-y-1.5 pt-0.5">
+              <div className="text-[11px] text-[#8C7F74]">候选概率分布（按概率降序）</div>
+              <div className="space-y-1.5">
+                {answer.probabilities.map((prob) => (
+                  <div key={prob.label} className="flex items-center gap-2.5 text-xs min-w-0">
+                    <div className="w-28 sm:w-36 shrink-0 flex items-center gap-1 min-w-0">
+                      <span
+                        title={prob.label}
+                        className={`font-mono truncate ${
+                          prob.isSelected ? 'font-semibold text-[#9E4226]' : 'text-[#5A4F47]'
+                        }`}
+                      >
+                        {prob.label}
+                      </span>
+                      {prob.isSelected && (
+                        <span className="px-1 py-0.25 rounded bg-[#FCEEE8] text-[#B35B3D] text-[9.5px] font-semibold shrink-0">
+                          命中
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex-1 h-2 rounded-full bg-[#EFE8DC] overflow-hidden min-w-0">
+                      <div
+                        className={`h-full rounded-full ${
+                          prob.isSelected ? 'bg-[#C86D4E]' : 'bg-[#CFC1B0]'
+                        }`}
+                        style={{ width: `${Math.max(0, Math.min(100, prob.percent))}%` }}
+                      />
+                    </div>
+                    <span
+                      className={`w-12 text-right font-mono text-[11px] tabular-nums shrink-0 ${
+                        prob.isSelected ? 'font-semibold text-[#9E4226]' : 'text-[#6E6259]'
+                      }`}
+                    >
+                      {prob.percent.toFixed(1)}%
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* score: numeric score + optional confidence bar */}
+      {showScore && answer.score !== null && (
+        <div className="space-y-2">
+          <div className="flex items-baseline gap-2">
+            <span className="text-lg font-mono font-bold text-[#2C2520] tabular-nums">
+              {answer.score}
+            </span>
+            <span className="text-[11px] text-[#8C7F74]">分值 (score)</span>
+          </div>
+          {answer.confidencePercent !== null && (
+            <div className="space-y-1">
+              <div className="flex justify-between text-[11px] text-[#6E6259] tabular-nums">
+                <span>模型置信度</span>
+                <span className="font-mono">{answer.confidencePercent.toFixed(1)}%</span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-[#EFE8DC] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#5E836D]"
+                  style={{ width: `${Math.max(0, Math.min(100, answer.confidencePercent))}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {!showNoul && !showChoice && !showScore && (
+        <div className="text-xs text-[#8C7F74] italic">（本题暂无可展示的答案字段）</div>
+      )}
+    </div>
+  );
+}
+
+function DecisionTraceInspector({
+  viewModel,
+  stateExpanded,
+  onToggleStateExpanded,
+  questionsExpanded,
+  onToggleQuestionsExpanded,
+  copiedState,
+  onCopyState,
+}: {
+  viewModel: DecisionTraceViewModel;
+  stateExpanded: boolean;
+  onToggleStateExpanded: () => void;
+  questionsExpanded: boolean;
+  onToggleQuestionsExpanded: () => void;
+  copiedState: boolean;
+  onCopyState: () => void;
+}) {
+  const answerChoiceByQid = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ans of viewModel.answers) {
+      if (ans.choice !== null) map.set(ans.qid, ans.choice);
+    }
+    return map;
+  }, [viewModel.answers]);
+
+  return (
+    <div data-testid="decision-trace-view" className="space-y-4">
+      {/* Card 1: Decision Results Overview (Answers) */}
+      <section
+        data-testid="decision-answers-card"
+        className="bg-white border border-[#E8E0D5] rounded-3xl p-4 sm:p-5 space-y-3.5 shadow-[0_2px_12px_rgba(44,37,32,0.03)]"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#F2ECE3]">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <Sparkles className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-[#2C2520]">决策结果概览（Answers）</h3>
+            <span className="px-2 py-0.5 rounded-lg bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] font-mono text-[#6E6259] tabular-nums">
+              {viewModel.answers.length} 题
+            </span>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-lg text-[11px] font-medium ${
+              viewModel.isOk
+                ? 'bg-[#ECF4EE] text-[#355A44]'
+                : viewModel.isAborted
+                  ? 'bg-[#FEF3E6] text-[#9A5517]'
+                  : 'bg-[#FDF0EF] text-[#9E2F2A]'
+            }`}
+          >
+            {viewModel.isOk ? '解析成功' : viewModel.isAborted ? '请求已取消' : '调用异常'}
+          </span>
+        </div>
+
+        {/* Aborted / Error diagnostic callout */}
+        {viewModel.isAborted && (
+          <div
+            data-testid="decision-aborted-banner"
+            className="rounded-2xl border border-[#F2D4A6] bg-[#FEF7EC] px-3.5 py-3 text-xs text-[#8A5415] space-y-1"
+          >
+            <div className="font-semibold flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>本次决策请求已中止（{viewModel.abortReason || 'cancelled'}）</span>
+            </div>
+            <p className="text-[#7C5A2C] leading-relaxed">
+              通常由新消息打断、并发竞速取消或调用方主动中止触发；该记录不计入有效平均耗时统计。
+            </p>
+          </div>
+        )}
+
+        {viewModel.isError && (
+          <div
+            role="alert"
+            data-testid="decision-error-banner"
+            className="rounded-2xl border border-[#F0C8C5] bg-[#FDF0EF] px-3.5 py-3 text-xs text-[#9E2F2A] space-y-1.5"
+          >
+            <div className="flex flex-wrap items-center gap-2 font-semibold">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="font-mono break-all">
+                {viewModel.errorCode || 'DECISION_ERROR'}
+              </span>
+              {viewModel.statusCode !== null && (
+                <span className="px-1.5 py-0.5 rounded bg-white/80 border border-[#F0C8C5] font-mono text-[10.5px]">
+                  HTTP {viewModel.statusCode}
+                </span>
+              )}
+              {viewModel.fallbackTriggered && (
+                <span className="px-1.5 py-0.5 rounded bg-[#FEF3E6] border border-[#F3D1A7] text-[#9A5517] text-[10.5px]">
+                  已触发回退路由
+                </span>
+              )}
+            </div>
+            <p className="leading-relaxed break-words">
+              {viewModel.errorMessage || '决策模型上游返回异常，未产出有效答案。'}
+            </p>
+          </div>
+        )}
+
+        {viewModel.answers.length > 0 ? (
+          <div className="space-y-2.5">
+            {viewModel.answers.map((ans) => (
+              <DecisionAnswerCard key={ans.qid} answer={ans} />
+            ))}
+          </div>
+        ) : (
+          !viewModel.isAborted &&
+          !viewModel.isError && (
+            <div className="text-xs text-[#8C7F74] italic py-2 text-center">
+              （本条决策调用未记录结构化答案明细，可点击右上角「原始出站 JSON」核对响应元信息）
+            </div>
+          )
+        )}
+      </section>
+
+      {/* Card 2: Structured Questions */}
+      <section
+        data-testid="decision-questions-card"
+        className="bg-white border border-[#E8E0D5] rounded-3xl p-4 sm:p-5 space-y-3 shadow-[0_2px_12px_rgba(44,37,32,0.03)]"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#F2ECE3]">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <Blocks className="w-4 h-4 text-[#5E836D] shrink-0" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-[#2C2520]">结构化提问（Questions）</h3>
+            <span className="px-2 py-0.5 rounded-lg bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] font-mono text-[#6E6259] tabular-nums">
+              {viewModel.questions.length} 题
+            </span>
+          </div>
+          <button
+            type="button"
+            aria-expanded={questionsExpanded}
+            onClick={onToggleQuestionsExpanded}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#F2ECE3] border border-[#E8E0D5] text-xs font-medium text-[#6E6259] cursor-pointer ${FOCUS_RING_CLS}`}
+          >
+            <span>{questionsExpanded ? '收起提问' : '展开提问'}</span>
+            {questionsExpanded ? (
+              <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+
+        {questionsExpanded &&
+          (viewModel.questions.length === 0 ? (
+            <div className="text-xs text-[#8C7F74] italic py-1">
+              （本条请求未记录结构化提问列表）
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {viewModel.questions.map((q, idx) => {
+                const typeMeta = formatQuestionTypeMeta(q.type);
+                const selectedChoice = answerChoiceByQid.get(q.qid) ?? null;
+                return (
+                  <div
+                    key={q.qid}
+                    data-testid={`decision-question-${q.qid}`}
+                    className="rounded-2xl border border-[#EAE2D7] border-l-4 border-l-[#5E836D] bg-[#FCFBF8] p-3.5 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] font-mono text-[#9C8F84]">#{idx + 1}</span>
+                      <span className="font-mono text-xs sm:text-sm font-semibold text-[#2C2520] break-all">
+                        {q.qid}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-medium ${typeMeta.badgeClass}`}
+                      >
+                        {typeMeta.label}
+                      </span>
+                    </div>
+
+                    {q.instructions ? (
+                      <p className="text-xs text-[#3D352E] leading-relaxed whitespace-pre-wrap break-words">
+                        {q.instructions}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-[#9C8F84] italic">（未记录 instructions 文本）</p>
+                    )}
+
+                    {q.criteria.length > 0 && (
+                      <div className="space-y-1.5 pt-1 border-t border-[#F0EAE0]">
+                        <div className="text-[11px] font-medium text-[#7D7066]">
+                          选项标准（Criteria）
+                        </div>
+                        <ul className="space-y-1">
+                          {q.criteria.map((c) => {
+                            const isMatched = selectedChoice !== null && selectedChoice === c.key;
+                            return (
+                              <li
+                                key={c.key}
+                                className={`flex flex-wrap items-baseline gap-2 rounded-xl px-2.5 py-1.5 text-xs border ${
+                                  isMatched
+                                    ? 'bg-[#FFF8F4] border-[#E7BFA9]'
+                                    : 'bg-white border-[#EFE8DC]'
+                                }`}
+                              >
+                                <span
+                                  className={`font-mono font-semibold break-all ${
+                                    isMatched ? 'text-[#9E4226]' : 'text-[#2C2520]'
+                                  }`}
+                                >
+                                  {c.key}
+                                </span>
+                                {isMatched && (
+                                  <span className="px-1.5 py-0.25 rounded bg-[#FCEEE8] text-[#B35B3D] text-[10px] font-semibold">
+                                    命中
+                                  </span>
+                                )}
+                                {c.description && (
+                                  <span className="text-[#6E6259] break-words">
+                                    {c.description}
+                                  </span>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+      </section>
+
+      {/* Card 3: Input Context (State / Input) */}
+      <section
+        data-testid="decision-state-card"
+        className="bg-white border border-[#E8E0D5] rounded-3xl p-4 sm:p-5 space-y-3 shadow-[0_2px_12px_rgba(44,37,32,0.03)]"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#F2ECE3]">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <MessageSquare className="w-4 h-4 text-[#B35B3D] shrink-0" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-[#2C2520]">
+              输入现场（{viewModel.stateSource === 'input' ? 'Input' : 'State'}）
+            </h3>
+            <span className="px-2 py-0.5 rounded-lg bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] font-mono text-[#6E6259] tabular-nums">
+              {viewModel.stateChars.toLocaleString()} 字
+            </span>
+            {viewModel.stateSource && (
+              <span className="px-2 py-0.5 rounded-lg bg-[#F4EFE6] text-[10.5px] font-mono text-[#7D7066]">
+                {viewModel.stateSource === 'input'
+                  ? 'body.input'
+                  : viewModel.stateSource === 'state'
+                    ? 'body.state'
+                    : 'manifest.slots'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {viewModel.stateText !== null && viewModel.stateText.length > 0 && (
+              <button
+                type="button"
+                onClick={onCopyState}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#F2ECE3] border border-[#E8E0D5] text-xs font-medium text-[#534A43] cursor-pointer ${FOCUS_RING_CLS}`}
+              >
+                {copiedState ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-[#5E836D]" aria-hidden="true" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>复制现场</span>
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="decision-state-toggle"
+              aria-expanded={stateExpanded}
+              onClick={onToggleStateExpanded}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-[#FAF7F2] hover:bg-[#F2ECE3] border border-[#E8E0D5] text-xs font-medium text-[#6E6259] cursor-pointer ${FOCUS_RING_CLS}`}
+            >
+              <span>{stateExpanded ? '收起现场' : '展开现场'}</span>
+              {stateExpanded ? (
+                <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {stateExpanded &&
+          (viewModel.stateText !== null && viewModel.stateText.length > 0 ? (
+            <pre
+              data-testid="decision-state-text"
+              className="p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#EAE2D7] text-xs leading-relaxed text-[#2C2520] whitespace-pre-wrap break-words font-mono max-h-[420px] overflow-y-auto"
+            >
+              {viewModel.stateText}
+            </pre>
+          ) : (
+            <div className="text-xs text-[#9C8F84] italic py-1">
+              （本条决策请求未记录输入现场文本）
+            </div>
+          ))}
+      </section>
+    </div>
+  );
 }
 
 function PromptLivePreviewDialog({
@@ -948,13 +1409,17 @@ export function PromptInspectorPage() {
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(urlTab);
   const [viewMode, setViewMode] = useState<'blocks' | 'raw'>('blocks');
-  const [purposeFilter, setPurposeFilter] = useState<PurposeFilter>('all');
+  const [purposeFilter, setPurposeFilter] = useState<TracePurposeFilter>('all');
   const [previewOpen, setPreviewOpen] = useState(false);
 
   const [activeTrace, setActiveTrace] = useState<LlmCallTrace | null>(null);
   const [traces, setTraces] = useState<LlmCallTrace[]>([]);
   const [loadingInspect, setLoadingInspect] = useState(true);
+  const [loadingTraceList, setLoadingTraceList] = useState(false);
   const [loadingTraceDetail, setLoadingTraceDetail] = useState(false);
+  const [decisionStateExpanded, setDecisionStateExpanded] = useState(true);
+  const [decisionQuestionsExpanded, setDecisionQuestionsExpanded] = useState(true);
+  const [copiedDecisionState, setCopiedDecisionState] = useState(false);
 
   // C3 LLM Routing & KV-Cache Aggregate Stats
   const [statsHours, setStatsHours] = useState<24 | 168>(24);
@@ -982,7 +1447,14 @@ export function PromptInspectorPage() {
   const hasLoadedListRef = useRef(false);
   const requestedTraceKeyRef = useRef<string | null>(null);
   const inspectSeqRef = useRef(0);
+  const listSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
+  const purposeFilterRef = useRef<TracePurposeFilter>(purposeFilter);
+  purposeFilterRef.current = purposeFilter;
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const urlTraceIdRef = useRef<string | null>(urlTraceId);
+  urlTraceIdRef.current = urlTraceId;
   const activeTraceIdRef = useRef<string | null>(null);
   activeTraceIdRef.current = activeTrace?.id ?? null;
   const tracesRef = useRef<LlmCallTrace[]>([]);
@@ -1004,6 +1476,7 @@ export function PromptInspectorPage() {
   }, [bootstrapLoaded, loadBootstrap]);
 
   useEffect(() => {
+    activeTabRef.current = urlTab;
     setActiveTab(urlTab);
   }, [urlTab]);
 
@@ -1020,6 +1493,8 @@ export function PromptInspectorPage() {
   }, [systemConfig?.town_world_prompt]);
 
   const initExpandedForTrace = useCallback((trace: LlmCallTrace | null) => {
+    setDecisionStateExpanded(true);
+    setDecisionQuestionsExpanded(true);
     if (!trace?.manifest?.slots) {
       setExpandedSlots({});
       return;
@@ -1036,20 +1511,26 @@ export function PromptInspectorPage() {
   }, []);
 
   const loadInspectData = useCallback(
-    async (explicitTraceId?: string | null) => {
+    async (explicitTraceId?: string | null, filterOverride?: TracePurposeFilter) => {
+      const activeFilter = filterOverride ?? purposeFilterRef.current;
       hasLoadedListRef.current = true;
       requestedTraceKeyRef.current = explicitTraceId || '__LATEST__';
       const seq = ++inspectSeqRef.current;
-      // Supersede any in-flight single-trace load
+      // Supersede any in-flight list or single-trace loads
+      listSeqRef.current += 1;
       detailSeqRef.current += 1;
+      setLoadingTraceList(false);
       setLoadingTraceDetail(false);
       setLoadingInspect(true);
       try {
+        const queryParams = buildTraceFilterQuery(activeFilter, 80);
         const [traceList, primaryTrace] = await Promise.all([
-          api.getTraces({ limit: 50 }),
+          api.getTraces(queryParams),
           explicitTraceId
             ? api.getTraceById(explicitTraceId)
-            : api.getLatestChatTrace(),
+            : activeFilter === 'all'
+              ? api.getLatestChatTrace()
+              : Promise.resolve(null),
         ]);
         if (seq !== inspectSeqRef.current) return;
         setTraces(traceList);
@@ -1166,9 +1647,72 @@ export function PromptInspectorPage() {
     }
   }, [activeTab, slots.length, loadingSlots, loadSlotsData]);
 
-  const filteredTraces = useMemo(
-    () => traces.filter((t) => matchesPurposeFilter(t.purpose, purposeFilter)),
-    [traces, purposeFilter],
+  const handleChangePurposeFilter = useCallback(
+    async (nextFilter: TracePurposeFilter) => {
+      if (nextFilter === purposeFilterRef.current && hasLoadedListRef.current) return;
+      setPurposeFilter(nextFilter);
+      purposeFilterRef.current = nextFilter;
+
+      // Supersede any in-flight initial load or single-trace detail fetch
+      inspectSeqRef.current += 1;
+      detailSeqRef.current += 1;
+      const seq = ++listSeqRef.current;
+      setLoadingInspect(false);
+      setLoadingTraceDetail(false);
+      setLoadingTraceList(true);
+
+      try {
+        const traceList = await api.getTraces(buildTraceFilterQuery(nextFilter, 80));
+        if (seq !== listSeqRef.current) return;
+        setTraces(traceList);
+
+        if (traceList.length === 0) {
+          requestedTraceKeyRef.current = '__LATEST__';
+          setActiveTrace(null);
+          initExpandedForTrace(null);
+          if (activeTabRef.current === 'inspect' && urlTraceIdRef.current !== null) {
+            setSearchParams(
+              (prev) => {
+                if (prev.get('tab') === 'slots' || !prev.has('traceId')) return prev;
+                const nextParams = new URLSearchParams(prev);
+                nextParams.delete('traceId');
+                return nextParams;
+              },
+              { replace: true },
+            );
+          }
+          return;
+        }
+
+        const currentId = activeTraceIdRef.current;
+        const stillMatches = currentId ? traceList.some((t) => t.id === currentId) : false;
+        if (!stillMatches) {
+          const nextTrace = traceList[0];
+          requestedTraceKeyRef.current = nextTrace.id;
+          setActiveTrace(nextTrace);
+          initExpandedForTrace(nextTrace);
+          if (activeTabRef.current === 'inspect' && urlTraceIdRef.current !== nextTrace.id) {
+            setSearchParams(
+              (prev) => {
+                if (prev.get('tab') === 'slots' || prev.get('traceId') === nextTrace.id) return prev;
+                const nextParams = new URLSearchParams(prev);
+                nextParams.set('traceId', nextTrace.id);
+                return nextParams;
+              },
+              { replace: true },
+            );
+          }
+        }
+      } catch (err) {
+        if (seq !== listSeqRef.current) return;
+        pushApiError(err, '按分类筛选抓包记录失败');
+      } finally {
+        if (seq === listSeqRef.current) {
+          setLoadingTraceList(false);
+        }
+      }
+    },
+    [initExpandedForTrace, pushApiError, setSearchParams],
   );
 
   const handleSelectTrace = (traceId: string) => {
@@ -1177,32 +1721,50 @@ export function PromptInspectorPage() {
       void loadSingleTrace(traceId);
       return;
     }
-    const nextParams = new URLSearchParams(searchParams);
-    nextParams.set('traceId', traceId);
-    nextParams.delete('tab');
-    setSearchParams(nextParams, { replace: true });
+    activeTabRef.current = 'inspect';
+    setSearchParams(
+      (prev) => {
+        const nextParams = new URLSearchParams(prev);
+        nextParams.set('traceId', traceId);
+        nextParams.delete('tab');
+        return nextParams;
+      },
+      { replace: true },
+    );
   };
 
   const handleRefreshLatest = () => {
     requestedTraceKeyRef.current = '__LATEST__';
-    if (searchParams.has('traceId')) {
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.delete('traceId');
-      setSearchParams(nextParams, { replace: true });
+    if (urlTraceIdRef.current !== null) {
+      setSearchParams(
+        (prev) => {
+          if (!prev.has('traceId')) return prev;
+          const nextParams = new URLSearchParams(prev);
+          nextParams.delete('traceId');
+          return nextParams;
+        },
+        { replace: true },
+      );
     }
-    void loadInspectData(null);
+    void loadInspectData(null, purposeFilterRef.current);
     void loadLlmStats(statsHours);
   };
 
   const handleSwitchTab = (tab: ActiveTab) => {
+    activeTabRef.current = tab;
     setActiveTab(tab);
-    const nextParams = new URLSearchParams(searchParams);
-    if (tab === 'slots') {
-      nextParams.set('tab', 'slots');
-    } else {
-      nextParams.delete('tab');
-    }
-    setSearchParams(nextParams, { replace: true });
+    setSearchParams(
+      (prev) => {
+        const nextParams = new URLSearchParams(prev);
+        if (tab === 'slots') {
+          nextParams.set('tab', 'slots');
+        } else {
+          nextParams.delete('tab');
+        }
+        return nextParams;
+      },
+      { replace: true },
+    );
   };
 
   const handleCopyJson = async (target: 'wire' | 'meta', payload: unknown) => {
@@ -1210,6 +1772,28 @@ export function PromptInspectorPage() {
       await navigator.clipboard.writeText(JSON.stringify(payload ?? {}, null, 2));
       setCopiedTarget(target);
       window.setTimeout(() => setCopiedTarget(null), 1800);
+    } catch {
+      pushToast({ type: 'error', code: 'CLIPBOARD_ERROR', message: '无法写入剪贴板，请手动复制' });
+    }
+  };
+
+  const activeDecisionVm = useMemo(
+    () => (activeTrace && isDecisionTrace(activeTrace) ? extractDecisionViewModel(activeTrace) : null),
+    [activeTrace],
+  );
+
+  const statsOverview = useMemo(
+    () => (llmStats ? resolveLlmStatsOverview(llmStats) : null),
+    [llmStats],
+  );
+
+  const handleCopyDecisionState = async () => {
+    const text = activeDecisionVm?.stateText;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedDecisionState(true);
+      window.setTimeout(() => setCopiedDecisionState(false), 1800);
     } catch {
       pushToast({ type: 'error', code: 'CLIPBOARD_ERROR', message: '无法写入剪贴板，请手动复制' });
     }
@@ -1465,61 +2049,140 @@ export function PromptInspectorPage() {
                   <span>重试</span>
                 </button>
               </div>
-            ) : llmStats && statsLoadedHours === statsHours ? (
+            ) : llmStats && statsLoadedHours === statsHours && statsOverview ? (
               <>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] px-3 py-2 min-w-0">
-                    <div className="text-[11px] text-[#7D7066]">总调用 / 异常</div>
-                    <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  {/* Card 1: Total Calls / Errors / Aborted */}
+                  <div
+                    data-testid="prompt-stats-total"
+                    className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] px-3 py-2.5 min-w-0"
+                  >
+                    <div className="text-[11px] text-[#7D7066]">总调用 / 异常 / 取消</div>
+                    <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 tabular-nums">
                       <span className="text-base font-bold text-[#2C2520]">
-                        {llmStats.total.call_count}
+                        {statsOverview.total.callCount}
                       </span>
                       <span className="text-[11px] text-[#7D7066]">次</span>
-                      {llmStats.total.error_count > 0 && (
+                      {statsOverview.total.errorCount > 0 && (
                         <span className="text-[11px] font-semibold text-[#A63530]">
-                          · 异常 {llmStats.total.error_count}
+                          · 异常 {statsOverview.total.errorCount}
+                        </span>
+                      )}
+                      {statsOverview.total.abortedCount > 0 && (
+                        <span
+                          data-testid="prompt-stats-aborted"
+                          className="text-[11px] font-medium text-[#9A5517]"
+                        >
+                          · 取消 {statsOverview.total.abortedCount}
                         </span>
                       )}
                     </div>
-                  </div>
-
-                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] px-3 py-2 min-w-0">
-                    <div className="text-[11px] text-[#7D7066]">平均耗时</div>
-                    <div className="mt-0.5 text-base font-bold text-[#2C2520] tabular-nums">
-                      {llmStats.total.call_count > 0
-                        ? `${Math.round(llmStats.total.avg_latency_ms)} ms`
-                        : '—'}
+                    <div className="mt-0.5 text-[10.5px] text-[#8C7F74] tabular-nums truncate">
+                      {statsOverview.retrieval.callCount > 0
+                        ? `检索 ${statsOverview.retrieval.callCount} 次 · 均耗 ${
+                            statsOverview.retrieval.avgLatencyMs !== null
+                              ? `${Math.round(statsOverview.retrieval.avgLatencyMs)} ms`
+                              : '—'
+                          }`
+                        : llmStats.may_be_truncated
+                          ? `已达留存上限 (${llmStats.retained_trace_count ?? 0}/${llmStats.trace_max_rows ?? 0})`
+                          : '取消请求不计入平均耗时'}
                     </div>
                   </div>
 
-                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] px-3 py-2 min-w-0">
-                    <div className="text-[11px] text-[#7D7066]">Prompt / Completion</div>
-                    <div className="mt-0.5 text-sm sm:text-base font-bold text-[#2C2520] tabular-nums truncate">
-                      {formatCompactTokens(llmStats.total.prompt_tokens)}
-                      <span className="text-xs font-normal text-[#9C8F84] mx-1">/</span>
-                      {formatCompactTokens(llmStats.total.completion_tokens)}
-                    </div>
-                  </div>
-
-                  <div className="rounded-2xl bg-[#EEF5F0] border border-[#CFE3D6] px-3 py-2 min-w-0">
+                  {/* Card 2: Chat Avg Latency & KV-Cache Hit Ratio (isolated from decision calls) */}
+                  <div
+                    data-testid="prompt-stats-chat"
+                    className="rounded-2xl bg-[#EEF5F0] border border-[#CFE3D6] px-3 py-2.5 min-w-0"
+                  >
                     <div className="text-[11px] text-[#3B6952] flex items-center gap-1">
                       <Activity className="w-3 h-3 shrink-0" aria-hidden="true" />
-                      <span className="truncate">KV-Cache 命中率</span>
+                      <span className="truncate">对话均耗 &amp; KV-Cache</span>
                     </div>
                     <div
-                      title={`已命中缓存 ${llmStats.total.cached_tokens.toLocaleString()} tokens`}
-                      className="mt-0.5 flex items-baseline gap-1.5 tabular-nums"
+                      title={`对话分桶已命中缓存 ${statsOverview.chat.cachedTokens.toLocaleString()} tokens`}
+                      className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 tabular-nums"
                     >
-                      <span className="text-base font-bold text-[#2F6A44]">
-                        {llmStats.total.prompt_tokens > 0
-                          ? `${Math.round(llmStats.total.cache_hit_ratio * 100)}%`
+                      <span className="text-base font-bold text-[#2C2520]">
+                        {statsOverview.chat.avgLatencyMs !== null
+                          ? `${Math.round(statsOverview.chat.avgLatencyMs).toLocaleString()} ms`
                           : '—'}
                       </span>
-                      {llmStats.total.cached_tokens > 0 && (
-                        <span className="text-[10.5px] text-[#456B54] truncate">
-                          ({formatCompactTokens(llmStats.total.cached_tokens)})
-                        </span>
+                      <span className="text-xs font-bold text-[#2F6A44]">
+                        · KV{' '}
+                        {statsOverview.chat.cacheHitRatio !== null
+                          ? `${Math.round(statsOverview.chat.cacheHitRatio * 100)}%`
+                          : '—'}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] text-[#3F6B51] tabular-nums truncate">
+                      对话 {statsOverview.chat.callCount} 次
+                      {statsOverview.chat.cachedTokens > 0
+                        ? ` · 缓存 ${formatCompactTokens(statsOverview.chat.cachedTokens)}`
+                        : statsOverview.chat.abortedCount > 0
+                          ? ` · 取消 ${statsOverview.chat.abortedCount}`
+                          : ''}
+                    </div>
+                  </div>
+
+                  {/* Card 3: Decision Model Calls & Avg Latency */}
+                  <div
+                    data-testid="prompt-stats-decision"
+                    className="rounded-2xl bg-[#FEF9F2] border border-[#F0DEC8] px-3 py-2.5 min-w-0"
+                  >
+                    <div className="text-[11px] text-[#9A5517] flex items-center gap-1">
+                      <Sparkles className="w-3 h-3 shrink-0 text-[#C86D4E]" aria-hidden="true" />
+                      <span className="truncate">决策调用 / 均耗</span>
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 tabular-nums">
+                      <span className="text-base font-bold text-[#2C2520]">
+                        {statsOverview.decision.callCount}
+                      </span>
+                      <span className="text-[11px] text-[#7D7066]">次</span>
+                      <span className="text-xs font-semibold text-[#9A5517]">
+                        ·{' '}
+                        {statsOverview.decision.avgLatencyMs !== null
+                          ? `${Math.round(statsOverview.decision.avgLatencyMs)} ms`
+                          : '—'}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] text-[#8C6944] tabular-nums truncate">
+                      {statsOverview.decision.errorCount > 0 ||
+                      statsOverview.decision.abortedCount > 0 ? (
+                        <>
+                          {statsOverview.decision.errorCount > 0
+                            ? `异常 ${statsOverview.decision.errorCount}`
+                            : ''}
+                          {statsOverview.decision.errorCount > 0 &&
+                          statsOverview.decision.abortedCount > 0
+                            ? ' · '
+                            : ''}
+                          {statsOverview.decision.abortedCount > 0
+                            ? `取消 ${statsOverview.decision.abortedCount}`
+                            : ''}
+                        </>
+                      ) : statsOverview.decision.callCount > 0 ? (
+                        `Token ${formatCompactTokens(statsOverview.decision.promptTokens)} / ${formatCompactTokens(statsOverview.decision.completionTokens)}`
+                      ) : (
+                        '暂未触发专职决策模型'
                       )}
+                    </div>
+                  </div>
+
+                  {/* Card 4: Cumulative Prompt / Completion Tokens */}
+                  <div
+                    data-testid="prompt-stats-tokens"
+                    className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] px-3 py-2.5 min-w-0"
+                  >
+                    <div className="text-[11px] text-[#7D7066]">Prompt / Completion</div>
+                    <div className="mt-0.5 text-sm sm:text-base font-bold text-[#2C2520] tabular-nums truncate">
+                      {formatCompactTokens(statsOverview.total.promptTokens)}
+                      <span className="text-xs font-normal text-[#9C8F84] mx-1">/</span>
+                      {formatCompactTokens(statsOverview.total.completionTokens)}
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] text-[#8C7F74] tabular-nums truncate">
+                      对话 {formatCompactTokens(statsOverview.chat.promptTokens)} / 决策{' '}
+                      {formatCompactTokens(statsOverview.decision.promptTokens)} 输入
                     </div>
                   </div>
                 </div>
@@ -1528,18 +2191,31 @@ export function PromptInspectorPage() {
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                     {llmStats.routes.map((r) => {
                       const pct =
-                        llmStats.total.call_count > 0
-                          ? Math.round((r.call_count / llmStats.total.call_count) * 100)
+                        statsOverview.total.callCount > 0
+                          ? Math.round((r.call_count / statsOverview.total.callCount) * 100)
                           : 0;
+                      const aborted = r.aborted_count ?? 0;
+                      const isDecisionRoute =
+                        r.route_name === 'decision_default' ||
+                        r.route_name === 'air_judge_a' ||
+                        r.route_name === 'air_judge_b';
+                      const tooltipParts = [
+                        r.route_name,
+                        `平均 ${Math.round(r.avg_latency_ms)} ms`,
+                        ...(aborted > 0 ? [`取消 ${aborted}`] : []),
+                        ...(!isDecisionRoute || r.cached_tokens > 0
+                          ? [`缓存命中 ${Math.round(r.cache_hit_ratio * 100)}%`]
+                          : []),
+                      ];
                       return (
                         <span
                           key={r.route_name}
                           data-testid={`prompt-llm-route-pill-${r.route_name}`}
-                          title={`${r.route_name} · 平均 ${Math.round(r.avg_latency_ms)} ms · 缓存命中 ${Math.round(r.cache_hit_ratio * 100)}%`}
+                          title={tooltipParts.join(' · ')}
                           className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FAF7F2] border border-[#E8DFD2] text-[11px] text-[#5A4F47] tabular-nums"
                         >
                           <span className="font-semibold text-[#2C2520]">
-                            {formatPurposeLabel(r.route_name)}
+                            {formatTracePurposeLabel(r.route_name)}
                           </span>
                           <span>
                             {r.call_count} 次 ({pct}%)
@@ -1547,6 +2223,11 @@ export function PromptInspectorPage() {
                           {r.error_count > 0 && (
                             <span className="text-[#A63530] font-semibold">
                               · 错 {r.error_count}
+                            </span>
+                          )}
+                          {aborted > 0 && (
+                            <span className="text-[#9A5517] font-medium">
+                              · 取消 {aborted}
                             </span>
                           )}
                         </span>
@@ -1566,18 +2247,19 @@ export function PromptInspectorPage() {
 
           {/* Controls Bar: Purpose filter + Trace selector + Raw toggle */}
           <div className="bg-white border border-[#E8E0D5] rounded-3xl p-4 sm:p-5 space-y-3.5 shadow-[0_2px_14px_rgba(44,37,32,0.04)]">
-            {/* Purpose Filter Pills */}
+            {/* Purpose Filter Pills (server-side filtered) */}
             <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {PURPOSE_FILTERS.map((f) => {
+              <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="调用类型筛选">
+                {TRACE_PURPOSE_FILTERS.map((f) => {
                   const active = purposeFilter === f.key;
                   return (
                     <button
                       key={f.key}
                       type="button"
                       data-testid={`trace-filter-${f.key}`}
-                      onClick={() => setPurposeFilter(f.key)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
+                      aria-pressed={active}
+                      onClick={() => void handleChangePurposeFilter(f.key)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-medium transition-colors cursor-pointer ${FOCUS_RING_CLS} ${
                         active
                           ? 'bg-[#FCEEE8] text-[#B35B3D] border border-[#F3D8CC]'
                           : 'bg-[#FAF7F2] text-[#6E6259] border border-[#EFE8DC] hover:bg-[#F2ECE3]'
@@ -1587,13 +2269,19 @@ export function PromptInspectorPage() {
                     </button>
                   );
                 })}
+                {loadingTraceList && (
+                  <Loader2
+                    className="w-3.5 h-3.5 text-[#C86D4E] motion-safe:animate-spin ml-1 shrink-0"
+                    aria-hidden="true"
+                  />
+                )}
               </div>
 
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={handleRefreshLatest}
-                  disabled={loadingInspect}
+                  disabled={loadingInspect || loadingTraceList}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FAF7F2] hover:bg-[#F2ECE3] border border-[#E8E0D5] text-xs font-medium text-[#6E6259] cursor-pointer ${FOCUS_RING_CLS}`}
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${loadingInspect ? 'animate-spin' : ''}`} />
@@ -1604,7 +2292,7 @@ export function PromptInspectorPage() {
                   type="button"
                   data-testid="prompt-raw-toggle"
                   onClick={() => setViewMode((m) => (m === 'blocks' ? 'raw' : 'blocks'))}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${FOCUS_RING_CLS} ${
                     viewMode === 'raw'
                       ? 'bg-[#2C2520] text-[#FAF7F2] border-[#2C2520]'
                       : 'bg-[#FCEEE8] text-[#B35B3D] border-[#F3D8CC] hover:bg-[#F8E0D5]'
@@ -1613,7 +2301,7 @@ export function PromptInspectorPage() {
                   {viewMode === 'raw' ? (
                     <>
                       <Blocks className="w-3.5 h-3.5" />
-                      <span>切回积木块可视化</span>
+                      <span>{activeDecisionVm ? '切回决策可视化' : '切回积木块可视化'}</span>
                     </>
                   ) : (
                     <>
@@ -1632,34 +2320,47 @@ export function PromptInspectorPage() {
                 className="text-xs font-medium text-[#6E6259] shrink-0 inline-flex items-center gap-1.5"
               >
                 <Clock className="w-3.5 h-3.5 text-[#9C8F84]" />
-                <span>历史轮次 ({filteredTraces.length})：</span>
+                <span>历史轮次 ({traces.length})：</span>
               </label>
               <select
                 id="trace-history-select"
                 data-testid="trace-history-select"
                 value={activeTrace?.id ?? ''}
                 onChange={(e) => handleSelectTrace(e.target.value)}
-                disabled={filteredTraces.length === 0 || loadingTraceDetail}
+                disabled={traces.length === 0 || loadingTraceDetail || loadingTraceList}
                 className={`flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs text-[#2C2520] ${INPUT_FOCUS_WARM}`}
               >
-                {filteredTraces.length === 0 ? (
+                {traces.length === 0 ? (
                   <option value="">当前筛选下暂无调用记录</option>
                 ) : (
                   <>
-                    {activeTrace && !filteredTraces.some((t) => t.id === activeTrace.id) && (
+                    {activeTrace && !traces.some((t) => t.id === activeTrace.id) && (
                       <option value={activeTrace.id}>
                         [当前查看] {formatTraceTime(activeTrace.created_at)} ·{' '}
-                        {formatPurposeLabel(activeTrace.purpose)} ·{' '}
+                        {formatTracePurposeLabel(activeTrace.purpose)} ·{' '}
                         {activeTrace.model_id || '未知模型'}
+                        {isDecisionTrace(activeTrace)
+                          ? ` · ${formatDecisionDropdownPreview(activeTrace)}`
+                          : ''}
                       </option>
                     )}
-                    {filteredTraces.map((t) => {
+                    {traces.map((t) => {
                       const charLabel = t.character_id
                         ? charNameMap.get(t.character_id) || t.character_id
                         : '系统';
+                      if (isDecisionTrace(t)) {
+                        const preview = formatDecisionDropdownPreview(t);
+                        return (
+                          <option key={t.id} value={t.id}>
+                            {formatTraceTime(t.created_at)} · {formatTracePurposeLabel(t.purpose)}
+                            {t.character_id ? ` · ${charLabel}` : ''} · {t.model_id || '未记录模型'} ·{' '}
+                            {preview} [{t.status}]
+                          </option>
+                        );
+                      }
                       return (
                         <option key={t.id} value={t.id}>
-                          {formatTraceTime(t.created_at)} · {formatPurposeLabel(t.purpose)} ·{' '}
+                          {formatTraceTime(t.created_at)} · {formatTracePurposeLabel(t.purpose)} ·{' '}
                           {charLabel} · {t.model_id || '未记录模型'} [{t.status}]
                         </option>
                       );
@@ -1684,28 +2385,55 @@ export function PromptInspectorPage() {
               <div className="w-12 h-12 rounded-2xl bg-[#FCEEE8] text-[#C86D4E] flex items-center justify-center mx-auto">
                 <MessageSquare className="w-6 h-6" />
               </div>
-              <div className="space-y-1.5">
-                <h2 className="text-base font-semibold text-[#2C2520]">还没有对话调用记录</h2>
-                <p className="text-xs sm:text-sm text-[#6E6259] max-w-md mx-auto">
-                  去小镇房间或手机里和角色说一句话后，这里会自动呈现完整的积木块拼接透视与脱敏后的原始出站 JSON。
-                </p>
-              </div>
-              <div className="flex flex-wrap justify-center gap-2.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => navigate('/town')}
-                  className="px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium cursor-pointer"
-                >
-                  去小镇地图聊两句
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSwitchTab('slots')}
-                  className="px-4 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#F2ECE3] border border-[#E8E0D5] text-xs font-medium text-[#2C2520] cursor-pointer"
-                >
-                  先调整槽位编排
-                </button>
-              </div>
+              {purposeFilter !== 'all' ? (
+                <>
+                  <div className="space-y-1.5">
+                    <h2 className="text-base font-semibold text-[#2C2520]">
+                      当前筛选「
+                      {TRACE_PURPOSE_FILTERS.find((f) => f.key === purposeFilter)?.label ??
+                        purposeFilter}
+                      」下暂无调用记录
+                    </h2>
+                    <p className="text-xs sm:text-sm text-[#6E6259] max-w-md mx-auto">
+                      触发对应场景调用后这里会自动收录最近 80 条记录，也可以切回「全部」查看其他路由抓包。
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap justify-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleChangePurposeFilter('all')}
+                      className={`px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium cursor-pointer ${FOCUS_RING_CLS}`}
+                    >
+                      查看全部记录
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="space-y-1.5">
+                    <h2 className="text-base font-semibold text-[#2C2520]">还没有对话调用记录</h2>
+                    <p className="text-xs sm:text-sm text-[#6E6259] max-w-md mx-auto">
+                      去小镇房间或手机里和角色说一句话后，这里会自动呈现完整的积木块拼接透视与脱敏后的原始出站 JSON。
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap justify-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => navigate('/town')}
+                      className={`px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium cursor-pointer ${FOCUS_RING_CLS}`}
+                    >
+                      去小镇地图聊两句
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchTab('slots')}
+                      className={`px-4 py-2 rounded-xl bg-[#FAF7F2] hover:bg-[#F2ECE3] border border-[#E8E0D5] text-xs font-medium text-[#2C2520] cursor-pointer ${FOCUS_RING_CLS}`}
+                    >
+                      先调整槽位编排
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <>
@@ -1741,16 +2469,30 @@ export function PromptInspectorPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#F2ECE3]">
                       <div className="flex flex-wrap items-center gap-2 min-w-0">
                         <span className="px-2.5 py-1 rounded-lg bg-[#FCEEE8] text-[#B35B3D] text-xs font-semibold">
-                          {formatPurposeLabel(activeTrace.purpose)}
+                          {formatTracePurposeLabel(activeTrace.purpose)}
                         </span>
+                        {activeDecisionVm && (
+                          <span
+                            data-testid="trace-decision-protocol-badge"
+                            className={`px-2 py-0.5 rounded-lg border text-[11px] font-semibold ${
+                              activeDecisionVm.protocol === 'decision_gemini'
+                                ? 'bg-[#EEF1F5] text-[#4C627A] border-[#D6DFEA]'
+                                : 'bg-[#FEF3E6] text-[#9A5517] border-[#F3D1A7]'
+                            }`}
+                          >
+                            {activeDecisionVm.protocolLabel}
+                          </span>
+                        )}
                         <span
                           className={`px-2 py-0.5 rounded-lg text-[11px] font-mono font-medium ${
                             activeTrace.status === 'ok'
                               ? 'bg-[#ECF4EE] text-[#355A44]'
-                              : 'bg-[#FDF0EF] text-[#9E2F2A]'
+                              : activeTrace.status === 'aborted'
+                                ? 'bg-[#FEF3E6] text-[#9A5517]'
+                                : 'bg-[#FDF0EF] text-[#9E2F2A]'
                           }`}
                         >
-                          {activeTrace.status}
+                          {activeTrace.status === 'aborted' ? 'aborted · 已取消' : activeTrace.status}
                         </span>
                         {fallbackTriggered && (
                           <span className="px-2 py-0.5 rounded-lg bg-[#FEF3E6] border border-[#F3D1A7] text-[#9A5517] text-[11px] font-medium">
@@ -1762,7 +2504,7 @@ export function PromptInspectorPage() {
                             角色：{charNameMap.get(activeTrace.character_id) || activeTrace.character_id}
                           </span>
                         )}
-                        {activeTrace.manifest?.channel && (
+                        {!activeDecisionVm && activeTrace.manifest?.channel && (
                           <span className="text-xs text-[#6E6259]">
                             通道：{activeTrace.manifest.channel === 'phone' ? '手机' : '当面'}
                           </span>
@@ -1805,229 +2547,351 @@ export function PromptInspectorPage() {
                       </div>
                     )}
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 text-xs">
-                      <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0">
-                        <div className="text-[11px] text-[#9C8F84]">模型</div>
-                        <div className="font-mono font-medium text-[#2C2520] truncate mt-0.5">
-                          {activeTrace.model_id || '—'}
+                    {activeDecisionVm ? (
+                      <>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 text-xs">
+                          <div
+                            data-testid="decision-metric-model"
+                            className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0"
+                          >
+                            <div className="text-[11px] text-[#9C8F84]">决策模型 &amp; 协议</div>
+                            <div
+                              title={activeTrace.model_id || undefined}
+                              className="font-mono font-semibold text-[#2C2520] truncate mt-0.5"
+                            >
+                              {activeTrace.model_id || '—'}
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1 text-[10.5px]">
+                              <span
+                                className={`px-1.5 py-0.25 rounded font-medium ${
+                                  activeDecisionVm.protocol === 'decision_gemini'
+                                    ? 'bg-[#EEF1F5] text-[#4C627A]'
+                                    : 'bg-[#FEF3E6] text-[#9A5517]'
+                                }`}
+                              >
+                                {activeDecisionVm.protocolShortLabel}
+                              </span>
+                              {activeDecisionVm.providerProtocol && (
+                                <span className="text-[#8C7F74] font-mono truncate">
+                                  via {activeDecisionVm.providerProtocol}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div
+                            data-testid="decision-metric-latency"
+                            className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0"
+                          >
+                            <div className="text-[11px] text-[#9C8F84]">耗时 (latency_ms)</div>
+                            <div className="font-mono font-bold text-[#2C2520] mt-0.5 tabular-nums">
+                              {activeDecisionVm.latencyMs !== null
+                                ? `${Math.round(activeDecisionVm.latencyMs).toLocaleString()} ms`
+                                : '—'}
+                            </div>
+                            <div className="mt-1 text-[10.5px] font-mono text-[#8C7F74] truncate">
+                              {activeDecisionVm.statusCode !== null
+                                ? `HTTP ${activeDecisionVm.statusCode}`
+                                : activeDecisionVm.isAborted
+                                  ? '请求已取消'
+                                  : activeDecisionVm.isError
+                                    ? activeDecisionVm.errorType || '网络/超时异常'
+                                    : '—'}
+                            </div>
+                          </div>
+
+                          <div
+                            data-testid="decision-metric-usage"
+                            className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0"
+                          >
+                            <div className="text-[11px] text-[#9C8F84]">真实 Token (in/out)</div>
+                            <div className="font-mono font-semibold text-[#2C2520] mt-0.5 tabular-nums truncate">
+                              {activeDecisionVm.usage.has_usage
+                                ? `${activeDecisionVm.usage.input_tokens?.toLocaleString() ?? '—'} / ${activeDecisionVm.usage.output_tokens?.toLocaleString() ?? '—'}`
+                                : '—'}
+                            </div>
+                            <div className="mt-1 text-[10.5px] text-[#6E6259] tabular-nums truncate">
+                              {activeDecisionVm.usage.cached_tokens !== null &&
+                              activeDecisionVm.usage.cached_tokens > 0
+                                ? `缓存命中 ${formatCompactTokens(activeDecisionVm.usage.cached_tokens)}`
+                                : activeDecisionVm.usage.total_tokens !== null
+                                  ? `总计 ${activeDecisionVm.usage.total_tokens.toLocaleString()}`
+                                  : '上游未返回 usage'}
+                            </div>
+                          </div>
+
+                          <div
+                            data-testid="decision-metric-task"
+                            className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0"
+                          >
+                            <div className="text-[11px] text-[#9C8F84]">Trace ID &amp; 任务</div>
+                            <div className="mt-0.5 flex items-center gap-1.5 min-w-0">
+                              <span
+                                title={activeDecisionVm.task || activeTrace.purpose}
+                                className="px-1.5 py-0.25 rounded bg-[#FCEEE8] text-[#B35B3D] font-mono text-[11px] font-semibold truncate"
+                              >
+                                {activeDecisionVm.task || activeTrace.purpose}
+                              </span>
+                            </div>
+                            <div
+                              title={activeTrace.id}
+                              className="font-mono text-[10.5px] text-[#7D7066] truncate mt-1"
+                            >
+                              {activeTrace.id}
+                            </div>
+                          </div>
+                        </div>
+
+                        {activeDecisionVm.endpointUrl && (
+                          <div className="mt-2.5 px-3 py-1.5 rounded-xl bg-[#FCFBF8] border border-[#F0EAE0] flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#6E6259]">
+                            <span className="px-1.5 py-0.25 rounded bg-[#EFE9DF] text-[#534A43] font-semibold shrink-0">
+                              {activeDecisionVm.httpMethod}
+                            </span>
+                            <span className="break-all min-w-0">{activeDecisionVm.endpointUrl}</span>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 text-xs">
+                        <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0">
+                          <div className="text-[11px] text-[#9C8F84]">模型</div>
+                          <div className="font-mono font-medium text-[#2C2520] truncate mt-0.5">
+                            {activeTrace.model_id || '—'}
+                          </div>
+                        </div>
+                        <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0]">
+                          <div className="text-[11px] text-[#9C8F84]">总字符数</div>
+                          <div className="font-mono font-semibold text-[#2C2520] mt-0.5">
+                            {totalChars.toLocaleString()} chars
+                          </div>
+                        </div>
+                        <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0]">
+                          <div className="text-[11px] text-[#9C8F84]">估算 Token</div>
+                          <div className="font-mono font-semibold text-[#2C2520] mt-0.5">
+                            {activeTrace.manifest?.estimated_tokens !== undefined
+                              ? `~${Number(activeTrace.manifest.estimated_tokens).toLocaleString()}`
+                              : `~${Math.ceil(totalChars / 2.2).toLocaleString()}`}
+                          </div>
+                        </div>
+                        <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0">
+                          <div className="text-[11px] text-[#9C8F84]">Trace ID</div>
+                          <div className="font-mono text-[11px] text-[#6E6259] truncate mt-0.5">
+                            {activeTrace.id}
+                          </div>
                         </div>
                       </div>
-                      <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0]">
-                        <div className="text-[11px] text-[#9C8F84]">总字符数</div>
-                        <div className="font-mono font-semibold text-[#2C2520] mt-0.5">
-                          {totalChars.toLocaleString()} chars
-                        </div>
-                      </div>
-                      <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0]">
-                        <div className="text-[11px] text-[#9C8F84]">估算 Token</div>
-                        <div className="font-mono font-semibold text-[#2C2520] mt-0.5">
-                          {activeTrace.manifest?.estimated_tokens !== undefined
-                            ? `~${Number(activeTrace.manifest.estimated_tokens).toLocaleString()}`
-                            : `~${Math.ceil(totalChars / 2.2).toLocaleString()}`}
-                        </div>
-                      </div>
-                      <div className="bg-[#FAF7F2] rounded-xl px-3 py-2 border border-[#F0EAE0] min-w-0">
-                        <div className="text-[11px] text-[#9C8F84]">Trace ID</div>
-                        <div className="font-mono text-[11px] text-[#6E6259] truncate mt-0.5">
-                          {activeTrace.id}
-                        </div>
-                      </div>
-                    </div>
+                    )}
                   </div>
                 );
               })()}
 
-              {/* BLOCKS VIEW */}
+              {/* BLOCKS / DECISION VISUAL VIEW */}
               {viewMode === 'blocks' ? (
                 <div data-testid="prompt-blocks-view" className="space-y-4">
-                  {/* Expand / Collapse all bar */}
-                  <div className="flex items-center justify-between gap-2 px-1">
-                    <span className="text-xs text-[#6E6259]">
-                      按真实拼接顺序展示全部 {(activeTrace.manifest?.slots ?? []).length} 个积木块
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setAllExpanded(true)}
-                        className="text-xs text-[#C86D4E] hover:underline cursor-pointer"
-                      >
-                        全部展开
-                      </button>
-                      <span className="text-[#D8CFC3]">|</span>
-                      <button
-                        type="button"
-                        onClick={() => setAllExpanded(false)}
-                        className="text-xs text-[#6E6259] hover:underline cursor-pointer"
-                      >
-                        全部折叠
-                      </button>
-                    </div>
-                  </div>
-
-                  {groupedSlots.length === 0 ? (
-                    <div className="bg-white border border-[#E8E0D5] rounded-3xl p-6 text-center text-xs text-[#6E6259]">
-                      本条记录没有槽位明细（可能是小功能辅助调用，可点击右上角「原始出站 JSON」查看实际请求体）。
-                    </div>
+                  {activeDecisionVm ? (
+                    <DecisionTraceInspector
+                      viewModel={activeDecisionVm}
+                      stateExpanded={decisionStateExpanded}
+                      onToggleStateExpanded={() => setDecisionStateExpanded((v) => !v)}
+                      questionsExpanded={decisionQuestionsExpanded}
+                      onToggleQuestionsExpanded={() => setDecisionQuestionsExpanded((v) => !v)}
+                      copiedState={copiedDecisionState}
+                      onCopyState={() => void handleCopyDecisionState()}
+                    />
                   ) : (
-                    groupedSlots.map((group) => {
-                      const meta = SECTION_META[group.section];
-                      const sectionChars = group.items.reduce(
-                        (acc, it) => acc + (it.slot.chars ?? 0),
-                        0,
-                      );
-                      return (
-                        <section
-                          key={group.section}
-                          className="bg-white border border-[#E8E0D5] rounded-3xl p-4 sm:p-5 space-y-3 shadow-[0_2px_12px_rgba(44,37,32,0.03)]"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#F2ECE3]">
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span
-                                  className={`px-2.5 py-0.5 rounded-lg border text-xs font-semibold ${meta.badgeClass}`}
-                                >
-                                  {meta.title}
-                                </span>
-                                <span className="text-[11px] font-mono text-[#9C8F84]">
-                                  {sectionChars.toLocaleString()} chars
-                                </span>
-                              </div>
-                              <p className="text-xs text-[#8C7F74] mt-1">{meta.subtitle}</p>
-                            </div>
-                          </div>
-
-                          <div className="space-y-2.5">
-                            {group.items.map(({ slot, uid }) => {
-                              const chars = slot.chars ?? (slot.rendered_text?.length ?? 0);
-                              const pct =
-                                totalChars > 0 ? Math.round((chars / totalChars) * 1000) / 10 : 0;
-                              const isOpen = Boolean(expandedSlots[uid]);
-                              const hasContent = Boolean(
-                                slot.rendered_text && slot.rendered_text.length > 0,
-                              );
-                              const isDisabled = slot.enabled === false;
-
-                              return (
-                                <div
-                                  key={uid}
-                                  data-testid={`prompt-slot-block-${slot.slot_key}`}
-                                  className={`rounded-2xl border border-[#EAE2D7] border-l-4 ${meta.borderClass} overflow-hidden ${
-                                    isDisabled ? 'bg-[#FAF7F2]/60 opacity-70' : 'bg-[#FCFBF8]'
-                                  }`}
-                                >
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setExpandedSlots((prev) => ({ ...prev, [uid]: !prev[uid] }))
-                                    }
-                                    className="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#F7F2EA] transition-colors cursor-pointer"
-                                  >
-                                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                                      <span className="text-[11px] font-mono text-[#9C8F84] shrink-0">
-                                        #{slot.order ?? '-'}
-                                      </span>
-                                      <span className="text-sm font-medium text-[#2C2520]">
-                                        {slot.display_name || slot.slot_key}
-                                      </span>
-                                      <span className="px-2 py-0.5 rounded-md bg-[#F2ECE3] text-[#6E6259] text-[11px] font-mono">
-                                        {slot.slot_key}
-                                      </span>
-                                      {isDisabled && (
-                                        <span className="px-2 py-0.5 rounded-md bg-[#EFE9DF] text-[#9C8F84] text-[10px]">
-                                          已禁用
-                                        </span>
-                                      )}
-                                      {slot.truncated && (
-                                        <span
-                                          data-testid={`slot-truncated-${slot.slot_key}`}
-                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FEF3E6] border border-[#F3D1A7] text-[#A85D16] text-[10px] font-medium"
-                                        >
-                                          <AlertTriangle className="w-3 h-3" />
-                                          已截断
-                                        </span>
-                                      )}
-                                    </div>
-
-                                    <div className="flex items-center gap-2.5 shrink-0">
-                                      <span className="text-[11px] font-mono text-[#6E6259]">
-                                        {chars.toLocaleString()} 字
-                                        {totalChars > 0 ? ` (${pct}%)` : ''}
-                                      </span>
-                                      {isOpen ? (
-                                        <ChevronUp className="w-4 h-4 text-[#9C8F84]" />
-                                      ) : (
-                                        <ChevronDown className="w-4 h-4 text-[#9C8F84]" />
-                                      )}
-                                    </div>
-                                  </button>
-
-                                  {isOpen && (
-                                    <div className="px-3.5 pb-3.5 pt-1 border-t border-[#F0EAE0] space-y-2">
-                                      {slot.truncate_reason && (
-                                        <div className="text-[11px] text-[#A85D16] bg-[#FEF3E6] px-2.5 py-1.5 rounded-lg">
-                                          截断原因：{slot.truncate_reason}
-                                        </div>
-                                      )}
-
-                                      {slot.matched_entries && slot.matched_entries.length > 0 && (
-                                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                                          <span className="text-[#8C7F74]">命中词条：</span>
-                                          {slot.matched_entries.map((m, i) => (
-                                            <span
-                                              key={i}
-                                              className="px-2 py-0.5 rounded-md bg-[#ECF4EE] text-[#355A44] font-mono"
-                                            >
-                                              {m.name || m.id}
-                                              {m.hit ? ` (${m.hit})` : ''}
-                                            </span>
-                                          ))}
-                                        </div>
-                                      )}
-
-                                      {hasContent ? (
-                                        <pre className="p-3 rounded-xl bg-white border border-[#EAE2D7] text-xs leading-relaxed text-[#2C2520] whitespace-pre-wrap break-words font-mono max-h-[420px] overflow-y-auto">
-                                          {slot.rendered_text}
-                                        </pre>
-                                      ) : (
-                                        <div className="text-xs text-[#9C8F84] italic py-1">
-                                          （本轮此槽位输出为空）
-                                        </div>
-                                      )}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </section>
-                      );
-                    })
-                  )}
-
-                  {/* Dropped Items */}
-                  {droppedItems.length > 0 && (
-                    <section
-                      data-testid="prompt-dropped-items"
-                      className="bg-[#FFF9F2] border border-[#F1DAC0] rounded-3xl p-4 sm:p-5 space-y-2.5"
-                    >
-                      <div className="flex items-center gap-2 text-xs font-semibold text-[#9A5517]">
-                        <AlertTriangle className="w-4 h-4 shrink-0" />
-                        <span>本轮裁切与丢弃记录 ({droppedItems.length})</span>
-                      </div>
-                      <ul className="space-y-1.5 text-xs text-[#6E4A24]">
-                        {droppedItems.map((item, idx) => (
-                          <li
-                            key={idx}
-                            className="flex flex-wrap items-center gap-2 bg-white/80 px-3 py-2 rounded-xl border border-[#F4E3CE]"
+                    <>
+                      {/* Expand / Collapse all bar */}
+                      <div className="flex items-center justify-between gap-2 px-1">
+                        <span className="text-xs text-[#6E6259]">
+                          按真实拼接顺序展示全部 {(activeTrace.manifest?.slots ?? []).length} 个积木块
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setAllExpanded(true)}
+                            className={`text-xs text-[#C86D4E] hover:underline cursor-pointer ${FOCUS_RING_CLS}`}
                           >
-                            <span className="font-mono font-semibold text-[#9A5517]">
-                              {item.source || 'unknown'}
-                            </span>
-                            <span className="text-[#6E6259]">{item.reason || JSON.stringify(item)}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </section>
+                            全部展开
+                          </button>
+                          <span className="text-[#D8CFC3]">|</span>
+                          <button
+                            type="button"
+                            onClick={() => setAllExpanded(false)}
+                            className={`text-xs text-[#6E6259] hover:underline cursor-pointer ${FOCUS_RING_CLS}`}
+                          >
+                            全部折叠
+                          </button>
+                        </div>
+                      </div>
+
+                      {groupedSlots.length === 0 ? (
+                        <div className="bg-white border border-[#E8E0D5] rounded-3xl p-6 text-center text-xs text-[#6E6259]">
+                          本条记录没有槽位明细（可能是小功能辅助调用，可点击右上角「原始出站 JSON」查看实际请求体）。
+                        </div>
+                      ) : (
+                        groupedSlots.map((group) => {
+                          const meta = SECTION_META[group.section];
+                          const sectionChars = group.items.reduce(
+                            (acc, it) => acc + (it.slot.chars ?? 0),
+                            0,
+                          );
+                          return (
+                            <section
+                              key={group.section}
+                              className="bg-white border border-[#E8E0D5] rounded-3xl p-4 sm:p-5 space-y-3 shadow-[0_2px_12px_rgba(44,37,32,0.03)]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#F2ECE3]">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span
+                                      className={`px-2.5 py-0.5 rounded-lg border text-xs font-semibold ${meta.badgeClass}`}
+                                    >
+                                      {meta.title}
+                                    </span>
+                                    <span className="text-[11px] font-mono text-[#9C8F84]">
+                                      {sectionChars.toLocaleString()} chars
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-[#8C7F74] mt-1">{meta.subtitle}</p>
+                                </div>
+                              </div>
+
+                              <div className="space-y-2.5">
+                                {group.items.map(({ slot, uid }) => {
+                                  const chars = slot.chars ?? (slot.rendered_text?.length ?? 0);
+                                  const pct =
+                                    totalChars > 0 ? Math.round((chars / totalChars) * 1000) / 10 : 0;
+                                  const isOpen = Boolean(expandedSlots[uid]);
+                                  const hasContent = Boolean(
+                                    slot.rendered_text && slot.rendered_text.length > 0,
+                                  );
+                                  const isDisabled = slot.enabled === false;
+
+                                  return (
+                                    <div
+                                      key={uid}
+                                      data-testid={`prompt-slot-block-${slot.slot_key}`}
+                                      className={`rounded-2xl border border-[#EAE2D7] border-l-4 ${meta.borderClass} overflow-hidden ${
+                                        isDisabled ? 'bg-[#FAF7F2]/60 opacity-70' : 'bg-[#FCFBF8]'
+                                      }`}
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedSlots((prev) => ({ ...prev, [uid]: !prev[uid] }))
+                                        }
+                                        className={`w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#F7F2EA] transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                                      >
+                                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                                          <span className="text-[11px] font-mono text-[#9C8F84] shrink-0">
+                                            #{slot.order ?? '-'}
+                                          </span>
+                                          <span className="text-sm font-medium text-[#2C2520]">
+                                            {slot.display_name || slot.slot_key}
+                                          </span>
+                                          <span className="px-2 py-0.5 rounded-md bg-[#F2ECE3] text-[#6E6259] text-[11px] font-mono">
+                                            {slot.slot_key}
+                                          </span>
+                                          {isDisabled && (
+                                            <span className="px-2 py-0.5 rounded-md bg-[#EFE9DF] text-[#9C8F84] text-[10px]">
+                                              已禁用
+                                            </span>
+                                          )}
+                                          {slot.truncated && (
+                                            <span
+                                              data-testid={`slot-truncated-${slot.slot_key}`}
+                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FEF3E6] border border-[#F3D1A7] text-[#A85D16] text-[10px] font-medium"
+                                            >
+                                              <AlertTriangle className="w-3 h-3" />
+                                              已截断
+                                            </span>
+                                          )}
+                                        </div>
+
+                                        <div className="flex items-center gap-2.5 shrink-0">
+                                          <span className="text-[11px] font-mono text-[#6E6259]">
+                                            {chars.toLocaleString()} 字
+                                            {totalChars > 0 ? ` (${pct}%)` : ''}
+                                          </span>
+                                          {isOpen ? (
+                                            <ChevronUp className="w-4 h-4 text-[#9C8F84]" />
+                                          ) : (
+                                            <ChevronDown className="w-4 h-4 text-[#9C8F84]" />
+                                          )}
+                                        </div>
+                                      </button>
+
+                                      {isOpen && (
+                                        <div className="px-3.5 pb-3.5 pt-1 border-t border-[#F0EAE0] space-y-2">
+                                          {slot.truncate_reason && (
+                                            <div className="text-[11px] text-[#A85D16] bg-[#FEF3E6] px-2.5 py-1.5 rounded-lg">
+                                              截断原因：{slot.truncate_reason}
+                                            </div>
+                                          )}
+
+                                          {slot.matched_entries && slot.matched_entries.length > 0 && (
+                                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                              <span className="text-[#8C7F74]">命中词条：</span>
+                                              {slot.matched_entries.map((m, i) => (
+                                                <span
+                                                  key={i}
+                                                  className="px-2 py-0.5 rounded-md bg-[#ECF4EE] text-[#355A44] font-mono"
+                                                >
+                                                  {m.name || m.id}
+                                                  {m.hit ? ` (${m.hit})` : ''}
+                                                </span>
+                                              ))}
+                                            </div>
+                                          )}
+
+                                          {hasContent ? (
+                                            <pre className="p-3 rounded-xl bg-white border border-[#EAE2D7] text-xs leading-relaxed text-[#2C2520] whitespace-pre-wrap break-words font-mono max-h-[420px] overflow-y-auto">
+                                              {slot.rendered_text}
+                                            </pre>
+                                          ) : (
+                                            <div className="text-xs text-[#9C8F84] italic py-1">
+                                              （本轮此槽位输出为空）
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </section>
+                          );
+                        })
+                      )}
+
+                      {/* Dropped Items */}
+                      {droppedItems.length > 0 && (
+                        <section
+                          data-testid="prompt-dropped-items"
+                          className="bg-[#FFF9F2] border border-[#F1DAC0] rounded-3xl p-4 sm:p-5 space-y-2.5"
+                        >
+                          <div className="flex items-center gap-2 text-xs font-semibold text-[#9A5517]">
+                            <AlertTriangle className="w-4 h-4 shrink-0" />
+                            <span>本轮裁切与丢弃记录 ({droppedItems.length})</span>
+                          </div>
+                          <ul className="space-y-1.5 text-xs text-[#6E4A24]">
+                            {droppedItems.map((item, idx) => (
+                              <li
+                                key={idx}
+                                className="flex flex-wrap items-center gap-2 bg-white/80 px-3 py-2 rounded-xl border border-[#F4E3CE]"
+                              >
+                                <span className="font-mono font-semibold text-[#9A5517]">
+                                  {item.source || 'unknown'}
+                                </span>
+                                <span className="text-[#6E6259]">
+                                  {item.reason || JSON.stringify(item)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </section>
+                      )}
+                    </>
                   )}
                 </div>
               ) : (

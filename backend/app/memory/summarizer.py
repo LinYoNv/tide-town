@@ -2053,6 +2053,7 @@ class MemorySummarizer:
         recent_injected_ids: list[int] | None = None,
         message_id: int | None = None,
         now: datetime | None = None,
+        pre_decision: Any = None,
     ) -> dict[str, Any]:
         """Curate a character's active memories from a user correction/taboo/remember turn."""
         char = await self._require_character(character_id)
@@ -2062,6 +2063,45 @@ class MemorySummarizer:
         cleaned_input = (user_text or "").strip()
         if not cleaned_input:
             return {"ok": True, "mutated": False, "character_id": cid, "reason": "empty_input"}
+
+        pre_curation_kind = ""
+        if pre_decision is not None:
+            raw_needs = (
+                pre_decision.get("needs_curation")
+                if isinstance(pre_decision, dict)
+                else getattr(pre_decision, "needs_curation", None)
+            )
+            pre_curation_kind = str(
+                (
+                    pre_decision.get("curation_kind")
+                    if isinstance(pre_decision, dict)
+                    else getattr(pre_decision, "curation_kind", "")
+                )
+                or ""
+            ).strip()
+            pre_trace_id = str(
+                (
+                    pre_decision.get("trace_id")
+                    if isinstance(pre_decision, dict)
+                    else getattr(pre_decision, "trace_id", "")
+                )
+                or ""
+            ).strip()
+            if raw_needs is not None and not bool(raw_needs):
+                logger.info(
+                    "Memory curation skipped by post-turn decision pre-gate: "
+                    "character_id=%s curation_kind=%s trace_id=%s",
+                    cid,
+                    pre_curation_kind or "none",
+                    pre_trace_id or None,
+                )
+                return {
+                    "ok": True,
+                    "mutated": False,
+                    "character_id": cid,
+                    "summary": "",
+                    "trace_id": pre_trace_id,
+                }
 
         if self.llm_client is None or not hasattr(self.llm_client, "complete"):
             raise AppError("ERR_LLM_UNAVAILABLE", "记忆纠偏模型客户端未初始化", status_code=503)
@@ -2142,16 +2182,19 @@ class MemorySummarizer:
         trace_id = ""
         clear_output_limit = False
         for attempt in range(2):
+            curation_manifest: dict[str, Any] = {
+                "source": "memory_one_sentence_curator",
+                "character_id": cid,
+                "candidate_count": len(mem_brief),
+                "attempt": attempt + 1,
+            }
+            if pre_curation_kind:
+                curation_manifest["pre_decision_kind"] = pre_curation_kind
             llm_res = await self.llm_client.complete(
                 purpose="memory_summarizer",
                 system_prompt=system_prompt,
                 messages=llm_messages,
-                manifest={
-                    "source": "memory_one_sentence_curator",
-                    "character_id": cid,
-                    "candidate_count": len(mem_brief),
-                    "attempt": attempt + 1,
-                },
+                manifest=curation_manifest,
                 character_id=cid,
                 params=_build_structured_llm_params(
                     temperature=0.1,

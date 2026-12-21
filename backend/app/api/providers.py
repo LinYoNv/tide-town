@@ -15,8 +15,17 @@ from app.db.crypto import SecretManager, mask_secret_tail
 from app.db.database import utc_now_iso
 from app.llm.decision_client import (
     DECISION_PROTOCOLS,
-    DECISION_PURPOSES,
+    DECISION_ROUTE_MAX_TIMEOUT_S,
+    DECISION_ROUTE_MIN_TIMEOUT_S,
     infer_decision_protocol_for_model,
+)
+from app.llm.route_registry import (
+    ALL_MODEL_PURPOSES as MODEL_ROUTE_PURPOSES,
+    DECISION_PURPOSES,
+    MODEL_ROUTE_PURPOSE_META,
+    TESTABLE_ROUTE_PURPOSES as _REGISTRY_TESTABLE_ROUTE_PURPOSES,
+    UTILITY_APPLY_TARGET_PURPOSES,
+    UTILITY_TEXT_PURPOSES,
 )
 from app.runtime import AppContainer
 
@@ -47,35 +56,8 @@ ProviderProtocol = Literal[
 CHAT_PROTOCOLS = frozenset({"openai_chat", "openai_responses", "gemini_native"})
 EMBEDDING_PROTOCOLS = frozenset({"openai_embeddings", "gemini_native", "openai_chat", "openai_responses"})
 RERANK_PROTOCOLS = frozenset({"openai_rerank", "openai_chat", "openai_responses"})
-TESTABLE_ROUTE_PURPOSES: tuple[str, ...] = (
-    "embedding",
-    "rerank",
-    "air_judge_a",
-    "air_judge_b",
-)
-
-MODEL_ROUTE_PURPOSES: tuple[str, ...] = (
-    "chat_main",
-    "utility_default",
-    "air_judge_a",
-    "air_judge_b",
-    "schedule_planner",
-    "schedule_revisor",
-    "memory_summarizer",
-    "embedding",
-    "rerank",
-    "persona_judge",
-    "backstage",
-    "chat_image_prompt",
-)
-
-UTILITY_TEXT_PURPOSES: tuple[str, ...] = (
-    "schedule_planner",
-    "schedule_revisor",
-    "memory_summarizer",
-    "persona_judge",
-    "backstage",
-    "chat_image_prompt",
+TESTABLE_ROUTE_PURPOSES: tuple[str, ...] = tuple(
+    p for p in MODEL_ROUTE_PURPOSES if p in _REGISTRY_TESTABLE_ROUTE_PURPOSES
 )
 
 NON_FALLBACK_PURPOSES: frozenset[str] = frozenset({"embedding", "rerank"})
@@ -83,57 +65,6 @@ NON_FALLBACK_PURPOSES: frozenset[str] = frozenset({"embedding", "rerank"})
 _FALLBACK_REQUEST_FIELDS: frozenset[str] = frozenset(
     {"fallback_provider_id", "fallback_provider_key_id", "fallback_model_id"}
 )
-
-MODEL_ROUTE_PURPOSE_META: dict[str, dict[str, str]] = {
-    "chat_main": {
-        "label": "主对话模型",
-        "description": "全部角色日常对话共享的主力模型（不会自动回落小模型）",
-    },
-    "utility_default": {
-        "label": "默认便宜小模型",
-        "description": "未单独配置的辅助文本用途默认回落至此模型",
-    },
-    "air_judge_a": {
-        "label": "多角色群聊判读 A",
-        "description": "专职决策模型：评估多角色场景发言意愿与先后顺序（A 路，不参与默认小模型一键套用）",
-    },
-    "air_judge_b": {
-        "label": "多角色群聊判读 B",
-        "description": "专职决策模型：评估多角色场景发言意愿与接力顺序（B 路，不参与默认小模型一键套用）",
-    },
-    "schedule_planner": {
-        "label": "每日日程规划",
-        "description": "生成角色 24 小时行程与今日穿搭安排",
-    },
-    "schedule_revisor": {
-        "label": "日程与穿搭动态修订",
-        "description": "根据对话临时调整后续日程或即时换装状态",
-    },
-    "memory_summarizer": {
-        "label": "长期记忆提炼与日记",
-        "description": "压缩对话片段为长期记忆条目与睡前日记",
-    },
-    "embedding": {
-        "label": "向量嵌入模型",
-        "description": "为长期记忆生成向量用于语义检索",
-    },
-    "rerank": {
-        "label": "记忆重排模型",
-        "description": "对召回候选记忆做相关性精排",
-    },
-    "persona_judge": {
-        "label": "主动消息人设质检",
-        "description": "审核主动消息草稿是否自然贴合角色口吻",
-    },
-    "backstage": {
-        "label": "幕后小剧场",
-        "description": "生成角色离线共处时的轻量幕后互动片段",
-    },
-    "chat_image_prompt": {
-        "label": "生图提示词编写",
-        "description": "未单独配置时自动回落 utility_default 或 chat_main",
-    },
-}
 
 router = APIRouter(
     prefix="/api",
@@ -249,10 +180,22 @@ def _serialize_provider(
         )
         aggregated_models = _parse_models_list(row["models_json"])
 
+    raw_protocol = str(row["protocol"] or "").strip()
+    effective_decision_protocol: str | None = None
+    if raw_protocol in DECISION_PROTOCOLS:
+        effective_decision_protocol = raw_protocol
+    elif raw_protocol in CHAT_PROTOCOLS:
+        for model_name in aggregated_models:
+            inferred = infer_decision_protocol_for_model(raw_protocol, model_name)
+            if inferred is not None:
+                effective_decision_protocol = inferred
+                break
+
     return {
         "id": row["id"],
         "name": row["name"],
         "protocol": row["protocol"],
+        "effective_decision_protocol": effective_decision_protocol,
         "base_url": row["base_url"],
         "has_key": has_key,
         "key_hint": key_hint,
@@ -266,6 +209,17 @@ def _serialize_provider(
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def _reset_decision_circuit_safe(
+    container: AppContainer,
+    *,
+    provider_id: str | None = None,
+) -> None:
+    dc = getattr(container, "decision_client", None)
+    reset_fn = getattr(dc, "reset_circuit", None) if dc is not None else None
+    if callable(reset_fn):
+        reset_fn(provider_id=provider_id)
 
 
 async def _fetch_provider_key_rows_conn(conn: Any, provider_id: str) -> list[Any]:
@@ -628,6 +582,38 @@ def _validate_and_normalize_route_params(
             params["first_token_timeout_s"] = int(parsed_ft)
         else:
             params["first_token_timeout_s"] = parsed_ft
+
+    if purpose in DECISION_PURPOSES and "timeout_s" in params and params["timeout_s"] is not None:
+        raw_ts = params["timeout_s"]
+        invalid_ts = False
+        parsed_ts = 0.0
+        if isinstance(raw_ts, bool):
+            invalid_ts = True
+        else:
+            try:
+                parsed_ts = float(raw_ts)
+            except (TypeError, ValueError):
+                invalid_ts = True
+            else:
+                if (
+                    not math.isfinite(parsed_ts)
+                    or parsed_ts < DECISION_ROUTE_MIN_TIMEOUT_S
+                    or parsed_ts > DECISION_ROUTE_MAX_TIMEOUT_S
+                ):
+                    invalid_ts = True
+        if invalid_ts:
+            safe_val = str(raw_ts) if (isinstance(raw_ts, float) and not math.isfinite(raw_ts)) else raw_ts
+            raise AppError(
+                "ERR_VALIDATION",
+                "决策模型超时需为 1~30 秒之间的数字",
+                status_code=400,
+                detail={"purpose": purpose, "field": "timeout_s", "value": safe_val},
+            )
+        if parsed_ts.is_integer():
+            params["timeout_s"] = int(parsed_ts)
+        else:
+            params["timeout_s"] = parsed_ts
+
     return params
 
 
@@ -710,6 +696,8 @@ def _validate_and_normalize_route_items(
 
 _ORDERED_ROUTES_SQL = """
         SELECT mr.purpose, mr.provider_id, mr.provider_key_id,
+               p.protocol AS provider_protocol,
+               p.enabled AS provider_enabled,
                pk.name AS provider_key_name,
                mr.model_id,
                mr.fallback_provider_id, mr.fallback_provider_key_id,
@@ -718,6 +706,8 @@ _ORDERED_ROUTES_SQL = """
                mr.fallback_model_id,
                mr.params_json, mr.updated_at
         FROM model_routes mr
+        LEFT JOIN providers p
+          ON p.id = mr.provider_id
         LEFT JOIN provider_keys pk
           ON pk.id = mr.provider_key_id AND pk.provider_id = mr.provider_id
         LEFT JOIN providers fp
@@ -729,10 +719,51 @@ _ORDERED_ROUTES_SQL = """
 
 def _format_ordered_routes(rows: list[Any]) -> list[dict[str, Any]]:
     by_purpose = {r["purpose"]: r for r in rows}
+
+    # Pre-compute directly active decision protocol per decision purpose so inheritance metadata matches runtime.
+    active_decision_proto: dict[str, str] = {}
+    direct_decision_proto: dict[str, str | None] = {}
+    for dec_purpose in DECISION_PURPOSES:
+        drow = by_purpose.get(dec_purpose)
+        if drow is None or not drow["provider_id"] or not drow["model_id"]:
+            direct_decision_proto[dec_purpose] = None
+            continue
+        inferred = infer_decision_protocol_for_model(
+            str(drow["provider_protocol"] or ""),
+            str(drow["model_id"] or ""),
+        )
+        direct_decision_proto[dec_purpose] = inferred
+        if inferred is not None and bool(drow["provider_enabled"]):
+            active_decision_proto[dec_purpose] = inferred
+
     ordered: list[dict[str, Any]] = []
     for purpose in MODEL_ROUTE_PURPOSES:
         meta = MODEL_ROUTE_PURPOSE_META.get(purpose, {})
         row = by_purpose.get(purpose)
+
+        effective_decision_protocol: str | None = None
+        inherited = False
+        resolved_from_purpose: str | None = None
+        if purpose in DECISION_PURPOSES:
+            if purpose in active_decision_proto:
+                effective_decision_protocol = active_decision_proto[purpose]
+                resolved_from_purpose = purpose
+            elif purpose != "decision_default" and "decision_default" in active_decision_proto:
+                effective_decision_protocol = active_decision_proto["decision_default"]
+                inherited = True
+                resolved_from_purpose = "decision_default"
+            elif purpose == "decision_default":
+                for legacy_purpose in ("air_judge_a", "air_judge_b"):
+                    if legacy_purpose in active_decision_proto:
+                        effective_decision_protocol = active_decision_proto[legacy_purpose]
+                        inherited = True
+                        resolved_from_purpose = legacy_purpose
+                        break
+                else:
+                    effective_decision_protocol = direct_decision_proto.get(purpose)
+            else:
+                effective_decision_protocol = direct_decision_proto.get(purpose)
+
         if row is not None:
             ordered.append(
                 {
@@ -749,6 +780,9 @@ def _format_ordered_routes(rows: list[Any]) -> list[dict[str, Any]]:
                     "fallback_provider_name": row["fallback_provider_name"],
                     "fallback_provider_key_label": row["fallback_provider_key_label"],
                     "fallback_provider_key_name": row["fallback_provider_key_label"],
+                    "effective_decision_protocol": effective_decision_protocol,
+                    "inherited": inherited,
+                    "resolved_from_purpose": resolved_from_purpose,
                     "params": _parse_json_or(row["params_json"], {}),
                     "updated_at": row["updated_at"],
                 }
@@ -769,6 +803,9 @@ def _format_ordered_routes(rows: list[Any]) -> list[dict[str, Any]]:
                     "fallback_provider_name": None,
                     "fallback_provider_key_label": None,
                     "fallback_provider_key_name": None,
+                    "effective_decision_protocol": effective_decision_protocol,
+                    "inherited": inherited,
+                    "resolved_from_purpose": resolved_from_purpose,
                     "params": {},
                     "updated_at": None,
                 }
@@ -937,6 +974,7 @@ async def create_provider(
 
         await _sync_provider_summary_conn(conn, provider_id, now)
 
+    _reset_decision_circuit_safe(container, provider_id=provider_id)
     return await _fetch_serialized_provider(container, provider_id)
 
 
@@ -1107,6 +1145,7 @@ async def update_provider(
 
         serialized = await _fetch_serialized_provider_conn(conn, container.secrets, provider_id)
 
+    _reset_decision_circuit_safe(container, provider_id=provider_id)
     return serialized
 
 
@@ -1133,6 +1172,7 @@ async def delete_provider(
             (now, provider_id),
         )
         await conn.execute("DELETE FROM providers WHERE id = ?", (provider_id,))
+    _reset_decision_circuit_safe(container, provider_id=provider_id)
     return {"ok": True, "deleted_id": provider_id}
 
 
@@ -1368,6 +1408,7 @@ async def create_provider_key(
         )
         await _sync_provider_summary_conn(conn, provider_id, now)
 
+    _reset_decision_circuit_safe(container, provider_id=provider_id)
     krow = await container.db.fetchone("SELECT * FROM provider_keys WHERE id = ?", (key_id,))
     provider_data = await _fetch_serialized_provider(container, provider_id)
     return {
@@ -1448,6 +1489,7 @@ async def update_provider_key(
         )
         await _sync_provider_summary_conn(conn, provider_id, now)
 
+    _reset_decision_circuit_safe(container, provider_id=provider_id)
     krow = await container.db.fetchone("SELECT * FROM provider_keys WHERE id = ?", (key_id,))
     provider_data = await _fetch_serialized_provider(container, provider_id)
     return {
@@ -1493,6 +1535,7 @@ async def delete_provider_key(
         )
         await _sync_provider_summary_conn(conn, provider_id, now)
 
+    _reset_decision_circuit_safe(container, provider_id=provider_id)
     provider_data = await _fetch_serialized_provider(container, provider_id)
     return {
         "ok": True,
@@ -1665,6 +1708,7 @@ async def update_model_routes(
 
         ordered_routes = await _fetch_ordered_routes_conn(conn)
 
+    _reset_decision_circuit_safe(container)
     return {"routes": ordered_routes}
 
 
@@ -1716,7 +1760,7 @@ async def apply_utility_default(
             )
 
         now = utc_now_iso()
-        for target_purpose in UTILITY_TEXT_PURPOSES:
+        for target_purpose in UTILITY_APPLY_TARGET_PURPOSES:
             await conn.execute(
                 """
                 INSERT INTO model_routes (purpose, provider_id, provider_key_id, model_id, params_json, updated_at)
@@ -1742,18 +1786,18 @@ async def apply_utility_default(
         applied_model_id = default_row["model_id"]
         ordered_routes = await _fetch_ordered_routes_conn(conn)
 
-    skipped_purposes = ["air_judge_a", "air_judge_b", "embedding", "rerank"]
+    skipped_purposes = ["decision_default", "air_judge_a", "air_judge_b", "embedding", "rerank"]
     logger.info(
         "Applied utility_default (provider=%s, model=%s) to %d text utility routes (%s); skipped=%s",
         applied_provider_id,
         applied_model_id,
-        len(UTILITY_TEXT_PURPOSES),
-        ", ".join(UTILITY_TEXT_PURPOSES),
+        len(UTILITY_APPLY_TARGET_PURPOSES),
+        ", ".join(UTILITY_APPLY_TARGET_PURPOSES),
         ", ".join(skipped_purposes),
     )
     return {
-        "applied_purposes": list(UTILITY_TEXT_PURPOSES),
-        "applied_count": len(UTILITY_TEXT_PURPOSES),
+        "applied_purposes": list(UTILITY_APPLY_TARGET_PURPOSES),
+        "applied_count": len(UTILITY_APPLY_TARGET_PURPOSES),
         "skipped_purposes": skipped_purposes,
         "routes": ordered_routes,
     }
@@ -1769,7 +1813,7 @@ async def test_model_route(
         logger.info("Rejected model-route connectivity test for unsupported purpose=%s", purpose)
         raise AppError(
             "ERR_INVALID_PAYLOAD",
-            f"模型路由连通测试仅支持 embedding、rerank、air_judge_a 与 air_judge_b，不支持 '{purpose}'",
+            f"模型路由连通测试仅支持 decision_default、air_judge_a、air_judge_b、embedding 与 rerank，不支持 '{purpose}'",
             status_code=400,
             detail={"purpose": purpose, "allowed": list(TESTABLE_ROUTE_PURPOSES)},
         )

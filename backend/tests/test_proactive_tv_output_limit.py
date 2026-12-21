@@ -220,17 +220,17 @@ async def _set_route(
 
 @pytest.mark.asyncio
 async def test_persona_judge_default_omits_max_tokens_and_respects_explicit_override(tmp_path: Path) -> None:
-    assert DEFAULT_PERSONA_JUDGE_MAX_TOKENS is None
+    assert DEFAULT_PERSONA_JUDGE_MAX_TOKENS == 256
 
     settings = Settings(data_dir=tmp_path / "data", admin_password=TEST_PASSWORD)
     settings.ensure_data_dirs()
 
     ok_verdict = {"decision": "send", "score": 88, "reason": "语气自然且契合当前情境"}
-    stub_llm = _RecordingLLMClient([ok_verdict, ok_verdict, ok_verdict, ok_verdict])
+    stub_llm = _RecordingLLMClient([ok_verdict, ok_verdict, ok_verdict, ok_verdict, ok_verdict])
 
-    # 1a) Default PersonaJudge omits max_tokens / max_output_tokens and enables disable_thinking
+    # 1a) Default PersonaJudge sets safe max_tokens=256 (preventing thinking-model stalls) and disable_thinking=True
     default_judge = PersonaJudge(llm_client=stub_llm, settings=settings, timeout_seconds=5.0)
-    assert default_judge.max_tokens is None
+    assert default_judge.max_tokens == 256
     verdict_default = await default_judge.evaluate(
         character_id="char_alpha",
         character_name="测试居民甲",
@@ -240,7 +240,8 @@ async def test_persona_judge_default_omits_max_tokens_and_respects_explicit_over
     assert verdict_default.allow is True
     default_params = stub_llm.calls[0]["params"]
     assert isinstance(default_params, dict)
-    _assert_no_output_limit_keys(default_params, context="PersonaJudge default")
+    assert default_params["max_tokens"] == 256
+    assert "max_output_tokens" not in default_params
     assert default_params["temperature"] == 0.0
     assert default_params["timeout_s"] == 5.0
     assert default_params["disable_thinking"] is True
@@ -272,7 +273,9 @@ async def test_persona_judge_default_omits_max_tokens_and_respects_explicit_over
     )
     assert stub_llm.calls[2]["params"]["max_tokens"] == 32
 
-    # 1d) Non-positive or bool values normalize to None (no output cap forwarded)
+    # 1d) Explicit None / non-positive / bool values normalize to None (no output cap forwarded)
+    none_judge = PersonaJudge(llm_client=stub_llm, settings=settings, max_tokens=None, timeout_seconds=5.0)
+    assert none_judge.max_tokens is None
     zero_judge = PersonaJudge(llm_client=stub_llm, settings=settings, max_tokens=0, timeout_seconds=5.0)
     assert zero_judge.max_tokens is None
     bool_judge = PersonaJudge(llm_client=stub_llm, settings=settings, max_tokens=True, timeout_seconds=5.0)
@@ -284,6 +287,13 @@ async def test_persona_judge_default_omits_max_tokens_and_respects_explicit_over
         intent="life",
     )
     _assert_no_output_limit_keys(stub_llm.calls[3]["params"], context="PersonaJudge max_tokens=0")
+    await none_judge.evaluate(
+        character_id="char_alpha",
+        character_name="测试居民甲",
+        draft="晚风刚好。",
+        intent="life",
+    )
+    _assert_no_output_limit_keys(stub_llm.calls[4]["params"], context="PersonaJudge max_tokens=None")
 
 
 @pytest.mark.asyncio
@@ -358,7 +368,7 @@ async def test_persona_judge_wire_request_uses_native_limit_and_respects_route_p
         )
         judge = PersonaJudge(llm_client=llm_client, settings=settings, timeout_seconds=5.0)
 
-        # Case 1: Gemini route with empty params_json -> no maxOutputTokens, thinkingBudget=0 applied
+        # Case 1: Gemini route with empty params_json -> applies safe default maxOutputTokens=256 and thinkingBudget=0
         await _set_route(
             db,
             purpose="persona_judge",
@@ -376,10 +386,10 @@ async def test_persona_judge_wire_request_uses_native_limit_and_respects_route_p
         gem_body = captured_bodies[0]
         _assert_no_output_limit_keys(gem_body, context="Gemini wire root")
         gem_gen_cfg = gem_body.get("generationConfig", {})
-        _assert_no_output_limit_keys(gem_gen_cfg, context="Gemini wire generationConfig")
+        assert gem_gen_cfg.get("maxOutputTokens") == 256
         assert gem_gen_cfg.get("thinkingConfig") == {"thinkingBudget": 0}
 
-        # Case 2: OpenAI route with explicit route params_json {"max_tokens": 4096} -> preserved (not clobbered)
+        # Case 2: OpenAI route with explicit route params_json {"max_tokens": 4096} -> preserved (not clobbered by default 256)
         await _set_route(
             db,
             purpose="persona_judge",
@@ -396,6 +406,32 @@ async def test_persona_judge_wire_request_uses_native_limit_and_respects_route_p
         assert verdict_oai.allow is True
         oai_body = captured_bodies[1]
         assert oai_body.get("max_tokens") == 4096
+
+        # Case 3: Explicit max_tokens=None opt-out omits output cap on Gemini wire generationConfig
+        uncapped_judge = PersonaJudge(
+            llm_client=llm_client,
+            settings=settings,
+            max_tokens=None,
+            timeout_seconds=5.0,
+        )
+        await _set_route(
+            db,
+            purpose="persona_judge",
+            provider_id="p_gem",
+            model_id="gemini-2.5-flash",
+            params={"stream": False},
+        )
+        verdict_uncapped = await uncapped_judge.evaluate(
+            character_id="char_alpha",
+            character_name="测试居民甲",
+            draft="风里带着点青草味。",
+            intent="life",
+        )
+        assert verdict_uncapped.allow is True
+        _assert_no_output_limit_keys(
+            captured_bodies[2].get("generationConfig", {}),
+            context="Gemini wire generationConfig (explicit max_tokens=None)",
+        )
     finally:
         await http_client.aclose()
         await db.close()

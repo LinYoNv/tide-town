@@ -1532,6 +1532,7 @@ function normalizeProvider(raw: Record<string, unknown>): Provider {
       : typeof raw.api_key_masked === 'string'
         ? raw.api_key_masked
         : null;
+  const effectiveDecisionProtocol = asOptionalNullableString(raw.effective_decision_protocol);
   return {
     id,
     name: String(raw.name ?? ''),
@@ -1544,6 +1545,9 @@ function normalizeProvider(raw: Record<string, unknown>): Provider {
     enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
     has_key: hasKey,
     key_hint: keyHint,
+    ...(effectiveDecisionProtocol !== undefined
+      ? { effective_decision_protocol: effectiveDecisionProtocol }
+      : {}),
     created_at: typeof raw.created_at === 'string' ? raw.created_at : undefined,
     updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
   };
@@ -1560,6 +1564,9 @@ function normalizeModelRoute(raw: Record<string, unknown>): ModelRoute {
       : typeof raw.fallback_provider_key_name === 'string' && raw.fallback_provider_key_name.trim()
         ? raw.fallback_provider_key_name.trim()
         : null;
+  const effectiveDecisionProtocol = asOptionalNullableString(raw.effective_decision_protocol);
+  const resolvedFromPurpose = asOptionalNullableString(raw.resolved_from_purpose);
+  const inherited = asOptionalNullableBoolean(raw.inherited);
   return {
     purpose: String(raw.purpose ?? 'chat_main') as ModelRoute['purpose'],
     provider_id:
@@ -1590,6 +1597,11 @@ function normalizeModelRoute(raw: Record<string, unknown>): ModelRoute {
         ? raw.fallback_provider_name.trim()
         : null,
     fallback_provider_key_label: fallbackKeyLabel,
+    ...(effectiveDecisionProtocol !== undefined
+      ? { effective_decision_protocol: effectiveDecisionProtocol }
+      : {}),
+    ...(resolvedFromPurpose !== undefined ? { resolved_from_purpose: resolvedFromPurpose } : {}),
+    ...(typeof inherited === 'boolean' ? { inherited } : {}),
     params: params && typeof params === 'object' && !Array.isArray(params) ? params : {},
     updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
   };
@@ -3957,17 +3969,23 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify(body),
+        timeoutMs: 45_000,
       },
     );
     const obj = raw && typeof raw === 'object' ? raw : {};
     const resolvedPurpose: ModelRouteTestPurpose =
       obj.purpose === 'embedding' ||
       obj.purpose === 'rerank' ||
+      obj.purpose === 'decision_default' ||
       obj.purpose === 'air_judge_a' ||
       obj.purpose === 'air_judge_b'
         ? obj.purpose
         : purpose;
     const errorText = readErrorText(obj.error);
+    const providerEnabled = asOptionalNullableBoolean(obj.provider_enabled);
+    const warning = asOptionalNullableString(obj.warning);
+    const resolvedFromPurpose = asOptionalNullableString(obj.resolved_from_purpose);
+    const inherited = asOptionalNullableBoolean(obj.inherited);
     return {
       ok: Boolean(obj.ok),
       purpose: resolvedPurpose,
@@ -3983,6 +4001,10 @@ export const api = {
       status_code: asOptionalNumber(obj.status_code) ?? null,
       message: asOptionalNullableString(obj.message) ?? null,
       error: errorText,
+      ...(providerEnabled !== undefined ? { provider_enabled: providerEnabled } : {}),
+      ...(warning !== undefined ? { warning } : {}),
+      ...(resolvedFromPurpose !== undefined ? { resolved_from_purpose: resolvedFromPurpose } : {}),
+      ...(typeof inherited === 'boolean' ? { inherited } : {}),
     };
   },
 
@@ -4016,6 +4038,8 @@ export const api = {
             body.test_mode === 'decision'
           ? body.test_mode
           : 'chat';
+    const providerEnabled = asOptionalNullableBoolean(obj.provider_enabled);
+    const warning = asOptionalNullableString(obj.warning);
     return {
       ok: Boolean(obj.ok),
       mode,
@@ -4032,6 +4056,8 @@ export const api = {
       reply_preview: asOptionalNullableString(obj.reply_preview) ?? null,
       message: asOptionalNullableString(obj.message) ?? null,
       error: readErrorText(obj.error),
+      ...(providerEnabled !== undefined ? { provider_enabled: providerEnabled } : {}),
+      ...(warning !== undefined ? { warning } : {}),
     };
   },
 
@@ -4081,13 +4107,25 @@ export const api = {
 
   getTraces: async (params?: {
     purpose?: string;
+    purpose_group?: string;
+    mode?: string;
     character_id?: string;
     limit?: number;
+    offset?: number;
   }): Promise<LlmCallTrace[]> => {
     const qs = new URLSearchParams();
     if (params?.purpose) qs.set('purpose', params.purpose);
+    if (params?.purpose_group) qs.set('purpose_group', params.purpose_group);
+    if (params?.mode) qs.set('mode', params.mode);
     if (params?.character_id) qs.set('character_id', params.character_id);
     if (params?.limit) qs.set('limit', String(params.limit));
+    if (
+      typeof params?.offset === 'number' &&
+      Number.isFinite(params.offset) &&
+      params.offset >= 0
+    ) {
+      qs.set('offset', String(Math.floor(params.offset)));
+    }
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     const raw = await apiRequest<unknown>(`/api/traces${suffix}`);
     const list = Array.isArray(raw)
