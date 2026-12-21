@@ -1655,3 +1655,223 @@ async def test_p1_01_air_coordinator_reason_and_logs_never_leak_upstream_errors_
         if http_client is not None:
             await http_client.aclose()
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_2b_air_coordinator_generic_provider_auto_routing_and_ordinary_chat_guardrail(
+    tmp_path: Path,
+) -> None:
+    """Verify AirCoordinator + real DecisionClient seamlessly auto-route recognized decision models
+    configured on generic chat providers (`openai_responses` / `openai_chat`) while strictly
+    blocking ordinary chat models (`deepseek-v4.1-flash` / `gemini-4-hydrogen`) into 0ms fallback.
+    """
+    from app.llm.decision_client import DecisionClient
+
+    settings, db, timeline, secrets = await _create_sqlite_env(tmp_path)
+    http_client: httpx.AsyncClient | None = None
+    try:
+        now_iso = utc_now_iso()
+        async with db.write_transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO providers
+                  (id, name, protocol, base_url, api_key_enc, is_aether_tunnel, models_json, enabled, created_at, updated_at)
+                VALUES (?, ?, 'openai_responses', ?, ?, 0, '["gemini-decision-2","deepseek-v4.1-flash"]', 1, ?, ?)
+                """,
+                (
+                    "prov_generic_resp",
+                    "Generic Responses Relay",
+                    "https://generic-relay.example.test/v1",
+                    secrets.encrypt("sk-generic-resp-test"),
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            await conn.execute(
+                """
+                INSERT INTO providers
+                  (id, name, protocol, base_url, api_key_enc, is_aether_tunnel, models_json, enabled, created_at, updated_at)
+                VALUES (?, ?, 'openai_chat', ?, ?, 0, '["Decider-Flash -v1.3","gpt-4o"]', 1, ?, ?)
+                """,
+                (
+                    "prov_generic_chat",
+                    "Generic Chat Relay",
+                    "https://generic-chat.example.test/v1",
+                    secrets.encrypt("sk-generic-chat-test"),
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO model_routes
+                  (purpose, provider_id, model_id, params_json, updated_at)
+                VALUES ('air_judge_a', 'prov_generic_resp', 'gemini-decision-2', '{}', ?)
+                """,
+                (now_iso,),
+            )
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO model_routes
+                  (purpose, provider_id, model_id, params_json, updated_at)
+                VALUES ('air_judge_b', 'prov_generic_chat', 'Decider-Flash -v1.3', '{}', ?)
+                """,
+                (now_iso,),
+            )
+
+        seen_requests: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+        async def _mock_handler(request: httpx.Request) -> httpx.Response:
+            url_str = str(request.url)
+            headers = dict(request.headers)
+            payload = json.loads(request.content.decode("utf-8"))
+            seen_requests.append((url_str, headers, payload))
+            if url_str == "https://generic-relay.example.test/v1beta/decisions":
+                assert headers.get("x-goog-api-key") == "sk-generic-resp-test"
+                assert "authorization" not in headers
+                assert payload["model"] == "gemini-decision-2"
+                assert "input" in payload and "state" not in payload
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "primary_speaker": {
+                                "choice": "c1",
+                                "probabilities": {"c0": 0.12, "c1": 0.81, "c2": 0.07},
+                            },
+                            "speak_0": {"noul": 0.25},
+                            "speak_1": {"noul": 0.88},
+                            "speak_2": {"noul": 0.19},
+                            "allow_followup": {"noul": 0.72},
+                        },
+                        "usage": {
+                            "total_input_tokens": 146,
+                            "input_tokens_by_modality": [{"modality": "TEXT", "token_count": 146}],
+                            "total_output_tokens": 0,
+                            "total_tokens": 146,
+                        },
+                    },
+                )
+            if url_str == "https://generic-chat.example.test/v1/systemone":
+                assert headers.get("authorization") == "Bearer sk-generic-chat-test"
+                assert "x-goog-api-key" not in headers
+                assert payload["model"] == "Decider-Flash -v1.3"
+                assert "state" in payload and "input" not in payload
+                if "should_followup" in payload["questions"]:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "answers": {
+                                "should_followup": {"type": "noul", "noul": 0.80},
+                                "next_speaker": {
+                                    "type": "choice",
+                                    "choice": "c0",
+                                    "probabilities": {"c0": 0.79, "c1": 0.11, "STOP": 0.10},
+                                },
+                                "followup_style": {"type": "choice", "choice": "banter"},
+                            },
+                            "usage": {"input_tokens": 75, "output_tokens": 0},
+                        },
+                    )
+                await asyncio.sleep(0.15)
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "primary_speaker": {"type": "choice", "choice": "c0"},
+                            "speak_0": {"type": "noul", "noul": 0.80},
+                            "speak_1": {"type": "noul", "noul": 0.20},
+                            "speak_2": {"type": "noul", "noul": 0.15},
+                            "allow_followup": {"type": "noul", "noul": 0.30},
+                        },
+                        "usage": {"input_tokens": 80, "output_tokens": 0},
+                    },
+                )
+            raise AssertionError(f"Unexpected ordinary chat or unknown endpoint called: {url_str}")
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(_mock_handler))
+        decision_client = DecisionClient(
+            db=db,
+            settings=settings,
+            secrets=secrets,
+            http_client=http_client,
+        )
+        canary_llm = _ForbidChatLLMStub()
+        coord = AirCoordinator(
+            db=db,
+            settings=settings,
+            llm_client=canary_llm,
+            timeline_service=timeline,
+            decision_client=decision_client,
+        )
+
+        # 1) Initial judge uses auto-routed openai_responses -> /v1beta/decisions
+        dec = await coord.decide_speakers("in_person:home_living", "今晚吃火锅怎么样？", THREE_CHARS)
+        assert dec.level == "level4_judge"
+        assert dec.targets == [CHAR_B]
+        assert dec.followup is True
+        assert any(u == "https://generic-relay.example.test/v1beta/decisions" for u, _, _ in seen_requests)
+
+        # 2) Followup judge uses auto-routed openai_chat + Decider-Flash -v1.3 -> /v1/systemone
+        prof_a = CharacterProfile(id=CHAR_A, name="阿青", short_bio="沉稳")
+        prof_b = CharacterProfile(id=CHAR_B, name="阿白", short_bio="活泼")
+        prof_c = CharacterProfile(id=CHAR_C, name="阿橙", short_bio="理性")
+        fu = await coord.decide_followup_speaker(
+            room_key="in_person:home_living",
+            speak_counts={CHAR_B: 1},
+            last_speaker_id=CHAR_B,
+            eligible_profiles=[prof_a, prof_c],
+            bot_chain_count=0,
+            max_bot_chain=2,
+            latest_reply_text="火锅必须配麻酱！",
+            all_profiles=[prof_a, prof_b, prof_c],
+            followup_mode="judge",
+        )
+        assert fu.purpose == "air_judge_b"
+        assert fu.path == "judge"
+        assert fu.next_char_id == CHAR_A
+        assert fu.style == "banter"
+        assert any(u == "https://generic-chat.example.test/v1/systemone" for u, _, _ in seen_requests)
+        assert len(canary_llm.complete_calls) == 0
+
+        # 3) Reverse guardrail: ordinary chat models on generic providers NEVER fire HTTP or chat LLM
+        seen_requests.clear()
+        async with db.write_transaction() as conn:
+            await conn.execute(
+                """
+                UPDATE model_routes
+                SET provider_id = 'prov_generic_resp', model_id = 'deepseek-v4.1-flash'
+                WHERE purpose = 'air_judge_a'
+                """
+            )
+            await conn.execute(
+                """
+                UPDATE model_routes
+                SET provider_id = 'prov_generic_chat', model_id = 'gpt-4o'
+                WHERE purpose = 'air_judge_b'
+                """
+            )
+
+        dec_fallback = await coord.decide_speakers("in_person:home_living", "外面好像降温了", THREE_CHARS)
+        assert dec_fallback.level == "fallback_recent"
+        assert dec_fallback.reason == "no_decision_routes_configured"
+        assert dec_fallback.fallback_used is True
+
+        fu_fallback = await coord.decide_followup_speaker(
+            room_key="in_person:home_living",
+            speak_counts={CHAR_B: 1},
+            last_speaker_id=CHAR_B,
+            eligible_profiles=[prof_a, prof_c],
+            bot_chain_count=0,
+            max_bot_chain=2,
+            latest_reply_text="记得多穿点外套。",
+            all_profiles=[prof_a, prof_b, prof_c],
+            followup_mode="judge",
+        )
+        assert fu_fallback.path == "rule_fallback"
+        assert seen_requests == []
+        assert len(canary_llm.complete_calls) == 0
+    finally:
+        if http_client is not None:
+            await http_client.aclose()
+        await db.close()

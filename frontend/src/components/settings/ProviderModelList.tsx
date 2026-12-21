@@ -3,8 +3,10 @@ import { AlertCircle, Check, Loader2, PlugZap, Plus, Radar, Search, Trash2, X } 
 import {
   CAPABILITY_LABELS,
   formatModelTestBadge,
+  getDecisionProtocolEndpointHint,
   getProtocolCapabilities,
   getProtocolOption,
+  inferDecisionProtocolForModel,
   mergeModelIds,
   parseModelIds,
   resolveModelCapability,
@@ -611,6 +613,12 @@ export function ProviderModelList({
         >
           {visibleModels.map((modelId) => {
             const capability = resolveModelCapability(protocol, modelId);
+            const decisionProtocol =
+              capability === 'decision' ? inferDecisionProtocolForModel(protocol, modelId) : null;
+            const decisionEndpointHint = decisionProtocol
+              ? getDecisionProtocolEndpointHint(decisionProtocol)
+              : null;
+            const isCrossProtocolDecision = !isDedicated && decisionEndpointHint !== null;
             const testState = tests[modelId];
             const isTesting = testState?.status === 'testing';
             const result = testState?.status === 'done' ? testState.result : null;
@@ -623,10 +631,23 @@ export function ProviderModelList({
                       {modelId}
                     </span>
                     <span
+                      title={
+                        decisionEndpointHint
+                          ? `读空气决策模型 · 将自动走 ${decisionEndpointHint}`
+                          : undefined
+                      }
                       className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${CAPABILITY_TAG_CLASS[capability]}`}
                     >
                       {CAPABILITY_LABELS[capability]}
                     </span>
+                    {isCrossProtocolDecision && (
+                      <span
+                        title={`通用协议下自动识别为决策模型，测试与读空气将自动走 ${decisionEndpointHint}`}
+                        className="px-1.5 py-0.5 rounded bg-[#F5F9F8] border border-[#CBE5DE] text-[#1E5A50] text-[10px] font-mono shrink-0"
+                      >
+                        将自动走 {decisionEndpointHint}
+                      </span>
+                    )}
                   </div>
                   <div role="status" aria-live="polite" className="empty:sr-only">
                     {isTesting ? (
@@ -664,7 +685,11 @@ export function ProviderModelList({
                         : `测试模型连通性：${modelId}`
                     }
                     title={
-                      capability === 'decision' ? '测试决策模型连通性（决策探针）' : '测试模型连通性'
+                      capability === 'decision'
+                        ? decisionEndpointHint
+                          ? `测试决策模型连通性（将自动走 ${decisionEndpointHint}）`
+                          : '测试决策模型连通性（决策探针）'
+                        : '测试模型连通性'
                     }
                     onClick={() => void handleTest(modelId)}
                     className={`${ICON_BUTTON} text-[#2F543E] hover:bg-[#ECF4EE] hover:border-[#C9E0CF]`}

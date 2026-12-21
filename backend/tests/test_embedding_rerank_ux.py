@@ -1167,15 +1167,17 @@ async def test_five_protocol_provider_crud_and_route_protocol_validation(tmp_pat
                 assert await _route_row(db, "chat_main") == saved_main
 
             r_air_fb = await put_route(
-                "air_judge_a", "p_sys1", fallback_provider_id="p_dgem", fallback_model_id="gemini-decision-2"
+                "air_judge_a", "p_sys1", fallback_provider_id="p_dgem", fallback_model_id="my-custom-judge"
             )
             assert r_air_fb.status_code == 200, r_air_fb.text
             saved_air_a = await _route_row(db, "air_judge_a")
-            assert saved_air_a == ("p_sys1", "m-1", "p_dgem", "gemini-decision-2")
+            assert saved_air_a == ("p_sys1", "m-1", "p_dgem", "my-custom-judge")
             for pid in ("p_chat", "p_resp", "p_gem", "p_emb", "p_rr"):
                 resp = await put_route("air_judge_a", "p_sys1", fallback_provider_id=pid, fallback_model_id="fb-x")
                 assert_mismatch(resp, "air_judge_a", "fallback_provider_id", pid)
                 assert await _route_row(db, "air_judge_a") == saved_air_a
+            # Keep air_judge_b on p_sys1 so switching p_dgem unambiguously exercises air_judge_a's fallback guard.
+            assert (await put_route("air_judge_b", "p_sys1")).status_code == 200
 
             # A batch with one mismatched item is rejected atomically.
             saved_emb = await _route_row(db, "embedding")
@@ -1734,24 +1736,25 @@ async def test_p2_04_provider_protocol_switch_and_route_save_are_atomic_under_co
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
             await _create_all_protocol_providers(api)
 
-            # 1) Direct post-switch rejection: once p_sys1 is switched to openai_chat, binding air_judge_a MUST fail (400).
+            # 1) Direct post-switch rejection: once p_sys1 is switched to openai_chat, binding air_judge_a
+            # with a non-decision custom model ID MUST fail (400).
             r_to_chat = await api.put("/api/providers/p_sys1", json={"protocol": "openai_chat"})
             assert r_to_chat.status_code == 200 and r_to_chat.json()["protocol"] == "openai_chat"
             r_bind_bad = await api.put(
                 "/api/model-routes",
-                json={"purpose": "air_judge_a", "provider_id": "p_sys1", "model_id": "jev-latest"},
+                json={"purpose": "air_judge_a", "provider_id": "p_sys1", "model_id": "custom-judge-1"},
             )
             assert r_bind_bad.status_code == 400
             assert r_bind_bad.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
             assert (await _route_row(db, "air_judge_a"))[0] is None
 
-            # 2) Direct bound-provider guard: once air_judge_a is bound to p_sys1 (decision_systemone),
-            # switching p_sys1 to openai_chat MUST fail (400) and preserve both rows intact.
+            # 2) Direct bound-provider guard: once air_judge_a is bound to p_sys1 (decision_systemone)
+            # with a custom model ID, switching p_sys1 to openai_chat MUST fail (400) and preserve both rows intact.
             r_back_dec = await api.put("/api/providers/p_sys1", json={"protocol": "decision_systemone"})
             assert r_back_dec.status_code == 200
             r_bind_ok = await api.put(
                 "/api/model-routes",
-                json={"purpose": "air_judge_a", "provider_id": "p_sys1", "model_id": "jev-latest"},
+                json={"purpose": "air_judge_a", "provider_id": "p_sys1", "model_id": "custom-judge-1"},
             )
             assert r_bind_ok.status_code == 200
             r_switch_bad = await api.put("/api/providers/p_sys1", json={"protocol": "openai_chat"})
@@ -1759,11 +1762,11 @@ async def test_p2_04_provider_protocol_switch_and_route_save_are_atomic_under_co
             assert r_switch_bad.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
             p_sys1_row = await db.fetchone("SELECT protocol FROM providers WHERE id = 'p_sys1'")
             assert p_sys1_row is not None and p_sys1_row["protocol"] == "decision_systemone"
-            assert (await _route_row(db, "air_judge_a"))[:2] == ("p_sys1", "jev-latest")
+            assert (await _route_row(db, "air_judge_a"))[:2] == ("p_sys1", "custom-judge-1")
 
             # 3) Real concurrency race (Direction A: switch-to-chat vs bind-air_judge_b while _write_lock is contested).
             # Before P2-04, both requests ran SELECT validation outside write_transaction() and BOTH committed (200+200),
-            # stranding an openai_chat provider on air_judge_b.
+            # stranding an openai_chat provider with a non-decision model on air_judge_b.
             r_create_race1 = await api.post(
                 "/api/providers",
                 json={
@@ -1783,7 +1786,7 @@ async def test_p2_04_provider_protocol_switch_and_route_save_are_atomic_under_co
                 bind_task = asyncio.create_task(
                     api.put(
                         "/api/model-routes",
-                        json={"purpose": "air_judge_b", "provider_id": "p_race_1", "model_id": "jev-race-1"},
+                        json={"purpose": "air_judge_b", "provider_id": "p_race_1", "model_id": "custom-judge-race-1"},
                     )
                 )
                 await asyncio.sleep(0.03)
@@ -1805,7 +1808,7 @@ async def test_p2_04_provider_protocol_switch_and_route_save_are_atomic_under_co
                 assert race1_route[0] != "p_race_1", "Stranded openai_chat provider on air_judge_b!"
             else:
                 assert race1_prov["protocol"] == "decision_systemone"
-                assert race1_route[:2] == ("p_race_1", "jev-race-1")
+                assert race1_route[:2] == ("p_race_1", "custom-judge-race-1")
 
             # 4) Real concurrency race (Direction B: bind-air_judge_b first, switch-to-chat second).
             r_clear_b = await api.put(
@@ -1828,7 +1831,7 @@ async def test_p2_04_provider_protocol_switch_and_route_save_are_atomic_under_co
                 bind_task_2 = asyncio.create_task(
                     api.put(
                         "/api/model-routes",
-                        json={"purpose": "air_judge_b", "provider_id": "p_race_2", "model_id": "jev-race-2"},
+                        json={"purpose": "air_judge_b", "provider_id": "p_race_2", "model_id": "custom-judge-race-2"},
                     )
                 )
                 await asyncio.sleep(0.03)
@@ -1854,7 +1857,7 @@ async def test_p2_04_provider_protocol_switch_and_route_save_are_atomic_under_co
                 assert race2_route[0] != "p_race_2", "Stranded openai_chat provider on air_judge_b!"
             else:
                 assert race2_prov["protocol"] == "decision_systemone"
-                assert race2_route[:2] == ("p_race_2", "jev-race-2")
+                assert race2_route[:2] == ("p_race_2", "custom-judge-race-2")
 
             # 5) Concurrent apply_utility_default atomicity:
             # Start POST /api/model-routes/apply-utility-default while _write_lock is held, then commit
@@ -1893,4 +1896,219 @@ async def test_p2_04_provider_protocol_switch_and_route_save_are_atomic_under_co
             ):
                 assert (await _route_row(db, p_name))[0] is None, p_name
     finally:
+        await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. 2B: Generic-Provider Decision Model Routing, Test Dispatch & Protocol Switch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_api_2b_generic_provider_decision_routing_test_model_and_protocol_switch(
+    tmp_path: Path,
+) -> None:
+    """Verify 2B end-to-end API contract:
+    1) Generic providers (`openai_responses`, `openai_chat`, `gemini_native`) accept recognized
+       decision models on `air_judge_a/b` (primary & fallback) and `test-model` (`test_mode="decision"`),
+       dispatching directly to `/v1beta/decisions` (with `x-goog-api-key` + `input`) or
+       `/v1/systemone` (with `Authorization: Bearer` + `state`).
+    2) Ordinary chat models (`deepseek-v4.1-flash`, `gemini-4-hydrogen`, `gpt-4o`) and cross-family
+       mismatches (`gemini_native` + `jev-latest`) are strictly rejected with 400
+       `ERR_PROTOCOL_PURPOSE_MISMATCH` and 0 upstream calls.
+    3) `PUT /api/providers/{id}` switching `decision_gemini` -> `openai_responses` allows
+       `gemini-decision-2` while rejecting custom model IDs like `my-custom-judge`.
+    """
+    api, upstream, db, stub = await _setup_test_model_stack(tmp_path)
+    try:
+        # 1) Positive test-model dispatches on generic providers with test_mode="decision"
+        positive_test_cases: tuple[tuple[str, str, str, str, str], ...] = (
+            ("p_resp", "gemini-decision-2", "/v1beta/decisions", "x-goog-api-key", "input"),
+            ("p_chat", "jev-latest", "/v1/systemone", "authorization", "state"),
+            ("p_resp", "Decider-Flash -v1.3", "/v1/systemone", "authorization", "state"),
+            ("p_gem", "gemini-decision-2", "/v1beta/decisions", "x-goog-api-key", "input"),
+        )
+        for pid, model_id, suffix, auth_header, body_key in positive_test_cases:
+            stub.requests.clear()
+            if suffix == "/v1beta/decisions":
+                stub.queue = [
+                    httpx.Response(
+                        200,
+                        json={
+                            "answers": _DECISION_OK_BODY["answers"],
+                            "usage": {
+                                "total_input_tokens": 146,
+                                "input_tokens_by_modality": [{"modality": "TEXT", "token_count": 146}],
+                                "total_output_tokens": 0,
+                                "total_tokens": 146,
+                            },
+                        },
+                    )
+                ]
+            resp = await api.post(
+                f"/api/providers/{pid}/test-model",
+                json={"model_id": model_id, "key_id": f"{pid}_k_alt", "test_mode": "decision"},
+            )
+            assert resp.status_code == 200, (pid, model_id, resp.text)
+            body = resp.json()
+            assert set(body) == _TEST_MODEL_RESULT_KEYS
+            assert body["ok"] is True
+            assert body["mode"] == "decision"
+            assert body["endpoint_url"].endswith(suffix)
+            assert body["reply_preview"] == "choice=yes (p=0.94), noul=0.88"
+            assert len(stub.requests) == 1
+            sent = stub.requests[0]
+            assert sent.url.path.endswith(suffix)
+            expected_auth = f"sk-{pid}-alt" if auth_header == "x-goog-api-key" else f"Bearer sk-{pid}-alt"
+            assert sent.headers.get(auth_header) == expected_auth
+            sent_json = json.loads(sent.content.decode("utf-8"))
+            assert body_key in sent_json
+            other_key = "state" if body_key == "input" else "input"
+            assert other_key not in sent_json
+
+        # Default test_mode="auto" on generic providers remains chat (zero regression)
+        stub.requests.clear()
+        r_auto = await api.post(
+            "/api/providers/p_resp/test-model",
+            json={"model_id": "gpt-4.1-mini", "test_mode": "auto"},
+        )
+        assert r_auto.status_code == 200 and r_auto.json()["mode"] == "chat"
+        assert stub.requests[0].url.path.endswith("/responses")
+
+        # 2) Reverse guardrails on test-model (test_mode="decision"): 400 before any HTTP call
+        stub.requests.clear()
+        for pid, bad_model in (
+            ("p_resp", "deepseek-v4.1-flash"),
+            ("p_resp", "gemini-4-hydrogen"),
+            ("p_chat", "gpt-4o"),
+            ("p_gem", "jev-latest"),
+            ("p_gem", "gemini-4-hydrogen"),
+            ("p_emb", "gemini-decision-2"),
+            ("p_rr", "jev-latest"),
+        ):
+            r_bad_tm = await api.post(
+                f"/api/providers/{pid}/test-model",
+                json={"model_id": bad_model, "test_mode": "decision"},
+            )
+            assert r_bad_tm.status_code == 400, (pid, bad_model, r_bad_tm.text)
+            assert r_bad_tm.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+        assert stub.requests == []
+
+        # 3) PUT /api/model-routes accepts recognized decision models on generic providers
+        #    (primary + fallback) and rejects ordinary chat / cross-family mismatches.
+        for purpose, pid, model_id, fb_pid, fb_mid in (
+            ("air_judge_a", "p_resp", "gemini-decision-2", "p_chat", "jev-latest"),
+            ("air_judge_b", "p_gem", "models/gemini-decision-2", "p_resp", "Decider-Flash -v1.3"),
+        ):
+            r_ok = await api.put(
+                "/api/model-routes",
+                json={
+                    "purpose": purpose,
+                    "provider_id": pid,
+                    "model_id": model_id,
+                    "fallback_provider_id": fb_pid,
+                    "fallback_model_id": fb_mid,
+                },
+            )
+            assert r_ok.status_code == 200, (purpose, pid, model_id, r_ok.text)
+            assert await _route_row(db, purpose) == (pid, model_id, fb_pid, fb_mid)
+
+        # Saved generic air_judge_a route connectivity test routes to /v1beta/decisions
+        stub.requests.clear()
+        r_rt_ok = await api.post("/api/model-routes/air_judge_a/test")
+        assert r_rt_ok.status_code == 200, r_rt_ok.text
+        rt_body = r_rt_ok.json()
+        assert rt_body["ok"] is True
+        assert rt_body["protocol"] == "decision_gemini"
+        assert rt_body["endpoint_url"].endswith("/v1beta/decisions")
+        assert len(stub.requests) == 1
+
+        # Draft route test with ordinary chat model returns ok=False + ERR_PROTOCOL_PURPOSE_MISMATCH, 0 HTTP calls
+        stub.requests.clear()
+        r_rt_bad = await api.post(
+            "/api/model-routes/air_judge_a/test",
+            json={"provider_id": "p_resp", "model_id": "deepseek-v4.1-flash"},
+        )
+        assert r_rt_bad.status_code == 200
+        rt_bad_body = r_rt_bad.json()
+        assert rt_bad_body["ok"] is False
+        assert rt_bad_body["error_code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+        assert stub.requests == []
+
+        # Reverse guardrail on PUT /api/model-routes (primary & fallback)
+        saved_a_before = await _route_row(db, "air_judge_a")
+        for bad_payload in (
+            {"purpose": "air_judge_a", "provider_id": "p_resp", "model_id": "deepseek-v4.1-flash"},
+            {"purpose": "air_judge_a", "provider_id": "p_resp", "model_id": "gemini-4-hydrogen"},
+            {"purpose": "air_judge_a", "provider_id": "p_chat", "model_id": "gpt-4o"},
+            {"purpose": "air_judge_a", "provider_id": "p_gem", "model_id": "jev-latest"},
+            {"purpose": "air_judge_a", "provider_id": "p_resp", "model_id": None},
+            {"purpose": "air_judge_a", "provider_id": "p_emb", "model_id": "gemini-decision-2"},
+            {"purpose": "air_judge_a", "provider_id": "p_rr", "model_id": "jev-latest"},
+            {
+                "purpose": "air_judge_a",
+                "provider_id": "p_resp",
+                "model_id": "gemini-decision-2",
+                "fallback_provider_id": "p_resp",
+                "fallback_model_id": "deepseek-v4.1-flash",
+            },
+            {
+                "purpose": "air_judge_a",
+                "provider_id": "p_resp",
+                "model_id": "gemini-decision-2",
+                "fallback_provider_id": "p_gem",
+                "fallback_model_id": "jev-latest",
+            },
+        ):
+            r_rej = await api.put("/api/model-routes", json=bad_payload)
+            assert r_rej.status_code == 400, (bad_payload, r_rej.text)
+            assert r_rej.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+        assert await _route_row(db, "air_judge_a") == saved_a_before
+
+        # 4) PUT /api/providers/{id}: switching decision_gemini -> openai_responses depends on bound model ID
+        r_bind_gem2 = await api.put(
+            "/api/model-routes",
+            json={
+                "purpose": "air_judge_a",
+                "provider_id": "p_dgem",
+                "model_id": "gemini-decision-2",
+                "fallback_provider_id": None,
+                "fallback_model_id": None,
+            },
+        )
+        assert r_bind_gem2.status_code == 200
+        r_sw_allow = await api.put("/api/providers/p_dgem", json={"protocol": "openai_responses"})
+        assert r_sw_allow.status_code == 200, r_sw_allow.text
+        assert r_sw_allow.json()["protocol"] == "openai_responses"
+
+        # Switch back to decision_gemini, bind custom name `my-custom-judge` -> switching to openai_responses MUST 400
+        assert (await api.put("/api/providers/p_dgem", json={"protocol": "decision_gemini"})).status_code == 200
+        assert (
+            await api.put(
+                "/api/model-routes",
+                json={"purpose": "air_judge_a", "provider_id": "p_dgem", "model_id": "my-custom-judge"},
+            )
+        ).status_code == 200
+        r_sw_deny = await api.put("/api/providers/p_dgem", json={"protocol": "openai_responses"})
+        assert r_sw_deny.status_code == 400, r_sw_deny.text
+        assert r_sw_deny.json()["error"]["code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+        p_dgem_row = await db.fetchone("SELECT protocol FROM providers WHERE id = 'p_dgem'")
+        assert p_dgem_row is not None and p_dgem_row["protocol"] == "decision_gemini"
+
+        # 5) apply-utility-default still strictly skips air_judge_a/b even when bound to generic-compatible routes
+        assert (
+            await api.put(
+                "/api/model-routes",
+                json={"purpose": "utility_default", "provider_id": "p_chat", "model_id": "gpt-4o-mini"},
+            )
+        ).status_code == 200
+        r_apply = await api.post("/api/model-routes/apply-utility-default")
+        assert r_apply.status_code == 200
+        assert (await _route_row(db, "air_judge_a"))[:2] == ("p_dgem", "my-custom-judge")
+        assert (await _route_row(db, "air_judge_b"))[:2] == ("p_gem", "models/gemini-decision-2")
+
+        assert await _trace_count(db) == 0
+    finally:
+        await api.aclose()
+        await upstream.aclose()
         await db.close()

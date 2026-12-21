@@ -864,7 +864,7 @@ async def test_backstage_theater_daily_diary_and_proactive_context_include_weath
         opp = ProactiveOpportunity(
             character_id="char_a",
             intent="greeting",
-            draft="下午风有点凉，我披了件开衫在客厅翻书，你那边冷不冷呀？",
+            draft="下午风有点凉，我披了件开衫在客厅翻书，屋里记得多穿点呀～",
             dedupe_key="greeting:char_a:2026-12-02:afternoon",
             event_source="schedule",
             greeting_window="afternoon",

@@ -84,9 +84,12 @@ import { ProviderModelList } from '../components/settings/ProviderModelList';
 import {
   PROTOCOL_CATEGORY_GROUPS,
   formatProtocolBadge,
-  getProtocolCapabilities,
+  getDecisionProtocolEndpointHint,
   getProtocolOption,
-  getPurposeCapability,
+  getProviderDecisionModels,
+  inferDecisionProtocolForModel,
+  isDecisionProtocol,
+  isProviderModelCompatibleWithPurpose,
   parseModelIds,
   partitionProvidersForPurpose,
   resolveSingleOwnerWriteTarget,
@@ -282,11 +285,18 @@ function normalizeRouteForDirtyCheck(route: ModelRoute | undefined): string {
   ]);
 }
 
+interface IncompatibleDecisionModelIssue {
+  provider: Provider;
+  modelId: string;
+}
+
 interface RouteBindingIssues {
   primaryMissingProviderId: string | null;
   primaryIncompatibleProvider: Provider | null;
+  primaryIncompatibleDecisionModel: IncompatibleDecisionModelIssue | null;
   fallbackMissingProviderId: string | null;
   fallbackIncompatibleProvider: Provider | null;
+  fallbackIncompatibleDecisionModel: IncompatibleDecisionModelIssue | null;
   fallbackIncomplete: boolean;
   fallbackDisallowedWithData: boolean;
   hasPrimaryIssue: boolean;
@@ -301,11 +311,6 @@ interface RouteSubmissionSnapshot {
   serializedByPurpose: Map<ModelPurpose, string>;
   includesChatMainTimeout: boolean;
   chatMainTimeoutSeq: number;
-}
-
-function isProviderCompatibleWithPurpose(provider: Provider, purpose: ModelPurpose): boolean {
-  const capability = getPurposeCapability(purpose);
-  return getProtocolCapabilities(provider.protocol)[capability];
 }
 
 const MAX_IMPORTANT_DATES = 100;
@@ -530,14 +535,14 @@ const UTILITY_SUBTASKS: Array<{
   {
     purpose: 'air_judge_a',
     label: '读空气裁判 A',
-    desc: '初始发言选人裁判 · 仅支持决策模型协议（如 Jev / Decider Flash / Gemini Decision 2），零思考不消耗输出上限；未配置时自动平滑退回 0ms 本地规则',
+    desc: '初始发言选人裁判 · 支持专用决策协议，也支持在通用协议供应商中直接混挂 gemini-decision-*（自动走 /v1beta/decisions）与 jev-* / Decider-Flash（自动走 /systemone）；普通对话模型不参与读空气，留空时自动退回 0ms 本地规则',
     isTextUtility: false,
     taskKind: 'decision',
   },
   {
     purpose: 'air_judge_b',
     label: '读空气裁判 B',
-    desc: '回复后接力与插话协调裁判 · 仅支持决策模型协议（如 Jev / Decider Flash / Gemini Decision 2），零思考不消耗输出上限；未配置时自动平滑退回 0ms 本地规则',
+    desc: '回复后接力与插话协调裁判 · 支持专用决策协议，也支持在通用协议供应商中直接混挂 gemini-decision-*（自动走 /v1beta/decisions）与 jev-* / Decider-Flash（自动走 /systemone）；普通对话模型不参与读空气，留空时自动退回 0ms 本地规则',
     isTextUtility: false,
     taskKind: 'decision',
   },
@@ -648,14 +653,27 @@ function inspectRouteBindingIssues(
   providerById: Map<string, Provider>,
 ): RouteBindingIssues {
   const pPid = route?.provider_id?.trim() || null;
+  const pMid = route?.model_id?.trim() || null;
   const fbPid = route?.fallback_provider_id?.trim() || null;
   const fbKeyId = route?.fallback_provider_key_id?.trim() || null;
   const fbMid = route?.fallback_model_id?.trim() || null;
+  const isDecision = DECISION_PURPOSES.has(purpose);
 
   const primaryProv = pPid ? providerById.get(pPid) : undefined;
   const primaryMissingProviderId = pPid && !primaryProv ? pPid : null;
+  const primaryProtocolCompatible = primaryProv
+    ? isProviderModelCompatibleWithPurpose(primaryProv.protocol, null, purpose)
+    : true;
   const primaryIncompatibleProvider =
-    primaryProv && !isProviderCompatibleWithPurpose(primaryProv, purpose) ? primaryProv : null;
+    primaryProv && !primaryProtocolCompatible ? primaryProv : null;
+  const primaryIncompatibleDecisionModel =
+    primaryProv &&
+    primaryProtocolCompatible &&
+    isDecision &&
+    pMid &&
+    !isProviderModelCompatibleWithPurpose(primaryProv.protocol, pMid, purpose)
+      ? { provider: primaryProv, modelId: pMid }
+      : null;
 
   const fallbackDisallowed = FALLBACK_DISALLOWED_PURPOSES.has(purpose);
   const hasAnyFallbackData = Boolean(fbPid || fbKeyId || fbMid);
@@ -663,18 +681,31 @@ function inspectRouteBindingIssues(
 
   const fallbackProv = !fallbackDisallowed && fbPid ? providerById.get(fbPid) : undefined;
   const fallbackMissingProviderId = !fallbackDisallowed && fbPid && !fallbackProv ? fbPid : null;
+  const fallbackProtocolCompatible = fallbackProv
+    ? isProviderModelCompatibleWithPurpose(fallbackProv.protocol, null, purpose)
+    : true;
   const fallbackIncompatibleProvider =
-    !fallbackDisallowed && fallbackProv && !isProviderCompatibleWithPurpose(fallbackProv, purpose)
-      ? fallbackProv
+    !fallbackDisallowed && fallbackProv && !fallbackProtocolCompatible ? fallbackProv : null;
+  const fallbackIncompatibleDecisionModel =
+    !fallbackDisallowed &&
+    fallbackProv &&
+    fallbackProtocolCompatible &&
+    isDecision &&
+    fbMid &&
+    !isProviderModelCompatibleWithPurpose(fallbackProv.protocol, fbMid, purpose)
+      ? { provider: fallbackProv, modelId: fbMid }
       : null;
   const fallbackIncomplete =
     !fallbackDisallowed &&
     Boolean((fbPid && !fbMid) || (!fbPid && fbMid) || (fbKeyId && !fbPid));
 
-  const hasPrimaryIssue = Boolean(primaryMissingProviderId || primaryIncompatibleProvider);
+  const hasPrimaryIssue = Boolean(
+    primaryMissingProviderId || primaryIncompatibleProvider || primaryIncompatibleDecisionModel,
+  );
   const hasFallbackIssue = Boolean(
     fallbackMissingProviderId ||
       fallbackIncompatibleProvider ||
+      fallbackIncompatibleDecisionModel ||
       fallbackIncomplete ||
       fallbackDisallowedWithData,
   );
@@ -683,8 +714,10 @@ function inspectRouteBindingIssues(
   return {
     primaryMissingProviderId,
     primaryIncompatibleProvider,
+    primaryIncompatibleDecisionModel,
     fallbackMissingProviderId,
     fallbackIncompatibleProvider,
+    fallbackIncompatibleDecisionModel,
     fallbackIncomplete,
     fallbackDisallowedWithData,
     hasPrimaryIssue,
@@ -709,6 +742,9 @@ function buildRouteInvalidNoticeText(
       reasons.push(
         `原回退供应商「${issues.fallbackIncompatibleProvider.name}」的协议（${formatProtocolBadge(issues.fallbackIncompatibleProvider.protocol)}）不适用于此用途`,
       );
+    } else if (issues.fallbackIncompatibleDecisionModel) {
+      const { provider, modelId } = issues.fallbackIncompatibleDecisionModel;
+      reasons.push(`原回退供应商「${provider.name}」下的模型「${modelId}」不是决策模型`);
     }
     if (includeIncompleteFallback && issues.fallbackIncomplete) {
       reasons.push('历史回退配置不完整（需同时指定供应商与模型 ID）');
@@ -723,11 +759,22 @@ function buildRouteInvalidNoticeText(
   } else if (issues.primaryIncompatibleProvider) {
     if (isDecision) {
       reasons.push(
-        `原绑定「${issues.primaryIncompatibleProvider.name}」属于非决策模型（${formatProtocolBadge(issues.primaryIncompatibleProvider.protocol)}），已不再用于读空气`,
+        `原绑定「${issues.primaryIncompatibleProvider.name}」的协议（${formatProtocolBadge(issues.primaryIncompatibleProvider.protocol)}）不支持决策模型，已不再用于读空气`,
       );
     } else {
       reasons.push(
         `原绑定「${issues.primaryIncompatibleProvider.name}」的协议（${formatProtocolBadge(issues.primaryIncompatibleProvider.protocol)}）不适用于此用途`,
+      );
+    }
+  } else if (issues.primaryIncompatibleDecisionModel) {
+    const { provider, modelId } = issues.primaryIncompatibleDecisionModel;
+    if (provider.protocol === 'gemini_native') {
+      reasons.push(
+        `原绑定「${provider.name}」下的模型「${modelId}」不是 Gemini Native 支持的决策模型，已不再用于读空气`,
+      );
+    } else {
+      reasons.push(
+        `原绑定「${provider.name}」下的模型「${modelId}」不是决策模型，已不再用于读空气`,
       );
     }
   }
@@ -741,6 +788,9 @@ function buildRouteInvalidNoticeText(
       reasons.push(
         `残留了协议不兼容的历史回退模型（「${issues.fallbackIncompatibleProvider.name}」）`,
       );
+    } else if (issues.fallbackIncompatibleDecisionModel) {
+      const { provider, modelId } = issues.fallbackIncompatibleDecisionModel;
+      reasons.push(`残留了非决策模型的历史回退配置（「${provider.name}」/「${modelId}」）`);
     } else if (issues.fallbackIncomplete) {
       reasons.push('残留了不完整的历史回退模型配置');
     }
@@ -748,7 +798,11 @@ function buildRouteInvalidNoticeText(
 
   if (reasons.length === 0) return null;
   if (isDecision) {
-    return `当前${reasons.join('，且')}（现自动退回 0ms 本地规则）；请切换为上方的决策模型供应商或点击「一键清空」后保存。`;
+    const suggestion =
+      issues.primaryIncompatibleDecisionModel?.provider.protocol === 'gemini_native'
+        ? '请切换为决策模型（如 gemini-decision-2）或专职决策供应商，或点击「一键清空」后保存。'
+        : '请切换为决策模型（如 gemini-decision-2 / jev-latest）或专职决策供应商，或点击「一键清空」后保存。';
+    return `当前${reasons.join('，且')}（现自动退回 0ms 本地规则）；${suggestion}`;
   }
   return `当前${reasons.join('，且')}，保存该路由时会被拒绝；请改选兼容供应商或点击「一键清空」后保存。`;
 }
@@ -1624,10 +1678,21 @@ export function ProvidersSettingsPage() {
       const prov = providerById.get(nextPid);
       const provName = prov?.name ?? null;
       const enabledGroups = getEnabledKeyGroups(prov);
+      const isDecision = DECISION_PURPOSES.has(purpose);
+      const isModelEligible = (modelId: string): boolean =>
+        !isDecision || !prov || inferDecisionProtocolForModel(prov.protocol, modelId) !== null;
+      const currModel = slot.modelId?.trim() || '';
+      const currModelEligible = currModel.length > 0 && isModelEligible(currModel);
+      const canCarryDecisionModel = Boolean(
+        currModel &&
+          prov &&
+          inferDecisionProtocolForModel(prov.protocol, currModel) !== null &&
+          (!isDecisionProtocol(prov.protocol) ||
+            inferDecisionProtocolForModel('openai_chat', currModel) === prov.protocol),
+      );
 
       if (enabledGroups.length >= 2) {
-        const currModel = slot.modelId?.trim() || '';
-        const matchingGroups = currModel
+        const matchingGroups = currModelEligible
           ? enabledGroups.filter((g) => g.models.includes(currModel))
           : [];
         if (matchingGroups.length === 1) {
@@ -1654,19 +1719,25 @@ export function ProvidersSettingsPage() {
             }),
           };
         }
-        const firstGroupWithModels = enabledGroups.find((g) => g.models.length > 0);
-        if (firstGroupWithModels) {
+        const firstGroupWithEligibleModel = enabledGroups
+          .map((g) => ({
+            group: g,
+            firstModel: g.models.find(isModelEligible) ?? null,
+          }))
+          .find((item) => item.firstModel !== null);
+        if (firstGroupWithEligibleModel) {
           return {
             ...prev,
             [purpose]: patchRouteSlot(baseRoute, target, {
               providerId: nextPid,
               providerName: provName,
-              keyId: firstGroupWithModels.id,
-              keyLabel: firstGroupWithModels.name,
-              modelId: firstGroupWithModels.models[0],
+              keyId: firstGroupWithEligibleModel.group.id,
+              keyLabel: firstGroupWithEligibleModel.group.name,
+              modelId: firstGroupWithEligibleModel.firstModel,
             }),
           };
         }
+        const firstProvEligibleModel = prov?.models.find(isModelEligible) ?? null;
         return {
           ...prev,
           [purpose]: patchRouteSlot(baseRoute, target, {
@@ -1674,16 +1745,20 @@ export function ProvidersSettingsPage() {
             providerName: provName,
             keyId: null,
             keyLabel: null,
-            modelId: prov?.models[0] ?? slot.modelId ?? null,
+            modelId:
+              firstProvEligibleModel ??
+              (isDecision ? (canCarryDecisionModel ? currModel : null) : slot.modelId ?? null),
           }),
         };
       }
 
       // Single-group / legacy provider: always clear stale keyId from previous provider
+      const firstEligibleModel = prov?.models.find(isModelEligible) ?? null;
       const nextModel =
-        slot.modelId && prov?.models.includes(slot.modelId)
-          ? slot.modelId
-          : prov?.models[0] ?? slot.modelId ?? null;
+        currModelEligible && prov?.models.includes(currModel)
+          ? currModel
+          : firstEligibleModel ??
+            (isDecision ? (canCarryDecisionModel ? currModel : null) : slot.modelId ?? null);
       return {
         ...prev,
         [purpose]: patchRouteSlot(baseRoute, target, {
@@ -1705,7 +1780,19 @@ export function ProvidersSettingsPage() {
     bumpRouteMutationSeq(purpose);
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
-      const slot = readRouteSlot(curr, target);
+      const baseRoute =
+        target === 'primary' &&
+        !PURPOSES_WITH_FALLBACK_EDITOR.has(purpose) &&
+        inspectRouteBindingIssues(purpose, curr, providerById).hasHiddenFallbackIssue
+          ? patchRouteSlot(curr, 'fallback', {
+              providerId: null,
+              providerName: null,
+              keyId: null,
+              keyLabel: null,
+              modelId: null,
+            })
+          : curr;
+      const slot = readRouteSlot(baseRoute, target);
       const nextModel = value || null;
       const prov = slot.providerId ? providerById.get(slot.providerId) : undefined;
       const enabledGroups = getEnabledKeyGroups(prov);
@@ -1713,7 +1800,7 @@ export function ProvidersSettingsPage() {
       if (enabledGroups.length < 2) {
         return {
           ...prev,
-          [purpose]: patchRouteSlot(curr, target, {
+          [purpose]: patchRouteSlot(baseRoute, target, {
             modelId: nextModel,
             keyId: null,
             keyLabel: null,
@@ -1725,7 +1812,7 @@ export function ProvidersSettingsPage() {
       if (!trimmed) {
         return {
           ...prev,
-          [purpose]: patchRouteSlot(curr, target, {
+          [purpose]: patchRouteSlot(baseRoute, target, {
             modelId: null,
             keyId: null,
             keyLabel: null,
@@ -1737,7 +1824,7 @@ export function ProvidersSettingsPage() {
       if (matchingGroups.length === 1) {
         return {
           ...prev,
-          [purpose]: patchRouteSlot(curr, target, {
+          [purpose]: patchRouteSlot(baseRoute, target, {
             modelId: nextModel,
             keyId: matchingGroups[0].id,
             keyLabel: matchingGroups[0].name,
@@ -1748,7 +1835,7 @@ export function ProvidersSettingsPage() {
         const keepCurrent = matchingGroups.find((g) => g.id === slot.keyId);
         return {
           ...prev,
-          [purpose]: patchRouteSlot(curr, target, {
+          [purpose]: patchRouteSlot(baseRoute, target, {
             modelId: nextModel,
             keyId: keepCurrent ? keepCurrent.id : null,
             keyLabel: keepCurrent ? keepCurrent.name : null,
@@ -1760,7 +1847,7 @@ export function ProvidersSettingsPage() {
       const currentEnabled = enabledGroups.find((g) => g.id === slot.keyId);
       return {
         ...prev,
-        [purpose]: patchRouteSlot(curr, target, {
+        [purpose]: patchRouteSlot(baseRoute, target, {
           modelId: nextModel,
           keyId: currentEnabled ? currentEnabled.id : null,
           keyLabel: currentEnabled ? currentEnabled.name : null,
@@ -1778,13 +1865,25 @@ export function ProvidersSettingsPage() {
     bumpRouteMutationSeq(purpose);
     setRoutesMap((prev) => {
       const curr = prev[purpose] ?? createEmptyModelRoute(purpose);
-      const slot = readRouteSlot(curr, target);
+      const baseRoute =
+        target === 'primary' &&
+        !PURPOSES_WITH_FALLBACK_EDITOR.has(purpose) &&
+        inspectRouteBindingIssues(purpose, curr, providerById).hasHiddenFallbackIssue
+          ? patchRouteSlot(curr, 'fallback', {
+              providerId: null,
+              providerName: null,
+              keyId: null,
+              keyLabel: null,
+              modelId: null,
+            })
+          : curr;
+      const slot = readRouteSlot(baseRoute, target);
       const prov = slot.providerId ? providerById.get(slot.providerId) : undefined;
       const enabledGroups = getEnabledKeyGroups(prov);
       const matched = groupId ? enabledGroups.find((g) => g.id === groupId) : undefined;
       return {
         ...prev,
-        [purpose]: patchRouteSlot(curr, target, {
+        [purpose]: patchRouteSlot(baseRoute, target, {
           modelId: modelId || null,
           keyId: matched ? matched.id : groupId ?? null,
           keyLabel: matched ? matched.name : null,
@@ -1881,9 +1980,29 @@ export function ProvidersSettingsPage() {
       if (issues.primaryIncompatibleProvider) {
         return {
           error: isDecision
-            ? `「${label}」仅支持决策模型协议，请切换为上方的决策模型供应商或点击「一键清空」后再保存`
+            ? `「${label}」不支持协议「${formatProtocolBadge(issues.primaryIncompatibleProvider.protocol)}」，请切换为专职决策供应商或通用协议供应商下的决策模型，或点击「一键清空」后再保存`
             : `「${label}」所选供应商「${issues.primaryIncompatibleProvider.name}」的协议不适用于此用途，请改选兼容供应商或点击「一键清空」后再保存`,
         };
+      }
+      if (issues.primaryIncompatibleDecisionModel) {
+        const { provider, modelId } = issues.primaryIncompatibleDecisionModel;
+        return {
+          error:
+            provider.protocol === 'gemini_native'
+              ? `「${label}」所选模型「${modelId}」不是 Gemini Native 支持的决策模型（仅支持 gemini-decision-*），请切换为决策模型或专职决策供应商，或点击「一键清空」后再保存`
+              : `「${label}」所选模型「${modelId}」不是决策模型，请切换为决策模型（如 gemini-decision-2 / jev-latest）或专职决策供应商，或点击「一键清空」后再保存`,
+        };
+      }
+      if (isDecision && r?.provider_id?.trim() && !r?.model_id?.trim()) {
+        const primaryProv = providerById.get(r.provider_id.trim());
+        if (primaryProv && !isDecisionProtocol(primaryProv.protocol)) {
+          return {
+            error:
+              primaryProv.protocol === 'gemini_native'
+                ? `「${label}」选择了通用供应商「${primaryProv.name}」，请填写决策模型 ID（如 gemini-decision-2）或点击「一键清空」后再保存`
+                : `「${label}」选择了通用供应商「${primaryProv.name}」，请填写决策模型 ID（如 gemini-decision-2 / jev-latest）或点击「一键清空」后再保存`,
+          };
+        }
       }
       if (issues.fallbackMissingProviderId) {
         return {
@@ -1893,8 +2012,14 @@ export function ProvidersSettingsPage() {
       if (issues.fallbackIncompatibleProvider) {
         return {
           error: isDecision
-            ? `「${label}」的回退模型仅支持决策模型协议，请点击「一键清空」或切换决策供应商后再保存`
+            ? `「${label}」的回退模型不支持协议「${formatProtocolBadge(issues.fallbackIncompatibleProvider.protocol)}」，请点击「一键清空」或切换决策供应商后再保存`
             : `「${fbLabel}」所选供应商「${issues.fallbackIncompatibleProvider.name}」的协议不适用于此用途，请改选或清空后再保存`,
+        };
+      }
+      if (issues.fallbackIncompatibleDecisionModel) {
+        const { provider, modelId } = issues.fallbackIncompatibleDecisionModel;
+        return {
+          error: `「${label}」的回退模型「${modelId}」（供应商「${provider.name}」）不是决策模型，请点击「一键清空」或改选决策模型后再保存`,
         };
       }
       if (issues.fallbackIncomplete) {
@@ -2868,15 +2993,40 @@ export function ProvidersSettingsPage() {
     const savedModels = selectedProv?.models ?? [];
     const enabledKeyGroups = getEnabledKeyGroups(selectedProv);
     const isMultiKeyProvider = enabledKeyGroups.length >= 2;
+    const isGeneralDecisionProvider = Boolean(
+      isDecisionPurpose && selectedProv && !isDecisionProtocol(selectedProv.protocol),
+    );
+    const selectableModels =
+      isGeneralDecisionProvider && selectedProv
+        ? savedModels.filter((m) => inferDecisionProtocolForModel(selectedProv.protocol, m) !== null)
+        : savedModels;
     const groupedOptions: ModelComboboxGroup[] | undefined = isMultiKeyProvider
       ? enabledKeyGroups.map((g) => ({
           groupId: g.id,
           groupLabel: g.name,
-          options: g.models,
+          options:
+            isGeneralDecisionProvider && selectedProv
+              ? g.models.filter(
+                  (m) => inferDecisionProtocolForModel(selectedProv.protocol, m) !== null,
+                )
+              : g.models,
         }))
       : undefined;
 
     const trimmedModel = (slot.modelId ?? '').trim();
+    const inferredDecisionProtocol =
+      isDecisionPurpose && selectedProv && trimmedModel
+        ? inferDecisionProtocolForModel(selectedProv.protocol, trimmedModel)
+        : null;
+    const crossProtocolDecisionEndpoint =
+      isGeneralDecisionProvider && inferredDecisionProtocol
+        ? getDecisionProtocolEndpointHint(inferredDecisionProtocol)
+        : null;
+    const hasSlotIncompatibleDecisionModel = Boolean(
+      target === 'fallback'
+        ? routeIssues.fallbackIncompatibleDecisionModel
+        : routeIssues.primaryIncompatibleDecisionModel,
+    );
     const matchingEnabledGroups = trimmedModel
       ? enabledKeyGroups.filter((g) => g.models.includes(trimmedModel))
       : [];
@@ -2972,15 +3122,22 @@ export function ProvidersSettingsPage() {
             {providerOptions.mismatch && (
               <option value={providerOptions.mismatch.id}>
                 {formatProviderOptionLabel(providerOptions.mismatch)}
-                {isDecisionPurpose ? '（旧普通模型，请改选或清空）' : '（协议不匹配，请改选或清空）'}
+                {isDecisionPurpose ? '（协议不支持决策，请改选或清空）' : '（协议不匹配，请改选或清空）'}
               </option>
             )}
             {providerOptions.groups.map((group) => {
-              const options = group.providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {formatProviderOptionLabel(p)}
-                </option>
-              ));
+              const options = group.providers.map((p) => {
+                const decisionCount =
+                  isDecisionPurpose && group.key === 'compatible'
+                    ? getProviderDecisionModels(p).length
+                    : 0;
+                return (
+                  <option key={p.id} value={p.id}>
+                    {formatProviderOptionLabel(p)}
+                    {decisionCount > 0 ? ` · 含 ${decisionCount} 个决策模型` : ''}
+                  </option>
+                );
+              });
               return group.label ? (
                 <optgroup key={group.key} label={group.label}>
                   {options}
@@ -2995,14 +3152,39 @@ export function ProvidersSettingsPage() {
         <div className="min-w-0">
           <div className="flex items-center justify-between gap-1.5 mb-1 min-w-0">
             <span className="text-[11px] text-[#6E6259] truncate">
-              模型 ID {savedModels.length > 0 ? `(已存 ${savedModels.length} 个)` : ''}
+              模型 ID{' '}
+              {isGeneralDecisionProvider
+                ? selectableModels.length > 0
+                  ? `(可选决策模型 ${selectableModels.length} 个)`
+                  : savedModels.length > 0
+                    ? '(暂无已存决策模型，可手输)'
+                    : ''
+                : savedModels.length > 0
+                  ? `(已存 ${savedModels.length} 个)`
+                  : ''}
             </span>
-            {effectiveGroupBadge}
+            <div className="flex items-center gap-1 shrink-0 min-w-0">
+              {crossProtocolDecisionEndpoint && (
+                <span
+                  data-testid={`${testIdPrefix}-decision-endpoint-badge-${purpose}`}
+                  title={`通用协议下自动识别为决策模型，将自动走 ${crossProtocolDecisionEndpoint}`}
+                  className="px-1.5 py-0.5 rounded-md bg-[#E7F4F1] border border-[#C0E0D8] text-[#1E5A50] text-[10px] font-mono font-medium shrink-0"
+                >
+                  决策 · {crossProtocolDecisionEndpoint}
+                </span>
+              )}
+              {hasSlotIncompatibleDecisionModel && (
+                <span className="px-1.5 py-0.5 rounded-md bg-[#FEF3E6] border border-[#F3D1A7] text-[#8F4B0C] text-[10px] font-medium shrink-0">
+                  非决策模型
+                </span>
+              )}
+              {effectiveGroupBadge}
+            </div>
           </div>
           <ModelCombobox
             value={slot.modelId ?? ''}
             onChange={(nextVal) => updateRouteModelInput(purpose, nextVal, target)}
-            options={savedModels}
+            options={selectableModels}
             groupedOptions={groupedOptions}
             selectedGroupId={isMultiKeyProvider ? (slot.keyId ?? null) : undefined}
             onSelectOption={
@@ -3012,12 +3194,16 @@ export function ProvidersSettingsPage() {
                 : undefined
             }
             testId={`${testIdPrefix}-model-${purpose}`}
-            placeholder="下拉选择或手输模型 ID"
+            placeholder={
+              isGeneralDecisionProvider ? '下拉选择决策模型或手输模型 ID' : '下拉选择或手输模型 ID'
+            }
             emptyPlaceholder={
               target === 'fallback'
                 ? '选择供应商后指定回退模型 ID'
                 : isDecisionPurpose
-                  ? '输入决策模型 ID（如 jev-latest、Decider-Flash-v1.3、gemini-decision-2）'
+                  ? selectedProv?.protocol === 'gemini_native'
+                    ? '输入 Gemini 决策模型 ID（如 gemini-decision-2、gemini-decision-1）'
+                    : '输入决策模型 ID（如 jev-latest、Decider-Flash-v1.3、gemini-decision-2）'
                   : purpose === 'embedding'
                     ? '输入嵌入模型 ID（如 BAAI/bge-m3、text-embedding-3-small）'
                     : purpose === 'rerank'
@@ -3087,14 +3273,27 @@ export function ProvidersSettingsPage() {
         </div>
       )}
       {target === 'primary' &&
+        isGeneralDecisionProvider &&
+        !showInvalidNotice &&
+        !trimmedModel &&
+        selectedProv && (
+          <p className="text-[11px] leading-relaxed text-[#6E6259]">
+            当前为通用协议供应商，请选择或输入可识别的决策模型 ID（
+            {selectedProv.protocol === 'gemini_native'
+              ? '如 gemini-decision-2，将自动走 /v1beta/decisions'
+              : '如 gemini-decision-2 自动走 /v1beta/decisions，jev-latest / Decider-Flash 自动走 /systemone'}
+            ）；普通对话模型不可用于读空气。
+          </p>
+        )}
+      {target === 'primary' &&
         isDecisionPurpose &&
         !showInvalidNotice &&
         providerOptions.groups.length === 0 && (
           <p className="text-[11px] leading-relaxed text-[#6E6259]">
-            尚未添加决策模型供应商（可在上方「新增供应商」选择「决策 · SystemOne / Jev」或「决策 · Gemini Decisions」）；留空时将自动使用 0ms 本地规则。
+            尚未添加可用于读空气决策的供应商（可在上方「新增供应商」选择「决策 · SystemOne / Jev」或「决策 · Gemini Decisions」，或在通用协议供应商中添加 gemini-decision-* / jev-* 模型）；留空时将自动使用 0ms 本地规则。
           </p>
         )}
-      {target === 'primary' && selectedProv?.protocol === 'gemini_native' && (
+      {target === 'primary' && !isDecisionPurpose && selectedProv?.protocol === 'gemini_native' && (
         <label className="flex items-start gap-2 rounded-xl border border-[#E8E0D5] bg-[#FAF7F2] px-3 py-2 text-xs text-[#4E443D]">
           <input
             type="checkbox"
@@ -3566,7 +3765,7 @@ export function ProvidersSettingsPage() {
                       data-testid="provider-protocol-endpoint-hint"
                       className="text-[11px] leading-relaxed text-[#6E6259]"
                     >
-                      对话模型选第一行；记忆向量与重排选第二行；读空气专职决策模型选第三行（后端自动按协议拼接对应后缀，不会重复拼接）。
+                      对话模型选第一行（也支持直接混挂向量 / 重排 / gemini-decision-* / jev-* 决策模型自动分流）；专用向量与重排选第二行；专用读空气决策模型选第三行（后端自动按协议拼接对应后缀，不会重复拼接）。
                     </p>
                   </fieldset>
 

@@ -51,6 +51,8 @@ from app.proactive.engine import (
     ProactiveOpportunity,
     _QUOTA_OCCUPYING_SQL,
     build_dedupe_key,
+    build_proactive_spatial_relation,
+    classify_proactive_spatial_relation,
     is_in_quiet_hours,
     is_proactive_skip_draft,
 )
@@ -1229,6 +1231,7 @@ class BackgroundLifeScheduler:
         local_dt: datetime,
         detail_note: str = "",
         sleep_state: str = "awake",
+        spatial_relation: str = "",
     ) -> str | None:
         """Draft 1 short natural proactive message via fast LLM (utility_default -> backstage).
 
@@ -1266,12 +1269,12 @@ class BackgroundLifeScheduler:
         intent_tone_rule = ""
         if intent == "anniversary":
             intent_tone_rule = (
-                "7. 【纪念日/节日口吻】把今日特别日子自然融进符合你性格的祝福或轻柔惦记里，"
+                "8. 【纪念日/节日口吻】把今日特别日子自然融进符合你性格的祝福或轻柔惦记里，"
                 "若有备注背景请自然化用、不要生硬照搬原文，也不要编造尚未发生的送礼/买好东西等动作；\n"
             )
         elif intent == "care_followup":
             intent_tone_rule = (
-                "7. 【悄悄记挂口吻】用轻柔、不施压、贴合人设的一两句话轻轻问候对方此刻好不好，"
+                "8. 【悄悄记挂口吻】用轻柔、不施压、贴合人设的一两句话轻轻问候对方此刻好不好，"
                 "不要盘问、说教，也绝不提及“情绪状态/标签/系统提醒”等出戏字眼；\n"
             )
 
@@ -1281,18 +1284,26 @@ class BackgroundLifeScheduler:
             else "严禁声称自己已经完成现实动作（例如禁止写“我刚买了/刚拍了/刚吃完/刚煮好/刚到家”等已完成表述），"
             "只能用当下感受、打算/准备或随口聊天的口吻。"
         )
+        effective_spatial_relation = (
+            " ".join(str(spatial_relation or "").split()).strip()
+            or build_proactive_spatial_relation()
+        )
         system_prompt = (
             f"你是{char_name}，现在考虑给{recipient_label}发一条自然简短的手机主动消息（1~2句，约15~55字）。\n"
             "严格要求：\n"
-            "1. 贴合角色人设、当前时间、心境余韵与手头安排，像真人随手发出的日常微信/私信，自然亲切不尬聊；"
+            "1. 贴合角色人设、当前时间、心境余韵与手头安排，像同住一个小镇的熟人/伴侣随手发出的日常手机消息，自然亲切不尬聊；"
             f"{addressing_rule}\n"
-            "2. 严禁照搬系统地名或机械占位符（绝不出现“角色A的卧室”“角色B的卧室”“主角的家·”等字眼）；\n"
-            "3. 严禁出现任何能量/心情数字或系统字段；\n"
-            f"4. {receipt_rule}\n"
-            "5. 【反复读铁律】如果下方近期记录中存在标记为 [你之前主动发过·对方尚未回复] 的消息："
+            "2. 【同镇空间一致铁律】你和对方同住一个小镇（甚至此刻就在同一栋屋檐下或同一地点），"
+            "共享同一片天空、同一场天气与同一个本地时间；"
+            "严禁使用异地网友口吻（例如绝不要问「你那边冷不冷」「你那边下雪/下雨了吗」「你那边天气怎么样」「你那边几点了」），"
+            "聊天气请用本地共享口吻（例如「外面飘小雪了，屋里/今天挺冷的」「记得多穿点」）；\n"
+            "3. 严禁照搬系统地名或机械占位符（绝不出现“角色A的卧室”“角色B的卧室”“主角的家·”等字眼）；\n"
+            "4. 严禁出现任何能量/心情数字或系统字段；\n"
+            f"5. {receipt_rule}\n"
+            "6. 【反复读铁律】如果下方近期记录中存在标记为 [你之前主动发过·对方尚未回复] 的消息："
             "严禁重复之前未回复消息里已经提过的物品、话题、梗或句式（例如反复提同一杯饮品/同一件事/反复催回复），"
             "要么换一个契合当下新日程的自然切入点，要么直接放弃本次打扰；\n"
-            "6. 【主动放弃出口】如果当前安排属于睡觉/补眠/犯困、与发消息明显矛盾，或者你觉得此时再发消息显得重复/突兀，"
+            "7. 【主动放弃出口】如果当前安排属于睡觉/补眠/犯困、与发消息明显矛盾，或者你觉得此时再发消息显得重复/突兀，"
             "请不要硬编，直接单独输出 [SKIP] 即可放弃发送。\n"
             f"{intent_tone_rule}"
             "若决定发送，只直接输出消息正文，不要引号、不要角色名前缀、不要 JSON 或任何解释；若决定放弃，只输出 [SKIP]。"
@@ -1321,6 +1332,7 @@ class BackgroundLifeScheduler:
             [
                 f"当前作息状态：{sleep_state or 'awake'}",
                 f"当前位置（自然口语）：{natural_room}",
+                f"空间关系：{effective_spatial_relation}",
                 f"当前手头安排：{activity_line}",
             ]
         )
@@ -1329,7 +1341,7 @@ class BackgroundLifeScheduler:
         if mood_whisper:
             lines.append(f"当前心境与余韵：{mood_whisper}")
         if weather_text:
-            lines.append(f"今日天气：{weather_text}")
+            lines.append(f"小镇今日天气（你们共享同一片天气）：{weather_text}")
         lines.append(f"主动意图：{intent}")
         if context_summary:
             lines.append(f"触发情境：{context_summary}")
@@ -1495,6 +1507,7 @@ class BackgroundLifeScheduler:
         }
 
         world_meta = await load_active_world_meta(self.db)
+        active_world_name = str(world_meta.get("name") or "").strip()
         active_home_place_id = _resolve_home_place_id(valid_rooms, world_meta)
         active_user_bedroom_id = _resolve_user_bedroom_room_id(valid_rooms, world_meta)
 
@@ -1574,6 +1587,25 @@ class BackgroundLifeScheduler:
                 return True, candidate_room_id
             return False, live_room or candidate_room_id
 
+        def _build_spatial_context(
+            char_room_id: str,
+            natural_room: str,
+            room_meta: dict[str, Any] | None = None,
+        ) -> tuple[str, str]:
+            eff_meta = room_meta if isinstance(room_meta, dict) else valid_rooms.get(char_room_id)
+            return classify_proactive_spatial_relation(
+                char_room_id=char_room_id,
+                user_room_id=user_room_id,
+                valid_rooms=valid_rooms,
+                char_place_id=str(eff_meta.get("place_id") or "") if eff_meta else None,
+                char_place_name=str(eff_meta.get("place_name") or "") if eff_meta else None,
+                char_room_name=str(eff_meta.get("room_name") or "") if eff_meta else None,
+                char_room_role=str(eff_meta.get("room_role") or "") if eff_meta else None,
+                home_place_id=active_home_place_id,
+                world_name=active_world_name or None,
+                natural_char_room=natural_room,
+            )
+
         candidates: list[dict[str, Any]] = []
         queued_chars: set[str] = set()
 
@@ -1651,6 +1683,7 @@ class BackgroundLifeScheduler:
                     home_place_id=active_home_place_id,
                     user_bedroom_room_id=active_user_bedroom_id,
                 )
+                _, spatial_relation = _build_spatial_context(cur_room_id, natural_room)
                 candidates.append(
                     {
                         "character_id": cid,
@@ -1659,6 +1692,7 @@ class BackgroundLifeScheduler:
                         "event_source": "anniversary",
                         "has_execution_receipt": False,
                         "natural_room": natural_room,
+                        "spatial_relation": spatial_relation,
                         "activity_text": str(slot_info.get("activity") or ""),
                         "detail_note": str(slot_info.get("detail_note") or ""),
                         "sleep_state": "awake",
@@ -1742,6 +1776,7 @@ class BackgroundLifeScheduler:
                 home_place_id=active_home_place_id,
                 user_bedroom_room_id=active_user_bedroom_id,
             )
+            _, spatial_relation = _build_spatial_context(cur_room_id, natural_room)
             elapsed_min_int = int(round(float(care_sig.get("elapsed_minutes", 90.0))))
             candidates.append(
                 {
@@ -1751,6 +1786,7 @@ class BackgroundLifeScheduler:
                     "event_source": "care_followup",
                     "has_execution_receipt": False,
                     "natural_room": natural_room,
+                    "spatial_relation": spatial_relation,
                     "activity_text": str(slot_info.get("activity") or ""),
                     "detail_note": str(slot_info.get("detail_note") or ""),
                     "sleep_state": "awake",
@@ -1801,6 +1837,7 @@ class BackgroundLifeScheduler:
                     home_place_id=active_home_place_id,
                     user_bedroom_room_id=active_user_bedroom_id,
                 )
+                _, spatial_relation = _build_spatial_context(room_id, natural_room)
                 bs_msgs = backstage_result.get("messages") or []
                 snippet_lines = [
                     str(m.get("content") or "").strip()[:60]
@@ -1822,6 +1859,7 @@ class BackgroundLifeScheduler:
                         "event_source": "backstage",
                         "has_execution_receipt": True,
                         "natural_room": natural_room,
+                        "spatial_relation": spatial_relation,
                         "activity_text": str(slot_info.get("activity") or ""),
                         "detail_note": str(slot_info.get("detail_note") or ""),
                         "sleep_state": "awake",
@@ -1872,6 +1910,7 @@ class BackgroundLifeScheduler:
                 home_place_id=active_home_place_id,
                 user_bedroom_room_id=active_user_bedroom_id,
             )
+            _, spatial_relation = _build_spatial_context(to_room_id, natural_room, room_meta=room_meta)
             slot_info = slot_by_char.get(cid) or {}
             activity = str(moved.get("activity_text") or "").strip()
             arrival_date = str(moved.get("_arrival_date") or effective_today)
@@ -1894,6 +1933,7 @@ class BackgroundLifeScheduler:
                     "event_source": "schedule",
                     "has_execution_receipt": False,
                     "natural_room": natural_room,
+                    "spatial_relation": spatial_relation,
                     "activity_text": activity,
                     "detail_note": detail_note,
                     "sleep_state": "awake",
@@ -1968,6 +2008,12 @@ class BackgroundLifeScheduler:
                     home_place_id=active_home_place_id,
                     user_bedroom_room_id=active_user_bedroom_id,
                 )
+                rel_kind, spatial_relation = _build_spatial_context(cur_room_id, natural_room)
+                idle_context_summary = (
+                    f"在{natural_room}想起已经 {elapsed_hours} 小时没和在家另一间房的对方聊上话，想发条手机消息自然问候一下"
+                    if rel_kind == "same_home"
+                    else f"在{natural_room}想起已经 {elapsed_hours} 小时没收到对方消息，想自然问候一下"
+                )
                 candidates.append(
                     {
                         "character_id": cid,
@@ -1980,10 +2026,11 @@ class BackgroundLifeScheduler:
                         "event_source": "idle_care",
                         "has_execution_receipt": False,
                         "natural_room": natural_room,
+                        "spatial_relation": spatial_relation,
                         "activity_text": str(slot_info.get("activity") or ""),
                         "detail_note": str(slot_info.get("detail_note") or ""),
                         "sleep_state": "awake",
-                        "context_summary": f"在{natural_room}想起已经 {elapsed_hours} 小时没收到对方消息，想自然问候一下",
+                        "context_summary": idle_context_summary,
                         "respect_interval_pacing": True,
                     }
                 )
@@ -2033,6 +2080,7 @@ class BackgroundLifeScheduler:
                         local_dt=draft_dt,
                         detail_note=cand.get("detail_note", ""),
                         sleep_state=cand.get("sleep_state", "awake"),
+                        spatial_relation=cand.get("spatial_relation", ""),
                     )
                     if draft_text == PROACTIVE_DRAFT_SKIP_TOKEN:
                         results.append(

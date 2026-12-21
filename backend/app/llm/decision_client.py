@@ -5,8 +5,12 @@ Supports:
 - ``decision_gemini``: Gemini Decisions native API (``x-goog-api-key``, ``POST .../v1beta/decisions``, body key ``input``).
 
 Design guarantees:
-- Strict protocol isolation: only accepts enabled providers whose protocol is in ``DECISION_PROTOCOLS``;
-  NEVER falls back to ``utility_default`` or regular chat completion models.
+- Strict protocol & model isolation: accepts enabled dedicated decision providers
+  (``DECISION_PROTOCOLS``) for any custom model ID, and auto-routes generic chat providers
+  (``openai_chat`` / ``openai_responses`` / ``gemini_native``) ONLY when the configured model ID
+  is recognized as a compatible decision model via ``infer_decision_protocol_for_model()``.
+  Ordinary chat models are strictly rejected and NEVER fall back to ``utility_default`` or
+  regular chat completion endpoints.
 - Dedicated self-healing HTTP connection pool isolated from ``chat_main`` streaming traffic, with
   single-retry ``PoolTimeout`` pool recycling and bounded connect/pool timeouts.
 - Cooperative ``cancel_event`` abort with immediate HTTP task cancellation and ``aborted`` trace recording.
@@ -40,6 +44,17 @@ logger = logging.getLogger(__name__)
 
 DECISION_PROTOCOLS: frozenset[str] = frozenset({"decision_systemone", "decision_gemini"})
 DECISION_PURPOSES: frozenset[str] = frozenset({"air_judge_a", "air_judge_b"})
+_GENERIC_OPENAI_DECISION_COMPAT_PROTOCOLS: frozenset[str] = frozenset(
+    {"openai_chat", "openai_responses"}
+)
+GEMINI_DECISION_MODEL_RE: re.Pattern[str] = re.compile(
+    r"(?:^|[/:\s_-])gemini[-_\s]?decision(?:$|[-_\s.:/\d])",
+    re.IGNORECASE,
+)
+SYSTEMONE_DECISION_MODEL_RE: re.Pattern[str] = re.compile(
+    r"(?:^|[/:\s])(?:jev(?:$|[-_\s.:/\d])|decider(?:$|[-_\s.:/\d]))",
+    re.IGNORECASE,
+)
 _SUPPORTED_DECISION_QUESTION_TYPES: frozenset[str] = frozenset({"noul", "choice", "score"})
 DEFAULT_DECISION_TIMEOUT_S: float = 6.0
 
@@ -297,6 +312,51 @@ def _extract_http_error_detail(
     )
 
 
+def infer_decision_protocol_for_model(
+    provider_protocol: str,
+    model_id: str | None,
+) -> str | None:
+    """Infer the effective wire decision protocol for a ``(provider_protocol, model_id)`` pair.
+
+    Mirrors the frontend ``providerProtocolHelpers.ts`` contract rule-for-rule:
+    - Dedicated decision protocols (``decision_systemone`` / ``decision_gemini``) return
+      themselves directly (any custom model ID is accepted).
+    - ``gemini_native`` returns ``"decision_gemini"`` only when ``model_id`` matches
+      ``GEMINI_DECISION_MODEL_RE``; otherwise ``None``.
+    - ``openai_chat`` / ``openai_responses`` return ``"decision_gemini"`` when ``model_id``
+      matches ``GEMINI_DECISION_MODEL_RE``, ``"decision_systemone"`` when it matches
+      ``SYSTEMONE_DECISION_MODEL_RE``; otherwise ``None``.
+    - All other protocols (``openai_embeddings``, ``openai_rerank``, unknown) return ``None``.
+    """
+    clean_protocol = str(provider_protocol or "").strip()
+    if clean_protocol in DECISION_PROTOCOLS:
+        return clean_protocol
+
+    clean_model = str(model_id or "").strip()
+    if not clean_model:
+        return None
+
+    if clean_protocol == "gemini_native":
+        return "decision_gemini" if GEMINI_DECISION_MODEL_RE.search(clean_model) else None
+
+    if clean_protocol in _GENERIC_OPENAI_DECISION_COMPAT_PROTOCOLS:
+        if GEMINI_DECISION_MODEL_RE.search(clean_model):
+            return "decision_gemini"
+        if SYSTEMONE_DECISION_MODEL_RE.search(clean_model):
+            return "decision_systemone"
+        return None
+
+    return None
+
+
+def is_decision_compatible_provider_model(
+    provider_protocol: str,
+    model_id: str | None,
+) -> bool:
+    """Return True iff ``(provider_protocol, model_id)`` resolves to a valid decision wire protocol."""
+    return infer_decision_protocol_for_model(provider_protocol, model_id) is not None
+
+
 def _validate_decision_purpose(purpose: str, *, caller: str) -> str:
     """Ensure ``purpose`` belongs to ``DECISION_PURPOSES``; raise ``ERR_PROTOCOL_PURPOSE_MISMATCH`` otherwise."""
     clean_purpose = str(purpose or "").strip()
@@ -497,12 +557,25 @@ def _normalize_decision_usage(data: dict[str, Any]) -> dict[str, int]:
     total_tokens: int | None = None
 
     if isinstance(raw_usage, dict):
-        for k in ("input_tokens", "totalInputTokens", "initialInputTokens", "prompt_tokens"):
+        for k in (
+            "input_tokens",
+            "total_input_tokens",
+            "totalInputTokens",
+            "initial_input_tokens",
+            "initialInputTokens",
+            "prompt_tokens",
+        ):
             parsed = _as_int(raw_usage.get(k))
             if parsed is not None:
                 in_tokens = parsed
                 break
-        for k in ("output_tokens", "completion_tokens", "outputTokens"):
+        for k in (
+            "output_tokens",
+            "total_output_tokens",
+            "totalOutputTokens",
+            "completion_tokens",
+            "outputTokens",
+        ):
             parsed = _as_int(raw_usage.get(k))
             if parsed is not None:
                 out_tokens = parsed
@@ -1186,6 +1259,7 @@ class DecisionClient:
         model_id: str,
         purpose: str,
         requested_key_id: str | None,
+        effective_protocol: str | None = None,
     ) -> dict[str, Any] | None:
         resolved_key = await resolve_provider_key(
             self.db,
@@ -1204,13 +1278,15 @@ class DecisionClient:
             )
             return None
 
-        protocol = str(prov_row["protocol"]).strip()
+        raw_protocol = str(prov_row["protocol"] or "").strip()
+        protocol = str(effective_protocol or raw_protocol).strip()
         base_url = str(prov_row["base_url"] or "").strip().rstrip("/")
         extra_headers = _parse_json_dict(prov_row["extra_headers_json"])
         provider_dict: dict[str, Any] = {
             "id": str(prov_row["id"]),
             "name": str(prov_row["name"]),
             "protocol": protocol,
+            "provider_protocol": raw_protocol,
             "base_url": base_url,
             "api_key": resolved_key.api_key,
             "provider_key_id": resolved_key.provider_key_id,
@@ -1223,6 +1299,7 @@ class DecisionClient:
             "provider_id": provider_dict["id"],
             "provider_name": provider_dict["name"],
             "protocol": protocol,
+            "provider_protocol": raw_protocol,
             "base_url": base_url,
             "api_key": resolved_key.api_key,
             "provider_key_id": resolved_key.provider_key_id,
@@ -1234,10 +1311,11 @@ class DecisionClient:
     async def resolve_decision_route(self, purpose: str) -> dict[str, Any] | None:
         """Resolve an explicit decision-model route (and optional decision fallback) for ``purpose``.
 
-        Strictly requires ``purpose in DECISION_PURPOSES``, ``provider.enabled == 1``, and
-        ``provider.protocol in DECISION_PROTOCOLS``. If unconfigured, disabled, or bound to a
-        non-decision protocol (e.g. ``openai_chat``), logs a clear INFO message and returns ``None``
-        — NEVER falls back to ``utility_default``.
+        Strictly requires ``purpose in DECISION_PURPOSES``, ``provider.enabled == 1``, and a valid
+        effective decision protocol from ``infer_decision_protocol_for_model(provider.protocol, model_id)``.
+        If unconfigured, disabled, or bound to an incompatible protocol/model (e.g. ordinary chat model
+        on ``openai_responses``), logs a clear INFO message and returns ``None`` — NEVER falls back to
+        ``utility_default`` or regular chat endpoints.
         """
         purpose = _validate_decision_purpose(purpose, caller="resolve_decision_route")
         try:
@@ -1299,27 +1377,41 @@ class DecisionClient:
             )
             return None
 
-        protocol = str(prov_row["protocol"] or "").strip()
-        if protocol not in DECISION_PROTOCOLS:
+        raw_protocol = str(prov_row["protocol"] or "").strip()
+        effective_protocol = infer_decision_protocol_for_model(raw_protocol, model_id)
+        if effective_protocol is None:
             logger.info(
-                "Decision route '%s' is bound to non-decision protocol '%s' (provider='%s'); "
+                "Decision route '%s' is bound to non-decision protocol/model "
+                "(protocol='%s', model='%s', provider='%s'); "
                 "skipping decision model (no utility_default fallback)",
                 purpose,
-                protocol,
+                raw_protocol,
+                model_id,
                 provider_id,
             )
             return None
+
+        if effective_protocol != raw_protocol:
+            logger.debug(
+                "Decision route '%s' auto-routed provider '%s' (%s -> %s) for model '%s'",
+                purpose,
+                provider_id,
+                raw_protocol,
+                effective_protocol,
+                model_id,
+            )
 
         primary = await self._build_target_entry(
             prov_row,
             model_id=model_id,
             purpose=purpose,
             requested_key_id=provider_key_id,
+            effective_protocol=effective_protocol,
         )
         if primary is None:
             return None
 
-        # Optional fallback route: must ALSO be enabled and in DECISION_PROTOCOLS.
+        # Optional fallback route: must ALSO be enabled and resolve to a valid decision wire protocol.
         fallback_entry: dict[str, Any] | None = None
         row_keys = set(route_row.keys()) if hasattr(route_row, "keys") else set()
         fb_pid = (
@@ -1354,20 +1446,33 @@ class DecisionClient:
                     fb_pid,
                 )
             else:
-                fb_protocol = str(fb_prov_row["protocol"] or "").strip()
-                if fb_protocol not in DECISION_PROTOCOLS:
+                fb_raw_protocol = str(fb_prov_row["protocol"] or "").strip()
+                fb_effective_protocol = infer_decision_protocol_for_model(fb_raw_protocol, fb_mid)
+                if fb_effective_protocol is None:
                     logger.info(
-                        "Decision route '%s' fallback provider '%s' uses non-decision protocol '%s'; ignoring fallback",
+                        "Decision route '%s' fallback provider '%s' uses non-decision protocol/model "
+                        "(protocol='%s', model='%s'); ignoring fallback",
                         purpose,
                         fb_pid,
-                        fb_protocol,
+                        fb_raw_protocol,
+                        fb_mid,
                     )
                 else:
+                    if fb_effective_protocol != fb_raw_protocol:
+                        logger.debug(
+                            "Decision route '%s' fallback auto-routed provider '%s' (%s -> %s) for model '%s'",
+                            purpose,
+                            fb_pid,
+                            fb_raw_protocol,
+                            fb_effective_protocol,
+                            fb_mid,
+                        )
                     candidate_fb = await self._build_target_entry(
                         fb_prov_row,
                         model_id=fb_mid,
                         purpose=f"{purpose}:fallback",
                         requested_key_id=fb_pkid,
+                        effective_protocol=fb_effective_protocol,
                     )
                     if candidate_fb is not None:
                         primary_triple = (
@@ -1505,6 +1610,7 @@ class DecisionClient:
         extra_meta: dict[str, Any],
     ) -> DecisionResult:
         protocol = str(target["protocol"])
+        provider_protocol = str(target.get("provider_protocol") or protocol)
         provider_id = str(target["provider_id"])
         model_id = str(target["model_id"])
         req_timeout = _build_decision_timeout(eff_timeout)
@@ -1531,6 +1637,8 @@ class DecisionClient:
             "protocol": protocol,
             "question_ids": list(wire_questions.keys()),
         }
+        if provider_protocol != protocol:
+            trace_manifest["provider_protocol"] = provider_protocol
 
         start = time.monotonic()
         try:
@@ -1928,10 +2036,33 @@ class DecisionClient:
         if prov_row is None:
             return None, f"供应商 '{clean_pid}' 不存在", 404, meta
 
-        protocol = str(prov_row["protocol"] or "").strip()
-        meta["protocol"] = protocol
-        if protocol not in DECISION_PROTOCOLS:
-            return None, f"协议 '{protocol}' 不支持决策连通测试", None, meta
+        raw_protocol = str(prov_row["protocol"] or "").strip()
+        effective_protocol = infer_decision_protocol_for_model(raw_protocol, clean_mid)
+        if effective_protocol is None:
+            meta["protocol"] = raw_protocol
+            meta["error_code"] = "ERR_PROTOCOL_PURPOSE_MISMATCH"
+            logger.info(
+                "DecisionClient.test_decision rejected incompatible protocol/model "
+                "(provider_id=%s, protocol=%s, model_id=%s)",
+                clean_pid,
+                raw_protocol,
+                clean_mid,
+            )
+            if raw_protocol == "gemini_native":
+                err_msg = (
+                    f"模型 '{clean_mid}' 不是可识别的 Gemini 决策模型（协议 '{raw_protocol}' 不支持决策连通测试），"
+                    "请改用 gemini-decision-* 模型名，或新建专用决策协议供应商"
+                )
+            elif raw_protocol in _GENERIC_OPENAI_DECISION_COMPAT_PROTOCOLS:
+                err_msg = (
+                    f"模型 '{clean_mid}' 不是可识别的决策模型（协议 '{raw_protocol}' 下普通对话模型不支持决策连通测试），"
+                    "请改用 gemini-decision-* / jev-* / Decider-* 决策模型名，或新建专用决策协议供应商"
+                )
+            else:
+                err_msg = f"协议 '{raw_protocol}' 不支持决策连通测试"
+            return None, err_msg, None, meta
+
+        meta["protocol"] = effective_protocol
 
         api_key: str | None = None
         effective_key_id: str | None = clean_kid
@@ -1967,7 +2098,8 @@ class DecisionClient:
         target: dict[str, Any] = {
             "provider_id": str(prov_row["id"]),
             "provider_name": str(prov_row["name"]),
-            "protocol": protocol,
+            "protocol": effective_protocol,
+            "provider_protocol": raw_protocol,
             "base_url": str(prov_row["base_url"] or "").strip().rstrip("/"),
             "api_key": api_key,
             "provider_key_id": effective_key_id,
@@ -2028,6 +2160,8 @@ class DecisionClient:
         )
         if target is None:
             result.update(error=err_msg, status_code=err_status)
+            if meta.get("error_code"):
+                result["error_code"] = meta["error_code"]
             return result
 
         wire_questions = _serialize_questions(_DECISION_TEST_QUESTIONS)

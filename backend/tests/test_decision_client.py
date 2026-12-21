@@ -31,12 +31,16 @@ from app.llm.decision_client import (
     DECISION_PROTOCOLS,
     DECISION_PURPOSES,
     DEFAULT_DECISION_TIMEOUT_S,
+    GEMINI_DECISION_MODEL_RE,
+    SYSTEMONE_DECISION_MODEL_RE,
     DecisionAnswer,
     DecisionClient,
     DecisionQuestion,
     DecisionResult,
     _redact_diagnostic_text,
     build_decision_endpoint_url,
+    infer_decision_protocol_for_model,
+    is_decision_compatible_provider_model,
     parse_decision_response,
 )
 from app.llm.wire_inspector import WireInspector
@@ -2061,3 +2065,385 @@ async def test_p2_06_pool_timeout_saturation_does_not_kill_in_flight_and_aclose_
     finally:
         await client.aclose()
         await db.close()
+
+
+# ---------------------------------------------------------------------------
+# 17. 2B: Generic-Provider Decision Model Auto-Routing & Snake-Case Usage
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("provider_protocol", "model_id", "expected_protocol"),
+    [
+        # Dedicated decision protocols accept any custom model ID
+        ("decision_systemone", "my-custom-judge", "decision_systemone"),
+        ("decision_gemini", "my-custom-judge", "decision_gemini"),
+        ("decision_gemini", "models/gemini-2.5-decider", "decision_gemini"),
+        # openai_responses / openai_chat -> Gemini Decisions
+        ("openai_responses", "gemini-decision-2", "decision_gemini"),
+        ("openai_responses", "gemini-decision-1", "decision_gemini"),
+        ("openai_responses", "models/gemini-decision-2", "decision_gemini"),
+        ("openai_responses", "google/gemini-decision-2", "decision_gemini"),
+        ("openai_chat", "Gemini_Decision_2", "decision_gemini"),
+        ("openai_chat", "gemini-decision-preview", "decision_gemini"),
+        # openai_responses / openai_chat -> SystemOne / Jev / Decider
+        ("openai_chat", "jev-latest", "decision_systemone"),
+        ("openai_chat", "jev-1.14.0", "decision_systemone"),
+        ("openai_responses", "jev-preview", "decision_systemone"),
+        ("openai_responses", "typesafe/jev-latest", "decision_systemone"),
+        ("openai_responses", "Decider-Flash -v1.3", "decision_systemone"),
+        ("openai_chat", "decider-flash-v1.3", "decision_systemone"),
+        # gemini_native -> ONLY Gemini Decisions
+        ("gemini_native", "gemini-decision-2", "decision_gemini"),
+        ("gemini_native", "models/gemini-decision-2", "decision_gemini"),
+        ("gemini_native", "google/gemini-decision-1", "decision_gemini"),
+        ("gemini_native", "jev-latest", None),
+        ("gemini_native", "Decider-Flash -v1.3", None),
+        ("gemini_native", "gemini-4-hydrogen", None),
+        ("gemini_native", "gemini-2.5-flash", None),
+        # Ordinary chat & unknown custom models on generic chat providers MUST be rejected
+        ("openai_responses", "deepseek-v4.1-flash", None),
+        ("openai_responses", "gemini-4-hydrogen", None),
+        ("openai_responses", "gemini-2.5-flash", None),
+        ("openai_responses", "gpt-4o", None),
+        ("openai_responses", "Corda", None),
+        ("openai_responses", "my-custom-judge", None),
+        ("openai_responses", "gemini-decisionmaker", None),
+        ("openai_chat", "jeeves-1", None),
+        ("openai_responses", "", None),
+        ("openai_responses", None, None),
+        # Embedding / rerank / unknown protocols ALWAYS rejected even for decision model names
+        ("openai_embeddings", "gemini-decision-2", None),
+        ("openai_embeddings", "jev-latest", None),
+        ("openai_rerank", "gemini-decision-2", None),
+        ("openai_rerank", "jev-latest", None),
+        ("unknown_protocol", "gemini-decision-2", None),
+    ],
+)
+def test_2b_infer_decision_protocol_for_model_matrix(
+    provider_protocol: str,
+    model_id: str | None,
+    expected_protocol: str | None,
+) -> None:
+    assert infer_decision_protocol_for_model(provider_protocol, model_id) == expected_protocol
+    assert is_decision_compatible_provider_model(provider_protocol, model_id) is (
+        expected_protocol is not None
+    )
+    # Sanity-check exported regex objects match canonical positive & reject ordinary chat
+    assert GEMINI_DECISION_MODEL_RE.search("gemini-decision-2") is not None
+    assert GEMINI_DECISION_MODEL_RE.search("gemini-2.5-flash") is None
+    assert SYSTEMONE_DECISION_MODEL_RE.search("Decider-Flash -v1.3") is not None
+    assert SYSTEMONE_DECISION_MODEL_RE.search("deepseek-v4.1-flash") is None
+
+
+def test_2b_parse_decision_response_snake_case_gemini_usage_allowlist() -> None:
+    expected = {"q_noul": DecisionQuestion(type="noul", instructions="Should reply?")}
+
+    # Real Gemini Decisions API snake_case payload observed on production relay
+    raw_real = {
+        "answers": {"q_noul": {"noul": 0.78}},
+        "usage": {
+            "total_input_tokens": 146,
+            "input_tokens_by_modality": [{"modality": "TEXT", "token_count": 146}],
+            "total_output_tokens": 0,
+            "total_tokens": 146,
+            "secret_debug_field": "must-never-pass-through",
+        },
+    }
+    answers, usage = parse_decision_response(raw_real, expected)
+    assert answers["q_noul"].noul == pytest.approx(0.78)
+    assert usage == {"input_tokens": 146, "output_tokens": 0, "total_tokens": 146}
+    assert set(usage.keys()) == {"input_tokens", "output_tokens", "total_tokens"}
+
+    # Fallback to initial_input_tokens when total_input_tokens is absent, plus non-zero total_output_tokens
+    raw_initial = {
+        "answers": {"q_noul": {"noul": 0.35}},
+        "usage": {"initial_input_tokens": 120, "total_output_tokens": 4},
+    }
+    _, usage_initial = parse_decision_response(raw_initial, expected)
+    assert usage_initial == {"input_tokens": 120, "output_tokens": 4, "total_tokens": 124}
+
+    # total_input_tokens takes precedence over initial_input_tokens when both are present
+    raw_both = {
+        "answers": {"q_noul": {"noul": 0.60}},
+        "usage": {"initial_input_tokens": 100, "total_input_tokens": 146, "total_output_tokens": 0},
+    }
+    _, usage_both = parse_decision_response(raw_both, expected)
+    assert usage_both == {"input_tokens": 146, "output_tokens": 0, "total_tokens": 146}
+
+
+@pytest.mark.asyncio
+async def test_2b_generic_provider_auto_routing_end_to_end_and_guardrails(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify generic chat providers auto-route recognized decision models to native decision endpoints
+    and strictly reject ordinary chat models (0 HTTP calls, never falling back to utility_default).
+    """
+    db, settings, secrets = await _setup_db_and_secrets(tmp_path)
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(
+            {
+                "method": request.method,
+                "url": url_str,
+                "headers": dict(request.headers),
+                "body": body,
+            }
+        )
+        if url_str.endswith("/v1beta/decisions"):
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "q_choice": {
+                            "choice": "yes",
+                            "probabilities": {"yes": 0.91, "no": 0.09},
+                            "confidence": 0.91,
+                        },
+                        "q_noul": {"noul": 0.82, "confidence": 0.82},
+                    },
+                    "usage": {
+                        "total_input_tokens": 146,
+                        "input_tokens_by_modality": [{"modality": "TEXT", "token_count": 146}],
+                        "total_output_tokens": 0,
+                        "total_tokens": 146,
+                    },
+                },
+            )
+        if url_str.endswith("/v1/systemone"):
+            return httpx.Response(
+                200,
+                json={
+                    "model": body.get("model"),
+                    "answers": {
+                        "q_choice": {
+                            "type": "choice",
+                            "choice": "yes",
+                            "probabilities": {"yes": 0.88, "no": 0.12},
+                        },
+                        "q_noul": {"type": "noul", "noul": 0.77},
+                    },
+                    "usage": {"input_tokens": 98, "output_tokens": 0, "total_tokens": 98},
+                },
+            )
+        return httpx.Response(500, json={"error": f"unexpected path {url_str}"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as stub_http:  # [STUB]
+        try:
+            k_resp = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_relay_resp",
+                name="Generic Responses Relay",
+                protocol="openai_responses",
+                base_url="https://relay-resp.example.test/v1",
+                api_key="sk-relay-resp-key-01",
+                models=["gemini-decision-2", "Decider-Flash -v1.3", "deepseek-v4.1-flash"],
+            )
+            k_chat = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_relay_chat",
+                name="Generic Chat Relay",
+                protocol="openai_chat",
+                base_url="https://relay-chat.example.test/v1",
+                api_key="sk-relay-chat-key-02",
+                models=["jev-latest", "gpt-4o"],
+            )
+            k_gem = await _insert_provider(
+                db,
+                secrets,
+                provider_id="prov_native_gem",
+                name="Gemini Native Relay",
+                protocol="gemini_native",
+                base_url="https://gem-native.example.test/v1beta",
+                api_key="AIzaTestNativeGemKey03",
+                models=["gemini-decision-2", "gemini-4-hydrogen"],
+            )
+            # Configure utility_default with a valid decision model to verify NO fallback to utility_default
+            await _set_route(
+                db,
+                purpose="utility_default",
+                provider_id="prov_relay_resp",
+                provider_key_id=k_resp,
+                model_id="gemini-decision-2",
+            )
+
+            wi = WireInspector(db, settings)
+            client = DecisionClient(db, settings, secrets=secrets, wire_inspector=wi, http_client=stub_http)
+            questions = {
+                "q_choice": DecisionQuestion(
+                    type="choice", instructions="Proceed?", criteria={"yes": "Yes", "no": "No"}
+                ),
+                "q_noul": DecisionQuestion(type="noul", instructions="Confidence?"),
+            }
+
+            # 1) openai_responses + .../v1 + gemini-decision-2 -> POST .../v1beta/decisions + x-goog-api-key + input
+            await _set_route(
+                db,
+                purpose="air_judge_a",
+                provider_id="prov_relay_resp",
+                provider_key_id=k_resp,
+                model_id="gemini-decision-2",
+            )
+            resolved_gem = await client.resolve_decision_route("air_judge_a")
+            assert resolved_gem is not None
+            assert resolved_gem["protocol"] == "decision_gemini"
+            assert resolved_gem["provider_protocol"] == "openai_responses"
+
+            res_gem = await client.decide(purpose="air_judge_a", state="Room state A", questions=questions)
+            assert res_gem.protocol == "decision_gemini"
+            assert res_gem.model_id == "gemini-decision-2"
+            assert res_gem.usage == {"input_tokens": 146, "output_tokens": 0, "total_tokens": 146}
+            assert len(captured) == 1
+            req1 = captured[0]
+            assert req1["url"] == "https://relay-resp.example.test/v1beta/decisions"
+            assert req1["headers"].get("x-goog-api-key") == "sk-relay-resp-key-01"
+            assert "authorization" not in req1["headers"]
+            assert req1["body"]["model"] == "gemini-decision-2"
+            assert req1["body"]["input"] == "Room state A"
+            assert "state" not in req1["body"]
+            trace1 = await wi.get_trace(res_gem.trace_id)
+            assert trace1 is not None
+            assert trace1["manifest"]["provider_protocol"] == "openai_responses"
+            assert trace1["wire_request"]["protocol"] == "decision_gemini"
+            assert trace1["wire_request"]["headers"]["x-goog-api-key"] == "[REDACTED]"
+
+            # 2) openai_chat + jev-latest & openai_responses + Decider-Flash -v1.3 -> POST .../v1/systemone + Bearer + state
+            for pid, kid, mid, expected_url, expected_auth in (
+                (
+                    "prov_relay_chat",
+                    k_chat,
+                    "jev-latest",
+                    "https://relay-chat.example.test/v1/systemone",
+                    "Bearer sk-relay-chat-key-02",
+                ),
+                (
+                    "prov_relay_resp",
+                    k_resp,
+                    "Decider-Flash -v1.3",
+                    "https://relay-resp.example.test/v1/systemone",
+                    "Bearer sk-relay-resp-key-01",
+                ),
+            ):
+                captured.clear()
+                await _set_route(
+                    db,
+                    purpose="air_judge_a",
+                    provider_id=pid,
+                    provider_key_id=kid,
+                    model_id=mid,
+                )
+                res_s1 = await client.decide(purpose="air_judge_a", state="Room state S1", questions=questions)
+                assert res_s1.protocol == "decision_systemone"
+                assert res_s1.model_id == mid
+                assert len(captured) == 1
+                req_s1 = captured[0]
+                assert req_s1["url"] == expected_url
+                assert req_s1["headers"].get("authorization") == expected_auth
+                assert "x-goog-api-key" not in req_s1["headers"]
+                assert req_s1["body"]["model"] == mid
+                assert req_s1["body"]["state"] == "Room state S1"
+                assert "input" not in req_s1["body"]
+
+            # 3) gemini_native + gemini-decision-2 -> /v1beta/decisions; gemini_native + jev-latest -> rejected (None)
+            captured.clear()
+            await _set_route(
+                db,
+                purpose="air_judge_b",
+                provider_id="prov_native_gem",
+                provider_key_id=k_gem,
+                model_id="models/gemini-decision-2",
+            )
+            res_gn = await client.decide(purpose="air_judge_b", state="Native Gem", questions=questions)
+            assert res_gn.protocol == "decision_gemini"
+            assert captured[0]["url"] == "https://gem-native.example.test/v1beta/decisions"
+            assert captured[0]["headers"].get("x-goog-api-key") == "AIzaTestNativeGemKey03"
+            assert captured[0]["body"]["model"] == "gemini-decision-2"
+
+            captured.clear()
+            await _set_route(
+                db,
+                purpose="air_judge_b",
+                provider_id="prov_native_gem",
+                provider_key_id=k_gem,
+                model_id="jev-latest",
+            )
+            assert await client.resolve_decision_route("air_judge_b") is None
+            td_gn_bad = await client.test_decision(
+                provider_id="prov_native_gem",
+                provider_key_id=k_gem,
+                model_id="jev-latest",
+            )
+            assert td_gn_bad["ok"] is False
+            assert td_gn_bad["error_code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+            assert captured == []
+
+            # 4) Reverse guardrails: ordinary chat models on openai_responses / gemini_native -> None & 0 HTTP calls
+            for bad_pid, bad_kid, bad_mid in (
+                ("prov_relay_resp", k_resp, "deepseek-v4.1-flash"),
+                ("prov_relay_resp", k_resp, "gemini-4-hydrogen"),
+                ("prov_relay_chat", k_chat, "gpt-4o"),
+                ("prov_native_gem", k_gem, "gemini-4-hydrogen"),
+            ):
+                caplog.clear()
+                captured.clear()
+                await _set_route(
+                    db,
+                    purpose="air_judge_a",
+                    provider_id=bad_pid,
+                    provider_key_id=bad_kid,
+                    model_id=bad_mid,
+                )
+                with caplog.at_level(logging.INFO, logger="app.llm.decision_client"):
+                    resolved_bad = await client.resolve_decision_route("air_judge_a")
+                assert resolved_bad is None
+                assert any("non-decision protocol" in rec.message for rec in caplog.records)
+                with pytest.raises(AppError) as exc_bad:
+                    await client.decide(purpose="air_judge_a", state="Guardrail", questions=questions)
+                assert exc_bad.value.code == "ERR_DECISION_ROUTE_UNCONFIGURED"
+                td_bad = await client.test_decision(
+                    provider_id=bad_pid,
+                    provider_key_id=bad_kid,
+                    model_id=bad_mid,
+                )
+                assert td_bad["ok"] is False
+                assert td_bad["error_code"] == "ERR_PROTOCOL_PURPOSE_MISMATCH"
+                assert captured == []
+
+            # 5) Compatible generic fallback resolves cleanly, while ordinary chat fallback is ignored
+            await _set_route(
+                db,
+                purpose="air_judge_a",
+                provider_id="prov_relay_resp",
+                provider_key_id=k_resp,
+                model_id="gemini-decision-2",
+                fallback_provider_id="prov_relay_chat",
+                fallback_provider_key_id=k_chat,
+                fallback_model_id="jev-latest",
+            )
+            resolved_with_fb = await client.resolve_decision_route("air_judge_a")
+            assert resolved_with_fb is not None
+            assert resolved_with_fb["protocol"] == "decision_gemini"
+            assert resolved_with_fb["fallback"] is not None
+            assert resolved_with_fb["fallback"]["protocol"] == "decision_systemone"
+
+            await _set_route(
+                db,
+                purpose="air_judge_a",
+                provider_id="prov_relay_resp",
+                provider_key_id=k_resp,
+                model_id="gemini-decision-2",
+                fallback_provider_id="prov_relay_resp",
+                fallback_provider_key_id=k_resp,
+                fallback_model_id="deepseek-v4.1-flash",
+            )
+            resolved_bad_fb = await client.resolve_decision_route("air_judge_a")
+            assert resolved_bad_fb is not None
+            assert resolved_bad_fb["fallback"] is None
+        finally:
+            await db.close()

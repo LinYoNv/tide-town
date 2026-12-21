@@ -34,6 +34,7 @@ from app.world import schedule_service as _schedule_service
 from app.world.rest_gate import has_active_wake_or_hot_chat_hold
 from app.world.schedule_service import (
     _extract_persona_profile,
+    load_active_world_meta,
     load_character_core_card_brief,
     format_slot_time_label,
     get_active_slot_for_time,
@@ -60,6 +61,9 @@ _DELIVERED_SQL: str = (
 
 _PROACTIVE_BLOCKED_SLEEP_STATES: frozenset[str] = frozenset({"asleep", "drowsy"})
 _PROACTIVE_OUTFIT_MAX_CHARS: int = 24
+_HOME_ROOM_ROLES: frozenset[str] = frozenset({"living", "kitchen", "bath", "user_bedroom", "char_bedroom"})
+_GENERIC_ROLE_BEDROOM_RE = re.compile(r"角色\s*[A-Za-z0-9甲乙丙丁一二三四]\s*的?卧室")
+_HOME_PLACE_PREFIX_RE = re.compile(r"主角的家\s*[·•]\s*")
 
 PROACTIVE_DRAFT_SKIP_TOKEN: str = "[SKIP]"
 _SKIP_CODE_FENCE_RE = re.compile(r"```(?:\w+)?\s*([\s\S]*?)\s*```")
@@ -526,6 +530,195 @@ def _extract_outfit_line_from_state(
     return ""
 
 
+def _sanitize_proactive_place_name(place_name: str | None) -> str:
+    """Strip internal home-place placeholder labels before injecting into prompts."""
+    cleaned = " ".join(str(place_name or "").split()).strip()
+    cleaned = _HOME_PLACE_PREFIX_RE.sub("", cleaned).strip()
+    if cleaned == "主角的家":
+        return ""
+    return cleaned
+
+
+def _sanitize_proactive_room_label(
+    *,
+    natural_room: str | None = None,
+    room_id: str | None = None,
+    room_name: str | None = None,
+    room_role: str | None = None,
+    place_name: str | None = None,
+    is_home_place: bool = False,
+) -> str:
+    """Resolve a natural Chinese room label guaranteed free of raw map placeholders."""
+    rid = str(room_id or "").strip()
+    role = str(room_role or "").strip().lower()
+    raw_room = " ".join(str(room_name or "").split()).strip()
+    candidate = " ".join(str(natural_room or "").split()).strip()
+
+    if not candidate:
+        if role == "user_bedroom" or raw_room == "我的卧室" or rid == "home_my_bedroom":
+            candidate = "你的房间"
+        elif _GENERIC_ROLE_BEDROOM_RE.search(raw_room) or (role == "char_bedroom" and not raw_room):
+            candidate = "自己房间"
+        else:
+            candidate = raw_room
+
+    candidate = _HOME_PLACE_PREFIX_RE.sub("", candidate).strip()
+    if _GENERIC_ROLE_BEDROOM_RE.search(candidate):
+        candidate = _GENERIC_ROLE_BEDROOM_RE.sub("自己房间", candidate).strip()
+    if candidate == "主角的家":
+        candidate = "家里"
+    elif candidate == "我的卧室":
+        candidate = "你的房间"
+
+    if candidate:
+        return candidate
+    if is_home_place:
+        return "家里"
+    clean_place = _sanitize_proactive_place_name(place_name)
+    return clean_place or "屋里"
+
+
+def classify_proactive_spatial_relation(
+    *,
+    char_room_id: str | None = None,
+    user_room_id: str | None = None,
+    valid_rooms: dict[str, dict[str, Any]] | None = None,
+    char_place_id: str | None = None,
+    char_place_name: str | None = None,
+    char_room_name: str | None = None,
+    char_room_role: str | None = None,
+    user_place_id: str | None = None,
+    user_place_name: str | None = None,
+    home_place_id: str | None = None,
+    world_name: str | None = None,
+    natural_char_room: str | None = None,
+) -> tuple[Literal["same_room", "same_home", "same_place", "different_place", "unknown_user"], str]:
+    """Classify and format natural same-town/same-house spatial context for proactive prompts.
+
+    Never emits internal map placeholders such as '主角的家·' or '角色A的卧室'.
+    """
+    c_rid = str(char_room_id or "").strip()
+    u_rid = str(user_room_id or "").strip()
+    rooms_map = valid_rooms if isinstance(valid_rooms, dict) else {}
+    c_meta = rooms_map.get(c_rid) or {}
+    u_meta = rooms_map.get(u_rid) or {}
+
+    c_pid = str(char_place_id or c_meta.get("place_id") or "").strip()
+    c_pname_raw = str(char_place_name or c_meta.get("place_name") or "").strip()
+    c_rname_raw = str(char_room_name or c_meta.get("room_name") or c_meta.get("name") or "").strip()
+    c_rrole = str(char_room_role or c_meta.get("room_role") or "").strip().lower()
+    u_pid = str(user_place_id or u_meta.get("place_id") or "").strip()
+    u_pname_raw = str(user_place_name or u_meta.get("place_name") or "").strip()
+    u_rrole = str(u_meta.get("room_role") or "").strip().lower()
+
+    h_pid = str(home_place_id or "").strip()
+    w_name = " ".join(str(world_name or "").split()).strip() or "这个小镇"
+
+    is_char_home = bool(
+        c_pid
+        and (
+            (h_pid and c_pid == h_pid)
+            or (
+                not h_pid
+                and (
+                    c_pid == "home"
+                    or c_pname_raw == "主角的家"
+                    or c_rrole in _HOME_ROOM_ROLES
+                    or (bool(u_pid) and c_pid == u_pid and u_rrole in _HOME_ROOM_ROLES)
+                )
+            )
+        )
+    )
+
+    clean_char_room = _sanitize_proactive_room_label(
+        natural_room=natural_char_room,
+        room_id=c_rid,
+        room_name=c_rname_raw,
+        room_role=c_rrole,
+        place_name=c_pname_raw,
+        is_home_place=is_char_home,
+    )
+    clean_place_name = _sanitize_proactive_place_name(c_pname_raw or u_pname_raw)
+    room_in_place = clean_char_room
+    if clean_place_name and room_in_place.startswith(f"{clean_place_name}的"):
+        trimmed = room_in_place[len(clean_place_name) + 1 :].strip()
+        if trimmed:
+            room_in_place = trimmed
+
+    if c_rid and u_rid and c_rid == u_rid:
+        if is_char_home:
+            return (
+                "same_room",
+                f"你和对方同住在{w_name}，此刻都在家里的{clean_char_room}，共享同一片天空与天气",
+            )
+        if clean_place_name:
+            return (
+                "same_room",
+                f"你和对方同在{w_name}，此刻都在{clean_place_name}的{room_in_place}，共享同一片天空与天气",
+            )
+        return (
+            "same_room",
+            f"你和对方同住在{w_name}，此刻就在同一处地方，共享同一片天空与天气",
+        )
+
+    if c_pid and u_pid and c_pid == u_pid and u_rid and c_rid != u_rid:
+        if is_char_home:
+            return (
+                "same_home",
+                f"你和对方同住在{w_name}，此刻你们都在同一栋家里（你在{clean_char_room}，对方在家里另一间房），共享同一片天空与天气",
+            )
+        if clean_place_name:
+            return (
+                "same_place",
+                f"你和对方同在{w_name}，此刻都在{clean_place_name}（你在{room_in_place}，对方在附近另一处区域），共享同一片天空与天气",
+            )
+        return (
+            "same_place",
+            f"你和对方同在{w_name}，此刻在同一个地点（你在{room_in_place}，对方在附近另一处区域），共享同一片天空与天气",
+        )
+
+    kind: Literal["different_place", "unknown_user"] = (
+        "different_place" if (u_rid and u_pid and c_pid and c_pid != u_pid) else "unknown_user"
+    )
+    return (
+        kind,
+        f"你和对方同住在{w_name}，共享同一片天空与天气（只是此刻不在同一个地方）",
+    )
+
+
+def build_proactive_spatial_relation(
+    *,
+    char_room_id: str | None = None,
+    user_room_id: str | None = None,
+    valid_rooms: dict[str, dict[str, Any]] | None = None,
+    char_place_id: str | None = None,
+    char_place_name: str | None = None,
+    char_room_name: str | None = None,
+    char_room_role: str | None = None,
+    user_place_id: str | None = None,
+    user_place_name: str | None = None,
+    home_place_id: str | None = None,
+    world_name: str | None = None,
+    natural_char_room: str | None = None,
+) -> str:
+    """Return natural Chinese same-town/same-house spatial relation text for proactive prompts."""
+    _, relation_text = classify_proactive_spatial_relation(
+        char_room_id=char_room_id,
+        user_room_id=user_room_id,
+        valid_rooms=valid_rooms,
+        char_place_id=char_place_id,
+        char_place_name=char_place_name,
+        char_room_name=char_room_name,
+        char_room_role=char_room_role,
+        user_place_id=user_place_id,
+        user_place_name=user_place_name,
+        home_place_id=home_place_id,
+        world_name=world_name,
+        natural_char_room=natural_char_room,
+    )
+    return relation_text
+
+
 def build_proactive_draft_context(
     *,
     state_row: Any | None,
@@ -535,18 +728,38 @@ def build_proactive_draft_context(
     town_weather: str = "",
     current_outfit: dict[str, Any] | str | None = None,
     extra_context: str = "",
+    spatial_relation: str = "",
 ) -> str:
     """Trim low-level physiological numbers and verbose outfits before drafting/judging proactive messages.
 
     For non-care intents, energy/hunger/health numbers are NEVER included.
     Even for care intents, only qualitative atmosphere hints are emitted (no raw numeric dumps).
-    Core location, activity, and trigger context are placed first; outfit is kept to a short label.
+    Core location, spatial relation, activity, and trigger context are placed first; outfit is kept short.
     """
     parts: list[str] = []
-    if place_name and room_name:
-        parts.append(f"所在位置：{place_name}·{room_name}")
-    elif room_name:
-        parts.append(f"所在房间：{room_name}")
+    raw_place = " ".join(str(place_name or "").split()).strip()
+    raw_room = " ".join(str(room_name or "").split()).strip()
+    clean_place = _sanitize_proactive_place_name(raw_place)
+    is_home_label = raw_place == "主角的家"
+    clean_room = (
+        _sanitize_proactive_room_label(
+            room_name=raw_room,
+            place_name=raw_place,
+            is_home_place=is_home_label,
+        )
+        if raw_room
+        else ""
+    )
+    if clean_place and clean_room:
+        parts.append(f"所在位置：{clean_place}·{clean_room}")
+    elif is_home_label and clean_room:
+        parts.append(f"所在房间：家里（{clean_room}）" if clean_room != "家里" else "所在房间：家里")
+    elif clean_room:
+        parts.append(f"所在房间：{clean_room}")
+
+    clean_spatial = " ".join(str(spatial_relation or "").split()).strip()
+    if clean_spatial:
+        parts.append(f"空间关系：{clean_spatial}")
 
     mood_parts: list[str] = []
     if state_row is not None:
@@ -587,7 +800,7 @@ def build_proactive_draft_context(
 
     clean_weather = " ".join(str(town_weather or "").split()).strip()
     if clean_weather:
-        parts.append(f"今日天气：{clean_weather}")
+        parts.append(f"小镇今日天气：{clean_weather}（同镇共享）")
 
     parts.extend(mood_parts)
 
@@ -744,6 +957,62 @@ class ProactiveEngine:
                     outfit_line = _compact_outfit_label(legacy_o, max_chars=_PROACTIVE_OUTFIT_MAX_CHARS)
         return town_weather, outfit_line
 
+    async def _resolve_spatial_relation(
+        self,
+        *,
+        state_row: Any | None,
+        user_room_id: str | None = None,
+    ) -> str:
+        """Build real-time same-town/same-house spatial context between character and user."""
+
+        def _get_field(row: Any | None, key: str) -> str:
+            if row is None:
+                return ""
+            try:
+                val = row[key]
+            except (KeyError, IndexError, TypeError):
+                return ""
+            return str(val or "").strip()
+
+        resolved_user_room_id = (
+            str(user_room_id).strip()
+            if user_room_id is not None
+            else (await self._resolve_user_room_id() or "")
+        )
+        user_place_id = ""
+        user_place_name = ""
+        if resolved_user_room_id:
+            user_room_row = await self.db.fetchone(
+                """
+                SELECT r.place_id AS place_id, tp.name AS place_name
+                FROM rooms r
+                LEFT JOIN town_places tp ON tp.id = r.place_id
+                WHERE r.id = ?
+                """,
+                (resolved_user_room_id,),
+            )
+            if user_room_row is not None:
+                user_place_id = _get_field(user_room_row, "place_id")
+                user_place_name = _get_field(user_room_row, "place_name")
+
+        world_meta = await load_active_world_meta(self.db)
+        world_name = str(world_meta.get("name") or "").strip()
+        raw_home_pid = world_meta.get("home_place_id")
+        home_place_id = str(raw_home_pid).strip() if isinstance(raw_home_pid, str) and raw_home_pid.strip() else None
+
+        return build_proactive_spatial_relation(
+            char_room_id=_get_field(state_row, "room_id") or None,
+            user_room_id=resolved_user_room_id or None,
+            char_place_id=_get_field(state_row, "place_id") or None,
+            char_place_name=_get_field(state_row, "place_name") or None,
+            char_room_name=_get_field(state_row, "room_name") or None,
+            char_room_role=_get_field(state_row, "room_role") or None,
+            user_place_id=user_place_id or None,
+            user_place_name=user_place_name or None,
+            home_place_id=home_place_id,
+            world_name=world_name or None,
+        )
+
     async def build_greeting_context(
         self,
         character_id: str,
@@ -752,13 +1021,14 @@ class ProactiveEngine:
         now: datetime | None = None,
         extra_context: str = "",
     ) -> str:
-        """Build weather- and outfit-aware proactive greeting/message context for a character."""
+        """Build weather-, spatial-, and outfit-aware proactive greeting/message context for a character."""
         now_utc = _to_utc_datetime(now)
         tz = _resolve_timezone(await self._get_timezone_name())
         local_date = now_utc.astimezone(tz).strftime("%Y-%m-%d")
         state_row = await self.db.fetchone(
             """
-            SELECT cs.*, r.name AS room_name, tp.name AS place_name
+            SELECT cs.*, r.place_id AS place_id, r.room_role AS room_role,
+                   r.name AS room_name, tp.name AS place_name
             FROM character_states cs
             LEFT JOIN rooms r ON r.id = cs.room_id
             LEFT JOIN town_places tp ON tp.id = r.place_id
@@ -769,6 +1039,7 @@ class ProactiveEngine:
         town_weather, outfit_line = await self._load_weather_and_outfit(
             character_id, local_date, state_row=state_row
         )
+        spatial_relation = await self._resolve_spatial_relation(state_row=state_row)
         return build_proactive_draft_context(
             state_row=state_row,
             intent=intent,
@@ -777,6 +1048,7 @@ class ProactiveEngine:
             town_weather=town_weather,
             current_outfit=outfit_line or None,
             extra_context=extra_context,
+            spatial_relation=spatial_relation,
         )
 
     async def _load_runtime_state(self) -> dict[str, Any]:
@@ -2069,7 +2341,8 @@ class ProactiveEngine:
 
         state_row = await self.db.fetchone(
             """
-            SELECT cs.*, r.name AS room_name, tp.name AS place_name
+            SELECT cs.*, r.place_id AS place_id, r.room_role AS room_role,
+                   r.name AS room_name, tp.name AS place_name
             FROM character_states cs
             LEFT JOIN rooms r ON r.id = cs.room_id
             LEFT JOIN town_places tp ON tp.id = r.place_id
@@ -2229,6 +2502,7 @@ class ProactiveEngine:
             today_str,
             state_row=state_row,
         )
+        spatial_relation = await self._resolve_spatial_relation(state_row=state_row)
         trimmed_context = build_proactive_draft_context(
             state_row=state_row,
             intent=opp.intent,
@@ -2237,6 +2511,7 @@ class ProactiveEngine:
             town_weather=town_weather,
             current_outfit=outfit_line or None,
             extra_context=opp.context_summary,
+            spatial_relation=spatial_relation,
         )
 
         raw_persona = str(char_row["persona_text"] or "")

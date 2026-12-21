@@ -13,7 +13,11 @@ from app.auth.deps import get_container, require_auth
 from app.config import AppError
 from app.db.crypto import SecretManager, mask_secret_tail
 from app.db.database import utc_now_iso
-from app.llm.decision_client import DECISION_PROTOCOLS
+from app.llm.decision_client import (
+    DECISION_PROTOCOLS,
+    DECISION_PURPOSES,
+    infer_decision_protocol_for_model,
+)
 from app.runtime import AppContainer
 
 logger = logging.getLogger(__name__)
@@ -43,7 +47,6 @@ ProviderProtocol = Literal[
 CHAT_PROTOCOLS = frozenset({"openai_chat", "openai_responses", "gemini_native"})
 EMBEDDING_PROTOCOLS = frozenset({"openai_embeddings", "gemini_native", "openai_chat", "openai_responses"})
 RERANK_PROTOCOLS = frozenset({"openai_rerank", "openai_chat", "openai_responses"})
-DECISION_PURPOSES: frozenset[str] = frozenset({"air_judge_a", "air_judge_b"})
 TESTABLE_ROUTE_PURPOSES: tuple[str, ...] = (
     "embedding",
     "rerank",
@@ -469,9 +472,26 @@ _MODEL_TEST_RESULT_DEFAULTS: dict[str, Any] = {
 _TEST_MODE_DISPATCH: dict[str, dict[str, str]] = {
     "openai_embeddings": {"auto": "embedding", "embedding": "embedding"},
     "openai_rerank": {"auto": "rerank", "rerank": "rerank"},
-    "openai_chat": {"auto": "chat", "chat": "chat", "embedding": "embedding", "rerank": "rerank"},
-    "openai_responses": {"auto": "chat", "chat": "chat", "embedding": "embedding", "rerank": "rerank"},
-    "gemini_native": {"auto": "chat", "chat": "chat", "embedding": "embedding"},
+    "openai_chat": {
+        "auto": "chat",
+        "chat": "chat",
+        "embedding": "embedding",
+        "rerank": "rerank",
+        "decision": "decision",
+    },
+    "openai_responses": {
+        "auto": "chat",
+        "chat": "chat",
+        "embedding": "embedding",
+        "rerank": "rerank",
+        "decision": "decision",
+    },
+    "gemini_native": {
+        "auto": "chat",
+        "chat": "chat",
+        "embedding": "embedding",
+        "decision": "decision",
+    },
     "decision_systemone": {"auto": "decision", "decision": "decision"},
     "decision_gemini": {"auto": "decision", "decision": "decision"},
 }
@@ -492,15 +512,63 @@ def _validate_route_protocols(
     protocol_by_pid: dict[str, str],
     name_by_pid: dict[str, str],
 ) -> None:
-    """Reject routes whose primary/fallback provider protocol cannot serve the route purpose."""
+    """Reject routes whose primary/fallback provider protocol (or decision model ID) cannot serve the route purpose."""
     for entry in normalized_items:
         purpose = entry["purpose"]
         allowed = _allowed_protocols_for_purpose(purpose)
-        for pid_field in ("provider_id", "fallback_provider_id"):
+        for pid_field, mid_field in (
+            ("provider_id", "model_id"),
+            ("fallback_provider_id", "fallback_model_id"),
+        ):
             pid = entry[pid_field]
             if pid is None:
                 continue
             protocol = protocol_by_pid.get(pid)
+            model_id = _normalize_optional_str(entry.get(mid_field))
+
+            if purpose in DECISION_PURPOSES:
+                effective_protocol = infer_decision_protocol_for_model(protocol or "", model_id)
+                if effective_protocol is not None:
+                    continue
+                prov_name = name_by_pid.get(pid)
+                prov_label = f"「{prov_name}」({pid})" if prov_name else f"'{pid}'"
+                logger.info(
+                    "Rejected decision route protocol/model mismatch: purpose=%s field=%s provider_id=%s protocol=%s model_id=%r",
+                    purpose,
+                    pid_field,
+                    pid,
+                    protocol,
+                    model_id,
+                )
+                if protocol in CHAT_PROTOCOLS:
+                    if protocol == "gemini_native":
+                        err_msg = (
+                            f"供应商 {prov_label}（协议 '{protocol}'）的模型 '{model_id or ''}' "
+                            f"不能用于决策路由 '{purpose}'：gemini_native 仅支持可识别的 Gemini 决策模型"
+                            "（如 gemini-decision-*），普通对话模型或 Jev 模型不可用于读空气"
+                        )
+                    else:
+                        err_msg = (
+                            f"供应商 {prov_label}（协议 '{protocol}'）的模型 '{model_id or ''}' "
+                            f"不是可识别的决策模型，不能用于决策路由 '{purpose}'："
+                            "请改用决策模型名（如 gemini-decision-* / jev-* / Decider-*）或新建专用决策协议供应商"
+                        )
+                else:
+                    err_msg = f"供应商 {prov_label} 的协议 '{protocol}' 不能用于模型路由 '{purpose}'"
+                raise AppError(
+                    "ERR_PROTOCOL_PURPOSE_MISMATCH",
+                    err_msg,
+                    status_code=400,
+                    detail={
+                        "purpose": purpose,
+                        pid_field: pid,
+                        mid_field: model_id,
+                        "protocol": protocol,
+                        "allowed_protocols": sorted(DECISION_PROTOCOLS),
+                        "compatible_protocols": sorted(DECISION_PROTOCOLS | CHAT_PROTOCOLS),
+                    },
+                )
+
             if protocol not in allowed:
                 prov_name = name_by_pid.get(pid)
                 prov_label = f"「{prov_name}」({pid})" if prov_name else f"'{pid}'"
@@ -926,7 +994,8 @@ async def update_provider(
             # a protocol switch must not strand routes that reference this provider.
             async with conn.execute(
                 """
-                SELECT purpose, provider_id, fallback_provider_id FROM model_routes
+                SELECT purpose, provider_id, model_id, fallback_provider_id, fallback_model_id
+                FROM model_routes
                 WHERE provider_id = ? OR fallback_provider_id = ?
                 """,
                 (provider_id, provider_id),
@@ -937,7 +1006,9 @@ async def update_provider(
                     {
                         "purpose": r["purpose"],
                         "provider_id": provider_id if r["provider_id"] == provider_id else None,
+                        "model_id": r["model_id"] if r["provider_id"] == provider_id else None,
                         "fallback_provider_id": provider_id if r["fallback_provider_id"] == provider_id else None,
+                        "fallback_model_id": r["fallback_model_id"] if r["fallback_provider_id"] == provider_id else None,
                     }
                     for r in route_rows
                 ],
@@ -1179,6 +1250,31 @@ async def test_provider_model(
         return await container.llm_client.test_model(provider_id, model_id, key_id=key_id)
 
     if mode == "decision":
+        inferred_protocol = infer_decision_protocol_for_model(protocol, model_id)
+        if inferred_protocol is None:
+            logger.info(
+                "Rejected provider test-model decision mismatch: provider_id=%s protocol=%s model_id=%s",
+                provider_id,
+                protocol,
+                model_id,
+            )
+            hint = (
+                "该协议仅支持可识别的 Gemini 决策模型（如 gemini-decision-*），或请新建专用决策协议供应商"
+                if protocol == "gemini_native"
+                else "普通对话模型不支持决策连通性测试；请使用可识别的决策模型名（如 gemini-decision-* / jev-* / Decider-*），或新建专用决策协议供应商"
+            )
+            raise AppError(
+                "ERR_PROTOCOL_PURPOSE_MISMATCH",
+                f"协议 '{protocol}' 下的模型 '{model_id}' 不支持决策连通测试：{hint}",
+                status_code=400,
+                detail={
+                    "provider_id": provider_id,
+                    "protocol": protocol,
+                    "model_id": model_id,
+                    "test_mode": payload.test_mode,
+                    "allowed_protocols": sorted(DECISION_PROTOCOLS),
+                },
+            )
         decision_client, is_transient = _get_decision_client(container)
         try:
             raw = await decision_client.test_decision(

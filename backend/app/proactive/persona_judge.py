@@ -105,6 +105,30 @@ _NON_SELF_OR_NEGATION_PREFIX_RE = re.compile(
     r"没|还没|没有|别|不要|想|打算|准备|计划|快要|如果|要是|假如|听说|好像)\s*$"
 )
 
+# Unambiguous long-distance weather / timezone phrasing treating a co-resident as remote.
+# Deliberately narrow so normal local spatial expressions ("你那边忙完没", "我待会儿去你那边",
+# "往你那边蹭了蹭", "你那边几点方便/下班") are never falsely intercepted.
+_REMOTE_LOCATION_WEATHER_TIME_RE = re.compile(
+    r"(?P<phrase>"
+    r"(?:(?:你那边|你那儿|你那里)"
+    r"(?:现在|此刻|今天|最近|这会儿|外头|外面)?"
+    r"(?:也|还|是不是|会不会|是什么|很|挺|太|有点)?"
+    r"(?:"
+    r"冷不冷|热不热|冷[吗嘛么]|热[吗嘛么]|"
+    r"下没下雪|下没下雨|"
+    r"(?:在|有没有|有没|没)?(?:下雪|下雨|下大雪|下小雪|下大雨|下小雨|飘雪|刮风|刮大风|起风|打雷|出太阳|放晴)|"
+    r"(?:是)?(?:晴天|阴天|雨天|雪天)|"
+    r"天气|气温|温度|降温|回暖|"
+    r"天黑了|天亮了|"
+    r"几点(?:钟)?(?:了|啦|呀|啊|呢){0,2}(?=$|[？?！!。，,\s])"
+    r"))"
+    r"|"
+    r"(?:你(?:那(?:个|座)?|所在的?)(?:城市|地方)"
+    r".{0,6}"
+    r"(?:冷不冷|热不热|冷[吗嘛么]|热[吗嘛么]|下雪|下雨|刮风|天气|气温|温度|降温|几点(?:钟)?(?:了|啦|呀|啊|呢){0,2}(?=$|[？?！!。，,\s])))"
+    r")"
+)
+
 _PERSONA_JUDGE_SYSTEM_PROMPT = (
     "你是一位严格、客观、只读的二次元角色主动消息质检裁判。\n"
     "你的唯一职责是判断候选主动消息草稿是否应该发给用户，严禁改写草稿正文。\n"
@@ -117,7 +141,11 @@ _PERSONA_JUDGE_SYSTEM_PROMPT = (
     "4. 【反复读硬规则】若「最近已发主动消息摘要」中存在对方尚未回复的主动消息，"
     "且本次草稿与近期未回复主动消息高度重复、复读同一物品/话题/梗（例如连续围绕同一杯饮品、同一件事或反复催回复），"
     '必须直接判低分（<=30）并输出 decision="drop"；\n'
-    "5. 若内容生硬、出戏、与当前日程明显矛盾、胡编未发生事实或质量不足，必须判 drop。\n"
+    "5. 【同镇空间一致硬规则】角色与用户同住一个小镇（甚至此刻就在同一栋屋檐下或同一地点），共享同一片天气与本地时间；"
+    "若草稿把用户当成异地网友问「你那边冷不冷」「你那边下雨/下雪了吗」「你那边天气怎么样」「你那边几点了」等异地天气或时差套话，"
+    '必须判低分（<=35）并输出 decision="drop"；'
+    "同时注意：正常的本地空间日常口语（如「你那边忙完没」「我待会儿去你那边」「往你那边蹭了蹭」）完全合理，不得误杀；\n"
+    "6. 若内容生硬、出戏、与当前日程明显矛盾、胡编未发生事实或质量不足，必须判 drop。\n"
     "只输出严格合法的 JSON 对象，不要附加任何解释或多余文字：\n"
     '{"decision": "send" | "drop", "score": 0..100, "reason": "简短中文原因"}'
 )
@@ -215,6 +243,20 @@ def detect_unverified_self_claim(draft: str, has_execution_receipt: bool) -> str
             return f"unverified_self_claim: 无真实执行回执却自述已完成现实动作（命中: {claim_text}）"
 
     return None
+
+
+def detect_remote_location_mismatch(draft: str) -> str | None:
+    """Detect unambiguous long-distance weather/timezone questions that break same-town immersion.
+
+    Returns a descriptive rejection reason if intercepted, or ``None`` when allowed.
+    """
+    if not draft or not draft.strip():
+        return None
+    match = _REMOTE_LOCATION_WEATHER_TIME_RE.search(draft)
+    if match is None:
+        return None
+    phrase = match.group("phrase")
+    return f"remote_location_mismatch: 同镇/同屋设定下出现异地天气或时差问句（命中: {phrase}）"
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
@@ -457,6 +499,22 @@ class PersonaJudge:
                 source="unverified_claim_rule",
             )
 
+        remote_violation = detect_remote_location_mismatch(draft)
+        if remote_violation is not None:
+            logger.info(
+                "PersonaJudge pre-guard blocked remote-location phrasing: character_id=%s intent=%s reason=%s",
+                character_id,
+                intent,
+                remote_violation,
+            )
+            return PersonaJudgeVerdict(
+                allow=False,
+                decision="drop",
+                score=15,
+                reason=remote_violation,
+                source="remote_location_rule",
+            )
+
         if self.llm_client is None:
             logger.warning(
                 "PersonaJudge fail-closed drop (llm_client unavailable): character_id=%s intent=%s",
@@ -473,7 +531,7 @@ class PersonaJudge:
 
         persona_snippet = (persona_excerpt or "")[:DEFAULT_PERSONA_EXCERPT_MAX_CHARS]
         bio_snippet = (short_bio or "")[:160]
-        ctx_snippet = (context_summary or "")[:450]
+        ctx_snippet = (context_summary or "")[:650]
         local_time_snippet = " ".join(str(local_time_text or "").split()).strip()[:40]
         sleep_state_snippet = str(sleep_state or "").strip().lower()[:24]
         schedule_snippet = " ".join(str(current_schedule_activity or "").split()).strip()[:160]

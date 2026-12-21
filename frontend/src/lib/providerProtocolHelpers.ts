@@ -2,8 +2,8 @@
  * Pure helpers for provider protocols, model capabilities and model-list ownership.
  *
  * Strictly DOM-free so `node --test` can exercise them directly. The capability
- * matrix mirrors the backend contract (`backend/app/api/providers.py`
- * CHAT_PROTOCOLS / EMBEDDING_PROTOCOLS / RERANK_PROTOCOLS / DECISION_PROTOCOLS).
+ * matrix and decision model inference rules mirror the backend contract
+ * (`backend/app/api/providers.py` & `backend/app/llm/decision_client.py`).
  */
 import type {
   ModelPurpose,
@@ -27,10 +27,28 @@ export const PROVIDER_PROTOCOLS: readonly ProviderProtocol[] = [
   'decision_gemini',
 ];
 
+export type DecisionProtocol = 'decision_systemone' | 'decision_gemini';
+
 export const DECISION_PROTOCOLS: ReadonlySet<ProviderProtocol> = new Set<ProviderProtocol>([
   'decision_systemone',
   'decision_gemini',
 ]);
+
+/**
+ * Matches Gemini Decisions model IDs (e.g. `gemini-decision-2`, `gemini-decision-1`,
+ * `models/gemini-decision-2`, `google/gemini-decision-2`), excluding chat models like
+ * `gemini-4-neon` or `gemini-2.5-flash`. Mirrors backend `GEMINI_DECISION_MODEL_RE`.
+ */
+export const GEMINI_DECISION_MODEL_RE =
+  /(?:^|[/:\s_-])gemini[-_\s]?decision(?:$|[-_\s.:/\d])/i;
+
+/**
+ * Matches SystemOne / Jev / Decider decision model IDs (e.g. `jev-latest`, `jev-1.14.0`,
+ * `jev-preview`, `Decider-Flash -v1.3`, `decider-flash-v1.3`), excluding general chat models.
+ * Mirrors backend `SYSTEMONE_DECISION_MODEL_RE`.
+ */
+export const SYSTEMONE_DECISION_MODEL_RE =
+  /(?:^|[/:\s])(?:jev(?:$|[-_\s.:/\d])|decider(?:$|[-_\s.:/\d]))/i;
 
 const PROVIDER_PROTOCOL_SET: ReadonlySet<string> = new Set(PROVIDER_PROTOCOLS);
 
@@ -38,8 +56,40 @@ export function isProviderProtocol(value: unknown): value is ProviderProtocol {
   return typeof value === 'string' && PROVIDER_PROTOCOL_SET.has(value);
 }
 
-export function isDecisionProtocol(value: unknown): value is 'decision_systemone' | 'decision_gemini' {
+export function isDecisionProtocol(value: unknown): value is DecisionProtocol {
   return typeof value === 'string' && DECISION_PROTOCOLS.has(value as ProviderProtocol);
+}
+
+/**
+ * Infers the effective decision wire protocol for a `(protocol, modelId)` pair.
+ * Mirrors backend `infer_decision_protocol_for_model`:
+ * - Dedicated decision protocols return themselves (any custom model ID allowed).
+ * - `gemini_native` only recognises `GEMINI_DECISION_MODEL_RE` -> `'decision_gemini'`.
+ * - `openai_chat` / `openai_responses` recognise both Gemini Decisions and SystemOne/Jev/Decider.
+ * - Retrieval-only protocols (`openai_embeddings`, `openai_rerank`) always return `null`.
+ */
+export function inferDecisionProtocolForModel(
+  protocol: ProviderProtocol,
+  modelId: string | null | undefined,
+): DecisionProtocol | null {
+  if (protocol === 'decision_systemone' || protocol === 'decision_gemini') {
+    return protocol;
+  }
+  const cleaned = typeof modelId === 'string' ? modelId.trim() : '';
+  if (!cleaned) return null;
+  if (protocol === 'gemini_native') {
+    return GEMINI_DECISION_MODEL_RE.test(cleaned) ? 'decision_gemini' : null;
+  }
+  if (protocol === 'openai_chat' || protocol === 'openai_responses') {
+    if (GEMINI_DECISION_MODEL_RE.test(cleaned)) return 'decision_gemini';
+    if (SYSTEMONE_DECISION_MODEL_RE.test(cleaned)) return 'decision_systemone';
+    return null;
+  }
+  return null;
+}
+
+export function getDecisionProtocolEndpointHint(decisionProtocol: DecisionProtocol): string {
+  return decisionProtocol === 'decision_gemini' ? '/v1beta/decisions' : '/systemone';
 }
 
 export interface ProtocolOption {
@@ -192,9 +242,9 @@ export interface ProtocolCapabilities {
 }
 
 const CAPABILITY_MATRIX: Record<ProviderProtocol, Record<ModelCapability, boolean>> = {
-  openai_chat: { chat: true, embedding: true, rerank: true, decision: false },
-  openai_responses: { chat: true, embedding: true, rerank: true, decision: false },
-  gemini_native: { chat: true, embedding: true, rerank: false, decision: false },
+  openai_chat: { chat: true, embedding: true, rerank: true, decision: true },
+  openai_responses: { chat: true, embedding: true, rerank: true, decision: true },
+  gemini_native: { chat: true, embedding: true, rerank: false, decision: true },
   openai_embeddings: { chat: false, embedding: true, rerank: false, decision: false },
   openai_rerank: { chat: false, embedding: false, rerank: true, decision: false },
   decision_systemone: { chat: false, embedding: false, rerank: false, decision: true },
@@ -231,8 +281,8 @@ const EMBEDDING_MODEL_RE = /embed|bge-m3|\bbge-(?:large|base|small)\b|\be5-|\bgt
 
 /**
  * Which capability a single model row represents (drives its tag and test mode).
- * Dedicated protocols are authoritative; general protocols infer from well-known
- * model-id patterns and fall back to chat.
+ * Dedicated protocols are authoritative; general protocols check decision models
+ * first, then rerank / embedding patterns, and fall back to chat.
  */
 export function resolveModelCapability(
   protocol: ProviderProtocol,
@@ -240,6 +290,9 @@ export function resolveModelCapability(
 ): ModelCapability {
   const caps = getProtocolCapabilities(protocol);
   if (!caps.chat) return caps.primary;
+  if (caps.decision && inferDecisionProtocolForModel(protocol, modelId) !== null) {
+    return 'decision';
+  }
   if (caps.rerank && RERANK_MODEL_RE.test(modelId)) return 'rerank';
   if (caps.embedding && EMBEDDING_MODEL_RE.test(modelId)) return 'embedding';
   return 'chat';
@@ -250,6 +303,52 @@ export function getPurposeCapability(purpose: ModelPurpose): ModelCapability {
   if (purpose === 'rerank') return 'rerank';
   if (purpose === 'air_judge_a' || purpose === 'air_judge_b') return 'decision';
   return 'chat';
+}
+
+/**
+ * Joint `(protocol, modelId)` compatibility check for a model route purpose.
+ * For `air_judge_a / air_judge_b`:
+ * - When `modelId` is non-empty, requires `inferDecisionProtocolForModel(protocol, modelId) !== null`.
+ * - When `modelId` is not chosen yet, accepts any protocol with `decision` capability.
+ * For all other purposes, delegates to `getProtocolCapabilities(protocol)[capability]`.
+ */
+export function isProviderModelCompatibleWithPurpose(
+  protocol: ProviderProtocol,
+  modelId: string | null | undefined,
+  purpose: ModelPurpose,
+): boolean {
+  const capability = getPurposeCapability(purpose);
+  if (capability === 'decision') {
+    const cleaned = typeof modelId === 'string' ? modelId.trim() : '';
+    if (cleaned) {
+      return inferDecisionProtocolForModel(protocol, cleaned) !== null;
+    }
+    return getProtocolCapabilities(protocol).decision;
+  }
+  return getProtocolCapabilities(protocol)[capability];
+}
+
+/**
+ * Collects deduplicated decision-compatible model IDs configured on a provider
+ * (from enabled key groups when present, otherwise from `provider.models`).
+ */
+export function getProviderDecisionModels(provider: Provider): string[] {
+  const groups = provider.key_groups ?? [];
+  const source =
+    groups.length > 0
+      ? groups.filter((g) => g.enabled).flatMap((g) => g.models ?? [])
+      : (provider.models ?? []);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of source) {
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    if (!id || seen.has(id)) continue;
+    if (inferDecisionProtocolForModel(provider.protocol, id) !== null) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
 }
 
 export interface ProviderOptionGroup {
@@ -268,7 +367,9 @@ export interface PartitionedProviders {
 /**
  * Filters & groups providers for a route `<select>`:
  * - text purposes (and their fallbacks): chat-capable protocols only, flat.
- * - air_judge_a / air_judge_b: decision protocols only (`decision_systemone` / `decision_gemini`).
+ * - air_judge_a / air_judge_b: dedicated decision protocols first (`专用 · 决策模型`),
+ *   then general compatible protocols (`通用兼容`), prioritising general providers
+ *   that already have at least one recognisable decision model configured.
  * - embedding / rerank: dedicated protocol first, general compatible protocols after.
  * A saved selection with an incompatible protocol is surfaced as `mismatch`
  * so the UI can keep and flag it instead of silently clearing the route.
@@ -290,7 +391,29 @@ export function partitionProvidersForPurpose(
   if (capability === 'chat') {
     groups = [{ key: 'all', label: null, providers: allowed }];
   } else if (capability === 'decision') {
-    groups = [{ key: 'dedicated', label: '专用 · 决策模型', providers: allowed }];
+    const dedicated = allowed.filter((p) => isDecisionProtocol(p.protocol));
+    const general = allowed.filter((p) => !isDecisionProtocol(p.protocol));
+    const withDecisionModels: Provider[] = [];
+    const withoutDecisionModels: Provider[] = [];
+    for (const p of general) {
+      if (getProviderDecisionModels(p).length > 0) {
+        withDecisionModels.push(p);
+      } else {
+        withoutDecisionModels.push(p);
+      }
+    }
+    groups = [
+      {
+        key: 'dedicated',
+        label: '专用 · 决策模型',
+        providers: dedicated,
+      },
+      {
+        key: 'compatible',
+        label: '通用兼容',
+        providers: [...withDecisionModels, ...withoutDecisionModels],
+      },
+    ];
   } else {
     const dedicatedProtocol = DEDICATED_RETRIEVAL_PROTOCOL[capability];
     groups = [
