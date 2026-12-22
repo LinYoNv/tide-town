@@ -37,6 +37,18 @@ from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.memory.classifier import extract_memory_date_tag, extract_planned_target_date
 from app.world import wardrobe_store
 from app.world.calendar_context import build_calendar_summary, get_calendar_context, get_local_now
+from app.world.household_meal_planner import (
+    HouseholdGroup,
+    ensure_household_meal_plan,
+    find_duplicate_meal_cooking_conflicts,
+    format_household_meal_plan_for_character,
+    format_peer_household_kitchen_text,
+    is_household_meal_reference_slot,
+    is_independent_cooking_slot,
+    load_cached_household_meal_plan,
+    order_household_members_for_date,
+    resolve_household_groups,
+)
 from app.world.map_service import get_active_world_id
 from app.world.rest_gate import (
     DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES,
@@ -2936,10 +2948,65 @@ def _evaluate_schedule_guard(
     return same_room_hours, wrong_my_bedroom_hours
 
 
-def _guard_violation_rank(same_room_hours: list[int], wrong_my_bedroom_hours: list[int]) -> tuple[int, int, int]:
-    """Lower tuple means fewer guard violations (prefers drafts passing both thresholds)."""
-    breaches = int(len(same_room_hours) > 8) + int(len(wrong_my_bedroom_hours) >= 4)
-    return (breaches, len(same_room_hours) + len(wrong_my_bedroom_hours), len(wrong_my_bedroom_hours))
+def _guard_violation_rank(
+    same_room_hours: list[int],
+    wrong_my_bedroom_hours: list[int],
+    duplicate_meal_conflicts: list[dict[str, Any]] | None = None,
+) -> tuple[int, int, int, int]:
+    """Lower tuple means fewer guard violations (prefers drafts passing all thresholds)."""
+    dup_count = len(duplicate_meal_conflicts) if duplicate_meal_conflicts else 0
+    breaches = (
+        int(len(same_room_hours) > 8)
+        + int(len(wrong_my_bedroom_hours) >= 4)
+        + int(dup_count > 0)
+    )
+    return (
+        breaches,
+        len(same_room_hours) + len(wrong_my_bedroom_hours) + dup_count * 2,
+        dup_count,
+        len(wrong_my_bedroom_hours),
+    )
+
+
+def _format_routine_hint(
+    default_routine: dict[str, Any],
+    valid_rooms: dict[str, dict[str, Any]],
+) -> str:
+    """Build a concise human-readable Chinese routine summary from default_routine_json."""
+    if not isinstance(default_routine, dict) or not default_routine:
+        return ""
+    parts: list[str] = []
+    wake_h = _parse_optional_hour(default_routine.get("wake_hour"))
+    sleep_h = _parse_optional_hour(default_routine.get("sleep_hour"))
+    if wake_h is not None and sleep_h is not None:
+        night_owl = (sleep_h < wake_h) or (wake_h >= 11) or (0 <= sleep_h <= 4)
+        tag = "（夜猫子/晚睡晚起）" if night_owl else ""
+        parts.append(f"约{wake_h:02d}:00起床、{sleep_h:02d}:00入睡{tag}")
+    elif wake_h is not None:
+        tag = "（晚起）" if wake_h >= 11 else ""
+        parts.append(f"约{wake_h:02d}:00起床{tag}")
+    elif sleep_h is not None:
+        tag = "（熬夜）" if 0 <= sleep_h <= 4 else ""
+        parts.append(f"约{sleep_h:02d}:00入睡{tag}")
+
+    raw_favs = default_routine.get("favorite_rooms")
+    if isinstance(raw_favs, list) and raw_favs:
+        fav_labels: list[str] = []
+        for rid in raw_favs:
+            if not isinstance(rid, str):
+                continue
+            info = valid_rooms.get(rid)
+            if info is None or is_auto_schedule_excluded_room(info):
+                continue
+            rname = str(info.get("room_name") or rid).strip()
+            if rname and rname not in fav_labels:
+                fav_labels.append(rname)
+            if len(fav_labels) >= 3:
+                break
+        if fav_labels:
+            parts.append(f"偏好地点：{'、'.join(fav_labels)}")
+
+    return _truncate_clean("；".join(parts), 100)
 
 
 _DEFAULT_OUTING_POOL: tuple[str, ...] = (
@@ -3723,6 +3790,39 @@ class ScheduleService:
             }
             for r in rows
         }
+
+    async def _resolve_all_household_groups(
+        self,
+        valid_rooms: dict[str, dict[str, Any]],
+        *,
+        world_meta: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, HouseholdGroup], dict[str, dict[str, Any]], dict[str, str]]:
+        """Resolve all cohabiting household groups (>=2 members sharing a kitchen) among enabled characters."""
+        rows = await self.db.fetchall(
+            """
+            SELECT * FROM characters
+            WHERE enabled = 1
+            ORDER BY sort_order ASC, created_at ASC, id ASC
+            """
+        )
+        enabled_chars_by_id: dict[str, dict[str, Any]] = {}
+        bedroom_by_char: dict[str, str] = {}
+        for row in rows:
+            char_dict = dict(row)
+            cid = str(char_dict["id"])
+            enabled_chars_by_id[cid] = char_dict
+            routine = _parse_json_dict(char_dict.get("default_routine_json"))
+            bed_id = await _resolve_character_bedroom(
+                self.db,
+                cid,
+                routine,
+                valid_rooms,
+                world_meta=world_meta,
+            )
+            if bed_id:
+                bedroom_by_char[cid] = bed_id
+        groups_by_place = resolve_household_groups(bedroom_by_char, valid_rooms)
+        return groups_by_place, enabled_chars_by_id, bedroom_by_char
 
     async def _get_character(self, character_id: str) -> dict[str, Any]:
         row = await self.db.fetchone("SELECT * FROM characters WHERE id = ?", (character_id,))
@@ -4698,6 +4798,9 @@ class ScheduleService:
         local_date: str | None = None,
         force_unlocked: bool = False,
         now: datetime | None = None,
+        *,
+        household_meal_plan: dict[str, Any] | None = None,
+        ignore_peer_char_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         """Generate or fill a complete 0..23 daily schedule for one character via schedule_planner."""
         tz = await self._get_timezone()
@@ -4753,9 +4856,42 @@ class ScheduleService:
 
         default_routine = _parse_json_dict(char_row.get("default_routine_json"))
         char_idx = await _get_character_stable_index(self.db, character_id)
-        own_bedroom = await _resolve_character_bedroom(
+        groups_by_place, enabled_chars_by_id, bedroom_by_char = await self._resolve_all_household_groups(
+            valid_rooms,
+            world_meta=world_meta,
+        )
+        own_bedroom = bedroom_by_char.get(character_id) or await _resolve_character_bedroom(
             self.db, character_id, default_routine, valid_rooms, world_meta=world_meta
         )
+        char_place_id = (
+            str(valid_rooms[own_bedroom].get("place_id") or "").strip()
+            if own_bedroom in valid_rooms
+            else ""
+        )
+        candidate_group = groups_by_place.get(char_place_id) if char_place_id else None
+        household_group = (
+            candidate_group
+            if (candidate_group is not None and character_id in candidate_group.member_ids)
+            else None
+        )
+        char_name_map: dict[str, str] = {
+            cid: str(c.get("name") or cid) for cid, c in enabled_chars_by_id.items()
+        }
+        char_name_map.setdefault(character_id, str(char_row.get("name") or character_id))
+
+        # Read-only lookup of cached household meal plan (NEVER triggers a new LLM request here)
+        active_meal_plan: dict[str, Any] | None = None
+        if household_group is not None:
+            if isinstance(household_meal_plan, dict):
+                active_meal_plan = household_meal_plan
+            else:
+                active_meal_plan = await load_cached_household_meal_plan(
+                    self.db,
+                    target_date,
+                    household_group.place_id,
+                    household_group.member_ids,
+                )
+
         default_slots = _build_default_24h_slots(
             char_row,
             valid_rooms,
@@ -4776,10 +4912,12 @@ class ScheduleService:
             _extract_persona_profile(str(char_row.get("persona_text") or "")),
         ) if part)
 
-        # Peer slots: collect full room map for A-4 overlap guard, and deterministically sample 2~3 public anchors
+        # Peer slots: full room map for A-4 overlap guard, full household kitchen/meal visibility,
+        # and deterministically sampled 2~3 public anchors (preserving bathroom encounters untouched).
         peer_rows = await self.db.fetchall(
             """
-            SELECT s.character_id, c.name AS char_name, s.hour, s.start_minute, s.room_id, s.activity
+            SELECT s.character_id, c.name AS char_name, s.hour, s.start_minute,
+                   s.room_id, s.activity, s.detail_note, s.locked_by_user
             FROM schedule_slots s
             JOIN characters c ON c.id = s.character_id
             WHERE s.character_id != ? AND s.local_date = ? AND c.enabled = 1
@@ -4787,25 +4925,100 @@ class ScheduleService:
             """,
             (character_id, target_date),
         )
-        peer_rooms_by_hour: dict[int, set[str]] = {}
-        peer_public_refs: list[dict[str, Any]] = []
-        seen_peer_ref_keys: set[tuple[str, int, str]] = set()
+        norm_ignore_peers: set[str] = {
+            str(cid).strip() for cid in (ignore_peer_char_ids or set()) if str(cid or "").strip()
+        }
+        filtered_peer_rows: list[Any] = []
+        skipped_pending_regen_peer_slots = 0
         for pr in peer_rows:
+            peer_cid = str(pr["character_id"] or "")
+            is_locked_peer = int(pr["locked_by_user"] or 0) == 1
+            if norm_ignore_peers and peer_cid in norm_ignore_peers and not is_locked_peer:
+                skipped_pending_regen_peer_slots += 1
+                continue
+            filtered_peer_rows.append(pr)
+        if skipped_pending_regen_peer_slots > 0:
+            logger.info(
+                "schedule_planner ignored %d unlocked pending-regen peer slot(s) for char=%s date=%s ignore_peers=%s",
+                skipped_pending_regen_peer_slots,
+                character_id,
+                target_date,
+                sorted(norm_ignore_peers),
+            )
+
+        peer_rooms_by_hour: dict[int, set[str]] = {}
+        peer_household_kitchen_slots: list[dict[str, Any]] = []
+        household_kitchen_idx_by_key: dict[tuple[str, int, str], int] = {}
+        household_kitchen_ref_keys: set[tuple[str, int, str]] = set()
+        household_member_set = set(household_group.member_ids) if household_group is not None else set()
+
+        for pr in filtered_peer_rows:
+            peer_cid = str(pr["character_id"] or "")
+            peer_name = str(pr["char_name"] or peer_cid)
             rid = str(pr["room_id"] or "")
             hr = int(pr["hour"])
+            act = str(pr["activity"] or "")
+            note = str(pr["detail_note"] or "")
+            is_locked_peer = int(pr["locked_by_user"] or 0) == 1
             if rid:
                 peer_rooms_by_hour.setdefault(hr, set()).add(rid)
+            if (
+                household_group is not None
+                and peer_cid in household_member_set
+                and is_household_meal_reference_slot(
+                    rid,
+                    act,
+                    note,
+                    kitchen_room_ids=household_group.kitchen_room_ids,
+                    living_room_ids=household_group.living_room_ids,
+                )
+            ):
+                k_key = (peer_cid, hr, rid)
+                entry = {
+                    "character_id": peer_cid,
+                    "character_name": peer_name,
+                    "hour": hr,
+                    "room_id": rid,
+                    "activity": act,
+                    "detail_note": note,
+                    "locked_by_user": is_locked_peer,
+                }
+                existing_idx = household_kitchen_idx_by_key.get(k_key)
+                if existing_idx is None:
+                    household_kitchen_idx_by_key[k_key] = len(peer_household_kitchen_slots)
+                    peer_household_kitchen_slots.append(entry)
+                    household_kitchen_ref_keys.add((peer_name, hr, rid))
+                else:
+                    prev_entry = peer_household_kitchen_slots[existing_idx]
+                    if is_independent_cooking_slot(
+                        rid, act, note, kitchen_room_ids=household_group.kitchen_room_ids
+                    ) and not is_independent_cooking_slot(
+                        prev_entry["room_id"],
+                        prev_entry["activity"],
+                        prev_entry["detail_note"],
+                        kitchen_room_ids=household_group.kitchen_room_ids,
+                    ):
+                        peer_household_kitchen_slots[existing_idx] = entry
+
+        peer_public_refs: list[dict[str, Any]] = []
+        seen_peer_ref_keys: set[tuple[str, int, str]] = set()
+        for pr in filtered_peer_rows:
+            rid = str(pr["room_id"] or "")
+            hr = int(pr["hour"])
+            peer_name = str(pr["char_name"] or pr["character_id"] or "")
             if (
                 rid in valid_rooms
                 and not _is_private_bedroom(valid_rooms[rid])
                 and not is_auto_schedule_excluded_room(valid_rooms[rid])
             ):
-                ref_key = (str(pr["char_name"]), hr, rid)
+                ref_key = (peer_name, hr, rid)
+                if ref_key in household_kitchen_ref_keys:
+                    continue
                 if ref_key not in seen_peer_ref_keys:
                     seen_peer_ref_keys.add(ref_key)
                     peer_public_refs.append(
                         {
-                            "character_name": pr["char_name"],
+                            "character_name": peer_name,
                             "hour": hr,
                             "room_id": rid,
                             "room_label": f"{valid_rooms[rid]['place_name']}·{valid_rooms[rid]['room_name']}",
@@ -4967,6 +5180,41 @@ class ScheduleService:
             "8. 睡眠与清醒表述清晰无歧义：真正睡着、补眠或午睡的时段，请在 activity 中使用明确的睡眠词（如「睡觉/熟睡/深度睡眠/补眠/补觉/午睡/小憩」）；"
             "睡前准备、犯困或赖床未起请明确写出「睡前/准备睡/犯困/赖床」；起床洗漱、换睡衣或刷手机等清醒活动切勿写成睡眠。"
         )
+        if household_group is not None:
+            system_prompt += (
+                "\n9. 同住共餐与厨房分工：你与同住室友共用家里厨房。"
+                "若下方「今日同住家庭餐桌分工」或「同住室友已排定的今日厨房与用餐时段」显示已有室友在同一餐段（约 ±1~2 小时内）下厨做主餐并留饭，"
+                "严禁另起炉灶重做一顿同类主餐——请自然安排一起吃、吃室友留好的热饭、同时间进厨房打下手/备菜摆碗筷，或错开外出吃/吃点心；"
+                "若因夜猫子作息完全错开（相差 3 小时以上），或仅倒水/热饮/吃小零食，可自由安排。"
+                "浴室、客厅等其他家里公共房间照常自然偶遇，不受限制。"
+            )
+
+        meal_plan_text = (
+            format_household_meal_plan_for_character(
+                active_meal_plan,
+                character_id=character_id,
+                char_name_map=char_name_map,
+                valid_rooms=valid_rooms,
+                group=household_group,
+            )
+            if (household_group is not None and active_meal_plan is not None)
+            else ""
+        )
+        meal_plan_block = (
+            f"今日同住家庭餐桌分工（请优先遵循，勿在他人已主厨的餐段另起炉灶）：\n{meal_plan_text}\n"
+            if meal_plan_text
+            else ""
+        )
+        peer_kitchen_text = (
+            format_peer_household_kitchen_text(peer_household_kitchen_slots, valid_rooms)
+            if (household_group is not None and peer_household_kitchen_slots)
+            else ""
+        )
+        peer_kitchen_block = (
+            f"同住室友已排定的今日厨房与用餐时段（全量参考，请勿在同一餐段重复开火做主餐）：\n{peer_kitchen_text}\n"
+            if peer_kitchen_text
+            else ""
+        )
 
         has_special_day = bool(
             calendar_ctx.get("festival")
@@ -5043,6 +5291,8 @@ class ScheduleService:
                 f"{flavor_continuity}"
                 f"{flavor_fridge}"
                 f"近3天高频复读意象（今日请勿连续复刻）：{repeat_text}\n"
+                f"{meal_plan_block}"
+                f"{peer_kitchen_block}"
                 f"同伴当日零星动向参考（仅作偶遇灵感，严禁逐小时跟随或照抄）：\n{peer_text}\n"
                 f"合法房间列表（room_id 必须严格匹配）：\n{rooms_text}\n"
                 "请输出严格 JSON。"
@@ -5072,6 +5322,10 @@ class ScheduleService:
             "active_plans_count": len(continuity_ctx.get("active_plans") or []),
             "fridge_notes_count": len(fridge_notes),
             "warm_or_special_day_gift_hint": bool(gift_outfit_hint),
+            "household_place_id": household_group.place_id if household_group is not None else None,
+            "household_meal_plan_used": bool(meal_plan_text),
+            "peer_household_kitchen_count": len(peer_household_kitchen_slots),
+            "duplicate_meal_conflicts_initial": 0,
             "slots": [
                 {"slot_key": "planner_system", "rendered_text": system_prompt},
                 {"slot_key": "planner_input", "rendered_text": user_prompt},
@@ -5458,7 +5712,7 @@ class ScheduleService:
                 )
                 final_slots = {h: dict(default_slots[h]) for h in range(24)}
 
-        # A-4: Post-generation overlap & wrong-my-bedroom self-check guard (at most 1 automatic rewrite)
+        # A-4: Post-generation overlap, wrong-my-bedroom & duplicate home-kitchen cooking guard (at most 1 rewrite)
         if not fallback_used:
             same_hours, wrong_bed_hours = _evaluate_schedule_guard(
                 final_slots,
@@ -5467,16 +5721,33 @@ class ScheduleService:
                 locked_hours,
                 user_bedroom_id=user_bedroom_id,
             )
-            if len(same_hours) > 8 or len(wrong_bed_hours) >= 4:
+            meal_guard_locked_hours = (
+                locked_hours | {h for h in existing_by_hour if h < current_hour}
+                if (force_unlocked and is_today)
+                else locked_hours
+            )
+            duplicate_meal_conflicts = (
+                find_duplicate_meal_cooking_conflicts(
+                    final_slots,
+                    peer_household_kitchen_slots,
+                    kitchen_room_ids=household_group.kitchen_room_ids,
+                    locked_hours=meal_guard_locked_hours,
+                )
+                if (household_group is not None and peer_household_kitchen_slots)
+                else []
+            )
+            manifest["duplicate_meal_conflicts_initial"] = len(duplicate_meal_conflicts)
+            if len(same_hours) > 8 or len(wrong_bed_hours) >= 4 or len(duplicate_meal_conflicts) > 0:
                 logger.info(
                     "schedule_planner guard triggered rewrite: char=%s date=%s same_room_hours=%s (count=%d) "
-                    "wrong_my_bedroom_hours=%s (count=%d) own_bedroom=%s",
+                    "wrong_my_bedroom_hours=%s (count=%d) duplicate_meal_conflicts=%d own_bedroom=%s",
                     character_id,
                     target_date,
                     same_hours,
                     len(same_hours),
                     wrong_bed_hours,
                     len(wrong_bed_hours),
+                    len(duplicate_meal_conflicts),
                     own_bedroom,
                 )
                 conflict_notes: list[str] = []
@@ -5492,6 +5763,18 @@ class ScheduleService:
                         f"- 上一版草稿在以下 {len(wrong_bed_hours)} 个时段错误占用了用户卧室 {user_bedroom_id}（{hrs_str}）！"
                         f"睡眠、补觉与私密独处必须回到你的专属卧室 {own_bedroom_label}，不要默认占用 {user_bedroom_id}。"
                     )
+                for conflict in duplicate_meal_conflicts:
+                    c_hour = int(conflict["hour"])
+                    c_act = str(conflict.get("activity") or "独立做饭")
+                    p_name = str(conflict.get("peer_name") or "同住室友")
+                    p_hour = int(conflict["peer_hour"])
+                    p_act = str(conflict.get("peer_activity") or "下厨做饭")
+                    conflict_notes.append(
+                        f"- 上一版草稿在 {c_hour:02d}:00 安排了「{c_act}」，与同住室友 {p_name} 已排定的 "
+                        f"{p_hour:02d}:00「{p_act}」处于同一餐段，属于共用厨房重复开火！"
+                        f"请不要另起炉灶重做一顿主餐——请改为和 {p_name} 一起吃、吃 {p_name} 留好的热饭、"
+                        f"在 {p_hour:02d}:00 进厨房帮 {p_name} 打下手备菜，或改为其他非做饭活动（浴室、客厅日常等其他房间不受限制）。"
+                    )
 
                 rewrite_user_prompt = (
                     active_user_prompt
@@ -5504,6 +5787,8 @@ class ScheduleService:
                     "sfw_retry": sfw_retry_used,
                     "initial_same_room_hours": same_hours,
                     "initial_wrong_my_bedroom_hours": wrong_bed_hours,
+                    "duplicate_meal_conflicts_initial": len(duplicate_meal_conflicts),
+                    "initial_duplicate_meal_conflicts": duplicate_meal_conflicts,
                     "slots": [
                         {"slot_key": "planner_system", "rendered_text": system_prompt},
                         {"slot_key": "planner_rewrite_input", "rendered_text": rewrite_user_prompt},
@@ -5538,8 +5823,20 @@ class ScheduleService:
                         locked_hours,
                         user_bedroom_id=user_bedroom_id,
                     )
-                    init_rank = _guard_violation_rank(same_hours, wrong_bed_hours)
-                    rw_rank = _guard_violation_rank(rw_same, rw_wrong_bed)
+                    rw_dup_meals = (
+                        find_duplicate_meal_cooking_conflicts(
+                            rw_slots,
+                            peer_household_kitchen_slots,
+                            kitchen_room_ids=household_group.kitchen_room_ids,
+                            locked_hours=meal_guard_locked_hours,
+                        )
+                        if (household_group is not None and peer_household_kitchen_slots)
+                        else []
+                    )
+                    init_rank = _guard_violation_rank(
+                        same_hours, wrong_bed_hours, duplicate_meal_conflicts
+                    )
+                    rw_rank = _guard_violation_rank(rw_same, rw_wrong_bed, rw_dup_meals)
                     if rw_rank < init_rank:
                         final_slots = rw_slots
                         missing_hours = rw_missing
@@ -5551,24 +5848,28 @@ class ScheduleService:
                         guard_rewritten = True
                         logger.info(
                             "schedule_planner guard adopted rewrite: char=%s date=%s "
-                            "same_room=%d->%d wrong_my_bedroom=%d->%d",
+                            "same_room=%d->%d wrong_my_bedroom=%d->%d dup_meals=%d->%d",
                             character_id,
                             target_date,
                             len(same_hours),
                             len(rw_same),
                             len(wrong_bed_hours),
                             len(rw_wrong_bed),
+                            len(duplicate_meal_conflicts),
+                            len(rw_dup_meals),
                         )
                     else:
                         logger.info(
                             "schedule_planner guard kept initial draft: char=%s date=%s "
-                            "initial=(same:%d,wrong_bed:%d) rewrite=(same:%d,wrong_bed:%d)",
+                            "initial=(same:%d,wrong_bed:%d,dup_meals:%d) rewrite=(same:%d,wrong_bed:%d,dup_meals:%d)",
                             character_id,
                             target_date,
                             len(same_hours),
                             len(wrong_bed_hours),
+                            len(duplicate_meal_conflicts),
                             len(rw_same),
                             len(rw_wrong_bed),
+                            len(rw_dup_meals),
                         )
                 except Exception as exc:
                     logger.warning(
@@ -5916,6 +6217,368 @@ class ScheduleService:
         schedule["skipped_locked_hours"] = skipped_locked_hours
         schedule["skipped_past_hours"] = skipped_past_hours
         return schedule
+
+    async def generate_coordinated_daily_schedules(
+        self,
+        tasks_spec: list[tuple[str, bool, str]],
+        *,
+        local_date: str | None = None,
+        now: datetime | None = None,
+        char_timeout_seconds: float | None = None,
+        force_meal_plan_regen: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Generate daily schedules with household meal-table coordination and intra-household serialization.
+
+        - Distinct household groups and solo characters execute concurrently via ``asyncio.gather``.
+        - Within each cohabiting household (>=2 tasks in this batch sharing a kitchen):
+          1) Ensures a cached daily household meal plan card (at most 1 cheap LLM call per day & household),
+             gracefully degrading to Scheme A (serial visibility + duplicate-cooking guard) on timeout/error.
+          2) Generates members serially in deterministic date-rotated order, passing ``ignore_peer_char_ids``
+             for later force-regenerated roommates so first movers never read stale unlocked schedules.
+          3) Enforces strict per-member timeout isolation so one slow member never blocks roommates.
+        - Always returns result dicts in the exact original order of ``tasks_spec``.
+        """
+        if not tasks_spec:
+            return []
+
+        tz = await self._get_timezone()
+        local_dt = _resolve_local_dt(tz, now)
+        today_str = local_dt.strftime("%Y-%m-%d")
+        target_date = local_date or today_str
+        if not _DATE_RE.match(target_date):
+            raise AppError(
+                "ERR_INVALID_DATE",
+                f"非法日期格式: {target_date}（需 YYYY-MM-DD）",
+                status_code=400,
+            )
+        target_dt = datetime.combine(date.fromisoformat(target_date), local_dt.timetz())
+        now_utc = local_dt.astimezone(timezone.utc)
+
+        world_meta = await load_active_world_meta(self.db)
+        world_name = str(world_meta.get("name") or "潮汐小镇")
+        valid_rooms = await self._load_valid_rooms()
+        groups_by_place, enabled_chars_by_id, _bedroom_by_char = await self._resolve_all_household_groups(
+            valid_rooms,
+            world_meta=world_meta,
+        )
+
+        char_to_place: dict[str, str] = {}
+        for place_id, grp in groups_by_place.items():
+            for mid in grp.member_ids:
+                char_to_place[mid] = place_id
+
+        group_buckets: dict[str, list[tuple[int, str, bool, str]]] = {}
+        solo_units: list[tuple[int, str, bool, str]] = []
+        for orig_idx, (cid, force_unlocked, reason) in enumerate(tasks_spec):
+            clean_cid = str(cid)
+            pid = char_to_place.get(clean_cid)
+            if pid is not None:
+                group_buckets.setdefault(pid, []).append(
+                    (orig_idx, clean_cid, bool(force_unlocked), str(reason))
+                )
+            else:
+                solo_units.append((orig_idx, clean_cid, bool(force_unlocked), str(reason)))
+
+        active_group_units: list[tuple[HouseholdGroup, list[tuple[int, str, bool, str]]]] = []
+        for pid, items in group_buckets.items():
+            if len(items) >= 2:
+                active_group_units.append((groups_by_place[pid], items))
+            else:
+                solo_units.extend(items)
+
+        # Shared read-only daily context loaded once when at least one household group coordinates
+        calendar_ctx: dict[str, Any] = {}
+        existing_weather = ""
+        fridge_notes: list[str] = []
+        planner_valid_room_ids: set[str] = set()
+        if active_group_units:
+            calendar_ctx = await self._resolve_calendar_context(target_dt)
+            weather_map = await self.db.get_config("town_weather_by_date", {})
+            existing_weather = weather_map.get(target_date, "") if isinstance(weather_map, dict) else ""
+            fridge_notes = await self._load_active_fridge_notes(now_utc)
+            planner_valid_room_ids = {
+                rid for rid, info in valid_rooms.items() if not is_auto_schedule_excluded_room(info)
+            } or set(valid_rooms.keys())
+
+        results_by_index: dict[int, dict[str, Any]] = {}
+
+        async def _run_one_member(
+            cid: str,
+            force_unlocked: bool,
+            reason: str,
+            *,
+            meal_plan: dict[str, Any] | None = None,
+            ignore_peers: set[str] | None = None,
+        ) -> dict[str, Any]:
+            coro = self.generate_daily_schedule(
+                cid,
+                local_date=target_date,
+                force_unlocked=force_unlocked,
+                now=local_dt,
+                household_meal_plan=meal_plan,
+                ignore_peer_char_ids=ignore_peers or None,
+            )
+            try:
+                if char_timeout_seconds is not None:
+                    sched = await asyncio.wait_for(coro, timeout=float(char_timeout_seconds))
+                else:
+                    sched = await coro
+                return {
+                    "character_id": cid,
+                    "reason": reason,
+                    "ok": True,
+                    "timed_out": False,
+                    "error": None,
+                    "schedule": sched,
+                }
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "generate_coordinated_daily_schedules timed out (%.2fs) for char=%s date=%s reason=%s",
+                    float(char_timeout_seconds or 0.0),
+                    cid,
+                    target_date,
+                    reason,
+                )
+                return {
+                    "character_id": cid,
+                    "reason": reason,
+                    "ok": False,
+                    "timed_out": True,
+                    "error": f"timeout after {float(char_timeout_seconds or 0.0):.2f}s",
+                    "schedule": None,
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "generate_coordinated_daily_schedules failed for char=%s date=%s reason=%s err=%s",
+                    cid,
+                    target_date,
+                    reason,
+                    exc,
+                )
+                return {
+                    "character_id": cid,
+                    "reason": reason,
+                    "ok": False,
+                    "timed_out": False,
+                    "error": str(exc),
+                    "exception": exc if isinstance(exc, AppError) else None,
+                    "schedule": None,
+                }
+
+        async def _run_solo_unit(
+            orig_idx: int,
+            cid: str,
+            force_unlocked: bool,
+            reason: str,
+        ) -> None:
+            results_by_index[orig_idx] = await _run_one_member(cid, force_unlocked, reason)
+
+        async def _run_household_group(
+            group: HouseholdGroup,
+            group_tasks: list[tuple[int, str, bool, str]],
+        ) -> None:
+            # Determine if at least one member in this group will actually generate (avoid wasted meal-plan LLM calls on full idempotent no-ops)
+            placeholders = ",".join("?" for _ in group.member_ids)
+            group_slot_rows = await self.db.fetchall(
+                f"""
+                SELECT character_id, hour, start_minute, room_id, activity, detail_note, locked_by_user
+                FROM schedule_slots
+                WHERE local_date = ? AND character_id IN ({placeholders})
+                ORDER BY hour ASC, start_minute ASC
+                """,
+                (target_date, *group.member_ids),
+            )
+            hours_by_char: dict[str, set[int]] = {}
+            for r in group_slot_rows:
+                hours_by_char.setdefault(str(r["character_id"]), set()).add(int(r["hour"]))
+
+            any_needs_generation = any(
+                force_flag or len(hours_by_char.get(cid, set())) < 24
+                for _, cid, force_flag, _ in group_tasks
+            )
+
+            meal_plan: dict[str, Any] | None = None
+            if any_needs_generation or force_meal_plan_regen:
+                force_char_ids = {cid for _, cid, force_flag, _ in group_tasks if force_flag}
+                locked_meal_slots_by_char: dict[str, list[dict[str, Any]]] = {}
+                seen_locked_meal_keys: set[tuple[str, int, str]] = set()
+                existing_kitchen_anchors: list[dict[str, Any]] = []
+                seen_anchor_keys: set[tuple[str, int, str]] = set()
+
+                for r in group_slot_rows:
+                    r_cid = str(r["character_id"])
+                    r_hr = int(r["hour"])
+                    r_rid = str(r["room_id"] or "")
+                    r_act = str(r["activity"] or "")
+                    r_note = str(r["detail_note"] or "")
+                    r_locked = int(r["locked_by_user"] or 0) == 1
+                    if not is_household_meal_reference_slot(
+                        r_rid,
+                        r_act,
+                        r_note,
+                        kitchen_room_ids=group.kitchen_room_ids,
+                        living_room_ids=group.living_room_ids,
+                    ):
+                        continue
+                    r_name = str((enabled_chars_by_id.get(r_cid) or {}).get("name") or r_cid)
+                    if r_locked:
+                        lk_key = (r_cid, r_hr, r_rid)
+                        if lk_key not in seen_locked_meal_keys:
+                            seen_locked_meal_keys.add(lk_key)
+                            locked_meal_slots_by_char.setdefault(r_cid, []).append(
+                                {
+                                    "hour": r_hr,
+                                    "room_id": r_rid,
+                                    "activity": r_act,
+                                    "detail_note": r_note,
+                                }
+                            )
+                    if r_locked or r_cid not in force_char_ids:
+                        anc_key = (r_cid, r_hr, r_rid)
+                        if anc_key not in seen_anchor_keys:
+                            seen_anchor_keys.add(anc_key)
+                            existing_kitchen_anchors.append(
+                                {
+                                    "character_id": r_cid,
+                                    "character_name": r_name,
+                                    "hour": r_hr,
+                                    "room_id": r_rid,
+                                    "activity": r_act,
+                                    "detail_note": r_note,
+                                }
+                            )
+
+                member_briefs: list[dict[str, Any]] = []
+                for mid in group.member_ids:
+                    c_row = enabled_chars_by_id.get(mid) or {}
+                    m_name = str(c_row.get("name") or mid)
+                    m_bio = str(c_row.get("short_bio") or "").strip()
+                    m_routine = _parse_json_dict(c_row.get("default_routine_json"))
+                    routine_hint = _format_routine_hint(m_routine, valid_rooms)
+                    m_persona_clean = _extract_persona_profile(
+                        str(c_row.get("persona_text") or ""),
+                        max_chars=240,
+                    )
+                    persona_parts = [p for p in (m_bio, m_persona_clean) if p]
+                    persona_hint = _truncate_clean("；".join(persona_parts), 160)
+                    try:
+                        cont = await self._load_planner_continuity_context(mid, target_date, now_utc)
+                        active_plans = list(cont.get("active_plans") or [])
+                    except Exception as cont_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed loading continuity context for household meal plan (char=%s): %s",
+                            mid,
+                            cont_exc,
+                        )
+                        active_plans = []
+                    locked_slots = locked_meal_slots_by_char.get(mid, [])
+                    member_briefs.append(
+                        {
+                            "id": mid,
+                            "character_id": mid,
+                            "name": m_name,
+                            "short_bio": m_bio,
+                            "routine_hint": routine_hint,
+                            "persona_hint": persona_hint,
+                            "active_plans": active_plans,
+                            "commitments": active_plans,
+                            "locked_meal_slots": locked_slots,
+                            "locked_kitchen_slots": locked_slots,
+                        }
+                    )
+
+                meal_timeout = (
+                    min(20.0, float(char_timeout_seconds))
+                    if char_timeout_seconds is not None
+                    else 20.0
+                )
+                try:
+                    meal_plan = await ensure_household_meal_plan(
+                        self.db,
+                        self.llm_client,
+                        group=group,
+                        target_date=target_date,
+                        world_name=world_name,
+                        calendar_summary=str(calendar_ctx.get("summary") or target_date),
+                        existing_weather=existing_weather,
+                        fridge_notes=fridge_notes,
+                        member_briefs=member_briefs,
+                        valid_room_ids=planner_valid_room_ids,
+                        existing_kitchen_anchors=existing_kitchen_anchors or None,
+                        force_regenerate=force_meal_plan_regen,
+                        timeout_seconds=meal_timeout,
+                    )
+                except Exception as mp_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Household meal plan coordination degraded to Scheme A (date=%s place=%s): %s",
+                        target_date,
+                        group.place_id,
+                        mp_exc,
+                    )
+                    meal_plan = None
+            else:
+                meal_plan = await load_cached_household_meal_plan(
+                    self.db,
+                    target_date,
+                    group.place_id,
+                    group.member_ids,
+                )
+
+            ordered_cids = order_household_members_for_date(
+                [cid for _, cid, _, _ in group_tasks],
+                target_date,
+                group.place_id,
+            )
+            tasks_by_cid: dict[str, list[tuple[int, str, bool, str]]] = {}
+            for item in group_tasks:
+                tasks_by_cid.setdefault(item[1], []).append(item)
+            ordered_tasks: list[tuple[int, str, bool, str]] = []
+            for cid in ordered_cids:
+                ordered_tasks.extend(tasks_by_cid.get(cid, []))
+
+            for idx, (orig_idx, cid, force_unlocked, reason) in enumerate(ordered_tasks):
+                later_force_ids = {
+                    cid2
+                    for _, cid2, force2, _ in ordered_tasks[idx + 1 :]
+                    if force2 and cid2 != cid
+                }
+                results_by_index[orig_idx] = await _run_one_member(
+                    cid,
+                    force_unlocked,
+                    reason,
+                    meal_plan=meal_plan,
+                    ignore_peers=later_force_ids or None,
+                )
+
+        coros = [
+            *(_run_household_group(grp, g_tasks) for grp, g_tasks in active_group_units),
+            *(
+                _run_solo_unit(orig_idx, cid, force_unlocked, reason)
+                for orig_idx, cid, force_unlocked, reason in solo_units
+            ),
+        ]
+        outcomes = await asyncio.gather(*coros, return_exceptions=True)
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                logger.warning(
+                    "generate_coordinated_daily_schedules unit raised unexpected exception: %s",
+                    outcome,
+                )
+
+        ordered_results: list[dict[str, Any]] = []
+        for orig_idx, (cid, _force_unlocked, reason) in enumerate(tasks_spec):
+            item = results_by_index.get(orig_idx)
+            if item is None:
+                item = {
+                    "character_id": str(cid),
+                    "reason": str(reason),
+                    "ok": False,
+                    "timed_out": False,
+                    "error": "coordination unit did not produce a result",
+                    "schedule": None,
+                }
+            ordered_results.append(item)
+        return ordered_results
 
     # ---- 2. Interactive Real-Time Schedule Revision (4-Gate Pipeline) ----
 

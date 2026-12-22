@@ -406,16 +406,101 @@ async def generate_schedules(
     chars = await container.db.fetchall(
         "SELECT id FROM characters WHERE enabled = 1 ORDER BY sort_order ASC, id ASC"
     )
-    schedules = [
-        await svc.generate_daily_schedule(
-            str(c["id"]),
-            local_date=target_date,
-            force_unlocked=body.force_unlocked,
-            now=local_now,
-        )
+    tasks_spec: list[tuple[str, bool, str]] = [
+        (str(c["id"]), bool(body.force_unlocked), "api_generate_all")
         for c in chars
     ]
-    resolved_date = schedules[0]["local_date"] if schedules else target_date
+    coord_fn = getattr(svc, "generate_coordinated_daily_schedules", None)
+    if not tasks_spec:
+        schedules: list[dict[str, Any]] = []
+    elif callable(coord_fn):
+        outcomes = await coord_fn(
+            tasks_spec,
+            local_date=target_date,
+            now=local_now,
+            force_meal_plan_regen=bool(body.force_unlocked),
+        )
+        schedules = []
+        returned_ids: list[str] = []
+        for item in outcomes:
+            if not isinstance(item, dict):
+                logger.warning(
+                    "POST /api/schedules/generate received invalid coordinated outcome: %r",
+                    item,
+                )
+                raise AppError(
+                    "ERR_SCHEDULE_GENERATE_FAILED",
+                    "批量生成日程失败：协调器返回无效结果",
+                    status_code=500,
+                )
+            cid = str(item.get("character_id") or "")
+            if not item.get("ok"):
+                exc_obj = item.get("exception")
+                if isinstance(exc_obj, AppError):
+                    raise exc_obj
+                err_raw = item.get("error")
+                if isinstance(err_raw, AppError):
+                    raise err_raw
+                timed_out = bool(item.get("timed_out", False))
+                err_msg = str(err_raw or ("timeout" if timed_out else "unknown"))
+                logger.warning(
+                    "POST /api/schedules/generate failed for char=%s date=%s timed_out=%s err=%s",
+                    cid,
+                    target_date,
+                    timed_out,
+                    err_msg,
+                )
+                raise AppError(
+                    "ERR_SCHEDULE_GENERATE_FAILED",
+                    f"生成角色 {cid} 日程失败：{err_msg}",
+                    status_code=500,
+                    detail={
+                        "character_id": cid,
+                        "timed_out": timed_out,
+                        "error": err_msg,
+                    },
+                )
+            sched = item.get("schedule")
+            if not isinstance(sched, dict):
+                logger.warning(
+                    "POST /api/schedules/generate missing schedule payload for char=%s date=%s",
+                    cid,
+                    target_date,
+                )
+                raise AppError(
+                    "ERR_SCHEDULE_GENERATE_FAILED",
+                    f"生成角色 {cid} 日程失败：返回日程为空",
+                    status_code=500,
+                    detail={"character_id": cid},
+                )
+            schedules.append(sched)
+            returned_ids.append(cid)
+        expected_ids = [cid for cid, _force, _reason in tasks_spec]
+        if len(schedules) != len(expected_ids):
+            missing_ids = [cid for cid in expected_ids if cid not in set(returned_ids)]
+            logger.warning(
+                "POST /api/schedules/generate incomplete coordinated outcomes: expected=%s returned=%s missing=%s",
+                expected_ids,
+                returned_ids,
+                missing_ids,
+            )
+            raise AppError(
+                "ERR_SCHEDULE_GENERATE_FAILED",
+                f"批量生成日程结果不完整，缺少角色：{', '.join(missing_ids) or 'unknown'}",
+                status_code=500,
+                detail={"expected_ids": expected_ids, "missing_ids": missing_ids},
+            )
+    else:
+        schedules = [
+            await svc.generate_daily_schedule(
+                str(c["id"]),
+                local_date=target_date,
+                force_unlocked=body.force_unlocked,
+                now=local_now,
+            )
+            for c in chars
+        ]
+    resolved_date = schedules[0].get("local_date", target_date) if schedules else target_date
     return {
         "local_date": resolved_date,
         "schedules": schedules,

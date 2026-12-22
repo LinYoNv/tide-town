@@ -2516,7 +2516,7 @@ class BackgroundLifeScheduler:
         current_hour: int,
         now_iso: str,
     ) -> tuple[list[str], list[str]]:
-        """Ensure 24h schedules exist and self-heal fallback-only future slots concurrently with timeout."""
+        """Ensure 24h schedules exist and self-heal fallback-only future slots with household coordination."""
         now_utc = local_dt.astimezone(timezone.utc)
         now_utc_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
@@ -2659,6 +2659,62 @@ class BackgroundLifeScheduler:
         if not tasks_spec:
             return [], []
 
+        generated_schedules: list[str] = []
+        fallback_healed_schedules: list[str] = []
+
+        coord_fn = getattr(self.schedule_service, "generate_coordinated_daily_schedules", None)
+        if callable(coord_fn):
+            outcomes = await coord_fn(
+                tasks_spec,
+                local_date=today_str,
+                now=local_dt,
+                char_timeout_seconds=char_timeout_s,
+                force_meal_plan_regen=False,
+            )
+            for item in outcomes:
+                if not isinstance(item, dict):
+                    logger.warning(
+                        "background_tick coordinated schedule returned invalid outcome: %r",
+                        item,
+                    )
+                    continue
+                cid = str(item.get("character_id") or "")
+                reason = str(item.get("reason") or "")
+                if not item.get("ok"):
+                    if item.get("timed_out"):
+                        logger.warning(
+                            "background_tick schedule generation timed out (%.1fs) for char=%s date=%s reason=%s",
+                            char_timeout_s,
+                            cid,
+                            today_str,
+                            reason,
+                        )
+                    else:
+                        logger.warning(
+                            "background_tick schedule generation failed for char=%s date=%s reason=%s err=%s",
+                            cid,
+                            today_str,
+                            reason,
+                            item.get("error"),
+                        )
+                    continue
+                res = item.get("schedule")
+                healed_ok = bool(isinstance(res, dict) and not res.get("fallback_used", False))
+                if reason == "missing_slots":
+                    generated_schedules.append(cid)
+                elif reason == "fallback_self_heal":
+                    generated_schedules.append(cid)
+                    if healed_ok:
+                        fallback_healed_schedules.append(cid)
+                else:
+                    logger.warning(
+                        "background_tick coordinated schedule returned unknown reason=%r for char=%s date=%s",
+                        reason,
+                        cid,
+                        today_str,
+                    )
+            return generated_schedules, fallback_healed_schedules
+
         async def _run_one(char_id: str, force_unlocked: bool, reason: str) -> tuple[str, str, bool]:
             try:
                 res = await asyncio.wait_for(
@@ -2696,8 +2752,6 @@ class BackgroundLifeScheduler:
             return_exceptions=True,
         )
 
-        generated_schedules: list[str] = []
-        fallback_healed_schedules: list[str] = []
         for item in outcomes:
             if isinstance(item, Exception):
                 logger.warning("background_tick schedule gather exception: %s", item)

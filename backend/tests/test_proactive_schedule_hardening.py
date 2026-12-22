@@ -822,15 +822,19 @@ async def test_background_life_fallback_self_heal_cap_cooldown_and_concurrent_ti
 
         def _planner_handler(call: dict[str, Any], _n: int) -> Any:
             nonlocal char_a_attempts, char_b_attempts
+            if call["character_id"] is None:
+                return {}
             if call["character_id"] == "char_a":
                 char_a_attempts += 1
                 raise AppError("ERR_UPSTREAM_RATE_LIMITED", "429", status_code=429)
-            char_b_attempts += 1
-            return {
-                "town_weather": "冬日微晴",
-                "daily_outfit": "白色宽大猫耳卫衣配软底拖鞋",
-                "slots": _make_24h_slots("cafe_window", "自愈生成活动"),
-            }
+            if call["character_id"] == "char_b":
+                char_b_attempts += 1
+                return {
+                    "town_weather": "冬日微晴",
+                    "daily_outfit": "白色宽大猫耳卫衣配软底拖鞋",
+                    "slots": _make_24h_slots("cafe_window", "自愈生成活动"),
+                }
+            return {}
 
         stub_llm = _StubLLM(_planner_handler, db=db)
         svc = ScheduleService(
