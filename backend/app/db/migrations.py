@@ -8,12 +8,13 @@ import secrets as py_secrets
 from typing import Any
 
 from app.db.database import Database, utc_now_iso
+from app.world.directed_scene_service import SCENE_SCHEMA_SQL
 from app.llm.route_registry import DEFAULT_MODEL_PURPOSES
 from app.tv.models import DEFAULT_TV_CONFIG, TV_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 BUILTIN_TIDE_TOWN_WORLD_ID = "tide_town"
 BUILTIN_TIDE_TOWN_META: dict[str, Any] = {
@@ -2482,6 +2483,11 @@ async def run_migrations(db: Database) -> None:
 
         # Idempotent v12 -> v13 upgrade: nullable timeline_messages.metadata_json column
         await _migrate_v12_to_v13(conn)
+
+        # v16: durable user-directed character communication (additive, no existing rows changed).
+        for statement in SCENE_SCHEMA_SQL.split(';'):
+            if statement.strip():
+                await conn.execute(statement)
 
         for version in range(1, SCHEMA_VERSION + 1):
             await conn.execute(

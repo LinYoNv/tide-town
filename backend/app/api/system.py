@@ -1373,7 +1373,7 @@ async def get_town_digest(
     backstage_rows = await db.fetchall(
         """
         SELECT trace_id, room_key, created_at FROM timeline_messages
-        WHERE channel = 'backstage' AND recalled_at IS NULL AND created_at >= ? AND created_at < ?
+        WHERE channel = 'backstage' AND room_key NOT LIKE 'backstage:directed:%' AND recalled_at IS NULL AND created_at >= ? AND created_at < ?
         ORDER BY seq ASC
         """,
         (day_start_utc, day_end_utc),

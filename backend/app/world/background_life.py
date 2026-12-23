@@ -1287,6 +1287,7 @@ class BackgroundLifeScheduler:
             FROM timeline_messages
             WHERE recalled_at IS NULL
               AND channel != 'backstage'
+              AND room_key NOT LIKE 'phone:peer:%'
               AND EXISTS (
                 SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
               ){snippet_where_extra}
@@ -2273,6 +2274,7 @@ class BackgroundLifeScheduler:
                 FROM timeline_messages
                 WHERE recalled_at IS NULL
                   AND channel != 'backstage'
+                  AND room_key NOT LIKE 'phone:peer:%'
                   AND is_proactive = 0
                   AND EXISTS (
                     SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
@@ -5542,6 +5544,7 @@ class BackgroundLifeScheduler:
                 WHERE recalled_at IS NULL
                   AND is_proactive = 0
                   AND channel != 'backstage'
+                  AND room_key NOT LIKE 'phone:peer:%'
                   AND (
                     (sender_type = 'character' AND sender_id = ?)
                     OR (

@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api import app_release as app_release_api
 from app.api import auth as auth_api
+from app.api import backstage as backstage_api
 from app.api import characters as characters_api
 from app.api import chat as chat_api
 from app.api import image_gen as image_gen_api
@@ -67,6 +68,7 @@ from app.tv.service import TvService
 from app.world.background_life import BackgroundLifeScheduler
 from app.world.calendar_context import CalendarContextService
 from app.world.encounter_service import RoomEncounterService
+from app.world.directed_scene_service import DirectedSceneService
 from app.world.map_service import MapService
 from app.world.rest_gate import RestGate
 from app.world.schedule_service import ScheduleService
@@ -805,6 +807,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             state_service=state_service,
             ws_hub=ws_hub,
         )
+        directed_scene_service = DirectedSceneService(
+            db=db,
+            settings=cfg,
+            llm_client=llm_client,
+            timeline_service=timeline_service,
+            schedule_service=schedule_service,
+            rest_gate=rest_gate,
+            ws_hub=ws_hub,
+            transit_service=transit_service,
+        )
 
         # M4 services: Fish Audio TTS cache, fail-closed PersonaJudge, PushDispatcher, ProactiveEngine
         tts_service = TTSCacheService(
@@ -835,6 +847,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if backstage_service is not None:
             # BackstageService is constructed before PushDispatcher; bind the shared instance now.
             setattr(backstage_service, "push_dispatcher", push_dispatcher)
+        setattr(directed_scene_service, "push_dispatcher", push_dispatcher)
         proactive_kwargs: dict[str, Any] = {
             "db": db,
             "settings": cfg,
@@ -906,6 +919,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if _accepts_kwarg(TurnOrchestrator, "decision_client"):
             orchestrator_kwargs["decision_client"] = decision_client
         turn_orchestrator = TurnOrchestrator(**orchestrator_kwargs)
+        turn_orchestrator.directed_scene_service = directed_scene_service
         if getattr(turn_orchestrator, "transit_service", None) is None:
             setattr(turn_orchestrator, "transit_service", transit_service)
         if getattr(turn_orchestrator, "tv_service", None) is None:
@@ -1026,6 +1040,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             memory_retriever=memory_retriever,
             memory_summarizer=memory_summarizer,
             backstage_service=backstage_service,
+            directed_scene_service=directed_scene_service,
             tts_service=tts_service,
             proactive_engine=proactive_engine,
             push_dispatcher=push_dispatcher,
@@ -1071,9 +1086,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             image_gen_service is not None,
             tv_service is not None,
         )
+        await directed_scene_service.recover()
         try:
             yield
         finally:
+            await directed_scene_service.shutdown()
             await ops_maintenance.stop()
             await background_life.stop()
             await encounter_service.shutdown()
@@ -1162,6 +1179,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # Mount API routers (map_api before system_api so /api/places, /api/rooms/{id}, /api/map/move-user use MapService+WSHub)
     app.include_router(auth_api.router)
+    app.include_router(backstage_api.router)
     # Deduplicate legacy /api/health route copied from auth_api without mutating auth_api.router
     seen_health = False
     deduped_routes = []

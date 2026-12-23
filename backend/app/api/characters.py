@@ -1594,6 +1594,7 @@ async def get_character_bond_book(
         FROM timeline_messages
         WHERE recalled_at IS NULL
           AND channel IN ('in_person', 'phone')
+          AND room_key NOT LIKE 'phone:peer:%'
           AND (
             (sender_type = 'character' AND sender_id = ?)
             OR (sender_type = 'user' AND EXISTS (

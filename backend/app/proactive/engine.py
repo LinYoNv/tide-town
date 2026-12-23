@@ -1276,6 +1276,7 @@ class ProactiveEngine:
             FROM timeline_messages
             WHERE recalled_at IS NULL
               AND channel != 'backstage'
+              AND room_key NOT LIKE 'phone:peer:%'
               AND is_proactive = 0
               AND EXISTS (
                 SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?

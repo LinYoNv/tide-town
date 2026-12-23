@@ -32,6 +32,8 @@ def format_phone_channel_label(room_key: str | None) -> str:
         return "手机群聊"
     if rk.startswith("phone:dm:"):
         return "手机私聊"
+    if rk.startswith("phone:peer:"):
+        return "同伴手机私聊"
     return "手机消息"
 
 

@@ -5205,6 +5205,40 @@ class TurnOrchestrator:
                             )
                         return
 
+                    scene_service = getattr(self, 'directed_scene_service', None)
+                    if scene_service is not None and content.strip() and not attachments:
+                        scene_spec = await scene_service.recognize(
+                            content,
+                            source_character_ids=list(speaker_targets),
+                            source_room_key=room_key,
+                            cancel_event=run.cancel_event,
+                        )
+                        if scene_spec is not None:
+                            scene = await scene_service.create_scene(
+                                **scene_spec,
+                                source_message_id=user_msg_id,
+                                source_room_key=room_key,
+                                cancel_event=run.cancel_event,
+                            )
+                            report = scene.get('report_message')
+                            # A report may have moved to A's user DM if the user has since left the room.
+                            # Only deliver it on this SSE run when it belongs to this exact conversation.
+                            if report is not None and report.get('room_key') == room_key:
+                                await self._emit_run_event(run, {
+                                    'type': 'character_done',
+                                    'character_id': scene['initiator_id'],
+                                    'message': report,
+                                    'message_id': report['id'],
+                                    'seq': report['seq'],
+                                    'content': report['content'],
+                                    'scene_id': scene['scene_id'],
+                                })
+                            await self._emit_run_event(run, {
+                                'type': 'done', 'room_key': room_key,
+                                'scene_id': scene['scene_id'], 'scene_status': scene['status'],
+                            })
+                            return
+
                     async for event in self._run_character_responses(
                         channel=channel,
                         room_key=room_key,

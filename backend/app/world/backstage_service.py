@@ -842,6 +842,7 @@ class BackstageService:
             SELECT trace_id, room_key, created_at
             FROM timeline_messages
             WHERE channel = 'backstage'
+              AND room_key NOT LIKE 'backstage:directed:%'
               AND recalled_at IS NULL
               AND created_at >= ?
               AND created_at < ?
@@ -890,6 +891,7 @@ class BackstageService:
             LEFT JOIN rooms r ON r.id = tm.room_id
             LEFT JOIN characters c ON c.id = tm.sender_id
             WHERE tm.channel = 'backstage'
+              AND tm.room_key NOT LIKE 'backstage:directed:%'
               AND tm.recalled_at IS NULL
               AND tm.created_at >= ?
               AND tm.created_at < ?

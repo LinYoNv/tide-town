@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Users,
 } from 'lucide-react';
+import { DirectedScenesPanel } from './DirectedScenesPanel';
 import { StorybookAvatar } from '../StorybookAvatar';
 import type { Character, TimelineMessage } from '../../lib/types';
 
@@ -84,7 +85,7 @@ export function groupBackstageMessages(
   messages: TimelineMessage[],
 ): BackstageSceneGroup[] {
   const ordered = messages
-    .filter((m) => !m.recalled_at)
+    .filter((m) => !m.recalled_at && !m.room_key.startsWith('backstage:directed:'))
     .toSorted((a, b) => {
       if (a.seq !== b.seq) return a.seq - b.seq;
       const cmp = (a.created_at || '').localeCompare(b.created_at || '');
@@ -164,6 +165,11 @@ export function BackstageTabView({
       data-testid="backstage-list"
       className="space-y-4 min-w-0"
     >
+      <DirectedScenesPanel
+        charMap={charMap}
+        charNameMap={charNameMap}
+        resolveLocationLabel={resolveLocationLabel}
+      />
       {/* Compact Light Toolbar */}
       <div className="bg-[#FFFDFA] border border-[#E8E0D5] rounded-2xl px-3.5 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
         <div className="flex items-center gap-2.5 min-w-0 flex-1">

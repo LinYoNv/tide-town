@@ -457,6 +457,10 @@ def _format_room_label(room_key: str, room_name: str | None, place_name: str | N
     if room_key.startswith("phone:dm:"):
         cid = room_key.removeprefix("phone:dm:")
         return f"手机私聊·{char_name_map.get(cid, cid)}"
+    if room_key.startswith("phone:peer:"):
+        return "同伴私聊"
+    if room_key.startswith("backstage:directed:"):
+        return "当面委托交流"
     return room_key
 
 
@@ -1723,7 +1727,7 @@ async def search_chat_messages(
     user_display_name = await _load_user_display_name(db)
 
     pattern = f"%{_escape_like(query_text)}%"
-    clauses = ["tm.recalled_at IS NULL", "tm.content LIKE ? ESCAPE '\\'"]
+    clauses = ["tm.recalled_at IS NULL", "tm.room_key NOT LIKE 'phone:peer:%'", "tm.content LIKE ? ESCAPE '\\'"]
     params: list[Any] = [pattern]
 
     if scope == "active":
