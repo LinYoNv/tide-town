@@ -40,6 +40,7 @@ class AppContainer:
     memory_retriever: Any = None
     memory_summarizer: Any = None
     backstage_service: Any = None
+    directed_scene_service: Any = None
     # M4 reserved services
     tts_service: Any = None
     proactive_engine: Any = None

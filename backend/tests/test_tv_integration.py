@@ -474,7 +474,7 @@ async def test_config_tv_cache_dir_and_schema_v12_migration_cascade(tmp_path: Pa
         await run_migrations(db)
         ver_row = await db.fetchone("SELECT MAX(version) AS v FROM schema_migrations")
         assert int(ver_row["v"]) == SCHEMA_VERSION
-        assert SCHEMA_VERSION == 15
+        assert SCHEMA_VERSION == 16
 
         table_row = await db.fetchone(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'tv_message_tags'"

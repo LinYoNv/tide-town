@@ -15,6 +15,7 @@ import { DiaryTabView, type DiaryFilterMode } from '../components/schedule/Diary
 import { DiarySourceDialog, type DiarySourceModalData } from '../components/schedule/ScheduleDialogs';
 import { formatHourMinute } from '../components/schedule/scheduleHelpers';
 import { api, buildApiUrl } from '../lib/api';
+import { listDirectedScenes } from '../lib/directedScenes';
 import { downloadPolaroidPostcard, type PolaroidPostcardInput } from '../lib/polaroidPostcard';
 import type {
   BackgroundTickResult, Character, MemoirBookmarkItem, MemoirDayGroup,
@@ -893,6 +894,7 @@ export function MemoirPage() {
 
   // Backstage state
   const [backstageMessages, setBackstageMessages] = useState<TimelineMessage[]>([]);
+  const [directedSceneCount, setDirectedSceneCount] = useState(0);
   const [loadingBackstage, setLoadingBackstage] = useState(false);
   const [backstageSettled, setBackstageSettled] = useState(false);
   const [ticking, setTicking] = useState(false);
@@ -906,7 +908,7 @@ export function MemoirPage() {
   const [sourceModal, setSourceModal] = useState<DiarySourceModalData | null>(null);
 
   // Sequence guards & mutable refs to prevent stale async responses and redundant re-subscriptions
-  const reqSeqRef = useRef({ memoir: 0, bookmarks: 0, backstage: 0, diary: 0, source: 0 });
+  const reqSeqRef = useRef({ memoir: 0, bookmarks: 0, backstage: 0, directed: 0, diary: 0, source: 0 });
   const renderCommitIdRef = useRef(0);
   renderCommitIdRef.current += 1;
   const lastDiaryEffectCommitRef = useRef(0);
@@ -986,6 +988,7 @@ export function MemoirPage() {
     reqSeqRef.current.memoir += 1;
     reqSeqRef.current.bookmarks += 1;
     reqSeqRef.current.backstage += 1;
+    reqSeqRef.current.directed += 1;
     reqSeqRef.current.diary += 1;
     setMemoir(null);
     setMemoirSettled(false);
@@ -1004,6 +1007,7 @@ export function MemoirPage() {
     setNoteDraftsByMsgId({});
     noteDraftRevRef.current = {};
     setBackstageMessages([]);
+    setDirectedSceneCount(0);
     setLoadingBackstage(false);
     setBackstageSettled(false);
     backstageSucceededRef.current = false;
@@ -1148,6 +1152,17 @@ export function MemoirPage() {
     }
   }, [pushApiError]);
 
+  const fetchDirectedSceneCount = useCallback(async () => {
+    const seq = ++reqSeqRef.current.directed;
+    try {
+      const scenes = await listDirectedScenes({ limit: 30 });
+      if (seq !== reqSeqRef.current.directed) return;
+      setDirectedSceneCount(scenes.length);
+    } catch {
+      // Background tab badge prefetch fails silently; DirectedScenesPanel surfaces visible errors when opened.
+    }
+  }, []);
+
   const fetchDiaryData = useCallback(async (charId: string, silent = false) => {
     if (!charId) return;
     const seq = ++reqSeqRef.current.diary;
@@ -1183,6 +1198,11 @@ export function MemoirPage() {
   }, [fetchBackstageData, activeWorldId]);
 
   useEffect(() => {
+    if (latestRef.current.activeTab === 'backstage') return;
+    void fetchDirectedSceneCount();
+  }, [fetchDirectedSceneCount, activeWorldId]);
+
+  useEffect(() => {
     closeSourceModal();
     if (!selectedCharId) return;
     lastDiaryEffectCommitRef.current = renderCommitIdRef.current;
@@ -1208,28 +1228,72 @@ export function MemoirPage() {
     }
   }, [activeTab, selectedCharId, closeSourceModal, loadMemoir, loadBookmarksTab, fetchBackstageData, fetchDiaryData]);
 
-  // Real-time WebSocket sync for backstage & diary creation inside MemoirPage
+  // Real-time WebSocket sync for backstage, directed scenes & diary creation inside MemoirPage
   useEffect(() => {
-    return townWs.subscribeTypes(['backstage.created', 'diary.created', 'memory.updated'], (msg) => {
-      if (msg.type === 'backstage.created') {
-        void fetchBackstageData(true);
-        if (latestRef.current.activeTab === 'backstage') clearBackstageUnread();
-        else if (latestRef.current.activeTab === 'timeline') void loadMemoir(true);
-        return;
+    let directedDebounceTimer: number | null = null;
+    const scheduleDirectedCountFetch = () => {
+      if (directedDebounceTimer !== null) {
+        window.clearTimeout(directedDebounceTimer);
       }
+      directedDebounceTimer = window.setTimeout(() => {
+        directedDebounceTimer = null;
+        if (latestRef.current.activeTab !== 'backstage') {
+          void fetchDirectedSceneCount();
+        }
+      }, 250);
+    };
 
-      const targetCharId = typeof msg.character_id === 'string' ? msg.character_id.trim() : '';
-      const activeChar = latestRef.current.selectedCharId;
-      const affectsChar = !targetCharId || targetCharId === activeChar;
-      if (affectsChar && activeChar) {
-        void fetchDiaryData(activeChar, true);
-      }
-      if (msg.type === 'diary.created') {
-        if (latestRef.current.activeTab === 'diary') clearDiaryUnread();
-        else if (latestRef.current.activeTab === 'timeline') void loadMemoir(true);
+    const unsubEvents = townWs.subscribeTypes(
+      ['backstage.created', 'backstage.directed.updated', 'diary.created', 'memory.updated'],
+      (msg) => {
+        if (msg.type === 'backstage.created') {
+          void fetchBackstageData(true);
+          if (latestRef.current.activeTab === 'backstage') clearBackstageUnread();
+          else if (latestRef.current.activeTab === 'timeline') void loadMemoir(true);
+          return;
+        }
+
+        if (msg.type === 'backstage.directed.updated') {
+          if (latestRef.current.activeTab !== 'backstage') {
+            scheduleDirectedCountFetch();
+          }
+          return;
+        }
+
+        const targetCharId = typeof msg.character_id === 'string' ? msg.character_id.trim() : '';
+        const activeChar = latestRef.current.selectedCharId;
+        const affectsChar = !targetCharId || targetCharId === activeChar;
+        if (affectsChar && activeChar) {
+          void fetchDiaryData(activeChar, true);
+        }
+        if (msg.type === 'diary.created') {
+          if (latestRef.current.activeTab === 'diary') clearDiaryUnread();
+          else if (latestRef.current.activeTab === 'timeline') void loadMemoir(true);
+        }
+      },
+    );
+
+    const unsubReconnect = townWs.onReconnect(() => {
+      if (latestRef.current.activeTab !== 'backstage') {
+        void fetchDirectedSceneCount();
       }
     });
-  }, [fetchBackstageData, fetchDiaryData, loadMemoir, clearBackstageUnread, clearDiaryUnread]);
+
+    return () => {
+      unsubEvents();
+      unsubReconnect();
+      if (directedDebounceTimer !== null) {
+        window.clearTimeout(directedDebounceTimer);
+      }
+    };
+  }, [
+    fetchBackstageData,
+    fetchDirectedSceneCount,
+    fetchDiaryData,
+    loadMemoir,
+    clearBackstageUnread,
+    clearDiaryUnread,
+  ]);
 
   // URL-synced navigation handlers
   const handleTabChange = useCallback((nextTab: MemoirTab) => {
@@ -1578,6 +1642,7 @@ export function MemoirPage() {
 
   const selectedChar = useMemo(() => enabledChars.find((c) => c.id === selectedCharId) ?? null, [enabledChars, selectedCharId]);
   const backstageSceneCount = useMemo(() => groupBackstageMessages(backstageMessages).length, [backstageMessages]);
+  const totalBackstageTabCount = backstageSceneCount + directedSceneCount;
   const currentDiaries = diaryState.charId === selectedCharId ? diaryState.items : [];
   const isDiaryLoading = loadingDiaries || (Boolean(selectedCharId) && (diaryState.charId !== selectedCharId || !diaryState.settled));
   const diarySelectedDate = customDiaryDate ?? todayStr;
@@ -1616,7 +1681,7 @@ export function MemoirPage() {
       testId: 'memoir-tab-backstage',
       icon: Theater,
       activeIconCls: 'text-[#C86D4E]',
-      badgeCount: backstageSceneCount,
+      badgeCount: totalBackstageTabCount,
       activeBadgeCls: 'bg-[#FCEEE8] text-[#B35B3D]',
       unreadCount: unreadBackstageCount,
       unreadTestId: 'memoir-tab-backstage-unread',
@@ -2124,6 +2189,7 @@ export function MemoirPage() {
             resolveLocationLabel={resolveLocationLabel}
             onTriggerTick={handleTriggerTick}
             onRefresh={() => fetchBackstageData(false)}
+            onDirectedScenesCountChange={setDirectedSceneCount}
           />
         )}
 

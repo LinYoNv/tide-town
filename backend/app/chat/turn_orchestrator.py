@@ -797,6 +797,7 @@ class TurnOrchestrator:
         tv_service: Any = None,
         encounter_service: Any = None,
         decision_client: Any = None,
+        directed_scene_service: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -818,6 +819,7 @@ class TurnOrchestrator:
         self.tv_service = tv_service
         self.encounter_service = encounter_service
         self.decision_client = decision_client
+        self.directed_scene_service = directed_scene_service
 
         self._room_turns: dict[str, _ActiveTurn] = {}
         self._room_turn_counter: dict[str, int] = {}
@@ -847,6 +849,10 @@ class TurnOrchestrator:
     def set_decision_client(self, decision_client: Any) -> None:
         """Bind or update the optional DecisionClient instance."""
         self.decision_client = decision_client
+
+    def set_directed_scene_service(self, directed_scene_service: Any) -> None:
+        """Bind or update the optional DirectedSceneService instance."""
+        self.directed_scene_service = directed_scene_service
 
     def is_room_busy(self, room_key: str) -> bool:
         """Return True if `room_key` currently holds its room lock or has any active uncancelled run."""
@@ -5204,6 +5210,86 @@ class TurnOrchestrator:
                                 {"type": "superseded", "reason": "interrupted_by_new_message"},
                             )
                         return
+
+                    scene_service = getattr(self, "directed_scene_service", None)
+                    if scene_service is not None and content.strip() and not attachments:
+                        recognize_kwargs: dict[str, Any] = {
+                            "source_character_ids": list(speaker_targets),
+                            "source_room_key": room_key,
+                            "cancel_event": run.cancel_event,
+                        }
+                        if _accepts_kwarg(scene_service.recognize, "source_message_id"):
+                            recognize_kwargs["source_message_id"] = user_msg_id
+                        try:
+                            scene_spec = await scene_service.recognize(content, **recognize_kwargs)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            logger.info(
+                                "Directed scene recognize failed (%s); continuing normal chat in room_key=%s",
+                                type(exc).__name__,
+                                room_key,
+                            )
+                            scene_spec = None
+
+                        if run.cancel_event.is_set():
+                            if run.cancel_reason == "stopped_by_user":
+                                await self._emit_run_event(
+                                    run,
+                                    {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"},
+                                )
+                                await self._emit_run_event(
+                                    run,
+                                    {"type": "done", "room_key": room_key, "stopped": True},
+                                )
+                            else:
+                                await self._emit_run_event(
+                                    run,
+                                    {"type": "superseded", "reason": "interrupted_by_new_message"},
+                                )
+                            return
+
+                        if scene_spec is not None:
+                            try:
+                                scene = await scene_service.create_scene(
+                                    **scene_spec,
+                                    source_message_id=user_msg_id,
+                                    source_room_key=room_key,
+                                    run_async=True,
+                                )
+                            except AppError as exc:
+                                logger.info(
+                                    "Directed scene rejected (%s: %s); falling back to normal chat in room_key=%s",
+                                    exc.code,
+                                    exc.message,
+                                    room_key,
+                                )
+                            else:
+                                scene_summary = {
+                                    k: v
+                                    for k, v in scene.items()
+                                    if k not in ("messages", "report_message")
+                                }
+                                await self._emit_run_event(
+                                    run,
+                                    {
+                                        "type": "directed_scene",
+                                        "room_key": room_key,
+                                        "scene": scene_summary,
+                                        "initiator_name": str(scene.get("initiator_name") or ""),
+                                        "target_name": str(scene.get("target_name") or ""),
+                                        "room_name": str(scene.get("room_name") or ""),
+                                    },
+                                )
+                                await self._emit_run_event(
+                                    run,
+                                    {
+                                        "type": "done",
+                                        "room_key": room_key,
+                                        "directed_scene_id": scene["scene_id"],
+                                    },
+                                )
+                                return
 
                     async for event in self._run_character_responses(
                         channel=channel,

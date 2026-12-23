@@ -1002,6 +1002,7 @@ class MemorySummarizer:
         scan_limit = max(batch_size * 4, 40)
         sql_conditions = [
             "tm.recalled_at IS NULL",
+            "tm.sender_type != 'system_event'",
             "tm.seq > ?",
             """EXISTS (
                 SELECT 1 FROM json_each(tm.visible_char_ids_json)
@@ -1018,6 +1019,7 @@ class MemorySummarizer:
                 SELECT COUNT(*) AS cnt
                 FROM timeline_messages
                 WHERE recalled_at IS NULL
+                  AND sender_type != 'system_event'
                   AND room_key = 'phone:group'
                   AND seq > ?
                   AND EXISTS (
@@ -1062,6 +1064,8 @@ class MemorySummarizer:
         # Defense-in-depth visibility & unread sleep-group isolation check in Python
         messages: list[dict[str, Any]] = []
         for r in rows:
+            if str(r["sender_type"] or "") == "system_event":
+                continue
             vis = _parse_json_list(r["visible_char_ids_json"])
             if cid not in vis:
                 continue

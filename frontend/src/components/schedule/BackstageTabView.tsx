@@ -11,6 +11,7 @@ import {
   Users,
 } from 'lucide-react';
 import { StorybookAvatar } from '../StorybookAvatar';
+import { DirectedScenesPanel } from './DirectedScenesPanel';
 import type { Character, TimelineMessage } from '../../lib/types';
 
 const FOCUS_RING =
@@ -44,6 +45,7 @@ export interface BackstageTabViewProps {
   ) => string;
   onTriggerTick: () => void | Promise<void>;
   onRefresh: () => void | Promise<void>;
+  onDirectedScenesCountChange?: (count: number) => void;
 }
 
 function extractBackstageRoomId(msg: TimelineMessage): string | null {
@@ -156,6 +158,7 @@ export function BackstageTabView({
   resolveLocationLabel,
   onTriggerTick,
   onRefresh,
+  onDirectedScenesCountChange,
 }: BackstageTabViewProps) {
   const scenes = useMemo(() => groupBackstageMessages(messages), [messages]);
 
@@ -164,6 +167,13 @@ export function BackstageTabView({
       data-testid="backstage-list"
       className="space-y-4 min-w-0"
     >
+      <DirectedScenesPanel
+        charMap={charMap}
+        charNameMap={charNameMap}
+        resolveLocationLabel={resolveLocationLabel}
+        onScenesCountChange={onDirectedScenesCountChange}
+      />
+
       {/* Compact Light Toolbar */}
       <div className="bg-[#FFFDFA] border border-[#E8E0D5] rounded-2xl px-3.5 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -236,7 +246,7 @@ export function BackstageTabView({
           <div className="space-y-1.5">
             <h3 className="text-sm font-bold text-[#2C2520]">还没有离线幕后小剧场</h3>
             <p className="text-xs text-[#6E6259] leading-relaxed max-w-md mx-auto">
-              当多位角色清醒且恰好同处一个房间、而你离线超过空闲阈值时，后台生活 Tick 会自动记录她们的幕后日常；也可以点下方按钮立即检查一次。
+              当多位角色清醒且恰好同处一个房间、而你离线超过空闲阈值时，后台生活 Tick 会自动记录角色们的幕后日常；也可以点下方按钮立即检查一次。
             </p>
           </div>
           <button

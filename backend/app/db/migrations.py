@@ -13,7 +13,7 @@ from app.tv.models import DEFAULT_TV_CONFIG, TV_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 BUILTIN_TIDE_TOWN_WORLD_ID = "tide_town"
 BUILTIN_TIDE_TOWN_META: dict[str, Any] = {
@@ -112,6 +112,44 @@ _LLM_CALL_TRACES_COLUMNS: tuple[str, ...] = (
     "wire_response_meta",
     "status",
     "created_at",
+)
+
+# Single source of truth for `directed_scenes` (v16): shared by cold-start SCHEMA_SQL and _migrate_v16.
+_DIRECTED_SCENES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS directed_scenes (
+    scene_id TEXT PRIMARY KEY,
+    world_id TEXT NOT NULL,
+    initiator_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    transport TEXT NOT NULL CHECK(transport IN ('phone', 'in_person', 'move')),
+    room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+    directive TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('waiting', 'running', 'completed', 'cancelled', 'failed')),
+    report_status TEXT NOT NULL DEFAULT 'pending' CHECK(report_status IN ('pending', 'sent', 'withheld', 'failed')),
+    report_policy TEXT NOT NULL DEFAULT 'auto' CHECK(report_policy IN ('auto', 'always', 'never')),
+    report_reason TEXT NOT NULL DEFAULT '',
+    wake_target INTEGER NOT NULL DEFAULT 0,
+    source_message_id INTEGER REFERENCES timeline_messages(id) ON DELETE SET NULL,
+    source_room_key TEXT,
+    report_message_id INTEGER REFERENCES timeline_messages(id) ON DELETE SET NULL,
+    error TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT
+)
+""".strip()
+
+_DIRECTED_SCENES_INDEXES_SQL: tuple[str, ...] = (
+    """
+CREATE INDEX IF NOT EXISTS idx_directed_scenes_world_status
+    ON directed_scenes(world_id, status, created_at DESC)
+""".strip(),
+    """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_directed_scenes_source
+    ON directed_scenes(source_message_id)
+    WHERE source_message_id IS NOT NULL
+""".strip(),
 )
 
 SCHEMA_SQL = """
@@ -626,6 +664,10 @@ CREATE TABLE IF NOT EXISTS tv_message_tags (
   created_at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tv_message_tags_room ON tv_message_tags(world_id, room_id, created_at);
+
+-- 31. 用户委托角色间定向互动表（v16）
+""" + _DIRECTED_SCENES_TABLE_SQL + """;
+""" + ";\n".join(_DIRECTED_SCENES_INDEXES_SQL) + """;
 """
 
 DEFAULT_TIDE_TOWN_DAY_PROMPT: str = (
@@ -2366,8 +2408,15 @@ async def _upgrade_v15(
         raise
 
 
+async def _migrate_v16(conn: Any) -> None:
+    """Idempotent v15 -> v16 upgrade: create directed_scenes table and indexes."""
+    await conn.execute(_DIRECTED_SCENES_TABLE_SQL)
+    for idx_sql in _DIRECTED_SCENES_INDEXES_SQL:
+        await conn.execute(idx_sql)
+
+
 async def run_migrations(db: Database) -> None:
-    """Idempotently initialize all business tables + FTS5 + triggers + v2..v15 upgrades + defaults."""
+    """Idempotently initialize all business tables + FTS5 + triggers + v2..v16 upgrades + defaults."""
     now = utc_now_iso()
     async with db._write_lock:
         await db.conn.executescript(SCHEMA_SQL)
@@ -2482,6 +2531,9 @@ async def run_migrations(db: Database) -> None:
 
         # Idempotent v12 -> v13 upgrade: nullable timeline_messages.metadata_json column
         await _migrate_v12_to_v13(conn)
+
+        # Idempotent v15 -> v16 upgrade: user-directed character communication table & indexes
+        await _migrate_v16(conn)
 
         for version in range(1, SCHEMA_VERSION + 1):
             await conn.execute(

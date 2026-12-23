@@ -384,6 +384,44 @@ _CONDITION_DESCRIPTION_MAP: dict[str, str] = {
 }
 _DEFAULT_TONE_SUMMARY = "心境平和安稳，像午后拂过窗台的海风"
 
+_EXCLUDE_ABSENT_DIRECTED_SQL = (
+    "NOT (metadata_json IS NOT NULL AND json_valid(metadata_json) "
+    "AND json_extract(metadata_json, '$.directed_scene_id') IS NOT NULL "
+    "AND COALESCE(json_extract(metadata_json, '$.directed_report'), 0) = 0 "
+    "AND COALESCE(json_extract(metadata_json, '$.directed_user_present'), 0) = 0)"
+)
+_EXCLUDE_ABSENT_DIRECTED_TM_SQL = (
+    "NOT (tm.metadata_json IS NOT NULL AND json_valid(tm.metadata_json) "
+    "AND json_extract(tm.metadata_json, '$.directed_scene_id') IS NOT NULL "
+    "AND COALESCE(json_extract(tm.metadata_json, '$.directed_report'), 0) = 0 "
+    "AND COALESCE(json_extract(tm.metadata_json, '$.directed_user_present'), 0) = 0)"
+)
+
+
+async def _cancel_directed_scenes_for_character(
+    container: Any,
+    char_id: str,
+    *,
+    reason: str,
+) -> None:
+    svc = getattr(container, "directed_scene_service", None)
+    if svc is None:
+        return
+    cancel_fn = getattr(svc, "cancel_scenes_for_character", None)
+    if not callable(cancel_fn):
+        return
+    try:
+        res = cancel_fn(char_id, reason=reason)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Failed cancelling directed scenes for character_id=%s (reason=%s): %r",
+            char_id,
+            reason,
+            exc,
+        )
+
 
 _PENDING_CHARACTER_ASSET_IDS: set[str] = set()
 
@@ -1589,11 +1627,13 @@ async def get_character_bond_book(
 
     # 1. Milestones (strictly isolated to messages involving character_id)
     msg_stats = await db.fetchone(
-        """
+        f"""
         SELECT MIN(created_at) AS first_at, COUNT(*) AS total_msgs
         FROM timeline_messages
         WHERE recalled_at IS NULL
           AND channel IN ('in_person', 'phone')
+          AND room_key NOT LIKE 'phone:peer:%'
+          AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
           AND (
             (sender_type = 'character' AND sender_id = ?)
             OR (sender_type = 'user' AND EXISTS (
@@ -1613,12 +1653,14 @@ async def get_character_bond_book(
     days_together = max(1, (local_today - start_local_date).days + 1)
 
     rooms_row = await db.fetchone(
-        """
+        f"""
         SELECT COUNT(DISTINCT room_id) AS cnt
         FROM timeline_messages
         WHERE recalled_at IS NULL
           AND channel = 'in_person'
           AND room_id IS NOT NULL
+          AND room_key NOT LIKE 'phone:peer:%'
+          AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
           AND (
             (sender_type = 'character' AND sender_id = ?)
             OR (sender_type = 'user' AND EXISTS (
@@ -1632,11 +1674,13 @@ async def get_character_bond_book(
 
     try:
         bm_row = await db.fetchone(
-            """
+            f"""
             SELECT COUNT(*) AS cnt
             FROM message_bookmarks mb
             JOIN timeline_messages tm ON tm.id = mb.message_id
             WHERE tm.recalled_at IS NULL
+              AND tm.room_key NOT LIKE 'phone:peer:%'
+              AND {_EXCLUDE_ABSENT_DIRECTED_TM_SQL}
               AND (
                 (tm.sender_type = 'character' AND tm.sender_id = ?)
                 OR (tm.sender_type = 'user' AND EXISTS (
@@ -2554,6 +2598,7 @@ async def update_character(
     new_sort_order = (
         body.sort_order if ("sort_order" in fields_set and body.sort_order is not None) else existing["sort_order"]
     )
+    was_enabled = bool(existing["enabled"])
     new_enabled = (
         (1 if body.enabled else 0)
         if ("enabled" in fields_set and body.enabled is not None)
@@ -2654,6 +2699,9 @@ async def update_character(
                 routine=effective_routine,
                 now=now,
             )
+
+    if was_enabled and not bool(new_enabled):
+        await _cancel_directed_scenes_for_character(container, char_id, reason="角色已停用")
 
     user_room_id = await container.db.get_config("user_room_id")
     updated = await _fetch_character_with_state(
@@ -2949,6 +2997,25 @@ async def delete_character(
 
     if container.transit_service is not None:
         await container.transit_service.cancel_walk(char_id)
-    await container.db.execute_write("DELETE FROM characters WHERE id = ?", (char_id,))
+    await _cancel_directed_scenes_for_character(container, char_id, reason="角色已删除")
+    async with container.db.write_transaction() as conn:
+        try:
+            await conn.execute(
+                """
+                DELETE FROM timeline_messages
+                WHERE room_key IN (
+                  SELECT 'phone:peer:' || scene_id
+                  FROM directed_scenes
+                  WHERE initiator_id = ? OR target_id = ?
+                )
+                """,
+                (char_id, char_id),
+            )
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                logger.debug("directed_scenes table unavailable during delete_character(%s): %s", char_id, exc)
+            else:
+                raise
+        await conn.execute("DELETE FROM characters WHERE id = ?", (char_id,))
     await gc_unreferenced_character_assets(container.db, container.settings)
     return {"deleted": True, "id": char_id}

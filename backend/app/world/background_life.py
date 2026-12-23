@@ -97,6 +97,17 @@ logger = logging.getLogger(__name__)
 
 _PROACTIVE_BLOCKED_SLEEP_STATES: frozenset[str] = frozenset({"asleep", "drowsy"})
 
+_EXCLUDE_ABSENT_DIRECTED_SQL: str = (
+    "NOT (metadata_json IS NOT NULL AND json_valid(metadata_json) "
+    "AND json_extract(metadata_json, '$.directed_scene_id') IS NOT NULL "
+    "AND COALESCE(json_extract(metadata_json, '$.directed_report'), 0) = 0 "
+    "AND COALESCE(json_extract(metadata_json, '$.directed_user_present'), 0) = 0)"
+)
+_EXCLUDE_DIRECTED_REPORT_SQL: str = (
+    "NOT (metadata_json IS NOT NULL AND json_valid(metadata_json) "
+    "AND COALESCE(json_extract(metadata_json, '$.directed_report'), 0) = 1)"
+)
+
 _TV_BROWSE_RECENT_CHAT_COOLDOWN_SEC: float = 20 * 60.0
 _TV_BROWSE_BUSY_ACTIVITY_RE = re.compile(
     r"(?:做饭|炒菜|煮饭|备菜|洗菜|下厨|烹饪|洗澡|沐浴|淋浴|泡澡|刷牙|洗漱|"
@@ -1227,6 +1238,7 @@ class BackgroundLifeScheduler:
             FROM timeline_messages
             WHERE recalled_at IS NULL
               AND channel != 'backstage'
+              AND room_key NOT LIKE 'phone:peer:%'
               AND sender_type = 'user'
               AND EXISTS (
                 SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
@@ -1287,6 +1299,8 @@ class BackgroundLifeScheduler:
             FROM timeline_messages
             WHERE recalled_at IS NULL
               AND channel != 'backstage'
+              AND room_key NOT LIKE 'phone:peer:%'
+              AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
               AND EXISTS (
                 SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
               ){snippet_where_extra}
@@ -2273,6 +2287,8 @@ class BackgroundLifeScheduler:
                 FROM timeline_messages
                 WHERE recalled_at IS NULL
                   AND channel != 'backstage'
+                  AND room_key NOT LIKE 'phone:peer:%'
+                  AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
                   AND is_proactive = 0
                   AND EXISTS (
                     SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
@@ -3698,13 +3714,14 @@ class BackgroundLifeScheduler:
             room_key = f"room:{check_room_id}"
             msg_rows = await _conn_fetchall(
                 conn,
-                """
+                f"""
                 SELECT id, seq, sender_type, sender_id, content, created_at
                 FROM timeline_messages
                 WHERE channel = 'in_person'
                   AND room_key = ?
                   AND sender_type IN ('user', 'character')
                   AND recalled_at IS NULL
+                  AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
                   AND EXISTS (
                     SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
                     WHERE value = ?
@@ -3851,13 +3868,14 @@ class BackgroundLifeScheduler:
         room_key = f"room:{clean_old}"
         msg_rows = await _conn_fetchall(
             conn,
-            """
+            f"""
             SELECT id, seq, sender_type, sender_id, content, created_at
             FROM timeline_messages
             WHERE channel = 'in_person'
               AND room_key = ?
               AND sender_type IN ('user', 'character')
               AND recalled_at IS NULL
+              AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
               AND EXISTS (
                 SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
                 WHERE value = ?
@@ -4582,12 +4600,18 @@ class BackgroundLifeScheduler:
             )
             last_user_dt = _parse_iso_utc(user_row["created_at"]) if user_row is not None else None
             pro_rows = await self.db.fetchall(
-                """
+                f"""
                 SELECT created_at FROM timeline_messages
                 WHERE room_key = ?
                   AND sender_type = 'character'
                   AND is_proactive = 1
                   AND recalled_at IS NULL
+                  AND {_EXCLUDE_DIRECTED_REPORT_SQL}
+                  AND NOT EXISTS (
+                    SELECT 1 FROM proactive_records pr
+                    WHERE pr.message_id = timeline_messages.id
+                      AND pr.intent IN ('test_push', 'directed_scene_report')
+                  )
                 ORDER BY seq DESC
                 LIMIT 50
                 """,
@@ -4634,13 +4658,19 @@ class BackgroundLifeScheduler:
         )
         dm_last_user_dt = _parse_iso_utc(dm_user_row["created_at"]) if dm_user_row is not None else None
         dm_pro_rows = await self.db.fetchall(
-            """
+            f"""
             SELECT created_at FROM timeline_messages
             WHERE room_key = ?
               AND sender_type = 'character'
               AND sender_id = ?
               AND is_proactive = 1
               AND recalled_at IS NULL
+              AND {_EXCLUDE_DIRECTED_REPORT_SQL}
+              AND NOT EXISTS (
+                SELECT 1 FROM proactive_records pr
+                WHERE pr.message_id = timeline_messages.id
+                  AND pr.intent IN ('test_push', 'directed_scene_report')
+              )
             ORDER BY seq DESC
             LIMIT 50
             """,
@@ -5590,12 +5620,14 @@ class BackgroundLifeScheduler:
                 continue
 
             recent_row = await self.db.fetchone(
-                """
+                f"""
                 SELECT MAX(created_at) AS latest_at
                 FROM timeline_messages
                 WHERE recalled_at IS NULL
                   AND is_proactive = 0
                   AND channel != 'backstage'
+                  AND room_key NOT LIKE 'phone:peer:%'
+                  AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
                   AND (
                     (sender_type = 'character' AND sender_id = ?)
                     OR (

@@ -1495,6 +1495,8 @@ class BackstageService:
             """
             SELECT 1 FROM timeline_messages tm
             WHERE tm.recalled_at IS NULL
+              AND tm.sender_type != 'system_event'
+              AND tm.room_key NOT LIKE 'phone:peer:%'
               AND tm.created_at >= ? AND tm.created_at < ?
               AND EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)
             LIMIT 1
@@ -1552,6 +1554,8 @@ class BackstageService:
                 FROM message_bookmarks mb
                 JOIN timeline_messages tm ON tm.id = mb.message_id
                 WHERE tm.recalled_at IS NULL
+                  AND tm.sender_type != 'system_event'
+                  AND tm.room_key NOT LIKE 'phone:peer:%'
                   AND tm.created_at >= ?
                   AND tm.created_at < ?
                   AND EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)
@@ -1602,6 +1606,8 @@ class BackstageService:
             LEFT JOIN town_places tp ON tp.id = r.place_id
             LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
             WHERE tm.recalled_at IS NULL
+              AND tm.sender_type != 'system_event'
+              AND tm.room_key NOT LIKE 'phone:peer:%'
               AND tm.created_at >= ?
               AND tm.created_at < ?
               AND EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)

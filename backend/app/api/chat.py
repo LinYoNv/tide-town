@@ -457,6 +457,8 @@ def _format_room_label(room_key: str, room_name: str | None, place_name: str | N
     if room_key.startswith("phone:dm:"):
         cid = room_key.removeprefix("phone:dm:")
         return f"手机私聊·{char_name_map.get(cid, cid)}"
+    if room_key.startswith("phone:peer:"):
+        return "同伴手机私聊"
     return room_key
 
 
@@ -620,6 +622,7 @@ async def _build_memoir_data(
                     LEFT JOIN rooms r ON r.id = tm.room_id
                     LEFT JOIN town_places tp ON tp.id = r.place_id
                     WHERE tm.id IN ({placeholders})
+                      AND tm.room_key NOT LIKE 'phone:peer:%'
                     """,
                     tuple(batch),
                 )
@@ -700,6 +703,7 @@ async def _build_memoir_data(
         LEFT JOIN rooms r ON r.id = tm.room_id
         LEFT JOIN town_places tp ON tp.id = r.place_id
         WHERE tm.recalled_at IS NULL
+          AND tm.room_key NOT LIKE 'phone:peer:%'
           AND tm.created_at >= ? AND tm.created_at < ?{bm_world_sql}
         ORDER BY tm.seq ASC
         """,
@@ -806,7 +810,8 @@ async def _build_memoir_data(
         LEFT JOIN timeline_messages tm ON tm.id = g.message_id
         LEFT JOIN rooms r ON r.id = tm.room_id
         LEFT JOIN town_places tp ON tp.id = r.place_id
-        WHERE g.created_at >= ? AND g.created_at < ?{img_world_sql}
+        WHERE g.created_at >= ? AND g.created_at < ?
+          AND (tm.id IS NULL OR tm.room_key NOT LIKE 'phone:peer:%'){img_world_sql}
         ORDER BY g.created_at ASC
         """,
         tuple(img_params),
@@ -895,6 +900,7 @@ async def _build_memoir_data(
         LEFT JOIN rooms r ON r.id = tm.room_id
         LEFT JOIN town_places tp ON tp.id = r.place_id
         WHERE tm.channel = 'backstage' AND tm.recalled_at IS NULL
+          AND tm.room_key NOT LIKE 'phone:peer:%'
           AND tm.created_at >= ? AND tm.created_at < ?{bs_world_sql}
         ORDER BY tm.seq ASC
         """,
@@ -1723,7 +1729,11 @@ async def search_chat_messages(
     user_display_name = await _load_user_display_name(db)
 
     pattern = f"%{_escape_like(query_text)}%"
-    clauses = ["tm.recalled_at IS NULL", "tm.content LIKE ? ESCAPE '\\'"]
+    clauses = [
+        "tm.recalled_at IS NULL",
+        "tm.room_key NOT LIKE 'phone:peer:%'",
+        "tm.content LIKE ? ESCAPE '\\'",
+    ]
     params: list[Any] = [pattern]
 
     if scope == "active":
@@ -2220,6 +2230,14 @@ async def upsert_message_bookmark(
         raise AppError("ERR_MESSAGE_NOT_FOUND", f"消息不存在：{message_id}", status_code=404)
     if msg["recalled_at"] is not None:
         raise AppError("ERR_MESSAGE_RECALLED", "已撤回的消息无法收藏", status_code=409)
+    if str(msg["room_key"] or "").startswith("phone:peer:"):
+        logger.info("Rejected bookmark on peer phone message_id=%s room_key=%s", message_id, msg["room_key"])
+        raise AppError(
+            "ERR_BOOKMARK_FORBIDDEN",
+            "同伴私聊消息不支持收藏",
+            status_code=400,
+            detail={"message_id": message_id},
+        )
 
     try:
         parsed_vis = json.loads(msg["visible_char_ids_json"] or "[]")
@@ -2338,7 +2356,7 @@ async def list_message_bookmarks(
     await _ensure_bookmarks_table(db)
     user_display_name = await _load_user_display_name(db)
 
-    clauses = ["tm.recalled_at IS NULL"]
+    clauses = ["tm.recalled_at IS NULL", "tm.room_key NOT LIKE 'phone:peer:%'"]
     params: list[Any] = []
     if scope == "active":
         active_world_id = await get_active_world_id(db)
@@ -2658,6 +2676,14 @@ async def send_chat_message(
             f"不支持的对话通道：{body.channel}",
             status_code=400,
         )
+    if str(body.room_key or "").strip().startswith("phone:peer:"):
+        logger.warning("Rejected /chat/send targeting peer phone room_key=%s", body.room_key)
+        raise AppError(
+            "ERR_INVALID_ROOM_KEY",
+            "不支持直接向同伴私聊频道发送消息",
+            status_code=400,
+            detail={"room_key": body.room_key},
+        )
 
     visible_char_ids = _merge_visible_char_ids([], list(body.visible_char_ids))
     clean_room_id = body.room_id.strip() if isinstance(body.room_id, str) else ""
@@ -2810,6 +2836,18 @@ async def regenerate_chat_message(
             "ERR_MESSAGE_NOT_FOUND",
             f"消息不存在：{message_id}",
             status_code=404,
+            detail={"message_id": message_id},
+        )
+    if str(target.get("room_key") or "").startswith("phone:peer:"):
+        logger.warning(
+            "Rejected /chat/messages/%s/regenerate on peer phone room_key=%s",
+            message_id,
+            target.get("room_key"),
+        )
+        raise AppError(
+            "ERR_INVALID_ROOM_KEY",
+            "同伴私聊消息不支持重新生成",
+            status_code=400,
             detail={"message_id": message_id},
         )
     await orchestrator.assert_phone_allowed(target["channel"], target["visible_char_ids"])

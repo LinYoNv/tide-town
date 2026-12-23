@@ -13,6 +13,7 @@ import math
 import re
 import secrets
 import shutil
+import sqlite3
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -812,12 +813,14 @@ class WorldService:
         ws_hub: Any = None,
         transit_service: Any = None,
         tv_service: Any = None,
+        directed_scene_service: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
         self.ws_hub = ws_hub
         self.transit_service = transit_service
         self.tv_service = tv_service
+        self.directed_scene_service = directed_scene_service
         self.map_service = map_service or MapService(
             db=db,
             settings=settings,
@@ -825,6 +828,25 @@ class WorldService:
             transit_service=transit_service,
             tv_service=tv_service,
         )
+
+    async def _cancel_directed_scenes_for_world(self, world_id: str, *, reason: str) -> None:
+        svc = getattr(self, "directed_scene_service", None)
+        if svc is None:
+            return
+        cancel_fn = getattr(svc, "cancel_scenes_for_world", None)
+        if not callable(cancel_fn):
+            return
+        try:
+            res = cancel_fn(world_id, reason=reason)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "WorldService directed_scene_service.cancel_scenes_for_world failed (world_id=%s, reason=%s): %r",
+                world_id,
+                reason,
+                exc,
+            )
 
     async def _notify_tv_world_switched(self, new_world_id: str) -> None:
         if self.tv_service is None:
@@ -1294,6 +1316,8 @@ class WorldService:
                 detail={"world_id": world_id},
             )
 
+        await self._cancel_directed_scenes_for_world(world_id, reason="世界已删除")
+
         async with self.db.write_transaction() as conn:
             # Re-verify inside lock to prevent TOCTOU race with concurrent activation
             if await get_active_world_id(conn) == world_id:
@@ -1303,6 +1327,24 @@ class WorldService:
                     status_code=400,
                     detail={"world_id": world_id},
                 )
+            try:
+                await conn.execute(
+                    """
+                    DELETE FROM timeline_messages
+                    WHERE room_key IN (
+                      SELECT 'phone:peer:' || scene_id
+                      FROM directed_scenes
+                      WHERE world_id = ?
+                    )
+                    """,
+                    (world_id,),
+                )
+                await conn.execute("DELETE FROM directed_scenes WHERE world_id = ?", (world_id,))
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    logger.debug("directed_scenes table unavailable during delete_world(%s): %s", world_id, exc)
+                else:
+                    raise
             await conn.execute("DELETE FROM worldbook_entries WHERE scope_world_id = ?", (world_id,))
             await conn.execute("DELETE FROM town_places WHERE world_id = ?", (world_id,))
             await conn.execute("DELETE FROM character_world_profiles WHERE world_id = ?", (world_id,))
@@ -1358,8 +1400,13 @@ class WorldService:
                 detail={"world_id": world_id},
             )
 
-        # Step 2 (pre-tx): Cancel all in-flight walking transits so timers cannot commit into the old world
+        # Step 2 (pre-tx): Cancel all in-flight walking transits & old-world directed scenes before switching
         await self._cancel_all_in_flight_walks()
+        pre_old_world_id = await get_active_world_id(self.db)
+        cancelled_directed_world_id: str | None = None
+        if pre_old_world_id != world_id:
+            await self._cancel_directed_scenes_for_world(pre_old_world_id, reason="已切换世界")
+            cancelled_directed_world_id = pre_old_world_id
 
         now = utc_now_iso()
         old_world_id = BUILTIN_TIDE_TOWN_WORLD_ID
@@ -1652,8 +1699,25 @@ class WorldService:
                     "DELETE FROM schedule_slots WHERE local_date >= ? AND locked_by_user = 0",
                     (today_str,),
                 )
+                if is_world_change:
+                    try:
+                        await conn.execute(
+                            """
+                            UPDATE directed_scenes
+                            SET status = 'cancelled', error = '已切换世界', updated_at = ?
+                            WHERE world_id = ? AND status IN ('waiting', 'running')
+                            """,
+                            (now, old_world_id),
+                        )
+                    except sqlite3.OperationalError as exc:
+                        if "no such table" in str(exc).lower():
+                            logger.debug("directed_scenes table unavailable during activate_world(%s): %s", world_id, exc)
+                        else:
+                            raise
 
-        # Step 4.5: Immediately clean up any TV sessions belonging to other worlds
+        # Step 4.5: Immediately clean up any TV sessions & concurrent old-world directed scenes
+        if old_world_id != world_id and old_world_id != cancelled_directed_world_id:
+            await self._cancel_directed_scenes_for_world(old_world_id, reason="已切换世界")
         await self._notify_tv_world_switched(world_id)
 
         # Step 5: Broadcast world.switched event

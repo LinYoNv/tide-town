@@ -859,6 +859,11 @@ class PromptComposer:
         # Locate latest valid visible history timestamp for >=1h idle-gap detection in <live_state>
         last_history_dt: datetime | None = None
         for msg_row in reversed(raw_hist_rows):
+            if (
+                msg_row.get("sender_type") == "system_event"
+                and msg_row.get("sender_id") == "directed_scene"
+            ):
+                continue
             parsed_dt = _parse_iso_utc_optional(msg_row.get("created_at"))
             if parsed_dt is not None:
                 last_history_dt = parsed_dt
@@ -1045,6 +1050,7 @@ class PromptComposer:
                     blocked_reply_ids=hidden_reply_ids,
                     voice_meta_by_msg_id=voice_meta_by_msg_id,
                     audio_duration_by_asset_id=audio_duration_by_asset_id,
+                    character_name=char_name,
                 )
                 messages = built_msgs
                 vision_stats = v_stats
@@ -2384,6 +2390,7 @@ class PromptComposer:
         blocked_reply_ids: set[int] | None = None,
         voice_meta_by_msg_id: dict[str, dict[str, Any]] | None = None,
         audio_duration_by_asset_id: dict[str, int] | None = None,
+        character_name: str | None = None,
     ) -> tuple[list[dict[str, Any]], str, dict[str, Any], list[dict[str, Any]]]:
         """Convert timeline rows into OpenAI-style chat messages with strict same-room vision isolation."""
         normalized_current_rk = str(current_room_key or "").strip()
@@ -2410,9 +2417,18 @@ class PromptComposer:
         for idx, msg in enumerate(hist_rows):
             sender_type = msg["sender_type"]
             sender_id = msg["sender_id"]
+            if sender_type == "system_event" and sender_id == "directed_scene":
+                logger.debug(
+                    "Skipped directed_scene system_event msg_id=%s from prompt history for character_id=%s",
+                    msg.get("id"),
+                    character_id,
+                )
+                continue
+
             is_self = sender_type == "character" and sender_id == character_id
             role = "assistant" if is_self else "user"
             merge_room_key = _resolve_msg_merge_room_key(msg)
+            msg_room_key = str(msg.get("room_key") or "").strip()
 
             msg_created_at = msg.get("created_at")
             msg_dt = _parse_iso_utc_optional(msg_created_at)
@@ -2435,7 +2451,27 @@ class PromptComposer:
                 audio_duration_by_asset_id,
             )
 
-            if is_self:
+            if msg_room_key.startswith("phone:peer:"):
+                peer_meta = _parse_message_metadata(msg.get("metadata_json"))
+                if isinstance(msg.get("metadata"), dict):
+                    peer_meta.update(msg["metadata"])
+                meta_peer_name = str(peer_meta.get("directed_peer_name") or "").strip()
+                if _LEADING_TIME_CHANNEL_PREFIX_RE.match(raw_content):
+                    prefix = ""
+                elif is_self:
+                    peer_label = meta_peer_name or "同伴"
+                    prefix = f"[{hhmm} · 你用手机私信给{peer_label}] "
+                else:
+                    sender_display = str(msg.get("sender_name") or "").strip()
+                    self_name = str(character_name or "").strip()
+                    if sender_display:
+                        peer_label = sender_display
+                    elif meta_peer_name and (not self_name or meta_peer_name != self_name):
+                        peer_label = meta_peer_name
+                    else:
+                        peer_label = "同伴"
+                    prefix = f"[{hhmm} · {peer_label}用手机私信你] "
+            elif is_self:
                 # Never wrap assistant's own history with [MM-DD HH:MM · ...] system prefixes:
                 # stops the model from echoing phone/room tags while avoiding double-wrapping legacy rows.
                 prefix = ""

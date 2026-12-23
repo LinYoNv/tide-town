@@ -44,6 +44,7 @@ import {
   Volume2,
   Image as ImageIcon,
   ImagePlus,
+  Send,
   Tv,
 } from 'lucide-react';
 import {
@@ -95,6 +96,10 @@ import {
   type PendingSendDraft,
 } from '../lib/chatDrafts';
 import { buildHighlightedSnippetParts } from '../lib/chatSearchHighlight';
+import {
+  parseDirectedSceneSsePayload,
+  type DirectedSceneTransport,
+} from '../lib/directedScenes';
 import {
   DEFAULT_NEAR_BOTTOM_THRESHOLD_PX,
   PROGRAMMATIC_AUTO_SCROLL_GRACE_MS,
@@ -442,6 +447,7 @@ interface ActiveSseSession {
   sendRawContent?: string;
   regenerateOriginalMsg?: TimelineMessage;
   replacementSaved?: boolean;
+  needsDirectedSceneSync?: boolean;
 }
 
 interface PendingAudioPatch {
@@ -1055,6 +1061,16 @@ interface ScheduleUpdatedBannerState {
   character_name: string;
   date?: string;
   summary: string;
+}
+
+interface DirectedSceneBannerState {
+  id: number;
+  sceneId: string;
+  initiatorName: string;
+  targetName: string;
+  transport: DirectedSceneTransport;
+  roomId: string | null;
+  roomName: string | null;
 }
 
 const SCHEDULE_BANNER_AUTO_DISMISS_MS = 15_000;
@@ -1910,6 +1926,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [scheduleBanner, setScheduleBanner] = useState<ScheduleUpdatedBannerState | null>(null);
   const [scheduleBannerFading, setScheduleBannerFading] = useState(false);
   const [scheduleBannerPaused, setScheduleBannerPaused] = useState(false);
+  const [directedSceneBanner, setDirectedSceneBanner] =
+    useState<DirectedSceneBannerState | null>(null);
   const [pendingGifts, setPendingGifts] = useState<WardrobePendingGift[]>([]);
   const [pendingWearNowMap, setPendingWearNowMap] = useState<Record<string, boolean>>({});
   const [busyPendingGiftId, setBusyPendingGiftId] = useState<string | null>(null);
@@ -1970,6 +1988,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const scheduleBannerTimerRef = useRef<number | null>(null);
   const scheduleBannerFadeTimerRef = useRef<number | null>(null);
   const scheduleBannerSeqRef = useRef(0);
+  const directedSceneBannerSeqRef = useRef(0);
   const scheduleBannerHoverRef = useRef(false);
   const scheduleBannerFocusRef = useRef(false);
   const lastScheduleWorldRefreshAtRef = useRef(0);
@@ -3339,11 +3358,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   // Silently merge latest timeline & active background drafts (used by WS onReconnect & visibilitychange)
   const syncLatestRoomStateSilent = useCallback(
-    async (targetRoomKey: string) => {
+    async (targetRoomKey: string, opts?: { bypassThrottle?: boolean }) => {
       if (hasActiveSseRef.current || activeRoomKeyRef.current !== targetRoomKey) return;
       if (useAppStore.getState().authStatus !== 'authenticated') return;
       const now = Date.now();
-      if (now - lastSilentSyncAtRef.current < 1500) return;
+      if (!opts?.bypassThrottle && now - lastSilentSyncAtRef.current < 1500) return;
       lastSilentSyncAtRef.current = now;
 
       try {
@@ -3513,6 +3532,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     setScheduleBannerPaused(false);
     setScheduleBannerFading(false);
     setScheduleBanner(null);
+    setDirectedSceneBanner(null);
     setReplyTarget(null);
     setHighlightedMessageId(null);
     if (highlightTimerRef.current !== null) {
@@ -6379,10 +6399,48 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           applyStreamError({ cid, draftId, code, message: msg });
           break;
         }
+        case 'directed_scene': {
+          const parsed = parseDirectedSceneSsePayload(d);
+          if (parsed) {
+            session.needsDirectedSceneSync = true;
+            const initiatorName =
+              parsed.initiatorName ||
+              charMapRef.current.get(parsed.scene.initiator_id)?.name ||
+              '角色';
+            const targetName =
+              parsed.targetName ||
+              charMapRef.current.get(parsed.scene.target_id)?.name ||
+              '同伴';
+            const sceneRoomId = parsed.scene.room_id;
+            const resolvedRoomName =
+              parsed.roomName ||
+              (sceneRoomId
+                ? findRoomMeta(placesRef.current, sceneRoomId)?.room.name ?? null
+                : null);
+            setDirectedSceneBanner({
+              id: ++directedSceneBannerSeqRef.current,
+              sceneId: parsed.scene.scene_id,
+              initiatorName,
+              targetName,
+              transport: parsed.scene.transport,
+              roomId: sceneRoomId,
+              roomName: resolvedRoomName,
+            });
+          }
+          break;
+        }
         case 'done': {
           const stopped = Boolean(d.stopped);
           const superseded = Boolean(d.superseded);
+          const directedSceneId = readTrimmedString(d.directed_scene_id);
           applyStreamDone({ stopped, superseded });
+          if (directedSceneId && !stopped && !superseded) {
+            session.needsDirectedSceneSync = false;
+            if (activeSseSessionRef.current === session) {
+              hasActiveSseRef.current = false;
+            }
+            void syncLatestRoomStateSilent(activeRoomKeyRef.current, { bypassThrottle: true });
+          }
           if (modeRef.current === 'phone' && !stopped && !superseded) {
             const { maxSeq, maxCharSeq } = getMaxTimelineSeq(messagesRef.current);
             const hasUnseqCharReply = pendingUnseqPhoneCharReplyRef.current;
@@ -6899,8 +6957,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           }
           if (!session.detached && activeRoomKeyRef.current === session.roomKey) {
             applyStreamDone({ clearSending: true });
-            if (hadDiscardedStreamingDraft) {
-              void syncLatestRoomStateSilent(session.roomKey);
+            if (hadDiscardedStreamingDraft || session.needsDirectedSceneSync) {
+              const bypassThrottle = Boolean(session.needsDirectedSceneSync);
+              session.needsDirectedSceneSync = false;
+              void syncLatestRoomStateSilent(session.roomKey, { bypassThrottle });
             }
           }
         }
@@ -7076,6 +7136,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             setMessages((prev) => restoreMessageInTimeline(prev, orig));
           }
           applyStreamDone({ clearSending: true });
+          if (session.needsDirectedSceneSync) {
+            session.needsDirectedSceneSync = false;
+            void syncLatestRoomStateSilent(session.roomKey, { bypassThrottle: true });
+          }
           setBusyMsgId(null);
         }
       }
@@ -7088,6 +7152,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       clearRoomStreamTracking,
       clearGeneratingImage,
       applyStreamDone,
+      syncLatestRoomStateSilent,
       pushToast,
     ],
   );
@@ -8362,6 +8427,80 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                 onClick={handleDismissScheduleBanner}
                 aria-label="关闭日程更新提示"
                 className={`min-w-6 min-h-6 inline-flex items-center justify-center p-1 rounded-lg text-[#456454] hover:text-[#244332] hover:bg-[#E4EFE8] transition-colors cursor-pointer ${FOCUS_RING}`}
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Real-time non-blocking directed scene delegation banner */}
+      {directedSceneBanner && (() => {
+        const isSameInPersonRoom = Boolean(
+          mode === 'in_person' && roomId && directedSceneBanner.roomId === roomId,
+        );
+        const canSpectateRoom = Boolean(
+          directedSceneBanner.roomId && !isSameInPersonRoom,
+        );
+        const actionPhrase =
+          directedSceneBanner.transport === 'phone' || !directedSceneBanner.roomId
+            ? '联系'
+            : isSameInPersonRoom
+              ? '当面联系'
+              : directedSceneBanner.roomName
+                ? `去「${directedSceneBanner.roomName}」找`
+                : '去房间找';
+
+        return (
+          <div
+            key={directedSceneBanner.id}
+            data-testid="chat-directed-scene-banner"
+            data-scene-id={directedSceneBanner.sceneId}
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            className="shrink-0 px-3 sm:px-5 py-2 bg-[#FDF6EC] border-b border-[#EBD6BC] flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 text-xs text-[#5C3A1D]"
+          >
+            <div className="flex items-start sm:items-center gap-2 min-w-0 flex-1">
+              <Send
+                className="w-3.5 h-3.5 text-[#B35B3D] shrink-0 mt-0.5 sm:mt-0"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 break-words leading-snug">
+                <strong className="font-semibold text-[#472A12]">委托互动已发起：</strong>
+                <span>
+                  已请 {directedSceneBanner.initiatorName} {actionPhrase}{' '}
+                  {directedSceneBanner.targetName}
+                </span>
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0 ml-auto">
+              {canSpectateRoom && directedSceneBanner.roomId && (
+                <Link
+                  to={`/room/${encodeURIComponent(directedSceneBanner.roomId)}`}
+                  data-testid="chat-directed-scene-room-link"
+                  className={`inline-flex items-center gap-1 min-h-7 px-2.5 py-1 rounded-lg bg-[#E9F2EC] hover:bg-[#DCECE1] border border-[#C6DEC9] text-[#2F5B43] font-semibold motion-safe:transition-colors whitespace-nowrap ${FOCUS_RING}`}
+                >
+                  <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>前往该场景旁观</span>
+                  <ArrowUpRight className="w-3 h-3 shrink-0" aria-hidden="true" />
+                </Link>
+              )}
+              <Link
+                to="/memoir?tab=backstage"
+                data-testid="chat-directed-scene-backstage-link"
+                className={`inline-flex items-center gap-0.5 min-h-7 px-2.5 py-1 rounded-lg bg-white hover:bg-[#FAF0E4] border border-[#E2C9AE] text-[#8A4428] font-semibold motion-safe:transition-colors whitespace-nowrap ${FOCUS_RING}`}
+              >
+                <span>去小剧场查看</span>
+                <ArrowUpRight className="w-3 h-3 shrink-0" aria-hidden="true" />
+              </Link>
+              <button
+                type="button"
+                data-testid="chat-directed-scene-close"
+                onClick={() => setDirectedSceneBanner(null)}
+                aria-label="关闭委托互动提示"
+                className={`min-w-7 min-h-7 inline-flex items-center justify-center p-1 rounded-lg text-[#6E4B2D] hover:text-[#472A12] hover:bg-[#F3E5D4] motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
               >
                 <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>

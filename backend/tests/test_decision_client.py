@@ -242,9 +242,9 @@ async def test_v13_to_v14_lossless_idempotent_migration(tmp_path: Path) -> None:
         await run_migrations(db)
         await run_migrations(db)
 
-        assert SCHEMA_VERSION == 15
+        assert SCHEMA_VERSION == 16
         versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
-        assert versions == set(range(1, 16))
+        assert versions == set(range(1, SCHEMA_VERSION + 1))
 
         # Foreign keys must be ON and have zero violations
         fk_enabled_row = await db.fetchone("PRAGMA foreign_keys")

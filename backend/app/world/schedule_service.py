@@ -7316,6 +7316,7 @@ class ScheduleService:
                       AND sender_id = ?
                       AND id > ?
                       AND recalled_at IS NULL
+                      AND room_key NOT LIKE 'phone:peer:%'
                     ORDER BY id DESC
                     LIMIT 1
                     """,
@@ -7529,6 +7530,7 @@ class ScheduleService:
             SELECT id, sender_type, sender_id, content, visible_char_ids_json, created_at
             FROM timeline_messages
             WHERE recalled_at IS NULL
+              AND room_key NOT LIKE 'phone:peer:%'
             ORDER BY seq DESC
             LIMIT 40
             """

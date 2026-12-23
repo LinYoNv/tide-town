@@ -59,6 +59,16 @@ _DELIVERED_SQL: str = (
     "(status IN ('dispatched', 'acked', 'fallback_sent') "
     "OR (status = 'failed' AND message_id IS NOT NULL))"
 )
+_EXCLUDE_ABSENT_DIRECTED_SQL: str = (
+    "NOT (metadata_json IS NOT NULL AND json_valid(metadata_json) "
+    "AND json_extract(metadata_json, '$.directed_scene_id') IS NOT NULL "
+    "AND COALESCE(json_extract(metadata_json, '$.directed_report'), 0) = 0 "
+    "AND COALESCE(json_extract(metadata_json, '$.directed_user_present'), 0) = 0)"
+)
+_EXCLUDE_DIRECTED_REPORT_SQL: str = (
+    "NOT (metadata_json IS NOT NULL AND json_valid(metadata_json) "
+    "AND COALESCE(json_extract(metadata_json, '$.directed_report'), 0) = 1)"
+)
 
 _PROACTIVE_BLOCKED_SLEEP_STATES: frozenset[str] = frozenset({"asleep", "drowsy"})
 _PROACTIVE_OUTFIT_MAX_CHARS: int = 24
@@ -1208,7 +1218,7 @@ class ProactiveEngine:
                     SELECT id FROM proactive_records
                     WHERE character_id IN ({placeholders})
                       AND status = 'pending'
-                      AND intent != 'test_push'
+                      AND intent NOT IN ('test_push', 'directed_scene_report')
                     """,
                     tuple(target_chars),
                 ) as cur:
@@ -1271,11 +1281,13 @@ class ProactiveEngine:
         runtime_entry: dict[str, Any],
     ) -> datetime | None:
         row = await self.db.fetchone(
-            """
+            f"""
             SELECT MAX(created_at) AS latest_at
             FROM timeline_messages
             WHERE recalled_at IS NULL
               AND channel != 'backstage'
+              AND room_key NOT LIKE 'phone:peer:%'
+              AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
               AND is_proactive = 0
               AND EXISTS (
                 SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
@@ -1364,6 +1376,7 @@ class ProactiveEngine:
             SELECT MAX(created_at) AS latest_at
             FROM timeline_messages
             WHERE recalled_at IS NULL
+              AND room_key NOT LIKE 'phone:peer:%'
               AND sender_type = 'user'
               AND EXISTS (
                 SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
@@ -1398,6 +1411,7 @@ class ProactiveEngine:
             SELECT created_at
             FROM timeline_messages
             WHERE recalled_at IS NULL
+              AND room_key NOT LIKE 'phone:peer:%'
               AND sender_type = 'user'
               AND EXISTS (
                 SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
@@ -1429,7 +1443,7 @@ class ProactiveEngine:
             SELECT created_at
             FROM proactive_records
             WHERE character_id = ?
-              AND intent != 'test_push'
+              AND intent NOT IN ('test_push', 'directed_scene_report')
               AND {_DELIVERED_SQL}
             ORDER BY id DESC
             LIMIT 50
@@ -1515,7 +1529,7 @@ class ProactiveEngine:
                 SELECT id, status, judge_result_json, error_text, created_at
                 FROM proactive_records
                 WHERE character_id = ?
-                  AND intent != 'test_push'
+                  AND intent NOT IN ('test_push', 'directed_scene_report')
                   AND status = 'judged_drop'
                   AND created_at >= ?
                   AND created_at < ?
@@ -1664,14 +1678,21 @@ class ProactiveEngine:
     ) -> list[str]:
         """Load recent delivered proactive messages with explicit unanswered markers for PersonaJudge."""
         rows = await self.db.fetchall(
-            """
+            f"""
             SELECT content, created_at
             FROM timeline_messages
             WHERE recalled_at IS NULL
               AND channel != 'backstage'
+              AND room_key NOT LIKE 'phone:peer:%'
               AND sender_type = 'character'
               AND sender_id = ?
               AND is_proactive = 1
+              AND {_EXCLUDE_DIRECTED_REPORT_SQL}
+              AND NOT EXISTS (
+                SELECT 1 FROM proactive_records pr
+                WHERE pr.message_id = timeline_messages.id
+                  AND pr.intent IN ('test_push', 'directed_scene_report')
+              )
             ORDER BY seq DESC
             LIMIT ?
             """,
@@ -2011,14 +2032,14 @@ class ProactiveEngine:
                 detail=drop_cooldown,
             )
 
-        # Gate 6: Hard 24h rolling quota (counts pending + delivered + failed-with-message_id, excludes test_push)
+        # Gate 6: Hard 24h rolling quota (counts pending + delivered + failed-with-message_id, excludes test_push & directed_scene_report)
         daily_limit = int(cfg["daily_limit_per_char"])
         quota_rows = await self.db.fetchall(
             f"""
             SELECT id, status, created_at
             FROM proactive_records
             WHERE character_id = ?
-              AND intent != 'test_push'
+              AND intent NOT IN ('test_push', 'directed_scene_report')
               AND {_QUOTA_OCCUPYING_SQL}
             ORDER BY id DESC
             LIMIT 100
@@ -2502,7 +2523,7 @@ class ProactiveEngine:
                     f"""
                     SELECT created_at FROM proactive_records
                     WHERE character_id = ?
-                      AND intent != 'test_push'
+                      AND intent NOT IN ('test_push', 'directed_scene_report')
                       AND {_QUOTA_OCCUPYING_SQL}
                     ORDER BY id DESC LIMIT 100
                     """,

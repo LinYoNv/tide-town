@@ -212,7 +212,7 @@ def test_route_registry_single_source_of_truth() -> None:
 
 @pytest.mark.asyncio
 async def test_v15_cold_start_relaxed_checks_and_defaults(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 15
+    assert SCHEMA_VERSION == 16
     db = Database(tmp_path / "cold_v15.db")
     await db.connect()
     try:
@@ -220,7 +220,7 @@ async def test_v15_cold_start_relaxed_checks_and_defaults(tmp_path: Path) -> Non
         await run_migrations(db)  # strictly idempotent
 
         versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
-        assert versions == set(range(1, 16))
+        assert versions == set(range(1, SCHEMA_VERSION + 1))
 
         routes = await db.fetchall("SELECT purpose FROM model_routes")
         assert {r["purpose"] for r in routes} == set(DEFAULT_MODEL_PURPOSES)

@@ -26,12 +26,14 @@ PHONE_READ_GROUP_SCOPE_KEY = "phone_read:phone:group"
 
 
 def format_phone_channel_label(room_key: str | None) -> str:
-    """Return an explicit Chinese label distinguishing phone group chat vs DM."""
+    """Return an explicit Chinese label distinguishing phone group chat vs DM vs peer chat."""
     rk = str(room_key or "").strip()
     if rk == "phone:group":
         return "手机群聊"
     if rk.startswith("phone:dm:"):
         return "手机私聊"
+    if rk.startswith("phone:peer:"):
+        return "同伴手机私聊"
     return "手机消息"
 
 
@@ -919,11 +921,14 @@ class TimelineService:
         character_id: str | None = None,
         before_seq: int | None = None,
         limit: int = 50,
+        include_peer_phone: bool = False,
     ) -> list[dict[str, Any]]:
         """List non-recalled messages in chronological seq ASC order, enforcing character visibility."""
         conditions = ["tm.recalled_at IS NULL"]
         params: list[Any] = []
 
+        if not include_peer_phone:
+            conditions.append("tm.room_key NOT LIKE 'phone:peer:%'")
         if room_key is not None:
             conditions.append("tm.room_key = ?")
             params.append(room_key)
@@ -1222,6 +1227,7 @@ class TimelineService:
         conditions = [
             "tm.recalled_at IS NULL",
             "tm.channel != 'backstage'",
+            "tm.room_key NOT LIKE 'phone:peer:%'",
             "tm.content LIKE ? ESCAPE '\\'",
         ]
         params: list[Any] = [f"%{escaped}%"]
@@ -1415,7 +1421,7 @@ class TimelineService:
         """Toggle (or idempotently set/unset via `bookmarked=True/False`) a message bookmark."""
         mid = int(message_id)
         msg_row = await self.db.fetchone(
-            "SELECT id, recalled_at FROM timeline_messages WHERE id = ?",
+            "SELECT id, recalled_at, room_key FROM timeline_messages WHERE id = ?",
             (mid,),
         )
         if msg_row is None:
@@ -1423,6 +1429,14 @@ class TimelineService:
                 "ERR_MESSAGE_NOT_FOUND",
                 f"消息不存在：{mid}",
                 status_code=404,
+                detail={"message_id": mid},
+            )
+        if str(msg_row["room_key"] or "").startswith("phone:peer:"):
+            logger.info("Rejected toggle_bookmark on peer phone message_id=%s room_key=%s", mid, msg_row["room_key"])
+            raise AppError(
+                "ERR_BOOKMARK_FORBIDDEN",
+                "同伴私聊消息不支持收藏",
+                status_code=400,
                 detail={"message_id": mid},
             )
 
@@ -1500,7 +1514,7 @@ class TimelineService:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         """List bookmarked non-recalled timeline messages joined with room and sender metadata."""
-        conditions = ["tm.recalled_at IS NULL"]
+        conditions = ["tm.recalled_at IS NULL", "tm.room_key NOT LIKE 'phone:peer:%'"]
         params: list[Any] = []
         if character_id is not None and str(character_id).strip():
             cid = str(character_id).strip()

@@ -64,6 +64,18 @@ _DEDUPE_RETENTION_SECONDS: float = 86400.0
 _DEDUPE_MAX_ENTRIES: int = 1024
 _MIN_VALID_EPOCH_TS: float = 1_000_000_000.0
 _CLOCK_SKEW_TOLERANCE_SECONDS: float = 5.0
+_EXCLUDE_ABSENT_DIRECTED_SQL: str = (
+    "NOT (metadata_json IS NOT NULL AND json_valid(metadata_json) "
+    "AND json_extract(metadata_json, '$.directed_scene_id') IS NOT NULL "
+    "AND COALESCE(json_extract(metadata_json, '$.directed_report'), 0) = 0 "
+    "AND COALESCE(json_extract(metadata_json, '$.directed_user_present'), 0) = 0)"
+)
+_EXCLUDE_ABSENT_DIRECTED_M_SQL: str = (
+    "NOT (m.metadata_json IS NOT NULL AND json_valid(m.metadata_json) "
+    "AND json_extract(m.metadata_json, '$.directed_scene_id') IS NOT NULL "
+    "AND COALESCE(json_extract(m.metadata_json, '$.directed_report'), 0) = 0 "
+    "AND COALESCE(json_extract(m.metadata_json, '$.directed_user_present'), 0) = 0)"
+)
 
 IGNORED_ARRIVAL_SOURCES: frozenset[str] = frozenset(
     {
@@ -1424,7 +1436,7 @@ class RoomEncounterService:
         room_key = f"room:{room_id}"
         try:
             rows = await self.db.fetchall(
-                """
+                f"""
                 SELECT m.sender_type, m.sender_id, c.name AS sender_name,
                        m.content, m.visible_char_ids_json
                 FROM timeline_messages m
@@ -1432,6 +1444,7 @@ class RoomEncounterService:
                 WHERE m.room_key = ?
                   AND m.recalled_at IS NULL
                   AND m.sender_type IN ('user', 'character')
+                  AND {_EXCLUDE_ABSENT_DIRECTED_M_SQL}
                 ORDER BY m.seq DESC
                 LIMIT 12
                 """,
@@ -2408,13 +2421,14 @@ class RoomEncounterService:
     async def _load_last_regular_room_chat_ts(self, room_id: str, character_id: str) -> float | None:
         room_key = f"room:{room_id}"
         row = await self.db.fetchone(
-            """
+            f"""
             SELECT MAX(created_at) AS latest_at
             FROM timeline_messages
             WHERE room_key = ?
               AND recalled_at IS NULL
               AND is_proactive = 0
               AND sender_type IN ('user', 'character')
+              AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
               AND (
                 (sender_type = 'character' AND sender_id = ?)
                 OR EXISTS (
@@ -2432,13 +2446,14 @@ class RoomEncounterService:
 
     async def _load_last_character_in_room_spoke_ts(self, character_id: str) -> float | None:
         row = await self.db.fetchone(
-            """
+            f"""
             SELECT created_at
             FROM timeline_messages
             WHERE channel = 'in_person'
               AND sender_type = 'character'
               AND sender_id = ?
               AND recalled_at IS NULL
+              AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
             ORDER BY seq DESC
             LIMIT 1
             """,

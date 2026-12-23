@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import stat
 from pathlib import Path
 
@@ -44,6 +45,7 @@ EXPECTED_BUSINESS_TABLES = {
     "auth_sessions",
     "worlds",
     "character_world_profiles",
+    "directed_scenes",
 }
 
 
@@ -77,7 +79,7 @@ async def test_migrations_idempotent_and_defaults(tmp_path: Path) -> None:
             "home_char_b_bedroom",
         }
 
-        assert SCHEMA_VERSION == 15
+        assert SCHEMA_VERSION == 16
         versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
         assert versions == set(range(1, SCHEMA_VERSION + 1))
 
@@ -187,6 +189,131 @@ async def test_atomic_next_timeline_seq_under_concurrency(tmp_path: Path) -> Non
 
         seqs = await asyncio.gather(*(insert_one(i) for i in range(25)))
         assert sorted(seqs) == list(range(1, 26))
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_v16_directed_scenes_migration_and_cascade_delete(tmp_path: Path) -> None:
+    db = Database(tmp_path / "v16_directed.db")
+    await db.connect()
+    try:
+        await run_migrations(db)
+
+        # Simulate v15 -> v16 upgrade path and confirm strict idempotency
+        async with db.write_transaction() as conn:
+            await conn.execute("DROP TABLE directed_scenes")
+            await conn.execute("DELETE FROM schema_migrations WHERE version >= 16")
+        await run_migrations(db)
+        await run_migrations(db)
+
+        versions = {int(r["version"]) for r in await db.fetchall("SELECT version FROM schema_migrations")}
+        assert versions == set(range(1, SCHEMA_VERSION + 1))
+
+        idx_names = {
+            str(r["name"])
+            for r in await db.fetchall(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'directed_scenes'"
+            )
+        }
+        assert {"idx_directed_scenes_world_status", "idx_directed_scenes_source"}.issubset(idx_names)
+
+        now = utc_now_iso()
+        await db.execute_write(
+            "INSERT INTO characters (id, name, persona_text, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("char_init", "发起者", "温柔", now, now),
+        )
+        await db.execute_write(
+            "INSERT INTO characters (id, name, persona_text, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("char_tgt", "目标者", "沉静", now, now),
+        )
+        await db.execute_write(
+            "INSERT INTO characters (id, name, persona_text, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("char_third", "第三者", "开朗", now, now),
+        )
+
+        # Insert source timeline message
+        src_msg_id = await db.execute_write(
+            """
+            INSERT INTO timeline_messages
+              (seq, channel, room_key, room_id, sender_type, sender_id, visible_char_ids_json, content, created_at)
+            VALUES (1, 'in_person', 'room:home_living', 'home_living', 'user', 'user', '["char_init"]', '帮我问一下', ?)
+            """,
+            (now,),
+        )
+
+        # Insert valid directed_scenes rows (including multiple NULL source_message_id rows)
+        await db.execute_write(
+            """
+            INSERT INTO directed_scenes
+              (scene_id, world_id, initiator_id, target_id, transport, room_id, directive,
+               status, report_status, report_policy, source_message_id, source_room_key,
+               created_at, updated_at, expires_at)
+            VALUES
+              ('scene_1', 'tide_town', 'char_init', 'char_tgt', 'phone', 'home_living', '问问近况',
+               'running', 'pending', 'auto', ?, 'room:home_living', ?, ?, ?)
+            """,
+            (src_msg_id, now, now, now),
+        )
+        await db.execute_write(
+            """
+            INSERT INTO directed_scenes
+              (scene_id, world_id, initiator_id, target_id, transport, directive,
+               status, created_at, updated_at)
+            VALUES
+              ('scene_null_1', 'tide_town', 'char_tgt', 'char_third', 'in_person', '聊一会',
+               'waiting', ?, ?),
+              ('scene_null_2', 'tide_town', 'char_tgt', 'char_third', 'move', '过去看看',
+               'completed', ?, ?)
+            """,
+            (now, now, now, now),
+        )
+
+        # Partial unique index must reject duplicate non-NULL source_message_id
+        with pytest.raises(sqlite3.IntegrityError):
+            await db.execute_write(
+                """
+                INSERT INTO directed_scenes
+                  (scene_id, world_id, initiator_id, target_id, transport, directive,
+                   status, source_message_id, created_at, updated_at)
+                VALUES
+                  ('scene_dup', 'tide_town', 'char_init', 'char_tgt', 'phone', '重复',
+                   'running', ?, ?, ?)
+                """,
+                (src_msg_id, now, now),
+            )
+
+        # CHECK constraint must reject invalid transport / status
+        with pytest.raises(sqlite3.IntegrityError):
+            await db.execute_write(
+                """
+                INSERT INTO directed_scenes
+                  (scene_id, world_id, initiator_id, target_id, transport, directive,
+                   status, created_at, updated_at)
+                VALUES
+                  ('scene_bad', 'tide_town', 'char_init', 'char_tgt', 'telepathy', '非法',
+                   'running', ?, ?)
+                """,
+                (now, now),
+            )
+
+        # ON DELETE SET NULL on source_message_id
+        await db.execute_write("DELETE FROM timeline_messages WHERE id = ?", (src_msg_id,))
+        row_after_msg_del = await db.fetchone(
+            "SELECT source_message_id FROM directed_scenes WHERE scene_id = 'scene_1'"
+        )
+        assert row_after_msg_del is not None and row_after_msg_del["source_message_id"] is None
+
+        # ON DELETE CASCADE on initiator_id: deleting char_init removes scene_1 with zero FK errors
+        await db.execute_write("DELETE FROM characters WHERE id = 'char_init'")
+        assert await db.fetchone("SELECT scene_id FROM directed_scenes WHERE scene_id = 'scene_1'") is None
+        assert await db.fetchall("PRAGMA foreign_key_check") == []
+
+        # ON DELETE CASCADE on target_id: deleting char_third removes scene_null_1 & scene_null_2 cleanly
+        await db.execute_write("DELETE FROM characters WHERE id = 'char_third'")
+        remaining = await db.fetchall("SELECT scene_id FROM directed_scenes")
+        assert remaining == []
+        assert await db.fetchall("PRAGMA foreign_key_check") == []
     finally:
         await db.close()
 
