@@ -25,7 +25,13 @@ import type {
   TownPlace,
 } from '../../lib/types';
 import { findRoomMeta } from '../../stores/appStore';
-import { formatHourMinute, formatSlotTimeRange } from './scheduleHelpers';
+import {
+  formatHourMinute,
+  formatSlotTimeRange,
+  formatSnapshotSegmentsBadge,
+  getRevisionSnapshotSegments,
+  resolveSnapshotTimeLabel,
+} from './scheduleHelpers';
 
 const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D4E]';
@@ -515,18 +521,12 @@ function SnapshotCard({
   places: TownPlace[];
   fallbackHour?: number;
 }) {
-  const loc = resolveLocationLabel(places, snap.room_id, snap.place_name, snap.room_name);
   const isBefore = variant === 'before';
-  const snapTimeLabel =
-    typeof snap.time_label === 'string' && snap.time_label.trim()
-      ? snap.time_label.trim()
-      : typeof snap.start_minute === 'number' && typeof fallbackHour === 'number'
-        ? formatScheduleTimeLabel(
-            fallbackHour,
-            snap.start_minute,
-            typeof snap.duration_minutes === 'number' ? snap.duration_minutes : 60,
-          )
-        : null;
+  const segments = getRevisionSnapshotSegments(snap);
+  const isMultiSegment = segments.length > 1;
+  const headerBadge = isMultiSegment
+    ? formatSnapshotSegmentsBadge(segments, fallbackHour)
+    : resolveSnapshotTimeLabel(snap, fallbackHour, formatScheduleTimeLabel);
 
   return (
     <div
@@ -536,7 +536,7 @@ function SnapshotCard({
           : 'bg-[#F1F8F3] border-[#C9E2D1]'
       }`}
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
         <div
           className={`text-[11px] font-bold uppercase tracking-wide ${
             isBefore ? 'text-[#A0453D]' : 'text-[#2E6B4B]'
@@ -544,26 +544,93 @@ function SnapshotCard({
         >
           {title}
         </div>
-        {snapTimeLabel && (
+        {headerBadge && (
           <span className="text-[10px] font-semibold tabular-nums text-[#6E6259] bg-white/80 px-1.5 py-0.5 rounded-md border border-[#E8E0D5] shrink-0">
-            {snapTimeLabel}
+            {headerBadge}
           </span>
         )}
       </div>
-      <div className="space-y-1 text-xs">
-        <div className="flex items-center gap-1.5 font-semibold text-[#2C2520] min-w-0">
-          <MapPin className="w-3.5 h-3.5 shrink-0 opacity-70" aria-hidden="true" />
-          <span className="break-words min-w-0">{loc}</span>
-        </div>
-        <div className="text-[#2C2520] leading-relaxed break-words">
-          {snap.activity || '（无活动描述）'}
-        </div>
-        {snap.detail_note && (
-          <div className="text-[11px] text-[#6E6259] leading-relaxed break-words">
-            备注：{snap.detail_note}
+      {isMultiSegment ? (
+        <ol role="list" className="space-y-1.5 text-xs">
+          {segments.map((seg, idx) => {
+            const segTimeLabel = resolveSnapshotTimeLabel(
+              seg,
+              fallbackHour,
+              formatScheduleTimeLabel,
+            );
+            const segLoc = resolveLocationLabel(
+              places,
+              seg.room_id,
+              seg.place_name,
+              seg.room_name,
+            );
+            const segActivity =
+              typeof seg.activity === 'string' && seg.activity.trim()
+                ? seg.activity
+                : '（无活动描述）';
+            const segNote =
+              typeof seg.detail_note === 'string' && seg.detail_note.trim()
+                ? seg.detail_note
+                : '';
+
+            return (
+              <li
+                key={`${seg.start_minute ?? 'seg'}-${seg.duration_minutes ?? 'dur'}-${idx}`}
+                className={`rounded-xl px-2.5 py-2 bg-white/75 border space-y-1 min-w-0 ${
+                  isBefore ? 'border-[#F0D4D0]/80' : 'border-[#C9E2D1]/80'
+                }`}
+              >
+                <div className="flex flex-wrap items-start gap-x-1.5 gap-y-1 min-w-0">
+                  {segTimeLabel && (
+                    <span
+                      className={`inline-flex items-center px-1.5 py-0.5 rounded-md border text-[10px] font-bold tabular-nums shrink-0 ${
+                        isBefore
+                          ? 'bg-[#FDF6F5] text-[#8E3C35] border-[#EED0CB]'
+                          : 'bg-[#F1F8F3] text-[#285E42] border-[#C9E2D1]'
+                      }`}
+                    >
+                      {segTimeLabel}
+                    </span>
+                  )}
+                  <span
+                    className={`inline-flex items-start gap-1 font-semibold text-[#2C2520] min-w-0 max-w-full ${
+                      segTimeLabel ? 'pt-0.5' : ''
+                    }`}
+                  >
+                    <MapPin className="w-3 h-3 shrink-0 mt-0.5 opacity-70" aria-hidden="true" />
+                    <span className="break-words min-w-0">{segLoc}</span>
+                  </span>
+                </div>
+                <div className="text-[#2C2520] leading-relaxed break-words">
+                  {segActivity}
+                </div>
+                {segNote && (
+                  <div className="text-[11px] text-[#6E6259] leading-relaxed break-words">
+                    备注：{segNote}
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      ) : (
+        <div className="space-y-1 text-xs">
+          <div className="flex items-center gap-1.5 font-semibold text-[#2C2520] min-w-0">
+            <MapPin className="w-3.5 h-3.5 shrink-0 opacity-70" aria-hidden="true" />
+            <span className="break-words min-w-0">
+              {resolveLocationLabel(places, snap.room_id, snap.place_name, snap.room_name)}
+            </span>
           </div>
-        )}
-      </div>
+          <div className="text-[#2C2520] leading-relaxed break-words">
+            {snap.activity || '（无活动描述）'}
+          </div>
+          {snap.detail_note && (
+            <div className="text-[11px] text-[#6E6259] leading-relaxed break-words">
+              备注：{snap.detail_note}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

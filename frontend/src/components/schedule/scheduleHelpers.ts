@@ -1,4 +1,4 @@
-import type { ScheduleSlot, SleepState } from '../../lib/types';
+import type { ScheduleRevisionSnapshot, ScheduleSlot, SleepState } from '../../lib/types';
 
 export type TimePeriodKey = 'dawn' | 'morning' | 'afternoon' | 'evening' | 'night';
 
@@ -347,4 +347,121 @@ export function pickCurrentAndNextSlot<T extends SlotRangeLike>(
   }
   const next = ordered.find((slot) => getSlotStartMinutes(slot) > nowMinutes) ?? null;
   return { current: null, next };
+}
+
+/**
+ * Extract valid sub-segments from a revision snapshot, sorted chronologically by `start_minute`.
+ * Preserves relative order for ties or segments without numeric `start_minute`.
+ */
+export function getRevisionSnapshotSegments(
+  snap?: ScheduleRevisionSnapshot | null,
+): ScheduleRevisionSnapshot[] {
+  if (!snap || !Array.isArray(snap.segments) || snap.segments.length === 0) {
+    return [];
+  }
+  const valid = snap.segments.filter(
+    (seg): seg is ScheduleRevisionSnapshot =>
+      seg !== null && typeof seg === 'object' && !Array.isArray(seg),
+  );
+  if (valid.length <= 1) return valid;
+  return valid.toSorted((a, b) => {
+    const aStart =
+      typeof a.start_minute === 'number' && Number.isFinite(a.start_minute)
+        ? a.start_minute
+        : Number.POSITIVE_INFINITY;
+    const bStart =
+      typeof b.start_minute === 'number' && Number.isFinite(b.start_minute)
+        ? b.start_minute
+        : Number.POSITIVE_INFINITY;
+    return aStart - bStart;
+  });
+}
+
+/**
+ * Resolve display time label for a revision snapshot or sub-segment.
+ * Prefers explicit `time_label`, falling back to `fallbackHour` + `start_minute`/`duration_minutes`.
+ */
+export function resolveSnapshotTimeLabel(
+  snap: ScheduleRevisionSnapshot,
+  fallbackHour?: number,
+  formatTimeLabel?: (hour: number, startMinute?: number, durationMinutes?: number) => string,
+): string | null {
+  if (typeof snap.time_label === 'string' && snap.time_label.trim()) {
+    return snap.time_label.trim();
+  }
+  if (
+    typeof snap.start_minute === 'number' &&
+    Number.isFinite(snap.start_minute) &&
+    typeof fallbackHour === 'number' &&
+    Number.isFinite(fallbackHour)
+  ) {
+    const durationMinutes =
+      typeof snap.duration_minutes === 'number' && Number.isFinite(snap.duration_minutes)
+        ? snap.duration_minutes
+        : 60;
+    if (formatTimeLabel) {
+      return formatTimeLabel(fallbackHour, snap.start_minute, durationMinutes);
+    }
+    const sm = clampStartMinute(snap.start_minute);
+    const maxRemaining = Math.max(15, 60 - sm);
+    const dm = Math.max(15, Math.min(maxRemaining, Math.round(durationMinutes / 15) * 15));
+    return formatSlotTimeRange({
+      hour: fallbackHour,
+      start_minute: sm,
+      end_minute: Math.min(60, sm + dm),
+    });
+  }
+  return null;
+}
+
+/**
+ * Format the compact header pill for a multi-segment snapshot card (`segments.length > 1`).
+ * Displays `整小时 · N 段` when sub-segments contiguously cover `0..60`,
+ * `<HH:MM–HH:MM> · N 段` for a contiguous partial range with `fallbackHour`, or `共 N 段` otherwise.
+ */
+export function formatSnapshotSegmentsBadge(
+  segments: readonly ScheduleRevisionSnapshot[],
+  fallbackHour?: number,
+): string | null {
+  if (segments.length <= 1) return null;
+
+  const intervals: Array<{ start: number; end: number }> = [];
+  for (const seg of segments) {
+    if (typeof seg.start_minute !== 'number' || !Number.isFinite(seg.start_minute)) {
+      return `共 ${segments.length} 段`;
+    }
+    const sm = clampStartMinute(seg.start_minute);
+    const rawDm =
+      typeof seg.duration_minutes === 'number' && Number.isFinite(seg.duration_minutes)
+        ? Math.floor(seg.duration_minutes)
+        : 60 - sm;
+    const dm = Math.max(1, Math.min(60 - sm, rawDm));
+    intervals.push({ start: sm, end: sm + dm });
+  }
+
+  const ordered = intervals.toSorted((a, b) => a.start - b.start || a.end - b.end);
+  const minStart = ordered[0].start;
+  let maxEnd = ordered[0].end;
+  for (let i = 1; i < ordered.length; i += 1) {
+    if (ordered[i].start > maxEnd) {
+      return `共 ${segments.length} 段`;
+    }
+    if (ordered[i].end > maxEnd) {
+      maxEnd = ordered[i].end;
+    }
+  }
+
+  if (minStart === 0 && maxEnd === 60) {
+    return `整小时 · ${segments.length} 段`;
+  }
+  if (maxEnd > minStart && typeof fallbackHour === 'number' && Number.isFinite(fallbackHour)) {
+    const spanLabel = formatSlotTimeRange({
+      hour: fallbackHour,
+      start_minute: minStart,
+      end_minute: maxEnd,
+    });
+    return `${spanLabel} · ${segments.length} 段`;
+  }
+
+  return `共 ${segments.length} 段`;
 }

@@ -977,6 +977,7 @@ export interface ScheduleRevisionSnapshot {
   start_minute?: number;
   duration_minutes?: number;
   time_label?: string;
+  segments?: ScheduleRevisionSnapshot[];
   [key: string]: unknown;
 }
 

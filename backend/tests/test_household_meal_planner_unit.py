@@ -18,6 +18,7 @@ from app.world.household_meal_planner import (
     HOUSEHOLD_MEAL_PLANS_CONFIG_KEY,
     MAX_RETAINED_MEAL_PLAN_DAYS,
     HouseholdGroup,
+    _iter_hour_slot_segments,
     ensure_household_meal_plan,
     find_duplicate_meal_cooking_conflicts,
     format_household_meal_plan_for_character,
@@ -495,6 +496,10 @@ def test_find_duplicate_meal_cooking_conflicts_matrix() -> None:
     assert conflicts[0]["peer_character_id"] == "char_a"
     assert conflicts[0]["peer_name"] == "林小满"
     assert conflicts[0]["peer_hour"] == 10
+    assert conflicts[0]["start_minute"] == 0
+    assert conflicts[0]["duration_minutes"] == 60
+    assert conflicts[0]["peer_start_minute"] == 0
+    assert conflicts[0]["peer_duration_minutes"] == 60
     assert conflicts[1]["peer_hour"] == 12
     assert conflicts[2]["peer_hour"] == 18
 
@@ -530,6 +535,299 @@ def test_find_duplicate_meal_cooking_conflicts_matrix() -> None:
             collab_slots,
             peer_slots,
             kitchen_room_ids=kitchens,
+        )
+        == []
+    )
+
+
+def test_iter_hour_slot_segments_all_shapes() -> None:
+    seg_a = {"room_id": "home_kitchen", "start_minute": 0, "duration_minutes": 30, "activity": "倒水"}
+    seg_b = {"room_id": "home_living", "start_minute": 30, "duration_minutes": 30, "activity": "看书"}
+
+    # List & tuple preserve only Mapping elements
+    assert _iter_hour_slot_segments([seg_a, None, "bad", seg_b]) == [seg_a, seg_b]
+    assert _iter_hour_slot_segments((seg_a, seg_b)) == [seg_a, seg_b]
+
+    # Single dict without segments returns [entry]
+    assert _iter_hour_slot_segments(seg_a) == [seg_a]
+
+    # Dict with non-empty segments list extracts only Mapping items
+    assert _iter_hour_slot_segments({"hour": 10, "segments": [seg_a, 123, seg_b]}) == [seg_a, seg_b]
+
+    # Dict with empty segments list falls back to [entry]
+    empty_seg_dict = {"room_id": "home_kitchen", "activity": "煮面", "segments": []}
+    assert _iter_hour_slot_segments(empty_seg_dict) == [empty_seg_dict]
+
+    # Unsupported types -> []
+    assert _iter_hour_slot_segments(None) == []
+    assert _iter_hour_slot_segments("invalid") == []
+    assert _iter_hour_slot_segments(42) == []
+
+
+def test_find_duplicate_meal_cooking_conflicts_sub_hour_segments() -> None:
+    kitchens = {"home_kitchen"}
+    peer_slots = [
+        {
+            "character_id": "char_a",
+            "character_name": "林小满",
+            "hour": 8,
+            "start_minute": 0,
+            "duration_minutes": 30,
+            "room_id": "home_kitchen",
+            "activity": "在厨房煎蛋配吐司做早餐",
+            "detail_note": "",
+        },
+        {
+            "character_id": "char_a",
+            "character_name": "林小满",
+            "hour": 10,
+            "start_minute": 0,
+            "duration_minutes": 45,
+            "room_id": "home_kitchen",
+            "activity": "在厨房煮红豆汤圆",
+            "detail_note": "",
+        },
+        {
+            "character_id": "char_a",
+            "character_name": "林小满",
+            "hour": 21,
+            "start_minute": 0,
+            "duration_minutes": 45,
+            "room_id": "home_bath",
+            "activity": "在浴室泡澡",
+            "detail_note": "",
+        },
+    ]
+
+    # 1) Hidden main-meal cooking inside 10:30-11:00 sub-segment is detected with exact minutes
+    char_segments: dict[int, Any] = {
+        10: [
+            {
+                "room_id": "home_living",
+                "start_minute": 0,
+                "duration_minutes": 30,
+                "activity": "在客厅画画",
+                "detail_note": "",
+            },
+            {
+                "room_id": "home_kitchen",
+                "start_minute": 30,
+                "duration_minutes": 30,
+                "activity": "在厨房煮番茄鸡蛋面",
+                "detail_note": "",
+            },
+        ],
+        # Also verify {"segments": [...]} envelope format works identically (11:15-11:30 conflicts with peer 10:00)
+        11: {
+            "segments": [
+                {
+                    "room_id": "home_living",
+                    "start_minute": 0,
+                    "duration_minutes": 15,
+                    "activity": "在客厅收快递",
+                    "detail_note": "",
+                },
+                {
+                    "room_id": "home_kitchen",
+                    "start_minute": 15,
+                    "duration_minutes": 15,
+                    "activity": "在厨房煮面条",
+                    "detail_note": "",
+                },
+                {
+                    "room_id": "home_living",
+                    "start_minute": 30,
+                    "duration_minutes": 30,
+                    "activity": "在客厅看书",
+                    "detail_note": "",
+                },
+            ]
+        },
+        # Bathroom sub-segments at 08:15-08:30 and 21:00-21:45 must NEVER conflict
+        8: [
+            {
+                "room_id": "home_bath",
+                "start_minute": 15,
+                "duration_minutes": 15,
+                "activity": "在浴室洗漱",
+                "detail_note": "",
+            },
+            {
+                "room_id": "home_bed_b",
+                "start_minute": 30,
+                "duration_minutes": 30,
+                "activity": "在卧室整理衣服",
+                "detail_note": "",
+            },
+        ],
+        21: [
+            {
+                "room_id": "home_bath",
+                "start_minute": 0,
+                "duration_minutes": 45,
+                "activity": "在浴室泡澡",
+                "detail_note": "",
+            },
+            {
+                "room_id": "home_bed_b",
+                "start_minute": 45,
+                "duration_minutes": 15,
+                "activity": "吹头发准备睡了",
+                "detail_note": "",
+            },
+        ],
+    }
+
+    conflicts = find_duplicate_meal_cooking_conflicts(
+        char_segments,
+        peer_slots,
+        kitchen_room_ids=kitchens,
+    )
+    assert len(conflicts) == 2
+    assert conflicts[0] == {
+        "hour": 10,
+        "start_minute": 30,
+        "duration_minutes": 30,
+        "activity": "在厨房煮番茄鸡蛋面",
+        "peer_character_id": "char_a",
+        "peer_name": "林小满",
+        "peer_hour": 10,
+        "peer_start_minute": 0,
+        "peer_duration_minutes": 45,
+        "peer_activity": "在厨房煮红豆汤圆",
+    }
+    assert conflicts[1] == {
+        "hour": 11,
+        "start_minute": 15,
+        "duration_minutes": 15,
+        "activity": "在厨房煮面条",
+        "peer_character_id": "char_a",
+        "peer_name": "林小满",
+        "peer_hour": 10,
+        "peer_start_minute": 0,
+        "peer_duration_minutes": 45,
+        "peer_activity": "在厨房煮红豆汤圆",
+    }
+
+    # 2) Non-cooking kitchen sub-segments (pouring water / reheating leftovers) + living room -> NO false positive
+    non_conflict_segments = {
+        10: [
+            {
+                "room_id": "home_kitchen",
+                "start_minute": 0,
+                "duration_minutes": 15,
+                "activity": "去厨房倒一杯温水、热一下林小满留好的汤圆",
+                "detail_note": "",
+            },
+            {
+                "room_id": "home_living",
+                "start_minute": 15,
+                "duration_minutes": 45,
+                "activity": "在客厅画画",
+                "detail_note": "",
+            },
+        ],
+    }
+    assert (
+        find_duplicate_meal_cooking_conflicts(
+            non_conflict_segments,
+            peer_slots,
+            kitchen_room_ids=kitchens,
+        )
+        == []
+    )
+
+    # 3) Multiple conflicting cooking sub-segments in the same hour -> keep at most 1 representative
+    # 3a) Peer at 11:00 -> 10:30-11:00 is closer to peer_hour=11 than 10:00-10:30
+    multi_seg_hour = {
+        10: [
+            {
+                "room_id": "home_kitchen",
+                "start_minute": 0,
+                "duration_minutes": 30,
+                "activity": "在厨房煮鸡蛋面",
+                "detail_note": "",
+            },
+            {
+                "room_id": "home_kitchen",
+                "start_minute": 30,
+                "duration_minutes": 30,
+                "activity": "在厨房炒蛋炒饭",
+                "detail_note": "",
+            },
+        ],
+    }
+    peer_at_11 = [
+        {
+            "character_id": "char_a",
+            "character_name": "林小满",
+            "hour": 11,
+            "room_id": "home_kitchen",
+            "activity": "在厨房炒菜做午饭",
+            "detail_note": "",
+        }
+    ]
+    res_near_11 = find_duplicate_meal_cooking_conflicts(
+        multi_seg_hour,
+        peer_at_11,
+        kitchen_room_ids=kitchens,
+    )
+    assert len(res_near_11) == 1
+    assert res_near_11[0]["hour"] == 10
+    assert res_near_11[0]["start_minute"] == 30
+    assert res_near_11[0]["duration_minutes"] == 30
+    assert res_near_11[0]["peer_start_minute"] == 0
+    assert res_near_11[0]["peer_duration_minutes"] == 60
+
+    # 3b) Equidistant from peer at 10:15 (10:00 vs 10:30, unsorted input) -> tie-break by start_minute ASC
+    equidistant_hour = {
+        10: [
+            {
+                "room_id": "home_kitchen",
+                "start_minute": 30,
+                "duration_minutes": 15,
+                "activity": "在厨房炒蛋炒饭",
+                "detail_note": "",
+            },
+            {
+                "room_id": "home_kitchen",
+                "start_minute": 0,
+                "duration_minutes": 15,
+                "activity": "在厨房煮鸡蛋面",
+                "detail_note": "",
+            },
+        ],
+    }
+    peer_at_1015 = [
+        {
+            "character_id": "char_a",
+            "character_name": "林小满",
+            "hour": 10,
+            "start_minute": 15,
+            "duration_minutes": 15,
+            "room_id": "home_kitchen",
+            "activity": "在厨房煮红豆汤圆",
+            "detail_note": "",
+        }
+    ]
+    res_tie = find_duplicate_meal_cooking_conflicts(
+        equidistant_hour,
+        peer_at_1015,
+        kitchen_room_ids=kitchens,
+    )
+    assert len(res_tie) == 1
+    assert res_tie[0]["start_minute"] == 0
+    assert res_tie[0]["duration_minutes"] == 15
+    assert res_tie[0]["peer_start_minute"] == 15
+    assert res_tie[0]["peer_duration_minutes"] == 15
+
+    # 4) Locked hour suppresses all sub-hour cooking segments in that hour
+    assert (
+        find_duplicate_meal_cooking_conflicts(
+            char_segments,
+            peer_slots,
+            kitchen_room_ids=kitchens,
+            locked_hours={10, 11},
         )
         == []
     )
@@ -1114,3 +1412,79 @@ def test_format_peer_household_kitchen_text_sorted_and_clean() -> None:
     assert lines[0].startswith("- 10:00 | 林小满 | 厨房(home_kitchen) | 在厨房煮红豆汤圆")
     assert lines[1].startswith("- 18:00 | 苏清禾 | 厨房(home_kitchen) | 在厨房炖排骨汤准备晚饭（等19点开饭）")
     assert lines[2].startswith("- 19:00 | 林小满 | 客厅(home_living) | 在客厅一起吃晚饭")
+
+
+def test_format_peer_household_kitchen_text_sub_hour_and_midnight_boundary() -> None:
+    rooms = _sample_tide_home_rooms()
+    rendered = format_peer_household_kitchen_text(
+        [
+            {
+                "character_id": "char_c",
+                "character_name": "沈夜",
+                "hour": 23,
+                "start_minute": 30,
+                "duration_minutes": 30,
+                "room_id": "home_kitchen",
+                "activity": "在厨房煮宵夜面",
+                "detail_note": "",
+            },
+            {
+                "character_id": "char_b",
+                "character_name": "苏清禾",
+                "hour": 10,
+                "start_minute": 30,
+                "duration_minutes": 30,
+                "room_id": "home_living",
+                "activity": "在客厅一起吃早午餐",
+                "detail_note": "",
+            },
+            {
+                "character_id": "char_a",
+                "character_name": "林小满",
+                "hour": 12,
+                "room_id": "home_kitchen",
+                "activity": "在厨房炒菜做午饭",
+                "detail_note": "",
+            },
+            {
+                "character_id": "char_a",
+                "character_name": "林小满",
+                "hour": 10,
+                "start_minute": 0,
+                "duration_minutes": 30,
+                "room_id": "home_kitchen",
+                "activity": "在厨房煮红豆汤圆",
+                "detail_note": "留了一碗在保温锅",
+            },
+            {
+                "character_id": "char_b",
+                "character_name": "苏清禾",
+                "hour": 10,
+                "start_minute": 0,
+                "duration_minutes": 30,
+                "room_id": "home_kitchen",
+                "activity": "在厨房帮忙摆碗筷",
+                "detail_note": "",
+            },
+            {
+                "character_id": "char_a",
+                "character_name": "林小满",
+                "hour": 23,
+                "start_minute": 0,
+                "duration_minutes": 60,
+                "room_id": "home_kitchen",
+                "activity": "在厨房收拾台面",
+                "detail_note": "",
+            },
+        ],
+        rooms,
+    )
+    lines = rendered.splitlines()
+    assert lines == [
+        "- 10:00-10:30 | 林小满 | 厨房(home_kitchen) | 在厨房煮红豆汤圆（留了一碗在保温锅）",
+        "- 10:00-10:30 | 苏清禾 | 厨房(home_kitchen) | 在厨房帮忙摆碗筷",
+        "- 10:30-11:00 | 苏清禾 | 客厅(home_living) | 在客厅一起吃早午餐",
+        "- 12:00 | 林小满 | 厨房(home_kitchen) | 在厨房炒菜做午饭",
+        "- 23:00 | 林小满 | 厨房(home_kitchen) | 在厨房收拾台面",
+        "- 23:30-24:00 | 沈夜 | 厨房(home_kitchen) | 在厨房煮宵夜面",
+    ]

@@ -308,6 +308,59 @@ def _parse_hour_int(value: Any) -> int | None:
     return None
 
 
+def _parse_int_value(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    text = str(value).strip()
+    if re.fullmatch(r"-?\d+", text):
+        return int(text)
+    return None
+
+
+def _extract_slot_minutes(slot: Mapping[str, Any]) -> tuple[int, int]:
+    """Extract normalized ``(start_minute, duration_minutes)`` defaulting to ``(0, 60)``."""
+    raw_sm = _parse_int_value(slot.get("start_minute"))
+    start_minute = raw_sm if raw_sm is not None and 0 <= raw_sm <= 59 else 0
+
+    raw_dm = _parse_int_value(slot.get("duration_minutes"))
+    duration_minutes = raw_dm if raw_dm is not None and raw_dm > 0 else 60
+    return start_minute, min(60, duration_minutes)
+
+
+def _format_slot_time_prefix(
+    hour: int,
+    start_minute: int = 0,
+    duration_minutes: int = 60,
+) -> str:
+    """Format ``HH:00`` for full-hour slots or ``HH:MM-HH:MM`` for sub-hour segments."""
+    if start_minute == 0 and duration_minutes == 60:
+        return f"{hour:02d}:00"
+    end_total = min(60, start_minute + duration_minutes)
+    if end_total >= 60:
+        end_h = hour + 1
+        end_m = 0
+    else:
+        end_h = hour
+        end_m = end_total
+    return f"{hour:02d}:{start_minute:02d}-{end_h:02d}:{end_m:02d}"
+
+
+def _iter_hour_slot_segments(hour_entry: Any) -> list[Mapping[str, Any]]:
+    """Normalize an hour slot entry (single dict, ``segments`` envelope, or list/tuple) to mappings."""
+    if isinstance(hour_entry, (list, tuple)):
+        return [item for item in hour_entry if isinstance(item, Mapping)]
+    if isinstance(hour_entry, Mapping):
+        raw_segments = hour_entry.get("segments")
+        if isinstance(raw_segments, list) and raw_segments:
+            return [item for item in raw_segments if isinstance(item, Mapping)]
+        return [hour_entry]
+    return []
+
+
 def _parse_iso_date(raw: str) -> date | None:
     text = str(raw or "").strip()
     if not text:
@@ -582,7 +635,7 @@ def is_household_meal_reference_slot(
 
 
 def find_duplicate_meal_cooking_conflicts(
-    slots_by_hour: dict[int, dict[str, Any]],
+    slots_by_hour: Mapping[int, Any],
     peer_kitchen_slots: list[dict[str, Any]],
     *,
     kitchen_room_ids: set[str] | tuple[str, ...],
@@ -590,8 +643,10 @@ def find_duplicate_meal_cooking_conflicts(
 ) -> list[dict[str, Any]]:
     """Detect same-meal-window (``abs(h - peer_h) <= 1``) duplicate independent cooking conflicts.
 
-    Only evaluates kitchen slots within 06:00..22:00 that are not user-locked. Never inspects or
-    flags non-kitchen rooms (such as bathrooms or living rooms).
+    Supports both legacy whole-hour ``dict[int, dict]`` entries and sub-hour segmented entries
+    (``dict[int, list[dict]]`` or ``{"segments": [...]}``). Only evaluates kitchen slots within
+    06:00..22:00 that are not user-locked, keeping at most one representative conflict per hour.
+    Never inspects or flags non-kitchen rooms (such as bathrooms or living rooms).
     """
     norm_kitchens = {str(rid).strip() for rid in kitchen_room_ids if str(rid or "").strip()}
     if not slots_by_hour or not peer_kitchen_slots or not norm_kitchens:
@@ -622,11 +677,14 @@ def find_duplicate_meal_cooking_conflicts(
             continue
         peer_cid = str(item.get("character_id") or "").strip()
         peer_name = str(item.get("character_name") or peer_cid).strip()
+        peer_start_minute, peer_duration_minutes = _extract_slot_minutes(item)
         peer_cooking.append(
             {
                 "character_id": peer_cid,
                 "character_name": peer_name,
                 "hour": peer_hour,
+                "start_minute": peer_start_minute,
+                "duration_minutes": peer_duration_minutes,
                 "activity": peer_activity,
             }
         )
@@ -634,27 +692,18 @@ def find_duplicate_meal_cooking_conflicts(
     if not peer_cooking:
         return []
 
-    conflicts: list[dict[str, Any]] = []
-    hour_entries: list[tuple[int, Mapping[str, Any]]] = []
-    for raw_h, slot in slots_by_hour.items():
+    segments_by_hour: dict[int, list[Mapping[str, Any]]] = {}
+    for raw_h, slot_entry in slots_by_hour.items():
         parsed_h = _parse_hour_int(raw_h)
-        if parsed_h is None or not isinstance(slot, Mapping):
+        if parsed_h is None:
             continue
-        hour_entries.append((parsed_h, slot))
-    hour_entries.sort(key=lambda pair: pair[0])
+        segments = _iter_hour_slot_segments(slot_entry)
+        if segments:
+            segments_by_hour.setdefault(parsed_h, []).extend(segments)
 
-    for hour, slot in hour_entries:
+    conflicts: list[dict[str, Any]] = []
+    for hour in sorted(segments_by_hour):
         if hour in norm_locked or not (_COOKING_CONFLICT_MIN_HOUR <= hour <= _COOKING_CONFLICT_MAX_HOUR):
-            continue
-        room_id = str(slot.get("room_id") or "").strip()
-        activity = str(slot.get("activity") or "").strip()
-        detail_note = str(slot.get("detail_note") or "").strip()
-        if not is_independent_cooking_slot(
-            room_id,
-            activity,
-            detail_note,
-            kitchen_room_ids=norm_kitchens,
-        ):
             continue
 
         matches = [
@@ -665,20 +714,56 @@ def find_duplicate_meal_cooking_conflicts(
         if not matches:
             continue
 
-        best_peer = min(
-            matches,
-            key=lambda p: (abs(hour - p["hour"]), p["hour"], p["character_id"]),
-        )
-        conflicts.append(
-            {
+        best_candidate: tuple[tuple[int, int, int, int, int, str], dict[str, Any]] | None = None
+        for seg in segments_by_hour[hour]:
+            room_id = str(seg.get("room_id") or "").strip()
+            activity = str(seg.get("activity") or "").strip()
+            detail_note = str(seg.get("detail_note") or "").strip()
+            if not is_independent_cooking_slot(
+                room_id,
+                activity,
+                detail_note,
+                kitchen_room_ids=norm_kitchens,
+            ):
+                continue
+
+            seg_start_minute, seg_duration_minutes = _extract_slot_minutes(seg)
+            seg_total_minute = hour * 60 + seg_start_minute
+            best_peer = min(
+                matches,
+                key=lambda p: (
+                    abs(hour - p["hour"]),
+                    abs(seg_total_minute - (p["hour"] * 60 + p["start_minute"])),
+                    p["hour"],
+                    p["start_minute"],
+                    p["character_id"],
+                ),
+            )
+            rank = (
+                abs(hour - best_peer["hour"]),
+                abs(seg_total_minute - (best_peer["hour"] * 60 + best_peer["start_minute"])),
+                seg_start_minute,
+                best_peer["hour"],
+                best_peer["start_minute"],
+                best_peer["character_id"],
+            )
+            conflict = {
                 "hour": hour,
+                "start_minute": seg_start_minute,
+                "duration_minutes": seg_duration_minutes,
                 "activity": activity,
                 "peer_character_id": best_peer["character_id"],
                 "peer_name": best_peer["character_name"],
                 "peer_hour": best_peer["hour"],
+                "peer_start_minute": best_peer["start_minute"],
+                "peer_duration_minutes": best_peer["duration_minutes"],
                 "peer_activity": best_peer["activity"],
             }
-        )
+            if best_candidate is None or rank < best_candidate[0]:
+                best_candidate = (rank, conflict)
+
+        if best_candidate is not None:
+            conflicts.append(best_candidate[1])
 
     return conflicts
 
@@ -1044,7 +1129,11 @@ def _build_meal_plan_prompts(
                 if isinstance(item, Mapping):
                     h = _parse_hour_int(item.get("hour"))
                     act = _truncate_clean(str(item.get("activity") or ""), 40)
-                    h_str = f"{h:02d}:00" if h is not None else "?"
+                    h_str = (
+                        _format_slot_time_prefix(h, *_extract_slot_minutes(item))
+                        if h is not None
+                        else "?"
+                    )
                     l_items.append(f"{h_str} {act}".strip())
                 elif str(item or "").strip():
                     l_items.append(_truncate_clean(str(item), 40))
@@ -1058,7 +1147,11 @@ def _build_meal_plan_prompts(
             if not isinstance(anchor, Mapping):
                 continue
             h = _parse_hour_int(anchor.get("hour"))
-            h_str = f"{h:02d}:00" if h is not None else "??:00"
+            h_str = (
+                _format_slot_time_prefix(h, *_extract_slot_minutes(anchor))
+                if h is not None
+                else "??:00"
+            )
             cname = _truncate_clean(
                 str(anchor.get("character_name") or anchor.get("character_id") or "室友"),
                 24,
@@ -1393,30 +1486,34 @@ def format_peer_household_kitchen_text(
     if not peer_kitchen_slots:
         return ""
 
-    normalized: list[tuple[int, str, str, str, str]] = []
+    normalized: list[tuple[int, int, int, str, str, str, str]] = []
     for item in peer_kitchen_slots:
         if not isinstance(item, Mapping):
             continue
         hour = _parse_hour_int(item.get("hour"))
         if hour is None or not (0 <= hour <= 23):
             continue
+        start_minute, duration_minutes = _extract_slot_minutes(item)
         char_name = str(item.get("character_name") or item.get("character_id") or "室友").strip()
         room_id = str(item.get("room_id") or "").strip()
         activity = _truncate_clean(str(item.get("activity") or "").strip(), 80)
         detail_note = _truncate_clean(str(item.get("detail_note") or "").strip(), 100)
         if not activity and not detail_note:
             continue
-        normalized.append((hour, char_name, room_id, activity, detail_note))
+        normalized.append(
+            (hour, start_minute, duration_minutes, char_name, room_id, activity, detail_note)
+        )
 
     if not normalized:
         return ""
 
-    normalized.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
+    normalized.sort(key=lambda row: (row[0], row[1], row[3], row[4], row[5]))
     lines: list[str] = []
-    for hour, char_name, room_id, activity, detail_note in normalized:
+    for hour, start_minute, duration_minutes, char_name, room_id, activity, detail_note in normalized:
+        time_prefix = _format_slot_time_prefix(hour, start_minute, duration_minutes)
         room_display = _format_room_display(room_id, valid_rooms)
         body = activity or detail_note
         if detail_note and activity and detail_note not in activity:
             body = f"{activity}（{detail_note}）"
-        lines.append(f"- {hour:02d}:00 | {char_name} | {room_display} | {body}")
+        lines.append(f"- {time_prefix} | {char_name} | {room_display} | {body}")
     return "\n".join(lines)

@@ -20,6 +20,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -2885,7 +2886,10 @@ def _sample_peer_public_anchors(
     if not peer_public_refs or max_anchors <= 0:
         return []
     if len(peer_public_refs) <= min(2, max_anchors):
-        return sorted(peer_public_refs, key=lambda p: (int(p["hour"]), str(p.get("character_name") or "")))
+        return sorted(
+            peer_public_refs,
+            key=lambda p: (int(p["hour"]), int(p.get("start_minute") or 0), str(p.get("character_name") or "")),
+        )
 
     seed_bytes = hashlib.sha256(f"{target_date}:{character_id}".encode("utf-8")).digest()
     rng = random.Random(int.from_bytes(seed_bytes[:8], "big"))
@@ -2901,13 +2905,18 @@ def _sample_peer_public_anchors(
     ]
 
     picked: list[dict[str, Any]] = []
-    picked_keys: set[tuple[str, int, str]] = set()
+    picked_keys: set[tuple[str, int, int, str]] = set()
     for bucket in buckets:
         if len(picked) >= target_count:
             break
         if bucket:
             choice = rng.choice(bucket)
-            key = (str(choice.get("character_name") or ""), int(choice["hour"]), str(choice["room_id"]))
+            key = (
+                str(choice.get("character_name") or ""),
+                int(choice["hour"]),
+                int(choice.get("start_minute") or 0),
+                str(choice["room_id"]),
+            )
             if key not in picked_keys:
                 picked.append(choice)
                 picked_keys.add(key)
@@ -2916,35 +2925,373 @@ def _sample_peer_public_anchors(
         remaining = [
             p
             for p in peer_public_refs
-            if (str(p.get("character_name") or ""), int(p["hour"]), str(p["room_id"])) not in picked_keys
+            if (
+                str(p.get("character_name") or ""),
+                int(p["hour"]),
+                int(p.get("start_minute") or 0),
+                str(p["room_id"]),
+            )
+            not in picked_keys
         ]
         if remaining:
             need = min(target_count - len(picked), len(remaining))
             picked.extend(rng.sample(remaining, need))
 
-    picked.sort(key=lambda p: (int(p["hour"]), str(p.get("character_name") or "")))
+    picked.sort(
+        key=lambda p: (int(p["hour"]), int(p.get("start_minute") or 0), str(p.get("character_name") or ""))
+    )
     return picked[:max_anchors]
 
 
+_HHMM_MINUTE_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+_PLAIN_MINUTE_RE = re.compile(r"^(-?\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes|分|分钟)?$", re.IGNORECASE)
+
+
+def _parse_optional_minute(
+    value: Any,
+    *,
+    hour: int | None = None,
+    is_end: bool = False,
+) -> int | None:
+    """Tolerantly parse a minute offset/duration from LLM JSON (int, float, '15', '15分钟', '08:15')."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(round(value)) if math.isfinite(value) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    hm_match = _HHMM_MINUTE_RE.fullmatch(text)
+    if hm_match:
+        hh = int(hm_match.group(1))
+        mm = int(hm_match.group(2))
+        if is_end and hour is not None and mm == 0 and (hh == hour + 1 or hh == (hour + 1) % 24):
+            return 60
+        if 0 <= mm <= 60:
+            return mm
+        return None
+    num_match = _PLAIN_MINUTE_RE.fullmatch(text)
+    if num_match:
+        try:
+            num = float(num_match.group(1))
+        except ValueError:
+            return None
+        return int(round(num)) if math.isfinite(num) else None
+    return None
+
+
+def _iter_hour_slot_segments(hour_entry: Any) -> list[dict[str, Any]]:
+    """Unify list[dict], dict with 'segments', or single slot dict into a list of segment dicts."""
+    if isinstance(hour_entry, (list, tuple)):
+        return [seg for seg in hour_entry if isinstance(seg, dict)]
+    if isinstance(hour_entry, dict):
+        raw_segs = hour_entry.get("segments")
+        if isinstance(raw_segs, (list, tuple)):
+            return [seg for seg in raw_segs if isinstance(seg, dict)]
+        return [hour_entry]
+    return []
+
+
+def _sanitize_planner_segment_fields(
+    hour: int,
+    item: dict[str, Any],
+    *,
+    valid_rooms: dict[str, dict[str, Any]],
+    default_slot: dict[str, Any],
+    character_id: str,
+    target_date: str,
+    world_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate and clean room_id, activity, detail_note, and companion_with for one planner segment."""
+    rid = str(item.get("room_id") or "").strip()
+    room_info = valid_rooms.get(rid)
+    if room_info is not None and is_auto_schedule_excluded_room(room_info):
+        corrected_rid = _resolve_safe_auto_fallback_room(
+            valid_rooms, default_slot["room_id"], world_meta=world_meta
+        )
+        logger.info(
+            "schedule_planner intercepted excluded private/basement room_id=%r (floor=%s, name=%s) "
+            "for char=%s date=%s hour=%d; normalizing to %s",
+            rid,
+            room_info.get("floor_id"),
+            room_info.get("room_name"),
+            character_id,
+            target_date,
+            hour,
+            corrected_rid,
+        )
+        rid = corrected_rid
+    elif room_info is None:
+        if rid and is_auto_schedule_excluded_room(rid):
+            corrected_rid = _resolve_safe_auto_fallback_room(
+                valid_rooms, default_slot["room_id"], world_meta=world_meta
+            )
+            logger.info(
+                "schedule_planner intercepted excluded private/basement room_id=%r "
+                "for char=%s date=%s hour=%d; normalizing to %s",
+                rid,
+                character_id,
+                target_date,
+                hour,
+                corrected_rid,
+            )
+            rid = corrected_rid
+        else:
+            fallback_rid = default_slot["room_id"]
+            logger.warning(
+                "schedule_planner invalid room_id=%r for char=%s date=%s hour=%d; falling back to %s",
+                rid,
+                character_id,
+                target_date,
+                hour,
+                fallback_rid,
+            )
+            rid = fallback_rid
+
+    activity = str(item.get("activity") or "").strip() or str(default_slot.get("activity") or "").strip()
+    detail_note = str(item.get("detail_note") or "").strip()
+    comp_raw = item.get("companion_with")
+    companions = [str(x) for x in comp_raw] if isinstance(comp_raw, list) else []
+    return {
+        "hour": hour,
+        "room_id": rid,
+        "activity": activity,
+        "detail_note": detail_note,
+        "companion_with": companions,
+    }
+
+
+def _normalize_planner_hour_segments(
+    hour: int,
+    raw_segments: list[dict[str, Any]],
+    *,
+    valid_rooms: dict[str, dict[str, Any]],
+    default_slot: dict[str, Any],
+    character_id: str,
+    target_date: str,
+    world_meta: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Snap and validate 1..4 planner segments into a seamless [0, 60) 15-minute hour partition.
+
+    Never raises on malformed LLM minute arithmetic; guarantees ``_assert_valid_hour_partition``.
+    """
+    dict_items = [item for item in (raw_segments or []) if isinstance(item, dict)]
+    if not dict_items:
+        fallback_seg = dict(default_slot)
+        fallback_seg["hour"] = hour
+        fallback_seg["start_minute"] = 0
+        fallback_seg["duration_minutes"] = 60
+        fallback_seg["companion_with"] = list(default_slot.get("companion_with") or [])
+        _assert_valid_hour_partition([fallback_seg])
+        return [fallback_seg]
+
+    if len(dict_items) > 4:
+        logger.info(
+            "schedule_planner truncated %d segments to 4 for char=%s date=%s hour=%d",
+            len(dict_items),
+            character_id,
+            target_date,
+            hour,
+        )
+        dict_items = dict_items[:4]
+
+    if len(dict_items) == 1:
+        cleaned_single = _sanitize_planner_segment_fields(
+            hour,
+            dict_items[0],
+            valid_rooms=valid_rooms,
+            default_slot=default_slot,
+            character_id=character_id,
+            target_date=target_date,
+            world_meta=world_meta,
+        )
+        cleaned_single["start_minute"] = 0
+        cleaned_single["duration_minutes"] = 60
+        _assert_valid_hour_partition([cleaned_single])
+        return [cleaned_single]
+
+    # >= 2 segments (2..4): sanitize, stably order by explicit start_minute when present,
+    # allocate 4 fifteen-minute quarters seamlessly, and coalesce adjacent identical fingerprints.
+    entries: list[dict[str, Any]] = []
+    for orig_idx, raw_item in enumerate(dict_items):
+        cleaned = _sanitize_planner_segment_fields(
+            hour,
+            raw_item,
+            valid_rooms=valid_rooms,
+            default_slot=default_slot,
+            character_id=character_id,
+            target_date=target_date,
+            world_meta=world_meta,
+        )
+        raw_start = _parse_optional_minute(raw_item.get("start_minute"), hour=hour, is_end=False)
+        if raw_start is not None:
+            raw_start = max(0, min(60, raw_start))
+        raw_dur = _parse_optional_minute(raw_item.get("duration_minutes"), hour=hour, is_end=False)
+        if raw_dur is not None and raw_dur <= 0:
+            raw_dur = None
+        raw_end = _parse_optional_minute(raw_item.get("end_minute"), hour=hour, is_end=True)
+        if raw_end is not None and raw_end <= 0:
+            raw_end = None
+        if raw_dur is None and raw_start is not None and raw_end is not None and raw_end > raw_start:
+            raw_dur = raw_end - raw_start
+        if raw_start is None and raw_end is not None and raw_dur is not None and raw_end >= raw_dur:
+            raw_start = max(0, min(60, raw_end - raw_dur))
+        entries.append(
+            {
+                "orig_idx": orig_idx,
+                "seg": cleaned,
+                "raw_start": raw_start,
+                "raw_dur": raw_dur,
+                "raw_end": raw_end,
+            }
+        )
+
+    if all(e["raw_start"] is not None for e in entries):
+        entries.sort(key=lambda e: (int(e["raw_start"]), int(e["orig_idx"])))
+
+    n = len(entries)
+    desired_mins: list[float | None] = []
+    for idx, entry in enumerate(entries):
+        dur = entry["raw_dur"]
+        if dur is None and entry["raw_start"] is not None:
+            rs = int(entry["raw_start"])
+            if idx + 1 < n and entries[idx + 1]["raw_start"] is not None:
+                next_rs = int(entries[idx + 1]["raw_start"])
+                if next_rs > rs:
+                    dur = next_rs - rs
+            elif idx == n - 1 and 60 > rs:
+                dur = 60 - rs
+        desired_mins.append(float(dur) if (dur is not None and dur > 0) else None)
+
+    known_sum = sum(v for v in desired_mins if v is not None)
+    missing_count = sum(1 for v in desired_mins if v is None)
+    if missing_count == n:
+        resolved_desired = [15.0] * n
+    elif missing_count > 0:
+        fallback_each = max(15.0, (60.0 - known_sum) / missing_count) if known_sum < 60.0 else 15.0
+        resolved_desired = [v if v is not None else fallback_each for v in desired_mins]
+    else:
+        resolved_desired = [float(v) for v in desired_mins if v is not None]
+
+    quarters = [1] * n
+    remaining_quarters = 4 - n
+    for _ in range(remaining_quarters):
+        best_idx = max(
+            range(n),
+            key=lambda i: (round(resolved_desired[i] - quarters[i] * 15.0, 6), resolved_desired[i], i),
+        )
+        quarters[best_idx] += 1
+
+    packed: list[dict[str, Any]] = []
+    cursor = 0
+    for entry, q_count in zip(entries, quarters):
+        dur_min = q_count * 15
+        seg = dict(entry["seg"])
+        seg["start_minute"] = cursor
+        seg["duration_minutes"] = dur_min
+        packed.append(seg)
+        cursor += dur_min
+
+    # Coalesce adjacent segments with identical semantic fingerprints to avoid meaningless fragmentation.
+    merged: list[dict[str, Any]] = []
+    prev_fp: tuple[str, str, str, tuple[str, ...]] | None = None
+    for seg in packed:
+        fp = (
+            str(seg["room_id"]),
+            str(seg["activity"]),
+            str(seg["detail_note"]),
+            tuple(seg["companion_with"]),
+        )
+        if merged and fp == prev_fp:
+            merged[-1]["duration_minutes"] = int(merged[-1]["duration_minutes"]) + int(seg["duration_minutes"])
+        else:
+            merged.append(seg)
+            prev_fp = fp
+
+    _assert_valid_hour_partition(merged)
+    return merged
+
+
 def _evaluate_schedule_guard(
-    slots_by_hour: dict[int, dict[str, Any]],
+    slots_by_hour: dict[int, dict[str, Any] | list[dict[str, Any]]],
     peer_rooms_by_hour: dict[int, set[str]],
     own_bedroom: str,
     locked_hours: set[int],
     *,
     user_bedroom_id: str | None = "home_my_bedroom",
+    peer_segments_by_hour: dict[int, list[tuple[int, int, str]]] | None = None,
 ) -> tuple[list[int], list[int]]:
-    """Return (same_room_hours, wrong_my_bedroom_hours) for unlocked slots."""
+    """Return (same_room_hours, wrong_my_bedroom_hours) for unlocked slots.
+
+    - Supports both legacy ``dict[int, dict]`` and sub-slot ``dict[int, list[dict]]``.
+    - Same-room overlap is computed over 15-minute quarter slices (union across all peers) and
+      counts an hour only when cumulative overlap is ``>= 30`` minutes, avoiding false positives
+      from brief 15-minute bathroom/living-room crossings.
+    - Wrong user bedroom occupancy triggers if ANY segment (even 15m) lands in ``user_bedroom_id``.
+    """
     same_room_hours: list[int] = []
     wrong_my_bedroom_hours: list[int] = []
     for h in range(24):
         if h in locked_hours or h not in slots_by_hour:
             continue
-        rid = str(slots_by_hour[h].get("room_id") or "")
-        if rid and rid in peer_rooms_by_hour.get(h, set()):
-            same_room_hours.append(h)
-        if user_bedroom_id and own_bedroom != user_bedroom_id and rid == user_bedroom_id:
+        segs = _iter_hour_slot_segments(slots_by_hour[h])
+        if not segs:
+            continue
+
+        my_intervals: list[tuple[int, int, str]] = []
+        has_wrong_bedroom = False
+        for seg in segs:
+            rid = str(seg.get("room_id") or "").strip()
+            if not rid:
+                continue
+            if user_bedroom_id and own_bedroom != user_bedroom_id and rid == user_bedroom_id:
+                has_wrong_bedroom = True
+            raw_sm = seg.get("start_minute")
+            raw_dm = seg.get("duration_minutes")
+            sm = int(raw_sm) if raw_sm is not None else 0
+            dm = int(raw_dm) if raw_dm is not None else 60
+            end_min = min(60, sm + max(0, dm))
+            if end_min > sm:
+                my_intervals.append((sm, end_min, rid))
+
+        if has_wrong_bedroom:
             wrong_my_bedroom_hours.append(h)
+
+        overlap_quarters: set[int] = set()
+        if my_intervals:
+            if peer_segments_by_hour is not None:
+                peer_segs = peer_segments_by_hour.get(h) or ()
+                if peer_segs:
+                    for q in range(4):
+                        q_start = q * 15
+                        q_end = q_start + 15
+                        my_rooms_in_q = {
+                            rid
+                            for seg_sm, seg_end, rid in my_intervals
+                            if max(seg_sm, q_start) < min(seg_end, q_end)
+                        }
+                        if not my_rooms_in_q:
+                            continue
+                        for p_sm, p_end, p_rid in peer_segs:
+                            if p_rid in my_rooms_in_q and max(p_sm, q_start) < min(p_end, q_end):
+                                overlap_quarters.add(q)
+                                break
+            else:
+                peer_rooms = peer_rooms_by_hour.get(h) or set()
+                if peer_rooms:
+                    for q in range(4):
+                        q_start = q * 15
+                        q_end = q_start + 15
+                        for seg_sm, seg_end, rid in my_intervals:
+                            if rid in peer_rooms and max(seg_sm, q_start) < min(seg_end, q_end):
+                                overlap_quarters.add(q)
+                                break
+
+        if len(overlap_quarters) * 15 >= 30:
+            same_room_hours.append(h)
+
     return same_room_hours, wrong_my_bedroom_hours
 
 
@@ -3308,6 +3655,8 @@ def _build_default_24h_slots(
 
         base[h] = {
             "hour": h,
+            "start_minute": 0,
+            "duration_minutes": 60,
             "room_id": room_id,
             "activity": activity,
             "detail_note": "",
@@ -3352,6 +3701,8 @@ def _build_default_24h_slots(
                 act = str(val.get("activity") or "").strip()
                 base[h] = {
                     "hour": h,
+                    "start_minute": 0,
+                    "duration_minutes": 60,
                     "room_id": _resolve_custom_slot_room(rid, h),
                     "activity": act or base[h]["activity"],
                     "detail_note": str(val.get("detail_note") or ""),
@@ -3370,6 +3721,8 @@ def _build_default_24h_slots(
                 act = str(val.get("activity") or "").strip()
                 base[h] = {
                     "hour": h,
+                    "start_minute": 0,
+                    "duration_minutes": 60,
                     "room_id": _resolve_custom_slot_room(rid, h),
                     "activity": act or base[h]["activity"],
                     "detail_note": str(val.get("detail_note") or ""),
@@ -4680,6 +5033,18 @@ class ScheduleService:
 
     # ---- 1. Daily 24h Schedule Generation ----
 
+    @staticmethod
+    def _is_subhour_flat_slot(item: dict[str, Any], hour: int) -> bool:
+        """Return True iff a flat slot dict carries sub-hour minute metadata (not full [0, 60))."""
+        sm = _parse_optional_minute(item.get("start_minute"), hour=hour, is_end=False)
+        dm = _parse_optional_minute(item.get("duration_minutes"), hour=hour, is_end=False)
+        em = _parse_optional_minute(item.get("end_minute"), hour=hour, is_end=True)
+        if sm is None and dm is None and em is None:
+            return False
+        if sm in (None, 0) and dm in (None, 60) and em in (None, 60):
+            return False
+        return True
+
     def _parse_planner_payload(
         self,
         raw_content: str,
@@ -4689,8 +5054,9 @@ class ScheduleService:
         character_id: str,
         target_date: str,
         existing_weather: str,
-    ) -> tuple[dict[int, dict[str, Any]], list[int], str, str, str | None]:
-        """Parse and validate schedule_planner JSON response into complete 0..23 slots."""
+        world_meta: dict[str, Any] | None = None,
+    ) -> tuple[dict[int, list[dict[str, Any]]], list[int], str, str, str | None]:
+        """Parse and validate schedule_planner JSON response into complete 0..23 segmented slots."""
         payload = _extract_json_object(raw_content)
 
         town_weather = existing_weather
@@ -4716,7 +5082,8 @@ class ScheduleService:
         if not isinstance(raw_slots, list):
             raise ValueError("LLM schedule_planner JSON missing 'slots' list")
 
-        parsed_by_hour: dict[int, dict[str, Any]] = {}
+        raw_by_hour: dict[int, list[dict[str, Any]]] = {}
+        mode_by_hour: dict[int, str] = {}
         for item in raw_slots:
             if not isinstance(item, dict) or "hour" not in item:
                 continue
@@ -4727,67 +5094,48 @@ class ScheduleService:
             if not (0 <= h <= 23):
                 continue
 
-            rid = str(item.get("room_id") or "").strip()
-            room_info = valid_rooms.get(rid)
-            if room_info is not None and is_auto_schedule_excluded_room(room_info):
-                corrected_rid = _resolve_safe_auto_fallback_room(valid_rooms, default_slots[h]["room_id"])
-                logger.info(
-                    "schedule_planner intercepted excluded private/basement room_id=%r (floor=%s, name=%s) "
-                    "for char=%s date=%s hour=%d; normalizing to %s",
-                    rid,
-                    room_info.get("floor_id"),
-                    room_info.get("room_name"),
-                    character_id,
-                    target_date,
-                    h,
-                    corrected_rid,
-                )
-                rid = corrected_rid
-            elif room_info is None:
-                if rid and is_auto_schedule_excluded_room(rid):
-                    corrected_rid = _resolve_safe_auto_fallback_room(valid_rooms, default_slots[h]["room_id"])
-                    logger.info(
-                        "schedule_planner intercepted excluded private/basement room_id=%r "
-                        "for char=%s date=%s hour=%d; normalizing to %s",
-                        rid,
-                        character_id,
-                        target_date,
-                        h,
-                        corrected_rid,
-                    )
-                    rid = corrected_rid
+            if isinstance(item.get("segments"), list):
+                seg_dicts = [seg for seg in item["segments"] if isinstance(seg, dict)]
+                if not seg_dicts and (item.get("room_id") or item.get("activity")):
+                    raw_by_hour[h] = [item]
                 else:
-                    fallback_rid = default_slots[h]["room_id"]
-                    logger.warning(
-                        "schedule_planner invalid room_id=%r for char=%s date=%s hour=%d; falling back to %s",
-                        rid,
-                        character_id,
-                        target_date,
-                        h,
-                        fallback_rid,
-                    )
-                    rid = fallback_rid
+                    raw_by_hour[h] = seg_dicts
+                mode_by_hour[h] = "segments"
+                continue
 
-            activity = str(item.get("activity") or "").strip() or default_slots[h]["activity"]
-            detail_note = str(item.get("detail_note") or "").strip()
-            comp_raw = item.get("companion_with")
-            companions = [str(x) for x in comp_raw] if isinstance(comp_raw, list) else []
+            is_sub = self._is_subhour_flat_slot(item, h)
+            prev_mode = mode_by_hour.get(h)
+            if prev_mode is None or prev_mode == "segments":
+                raw_by_hour[h] = [item]
+                mode_by_hour[h] = "flat_subhour" if is_sub else "flat_full"
+            elif is_sub or prev_mode == "flat_subhour":
+                raw_by_hour[h].append(item)
+                mode_by_hour[h] = "flat_subhour"
+            else:
+                # Preserve legacy semantics: duplicate traditional full-hour items overwrite previous.
+                raw_by_hour[h] = [item]
+                mode_by_hour[h] = "flat_full"
 
-            parsed_by_hour[h] = {
-                "hour": h,
-                "room_id": rid,
-                "activity": activity,
-                "detail_note": detail_note,
-                "companion_with": companions,
-            }
-
-        completed_slots: dict[int, dict[str, Any]] = {}
+        completed_slots: dict[int, list[dict[str, Any]]] = {}
         missing_hours: list[int] = []
         for h in range(24):
-            if h in parsed_by_hour:
-                completed_slots[h] = parsed_by_hour[h]
+            if h in raw_by_hour:
+                completed_slots[h] = _normalize_planner_hour_segments(
+                    h,
+                    raw_by_hour[h],
+                    valid_rooms=valid_rooms,
+                    default_slot=default_slots[h],
+                    character_id=character_id,
+                    target_date=target_date,
+                    world_meta=world_meta,
+                )
             else:
-                completed_slots[h] = dict(default_slots[h])
+                fallback_seg = dict(default_slots[h])
+                fallback_seg["hour"] = h
+                fallback_seg["start_minute"] = 0
+                fallback_seg["duration_minutes"] = 60
+                fallback_seg["companion_with"] = list(default_slots[h].get("companion_with") or [])
+                completed_slots[h] = [fallback_seg]
                 missing_hours.append(h)
 
         return completed_slots, missing_hours, town_weather, daily_outfit, outfit_item_id
@@ -4807,6 +5155,7 @@ class ScheduleService:
         local_dt = _resolve_local_dt(tz, now)
         today_str = local_dt.strftime("%Y-%m-%d")
         current_hour = local_dt.hour
+        current_minute = local_dt.minute
         target_date = local_date or today_str
         if not _DATE_RE.match(target_date):
             raise AppError("ERR_INVALID_DATE", f"非法日期格式: {target_date}（需 YYYY-MM-DD）", status_code=400)
@@ -4912,11 +5261,11 @@ class ScheduleService:
             _extract_persona_profile(str(char_row.get("persona_text") or "")),
         ) if part)
 
-        # Peer slots: full room map for A-4 overlap guard, full household kitchen/meal visibility,
+        # Peer slots: full room & segment map for A-4 overlap guard, full household kitchen/meal visibility,
         # and deterministically sampled 2~3 public anchors (preserving bathroom encounters untouched).
         peer_rows = await self.db.fetchall(
             """
-            SELECT s.character_id, c.name AS char_name, s.hour, s.start_minute,
+            SELECT s.character_id, c.name AS char_name, s.hour, s.start_minute, s.duration_minutes,
                    s.room_id, s.activity, s.detail_note, s.locked_by_user
             FROM schedule_slots s
             JOIN characters c ON c.id = s.character_id
@@ -4947,9 +5296,10 @@ class ScheduleService:
             )
 
         peer_rooms_by_hour: dict[int, set[str]] = {}
+        peer_segments_by_hour: dict[int, list[tuple[int, int, str]]] = {}
         peer_household_kitchen_slots: list[dict[str, Any]] = []
-        household_kitchen_idx_by_key: dict[tuple[str, int, str], int] = {}
-        household_kitchen_ref_keys: set[tuple[str, int, str]] = set()
+        household_kitchen_idx_by_key: dict[tuple[str, int, int, str], int] = {}
+        household_kitchen_ref_keys: set[tuple[str, int, int, str]] = set()
         household_member_set = set(household_group.member_ids) if household_group is not None else set()
 
         for pr in filtered_peer_rows:
@@ -4957,11 +5307,16 @@ class ScheduleService:
             peer_name = str(pr["char_name"] or peer_cid)
             rid = str(pr["room_id"] or "")
             hr = int(pr["hour"])
+            sm = int(pr["start_minute"]) if pr["start_minute"] is not None else 0
+            dm = int(pr["duration_minutes"]) if pr["duration_minutes"] is not None else 60
+            end_min = min(60, sm + max(0, dm))
             act = str(pr["activity"] or "")
             note = str(pr["detail_note"] or "")
             is_locked_peer = int(pr["locked_by_user"] or 0) == 1
             if rid:
                 peer_rooms_by_hour.setdefault(hr, set()).add(rid)
+                if end_min > sm:
+                    peer_segments_by_hour.setdefault(hr, []).append((sm, end_min, rid))
             if (
                 household_group is not None
                 and peer_cid in household_member_set
@@ -4973,11 +5328,13 @@ class ScheduleService:
                     living_room_ids=household_group.living_room_ids,
                 )
             ):
-                k_key = (peer_cid, hr, rid)
+                k_key = (peer_cid, hr, sm, rid)
                 entry = {
                     "character_id": peer_cid,
                     "character_name": peer_name,
                     "hour": hr,
+                    "start_minute": sm,
+                    "duration_minutes": dm,
                     "room_id": rid,
                     "activity": act,
                     "detail_note": note,
@@ -4987,7 +5344,7 @@ class ScheduleService:
                 if existing_idx is None:
                     household_kitchen_idx_by_key[k_key] = len(peer_household_kitchen_slots)
                     peer_household_kitchen_slots.append(entry)
-                    household_kitchen_ref_keys.add((peer_name, hr, rid))
+                    household_kitchen_ref_keys.add((peer_name, hr, sm, rid))
                 else:
                     prev_entry = peer_household_kitchen_slots[existing_idx]
                     if is_independent_cooking_slot(
@@ -5001,17 +5358,19 @@ class ScheduleService:
                         peer_household_kitchen_slots[existing_idx] = entry
 
         peer_public_refs: list[dict[str, Any]] = []
-        seen_peer_ref_keys: set[tuple[str, int, str]] = set()
+        seen_peer_ref_keys: set[tuple[str, int, int, str]] = set()
         for pr in filtered_peer_rows:
             rid = str(pr["room_id"] or "")
             hr = int(pr["hour"])
+            sm = int(pr["start_minute"]) if pr["start_minute"] is not None else 0
+            dm = int(pr["duration_minutes"]) if pr["duration_minutes"] is not None else 60
             peer_name = str(pr["char_name"] or pr["character_id"] or "")
             if (
                 rid in valid_rooms
                 and not _is_private_bedroom(valid_rooms[rid])
                 and not is_auto_schedule_excluded_room(valid_rooms[rid])
             ):
-                ref_key = (peer_name, hr, rid)
+                ref_key = (peer_name, hr, sm, rid)
                 if ref_key in household_kitchen_ref_keys:
                     continue
                 if ref_key not in seen_peer_ref_keys:
@@ -5020,6 +5379,8 @@ class ScheduleService:
                         {
                             "character_name": peer_name,
                             "hour": hr,
+                            "start_minute": sm,
+                            "duration_minutes": dm,
                             "room_id": rid,
                             "room_label": f"{valid_rooms[rid]['place_name']}·{valid_rooms[rid]['room_name']}",
                             "activity": pr["activity"],
@@ -5147,9 +5508,19 @@ class ScheduleService:
             else own_bedroom
         )
         repeat_text = "、".join(repeat_motifs) if repeat_motifs else "无"
+        def _format_peer_ref_time(p: dict[str, Any]) -> str:
+            h_val = int(p["hour"])
+            sm_val = int(p.get("start_minute") or 0)
+            dm_val = int(p.get("duration_minutes") or 60)
+            if sm_val == 0 and dm_val == 60:
+                return f"{h_val:02d}:00"
+            end_val = sm_val + dm_val
+            end_str = f"{h_val + 1:02d}:00" if end_val >= 60 else f"{h_val:02d}:{end_val:02d}"
+            return f"{h_val:02d}:{sm_val:02d}-{end_str}"
+
         peer_text = (
             "\n".join(
-                f"- {p['hour']:02d}:00 {p['character_name']} 预计在 {p['room_label']}({p['room_id']}): {p['activity']}"
+                f"- {_format_peer_ref_time(p)} {p['character_name']} 预计在 {p['room_label']}({p['room_id']}): {p['activity']}"
                 for p in sampled_peer_refs
             )
             if sampled_peer_refs
@@ -5167,8 +5538,16 @@ class ScheduleService:
             "1. 输出字段：town_weather（<=10字今日当地虚拟天气）、daily_outfit（<=80字该角色今日穿搭）、"
             "outfit_item_id（可选字符串或null；若角色衣橱清单中有适合今日天气与季节的主体服饰，按近3天不重样优先从中挑选并填写其精确id；严禁把配饰选为全天唯一主穿搭；无合适条目或衣橱为空时填null）、"
             "slots（数组，必须精确包含 hour 0 到 23 共 24 条）。\n"
-            "2. 每条 slot 必须包含：hour（整数0-23）、room_id（必须严格取自下方合法房间列表）、"
-            "activity（简洁自然的中文活动描述）、detail_note（可选细节）、companion_with（字符串数组，通常为[]）。\n"
+            "2. slots 中每个小时对象支持两种写法（room_id 均须严格取自下方合法房间列表，companion_with 通常为[]）：\n"
+            "   - 长活动整小时写法（睡眠、午睡、画稿/工作/看书、逛街/咖啡馆/公园散步、主厨做大餐、围炉吃大餐等）："
+            "直接写 {\"hour\": h, \"room_id\": ..., \"activity\": ..., \"detail_note\": ..., \"companion_with\": []}。\n"
+            "   - 过渡/短活动 15 分钟分段写法：当某小时包含现实只需 15~30 分钟的短活动时，写 {\"hour\": h, \"segments\": [...]} 按 15 分钟刻度拆成 2~4 段，"
+            "每段含 start_minute（0/15/30/45）、duration_minutes（15/30/45，各段无缝铺满 0~60 分钟）、room_id、activity、detail_note、companion_with：\n"
+            "     * 起床过渡合并进同一小时（切忌把“赖床”和“晨间洗漱”各硬占一整个小时）：如 00-15 卧室赖床醒神 → 15-30 浴室刷牙洗漱换装 → 30-60 客厅喝水看消息或去厨房准备早饭；\n"
+            "     * 临时/夜间短事（凌晨去厨房倒水/拿零食、热留好的饭、出门前准备/回家换鞋歇脚等）占 15~30 分钟，其余时间自然衔接下一活动；\n"
+            "     * 睡前洗漱护肤占 15~30 分钟，随后回卧室躺下准备睡；\n"
+            "     * 真正泡热水澡（非晨间快速洗漱）可保留 30~45 分钟（如前 45m 泡澡 + 后 15m 回卧室吹发护肤）或整 60 分钟；\n"
+            "     * 克制分段：全天仅在约 3~6 个过渡/短事小时自然使用 segments，其余长活动保持整小时，避免整天碎成片。\n"
             "内容与边界硬约束：\n"
             "3. 严格依据「角色核心人设」与「作息偏好」安排生物钟（完整支持 0~23 点及夜猫子/昼伏夜出跨午夜作息）、"
             "宅/外出倾向、具体活动细节与当日穿搭，体现鲜明个性，避免千篇一律的早起晒太阳、喝咖啡与雷同风衣穿搭。\n"
@@ -5179,6 +5558,7 @@ class ScheduleService:
             "7. 常驻外貌特征与可换衣物分离：daily_outfit 只写衣物、鞋袜与可拆卸配饰，不要把发色、发型、猫耳发箍、创可贴或床头/房间物品混进穿搭里。\n"
             "8. 睡眠与清醒表述清晰无歧义：真正睡着、补眠或午睡的时段，请在 activity 中使用明确的睡眠词（如「睡觉/熟睡/深度睡眠/补眠/补觉/午睡/小憩」）；"
             "睡前准备、犯困或赖床未起请明确写出「睡前/准备睡/犯困/赖床」；起床洗漱、换睡衣或刷手机等清醒活动切勿写成睡眠。"
+            "过渡小时内的不同子段可自然区分「赖床/犯困」与「起床洗漱」或「熟睡」。"
         )
         if household_group is not None:
             system_prompt += (
@@ -5326,13 +5706,15 @@ class ScheduleService:
             "household_meal_plan_used": bool(meal_plan_text),
             "peer_household_kitchen_count": len(peer_household_kitchen_slots),
             "duplicate_meal_conflicts_initial": 0,
+            "subslot_hours_count": 0,
+            "total_segments_count": 0,
             "slots": [
                 {"slot_key": "planner_system", "rendered_text": system_prompt},
                 {"slot_key": "planner_input", "rendered_text": user_prompt},
             ],
         }
 
-        final_slots: dict[int, dict[str, Any]] = {}
+        final_slots: dict[int, list[dict[str, Any]]] = {}
         missing_hours: list[int] = []
         town_weather = existing_weather
         daily_outfit = ""
@@ -5373,6 +5755,7 @@ class ScheduleService:
                 character_id=character_id,
                 target_date=target_date,
                 existing_weather=existing_weather,
+                world_meta=world_meta,
             )
         except Exception as exc:
             initial_error = exc
@@ -5463,6 +5846,7 @@ class ScheduleService:
                     character_id=character_id,
                     target_date=target_date,
                     existing_weather=existing_weather,
+                    world_meta=world_meta,
                 )
                 transient_retry_used = True
                 initial_error = None
@@ -5519,6 +5903,7 @@ class ScheduleService:
                             character_id=character_id,
                             target_date=target_date,
                             existing_weather=existing_weather,
+                            world_meta=world_meta,
                         )
                     )
                     utility_fallback_used = True
@@ -5594,6 +5979,7 @@ class ScheduleService:
                         character_id=character_id,
                         target_date=target_date,
                         existing_weather=existing_weather,
+                        world_meta=world_meta,
                     )
                     sfw_retry_used = True
                     active_user_prompt = sfw_user_prompt
@@ -5664,6 +6050,7 @@ class ScheduleService:
                                 character_id=character_id,
                                 target_date=target_date,
                                 existing_weather=existing_weather,
+                                world_meta=world_meta,
                             )
                             sfw_retry_used = True
                             minimal_safe_retry_used = True
@@ -5685,7 +6072,7 @@ class ScheduleService:
                                 min_exc,
                                 _preview_llm_text(min_raw_content),
                             )
-                            final_slots = {h: dict(default_slots[h]) for h in range(24)}
+                            final_slots = {h: [dict(default_slots[h])] for h in range(24)}
                     else:
                         fallback_used = True
                         logger.warning(
@@ -5697,7 +6084,7 @@ class ScheduleService:
                             retry_error,
                             retry_preview,
                         )
-                        final_slots = {h: dict(default_slots[h]) for h in range(24)}
+                        final_slots = {h: [dict(default_slots[h])] for h in range(24)}
             else:
                 fallback_used = True
                 logger.warning(
@@ -5710,16 +6097,19 @@ class ScheduleService:
                     "; ".join(transient_failure_notes) if transient_failure_notes else "single_attempt",
                     initial_preview,
                 )
-                final_slots = {h: dict(default_slots[h]) for h in range(24)}
+                final_slots = {h: [dict(default_slots[h])] for h in range(24)}
 
         # A-4: Post-generation overlap, wrong-my-bedroom & duplicate home-kitchen cooking guard (at most 1 rewrite)
         if not fallback_used:
+            manifest["subslot_hours_count"] = sum(1 for segs in final_slots.values() if len(segs) > 1)
+            manifest["total_segments_count"] = sum(len(segs) for segs in final_slots.values())
             same_hours, wrong_bed_hours = _evaluate_schedule_guard(
                 final_slots,
                 peer_rooms_by_hour,
                 own_bedroom,
                 locked_hours,
                 user_bedroom_id=user_bedroom_id,
+                peer_segments_by_hour=peer_segments_by_hour,
             )
             meal_guard_locked_hours = (
                 locked_hours | {h for h in existing_by_hour if h < current_hour}
@@ -5765,15 +6155,19 @@ class ScheduleService:
                     )
                 for conflict in duplicate_meal_conflicts:
                     c_hour = int(conflict["hour"])
+                    c_sm = int(conflict.get("start_minute") or 0)
+                    c_time = f"{c_hour:02d}:{c_sm:02d}"
                     c_act = str(conflict.get("activity") or "独立做饭")
                     p_name = str(conflict.get("peer_name") or "同住室友")
                     p_hour = int(conflict["peer_hour"])
+                    p_sm = int(conflict.get("peer_start_minute") or 0)
+                    p_time = f"{p_hour:02d}:{p_sm:02d}"
                     p_act = str(conflict.get("peer_activity") or "下厨做饭")
                     conflict_notes.append(
-                        f"- 上一版草稿在 {c_hour:02d}:00 安排了「{c_act}」，与同住室友 {p_name} 已排定的 "
-                        f"{p_hour:02d}:00「{p_act}」处于同一餐段，属于共用厨房重复开火！"
+                        f"- 上一版草稿在 {c_time} 安排了「{c_act}」，与同住室友 {p_name} 已排定的 "
+                        f"{p_time}「{p_act}」处于同一餐段，属于共用厨房重复开火！"
                         f"请不要另起炉灶重做一顿主餐——请改为和 {p_name} 一起吃、吃 {p_name} 留好的热饭、"
-                        f"在 {p_hour:02d}:00 进厨房帮 {p_name} 打下手备菜，或改为其他非做饭活动（浴室、客厅日常等其他房间不受限制）。"
+                        f"在 {p_time} 进厨房帮 {p_name} 打下手备菜，或改为其他非做饭活动（浴室、客厅日常等其他房间不受限制）。"
                     )
 
                 rewrite_user_prompt = (
@@ -5815,6 +6209,7 @@ class ScheduleService:
                         character_id=character_id,
                         target_date=target_date,
                         existing_weather=existing_weather,
+                        world_meta=world_meta,
                     )
                     rw_same, rw_wrong_bed = _evaluate_schedule_guard(
                         rw_slots,
@@ -5822,6 +6217,7 @@ class ScheduleService:
                         own_bedroom,
                         locked_hours,
                         user_bedroom_id=user_bedroom_id,
+                        peer_segments_by_hour=peer_segments_by_hour,
                     )
                     rw_dup_meals = (
                         find_duplicate_meal_cooking_conflicts(
@@ -5879,6 +6275,9 @@ class ScheduleService:
                         exc,
                         _preview_llm_text(rw_raw_content),
                     )
+
+        manifest["subslot_hours_count"] = sum(1 for segs in final_slots.values() if len(segs) > 1)
+        manifest["total_segments_count"] = sum(len(segs) for segs in final_slots.values())
 
         if missing_hours:
             logger.warning(
@@ -5975,62 +6374,82 @@ class ScheduleService:
                 if existing_segs and not force_unlocked:
                     continue
 
-                slot = dict(final_slots[h])
-                slot_rid = str(slot.get("room_id") or "").strip()
-                slot_room_info = valid_rooms.get(slot_rid)
-                if slot_rid and (
-                    is_auto_schedule_excluded_room(slot_room_info)
-                    if slot_room_info is not None
-                    else is_auto_schedule_excluded_room(slot_rid)
-                ):
-                    corrected_rid = _resolve_safe_auto_fallback_room(
-                        valid_rooms, default_slots[h]["room_id"], world_meta=world_meta
-                    )
-                    logger.info(
-                        "schedule_planner pre-persist guard intercepted excluded private/basement room_id=%r "
-                        "for char=%s date=%s hour=%d; normalizing to %s",
-                        slot_rid,
-                        character_id,
-                        target_date,
-                        h,
-                        corrected_rid,
-                    )
-                    slot["room_id"] = corrected_rid
                 slot_source = "fallback" if (fallback_used or h in missing_hours_set) else "daily_gen"
-                normalized_companions = _normalize_companion_tokens(
-                    slot.get("companion_with"),
-                    identity_index,
-                    self_char_id=character_id,
-                )
-                slot["companion_with"] = normalized_companions
-                comp_json = json.dumps(normalized_companions, ensure_ascii=False)
+                raw_hour_segs = _iter_hour_slot_segments(final_slots[h])
+                if not raw_hour_segs:
+                    raw_hour_segs = [dict(default_slots[h], hour=h, start_minute=0, duration_minutes=60)]
 
-                # Clear any existing unlocked sub-slots in this hour and insert one clean full-hour [0, 60) slot
+                inserted_segs: list[dict[str, Any]] = []
+                for raw_seg in raw_hour_segs:
+                    seg = dict(raw_seg)
+                    seg["hour"] = h
+                    seg["start_minute"] = int(seg.get("start_minute") or 0)
+                    seg["duration_minutes"] = int(seg.get("duration_minutes") or 60)
+                    seg_rid = str(seg.get("room_id") or "").strip()
+                    seg_room_info = valid_rooms.get(seg_rid)
+                    if seg_rid and (
+                        is_auto_schedule_excluded_room(seg_room_info)
+                        if seg_room_info is not None
+                        else is_auto_schedule_excluded_room(seg_rid)
+                    ):
+                        corrected_rid = _resolve_safe_auto_fallback_room(
+                            valid_rooms, default_slots[h]["room_id"], world_meta=world_meta
+                        )
+                        logger.info(
+                            "schedule_planner pre-persist guard intercepted excluded private/basement room_id=%r "
+                            "for char=%s date=%s hour=%d start_minute=%d; normalizing to %s",
+                            seg_rid,
+                            character_id,
+                            target_date,
+                            h,
+                            seg["start_minute"],
+                            corrected_rid,
+                        )
+                        seg["room_id"] = corrected_rid
+                    normalized_companions = _normalize_companion_tokens(
+                        seg.get("companion_with"),
+                        identity_index,
+                        self_char_id=character_id,
+                    )
+                    seg["companion_with"] = normalized_companions
+                    seg["companion_with_json"] = json.dumps(normalized_companions, ensure_ascii=False)
+                    seg["status"] = "planned"
+                    seg["execution_receipt"] = None
+                    seg["source"] = slot_source
+                    seg["locked_by_user"] = 0
+                    inserted_segs.append(seg)
+
+                _assert_valid_hour_partition(inserted_segs)
+
+                # Clear any existing unlocked sub-slots in this hour and insert validated [0, 60) segments
                 await conn.execute(
                     "DELETE FROM schedule_slots WHERE character_id = ? AND local_date = ? AND hour = ?",
                     (character_id, target_date, h),
                 )
-                await conn.execute(
-                    """
-                    INSERT INTO schedule_slots (
-                      character_id, local_date, hour, start_minute, duration_minutes,
-                      room_id, activity, detail_note, companion_with_json,
-                      status, execution_receipt, source, locked_by_user, updated_at
+                for seg in inserted_segs:
+                    await conn.execute(
+                        """
+                        INSERT INTO schedule_slots (
+                          character_id, local_date, hour, start_minute, duration_minutes,
+                          room_id, activity, detail_note, companion_with_json,
+                          status, execution_receipt, source, locked_by_user, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', NULL, ?, 0, ?)
+                        """,
+                        (
+                            character_id,
+                            target_date,
+                            h,
+                            seg["start_minute"],
+                            seg["duration_minutes"],
+                            seg["room_id"],
+                            seg["activity"],
+                            seg["detail_note"],
+                            seg["companion_with_json"],
+                            slot_source,
+                            now_iso,
+                        ),
                     )
-                    VALUES (?, ?, ?, 0, 60, ?, ?, ?, ?, 'planned', NULL, ?, 0, ?)
-                    """,
-                    (
-                        character_id,
-                        target_date,
-                        h,
-                        slot["room_id"],
-                        slot["activity"],
-                        slot["detail_note"],
-                        comp_json,
-                        slot_source,
-                        now_iso,
-                    ),
-                )
 
                 if existing_segs and force_unlocked:
                     primary_before = existing_segs[0]
@@ -6044,14 +6463,18 @@ class ScheduleService:
                     }
                     if len(existing_segs) > 1:
                         before_obj["segments"] = [self._segment_snapshot(s) for s in existing_segs]
-                    after_obj = {
-                        "room_id": slot["room_id"],
-                        "activity": slot["activity"],
-                        "detail_note": slot["detail_note"],
+
+                    primary_after = inserted_segs[0]
+                    after_obj: dict[str, Any] = {
+                        "room_id": primary_after["room_id"],
+                        "activity": primary_after["activity"],
+                        "detail_note": primary_after["detail_note"],
                         "status": "planned",
-                        "start_minute": 0,
-                        "duration_minutes": 60,
+                        "start_minute": int(primary_after["start_minute"]),
+                        "duration_minutes": int(primary_after["duration_minutes"]),
                     }
+                    if len(inserted_segs) > 1:
+                        after_obj["segments"] = [self._segment_snapshot(s) for s in inserted_segs]
                     await conn.execute(
                         """
                         INSERT INTO schedule_revisions (
@@ -6073,7 +6496,14 @@ class ScheduleService:
                     )
 
                 if force_unlocked and is_today and h == current_hour:
-                    current_hour_updated_slot = slot
+                    matched_seg: dict[str, Any] | None = None
+                    for seg in inserted_segs:
+                        seg_sm = int(seg["start_minute"])
+                        seg_dm = int(seg["duration_minutes"])
+                        if seg_sm <= current_minute < seg_sm + seg_dm:
+                            matched_seg = seg
+                            break
+                    current_hour_updated_slot = matched_seg if matched_seg is not None else inserted_segs[-1]
 
             # A-6: Immediately sync character_states when today's current_hour slot is regenerated
             if current_hour_updated_slot is not None:

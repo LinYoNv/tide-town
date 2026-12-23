@@ -5,7 +5,9 @@ import {
   formatHourMinute,
   formatShortDate,
   formatSlotTimeRange,
+  formatSnapshotSegmentsBadge,
   getLocalTodayStr,
+  getRevisionSnapshotSegments,
   getSlotEndMinutes,
   getSlotStartMinutes,
   getTimePeriod,
@@ -15,6 +17,7 @@ import {
   isSlotPast,
   pickCurrentAndNextSlot,
   resolveSlotSleepBadge,
+  resolveSnapshotTimeLabel,
   shiftDateStr,
 } from './scheduleHelpers.ts';
 
@@ -282,4 +285,145 @@ test('pickCurrentAndNextSlot handles split sub-slots, gaps, end-of-day, and non-
 
   // Empty list returns null/null
   assert.deepEqual(pickCurrentAndNextSlot([], 680, true), { current: null, next: null });
+});
+
+test('getRevisionSnapshotSegments filters invalid items and sorts chronologically without mutating input', () => {
+  assert.deepEqual(getRevisionSnapshotSegments(null), []);
+  assert.deepEqual(getRevisionSnapshotSegments({}), []);
+  assert.deepEqual(getRevisionSnapshotSegments({ segments: [] }), []);
+
+  const single = {
+    room_id: 'home_study',
+    activity: '看书',
+    segments: [{ start_minute: 0, duration_minutes: 60, room_id: 'home_study', activity: '看书' }],
+  };
+  assert.equal(getRevisionSnapshotSegments(single).length, 1);
+
+  const rawSegments = [
+    { start_minute: 30, duration_minutes: 30, room_id: 'cafe_window', activity: '喝咖啡' },
+    null as unknown as Record<string, unknown>,
+    { start_minute: 0, duration_minutes: 15, room_id: 'home_study', activity: '整理笔记' },
+    { start_minute: 15, duration_minutes: 15, room_id: 'home_kitchen', activity: '热牛奶' },
+    { room_id: 'park_lake', activity: '未标注分钟段' },
+  ];
+  const snap = { segments: rawSegments };
+  const extracted = getRevisionSnapshotSegments(snap);
+  assert.deepEqual(
+    extracted.map((s) => s.activity),
+    ['整理笔记', '热牛奶', '喝咖啡', '未标注分钟段'],
+  );
+  // Input array must not be mutated
+  assert.equal((rawSegments[0] as { activity: string }).activity, '喝咖啡');
+});
+
+test('resolveSnapshotTimeLabel prefers explicit time_label and falls back to hour/minute formatting', () => {
+  assert.equal(
+    resolveSnapshotTimeLabel({ time_label: ' 11:15–11:45 ', start_minute: 0, duration_minutes: 60 }, 11),
+    '11:15–11:45',
+  );
+  assert.equal(resolveSnapshotTimeLabel({ start_minute: 0, duration_minutes: 60 }, 9), '09:00');
+  assert.equal(resolveSnapshotTimeLabel({ start_minute: 0, duration_minutes: 30 }, 11), '11:00–11:30');
+  assert.equal(resolveSnapshotTimeLabel({ start_minute: 30, duration_minutes: 30 }, 11), '11:30–12:00');
+  assert.equal(resolveSnapshotTimeLabel({ start_minute: 45, duration_minutes: 15 }, 23), '23:45–24:00');
+  assert.equal(resolveSnapshotTimeLabel({ start_minute: 30 }, 11), '11:30–12:00');
+  assert.equal(resolveSnapshotTimeLabel({ start_minute: 15, duration_minutes: 15 }, undefined), null);
+  assert.equal(resolveSnapshotTimeLabel({ room_id: 'home_study' }, 11), null);
+
+  // Custom formatter delegation (e.g. api.ts formatScheduleTimeLabel)
+  const calls: Array<[number, number | undefined, number | undefined]> = [];
+  const label = resolveSnapshotTimeLabel(
+    { start_minute: 15, duration_minutes: 30 },
+    14,
+    (h, sm, dm) => {
+      calls.push([h, sm, dm]);
+      return `custom:${h}:${sm}+${dm}`;
+    },
+  );
+  assert.equal(label, 'custom:14:15+30');
+  assert.deepEqual(calls, [[14, 15, 30]]);
+});
+
+test('formatSnapshotSegmentsBadge distinguishes full-hour, partial-range, and unlabelled multi-segment snapshots', () => {
+  assert.equal(formatSnapshotSegmentsBadge([], 11), null);
+  assert.equal(
+    formatSnapshotSegmentsBadge([{ start_minute: 0, duration_minutes: 60 }], 11),
+    null,
+  );
+
+  // Full hour 2-segment split and 4-quarter split
+  assert.equal(
+    formatSnapshotSegmentsBadge(
+      [
+        { start_minute: 0, duration_minutes: 30 },
+        { start_minute: 30, duration_minutes: 30 },
+      ],
+      11,
+    ),
+    '整小时 · 2 段',
+  );
+  assert.equal(
+    formatSnapshotSegmentsBadge(
+      [
+        { start_minute: 0, duration_minutes: 15 },
+        { start_minute: 15, duration_minutes: 15 },
+        { start_minute: 30, duration_minutes: 15 },
+        { start_minute: 45, duration_minutes: 15 },
+      ],
+      23,
+    ),
+    '整小时 · 4 段',
+  );
+
+  // Partial overlap range (does not falsely claim 整小时)
+  assert.equal(
+    formatSnapshotSegmentsBadge(
+      [
+        { start_minute: 0, duration_minutes: 30 },
+        { start_minute: 30, duration_minutes: 15 },
+      ],
+      11,
+    ),
+    '11:00–11:45 · 2 段',
+  );
+  assert.equal(
+    formatSnapshotSegmentsBadge(
+      [
+        { start_minute: 15, duration_minutes: 15 },
+        { start_minute: 30, duration_minutes: 30 },
+      ],
+      23,
+    ),
+    '23:15–24:00 · 2 段',
+  );
+
+  // Non-contiguous segments fall back cleanly to count rather than misreporting a contiguous range
+  assert.equal(
+    formatSnapshotSegmentsBadge(
+      [
+        { start_minute: 0, duration_minutes: 15 },
+        { start_minute: 45, duration_minutes: 15 },
+      ],
+      11,
+    ),
+    '共 2 段',
+  );
+
+  // Missing fallbackHour or missing start_minute falls back cleanly to count
+  assert.equal(
+    formatSnapshotSegmentsBadge(
+      [
+        { start_minute: 0, duration_minutes: 30 },
+        { start_minute: 30, duration_minutes: 15 },
+      ],
+      undefined,
+    ),
+    '共 2 段',
+  );
+  assert.equal(
+    formatSnapshotSegmentsBadge(
+      [{ time_label: '11:00–11:30' }, { time_label: '11:30–12:00' }],
+      11,
+    ),
+    '共 2 段',
+  );
 });
