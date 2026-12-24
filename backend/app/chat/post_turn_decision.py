@@ -7,7 +7,7 @@ single background ``decision_default`` request after character replies are persi
 Design guarantees:
 - 0ms impact on main chat TTFT: strictly invoked from post-turn background tasks.
 - Dedicated background concurrency semaphore (``asyncio.Semaphore(4)``) isolated from
-  the hot-path ``air_judge`` traffic, plus short bounded timeout (default ``3.5s``).
+  the hot-path ``air_judge`` traffic, plus bounded timeout (default ``6.0s``).
 - Zero-cost early return when ``decision_client`` is absent, has no active
   ``decision_default`` route, or no subdomain question is activated.
 - Strict cross-character privacy isolation: ``state`` ONLY includes recent messages
@@ -37,7 +37,7 @@ from app.world.state_service import classify_emotion_target
 logger = logging.getLogger(__name__)
 
 POST_TURN_DECISION_MAX_CONCURRENCY: int = 4
-DEFAULT_POST_TURN_DECISION_TIMEOUT_S: float = 3.5
+DEFAULT_POST_TURN_DECISION_TIMEOUT_S: float = 6.0
 POST_TURN_MAX_RECENT_MESSAGES: int = 4
 POST_TURN_MAX_WARDROBE_CHOICES: int = 20
 

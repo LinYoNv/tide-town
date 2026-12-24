@@ -26,6 +26,7 @@ import random
 import re
 import time
 from collections import Counter
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -973,6 +974,7 @@ async def _conn_fetchall(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> l
 # ---------------------------------------------------------------------------
 
 DEFAULT_PEER_REWRITE_TIMEOUT_SECONDS: float = 20.0
+DEFAULT_COORDINATED_CHAR_TIMEOUT_SECONDS: float = 150.0
 _ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _SOLO_FRAGMENT_FALLBACK_ACTS: frozenset[str] = frozenset(
     {
@@ -2472,6 +2474,328 @@ _SEASONAL_FALLBACK_OUTFITS: dict[str, tuple[str, ...]] = {
 
 
 _OUTFIT_MAX_CHARS = 80
+_OUTFIT_NAME_MAX_CHARS = 16
+_OUTFIT_NAME_EDGE_STRIP = " \t\r\n，。、；：！？,.;:!?·—–-~～\"'“”‘’「」『』【】[]()（）《》"
+_OUTFIT_OUTER_PAIR_WRAPPERS: tuple[tuple[str, str], ...] = (
+    ("「", "」"),
+    ("『", "』"),
+    ("【", "】"),
+    ("《", "》"),
+    ("“", "”"),
+    ("‘", "’"),
+    ('"', '"'),
+    ("'", "'"),
+    ("[", "]"),
+    ("(", ")"),
+    ("（", "）"),
+)
+_OUTFIT_GENERIC_PREFIX_LABELS: frozenset[str] = frozenset(
+    {
+        "今日穿搭",
+        "今天穿搭",
+        "当日穿搭",
+        "日常穿搭",
+        "今日装扮",
+        "今天装扮",
+        "今日着装",
+        "今日服装",
+        "穿搭",
+        "着装",
+        "服装",
+        "衣着",
+        "造型",
+        "装扮",
+    }
+)
+_OUTFIT_LEAD_FILLER_RE = re.compile(
+    r"^(?:今天穿着?|今日穿着?|目前穿着?|现在穿着?|身上穿着?|换上了?|换成了?|改穿了?|穿上了?|穿着|身穿|身着|上身(?:穿|穿着|是)?|一身|一套|一件|一条)+"
+)
+_OUTFIT_CLAUSE_SPLIT_RE = re.compile(r"[。！？；;，,\n—–]+")
+_OUTFIT_PRIMARY_CONNECTOR_RE = re.compile(
+    r"(?:搭配|配着|配上|配以|外搭|内搭|叠穿|罩着|披着|脚踩|踩着|穿着|背着|拎着|戴着|系着|围着|配)"
+)
+_OUTFIT_SECONDARY_CONNECTOR_RE = re.compile(r"(?:以及|加上|加|与|和|、|/|\+|·)")
+_OUTFIT_TRAILING_PARTICLE_STRIP = " \t的得地配和与及加、，；：,.!?;:·—–-~～([（【「『\"'“‘"
+
+_FORMAL_ATTIRE_HINT_RE = re.compile(
+    r"(?:婚纱|晚礼服|礼服|礼裙|宴会裙|舞会裙|燕尾服|新娘装|秀禾服|龙凤褂)"
+)
+_WARDROBE_BRIEF_ITEM_ID_RE = re.compile(r"^\s*-\s*id=([^\s|]+)")
+_FORMAL_ITEM_INLINE_NOTE = (
+    " [正式盛装：仅限明确匹配的重要纪念日/正式晚宴/庆典，勿用于常规居家下厨或户外散步踏雪]"
+)
+
+
+def _strip_outer_outfit_wrappers(text: str) -> str:
+    """Peel matched surrounding quotes/brackets without touching unbalanced inner delimiters."""
+    s = text.strip()
+    changed = True
+    while changed and len(s) >= 2:
+        changed = False
+        for left, right in _OUTFIT_OUTER_PAIR_WRAPPERS:
+            if s.startswith(left) and s.endswith(right):
+                inner = s[len(left) : len(s) - len(right)].strip()
+                if inner:
+                    s = inner
+                    changed = True
+                    break
+    return s
+
+
+def _trim_outfit_name_fragment(text: str, max_chars: int) -> str:
+    """Trim a non-empty outfit phrase cleanly to <= max_chars without adding trailing ellipsis."""
+    s = text.strip(_OUTFIT_NAME_EDGE_STRIP)
+    if not s or max_chars <= 0:
+        return ""
+    if len(s) <= max_chars:
+        return s
+
+    for open_p in ("（", "("):
+        p_idx = s.find(open_p)
+        if p_idx >= 2:
+            left = s[:p_idx].rstrip(_OUTFIT_TRAILING_PARTICLE_STRIP)
+            if 2 <= len(left) <= max_chars:
+                return left
+
+    m_pri = _OUTFIT_PRIMARY_CONNECTOR_RE.search(s)
+    if m_pri is not None and m_pri.start() >= 2:
+        left = s[: m_pri.start()].rstrip(_OUTFIT_TRAILING_PARTICLE_STRIP)
+        if 2 <= len(left) <= max_chars:
+            return left
+        if len(left) > max_chars:
+            s = left
+
+    m_sec = _OUTFIT_SECONDARY_CONNECTOR_RE.search(s)
+    if m_sec is not None and m_sec.start() >= 2:
+        left = s[: m_sec.start()].rstrip(_OUTFIT_TRAILING_PARTICLE_STRIP)
+        if 2 <= len(left) <= max_chars:
+            return left
+        if len(left) > max_chars:
+            s = left
+
+    clipped = s[:max_chars]
+    if (
+        len(s) > max_chars
+        and s[max_chars - 1].isascii()
+        and s[max_chars - 1].isalnum()
+        and s[max_chars].isascii()
+        and s[max_chars].isalnum()
+    ):
+        last_sp = clipped.rfind(" ")
+        if last_sp >= 3:
+            clipped = clipped[:last_sp]
+    cleaned = clipped.rstrip(_OUTFIT_TRAILING_PARTICLE_STRIP)
+    return cleaned or s[:max_chars].strip()
+
+
+def _derive_outfit_name_from_text(
+    daily_outfit: str,
+    *,
+    max_chars: int = _OUTFIT_NAME_MAX_CHARS,
+) -> str:
+    """Deterministically derive a concise readable outfit name (<= max_chars) from description text."""
+    if not isinstance(daily_outfit, str) or max_chars <= 0:
+        return ""
+    text = re.sub(r"\s+", " ", daily_outfit).strip()
+    if not text:
+        return ""
+
+    # 1. Colon-prefixed title segment (e.g. "暖冬毛呢套装：驼色大衣配高领毛衣")
+    colon_positions = [pos for sep in ("：", ":") if (pos := text.find(sep)) >= 0]
+    if colon_positions:
+        first_colon = min(colon_positions)
+        raw_head = text[:first_colon].strip()
+        raw_tail = text[first_colon + 1 :].strip()
+        unwrapped_head = _strip_outer_outfit_wrappers(raw_head)
+        has_nested_or_clause = bool(re.search(r"[，,。；;！？、(\（\[\【]", unwrapped_head))
+        cleaned_head = unwrapped_head.strip(_OUTFIT_NAME_EDGE_STRIP)
+        if not has_nested_or_clause and cleaned_head:
+            if cleaned_head in _OUTFIT_GENERIC_PREFIX_LABELS:
+                if raw_tail:
+                    text = raw_tail
+                else:
+                    return _trim_outfit_name_fragment(cleaned_head, max_chars)
+            elif len(cleaned_head) >= 2:
+                stripped_head = _OUTFIT_LEAD_FILLER_RE.sub("", cleaned_head).strip(
+                    _OUTFIT_NAME_EDGE_STRIP
+                )
+                head_candidate = stripped_head if len(stripped_head) >= 2 else cleaned_head
+                return _trim_outfit_name_fragment(head_candidate, max_chars)
+
+    # 2. First sentence/clause segment
+    clauses = [c.strip(_OUTFIT_NAME_EDGE_STRIP) for c in _OUTFIT_CLAUSE_SPLIT_RE.split(text)]
+    first_clause = next((c for c in clauses if c), text.strip(_OUTFIT_NAME_EDGE_STRIP))
+    if not first_clause:
+        return ""
+
+    stripped_clause = _OUTFIT_LEAD_FILLER_RE.sub("", first_clause).strip(_OUTFIT_NAME_EDGE_STRIP)
+    candidate = stripped_clause if len(stripped_clause) >= 2 else first_clause
+
+    # For longer single-clause descriptions (>12 chars), extract the primary garment core
+    # before pairing verbs so the derived name reads like a crisp title and stays a substring of desc.
+    if 12 < len(candidate) <= max_chars:
+        m_pri = _OUTFIT_PRIMARY_CONNECTOR_RE.search(candidate)
+        if m_pri is not None and m_pri.start() >= 4:
+            left = candidate[: m_pri.start()].rstrip(_OUTFIT_TRAILING_PARTICLE_STRIP)
+            if 4 <= len(left) <= max_chars:
+                return left
+
+    return _trim_outfit_name_fragment(candidate, max_chars)
+
+
+def _clean_outfit_name(
+    raw_name: Any,
+    *,
+    max_chars: int = _OUTFIT_NAME_MAX_CHARS,
+) -> str:
+    """Validate and normalize an explicit optional daily_outfit_name field from planner JSON."""
+    if not isinstance(raw_name, str) or max_chars <= 0:
+        return ""
+    compact = re.sub(r"\s+", " ", raw_name).strip()
+    if not compact:
+        return ""
+    unwrapped = _strip_outer_outfit_wrappers(compact).strip(_OUTFIT_NAME_EDGE_STRIP)
+    if not unwrapped or unwrapped.lower() in ("null", "none", "n/a"):
+        return ""
+    if len(unwrapped) <= max_chars:
+        return unwrapped
+    return _derive_outfit_name_from_text(unwrapped, max_chars=max_chars)
+
+
+def _is_formal_wardrobe_item(item: dict[str, Any]) -> bool:
+    """Return True if a wardrobe item represents formal/ceremonial attire (e.g. gown/wedding dress)."""
+    if not isinstance(item, dict):
+        return False
+    category = str(item.get("category") or "").strip().lower()
+    if category == "accessory":
+        return False
+    if category == "formal":
+        return True
+    name = str(item.get("name") or "")
+    raw_tags = item.get("weather_tags")
+    tags_text = " ".join(str(t) for t in raw_tags) if isinstance(raw_tags, (list, tuple)) else ""
+    return _FORMAL_ATTIRE_HINT_RE.search(f"{name} {tags_text}") is not None
+
+
+def _format_wardrobe_for_planner(
+    wardrobe_brief_text: str,
+    wardrobe_brief_items: list[dict[str, Any]] | None = None,
+    *,
+    outfit_locked: bool = False,
+    locked_outfit_line: str = "",
+    calendar_ctx: dict[str, Any] | None = None,
+    is_warm_mood: bool = False,
+) -> tuple[str, bool, bool]:
+    """Build the schedule_planner wardrobe prompt block with formal-attire usage boundaries.
+
+    Returns ``(wardrobe_block, has_gift_hint, has_formal_items)``.
+    """
+    if outfit_locked and locked_outfit_line:
+        return f"今日穿搭（用户已锁定，请保持一致勿改动）：{locked_outfit_line}\n", False, False
+
+    raw_brief = str(wardrobe_brief_text or "").strip()
+    if not raw_brief:
+        return (
+            "角色衣橱清单：（当前衣橱为空，请结合人设、天气与季节自由搭配，outfit_item_id 填 null）\n",
+            False,
+            False,
+        )
+
+    items_list = [it for it in (wardrobe_brief_items or []) if isinstance(it, dict)]
+    items_by_id: dict[str, dict[str, Any]] = {
+        str(it["id"]): it for it in items_list if it.get("id")
+    }
+    formal_item_ids: set[str] = {
+        iid for iid, it in items_by_id.items() if _is_formal_wardrobe_item(it)
+    }
+
+    has_formal_items = bool(formal_item_ids)
+    annotated_lines: list[str] = []
+    in_accessory_section = False
+    for line in raw_brief.splitlines():
+        if line.strip().startswith("可选搭配配饰"):
+            in_accessory_section = True
+            annotated_lines.append(line)
+            continue
+        if in_accessory_section:
+            annotated_lines.append(line)
+            continue
+
+        is_formal_line = False
+        m_id = _WARDROBE_BRIEF_ITEM_ID_RE.match(line)
+        if m_id is not None and m_id.group(1) in items_by_id:
+            is_formal_line = m_id.group(1) in formal_item_ids
+        else:
+            is_formal_line = ("（礼服" in line) or (_FORMAL_ATTIRE_HINT_RE.search(line) is not None)
+
+        if is_formal_line:
+            has_formal_items = True
+            if _FORMAL_ITEM_INLINE_NOTE.strip() not in line:
+                line = f"{line}{_FORMAL_ITEM_INLINE_NOTE}"
+        annotated_lines.append(line)
+    annotated_brief = "\n".join(annotated_lines)
+
+    cal = calendar_ctx if isinstance(calendar_ctx, dict) else {}
+    has_important_event = bool(
+        cal.get("important_events") or cal.get("important_event_details")
+    )
+    has_special_day = bool(cal.get("festival")) or has_important_event
+
+    gift_outfit_hint = ""
+    if has_special_day or is_warm_mood:
+        warm_reasons: list[str] = []
+        if has_special_day:
+            warm_reasons.append("今天恰逢节日或特别纪念日")
+        if is_warm_mood:
+            warm_reasons.append("此刻心境偏暖")
+        if has_formal_items:
+            gift_outfit_hint = (
+                f"穿搭倾向（温和参考，勿违背季节天气）：{'且'.join(warm_reasons)}，"
+                "若衣橱里有合适今日季节与行程场合的 [你送的礼物] 或心头好，可以优先挑选换上"
+                "（但仍须遵循下方正式盛装边界，勿为呼应礼物而在常规日常强穿婚纱或正式晚礼服）。\n"
+            )
+        else:
+            gift_outfit_hint = (
+                f"穿搭倾向（温和参考，勿违背季节天气）：{'且'.join(warm_reasons)}，"
+                "若衣橱里有合适今日季节的 [你送的礼物] 或心头好，可以优先挑选换上。\n"
+            )
+
+    formal_outfit_guidance = ""
+    if has_formal_items:
+        if has_important_event:
+            occasion_note = (
+                "今日历法虽有重要纪念日/特别事件记录，也请先核对白天主行程是否确实包含对应庆典或正式晚宴；"
+                "若白天仍以居家做饭、散步踏雪、书店/咖啡馆等常规日常为主，仍优先选择外出(outdoor)或居家(homewear)等常规应季穿搭。\n"
+            )
+        else:
+            occasion_note = (
+                "今日无明确匹配的重要纪念日、正式晚宴或庆典活动；即使恰逢普通节气或一般节日，"
+                "只要白天主行程仍是居家做饭、散步踏雪、书店/咖啡馆等常规日常，就应优先选择外出(outdoor)或居家(homewear)等常规应季穿搭。\n"
+            )
+        formal_outfit_guidance = (
+            "正式盛装穿着边界（硬约束）：衣橱中 category='formal'（礼服）或婚纱、晚礼服等正式盛装，"
+            "仅适用于有明确匹配的重要纪念日、正式晚宴或庆典活动；"
+            "避免全天穿着婚纱或正式晚礼服下厨做饭、出门踏雪或进行常规日常活动。"
+            f"{occasion_note}"
+        )
+
+    wardrobe_block = (
+        "角色衣橱清单（按今日天气/季节、行程场合与近3天不重样优先挑选，选中请把精确 id 填入 outfit_item_id）：\n"
+        f"{annotated_brief}\n"
+        f"{gift_outfit_hint}"
+        f"{formal_outfit_guidance}"
+    )
+    return wardrobe_block, bool(gift_outfit_hint), has_formal_items
+
+
+@dataclass(frozen=True)
+class _ParsedPlannerPayload:
+    slots: dict[int, list[dict[str, Any]]]
+    missing_hours: list[int]
+    town_weather: str
+    daily_outfit: str
+    outfit_item_id: str | None
+    daily_outfit_name: str
 
 
 def _default_outfit(default_routine: dict[str, Any], dt: datetime, char_idx: int = 0) -> str:
@@ -5045,7 +5369,7 @@ class ScheduleService:
             return False
         return True
 
-    def _parse_planner_payload(
+    def _parse_planner_payload_full(
         self,
         raw_content: str,
         *,
@@ -5055,7 +5379,7 @@ class ScheduleService:
         target_date: str,
         existing_weather: str,
         world_meta: dict[str, Any] | None = None,
-    ) -> tuple[dict[int, list[dict[str, Any]]], list[int], str, str, str | None]:
+    ) -> _ParsedPlannerPayload:
         """Parse and validate schedule_planner JSON response into complete 0..23 segmented slots."""
         payload = _extract_json_object(raw_content)
 
@@ -5068,6 +5392,8 @@ class ScheduleService:
         raw_outfit = payload.get("daily_outfit")
         if isinstance(raw_outfit, str) and raw_outfit.strip():
             daily_outfit = _truncate_clean(raw_outfit, _OUTFIT_MAX_CHARS)
+
+        daily_outfit_name = _clean_outfit_name(payload.get("daily_outfit_name"))
 
         raw_item_id = payload.get("outfit_item_id")
         if raw_item_id is None:
@@ -5138,7 +5464,113 @@ class ScheduleService:
                 completed_slots[h] = [fallback_seg]
                 missing_hours.append(h)
 
-        return completed_slots, missing_hours, town_weather, daily_outfit, outfit_item_id
+        return _ParsedPlannerPayload(
+            slots=completed_slots,
+            missing_hours=missing_hours,
+            town_weather=town_weather,
+            daily_outfit=daily_outfit,
+            outfit_item_id=outfit_item_id,
+            daily_outfit_name=daily_outfit_name,
+        )
+
+    def _parse_planner_payload(
+        self,
+        raw_content: str,
+        *,
+        valid_rooms: dict[str, dict[str, Any]],
+        default_slots: dict[int, dict[str, Any]],
+        character_id: str,
+        target_date: str,
+        existing_weather: str,
+        world_meta: dict[str, Any] | None = None,
+    ) -> tuple[dict[int, list[dict[str, Any]]], list[int], str, str, str | None]:
+        """Backwards-compatible 5-tuple wrapper over ``_parse_planner_payload_full``."""
+        parsed = self._parse_planner_payload_full(
+            raw_content,
+            valid_rooms=valid_rooms,
+            default_slots=default_slots,
+            character_id=character_id,
+            target_date=target_date,
+            existing_weather=existing_weather,
+            world_meta=world_meta,
+        )
+        return (
+            parsed.slots,
+            parsed.missing_hours,
+            parsed.town_weather,
+            parsed.daily_outfit,
+            parsed.outfit_item_id,
+        )
+
+    async def _sync_planner_trace_manifest_metrics(
+        self,
+        trace_id: str | None,
+        *,
+        subslot_hours_count: int,
+        total_segments_count: int,
+        duplicate_meal_conflicts_initial: int | None = None,
+    ) -> None:
+        """Persist post-parse planner metrics back into llm_call_traces.manifest_json."""
+        clean_tid = str(trace_id or "").strip()
+        if not clean_tid or self.db is None:
+            return
+        try:
+            async with self.db.write_transaction() as conn:
+                if duplicate_meal_conflicts_initial is not None:
+                    cur = await conn.execute(
+                        """
+                        UPDATE llm_call_traces
+                        SET manifest_json = json_set(
+                            CASE
+                                WHEN json_valid(manifest_json) AND json_type(manifest_json) = 'object'
+                                THEN manifest_json
+                                ELSE '{}'
+                            END,
+                            '$.subslot_hours_count', ?,
+                            '$.total_segments_count', ?,
+                            '$.duplicate_meal_conflicts_initial', ?
+                        )
+                        WHERE id = ?
+                        """,
+                        (
+                            int(subslot_hours_count),
+                            int(total_segments_count),
+                            int(duplicate_meal_conflicts_initial),
+                            clean_tid,
+                        ),
+                    )
+                else:
+                    cur = await conn.execute(
+                        """
+                        UPDATE llm_call_traces
+                        SET manifest_json = json_set(
+                            CASE
+                                WHEN json_valid(manifest_json) AND json_type(manifest_json) = 'object'
+                                THEN manifest_json
+                                ELSE '{}'
+                            END,
+                            '$.subslot_hours_count', ?,
+                            '$.total_segments_count', ?
+                        )
+                        WHERE id = ?
+                        """,
+                        (
+                            int(subslot_hours_count),
+                            int(total_segments_count),
+                            clean_tid,
+                        ),
+                    )
+                if getattr(cur, "rowcount", None) == 0:
+                    logger.debug(
+                        "schedule_planner trace manifest metrics sync matched 0 rows for trace_id=%s",
+                        clean_tid,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "schedule_planner failed syncing manifest metrics to llm_call_traces for trace_id=%s: %s",
+                clean_tid,
+                exc,
+            )
 
     async def generate_daily_schedule(
         self,
@@ -5536,7 +5968,8 @@ class ScheduleService:
             f"你是{world_name}的每日日程规划器。请严格只输出一个合法 JSON 对象，不要附加任何解释或多余文字。\n"
             "输出格式要求：\n"
             "1. 输出字段：town_weather（<=10字今日当地虚拟天气）、daily_outfit（<=80字该角色今日穿搭）、"
-            "outfit_item_id（可选字符串或null；若角色衣橱清单中有适合今日天气与季节的主体服饰，按近3天不重样优先从中挑选并填写其精确id；严禁把配饰选为全天唯一主穿搭；无合适条目或衣橱为空时填null）、"
+            "daily_outfit_name（可选，<=16字简短中文穿搭名称；选中衣橱单品时可留空或填单品名，自由搭配时填简洁穿搭名）、"
+            "outfit_item_id（可选字符串或null；若角色衣橱清单中有适合今日天气、季节与行程场合的主体服饰，按近3天不重样优先从中挑选并填写其精确id；严禁把配饰选为全天唯一主穿搭；正式礼服/婚纱仅限有明确匹配的重要纪念日、正式晚宴或庆典活动，常规日常请选日常外出或居家装；无合适条目或衣橱为空时填null）、"
             "slots（数组，必须精确包含 hour 0 到 23 共 24 条）。\n"
             "2. slots 中每个小时对象支持两种写法（room_id 均须严格取自下方合法房间列表，companion_with 通常为[]）：\n"
             "   - 长活动整小时写法（睡眠、午睡、画稿/工作/看书、逛街/咖啡馆/公园散步、主厨做大餐、围炉吃大餐等）："
@@ -5596,34 +6029,17 @@ class ScheduleService:
             else ""
         )
 
-        has_special_day = bool(
-            calendar_ctx.get("festival")
-            or calendar_ctx.get("important_events")
-            or calendar_ctx.get("important_event_details")
-        )
         is_warm_mood = bool(continuity_ctx.get("is_warm_mood"))
-        gift_outfit_hint = ""
-        if not outfit_locked and wardrobe_brief_text.strip() and (has_special_day or is_warm_mood):
-            warm_reasons: list[str] = []
-            if has_special_day:
-                warm_reasons.append("今天恰逢节日或特别纪念日")
-            if is_warm_mood:
-                warm_reasons.append("此刻心境偏暖")
-            gift_outfit_hint = (
-                f"穿搭倾向（温和参考，勿违背季节天气）：{'且'.join(warm_reasons)}，"
-                "若衣橱里有合适今日季节的 [你送的礼物] 或心头好，可以优先挑选换上。\n"
+        wardrobe_block, has_gift_outfit_hint, has_formal_wardrobe_items = (
+            _format_wardrobe_for_planner(
+                wardrobe_brief_text,
+                wardrobe_brief_items,
+                outfit_locked=outfit_locked,
+                locked_outfit_line=locked_outfit_line,
+                calendar_ctx=calendar_ctx,
+                is_warm_mood=is_warm_mood,
             )
-
-        if outfit_locked and locked_outfit_line:
-            wardrobe_block = f"今日穿搭（用户已锁定，请保持一致勿改动）：{locked_outfit_line}\n"
-        elif wardrobe_brief_text.strip():
-            wardrobe_block = (
-                "角色衣橱清单（按今日天气/季节与近3天不重样优先挑选，选中请把精确 id 填入 outfit_item_id）：\n"
-                f"{wardrobe_brief_text}\n"
-                f"{gift_outfit_hint}"
-            )
-        else:
-            wardrobe_block = "角色衣橱清单：（当前衣橱为空，请结合人设、天气与季节自由搭配，outfit_item_id 填 null）\n"
+        )
 
         continuity_lines: list[str] = []
         if continuity_ctx.get("yesterday_diary"):
@@ -5701,7 +6117,8 @@ class ScheduleService:
             "has_yesterday_diary": bool(continuity_ctx.get("yesterday_diary")),
             "active_plans_count": len(continuity_ctx.get("active_plans") or []),
             "fridge_notes_count": len(fridge_notes),
-            "warm_or_special_day_gift_hint": bool(gift_outfit_hint),
+            "warm_or_special_day_gift_hint": has_gift_outfit_hint,
+            "has_formal_wardrobe_items": has_formal_wardrobe_items,
             "household_place_id": household_group.place_id if household_group is not None else None,
             "household_meal_plan_used": bool(meal_plan_text),
             "peer_household_kitchen_count": len(peer_household_kitchen_slots),
@@ -5718,6 +6135,7 @@ class ScheduleService:
         missing_hours: list[int] = []
         town_weather = existing_weather
         daily_outfit = ""
+        daily_outfit_name = ""
         outfit_item_id: str | None = None
         fallback_used = False
         guard_rewritten = False
@@ -5748,7 +6166,7 @@ class ScheduleService:
             if _is_moderation_refusal(initial_raw_content):
                 initial_is_refusal = True
                 raise ValueError("LLM moderation refusal detected in schedule_planner response")
-            final_slots, missing_hours, town_weather, daily_outfit, outfit_item_id = self._parse_planner_payload(
+            parsed_initial = self._parse_planner_payload_full(
                 initial_raw_content,
                 valid_rooms=valid_rooms,
                 default_slots=default_slots,
@@ -5757,6 +6175,12 @@ class ScheduleService:
                 existing_weather=existing_weather,
                 world_meta=world_meta,
             )
+            final_slots = parsed_initial.slots
+            missing_hours = parsed_initial.missing_hours
+            town_weather = parsed_initial.town_weather
+            daily_outfit = parsed_initial.daily_outfit
+            daily_outfit_name = parsed_initial.daily_outfit_name
+            outfit_item_id = parsed_initial.outfit_item_id
         except Exception as exc:
             initial_error = exc
             if not initial_is_refusal and _is_moderation_refusal(str(exc)):
@@ -5839,7 +6263,7 @@ class ScheduleService:
                 if _is_moderation_refusal(tr_raw_content):
                     initial_is_refusal = True
                     raise ValueError("LLM moderation refusal detected in transient retry response")
-                final_slots, missing_hours, town_weather, daily_outfit, outfit_item_id = self._parse_planner_payload(
+                parsed_tr = self._parse_planner_payload_full(
                     tr_raw_content,
                     valid_rooms=valid_rooms,
                     default_slots=default_slots,
@@ -5848,6 +6272,12 @@ class ScheduleService:
                     existing_weather=existing_weather,
                     world_meta=world_meta,
                 )
+                final_slots = parsed_tr.slots
+                missing_hours = parsed_tr.missing_hours
+                town_weather = parsed_tr.town_weather
+                daily_outfit = parsed_tr.daily_outfit
+                daily_outfit_name = parsed_tr.daily_outfit_name
+                outfit_item_id = parsed_tr.outfit_item_id
                 transient_retry_used = True
                 initial_error = None
                 logger.info(
@@ -5895,17 +6325,21 @@ class ScheduleService:
                     if _is_moderation_refusal(util_raw_content):
                         initial_is_refusal = True
                         raise ValueError("LLM moderation refusal detected in utility_default fallback response")
-                    final_slots, missing_hours, town_weather, daily_outfit, outfit_item_id = (
-                        self._parse_planner_payload(
-                            util_raw_content,
-                            valid_rooms=valid_rooms,
-                            default_slots=default_slots,
-                            character_id=character_id,
-                            target_date=target_date,
-                            existing_weather=existing_weather,
-                            world_meta=world_meta,
-                        )
+                    parsed_util = self._parse_planner_payload_full(
+                        util_raw_content,
+                        valid_rooms=valid_rooms,
+                        default_slots=default_slots,
+                        character_id=character_id,
+                        target_date=target_date,
+                        existing_weather=existing_weather,
+                        world_meta=world_meta,
                     )
+                    final_slots = parsed_util.slots
+                    missing_hours = parsed_util.missing_hours
+                    town_weather = parsed_util.town_weather
+                    daily_outfit = parsed_util.daily_outfit
+                    daily_outfit_name = parsed_util.daily_outfit_name
+                    outfit_item_id = parsed_util.outfit_item_id
                     utility_fallback_used = True
                     initial_error = None
                     logger.info(
@@ -5972,7 +6406,7 @@ class ScheduleService:
                     if _is_moderation_refusal(retry_raw_content):
                         retry_is_refusal = True
                         raise ValueError("LLM moderation refusal detected in SFW retry response")
-                    final_slots, missing_hours, town_weather, daily_outfit, outfit_item_id = self._parse_planner_payload(
+                    parsed_sfw = self._parse_planner_payload_full(
                         retry_raw_content,
                         valid_rooms=valid_rooms,
                         default_slots=default_slots,
@@ -5981,6 +6415,12 @@ class ScheduleService:
                         existing_weather=existing_weather,
                         world_meta=world_meta,
                     )
+                    final_slots = parsed_sfw.slots
+                    missing_hours = parsed_sfw.missing_hours
+                    town_weather = parsed_sfw.town_weather
+                    daily_outfit = parsed_sfw.daily_outfit
+                    daily_outfit_name = parsed_sfw.daily_outfit_name
+                    outfit_item_id = parsed_sfw.outfit_item_id
                     sfw_retry_used = True
                     active_user_prompt = sfw_user_prompt
                     logger.info(
@@ -6043,7 +6483,7 @@ class ScheduleService:
                             min_raw_content = str(getattr(min_res, "content", "") or "")
                             if _is_moderation_refusal(min_raw_content):
                                 raise ValueError("LLM moderation refusal detected in minimal_safe_retry response")
-                            final_slots, missing_hours, town_weather, daily_outfit, outfit_item_id = self._parse_planner_payload(
+                            parsed_min = self._parse_planner_payload_full(
                                 min_raw_content,
                                 valid_rooms=valid_rooms,
                                 default_slots=default_slots,
@@ -6052,6 +6492,12 @@ class ScheduleService:
                                 existing_weather=existing_weather,
                                 world_meta=world_meta,
                             )
+                            final_slots = parsed_min.slots
+                            missing_hours = parsed_min.missing_hours
+                            town_weather = parsed_min.town_weather
+                            daily_outfit = parsed_min.daily_outfit
+                            daily_outfit_name = parsed_min.daily_outfit_name
+                            outfit_item_id = parsed_min.outfit_item_id
                             sfw_retry_used = True
                             minimal_safe_retry_used = True
                             active_user_prompt = minimal_user_prompt
@@ -6100,9 +6546,15 @@ class ScheduleService:
                 final_slots = {h: [dict(default_slots[h])] for h in range(24)}
 
         # A-4: Post-generation overlap, wrong-my-bedroom & duplicate home-kitchen cooking guard (at most 1 rewrite)
+        pre_guard_trace_id: str | None = None
+        pre_guard_subslot_hours: int = 0
+        pre_guard_total_segments: int = 0
         if not fallback_used:
-            manifest["subslot_hours_count"] = sum(1 for segs in final_slots.values() if len(segs) > 1)
-            manifest["total_segments_count"] = sum(len(segs) for segs in final_slots.values())
+            pre_guard_trace_id = trace_id
+            pre_guard_subslot_hours = sum(1 for segs in final_slots.values() if len(segs) > 1)
+            pre_guard_total_segments = sum(len(segs) for segs in final_slots.values())
+            manifest["subslot_hours_count"] = pre_guard_subslot_hours
+            manifest["total_segments_count"] = pre_guard_total_segments
             same_hours, wrong_bed_hours = _evaluate_schedule_guard(
                 final_slots,
                 peer_rooms_by_hour,
@@ -6202,7 +6654,7 @@ class ScheduleService:
                     rw_raw_content = str(getattr(rewrite_res, "content", "") or "")
                     if _is_moderation_refusal(rw_raw_content):
                         raise ValueError("LLM moderation refusal detected in guard rewrite response")
-                    rw_slots, rw_missing, rw_weather, rw_outfit, rw_item_id = self._parse_planner_payload(
+                    rw_parsed = self._parse_planner_payload_full(
                         rw_raw_content,
                         valid_rooms=valid_rooms,
                         default_slots=default_slots,
@@ -6211,6 +6663,12 @@ class ScheduleService:
                         existing_weather=existing_weather,
                         world_meta=world_meta,
                     )
+                    rw_slots = rw_parsed.slots
+                    rw_missing = rw_parsed.missing_hours
+                    rw_weather = rw_parsed.town_weather
+                    rw_outfit = rw_parsed.daily_outfit
+                    rw_outfit_name = rw_parsed.daily_outfit_name
+                    rw_item_id = rw_parsed.outfit_item_id
                     rw_same, rw_wrong_bed = _evaluate_schedule_guard(
                         rw_slots,
                         peer_rooms_by_hour,
@@ -6237,9 +6695,10 @@ class ScheduleService:
                         final_slots = rw_slots
                         missing_hours = rw_missing
                         town_weather = rw_weather or town_weather
-                        if rw_outfit or rw_item_id:
+                        if rw_outfit or rw_item_id or rw_outfit_name:
                             daily_outfit = rw_outfit or daily_outfit
                             outfit_item_id = rw_item_id
+                            daily_outfit_name = rw_outfit_name
                         trace_id = rw_trace_id or trace_id
                         guard_rewritten = True
                         logger.info(
@@ -6279,6 +6738,28 @@ class ScheduleService:
         manifest["subslot_hours_count"] = sum(1 for segs in final_slots.values() if len(segs) > 1)
         manifest["total_segments_count"] = sum(len(segs) for segs in final_slots.values())
 
+        if not fallback_used:
+            dup_conflicts_initial = int(manifest.get("duplicate_meal_conflicts_initial", 0))
+            if pre_guard_trace_id and pre_guard_trace_id != trace_id:
+                await self._sync_planner_trace_manifest_metrics(
+                    pre_guard_trace_id,
+                    subslot_hours_count=pre_guard_subslot_hours,
+                    total_segments_count=pre_guard_total_segments,
+                    duplicate_meal_conflicts_initial=dup_conflicts_initial,
+                )
+            if trace_id:
+                await self._sync_planner_trace_manifest_metrics(
+                    trace_id,
+                    subslot_hours_count=int(manifest["subslot_hours_count"]),
+                    total_segments_count=int(manifest["total_segments_count"]),
+                    duplicate_meal_conflicts_initial=dup_conflicts_initial,
+                )
+        elif trace_id:
+            logger.debug(
+                "schedule_planner skipped trace manifest metrics sync on fallback_used=True (trace_id=%s)",
+                trace_id,
+            )
+
         if missing_hours:
             logger.warning(
                 "schedule_planner missed hours=%s for char=%s date=%s; filled from default_routine",
@@ -6289,6 +6770,7 @@ class ScheduleService:
 
         if fallback_used:
             outfit_item_id = None
+            daily_outfit_name = ""
 
         matched_item: dict[str, Any] | None = None
         matched_item_id: str | None = None
@@ -6559,7 +7041,17 @@ class ScheduleService:
         effective_daily_outfit = locked_outfit_line if outfit_locked else daily_outfit
         worn_outfit_obj: dict[str, Any] | None = None
         if should_apply_wear:
-            wear_name = str(matched_item.get("name") or "") if matched_item is not None else ""
+            if matched_item is not None:
+                wear_name = str(matched_item.get("name") or "")
+            else:
+                wear_name = daily_outfit_name or _derive_outfit_name_from_text(daily_outfit)
+                if not daily_outfit_name and wear_name:
+                    logger.debug(
+                        "schedule_planner derived free-form outfit_name=%r from daily_outfit for char=%s date=%s",
+                        wear_name,
+                        character_id,
+                        target_date,
+                    )
             wear_desc = (
                 str(matched_item.get("description") or daily_outfit)
                 if matched_item is not None
@@ -6654,7 +7146,7 @@ class ScheduleService:
         *,
         local_date: str | None = None,
         now: datetime | None = None,
-        char_timeout_seconds: float | None = None,
+        char_timeout_seconds: float | None = DEFAULT_COORDINATED_CHAR_TIMEOUT_SECONDS,
         force_meal_plan_regen: bool = False,
     ) -> list[dict[str, Any]]:
         """Generate daily schedules with household meal-table coordination and intra-household serialization.
@@ -6665,7 +7157,8 @@ class ScheduleService:
              gracefully degrading to Scheme A (serial visibility + duplicate-cooking guard) on timeout/error.
           2) Generates members serially in deterministic date-rotated order, passing ``ignore_peer_char_ids``
              for later force-regenerated roommates so first movers never read stale unlocked schedules.
-          3) Enforces strict per-member timeout isolation so one slow member never blocks roommates.
+          3) Enforces strict per-member timeout isolation (default ``DEFAULT_COORDINATED_CHAR_TIMEOUT_SECONDS``
+             = 150.0s; callers may override or pass ``None`` to disable) so one slow member never blocks roommates.
         - Always returns result dicts in the exact original order of ``tasks_spec``.
         """
         if not tasks_spec:
@@ -8810,16 +9303,18 @@ class ScheduleService:
                             character_id,
                             tag_exc,
                         )
+                    custom_outfit_name = _derive_outfit_name_from_text(pending_outfit_text)
                     logger.info(
-                        "schedule_revisor applying custom non-wardrobe outfit for char=%s: desc=%r visual_tags=%r",
+                        "schedule_revisor applying custom non-wardrobe outfit for char=%s: name=%r desc=%r visual_tags=%r",
                         character_id,
+                        custom_outfit_name,
                         pending_outfit_text,
                         custom_visual_tags,
                     )
                     wear_res = await wardrobe_store.wear_outfit(
                         self.db,
                         character_id,
-                        name="",
+                        name=custom_outfit_name,
                         description=pending_outfit_text,
                         visual_tags=custom_visual_tags,
                         source="chat_change",

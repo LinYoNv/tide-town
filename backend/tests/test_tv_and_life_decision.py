@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import time
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 
 import app.world.background_life as bg_mod
@@ -39,7 +41,7 @@ from app.llm.client import LLMResult
 from app.llm.decision_client import DecisionAnswer, DecisionResult
 from app.proactive.dispatcher import PROACTIVE_CONFIG_KEY
 from app.proactive.engine import ProactiveEngine
-from app.tv.discover import TvDiscoverService
+from app.tv.discover import DISCOVER_DRAFT_PURPOSES, TvDiscoverService
 from app.tv.models import (
     TV_CONFIG_KEY,
     TimelineCue,
@@ -1657,5 +1659,224 @@ async def test_discover_stage1_fallback_still_checks_post_decision_abort_zero_ll
         assert res_ok.picked is True
         assert len(llm_ok.calls) == 1
         assert ok_checks == 4  # pre_fetch, post_fetch, post_decision, post_llm
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("label", "primary_exc"),
+    [
+        (
+            "http_401",
+            AppError("ERR_UPSTREAM_HTTP", "HTTP 401 Unauthorized: invalid api key", status_code=401),
+        ),
+        (
+            "route_unconfigured",
+            AppError("ERR_MODEL_ROUTE_UNCONFIGURED", "utility_default route not configured", status_code=400),
+        ),
+        (
+            "network_timeout",
+            httpx.ReadTimeout("upstream read timed out"),
+        ),
+    ],
+)
+async def test_discover_stage2_route_fallback_from_utility_default_to_backstage(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    label: str,
+    primary_exc: Exception,
+) -> None:
+    """When utility_default fails with HTTP 401 / unconfigured / timeout, Stage-2 falls back to backstage (never chat_main)."""
+    assert DISCOVER_DRAFT_PURPOSES == ("utility_default", "backstage")
+    assert "chat_main" not in DISCOVER_DRAFT_PURPOSES
+
+    db, _settings = await _setup_db(tmp_path / label)
+    try:
+        dec = _StubDecisionClient(
+            responses=[
+                {
+                    "should_share_any": DecisionAnswer(type="noul", noul=0.86),
+                    "pick_video": DecisionAnswer(type="choice", choice="v0"),
+                    "picked_is_clean": DecisionAnswer(type="noul", noul=0.95),
+                }
+            ]
+        )
+
+        class _PurposeRoutingLLM:
+            def __init__(self, exc: Exception) -> None:
+                self.exc = exc
+                self.calls: list[dict[str, Any]] = []
+
+            async def complete(
+                self,
+                *,
+                purpose: str,
+                system_prompt: str,
+                messages: list[dict[str, Any]],
+                manifest: dict[str, Any] | None = None,
+                character_id: str | None = None,
+                params: dict[str, Any] | None = None,
+                **_kwargs: Any,
+            ) -> LLMResult:
+                self.calls.append({"purpose": purpose, "manifest": dict(manifest or {})})
+                if purpose == "utility_default":
+                    raise self.exc
+                if purpose == "backstage":
+                    return LLMResult(
+                        content="刚才顺手刷到这个小视频挺治愈的，有空一起看看吗？",
+                        thought_content="",
+                        raw_reasoning="",
+                        trace_id="tr_backstage_ok",
+                        provider_id="stub_backstage",
+                        model_id="stub_backstage_model",
+                    )
+                raise AssertionError(f"Unexpected purpose called: {purpose}")
+
+        llm = _PurposeRoutingLLM(primary_exc)
+        svc = TvDiscoverService(db=db, llm_client=llm, decision_client=dec)
+
+        with caplog.at_level(logging.WARNING, logger="app.tv.discover"):
+            res = await svc.pick_and_draft_share(
+                character_id="char_a",
+                character_name="测试甲",
+                persona_summary="温和居民",
+                tv_room_id="home_living",
+                candidates=_make_discovered_videos(8),
+                rng=random.Random(13),
+            )
+
+        assert res.picked is True
+        assert res.video is not None
+        assert res.share_message == "刚才顺手刷到这个小视频挺治愈的，有空一起看看吗？"
+        assert res.trace_id == "tr_backstage_ok"
+        assert [c["purpose"] for c in llm.calls] == ["utility_default", "backstage"]
+        assert "chat_main" not in [c["purpose"] for c in llm.calls]
+        assert any(
+            "purpose=utility_default" in r.getMessage() and "falling back to purpose=backstage" in r.getMessage()
+            for r in caplog.records
+        )
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_discover_stage2_and_legacy_all_routes_fail_reports_clear_error(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When BOTH utility_default and backstage fail, Stage-2 and legacy fallback both fail cleanly with WARNING logs."""
+    db, _settings = await _setup_db(tmp_path)
+    try:
+        class _AllFailLLM:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            async def complete(self, *, purpose: str, **_kwargs: Any) -> LLMResult:
+                self.calls.append(purpose)
+                if purpose == "utility_default":
+                    raise AppError("ERR_UPSTREAM_HTTP", "HTTP 401 Unauthorized", status_code=401)
+                if purpose == "backstage":
+                    raise AppError("ERR_MODEL_ROUTE_UNCONFIGURED", "backstage unconfigured", status_code=400)
+                raise AssertionError(f"Unexpected purpose: {purpose}")
+
+        # 1) Stage-2 both fail
+        dec_ok = _StubDecisionClient(
+            responses=[
+                {
+                    "should_share_any": DecisionAnswer(type="noul", noul=0.88),
+                    "pick_video": DecisionAnswer(type="choice", choice="v0"),
+                    "picked_is_clean": DecisionAnswer(type="noul", noul=0.92),
+                }
+            ]
+        )
+        llm_stage2 = _AllFailLLM()
+        svc_stage2 = TvDiscoverService(db=db, llm_client=llm_stage2, decision_client=dec_ok)
+        with caplog.at_level(logging.WARNING, logger="app.tv.discover"):
+            res_s2 = await svc_stage2.pick_and_draft_share(
+                character_id="char_a",
+                character_name="测试甲",
+                persona_summary="温和居民",
+                tv_room_id="home_living",
+                candidates=_make_discovered_videos(8),
+                rng=random.Random(17),
+            )
+        assert res_s2.picked is False
+        assert res_s2.skipped_reason == "llm_error:AppError"
+        assert res_s2.trace_id == "tr_dec_1"
+        assert llm_stage2.calls == ["utility_default", "backstage"]
+        assert any(
+            "failed across all purposes" in r.getMessage()
+            and "utility_default=" in r.getMessage()
+            and "backstage=" in r.getMessage()
+            for r in caplog.records
+        )
+
+        # 2) Legacy single-call path: utility_default 401 -> backstage succeeds
+        class _LegacyFallbackLLM:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            async def complete(self, *, purpose: str, **_kwargs: Any) -> LLMResult:
+                self.calls.append(purpose)
+                if purpose == "utility_default":
+                    raise AppError("ERR_UPSTREAM_HTTP", "HTTP 401 Unauthorized", status_code=401)
+                if purpose == "backstage":
+                    return LLMResult(
+                        content=json.dumps(
+                            {
+                                "pick_index": 0,
+                                "share_message": "刷到一个挺有意思的短片，发给你一起看看呀",
+                                "reason": "贴合人设",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        thought_content="",
+                        raw_reasoning="",
+                        trace_id="tr_legacy_backstage",
+                        provider_id="stub_backstage",
+                        model_id="stub_backstage_model",
+                    )
+                raise AssertionError(f"Unexpected purpose: {purpose}")
+
+        llm_leg_ok = _LegacyFallbackLLM()
+        svc_leg_ok = TvDiscoverService(
+            db=db,
+            llm_client=llm_leg_ok,
+            decision_client=_StubDecisionClient(active=False),
+        )
+        res_leg_ok = await svc_leg_ok.pick_and_draft_share(
+            character_id="char_a",
+            character_name="测试甲",
+            persona_summary="温和居民",
+            tv_room_id="home_living",
+            candidates=_make_discovered_videos(8),
+            rng=random.Random(19),
+        )
+        assert res_leg_ok.picked is True
+        assert res_leg_ok.trace_id == "tr_legacy_backstage"
+        assert llm_leg_ok.calls == ["utility_default", "backstage"]
+
+        # 3) Legacy single-call path: both fail -> clean error + WARNING log
+        caplog.clear()
+        llm_leg_fail = _AllFailLLM()
+        svc_leg_fail = TvDiscoverService(
+            db=db,
+            llm_client=llm_leg_fail,
+            decision_client=_StubDecisionClient(active=False),
+        )
+        with caplog.at_level(logging.WARNING, logger="app.tv.discover"):
+            res_leg_fail = await svc_leg_fail.pick_and_draft_share(
+                character_id="char_a",
+                character_name="测试甲",
+                persona_summary="温和居民",
+                tv_room_id="home_living",
+                candidates=_make_discovered_videos(8),
+                rng=random.Random(21),
+            )
+        assert res_leg_fail.picked is False
+        assert res_leg_fail.skipped_reason == "llm_error:AppError"
+        assert llm_leg_fail.calls == ["utility_default", "backstage"]
+        assert any("failed across all purposes" in r.getMessage() for r in caplog.records)
     finally:
         await db.close()

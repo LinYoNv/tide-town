@@ -17,6 +17,7 @@ Design guarantees:
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import inspect
 import json
@@ -38,6 +39,7 @@ from app.db.database import Database, utc_now_iso
 from app.proactive.dispatcher import schedule_town_event_nonblocking
 from app.memory.classifier import tokenize_zh
 from app.memory.lifecycle import consolidate_old_memories
+from app.memory.retriever import encode_vector, normalize_vector
 from app.world.calendar_context import get_calendar_context
 from app.world.schedule_service import (
     _extract_json_object,
@@ -62,6 +64,7 @@ DIARY_CONFIRMED_LINES_LIMIT: int = 24
 DIARY_CONFIRMED_TAIL_RESERVE: int = 8
 DIARY_BOOKMARK_LIMIT: int = 2
 DIARY_PLANNED_LINES_LIMIT: int = 32
+DIARY_EMBEDDING_TIMEOUT_SECONDS: float = 10.0
 CONSOLIDATION_HOUR: int = 4
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -692,6 +695,7 @@ class BackstageService:
         state_service: Any = None,
         ws_hub: Any = None,
         push_dispatcher: Any = None,
+        memory_retriever: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -700,6 +704,184 @@ class BackstageService:
         self.state_service = state_service
         self.ws_hub = ws_hub
         self.push_dispatcher = push_dispatcher
+        self.memory_retriever = memory_retriever
+
+    async def _sync_diary_embedding(
+        self,
+        *,
+        character_id: str,
+        memory_id: int,
+        content: str,
+        diary_date: str,
+    ) -> bool:
+        """Best-effort embed & persist vector for a newly created diary without ever failing diary creation."""
+        clean_content = str(content or "").strip()
+        if memory_id <= 0 or not clean_content:
+            logger.warning(
+                "Daily diary embedding skipped: invalid memory_id=%s or empty content (char=%s date=%s)",
+                memory_id,
+                character_id,
+                diary_date,
+            )
+            return False
+
+        if self.memory_retriever is None:
+            logger.info(
+                "Daily diary embedding skipped: memory_retriever not configured "
+                "(char=%s date=%s memory_id=%d)",
+                character_id,
+                diary_date,
+                memory_id,
+            )
+            return False
+
+        embed_fn = getattr(self.memory_retriever, "embed_text", None)
+        if not callable(embed_fn):
+            logger.warning(
+                "Daily diary embedding skipped: memory_retriever lacks callable embed_text "
+                "(char=%s date=%s memory_id=%d)",
+                character_id,
+                diary_date,
+                memory_id,
+            )
+            return False
+
+        try:
+            raw_timeout = float(DIARY_EMBEDDING_TIMEOUT_SECONDS)
+            timeout_s = raw_timeout if raw_timeout > 0.0 else 10.0
+        except (TypeError, ValueError):
+            timeout_s = 10.0
+
+        embed_kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(embed_fn)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if "character_id" in sig.parameters or has_var_kw:
+                embed_kwargs["character_id"] = character_id
+            if "timeout_s" in sig.parameters or has_var_kw:
+                embed_kwargs["timeout_s"] = timeout_s
+        except (TypeError, ValueError):
+            embed_kwargs["character_id"] = character_id
+
+        try:
+            res = await asyncio.wait_for(
+                embed_fn(clean_content, **embed_kwargs),
+                timeout=timeout_s,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Daily diary embedding timed out after %.2fs (char=%s date=%s memory_id=%d); "
+                "diary persisted without vector embedding",
+                timeout_s,
+                character_id,
+                diary_date,
+                memory_id,
+            )
+            return False
+        except Exception as exc:
+            logger.warning(
+                "Daily diary embedding failed (char=%s date=%s memory_id=%d): %s: %s; "
+                "diary persisted without vector embedding",
+                character_id,
+                diary_date,
+                memory_id,
+                type(exc).__name__,
+                exc,
+            )
+            return False
+
+        if res is None:
+            logger.info(
+                "Daily diary embedding unavailable (embedding route unconfigured or upstream degraded) "
+                "(char=%s date=%s memory_id=%d); diary persisted with FTS5 only",
+                character_id,
+                diary_date,
+                memory_id,
+            )
+            return False
+
+        try:
+            raw_model_id, raw_vec = res
+        except (TypeError, ValueError):
+            logger.warning(
+                "Daily diary embedding returned malformed result (char=%s date=%s memory_id=%d)",
+                character_id,
+                diary_date,
+                memory_id,
+            )
+            return False
+
+        model_id = str(raw_model_id or "").strip()
+        normed = normalize_vector(raw_vec)
+        if not model_id or normed is None:
+            logger.warning(
+                "Daily diary embedding returned invalid model_id or vector "
+                "(char=%s date=%s memory_id=%d model=%r)",
+                character_id,
+                diary_date,
+                memory_id,
+                model_id,
+            )
+            return False
+
+        try:
+            vstore = getattr(self.memory_retriever, "vector_store", None)
+            persist_fn = getattr(vstore, "persist_vector", None) if vstore is not None else None
+            if callable(persist_fn):
+                ok = await persist_fn(self.db, character_id, memory_id, model_id, normed)
+                if not ok:
+                    logger.warning(
+                        "Daily diary vector persist_vector returned False "
+                        "(char=%s date=%s memory_id=%d model=%s)",
+                        character_id,
+                        diary_date,
+                        memory_id,
+                        model_id,
+                    )
+                    return False
+            else:
+                blob, dim = encode_vector(normed)
+                now_iso = utc_now_iso()
+                await self.db.execute_write(
+                    """
+                    INSERT INTO memory_embeddings
+                      (memory_id, character_id, model_id, dim, vector_blob, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(memory_id) DO UPDATE SET
+                      character_id = excluded.character_id,
+                      model_id = excluded.model_id,
+                      dim = excluded.dim,
+                      vector_blob = excluded.vector_blob,
+                      updated_at = excluded.updated_at
+                    """,
+                    (int(memory_id), character_id, model_id, dim, blob, now_iso),
+                )
+                upsert_fn = getattr(vstore, "upsert_vector", None) if vstore is not None else None
+                if callable(upsert_fn):
+                    upsert_fn(character_id, model_id, int(memory_id), normed)
+        except Exception as exc:
+            logger.warning(
+                "Daily diary vector persistence failed (char=%s date=%s memory_id=%d): %s: %s; "
+                "diary persisted without vector embedding",
+                character_id,
+                diary_date,
+                memory_id,
+                type(exc).__name__,
+                exc,
+            )
+            return False
+
+        logger.info(
+            "Daily diary embedding persisted: char=%s date=%s memory_id=%d model=%s dim=%d",
+            character_id,
+            diary_date,
+            memory_id,
+            model_id,
+            int(normed.shape[0]),
+        )
+        return True
 
     async def _get_timezone(self) -> ZoneInfo:
         tz_name = await self.db.get_config("system_timezone", "Asia/Shanghai")
@@ -2241,6 +2423,15 @@ class BackstageService:
             len(evidence["source_msg_ids"]),
         )
 
+        embedding_synced = False
+        if memory_id > 0:
+            embedding_synced = await self._sync_diary_embedding(
+                character_id=character_id,
+                memory_id=memory_id,
+                content=final_content,
+                diary_date=target_date,
+            )
+
         diary_event_payload = {
             "character_id": character_id,
             "character_name": char_name,
@@ -2269,6 +2460,7 @@ class BackstageService:
             "content": final_content,
             "rewritten": rewritten,
             "degraded": degraded,
+            "embedding_synced": embedding_synced,
             "qa_issues": initial_issues,
             "final_qa_issues": final_issues,
             "source_msg_ids": evidence["source_msg_ids"],

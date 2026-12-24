@@ -8174,7 +8174,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               aria-live="polite"
               className="shrink-0 px-3 sm:px-5 py-2 bg-[#FDF6E9] border-b border-[#EFE0BE] flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2.5 gap-y-1.5 text-xs text-[#8A5D1F]"
             >
-              <div className="flex items-start sm:items-center gap-1.5 min-w-0 flex-1">
+              <div className="flex items-start sm:items-center gap-1.5 min-w-[160px] flex-1">
                 {followNoticeIsWalking && (
                   <Footprints
                     className="w-3.5 h-3.5 text-[#C86D4E] shrink-0 mt-0.5 sm:mt-0"
@@ -8460,27 +8460,36 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             role="status"
             aria-live="polite"
             aria-atomic="true"
-            className="shrink-0 px-3 sm:px-5 py-2 bg-[#FDF6EC] border-b border-[#EBD6BC] flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 text-xs text-[#5C3A1D]"
+            className="shrink-0 px-3 sm:px-5 py-2 bg-[#FDF6EC] border-b border-[#EBD6BC] flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2 text-xs text-[#5C3A1D]"
           >
-            <div className="flex items-start sm:items-center gap-2 min-w-0 flex-1">
+            <div className="flex items-start sm:items-center gap-2 min-w-0 sm:min-w-[220px] sm:flex-1">
               <Send
                 className="w-3.5 h-3.5 text-[#B35B3D] shrink-0 mt-0.5 sm:mt-0"
                 aria-hidden="true"
               />
-              <span className="min-w-0 break-words leading-snug">
+              <span className="min-w-0 flex-1 break-words leading-snug">
                 <strong className="font-semibold text-[#472A12]">委托互动已发起：</strong>
                 <span>
                   已请 {directedSceneBanner.initiatorName} {actionPhrase}{' '}
                   {directedSceneBanner.targetName}
                 </span>
               </span>
+              <button
+                type="button"
+                data-testid="chat-directed-scene-close-mobile"
+                onClick={() => setDirectedSceneBanner(null)}
+                aria-label="关闭委托互动提示"
+                className={`sm:hidden shrink-0 -mr-1 -mt-0.5 min-w-7 min-h-7 inline-flex items-center justify-center p-1 rounded-lg text-[#6E4B2D] hover:text-[#472A12] hover:bg-[#F3E5D4] motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0 ml-auto">
+            <div className="flex flex-wrap items-center gap-1.5 pl-5.5 sm:pl-0 sm:shrink-0 sm:ml-auto">
               {canSpectateRoom && directedSceneBanner.roomId && (
                 <Link
                   to={`/room/${encodeURIComponent(directedSceneBanner.roomId)}`}
                   data-testid="chat-directed-scene-room-link"
-                  className={`inline-flex items-center gap-1 min-h-7 px-2.5 py-1 rounded-lg bg-[#E9F2EC] hover:bg-[#DCECE1] border border-[#C6DEC9] text-[#2F5B43] font-semibold motion-safe:transition-colors whitespace-nowrap ${FOCUS_RING}`}
+                  className={`inline-flex items-center gap-1 min-h-8 sm:min-h-7 px-2.5 py-1 rounded-lg bg-[#E9F2EC] hover:bg-[#DCECE1] border border-[#C6DEC9] text-[#2F5B43] font-semibold motion-safe:transition-colors whitespace-nowrap ${FOCUS_RING}`}
                 >
                   <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
                   <span>前往该场景旁观</span>
@@ -8490,7 +8499,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               <Link
                 to="/memoir?tab=backstage"
                 data-testid="chat-directed-scene-backstage-link"
-                className={`inline-flex items-center gap-0.5 min-h-7 px-2.5 py-1 rounded-lg bg-white hover:bg-[#FAF0E4] border border-[#E2C9AE] text-[#8A4428] font-semibold motion-safe:transition-colors whitespace-nowrap ${FOCUS_RING}`}
+                className={`inline-flex items-center gap-0.5 min-h-8 sm:min-h-7 px-2.5 py-1 rounded-lg bg-white hover:bg-[#FAF0E4] border border-[#E2C9AE] text-[#8A4428] font-semibold motion-safe:transition-colors whitespace-nowrap ${FOCUS_RING}`}
               >
                 <span>去小剧场查看</span>
                 <ArrowUpRight className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -8500,7 +8509,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                 data-testid="chat-directed-scene-close"
                 onClick={() => setDirectedSceneBanner(null)}
                 aria-label="关闭委托互动提示"
-                className={`min-w-7 min-h-7 inline-flex items-center justify-center p-1 rounded-lg text-[#6E4B2D] hover:text-[#472A12] hover:bg-[#F3E5D4] motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
+                className={`hidden sm:inline-flex min-w-7 min-h-7 items-center justify-center p-1 rounded-lg text-[#6E4B2D] hover:text-[#472A12] hover:bg-[#F3E5D4] motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
               >
                 <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>

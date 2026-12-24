@@ -365,7 +365,8 @@ async def test_appointment_sources_classified_and_bypass_phone_chat_and_breaker(
             is_proactive=0,
             created_at=clock.iso(offset_seconds=-10),
         )
-        for offset in (-120, -60):
+        # Older than 90s flash-rebound window while still keeping casual cooldown & idle breaker tripped
+        for offset in (-300, -180):
             await _insert_timeline_msg(
                 db,
                 channel="in_person",

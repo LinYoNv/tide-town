@@ -54,6 +54,7 @@ DEFAULT_CASUAL_COOLDOWN_SECONDS: float = 1800.0
 DEFAULT_RECENT_ROOM_CHAT_WINDOW_SECONDS: float = 900.0
 DEFAULT_UNANSWERED_CASUAL_LIMIT: int = 2
 DEFAULT_APPOINTMENT_WAIT_IF_BUSY_SECONDS: float = 8.0
+RECENT_IN_ROOM_SPEECH_SUPPRESS_SECONDS: float = 90.0
 MAX_APPOINTMENT_PER_BATCH: int = 2
 MAX_CASUAL_PER_BATCH: int = 1
 ENCOUNTER_DECISION_TIMEOUT_S: float = 3.5
@@ -509,6 +510,7 @@ class RoomEncounterService:
         recent_room_chat_window_seconds: float = DEFAULT_RECENT_ROOM_CHAT_WINDOW_SECONDS,
         unanswered_casual_limit: int = DEFAULT_UNANSWERED_CASUAL_LIMIT,
         appointment_wait_if_busy_seconds: float = DEFAULT_APPOINTMENT_WAIT_IF_BUSY_SECONDS,
+        recent_in_room_speech_suppress_seconds: float = RECENT_IN_ROOM_SPEECH_SUPPRESS_SECONDS,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.db = db
@@ -527,6 +529,9 @@ class RoomEncounterService:
         self.unanswered_casual_limit = max(1, int(unanswered_casual_limit))
         self.appointment_wait_if_busy_seconds = self._sanitize_nonneg_float(
             appointment_wait_if_busy_seconds, DEFAULT_APPOINTMENT_WAIT_IF_BUSY_SECONDS
+        )
+        self.recent_in_room_speech_suppress_seconds = self._sanitize_nonneg_float(
+            recent_in_room_speech_suppress_seconds, RECENT_IN_ROOM_SPEECH_SUPPRESS_SECONDS
         )
         self._now_fn = now_fn
 
@@ -1202,6 +1207,36 @@ class RoomEncounterService:
                 room_id,
             )
             return None
+
+        # 6b. Anti-flash-rebound guard for user_interaction appointments:
+        # Suppress redundant "just arrived" greetings when the character spoke face-to-face
+        # in this exact target room moments ago (e.g. top-of-hour flash departure followed by
+        # schedule_revisor pulling them right back).
+        if (
+            kind == "appointment"
+            and evt.source == "user_interaction"
+            and self.recent_in_room_speech_suppress_seconds > 0.0
+        ):
+            recent_speech_ts = await self._load_last_character_room_in_person_speech_ts(
+                room_id, char_id
+            )
+            if recent_speech_ts is not None:
+                elapsed_speech_s = now_ts - recent_speech_ts
+                if (
+                    -_CLOCK_SKEW_TOLERANCE_SECONDS
+                    <= elapsed_speech_s
+                    < self.recent_in_room_speech_suppress_seconds
+                ):
+                    logger.info(
+                        "Room encounter skipped (recent_in_room_speech_user_interaction): "
+                        "char=%s room=%s source=%s elapsed_s=%.1f window_s=%.1f",
+                        char_id,
+                        room_id,
+                        evt.source,
+                        elapsed_speech_s,
+                        self.recent_in_room_speech_suppress_seconds,
+                    )
+                    return None
 
         # 7. Casual-only anti-spam / preference guards (never block appointments)
         last_casual_ts = 0.0
@@ -2442,6 +2477,32 @@ class RoomEncounterService:
         if row is None or not row["latest_at"]:
             return None
         dt = _parse_iso_utc(row["latest_at"])
+        return dt.timestamp() if dt is not None else None
+
+    async def _load_last_character_room_in_person_speech_ts(
+        self,
+        room_id: str,
+        character_id: str,
+    ) -> float | None:
+        room_key = f"room:{room_id}"
+        row = await self.db.fetchone(
+            f"""
+            SELECT created_at
+            FROM timeline_messages
+            WHERE channel = 'in_person'
+              AND room_key = ?
+              AND sender_type = 'character'
+              AND sender_id = ?
+              AND recalled_at IS NULL
+              AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
+            ORDER BY seq DESC
+            LIMIT 1
+            """,
+            (room_key, character_id),
+        )
+        if row is None:
+            return None
+        dt = _parse_iso_utc(row["created_at"])
         return dt.timestamp() if dt is not None else None
 
     async def _load_last_character_in_room_spoke_ts(self, character_id: str) -> float | None:

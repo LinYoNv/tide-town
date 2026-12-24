@@ -542,6 +542,7 @@ def _build_optional_backstage_service(
     timeline_service: TimelineService,
     state_service: StateService,
     ws_hub: WSHub,
+    memory_retriever: Any = None,
 ) -> Any:
     """Safely instantiate BackstageService if available in the workspace."""
     if _BackstageService is None:
@@ -553,6 +554,7 @@ def _build_optional_backstage_service(
         "timeline_service": timeline_service,
         "state_service": state_service,
         "ws_hub": ws_hub,
+        "memory_retriever": memory_retriever,
     }
     sig = inspect.signature(_BackstageService.__init__)
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -806,7 +808,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             timeline_service=timeline_service,
             state_service=state_service,
             ws_hub=ws_hub,
+            memory_retriever=memory_retriever,
         )
+        if backstage_service is not None and getattr(backstage_service, "memory_retriever", None) is None:
+            setattr(backstage_service, "memory_retriever", memory_retriever)
 
         # M4 services: Fish Audio TTS cache, fail-closed PersonaJudge, PushDispatcher, ProactiveEngine
         tts_service = TTSCacheService(

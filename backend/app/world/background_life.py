@@ -32,6 +32,7 @@ import logging
 import math
 import random
 import re
+import sqlite3
 import time
 from collections.abc import Mapping
 from datetime import date, datetime, time as dt_time, timedelta, timezone
@@ -259,11 +260,11 @@ def _infer_slot_sleep_state(hour: int, activity: str, detail_note: str = "") -> 
         return str(infer_fn(hour, activity, detail_note) or "awake").strip().lower()
     return "asleep" if is_sleep_slot(hour, activity) else "awake"
 
-DEFAULT_PROACTIVE_DRAFT_TIMEOUT_SECONDS: float = 15.0
+DEFAULT_PROACTIVE_DRAFT_TIMEOUT_SECONDS: float = 30.0
 DEFAULT_PROACTIVE_DRAFT_PURPOSES: tuple[str, ...] = ("utility_default", "backstage")
 DEFAULT_FALLBACK_REGEN_MAX_PER_DAY: int = 2
 DEFAULT_FALLBACK_REGEN_COOLDOWN_MINUTES: int = 60
-DEFAULT_SCHEDULE_CHAR_TIMEOUT_SECONDS: float = 90.0
+DEFAULT_SCHEDULE_CHAR_TIMEOUT_SECONDS: float = 150.0
 FALLBACK_REGEN_STATE_KEY: str = "schedule_fallback_regen_state"
 DEFAULT_WAKEUP_GROUP_STAGGER_SECONDS: float = 2.0
 DEFAULT_WAKEUP_MAX_RETRIES: int = 2
@@ -3781,6 +3782,84 @@ class BackgroundLifeScheduler:
 
         return False, "drowsy", "no_recent_in_person_chat"
 
+    @staticmethod
+    async def _find_room_directed_scene_hold(
+        conn: Any,
+        *,
+        char_id: str,
+        room_id: str,
+        status: str,
+        reference_utc: datetime,
+        protect_seconds: float | None = None,
+    ) -> tuple[str, int] | None:
+        """Look up an active ('running') or recently finished ('completed') in-room directed scene.
+
+        Safely returns ``None`` if ``directed_scenes`` does not exist in legacy/minimal databases.
+        """
+        try:
+            if status == "running":
+                row = await _conn_fetchone(
+                    conn,
+                    """
+                    SELECT scene_id, updated_at
+                    FROM directed_scenes
+                    WHERE status = 'running'
+                      AND room_id = ?
+                      AND transport != 'phone'
+                      AND (initiator_id = ? OR target_id = ?)
+                    ORDER BY updated_at DESC
+                    LIMIT 1
+                    """,
+                    (room_id, char_id, char_id),
+                )
+                if row is None:
+                    return None
+                scene_id = str(row["scene_id"] or "").strip()
+                scene_dt = _parse_iso_utc(row["updated_at"])
+                elapsed_s = (
+                    int(max(0.0, (reference_utc - scene_dt).total_seconds()))
+                    if scene_dt is not None
+                    else 0
+                )
+                return scene_id, elapsed_s
+
+            rows = await _conn_fetchall(
+                conn,
+                """
+                SELECT scene_id, updated_at
+                FROM directed_scenes
+                WHERE status = 'completed'
+                  AND room_id = ?
+                  AND transport != 'phone'
+                  AND (initiator_id = ? OR target_id = ?)
+                ORDER BY updated_at DESC
+                LIMIT 5
+                """,
+                (room_id, char_id, char_id),
+            )
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                logger.debug(
+                    "directed_scenes table unavailable in room hold guard (status=%s char=%s room=%s): %s",
+                    status,
+                    char_id,
+                    room_id,
+                    exc,
+                )
+                return None
+            raise
+
+        max_window = float(protect_seconds or 0.0)
+        for row in rows:
+            scene_dt = _parse_iso_utc(row["updated_at"])
+            if scene_dt is None:
+                continue
+            elapsed_s = (reference_utc - scene_dt).total_seconds()
+            if -60.0 <= elapsed_s <= max_window:
+                scene_id = str(row["scene_id"] or "").strip()
+                return scene_id, int(max(0.0, elapsed_s))
+        return None
+
     async def _evaluate_in_person_room_hold_guard(
         self,
         conn: Any,
@@ -3864,26 +3943,53 @@ class BackgroundLifeScheduler:
                 )
                 return True, tv_reason
 
+        active_directed = await self._find_room_directed_scene_hold(
+            conn,
+            char_id=char_id,
+            room_id=clean_old,
+            status="running",
+            reference_utc=reference_utc,
+        )
+        if active_directed is not None:
+            scene_id, elapsed_s = active_directed
+            reason = (
+                f"active_directed_scene({scene_id})"
+                if scene_id
+                else f"active_directed_scene({elapsed_s}s)"
+            )
+            logger.info(
+                "Holding character in room during active directed scene: "
+                "char=%s room=%s planned_to=%s scene_id=%s",
+                char_id,
+                clean_old,
+                clean_target,
+                scene_id or None,
+            )
+            return True, reason
+
         protect_seconds = float(resolved_minutes * 60)
         room_key = f"room:{clean_old}"
         msg_rows = await _conn_fetchall(
             conn,
             f"""
-            SELECT id, seq, sender_type, sender_id, content, created_at
+            SELECT id, seq, sender_type, sender_id, content, created_at, metadata_json
             FROM timeline_messages
             WHERE channel = 'in_person'
               AND room_key = ?
               AND sender_type IN ('user', 'character')
               AND recalled_at IS NULL
               AND {_EXCLUDE_ABSENT_DIRECTED_SQL}
-              AND EXISTS (
-                SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
-                WHERE value = ?
+              AND (
+                (sender_type = 'character' AND sender_id = ?)
+                OR EXISTS (
+                  SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
+                  WHERE value = ?
+                )
               )
             ORDER BY seq DESC
-            LIMIT 10
+            LIMIT 20
             """,
-            (room_key, char_id),
+            (room_key, char_id, char_id),
         )
         recent_msgs: list[tuple[Any, datetime]] = []
         for row in msg_rows:
@@ -3926,9 +4032,53 @@ class BackgroundLifeScheduler:
             elapsed_s = int(max(0.0, (reference_utc - latest_dt).total_seconds()))
             return True, f"recent_in_person_hot_chat({elapsed_s}s,msg_id={latest_row['id']})"
 
+        recent_directed = await self._find_room_directed_scene_hold(
+            conn,
+            char_id=char_id,
+            room_id=clean_old,
+            status="completed",
+            reference_utc=reference_utc,
+            protect_seconds=protect_seconds,
+        )
+        if recent_directed is not None:
+            scene_id, elapsed_s = recent_directed
+            reason = (
+                f"recent_directed_scene({elapsed_s}s,scene_id={scene_id})"
+                if scene_id
+                else f"recent_directed_scene({elapsed_s}s)"
+            )
+            logger.info(
+                "Holding character in room after recently completed directed scene: "
+                "char=%s room=%s planned_to=%s scene_id=%s elapsed_s=%d",
+                char_id,
+                clean_old,
+                clean_target,
+                scene_id or None,
+                elapsed_s,
+            )
+            return True, reason
+
+        for row, msg_dt in recent_msgs:
+            meta = _parse_json_dict(row["metadata_json"])
+            scene_id = str(meta.get("directed_scene_id") or "").strip()
+            user_present = meta.get("directed_user_present")
+            if scene_id and user_present in (True, 1):
+                elapsed_s = int(max(0.0, (reference_utc - msg_dt).total_seconds()))
+                logger.info(
+                    "Holding character in room after recent in-person directed message: "
+                    "char=%s room=%s planned_to=%s scene_id=%s msg_id=%s elapsed_s=%d",
+                    char_id,
+                    clean_old,
+                    clean_target,
+                    scene_id,
+                    row["id"],
+                    elapsed_s,
+                )
+                return True, f"recent_directed_scene({elapsed_s}s,msg_id={row['id']},scene_id={scene_id})"
+
         logger.info(
             "Allowing room departure for char=%s from room=%s to=%s: "
-            "no recent in-person user chat within %d min",
+            "no recent in-person user chat or directed scene within %d min",
             char_id,
             clean_old,
             clean_target,

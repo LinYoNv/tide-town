@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Callable
@@ -621,6 +622,132 @@ def _dedupe_str_ids(items: list[str]) -> list[str]:
             seen.add(item)
             out.append(item)
     return out
+
+
+def _dedupe_decision_post_turn_specs(
+    specs: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deduplicate & merge deferred decision post-turn specs by ``char_id`` in first-appearance order.
+
+    When a character speaks multiple times in the same user turn (e.g. ``air_followup`` banter
+    with ``per_char_cap=2``), fanning out raw specs launches duplicate concurrent decision hooks
+    (notably ``schedule_revisor``) for the same character. Merging per ``char_id`` guarantees:
+    - Base metadata comes from the character's latest spec (latest ``reply_message_id`` /
+      ``expected_epoch`` / ``manifest``), while preserving original character appearance order;
+    - All non-empty ``reply_content`` strings from that character are joined in speaking order
+      with ``\\n`` so earlier schedule/location commitments are never lost;
+    - ``skip_schedule_revisor`` is ``True`` ONLY when every spec for that character is ``True``;
+    - ``is_followup`` is ``True`` ONLY when every spec for that character is ``True`` (and
+      ``manifest.should_curate`` / ``manifest.recalled_memory_ids`` are preserved across specs
+      so primary speakers do not lose curation eligibility after a follow-up banter reply);
+    - Immediate per-message hooks (``voice_tts`` / ``reinforce`` / ``memory_summarizer``) are
+      untouched because they already executed upon each message commit.
+    """
+    if not specs:
+        return []
+
+    slots: list[tuple[str | None, list[dict[str, Any]]]] = []
+    char_index: dict[str, int] = {}
+    for spec in specs:
+        if not isinstance(spec, dict):
+            continue
+        cid = str(spec.get("char_id") or "").strip()
+        if not cid:
+            slots.append((None, [spec]))
+            continue
+        existing_idx = char_index.get(cid)
+        if existing_idx is None:
+            char_index[cid] = len(slots)
+            slots.append((cid, [spec]))
+        else:
+            slots[existing_idx][1].append(spec)
+
+    deduped: list[dict[str, Any]] = []
+    merged_summaries: list[str] = []
+    for cid, group in slots:
+        if cid is None or len(group) == 1:
+            deduped.append(dict(group[0]))
+            continue
+
+        base = group[-1]
+        merged = dict(base)
+
+        reply_parts: list[str] = []
+        for item in group:
+            raw_reply = str(item.get("reply_content") or "")
+            if raw_reply.strip():
+                reply_parts.append(raw_reply.strip())
+        merged["reply_content"] = "\n".join(reply_parts)
+
+        merged["skip_schedule_revisor"] = all(
+            bool(item.get("skip_schedule_revisor")) for item in group
+        )
+        merged["is_followup"] = all(bool(item.get("is_followup")) for item in group)
+
+        if not str(merged.get("user_text") or "").strip():
+            for item in reversed(group):
+                ut = str(item.get("user_text") or "")
+                if ut.strip():
+                    merged["user_text"] = ut
+                    break
+        if merged.get("trigger_message_id") is None:
+            for item in reversed(group):
+                if item.get("trigger_message_id") is not None:
+                    merged["trigger_message_id"] = item.get("trigger_message_id")
+                    break
+
+        base_manifest = base.get("manifest")
+        merged_manifest = (
+            dict(base_manifest) if isinstance(base_manifest, dict) else base_manifest
+        )
+        any_should_curate = any(
+            isinstance(item.get("manifest"), dict)
+            and bool(item["manifest"].get("should_curate", False))
+            for item in group
+        )
+        if any_should_curate:
+            if not isinstance(merged_manifest, dict):
+                merged_manifest = {}
+            merged_manifest["should_curate"] = True
+
+        all_recalled_ids: list[Any] = []
+        seen_recalled: set[str] = set()
+        for item in group:
+            item_manifest = item.get("manifest")
+            if not isinstance(item_manifest, dict):
+                continue
+            for mid in item_manifest.get("recalled_memory_ids") or ():
+                key = str(mid)
+                if key not in seen_recalled:
+                    seen_recalled.add(key)
+                    all_recalled_ids.append(mid)
+        if all_recalled_ids:
+            if not isinstance(merged_manifest, dict):
+                merged_manifest = {}
+            merged_manifest["recalled_memory_ids"] = all_recalled_ids
+        if merged_manifest is not None:
+            merged["manifest"] = merged_manifest
+
+        deduped.append(merged)
+        reply_ids = [item.get("reply_message_id") for item in group]
+        merged_summaries.append(
+            f"{cid}({len(group)}->1, reply_msgs={reply_ids}, "
+            f"skip_schedule_revisor={merged['skip_schedule_revisor']})"
+        )
+
+    if merged_summaries:
+        first = deduped[0] if deduped else {}
+        logger.info(
+            "Deduplicated deferred post-turn decision specs: room_key=%s trigger_msg=%s "
+            "raw_count=%d deduped_count=%d merged=[%s]",
+            first.get("room_key"),
+            first.get("trigger_message_id"),
+            len(specs),
+            len(deduped),
+            "; ".join(merged_summaries),
+        )
+
+    return deduped
 
 
 def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
@@ -3185,12 +3312,14 @@ class TurnOrchestrator:
 
     def _flush_aborted_turn_deferred_hooks(self, outcomes: list[dict[str, Any]]) -> None:
         """Flush deferred per-character hooks for replies that already persisted before a mid-turn abort."""
+        raw_specs: list[dict[str, Any]] = []
         for outcome in outcomes:
             if not isinstance(outcome, dict):
                 continue
             spec = outcome.pop("post_turn_spec", None)
-            if not isinstance(spec, dict):
-                continue
+            if isinstance(spec, dict):
+                raw_specs.append(spec)
+        for spec in _dedupe_decision_post_turn_specs(raw_specs):
             self._schedule_post_turn(
                 **spec,
                 include_immediate_hooks=False,
@@ -3216,11 +3345,12 @@ class TurnOrchestrator:
         ] + [
             o for o in (followup_outcomes or []) if isinstance(o, dict)
         ]
-        deferred_specs: list[dict[str, Any]] = []
+        raw_deferred_specs: list[dict[str, Any]] = []
         for outcome in all_outcomes:
             spec = outcome.pop("post_turn_spec", None)
             if isinstance(spec, dict):
-                deferred_specs.append(spec)
+                raw_deferred_specs.append(spec)
+        deferred_specs = _dedupe_decision_post_turn_specs(raw_deferred_specs)
 
         valid_primary, _valid_followups, valid_image_outcomes = self._collect_room_image_outcomes(
             outcomes,

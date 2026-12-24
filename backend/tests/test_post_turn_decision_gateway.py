@@ -1456,7 +1456,7 @@ async def test_bundle_timeout_prevents_standalone_decision_storm_and_recall_abor
         assert [c["task"] for c in dc_timeout_real.calls] == ["post_turn_bundle"]
 
         # Part B: Recalling trigger_message_id mid-decision aborts ALL fan-out hooks (including mood & curate)
-        monkeypatch.setattr(ptd_mod, "DEFAULT_POST_TURN_DECISION_TIMEOUT_S", 3.5)
+        monkeypatch.setattr(ptd_mod, "DEFAULT_POST_TURN_DECISION_TIMEOUT_S", 6.0)
         mood_after_recall: list[str] = []
         curate_after_recall: list[str] = []
         sched_after_recall: list[str] = []
@@ -1969,6 +1969,691 @@ async def test_p2_5_unified_image_candidates_honor_followup_target_char(
         )
         await orchestrator.flush_post_turn_tasks(timeout=5.0)
         assert len(gen_calls) == 1  # skipped due to char_beta's stale input_epoch!
+    finally:
+        await db.close()
+
+
+# ===========================================================================
+# Audit Fixes: Relaxed Post-Turn Timeout (6.0s) & Same-Turn Relay Deduplication
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_default_post_turn_decision_timeout_is_6s() -> None:
+    """Async post-turn decision default timeout is relaxed to 6.0s (aligned with DEFAULT_DECISION_TIMEOUT_S)."""
+    from app.llm.decision_client import DEFAULT_DECISION_TIMEOUT_S
+
+    assert ptd_mod.DEFAULT_POST_TURN_DECISION_TIMEOUT_S == pytest.approx(6.0)
+    assert ptd_mod.DEFAULT_POST_TURN_DECISION_TIMEOUT_S == pytest.approx(DEFAULT_DECISION_TIMEOUT_S)
+
+    dc = _StubDecisionClient(
+        active=True,
+        answers_factory=lambda _q, _c: {
+            "sched_rev_0": DecisionAnswer(type="noul", noul=0.10),
+            "sched_timing_0": DecisionAnswer(type="choice", choice="none"),
+            "sched_outfit_0": DecisionAnswer(type="noul", noul=0.05),
+        },
+    )
+    bundle = await evaluate_post_turn_decisions(
+        dc,
+        room_key="room:home_living",
+        channel="in_person",
+        user_text="明天下午去公园散步吗？",
+        reply_items=[{"character_id": "char_alpha", "character_name": "测试甲", "content": "好呀！"}],
+        recent_messages=[],
+        target_char_ids=["char_alpha"],
+        schedule_candidate_char_ids=["char_alpha"],
+    )
+    assert bundle is not None and bundle.status == POST_TURN_STATUS_OK
+    assert len(dc.calls) == 1
+    assert 5.5 <= float(dc.calls[0]["timeout_s"]) <= 6.0
+
+
+def test_dedupe_decision_post_turn_specs_pure_helper(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Pure helper merges same-character specs in order, preserves distinct chars, and logs INFO on dedupe."""
+    spec_a1 = {
+        "char_id": "char_alpha",
+        "room_key": "room:home_living",
+        "user_text": "明天下午三点去书店吗？顺便记住我不喝咖啡",
+        "trigger_message_id": 100,
+        "reply_message_id": 101,
+        "expected_epoch": 3,
+        "manifest": {"should_curate": True, "recalled_memory_ids": [10, 11], "tag": "first"},
+        "is_followup": False,
+        "channel": "in_person",
+        "reply_content": "好呀，明天下午三点我去书店等你！",
+        "voice_plan": None,
+        "skip_schedule_revisor": False,
+    }
+    spec_b1 = {
+        "char_id": "char_beta",
+        "room_key": "room:home_living",
+        "user_text": "明天下午三点去书店吗？顺便记住我不喝咖啡",
+        "trigger_message_id": 100,
+        "reply_message_id": 102,
+        "expected_epoch": 4,
+        "manifest": {"should_curate": False, "recalled_memory_ids": [20]},
+        "is_followup": True,
+        "channel": "in_person",
+        "reply_content": "我也想去书店挑两本画册！",
+        "voice_plan": None,
+        "skip_schedule_revisor": False,
+    }
+    spec_a2 = {
+        "char_id": "char_alpha",
+        "room_key": "room:home_living",
+        "user_text": "明天下午三点去书店吗？顺便记住我不喝咖啡",
+        "trigger_message_id": 100,
+        "reply_message_id": 103,
+        "expected_epoch": 5,
+        "manifest": {"should_curate": False, "recalled_memory_ids": [11, 12], "tag": "second"},
+        "is_followup": True,
+        "channel": "in_person",
+        "reply_content": "哈哈那我们一起去，不见不散！",
+        "voice_plan": None,
+        "skip_schedule_revisor": True,
+    }
+
+    with caplog.at_level(logging.INFO, logger=to_mod.logger.name):
+        merged = to_mod._dedupe_decision_post_turn_specs([spec_a1, spec_b1, spec_a2])
+
+    # Character appearance order preserved: [char_alpha, char_beta]
+    assert [s["char_id"] for s in merged] == ["char_alpha", "char_beta"]
+    m_alpha, m_beta = merged
+
+    # Latest spec metadata used as base
+    assert m_alpha["reply_message_id"] == 103
+    assert m_alpha["expected_epoch"] == 5
+    assert m_alpha["manifest"]["tag"] == "second"
+    # Non-empty reply_content merged chronologically with newline
+    assert m_alpha["reply_content"] == "好呀，明天下午三点我去书店等你！\n哈哈那我们一起去，不见不散！"
+    # skip_schedule_revisor is True ONLY if all specs for that char are True (False & True -> False)
+    assert m_alpha["skip_schedule_revisor"] is False
+    # Primary speaker eligibility & curation signals preserved across banter follow-up
+    assert m_alpha["is_followup"] is False
+    assert m_alpha["manifest"]["should_curate"] is True
+    assert m_alpha["manifest"]["recalled_memory_ids"] == [10, 11, 12]
+
+    # Distinct character untouched
+    assert m_beta["reply_message_id"] == 102
+    assert m_beta["reply_content"] == "我也想去书店挑两本画册！"
+    assert m_beta["is_followup"] is True
+
+    # Input dicts were never mutated
+    assert spec_a1["reply_content"] == "好呀，明天下午三点我去书店等你！"
+    assert spec_a2["skip_schedule_revisor"] is True
+    assert any("Deduplicated deferred post-turn decision specs" in r.getMessage() for r in caplog.records)
+
+    # All-True skip_schedule_revisor stays True; blank reply_content skipped cleanly
+    all_skip = to_mod._dedupe_decision_post_turn_specs(
+        [
+            {**spec_a1, "skip_schedule_revisor": True, "reply_content": "   "},
+            {**spec_a2, "skip_schedule_revisor": True, "reply_content": "第二句正文"},
+        ]
+    )
+    assert len(all_skip) == 1
+    assert all_skip[0]["skip_schedule_revisor"] is True
+    assert all_skip[0]["reply_content"] == "第二句正文"
+
+    # Unique characters emit NO dedupe log
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=to_mod.logger.name):
+        unique_only = to_mod._dedupe_decision_post_turn_specs([spec_a1, spec_b1])
+    assert [s["char_id"] for s in unique_only] == ["char_alpha", "char_beta"]
+    assert not any("Deduplicated deferred post-turn decision specs" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_same_turn_relay_dedupes_schedule_revisor_on_decision_success_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When one character speaks twice in the same turn (air_followup relay) alongside another character:
+    1. Both on post_turn_decision success AND on timeout fallback, schedule_revisor is invoked ONCE per char;
+    2. The repeated character's single schedule_revisor call receives BOTH replies merged with newline and latest reply_message_id;
+    3. Distinct characters each trigger independently without being mis-merged;
+    4. Mid-turn abort flush also deduplicates deferred specs;
+    5. Immediate per-message hooks (e.g. reinforce) remain unaffected and execute per persisted message.
+    """
+    db, cfg = await _setup_db(tmp_path)
+    try:
+        timeline = TimelineService(db=db, settings=cfg)
+        prompt_composer = PromptComposer(db=db, settings=cfg, timeline_service=timeline)
+
+        async def _create_relay_turn_messages() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+            user_msg = await timeline.append_message(
+                channel="in_person",
+                room_key="room:home_living",
+                room_id="home_living",
+                sender_type="user",
+                sender_id="user",
+                visible_char_ids=["char_alpha", "char_beta"],
+                content="明天下午三点一起去书店好吗？另外记住我不喝黑咖啡",
+                bump_epoch_for=["char_alpha", "char_beta"],
+            )
+            msg_a1 = await timeline.append_message(
+                channel="in_person",
+                room_key="room:home_living",
+                room_id="home_living",
+                sender_type="character",
+                sender_id="char_alpha",
+                visible_char_ids=["char_alpha", "char_beta"],
+                content="好呀，明天下午三点我一定去书店找你！",
+            )
+            msg_b1 = await timeline.append_message(
+                channel="in_person",
+                room_key="room:home_living",
+                room_id="home_living",
+                sender_type="character",
+                sender_id="char_beta",
+                visible_char_ids=["char_alpha", "char_beta"],
+                content="那我也明天下午三点顺路去书店碰面吧！",
+            )
+            msg_a2 = await timeline.append_message(
+                channel="in_person",
+                room_key="room:home_living",
+                room_id="home_living",
+                sender_type="character",
+                sender_id="char_alpha",
+                visible_char_ids=["char_alpha", "char_beta"],
+                content="哈哈那说好了，咱们三个人一起逛！",
+            )
+            ep_rows = await db.fetchall(
+                "SELECT character_id, input_epoch FROM character_states WHERE character_id IN ('char_alpha', 'char_beta')"
+            )
+            ep_map = {str(r["character_id"]): int(r["input_epoch"]) for r in ep_rows}
+
+            def _mk_outcome(
+                cid: str,
+                cname: str,
+                msg: dict[str, Any],
+                *,
+                is_followup: bool,
+                skip_revisor: bool,
+                should_curate: bool,
+                recalled_ids: list[int],
+            ) -> dict[str, Any]:
+                return {
+                    "character_id": cid,
+                    "character_name": cname,
+                    "is_followup": is_followup,
+                    "aborted": False,
+                    "silent": False,
+                    "content": str(msg["content"]),
+                    "saved_msg": msg,
+                    "expected_epoch": ep_map[cid],
+                    "trigger_message_id": int(user_msg["id"]),
+                    "user_text": str(user_msg["content"]),
+                    "user_attachments": [],
+                    "post_turn_spec": {
+                        "char_id": cid,
+                        "room_key": "room:home_living",
+                        "user_text": str(user_msg["content"]),
+                        "trigger_message_id": int(user_msg["id"]),
+                        "reply_message_id": int(msg["id"]),
+                        "expected_epoch": ep_map[cid],
+                        "manifest": {
+                            "should_curate": should_curate,
+                            "recalled_memory_ids": recalled_ids,
+                        },
+                        "is_followup": is_followup,
+                        "channel": "in_person",
+                        "reply_content": str(msg["content"]),
+                        "voice_plan": None,
+                        "skip_schedule_revisor": skip_revisor,
+                    },
+                }
+
+            primary = [
+                _mk_outcome(
+                    "char_alpha",
+                    "测试甲",
+                    msg_a1,
+                    is_followup=False,
+                    skip_revisor=False,
+                    should_curate=True,
+                    recalled_ids=[101],
+                )
+            ]
+            followups = [
+                _mk_outcome(
+                    "char_beta",
+                    "测试乙",
+                    msg_b1,
+                    is_followup=True,
+                    skip_revisor=False,
+                    should_curate=False,
+                    recalled_ids=[201],
+                ),
+                _mk_outcome(
+                    "char_alpha",
+                    "测试甲",
+                    msg_a2,
+                    is_followup=True,
+                    skip_revisor=True,  # even if 2nd reply had skip=True, merged must stay False!
+                    should_curate=False,
+                    recalled_ids=[102],
+                ),
+            ]
+            return user_msg, primary, followups
+
+        # --- Case 1: post_turn_decision succeeds ---
+        sched_calls_ok: list[dict[str, Any]] = []
+        mood_calls_ok: list[str] = []
+        curate_calls_ok: list[dict[str, Any]] = []
+
+        class _SpySched:
+            def __init__(self, sink: list[dict[str, Any]]) -> None:
+                self.sink = sink
+
+            async def revise_from_interaction(
+                self,
+                char_id: str,
+                user_text: str,
+                *,
+                reply_content: str = "",
+                reply_message_id: int | None = None,
+                trigger_message_id: int | None = None,
+                expected_epoch: int | None = None,
+                pre_decision: Any = None,
+                allow_standalone_decision: bool = True,
+                **_kwargs: Any,
+            ) -> dict[str, Any]:
+                self.sink.append(
+                    {
+                        "char_id": char_id,
+                        "user_text": user_text,
+                        "reply_content": reply_content,
+                        "reply_message_id": reply_message_id,
+                        "trigger_message_id": trigger_message_id,
+                        "expected_epoch": expected_epoch,
+                        "pre_decision": pre_decision,
+                        "allow_standalone_decision": allow_standalone_decision,
+                    }
+                )
+                return {"revised": False, "skipped_reason": "spy_ok"}
+
+        class _SpyMood:
+            def __init__(self, sink: list[str]) -> None:
+                self.sink = sink
+
+            async def settle_interaction(self, char_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                self.sink.append(char_id)
+                return {"category": "neutral"}
+
+        class _SpyCurate:
+            ws_hub = None
+
+            def __init__(self, sink: list[dict[str, Any]]) -> None:
+                self.sink = sink
+
+            async def curate_from_correction(
+                self,
+                char_id: str,
+                user_text: str,
+                *,
+                recent_injected_ids: list[int] | None = None,
+                message_id: int | None = None,
+                pre_decision: Any = None,
+            ) -> dict[str, Any]:
+                self.sink.append(
+                    {
+                        "char_id": char_id,
+                        "user_text": user_text,
+                        "recent_injected_ids": list(recent_injected_ids or []),
+                        "message_id": message_id,
+                        "pre_decision": pre_decision,
+                    }
+                )
+                return {"ok": True, "mutated": False}
+
+            async def summarize_character_batch(self, char_id: str, **_kwargs: Any) -> dict[str, Any]:
+                return {"summarized": False}
+
+        dc_ok = _StubDecisionClient(
+            active=True,
+            answers_factory=lambda _q, _c: {
+                "sched_rev_0": DecisionAnswer(type="noul", noul=0.90),
+                "sched_timing_0": DecisionAnswer(type="choice", choice="future"),
+                "sched_outfit_0": DecisionAnswer(type="noul", noul=0.05),
+                "sched_rev_1": DecisionAnswer(type="noul", noul=0.88),
+                "sched_timing_1": DecisionAnswer(type="choice", choice="future"),
+                "sched_outfit_1": DecisionAnswer(type="noul", noul=0.05),
+                "mem_curate": DecisionAnswer(type="noul", noul=0.92),
+                "curate_kind": DecisionAnswer(type="choice", choice="explicit_pin"),
+                "emo_0": DecisionAnswer(type="choice", choice="direct_to_char_positive"),
+                "emo_int_0": DecisionAnswer(type="choice", choice="mild"),
+                "emo_1": DecisionAnswer(type="choice", choice="direct_to_char_positive"),
+                "emo_int_1": DecisionAnswer(type="choice", choice="mild"),
+            },
+        )
+        orch_ok = TurnOrchestrator(
+            db=db,
+            settings=cfg,
+            llm_client=_StubChatLLM(),
+            prompt_composer=prompt_composer,
+            timeline_service=timeline,
+            state_service=_SpyMood(mood_calls_ok),
+            schedule_service=_SpySched(sched_calls_ok),
+            memory_summarizer=_SpyCurate(curate_calls_ok),
+            decision_client=dc_ok,
+        )
+
+        user_msg_1, primary_1, followups_1 = await _create_relay_turn_messages()
+        latest_alpha_msg_id_1 = int(followups_1[1]["saved_msg"]["id"])
+        beta_msg_id_1 = int(followups_1[0]["saved_msg"]["id"])
+
+        with caplog.at_level(logging.INFO, logger=to_mod.logger.name):
+            orch_ok._schedule_room_post_turn_bundle(
+                room_key="room:home_living",
+                room_char_ids=["char_alpha", "char_beta"],
+                outcomes=primary_1,
+                followup_outcomes=followups_1,
+                user_text_override=str(user_msg_1["content"]),
+                channel="in_person",
+                allow_auto_image=False,
+            )
+            await orch_ok.flush_post_turn_tasks(timeout=5.0)
+
+        assert [c["char_id"] for c in sched_calls_ok] == ["char_alpha", "char_beta"]
+        assert sched_calls_ok[0]["reply_message_id"] == latest_alpha_msg_id_1
+        assert sched_calls_ok[0]["reply_content"] == (
+            "好呀，明天下午三点我一定去书店找你！\n哈哈那说好了，咱们三个人一起逛！"
+        )
+        assert sched_calls_ok[0]["pre_decision"] is not None
+        assert sched_calls_ok[0]["pre_decision"].should_revise_schedule is True
+        assert sched_calls_ok[1]["reply_message_id"] == beta_msg_id_1
+        assert sched_calls_ok[1]["reply_content"] == "那我也明天下午三点顺路去书店碰面吧！"
+        assert mood_calls_ok == ["char_alpha", "char_beta"]
+        assert [c["char_id"] for c in curate_calls_ok] == ["char_alpha"]
+        assert curate_calls_ok[0]["recent_injected_ids"] == [101, 102]
+        assert any("Deduplicated deferred post-turn decision specs" in r.getMessage() for r in caplog.records)
+
+        # --- Case 2: post_turn_decision times out -> fallback to native hooks STILL dedupes per char ---
+        monkeypatch.setattr(ptd_mod, "DEFAULT_POST_TURN_DECISION_TIMEOUT_S", 0.2)
+        sched_calls_to: list[dict[str, Any]] = []
+        mood_calls_to: list[str] = []
+        dc_timeout = _StubDecisionClient(active=True, delay_s=0.6)
+        orch_to = TurnOrchestrator(
+            db=db,
+            settings=cfg,
+            llm_client=_StubChatLLM(),
+            prompt_composer=prompt_composer,
+            timeline_service=timeline,
+            state_service=_SpyMood(mood_calls_to),
+            schedule_service=_SpySched(sched_calls_to),
+            decision_client=dc_timeout,
+        )
+
+        user_msg_2, primary_2, followups_2 = await _create_relay_turn_messages()
+        latest_alpha_msg_id_2 = int(followups_2[1]["saved_msg"]["id"])
+        orch_to._schedule_room_post_turn_bundle(
+            room_key="room:home_living",
+            room_char_ids=["char_alpha", "char_beta"],
+            outcomes=primary_2,
+            followup_outcomes=followups_2,
+            user_text_override=str(user_msg_2["content"]),
+            channel="in_person",
+            allow_auto_image=False,
+        )
+        await orch_to.flush_post_turn_tasks(timeout=5.0)
+
+        assert [c["char_id"] for c in sched_calls_to] == ["char_alpha", "char_beta"]
+        assert sched_calls_to[0]["pre_decision"] is None
+        assert sched_calls_to[0]["allow_standalone_decision"] is False
+        assert sched_calls_to[0]["reply_message_id"] == latest_alpha_msg_id_2
+        assert sched_calls_to[0]["reply_content"] == (
+            "好呀，明天下午三点我一定去书店找你！\n哈哈那说好了，咱们三个人一起逛！"
+        )
+        assert sched_calls_to[1]["reply_content"] == "那我也明天下午三点顺路去书店碰面吧！"
+        assert mood_calls_to == ["char_alpha", "char_beta"]
+
+        # --- Case 3: Mid-turn abort flush also deduplicates deferred decision specs ---
+        sched_calls_abort: list[dict[str, Any]] = []
+        orch_abort = TurnOrchestrator(
+            db=db,
+            settings=cfg,
+            llm_client=_StubChatLLM(),
+            prompt_composer=prompt_composer,
+            timeline_service=timeline,
+            schedule_service=_SpySched(sched_calls_abort),
+        )
+        _user_msg_3, primary_3, followups_3 = await _create_relay_turn_messages()
+        orch_abort._flush_aborted_turn_deferred_hooks(primary_3 + followups_3)
+        await orch_abort.flush_post_turn_tasks(timeout=5.0)
+        assert [c["char_id"] for c in sched_calls_abort] == ["char_alpha", "char_beta"]
+        assert sched_calls_abort[0]["reply_content"] == (
+            "好呀，明天下午三点我一定去书店找你！\n哈哈那说好了，咱们三个人一起逛！"
+        )
+
+        # --- Case 4: Immediate non-decision hooks (reinforce) still fire per persisted message ---
+        reinforce_calls: list[tuple[str, list[int]]] = []
+        sched_calls_imm: list[dict[str, Any]] = []
+
+        class _SpyRetriever:
+            async def reinforce_memories(self, char_id: str, mem_ids: list[int]) -> None:
+                reinforce_calls.append((char_id, list(mem_ids)))
+
+        orch_imm = TurnOrchestrator(
+            db=db,
+            settings=cfg,
+            llm_client=_StubChatLLM(),
+            prompt_composer=prompt_composer,
+            timeline_service=timeline,
+            schedule_service=_SpySched(sched_calls_imm),
+            memory_retriever=_SpyRetriever(),
+        )
+        _user_msg_4, primary_4, followups_4 = await _create_relay_turn_messages()
+        # Simulate immediate per-message hook dispatch (as done inside _execute_single_character_turn)
+        for out in primary_4 + followups_4:
+            orch_imm._schedule_post_turn(
+                **out["post_turn_spec"],
+                include_immediate_hooks=True,
+                include_decision_hooks=False,
+            )
+        # Then dispatch deferred room bundle (decision hooks deduplicated per char_id)
+        orch_imm._schedule_room_post_turn_bundle(
+            room_key="room:home_living",
+            room_char_ids=["char_alpha", "char_beta"],
+            outcomes=primary_4,
+            followup_outcomes=followups_4,
+            channel="in_person",
+            allow_auto_image=False,
+        )
+        await orch_imm.flush_post_turn_tasks(timeout=5.0)
+
+        # Immediate reinforce ran for ALL 3 messages (char_alpha twice, char_beta once)
+        assert sorted(reinforce_calls) == sorted(
+            [("char_alpha", [101]), ("char_beta", [201]), ("char_alpha", [102])]
+        )
+        # Deferred schedule_revisor ran ONLY ONCE per character!
+        assert [c["char_id"] for c in sched_calls_imm] == ["char_alpha", "char_beta"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_send_turn_real_banter_relay_dedupes_schedule_revisor_end_to_end(
+    tmp_path: Path,
+) -> None:
+    """Real TurnOrchestrator.send_turn A->B->A banter relay (per_char_cap=2):
+    - char_alpha speaks twice, char_beta speaks once (3 persisted character messages);
+    - schedule_revisor fires ONCE for char_alpha with BOTH replies merged via newline and ONCE for char_beta.
+    """
+    from types import SimpleNamespace
+
+    db, cfg = await _setup_db(tmp_path)
+    try:
+        timeline = TimelineService(db=db, settings=cfg)
+        prompt_composer = PromptComposer(db=db, settings=cfg, timeline_service=timeline)
+
+        class _SequencedRelayChatLLM:
+            def __init__(self) -> None:
+                self.replies = {
+                    "char_alpha": [
+                        "好呀，明天下午三点我去公园湖边等你！",
+                        "哈哈太好啦，那我顺便带点小点心！",
+                    ],
+                    "char_beta": [
+                        "我也想去，明天下午三点公园湖边碰头吧！",
+                    ],
+                }
+
+            async def stream_chat(
+                self,
+                *,
+                character_id: str | None = None,
+                **_kwargs: Any,
+            ) -> AsyncIterator[LLMStreamChunk]:
+                cid = str(character_id or "")
+                queue = self.replies.get(cid) or ["嗯嗯！"]
+                text = queue.pop(0) if queue else "嗯嗯！"
+                yield LLMStreamChunk(kind="content_delta", delta=text)
+                yield LLMStreamChunk(
+                    kind="done",
+                    result=LLMResult(
+                        content=text,
+                        thought_content="",
+                        raw_reasoning="",
+                        trace_id=f"tr_relay_{cid}",
+                        provider_id="stub",
+                        model_id="stub-chat",
+                    ),
+                )
+
+        class _StubBanterAirCoordinator:
+            def __init__(self) -> None:
+                self.hops = 0
+
+            def reset_bot_chain(self, _room_key: str) -> None:
+                self.hops = 0
+
+            async def decide_speakers(self, **_kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    targets=["char_alpha"],
+                    level=1,
+                    reason="test_initial",
+                    followup=True,
+                    fallback_used=False,
+                    judge_trace_ids=[],
+                )
+
+            async def build_shared_blackboard(self, _room_key: str, _targets: list[str]) -> Any:
+                return SimpleNamespace(entries=[])
+
+            def get_cached_blackboard(self, _room_key: str) -> Any:
+                return SimpleNamespace(entries=[])
+
+            async def load_relay_config(self) -> dict[str, Any]:
+                return {
+                    "max_bot_chain": 3,
+                    "allow_banter": True,
+                    "per_char_cap": 2,
+                    "followup_mode": "rule",
+                }
+
+            async def resolve_profiles(self, targets: list[str], **_kwargs: Any) -> list[Any]:
+                return [SimpleNamespace(id=cid, name=cid) for cid in targets]
+
+            async def collect_initial_followup_queue(self, **_kwargs: Any) -> list[str]:
+                return []
+
+            async def decide_followup_speaker(self, **kwargs: Any) -> Any:
+                last_speaker = kwargs.get("last_speaker_id")
+                self.hops += 1
+                if self.hops == 1 and last_speaker == "char_alpha":
+                    return SimpleNamespace(
+                        next_char_id="char_beta",
+                        style="add_on",
+                        path="rule",
+                        reason="hop_to_beta",
+                        latency_ms=1,
+                    )
+                if self.hops == 2 and last_speaker == "char_beta":
+                    return SimpleNamespace(
+                        next_char_id="char_alpha",
+                        style="banter",
+                        path="rule",
+                        reason="banter_back_to_alpha",
+                        latency_ms=1,
+                    )
+                return SimpleNamespace(
+                    next_char_id=None,
+                    style=None,
+                    path="rule",
+                    reason="stop",
+                    latency_ms=1,
+                )
+
+        sched_calls: list[dict[str, Any]] = []
+        mood_calls: list[str] = []
+
+        class _SpySched:
+            async def revise_from_interaction(
+                self,
+                char_id: str,
+                user_text: str,
+                *,
+                reply_content: str = "",
+                reply_message_id: int | None = None,
+                **_kwargs: Any,
+            ) -> dict[str, Any]:
+                sched_calls.append(
+                    {
+                        "char_id": char_id,
+                        "user_text": user_text,
+                        "reply_content": reply_content,
+                        "reply_message_id": reply_message_id,
+                    }
+                )
+                return {"revised": False, "skipped_reason": "spy"}
+
+        class _SpyMood:
+            async def settle_interaction(self, char_id: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                mood_calls.append(char_id)
+                return {"category": "neutral"}
+
+        orch = TurnOrchestrator(
+            db=db,
+            settings=cfg,
+            llm_client=_SequencedRelayChatLLM(),
+            prompt_composer=prompt_composer,
+            timeline_service=timeline,
+            state_service=_SpyMood(),
+            schedule_service=_SpySched(),
+            air_coordinator=_StubBanterAirCoordinator(),
+            decision_client=None,  # native hooks fallback path
+        )
+
+        done_msgs: list[tuple[str, int]] = []
+        async for evt in orch.send_turn(
+            channel="in_person",
+            room_key="room:home_living",
+            room_id="home_living",
+            visible_char_ids=["char_alpha", "char_beta"],
+            content="明天下午三点一起去公园湖边逛逛吗？",
+        ):
+            if evt.get("type") == "character_done" and evt.get("message_id") is not None:
+                done_msgs.append((str(evt["character_id"]), int(evt["message_id"])))
+        await orch.flush_post_turn_tasks(timeout=5.0)
+
+        # 3 replies persisted: char_alpha -> char_beta -> char_alpha
+        assert [cid for cid, _ in done_msgs] == ["char_alpha", "char_beta", "char_alpha"]
+        alpha_latest_msg_id = done_msgs[2][1]
+        beta_msg_id = done_msgs[1][1]
+
+        # Deferred decision hooks deduplicated strictly to 1 call per character!
+        assert [c["char_id"] for c in sched_calls] == ["char_alpha", "char_beta"]
+        assert sched_calls[0]["reply_message_id"] == alpha_latest_msg_id
+        assert sched_calls[0]["reply_content"] == (
+            "好呀，明天下午三点我去公园湖边等你！\n哈哈太好啦，那我顺便带点小点心！"
+        )
+        assert sched_calls[1]["reply_message_id"] == beta_msg_id
+        assert sched_calls[1]["reply_content"] == "我也想去，明天下午三点公园湖边碰头吧！"
+        assert mood_calls == ["char_alpha", "char_beta"]
     finally:
         await db.close()
 

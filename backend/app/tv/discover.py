@@ -56,6 +56,15 @@ DEFAULT_SAMPLE_SIZE = 10
 DISCOVER_DECISION_TIMEOUT_S = 4.5
 DISCOVER_SHOULD_SHARE_THRESHOLD = 0.60
 DISCOVER_CLEAN_THRESHOLD = 0.65
+DISCOVER_DRAFT_PURPOSES: tuple[str, ...] = ("utility_default", "backstage")
+_DISCOVER_ROUTE_FALLBACK_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    AppError,
+    httpx.HTTPError,
+    asyncio.TimeoutError,
+    TimeoutError,
+    ConnectionError,
+    OSError,
+)
 
 BILIBILI_COVER_HOST_SUFFIXES: tuple[str, ...] = (
     "hdslb.com",
@@ -1211,6 +1220,107 @@ class TvDiscoverService:
         )
         return "picked", picked_idx, reason, trace_id
 
+    async def _complete_with_purpose_fallback(
+        self,
+        *,
+        client: Any,
+        stage_label: str,
+        character_id: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        manifest: dict[str, Any],
+        params: dict[str, Any],
+        extra_log_context: str = "",
+        check_abort: Callable[[str], Any] | None = None,
+    ) -> tuple[Any | None, Exception | None, bool]:
+        """Invoke ``client.complete`` along ``DISCOVER_DRAFT_PURPOSES`` (``utility_default`` -> ``backstage``).
+
+        Never touches ``chat_main``. Falls back ONLY on route/auth/network/timeout exceptions
+        (``AppError``, ``httpx.HTTPError``, timeout/connection/OS errors), logging a clear WARNING
+        before each fallback and summarizing all route errors if every purpose fails.
+        Returns ``(llm_result, last_error, aborted)``.
+        """
+        purposes = DISCOVER_DRAFT_PURPOSES
+        ctx_suffix = f" {extra_log_context}" if extra_log_context else ""
+        errors: list[str] = []
+        last_exc: Exception | None = None
+
+        for idx, purpose in enumerate(purposes):
+            if idx > 0 and callable(check_abort):
+                aborted = check_abort(f"pre_fallback_{purpose}")
+                if inspect.isawaitable(aborted):
+                    aborted = await aborted
+                if bool(aborted):
+                    return None, None, True
+
+            attempt_manifest = {**manifest, "draft_purpose": purpose}
+            try:
+                res = await client.complete(
+                    purpose=purpose,
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    manifest=attempt_manifest,
+                    character_id=character_id,
+                    params=params,
+                )
+            except asyncio.CancelledError:
+                raise
+            except _DISCOVER_ROUTE_FALLBACK_EXCEPTIONS as exc:
+                last_exc = exc
+                if isinstance(exc, AppError):
+                    err_detail = (
+                        f"AppError(code={exc.code}, status={exc.status_code}, msg={exc.message})"
+                    )
+                else:
+                    err_detail = f"{type(exc).__name__}: {exc}"
+                errors.append(f"{purpose}={err_detail}")
+                if idx + 1 < len(purposes):
+                    next_purpose = purposes[idx + 1]
+                    logger.warning(
+                        "TvDiscoverService %s via purpose=%s failed for char=%s%s (%s); "
+                        "falling back to purpose=%s",
+                        stage_label,
+                        purpose,
+                        character_id,
+                        ctx_suffix,
+                        err_detail,
+                        next_purpose,
+                    )
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                logger.warning(
+                    "TvDiscoverService %s via purpose=%s failed with non-route error for char=%s%s "
+                    "(%s: %s); aborting without route fallback",
+                    stage_label,
+                    purpose,
+                    character_id,
+                    ctx_suffix,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None, exc, False
+            else:
+                if idx > 0:
+                    logger.info(
+                        "TvDiscoverService %s succeeded via fallback purpose=%s for char=%s%s",
+                        stage_label,
+                        purpose,
+                        character_id,
+                        ctx_suffix,
+                    )
+                return res, None, False
+
+        logger.warning(
+            "TvDiscoverService %s failed across all purposes %s for char=%s%s: %s",
+            stage_label,
+            purposes,
+            character_id,
+            ctx_suffix,
+            "; ".join(errors),
+        )
+        return None, last_exc, False
+
     async def pick_and_draft_share(
         self,
         *,
@@ -1337,34 +1447,36 @@ class TvDiscoverService:
                     "请以角色自然口吻直接写出 1~2 句轻松聊天分享语（<=140字，不要输出 URL/BV 号或 JSON）：",
                 ]
             )
-            try:
-                draft_res = await client.complete(
-                    purpose="utility_default",
-                    system_prompt=_DISCOVER_DRAFT_SINGLE_SYSTEM_PROMPT,
-                    messages=[{"role": "user", "content": draft_prompt}],
-                    manifest={
-                        "source": "tv_auto_browse_share_draft",
-                        "character_id": character_id,
-                        "bvid": picked_video.bvid,
-                        "decision_trace_id": stage1_trace_id,
-                    },
-                    character_id=character_id,
-                    params={
-                        "temperature": 0.6,
-                        "disable_thinking": True,
-                    },
+            draft_res, draft_err, draft_aborted = await self._complete_with_purpose_fallback(
+                client=client,
+                stage_label="Stage-2 share draft",
+                character_id=character_id,
+                system_prompt=_DISCOVER_DRAFT_SINGLE_SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": draft_prompt}],
+                manifest={
+                    "source": "tv_auto_browse_share_draft",
+                    "character_id": character_id,
+                    "bvid": picked_video.bvid,
+                    "decision_trace_id": stage1_trace_id,
+                },
+                params={
+                    "temperature": 0.6,
+                    "disable_thinking": True,
+                },
+                extra_log_context=f"bvid={picked_video.bvid}",
+                check_abort=_check_abort,
+            )
+            if draft_aborted:
+                return TvSharePickResult(
+                    picked=False,
+                    skipped_reason="aborted_stale_state",
+                    trace_id=stage1_trace_id,
                 )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "TvDiscoverService Stage-2 share draft failed for char=%s bvid=%s: %s",
-                    character_id,
-                    picked_video.bvid,
-                    exc,
-                )
+            if draft_err is not None or draft_res is None:
                 return TvSharePickResult(
                     picked=False,
                     reason=stage1_reason,
-                    skipped_reason=f"llm_error:{type(exc).__name__}",
+                    skipped_reason=f"llm_error:{type(draft_err).__name__ if draft_err is not None else 'Unknown'}",
                     trace_id=stage1_trace_id,
                 )
 
@@ -1437,25 +1549,31 @@ class TvDiscoverService:
         ]
         user_prompt = "\n".join(context_lines)
 
-        try:
-            llm_res = await client.complete(
-                purpose="utility_default",
-                system_prompt=_DISCOVER_PICK_SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": user_prompt}],
-                manifest={
-                    "source": "tv_auto_browse_share",
-                    "character_id": character_id,
-                    "candidate_count": len(sampled),
-                },
-                character_id=character_id,
-                params={
-                    "temperature": 0.5,
-                    "disable_thinking": True,
-                },
+        llm_res, llm_err, llm_aborted = await self._complete_with_purpose_fallback(
+            client=client,
+            stage_label="legacy pick+draft",
+            character_id=character_id,
+            system_prompt=_DISCOVER_PICK_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_prompt}],
+            manifest={
+                "source": "tv_auto_browse_share",
+                "character_id": character_id,
+                "candidate_count": len(sampled),
+            },
+            params={
+                "temperature": 0.5,
+                "disable_thinking": True,
+            },
+            extra_log_context=f"candidates={len(sampled)}",
+            check_abort=_check_abort,
+        )
+        if llm_aborted:
+            return TvSharePickResult(picked=False, skipped_reason="aborted_stale_state")
+        if llm_err is not None or llm_res is None:
+            return TvSharePickResult(
+                picked=False,
+                skipped_reason=f"llm_error:{type(llm_err).__name__ if llm_err is not None else 'Unknown'}",
             )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("TvDiscoverService LLM pick call failed for char=%s: %s", character_id, exc)
-            return TvSharePickResult(picked=False, skipped_reason=f"llm_error:{type(exc).__name__}")
 
         if await _check_abort("post_llm"):
             return TvSharePickResult(picked=False, skipped_reason="aborted_stale_state")
@@ -1567,6 +1685,7 @@ __all__ = [
     "DEFAULT_SAMPLE_MIN",
     "DEFAULT_SAMPLE_SIZE",
     "DISCOVER_CACHE_TTL_SEC",
+    "DISCOVER_DRAFT_PURPOSES",
     "DISCOVER_RISK_GROUP",
     "MAX_VIDEO_DURATION_SEC",
     "MIN_VIDEO_DURATION_SEC",

@@ -1966,9 +1966,13 @@ class MemoryRetriever:
         text: str,
         *,
         character_id: str | None = None,
+        timeout_s: float = 10.0,
     ) -> tuple[str, np.ndarray] | None:
-        """Expose embedding helper for `summarizer.py` reuse."""
-        return await self.embedding_client.embed_text(text, character_id=character_id)
+        """Expose embedding helper for `summarizer.py` and `backstage_service.py` reuse."""
+        embed_fn = self.embedding_client.embed_text
+        if _accepts_kwarg(embed_fn, "timeout_s"):
+            return await embed_fn(text, character_id=character_id, timeout_s=timeout_s)
+        return await embed_fn(text, character_id=character_id)
 
     async def embed_texts(
         self,
@@ -1976,6 +1980,7 @@ class MemoryRetriever:
         *,
         character_id: str | None = None,
         batch_size: int = 32,
+        timeout_s: float = 10.0,
     ) -> tuple[str, list[np.ndarray]] | None:
         """Chunked batch embedding wrapper for `summarizer.py` and batch callers."""
         if not texts:
@@ -1987,10 +1992,15 @@ class MemoryRetriever:
         step = max(1, int(batch_size))
         all_vectors: list[np.ndarray] = []
         resolved_model_id: str | None = None
+        embed_fn = self.embedding_client.embed_texts
+        accepts_timeout = _accepts_kwarg(embed_fn, "timeout_s")
 
         for start in range(0, len(clean_texts), step):
             chunk = clean_texts[start : start + step]
-            res = await self.embedding_client.embed_texts(chunk, character_id=character_id)
+            if accepts_timeout:
+                res = await embed_fn(chunk, character_id=character_id, timeout_s=timeout_s)
+            else:
+                res = await embed_fn(chunk, character_id=character_id)
             if res is None:
                 return None
             model_id, vectors = res
@@ -2285,6 +2295,23 @@ class MemoryRetriever:
             "model_id": active_model_id,
             "dim": active_dim,
         }
+
+    async def backfill_missing_embeddings(
+        self,
+        character_id: str | None = None,
+        *,
+        batch_size: int = 16,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Incrementally backfill missing embeddings for active memories (including diaries) without overwriting existing vectors."""
+        return await backfill_missing_embeddings(
+            self.db,
+            self.embedding_client,
+            vector_store=self.vector_store,
+            character_id=character_id,
+            batch_size=batch_size,
+            timeout_s=timeout_s,
+        )
 
     # -----------------------------------------------------------------------
     # Policy & filter helpers (pure, zero DB writes)
@@ -3209,4 +3236,400 @@ class MemoryRetriever:
             recalled_ids=recalled_ids,
             should_curate=decision.should_curate,
         )
+
+
+# ---------------------------------------------------------------------------
+# Incremental backfill for active memories missing vectors (including diaries)
+# ---------------------------------------------------------------------------
+
+
+async def backfill_missing_embeddings(
+    db: Database,
+    embedding_client: Any,
+    *,
+    vector_store: VectorStore | None = None,
+    character_id: str | None = None,
+    batch_size: int = 16,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Incrementally backfill missing embeddings for active memories (including ``tier='diary'``).
+
+    Guarantees:
+    - Queries strictly ``memories.status = 'active'`` rows lacking a ``memory_embeddings`` entry
+      (never overwrites existing vectors; guarded with ``ON CONFLICT(memory_id) DO NOTHING``).
+    - Includes all active tiers (including ``diary``).
+    - Processes in batches with local timeout protection (default 10s, never 120s);
+      a single failed or timed-out batch logs a warning and does NOT interrupt remaining batches.
+    - Refreshes in-memory ``vector_store`` buckets for every character that received new vectors.
+    """
+    scoped_cid = (
+        str(character_id).strip()
+        if character_id is not None and str(character_id).strip()
+        else None
+    )
+    eff_vector_store = (
+        vector_store
+        if vector_store is not None
+        else getattr(embedding_client, "vector_store", None)
+    )
+
+    if scoped_cid:
+        rows = await db.fetchall(
+            """
+            SELECT m.id, m.character_id, m.tier, m.content, m.evidence_excerpt
+            FROM memories m
+            LEFT JOIN memory_embeddings e ON e.memory_id = m.id
+            WHERE m.character_id = ?
+              AND m.status = 'active'
+              AND e.memory_id IS NULL
+            ORDER BY m.id ASC
+            """,
+            (scoped_cid,),
+        )
+    else:
+        rows = await db.fetchall(
+            """
+            SELECT m.id, m.character_id, m.tier, m.content, m.evidence_excerpt
+            FROM memories m
+            LEFT JOIN memory_embeddings e ON e.memory_id = m.id
+            WHERE m.status = 'active'
+              AND e.memory_id IS NULL
+            ORDER BY m.character_id ASC, m.id ASC
+            """
+        )
+
+    if not rows:
+        logger.info(
+            "Missing-embedding backfill found 0 missing active memories (char=%s)",
+            scoped_cid or "*",
+        )
+        return {
+            "ok": True,
+            "character_id": scoped_cid,
+            "scanned_missing": 0,
+            "backfilled": 0,
+            "diary_backfilled": 0,
+            "failed": 0,
+            "failed_batches": 0,
+            "skipped_empty": 0,
+            "skipped_existing": 0,
+            "touched_characters": [],
+            "model_id": None,
+            "dim": None,
+        }
+
+    work_items: list[tuple[Any, str]] = []
+    skipped_empty = 0
+    for row in rows:
+        text = f"{str(row['content'] or '').strip()} {str(row['evidence_excerpt'] or '').strip()}".strip()
+        if not text:
+            skipped_empty += 1
+            logger.warning(
+                "Missing-embedding backfill skipped blank memory (char=%s memory_id=%s tier=%s)",
+                row["character_id"],
+                row["id"],
+                row["tier"],
+            )
+            continue
+        work_items.append((row, text))
+
+    if not work_items:
+        return {
+            "ok": True,
+            "character_id": scoped_cid,
+            "scanned_missing": len(rows),
+            "backfilled": 0,
+            "diary_backfilled": 0,
+            "failed": 0,
+            "failed_batches": 0,
+            "skipped_empty": skipped_empty,
+            "skipped_existing": 0,
+            "touched_characters": [],
+            "model_id": None,
+            "dim": None,
+        }
+
+    embed_texts_fn = getattr(embedding_client, "embed_texts", None) if embedding_client is not None else None
+    embed_text_fn = getattr(embedding_client, "embed_text", None) if embedding_client is not None else None
+    if not callable(embed_texts_fn) and not callable(embed_text_fn):
+        logger.warning(
+            "Missing-embedding backfill aborted: embedding_client unavailable (char=%s missing=%d)",
+            scoped_cid or "*",
+            len(work_items),
+        )
+        return {
+            "ok": False,
+            "character_id": scoped_cid,
+            "scanned_missing": len(rows),
+            "backfilled": 0,
+            "diary_backfilled": 0,
+            "failed": len(work_items),
+            "failed_batches": 1,
+            "skipped_empty": skipped_empty,
+            "skipped_existing": 0,
+            "touched_characters": [],
+            "model_id": None,
+            "dim": None,
+            "error": "Embedding 客户端不可用，无法增量补建缺失向量",
+        }
+
+    step = max(1, int(batch_size))
+    try:
+        raw_timeout = float(timeout_s)
+        eff_timeout = raw_timeout if raw_timeout > 0.0 else 10.0
+    except (TypeError, ValueError):
+        eff_timeout = 10.0
+
+    backfilled = 0
+    diary_backfilled = 0
+    failed = 0
+    failed_batches = 0
+    skipped_existing = 0
+    active_model_id: str | None = None
+    active_dim: int | None = None
+    touched_chars: set[str] = set()
+
+    use_batch_api = callable(embed_texts_fn)
+    batch_accepts_cid = _accepts_kwarg(embed_texts_fn, "character_id") if use_batch_api else False
+    batch_accepts_timeout = _accepts_kwarg(embed_texts_fn, "timeout_s") if use_batch_api else False
+    single_accepts_cid = _accepts_kwarg(embed_text_fn, "character_id") if callable(embed_text_fn) else False
+    single_accepts_timeout = _accepts_kwarg(embed_text_fn, "timeout_s") if callable(embed_text_fn) else False
+
+    for batch_idx, start in enumerate(range(0, len(work_items), step), start=1):
+        batch = work_items[start : start + step]
+        batch_rows = [item[0] for item in batch]
+        batch_texts = [item[1] for item in batch]
+        batch_ids = [int(r["id"]) for r in batch_rows]
+        batch_cids = {str(r["character_id"]) for r in batch_rows}
+        trace_cid = next(iter(batch_cids)) if len(batch_cids) == 1 else scoped_cid
+
+        try:
+            if use_batch_api:
+                assert callable(embed_texts_fn)
+                call_kwargs: dict[str, Any] = {}
+                if batch_accepts_cid:
+                    call_kwargs["character_id"] = trace_cid
+                if batch_accepts_timeout:
+                    call_kwargs["timeout_s"] = eff_timeout
+                emb_res = await asyncio.wait_for(
+                    embed_texts_fn(batch_texts, **call_kwargs),
+                    timeout=eff_timeout,
+                )
+            else:
+                assert callable(embed_text_fn)
+                single_vecs: list[np.ndarray] = []
+                single_model: str | None = None
+                for row_item, txt in batch:
+                    s_kwargs: dict[str, Any] = {}
+                    if single_accepts_cid:
+                        s_kwargs["character_id"] = str(row_item["character_id"])
+                    if single_accepts_timeout:
+                        s_kwargs["timeout_s"] = eff_timeout
+                    s_res = await asyncio.wait_for(
+                        embed_text_fn(txt, **s_kwargs),
+                        timeout=eff_timeout,
+                    )
+                    if s_res is None:
+                        single_model = None
+                        break
+                    s_mid, s_vec = s_res
+                    s_mid_str = str(s_mid or "").strip()
+                    if not s_mid_str:
+                        single_model = None
+                        break
+                    if single_model is None:
+                        single_model = s_mid_str
+                    elif s_mid_str != single_model:
+                        single_model = None
+                        break
+                    single_vecs.append(s_vec)
+                emb_res = (
+                    (single_model, single_vecs)
+                    if single_model and len(single_vecs) == len(batch)
+                    else None
+                )
+        except asyncio.TimeoutError:
+            failed += len(batch)
+            failed_batches += 1
+            logger.warning(
+                "Missing-embedding backfill batch %d timed out after %.2fs "
+                "(char=%s count=%d memory_ids=%s); continuing remaining batches",
+                batch_idx,
+                eff_timeout,
+                trace_cid or "*",
+                len(batch),
+                batch_ids,
+            )
+            continue
+        except Exception as exc:
+            failed += len(batch)
+            failed_batches += 1
+            logger.warning(
+                "Missing-embedding backfill batch %d failed (%s: %s) "
+                "(char=%s count=%d memory_ids=%s); continuing remaining batches",
+                batch_idx,
+                type(exc).__name__,
+                exc,
+                trace_cid or "*",
+                len(batch),
+                batch_ids,
+            )
+            continue
+
+        if emb_res is None:
+            failed += len(batch)
+            failed_batches += 1
+            logger.warning(
+                "Missing-embedding backfill batch %d returned no embeddings "
+                "(char=%s count=%d memory_ids=%s); continuing remaining batches",
+                batch_idx,
+                trace_cid or "*",
+                len(batch),
+                batch_ids,
+            )
+            continue
+
+        try:
+            raw_model_id, vectors = emb_res
+        except (TypeError, ValueError):
+            failed += len(batch)
+            failed_batches += 1
+            logger.warning(
+                "Missing-embedding backfill batch %d returned malformed payload "
+                "(char=%s count=%d memory_ids=%s); continuing remaining batches",
+                batch_idx,
+                trace_cid or "*",
+                len(batch),
+                batch_ids,
+            )
+            continue
+
+        model_id = str(raw_model_id or "").strip()
+        if not model_id or vectors is None or len(vectors) != len(batch):
+            failed += len(batch)
+            failed_batches += 1
+            logger.warning(
+                "Missing-embedding backfill batch %d returned invalid model/vector count "
+                "(model=%r expected=%d got=%s memory_ids=%s); continuing remaining batches",
+                batch_idx,
+                model_id,
+                len(batch),
+                len(vectors) if vectors is not None else None,
+                batch_ids,
+            )
+            continue
+
+        encoded_items: list[tuple[int, str, str, int, bytes]] = []
+        for row, vec in zip(batch_rows, vectors):
+            mid = int(row["id"])
+            cid = str(row["character_id"])
+            tier = str(row["tier"] or "")
+            normed = normalize_vector(vec)
+            if normed is None:
+                failed += 1
+                logger.warning(
+                    "Missing-embedding backfill skipped invalid vector in batch %d "
+                    "(char=%s memory_id=%d tier=%s)",
+                    batch_idx,
+                    cid,
+                    mid,
+                    tier,
+                )
+                continue
+            blob, dim = encode_vector(normed)
+            encoded_items.append((mid, cid, tier, dim, blob))
+
+        if not encoded_items:
+            failed_batches += 1
+            continue
+
+        now_iso = utc_now_iso()
+        try:
+            async with db.write_transaction() as conn:
+                for mid, cid, tier, dim, blob in encoded_items:
+                    cur = await conn.execute(
+                        """
+                        INSERT INTO memory_embeddings
+                          (memory_id, character_id, model_id, dim, vector_blob, updated_at)
+                        SELECT m.id, m.character_id, ?, ?, ?, ?
+                        FROM memories m
+                        WHERE m.id = ? AND m.character_id = ? AND m.status = 'active'
+                        ON CONFLICT(memory_id) DO NOTHING
+                        """,
+                        (model_id, dim, blob, now_iso, mid, cid),
+                    )
+                    if int(cur.rowcount or 0) > 0:
+                        backfilled += 1
+                        if tier == "diary":
+                            diary_backfilled += 1
+                        touched_chars.add(cid)
+                        active_model_id = model_id
+                        active_dim = dim
+                    else:
+                        skipped_existing += 1
+                        logger.info(
+                            "Missing-embedding backfill skipped memory_id=%d (char=%s tier=%s): "
+                            "existing vector preserved or memory no longer active",
+                            mid,
+                            cid,
+                            tier,
+                        )
+        except Exception as exc:
+            failed += len(encoded_items)
+            failed_batches += 1
+            logger.warning(
+                "Missing-embedding backfill DB write failed for batch %d (%s: %s) "
+                "(memory_ids=%s); continuing remaining batches",
+                batch_idx,
+                type(exc).__name__,
+                exc,
+                [item[0] for item in encoded_items],
+            )
+            continue
+
+    if eff_vector_store is not None and touched_chars:
+        load_fn = getattr(eff_vector_store, "load_character", None)
+        if callable(load_fn):
+            for cid in sorted(touched_chars):
+                try:
+                    await load_fn(db, cid, force=True)
+                except Exception as exc:
+                    logger.warning(
+                        "Missing-embedding backfill failed to refresh VectorStore for char=%s: %s",
+                        cid,
+                        exc,
+                    )
+
+    logger.info(
+        "Missing-embedding backfill finished: char=%s scanned=%d backfilled=%d (diary=%d) "
+        "failed=%d failed_batches=%d skipped_empty=%d skipped_existing=%d model=%s dim=%s",
+        scoped_cid or "*",
+        len(rows),
+        backfilled,
+        diary_backfilled,
+        failed,
+        failed_batches,
+        skipped_empty,
+        skipped_existing,
+        active_model_id,
+        active_dim,
+    )
+
+    result: dict[str, Any] = {
+        "ok": failed == 0,
+        "character_id": scoped_cid,
+        "scanned_missing": len(rows),
+        "backfilled": backfilled,
+        "diary_backfilled": diary_backfilled,
+        "failed": failed,
+        "failed_batches": failed_batches,
+        "skipped_empty": skipped_empty,
+        "skipped_existing": skipped_existing,
+        "touched_characters": sorted(touched_chars),
+        "model_id": active_model_id,
+        "dim": active_dim,
+    }
+    if failed > 0 and backfilled == 0:
+        result["error"] = "Embedding 上游不可用或未配置，缺失向量增量补建失败"
+    return result
 
