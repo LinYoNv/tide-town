@@ -4881,6 +4881,7 @@ class TurnOrchestrator:
         attachments: list[dict[str, Any]] | None = None,
         extra_dynamic: dict[str, str] | None = None,
         reply_to_message_id: int | None = None,
+        allow_same_room_phone: bool = False,
     ) -> tuple[_RoomGenerationRun, asyncio.Queue[dict[str, Any] | None]]:
         """Validate, persist user message, and spawn a decoupled background generation run.
 
@@ -4960,7 +4961,8 @@ class TurnOrchestrator:
                 status_code=400,
             )
 
-        await self.assert_phone_allowed(channel, visible_char_ids)
+        if not allow_same_room_phone:
+            await self.assert_phone_allowed(channel, visible_char_ids)
 
         # Lightweight pure in-memory per-room ingress sequence / commit-order fence (NEVER holds
         # SQLite write transactions while awaiting remote HTTP sleep decisions).

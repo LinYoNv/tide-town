@@ -51,3 +51,5 @@ class AppContainer:
     image_gen_service: Any = None
     # Optional TV watch-together service
     tv_service: Any = None
+    # Optional QQ mobile bridge (OneBot v11) service
+    qq_bridge_service: Any = None

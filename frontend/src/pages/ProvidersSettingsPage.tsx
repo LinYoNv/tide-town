@@ -47,6 +47,7 @@ import {
   RotateCcw,
   ArrowRight,
   Tv,
+  MessageSquare,
   Clock,
   Database,
   HardDrive,
@@ -135,6 +136,11 @@ const WorldSettingsPanel = lazy(() =>
 const TvSettingsPanel = lazy(() =>
   import('../components/settings/TvSettingsPanel').then((m) => ({
     default: m.TvSettingsPanel,
+  })),
+);
+const QqBridgeSettingsPanel = lazy(() =>
+  import('../components/settings/QqBridgeSettingsPanel').then((m) => ({
+    default: m.QqBridgeSettingsPanel,
   })),
 );
 
@@ -520,7 +526,14 @@ function SettingsPanelFallback({ label }: { label: string }) {
   );
 }
 
-type SettingsTab = 'providers' | 'profile' | 'voice-proactive' | 'image-gen' | 'world' | 'tv';
+type SettingsTab =
+  | 'providers'
+  | 'profile'
+  | 'voice-proactive'
+  | 'image-gen'
+  | 'world'
+  | 'tv'
+  | 'qq-bridge';
 
 function parseSettingsTab(raw: string | null): SettingsTab | null {
   if (
@@ -529,7 +542,8 @@ function parseSettingsTab(raw: string | null): SettingsTab | null {
     raw === 'voice-proactive' ||
     raw === 'image-gen' ||
     raw === 'world' ||
-    raw === 'tv'
+    raw === 'tv' ||
+    raw === 'qq-bridge'
   ) {
     return raw;
   }
@@ -541,6 +555,9 @@ function parseSettingsTab(raw: string | null): SettingsTab | null {
   }
   if (raw === 'worlds' || raw === 'map') {
     return 'world';
+  }
+  if (raw === 'qq' || raw === 'qq_bridge' || raw === 'qqbridge') {
+    return 'qq-bridge';
   }
   return null;
 }
@@ -3721,11 +3738,11 @@ export function ProvidersSettingsPage() {
             <span>模型与小镇设置</span>
           </h1>
           <p className="text-xs sm:text-sm text-[#6E6259] mt-1">
-            管理独立模型供应商与多 Key 分组、模型分配、我的资料、语音推送、生图引擎、多世界地图与电视扩展
+            管理独立模型供应商与多 Key 分组、模型分配、我的资料、语音推送、生图引擎、多世界地图、电视扩展与 QQ 手机桥接
           </p>
         </div>
 
-        {/* 6 Segmented Tabs (Single-Row Accessible Tablist) */}
+        {/* 7 Segmented Tabs (Single-Row Accessible Tablist) */}
         <div
           ref={settingsTabListRef}
           role="tablist"
@@ -3852,6 +3869,26 @@ export function ProvidersSettingsPage() {
           >
             <Tv className="w-3.5 h-3.5 text-[#C86D4E]" aria-hidden="true" />
             <span>电视</span>
+          </button>
+
+          <button
+            id={`${settingsTabIdPrefix}-qq-bridge`}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'qq-bridge'}
+            tabIndex={HAS_NATIVE_FOCUSGROUP ? undefined : activeTab === 'qq-bridge' ? 0 : -1}
+            data-testid="settings-tab-qq-bridge"
+            onClick={() => handleTabChange('qq-bridge')}
+            onFocus={(e) => scrollTabIntoView(e.currentTarget)}
+            {...(activeTab === 'qq-bridge' ? ({ focusgroupstart: '' } as Record<string, unknown>) : {})}
+            className={`tide-tab shrink-0 min-h-[44px] inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap motion-safe:transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] ${
+              activeTab === 'qq-bridge'
+                ? 'bg-white text-[#2C2520] shadow-xs'
+                : 'text-[#6E6259] hover:text-[#2C2520]'
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5 text-[#5E836D]" aria-hidden="true" />
+            <span>QQ 手机桥接</span>
           </button>
         </div>
       </div>
@@ -7169,6 +7206,17 @@ export function ProvidersSettingsPage() {
         <div role="tabpanel" aria-labelledby={`${settingsTabIdPrefix}-tv`}>
           <Suspense fallback={<SettingsPanelFallback label="正在加载电视扩展配置…" />}>
             <TvSettingsPanel onGoToProvidersTab={() => handleTabChange('providers')} />
+          </Suspense>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 7: QQ MOBILE BRIDGE (ONEBOT V11)                                  */}
+      {/* ===================================================================== */}
+      {activeTab === 'qq-bridge' && (
+        <div role="tabpanel" aria-labelledby={`${settingsTabIdPrefix}-qq-bridge`}>
+          <Suspense fallback={<SettingsPanelFallback label="正在加载 QQ 手机桥接配置…" />}>
+            <QqBridgeSettingsPanel />
           </Suspense>
         </div>
       )}

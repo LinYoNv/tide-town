@@ -547,12 +547,14 @@ class PushDispatcher:
         http_client: httpx.AsyncClient | None = None,
         *,
         ntfy_channel: NtfyWebhookChannel | None = None,
+        qq_bridge_service: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
         self.secrets = secrets
         self.ws_hub = ws_hub
         self.ntfy_channel = ntfy_channel or NtfyWebhookChannel(http_client=http_client)
+        self.qq_bridge_service = qq_bridge_service
         self._seen_apk_client = False
         self._town_event_tasks: set[asyncio.Task[Any]] = set()
 
@@ -1081,6 +1083,89 @@ class PushDispatcher:
             ws_payload,
             client_types=("web",),
         )
+
+        # Stage 1.5: Optional QQ bridge delivery for persisted proactive messages
+        qq_bridge = self.qq_bridge_service
+        deliver_qq_fn = getattr(qq_bridge, "deliver_proactive", None) if qq_bridge is not None else None
+        if message_id is not None and callable(deliver_qq_fn):
+            try:
+                qq_res_raw = deliver_qq_fn(
+                    record_id=record_id,
+                    character_id=character_id,
+                    character_name=character_name,
+                    message_id=message_id,
+                    content=content,
+                    intent=intent,
+                    room_key=target_room_key,
+                )
+                if inspect.isawaitable(qq_res_raw):
+                    qq_res_raw = await qq_res_raw
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "QQ bridge proactive delivery raised an exception; continuing to APK/ntfy: "
+                    "record_id=%d message_id=%d char=%s err=%r",
+                    record_id,
+                    message_id,
+                    character_id,
+                    exc,
+                )
+            else:
+                if isinstance(qq_res_raw, dict):
+                    qq_delivered = qq_res_raw.get("delivered") is True
+                    qq_suppress_ntfy = qq_res_raw.get("suppress_ntfy") is True
+                    qq_error = qq_res_raw.get("error")
+                    if qq_delivered and qq_suppress_ntfy:
+                        await self._update_record_delivery(
+                            record_id,
+                            status="dispatched",
+                            delivery_channel="qq_bridge",
+                            fallback_used=False,
+                            error_text=None,
+                        )
+                        logger.info(
+                            "Proactive push delivered via qq_bridge (suppress_ntfy=True): "
+                            "record_id=%d message_id=%d char=%s room_key=%s web_clients=%d",
+                            record_id,
+                            message_id,
+                            character_id,
+                            target_room_key,
+                            web_notified,
+                        )
+                        return PushDispatchResult(
+                            ok=True,
+                            delivery_channel="qq_bridge",
+                            status="dispatched",
+                            fallback_used=False,
+                            record_id=record_id,
+                            web_clients_notified=web_notified,
+                            error=None,
+                        )
+                    if qq_delivered:
+                        logger.info(
+                            "Proactive push delivered via qq_bridge (suppress_ntfy=False); "
+                            "continuing to APK/ntfy channels: record_id=%d message_id=%d char=%s",
+                            record_id,
+                            message_id,
+                            character_id,
+                        )
+                    else:
+                        logger.warning(
+                            "QQ bridge proactive delivery returned delivered=False; continuing to APK/ntfy: "
+                            "record_id=%d message_id=%d char=%s error=%s",
+                            record_id,
+                            message_id,
+                            character_id,
+                            qq_error or "-",
+                        )
+                else:
+                    logger.warning(
+                        "QQ bridge proactive delivery returned unexpected result type (%s); continuing to APK/ntfy: "
+                        "record_id=%d message_id=%d char=%s",
+                        type(qq_res_raw).__name__,
+                        record_id,
+                        message_id,
+                        character_id,
+                    )
 
         # Stage 2: Android APK native WS delivery with ACK timeout monitoring
         native_apk_enabled = bool(cfg.get("native_apk_push_enabled", True))

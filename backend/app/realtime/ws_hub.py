@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 VALID_CLIENT_TYPES = frozenset({"web", "android_apk"})
 
 AckListener = Callable[..., Awaitable[None] | None]
+EventListener = Callable[..., Awaitable[None] | None]
 
 
 @dataclass(slots=True)
@@ -40,6 +41,7 @@ class WSHub:
     ) -> None:
         self._clients: dict[Any, WSClient] = {}
         self._ack_listeners: list[AckListener] = []
+        self._event_listeners: list[EventListener] = []
         self._recent_acks: OrderedDict[str, str] = OrderedDict()
         self._send_timeout_s = max(0.5, float(send_timeout_s))
         self._max_ack_history = max(10, int(max_ack_history))
@@ -204,34 +206,73 @@ class WSHub:
             if key not in ("type", "payload", "ts"):
                 frame[key] = value
 
-        allowed_types = set(client_types) if client_types is not None else None
+        allowed_types = frozenset(client_types) if client_types is not None else None
         targets = [
             c
             for c in list(self._clients.values())
             if allowed_types is None or c.client_type in allowed_types
         ]
-        if not targets:
-            return 0
 
-        async def _deliver(client: WSClient) -> bool:
+        delivered_count = 0
+        if targets:
+            async def _deliver(client: WSClient) -> bool:
+                try:
+                    await asyncio.wait_for(
+                        client.websocket.send_json(frame),
+                        timeout=self._send_timeout_s,
+                    )
+                    return True
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "WS broadcast failed; pruning dead client (type=%s event=%s err=%r)",
+                        client.client_type,
+                        event_type,
+                        exc,
+                    )
+                    self.unregister(client)
+                    return False
+
+            results = await asyncio.gather(*(_deliver(c) for c in targets))
+            delivered_count = sum(1 for ok in results if ok)
+
+        if self._event_listeners:
+            await self._notify_event_listeners(event_type, safe_payload, allowed_types)
+
+        return delivered_count
+
+    def add_event_listener(self, listener: EventListener) -> None:
+        """Register an internal broadcast event listener hook (fires even with 0 WS clients)."""
+        if listener not in self._event_listeners:
+            self._event_listeners.append(listener)
+
+    def remove_event_listener(self, listener: EventListener) -> None:
+        """Remove a previously registered internal broadcast event listener hook."""
+        try:
+            self._event_listeners.remove(listener)
+        except ValueError:
+            pass
+
+    async def _notify_event_listeners(
+        self,
+        event_type: str,
+        safe_payload: dict[str, Any],
+        allowed_types: frozenset[str] | None,
+    ) -> None:
+        for listener in list(self._event_listeners):
             try:
-                await asyncio.wait_for(
-                    client.websocket.send_json(frame),
-                    timeout=self._send_timeout_s,
-                )
-                return True
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "WS broadcast failed; pruning dead client (type=%s event=%s err=%r)",
-                    client.client_type,
+                result = _invoke_event_listener(
+                    listener,
                     event_type,
-                    exc,
+                    dict(safe_payload),
+                    allowed_types,
                 )
-                self.unregister(client)
-                return False
-
-        results = await asyncio.gather(*(_deliver(c) for c in targets))
-        return sum(1 for ok in results if ok)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "WS event listener raised an exception for event_type=%r",
+                    event_type,
+                )
 
     def add_ack_listener(self, listener: AckListener) -> None:
         """Register an ACK callback hook (for M4/M5 push delivery confirmation)."""
@@ -303,3 +344,27 @@ def _invoke_ack_listener(
         return listener(msg_id)
     except (TypeError, ValueError):
         return listener(msg_id)
+
+
+def _invoke_event_listener(
+    listener: EventListener,
+    event_type: str,
+    payload: dict[str, Any],
+    client_types: frozenset[str] | None,
+) -> Any:
+    """Support both 2-arg ``(event_type, payload)`` and 3-arg ``(event_type, payload, client_types)`` hooks."""
+    try:
+        sig = inspect.signature(listener)
+        params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+        )
+        if has_varargs or len(params) >= 3:
+            return listener(event_type, payload, client_types)
+        return listener(event_type, payload)
+    except (TypeError, ValueError):
+        return listener(event_type, payload)

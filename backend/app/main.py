@@ -31,6 +31,7 @@ from app.api import memory as memory_api
 from app.api import proactive as proactive_api
 from app.api import prompt as prompt_api
 from app.api import providers as providers_api
+from app.api import qq_bridge as qq_bridge_api
 from app.api import schedule as schedule_api
 from app.api import system as system_api
 from app.api import tts as tts_api
@@ -60,6 +61,7 @@ from app.proactive.dispatcher import PushDispatcher
 from app.proactive.engine import ProactiveEngine
 from app.proactive.persona_judge import PersonaJudge
 from app.prompt.composer import PromptComposer
+from app.qq_bridge.service import QqBridgeService
 from app.realtime.ws_hub import WSHub
 from app.runtime import AppContainer
 from app.tts.cache import TTSCacheService
@@ -939,6 +941,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         directed_scene_service.turn_orchestrator = turn_orchestrator
         tv_service.turn_orchestrator = turn_orchestrator
 
+        qq_bridge_service = QqBridgeService(
+            db=db,
+            settings=cfg,
+            secrets=secrets,
+            turn_orchestrator=turn_orchestrator,
+            tts_service=tts_service,
+            ws_hub=ws_hub,
+        )
+        ws_hub.add_event_listener(qq_bridge_service.on_ws_event)
+        push_dispatcher.qq_bridge_service = qq_bridge_service
+
         encounter_kwargs: dict[str, Any] = {
             "db": db,
             "schedule_service": schedule_service,
@@ -1058,11 +1071,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wardrobe_service=wardrobe_service,
             image_gen_service=image_gen_service,
             tv_service=tv_service,
+            qq_bridge_service=qq_bridge_service,
         )
         setattr(app.state.container, "world_service", world_service)
         setattr(app.state.container, "encounter_service", encounter_service)
         app.state.world_service = world_service
         app.state.tv_service = tv_service
+        app.state.qq_bridge_service = qq_bridge_service
         app.state.encounter_service = encounter_service
         app.state.decision_client = decision_client
         app.state.directed_scene_service = directed_scene_service
@@ -1090,7 +1105,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await directed_scene_service.recover(disable_scheduler=disable_scheduler)
 
         logger.info(
-            "潮汐小镇 · Tide Town backend started (version=%s, data_dir=%s, backstage=%s, tts=%s, proactive=%s, wardrobe=%s, image_gen=%s, tv=%s)",
+            "潮汐小镇 · Tide Town backend started (version=%s, data_dir=%s, backstage=%s, tts=%s, proactive=%s, wardrobe=%s, image_gen=%s, tv=%s, qq_bridge=%s)",
             APP_VERSION,
             cfg.data_dir,
             backstage_service is not None,
@@ -1099,10 +1114,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wardrobe_service is not None,
             image_gen_service is not None,
             tv_service is not None,
+            qq_bridge_service is not None,
         )
         try:
             yield
         finally:
+            ws_hub.remove_event_listener(qq_bridge_service.on_ws_event)
+            await qq_bridge_service.aclose()
             await directed_scene_service.shutdown()
             await ops_maintenance.stop()
             await background_life.stop()
@@ -1219,6 +1237,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(image_gen_api.router)
     app.include_router(app_release_api.router)
     app.include_router(tv_router)
+    app.include_router(qq_bridge_api.router)
 
     # SPA static assets + History API fallback
     dist_dir = cfg.frontend_dist_dir.resolve()

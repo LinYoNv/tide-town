@@ -1,0 +1,115 @@
+# =============================================================================
+# Tide Town (潮汐小镇) — NapCatQQ (OneBot v11) Docker Compose Template
+# =============================================================================
+# Quick start (copy to a working directory outside Git, e.g. ~/napcat/):
+#   mkdir -p ~/napcat && cd ~/napcat
+#   cp /path/to/tide-town/deploy/napcat/docker-compose.example.yml ./docker-compose.yml
+#   NAPCAT_UID=$(id -u) NAPCAT_GID=$(id -g) docker compose up -d
+#   docker logs -f napcat-main
+#
+# Architectural & security guarantees:
+#   1. NEVER expose NapCat WebUI (6099) to 0.0.0.0 / public internet!
+#      This template binds WebUI strictly to 127.0.0.1:6099. On a remote Ubuntu
+#      server, open it safely via SSH local port forwarding:
+#        ssh -N -L 6099:127.0.0.1:6099 <user>@<server-ip>
+#      then open http://127.0.0.1:6099/webui in your local browser.
+#   2. Tide Town uses OneBot v11 Reverse WebSocket (NapCat connects outbound to
+#      Tide Town), so NO inbound OneBot HTTP/WS ports (3000/3001) are opened.
+#   3. Persistent mounts (./napcat-data/config & ./napcat-data/qq) preserve
+#      NapCat config and NTQQ login sessions across container restarts/upgrades.
+#   4. NEVER commit your live docker-compose.yml, napcat-data/, or real tokens
+#      to any Git repository.
+#
+# Reverse WebSocket URL to enter in NapCat WebUI ("网络配置 -> 新建 -> Websocket 客户端"):
+#   - Windows / macOS Docker Desktop (same machine as Tide Town :8410):
+#       ws://host.docker.internal:8410/api/qq-bridge/onebot/ws
+#   - Linux same machine with default bridge mode (via local Caddy :8411):
+#       ws://host.docker.internal:8411/api/qq-bridge/onebot/ws
+#   - Linux same machine with `network_mode: host` (direct to loopback :8410):
+#       ws://127.0.0.1:8410/api/qq-bridge/onebot/ws
+#   - Cross-machine (NapCat on home PC/NAS -> remote Tide Town behind Caddy TLS):
+#       wss://your-town.example.com/api/qq-bridge/onebot/ws
+#   - Access Token:
+#       <你的随机AccessToken>   (generated in Tide Town: 模型与设置 -> QQ 手机桥接)
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # Primary bot container (recommended: single-bot mode for 1 or all characters)
+  # ---------------------------------------------------------------------------
+  napcat-main:
+    image: mlikiowa/napcat-docker:latest
+    container_name: napcat-main
+    restart: unless-stopped
+
+    # Loopback-only WebUI binding for QR login & OneBot config.
+    # WARNING: Do NOT remove the "127.0.0.1:" prefix on public servers!
+    ports:
+      - "127.0.0.1:6099:6099"
+
+    # Allows container to reach host services (Docker Desktop :8410 / Linux Caddy :8411)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    # Optional Linux-only direct-loopback alternative (no Caddy needed):
+    # If you want to connect directly to ws://127.0.0.1:8410/api/qq-bridge/onebot/ws
+    # on a Linux host without Caddy, comment out `ports:` and `extra_hosts:` above
+    # and uncomment `network_mode: host` below.
+    # SECURITY WARNING: In host network mode, `ports:` is ignored — you MUST set
+    # `"host": "127.0.0.1"` in ./napcat-data/config/webui.json and block port 6099
+    # in your host firewall so WebUI is never reachable from the internet.
+    # network_mode: host
+
+    environment:
+      - TZ=Asia/Shanghai
+      # Match host user UID/GID so mounted ./napcat-data files are not owned by root
+      - NAPCAT_UID=${NAPCAT_UID:-1000}
+      - NAPCAT_GID=${NAPCAT_GID:-1000}
+      # Optional: pre-fill your dedicated bot QQ number (leave commented to scan QR)
+      # - ACCOUNT=<你的主小号QQ>
+      # Optional: custom WebUI password (leave commented to auto-generate in logs)
+      # - WEBUI_TOKEN=<你的WebUI登录密码>
+
+    volumes:
+      # NapCat configuration (OneBot reverse WS rules, webui.json, etc.)
+      - ./napcat-data/config:/app/napcat/config
+      # NTQQ account cache & login session (prevents re-scanning QR after restart)
+      - ./napcat-data/qq:/app/.config/QQ
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------------
+  # Optional second bot container (multi-bot mode: one dedicated QQ per character)
+  # Uncomment the entire block below if you run multiple bot accounts.
+  # Each extra bot MUST use:
+  #   1. A unique container_name (e.g. napcat-char2, napcat-char3)
+  #   2. A unique loopback WebUI port (e.g. 127.0.0.1:6100:6099, 6101:6099)
+  #   3. Isolated data directories (./napcat-data-char2/* — NEVER share with napcat-main)
+  # All bots connect to the SAME Tide Town reverse WS URL and <你的随机AccessToken>.
+  # ---------------------------------------------------------------------------
+  # napcat-char2:
+  #   image: mlikiowa/napcat-docker:latest
+  #   container_name: napcat-char2
+  #   restart: unless-stopped
+  #   ports:
+  #     - "127.0.0.1:6100:6099"
+  #   extra_hosts:
+  #     - "host.docker.internal:host-gateway"
+  #   environment:
+  #     - TZ=Asia/Shanghai
+  #     - NAPCAT_UID=${NAPCAT_UID:-1000}
+  #     - NAPCAT_GID=${NAPCAT_GID:-1000}
+  #     # - ACCOUNT=<角色2专用小号QQ>
+  #     # - WEBUI_TOKEN=<角色2的WebUI登录密码>
+  #   volumes:
+  #     - ./napcat-data-char2/config:/app/napcat/config
+  #     - ./napcat-data-char2/qq:/app/.config/QQ
+  #   logging:
+  #     driver: json-file
+  #     options:
+  #       max-size: "10m"
+  #       max-file: "3"
