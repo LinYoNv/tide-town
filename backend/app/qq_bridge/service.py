@@ -207,6 +207,7 @@ class QqBridgeService:
         self._inflight_audio_keys: set[tuple[int, str]] = set()
         self._pending_voice_only: dict[int, _PendingVoiceOnly] = {}
         self._voice_fallback_sent: OrderedDict[int, float] = OrderedDict()
+        self._voice_fallback_inflight: dict[int, asyncio.Future[bool]] = {}
 
         self._stats: dict[str, Any] = {
             "inbound_messages": 0,
@@ -1362,66 +1363,81 @@ class QqBridgeService:
         *,
         reason: str,
     ) -> bool:
-        if self._closed:
-            return False
-        if pending.message_id in self._voice_fallback_sent:
-            return False
-
-        cfg = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=False)
-        if not cfg.get("enabled"):
-            return False
-
-        target = resolve_outbound_target(
-            cfg,
-            room_key=pending.room_key,
-            character_id=pending.character_id,
-            online_bot_qqs=self.hub.online_bot_qqs,
-            primary_owner_qq=self._preferred_owner_qq(cfg),
-        )
-        if target is None:
-            logger.debug(
-                "QQ voice_only fallback skipped (no online bot target): msg_id=%d reason=%s",
-                pending.message_id,
-                reason,
-            )
+        mid = int(pending.message_id)
+        if (
+            self._closed
+            or mid in self._voice_fallback_sent
+            or mid in self._voice_fallback_inflight
+        ):
             return False
 
-        formatted = format_character_text(
-            pending.voice_text,
-            character_name=pending.character_name,
-            add_prefix=target.add_name_prefix,
-        )
-        if not formatted:
-            return False
-
+        # Claim inflight atomically with a Future BEFORE the first await so a racing audio_ready
+        # can await the outcome: skip on True (no double-send), or take over on False (no loss).
+        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._voice_fallback_inflight[mid] = fut
+        delivered = False
         try:
-            qq_msg_id = await self.hub.send_message(
-                target.bot_qq,
-                target.target_type,
-                target.target_id,
-                build_text_segments(formatted),
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "QQ voice_only text fallback failed (msg_id=%d reason=%s): %s",
-                pending.message_id,
-                reason,
-                exc,
-            )
-            self._record_error(f"voice_fallback: {exc}")
-            return False
+            cfg = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=False)
+            if not cfg.get("enabled"):
+                return False
 
-        self._mark_voice_fallback_sent(pending.message_id)
-        if qq_msg_id:
-            self.id_bridge.bind(target.bot_qq, qq_msg_id, pending.message_id)
-        self._stats["outbound_messages"] += 1
-        logger.info(
-            "QQ voice_only message fell back to text (msg_id=%d char=%s reason=%s)",
-            pending.message_id,
-            pending.character_id,
-            reason,
-        )
-        return True
+            target = resolve_outbound_target(
+                cfg,
+                room_key=pending.room_key,
+                character_id=pending.character_id,
+                online_bot_qqs=self.hub.online_bot_qqs,
+                primary_owner_qq=self._preferred_owner_qq(cfg),
+            )
+            if target is None:
+                logger.debug(
+                    "QQ voice_only fallback skipped (no online bot target): msg_id=%d reason=%s",
+                    mid,
+                    reason,
+                )
+                return False
+
+            formatted = format_character_text(
+                pending.voice_text,
+                character_name=pending.character_name,
+                add_prefix=target.add_name_prefix,
+            )
+            if not formatted:
+                return False
+
+            try:
+                qq_msg_id = await self.hub.send_message(
+                    target.bot_qq,
+                    target.target_type,
+                    target.target_id,
+                    build_text_segments(formatted),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "QQ voice_only text fallback failed (msg_id=%d reason=%s): %s",
+                    mid,
+                    reason,
+                    exc,
+                )
+                self._record_error(f"voice_fallback: {exc}")
+                return False
+
+            self._mark_voice_fallback_sent(mid)
+            delivered = True
+            if qq_msg_id:
+                self.id_bridge.bind(target.bot_qq, qq_msg_id, mid)
+            self._stats["outbound_messages"] += 1
+            logger.info(
+                "QQ voice_only message fell back to text (msg_id=%d char=%s reason=%s)",
+                mid,
+                pending.character_id,
+                reason,
+            )
+            return True
+        finally:
+            if self._voice_fallback_inflight.get(mid) is fut:
+                self._voice_fallback_inflight.pop(mid, None)
+            if not fut.done():
+                fut.set_result(delivered)
 
     def _register_pending_voice_only(
         self,
@@ -1930,14 +1946,38 @@ class QqBridgeService:
                 await self._send_voice_only_fallback_text(pending, reason="empty_audio_asset_id")
             return
 
-        # Prevent double-send if a voice_only message already timed out and delivered fallback text
-        if message_id in self._voice_fallback_sent:
+        # Coordinate with any in-flight voice_only text fallback:
+        # - _send_voice_only_fallback_text has bounded I/O timeouts and always resolves its Future in `finally`
+        #   (including on failure, cancellation, or aclose()), so awaiting it cannot deadlock.
+        # - If fallback delivers (True), skip audio to avoid double-send.
+        # - If fallback fails (False), even after a slow attempt, this same audio_ready takes over (zero loss).
+        while True:
+            if message_id in self._voice_fallback_sent:
+                logger.info(
+                    "QQ outbound audio_ready skipped: voice_only already fell back to text "
+                    "(msg_id=%d audio_asset_id=%s)",
+                    message_id,
+                    audio_asset_id,
+                )
+                return
+            inflight_fb = self._voice_fallback_inflight.get(message_id)
+            if inflight_fb is None:
+                break
+            fallback_delivered = bool(await asyncio.shield(inflight_fb))
+            if fallback_delivered or message_id in self._voice_fallback_sent:
+                logger.info(
+                    "QQ outbound audio_ready skipped: in-flight voice_only fallback delivered "
+                    "(msg_id=%d audio_asset_id=%s)",
+                    message_id,
+                    audio_asset_id,
+                )
+                return
             logger.info(
-                "QQ outbound audio_ready skipped: voice_only already fell back to text (msg_id=%d audio_asset_id=%s)",
+                "QQ outbound audio_ready taking over after failed voice_only text fallback "
+                "(msg_id=%d audio_asset_id=%s)",
                 message_id,
                 audio_asset_id,
             )
-            return
 
         dedupe_key = (message_id, audio_asset_id)
         if dedupe_key in self._sent_audio_keys or dedupe_key in self._inflight_audio_keys:

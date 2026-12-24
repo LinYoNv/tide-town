@@ -2098,6 +2098,137 @@ def test_nonblocking_ws_broadcast_and_cancelled_error_resilience(
             _run_on_app_loop(client, _test_voice_only_audio_cancellation())
             sent_fallback = bot.wait_for_sent_count(2, timeout=3.0)
             assert _extract_first_text(sent_fallback[1]) == "音频任务被取消也不丢文字"
+
+            # D. Codex P2 race:
+            #    D1: fallback text in-flight -> racing audio_ready awaits it, sees True, skips (no double-send).
+            #    D2: fallback text in-flight -> racing audio_ready arrives DURING fallback, fallback then FAILS,
+            #        and that SAME audio_ready seamlessly takes over and delivers voice (zero message loss!).
+            async def _test_voice_fallback_inflight_race() -> None:
+                svc._voice_only_fallback_timeout_s = 0.05
+                fallback_entered = asyncio.Event()
+                release_fallback = asyncio.Event()
+                orig_send = svc.hub.send_message
+
+                async def _gate_fallback_text(
+                    bot_qq: str,
+                    target_type: Any,
+                    target_id: str,
+                    message: Any,
+                    **kwargs: Any,
+                ) -> str | None:
+                    is_text = isinstance(message, list) and any(
+                        isinstance(s, dict)
+                        and s.get("type") == "text"
+                        and "竞态测试文本" in str((s.get("data") or {}).get("text") or "")
+                        for s in message
+                    )
+                    if is_text:
+                        fallback_entered.set()
+                        await asyncio.wait_for(release_fallback.wait(), timeout=3.0)
+                    return await orig_send(bot_qq, target_type, target_id, message, **kwargs)
+
+                svc.hub.send_message = _gate_fallback_text  # type: ignore[method-assign]
+                try:
+                    svc._register_pending_voice_only(
+                        message_id=8204,
+                        room_key="phone:dm:char_a",
+                        character_id="char_a",
+                        character_name="测试甲",
+                        voice_text="竞态测试文本",
+                    )
+                    await asyncio.wait_for(fallback_entered.wait(), timeout=2.0)
+                    assert 8204 in svc._voice_fallback_inflight
+
+                    # Inject racing audio_ready while fallback text is still in flight
+                    audio_task = asyncio.create_task(
+                        svc._handle_ws_audio_ready(
+                            {
+                                "room_key": "phone:dm:char_a",
+                                "message_id": 8204,
+                                "character_id": "char_a",
+                                "audio_asset_id": "aud_cancel_1",
+                            }
+                        )
+                    )
+                    await asyncio.sleep(0.03)
+                    assert not audio_task.done()
+
+                    release_fallback.set()
+                    await asyncio.wait_for(audio_task, timeout=2.0)
+                finally:
+                    svc.hub.send_message = orig_send  # type: ignore[method-assign]
+
+            _run_on_app_loop(client, _test_voice_fallback_inflight_race())
+            sent_d1 = bot.wait_for_sent_count(3, timeout=3.0)
+            time.sleep(0.1)
+            assert len(bot.sent_messages) == 3
+            assert _extract_first_text(sent_d1[2]) == "竞态测试文本"
+            assert 8204 not in svc._voice_fallback_inflight
+            assert 8204 in svc._voice_fallback_sent
+
+            async def _test_voice_fallback_failure_handoff_to_same_audio_ready() -> None:
+                # D2: audio_ready arrives WHILE fallback text is in flight and waits beyond _inflight_wait_timeout_s;
+                #     fallback then fails -> that SAME audio_ready MUST NOT drop the message and MUST take over & send voice.
+                orig_wait_timeout = svc._inflight_wait_timeout_s
+                svc._inflight_wait_timeout_s = 0.05
+                fallback_entered = asyncio.Event()
+                release_fail = asyncio.Event()
+                orig_send = svc.hub.send_message
+
+                async def _gated_fail_text_only(
+                    bot_qq: str,
+                    target_type: Any,
+                    target_id: str,
+                    message: Any,
+                    **kwargs: Any,
+                ) -> str | None:
+                    is_text = isinstance(message, list) and any(
+                        isinstance(s, dict) and s.get("type") == "text" for s in message
+                    )
+                    if is_text:
+                        fallback_entered.set()
+                        await asyncio.wait_for(release_fail.wait(), timeout=3.0)
+                        raise RuntimeError("transient text send error")
+                    return await orig_send(bot_qq, target_type, target_id, message, **kwargs)
+
+                svc.hub.send_message = _gated_fail_text_only  # type: ignore[method-assign]
+                try:
+                    svc._register_pending_voice_only(
+                        message_id=8205,
+                        room_key="phone:dm:char_a",
+                        character_id="char_a",
+                        character_name="测试甲",
+                        voice_text="降级发送失败交棒给同条音频",
+                    )
+                    await asyncio.wait_for(fallback_entered.wait(), timeout=2.0)
+                    assert 8205 in svc._voice_fallback_inflight
+
+                    # Single audio_ready arrives mid-flight while fallback is blocked longer than _inflight_wait_timeout_s
+                    same_audio_task = asyncio.create_task(
+                        svc._handle_ws_audio_ready(
+                            {
+                                "room_key": "phone:dm:char_a",
+                                "message_id": 8205,
+                                "character_id": "char_a",
+                                "audio_asset_id": "aud_cancel_1",
+                            }
+                        )
+                    )
+                    await asyncio.sleep(0.12)
+                    assert not same_audio_task.done()
+
+                    # Now fail the slow in-flight fallback text -> same_audio_task MUST take over & send voice!
+                    release_fail.set()
+                    await asyncio.wait_for(same_audio_task, timeout=2.0)
+                    assert 8205 not in svc._voice_fallback_inflight
+                    assert 8205 not in svc._voice_fallback_sent
+                finally:
+                    svc.hub.send_message = orig_send  # type: ignore[method-assign]
+                    svc._inflight_wait_timeout_s = orig_wait_timeout
+
+            _run_on_app_loop(client, _test_voice_fallback_failure_handoff_to_same_audio_ready())
+            sent_d2 = bot.wait_for_sent_count(4, timeout=3.0)
+            assert sent_d2[3]["params"]["message"][0]["type"] == "record"
             bot.stop()
     finally:
         client.__exit__(None, None, None)
