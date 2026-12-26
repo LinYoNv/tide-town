@@ -203,7 +203,8 @@ async def test_push_paths_omit_missing_avatar_and_ntfy_icon_header(tmp_path: Pat
         await save_proactive_config(
             db, secrets,
             {"public_base_url": "https://town.example.test", "native_apk_push_enabled": False, "ntfy_enabled": True,
-             "ntfy_url": "https://ntfy.example.test", "ntfy_topic": "fixture"},
+             "ntfy_url": "https://ntfy.example.test", "ntfy_topic": "fixture",
+             "quiet_start": "00:00", "quiet_end": "00:00"},
         )
         ntfy = _CaptureNtfy()
         hub = WSHub()
@@ -252,7 +253,8 @@ async def test_push_paths_use_real_avatar_urls(tmp_path: Path, avatar_url: str, 
         await save_proactive_config(
             db, secrets,
             {"public_base_url": "https://town.example.test", "native_apk_push_enabled": False, "ntfy_enabled": True,
-             "ntfy_url": "https://ntfy.example.test", "ntfy_topic": "fixture"},
+             "ntfy_url": "https://ntfy.example.test", "ntfy_topic": "fixture",
+             "quiet_start": "00:00", "quiet_end": "00:00"},
         )
         ntfy = _CaptureNtfy()
         dispatcher = PushDispatcher(db, settings, secrets, ws_hub=WSHub(), ntfy_channel=ntfy)

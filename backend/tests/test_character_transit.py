@@ -478,7 +478,15 @@ async def test_t1_hops_and_corridor_stairs_town_waypoints(tmp_path: Path) -> Non
         assert (wp_1f[2]["from_x"], wp_1f[2]["from_y"], wp_1f[2]["to_x"], wp_1f[2]["to_y"]) == (50.0, 30.0, 73.0, 30.0)
         await transit.cancel_walk("char_a")
 
+        async def _place_char_a(rid: str) -> None:
+            async with db.write_transaction() as conn:
+                await conn.execute(
+                    "UPDATE character_states SET room_id = ? WHERE character_id = 'char_a'",
+                    (rid,),
+                )
+
         # 3. 1 hop: home 2f (home_my_bedroom 34,28 -> home_char_b_bedroom 74,70), 5s, routes via corridor y=55
+        await _place_char_a("home_my_bedroom")
         w_2f = await transit.start_walk("char_a", "home_my_bedroom", "home_char_b_bedroom", source="schedule")
         assert w_2f is not None
         assert w_2f["hops"] == 1
@@ -493,6 +501,7 @@ async def test_t1_hops_and_corridor_stairs_town_waypoints(tmp_path: Path) -> Non
         await transit.cancel_walk("char_a")
 
         # 4. 2 hops: home 1f <-> 2f via stairs (10s)
+        await _place_char_a("home_living")
         w_up = await transit.start_walk("char_a", "home_living", "home_char_a_bedroom")
         assert w_up is not None
         assert w_up["hops"] == 2
@@ -507,6 +516,7 @@ async def test_t1_hops_and_corridor_stairs_town_waypoints(tmp_path: Path) -> Non
         assert (segs_2f[-1]["to_x"], segs_2f[-1]["to_y"]) == (73.0, 28.0)
         await transit.cancel_walk("char_a")
 
+        await _place_char_a("home_char_a_bedroom")
         w_down = await transit.start_walk("char_a", "home_char_a_bedroom", "home_kitchen")
         assert w_down is not None
         assert w_down["hops"] == 2
@@ -522,6 +532,7 @@ async def test_t1_hops_and_corridor_stairs_town_waypoints(tmp_path: Path) -> Non
         await transit.cancel_walk("char_a")
 
         # 5. 3 hops: home 1f -> cafe 1f via town road (15s)
+        await _place_char_a("home_living")
         w_3 = await transit.start_walk("char_a", "home_living", "cafe_bar")
         assert w_3 is not None
         assert w_3["hops"] == 3
@@ -540,6 +551,7 @@ async def test_t1_hops_and_corridor_stairs_town_waypoints(tmp_path: Path) -> Non
         await transit.cancel_walk("char_a")
 
         # 6. 4 hops: home 2f -> cafe 1f (20s)
+        await _place_char_a("home_char_a_bedroom")
         w_4 = await transit.start_walk("char_a", "home_char_a_bedroom", "cafe_window")
         assert w_4 is not None
         assert w_4["hops"] == 4
@@ -599,6 +611,7 @@ async def test_t1_hops_and_corridor_stairs_town_waypoints(tmp_path: Path) -> Non
                 (now_iso, now_iso, now_iso),
             )
 
+        await _place_char_a("home_char_a_bedroom")
         w_5 = await transit.start_walk("char_a", "home_char_a_bedroom", "cafe_2f_lounge")
         assert w_5 is not None
         assert w_5["hops"] == 5
@@ -607,6 +620,7 @@ async def test_t1_hops_and_corridor_stairs_town_waypoints(tmp_path: Path) -> Non
         await transit.cancel_walk("char_a")
 
         # 3F -> 3F cross-building stays clamped at 5 hops (25s)
+        await _place_char_a("home_3f_attic")
         w_3f_clamped = await transit.start_walk("char_a", "home_3f_attic", "cafe_3f_deck")
         assert w_3f_clamped is not None
         assert w_3f_clamped["hops"] == 5
@@ -615,6 +629,7 @@ async def test_t1_hops_and_corridor_stairs_town_waypoints(tmp_path: Path) -> Non
         await transit.cancel_walk("char_a")
 
         # Explicit max_hops=3 clamps a 5-hop cross-building route to 3 hops (15s)
+        await _place_char_a("home_char_a_bedroom")
         w_custom_cap = await clamped_transit.start_walk("char_a", "home_char_a_bedroom", "cafe_2f_lounge")
         assert w_custom_cap is not None
         assert w_custom_cap["hops"] == 3

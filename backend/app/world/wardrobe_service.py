@@ -21,12 +21,10 @@ from app.image_gen.types import (
     normalize_prompt,
 )
 from app.world.character_assets import resolve_character_asset
+from app.world import wardrobe_ai as _wardrobe_ai_mod
 from app.world.wardrobe_ai import (
     _broadcast_ws,
     _unpack_wear_result,
-    generate_starter_wardrobe,
-    process_chat_outfit_turn,
-    recognize_outfit_from_image,
 )
 from app.world.wardrobe_store import (
     WARDROBE_ASSET_MAX_BYTES,
@@ -986,7 +984,7 @@ class WardrobeService:
             if row is not None and row["name"]:
                 resolved_char_name = str(row["name"])
 
-        return await recognize_outfit_from_image(
+        return await _wardrobe_ai_mod.recognize_outfit_from_image(
             self.db,
             self.llm_client,
             self.settings,
@@ -998,7 +996,7 @@ class WardrobeService:
         )
 
     async def generate_starter(self, character_id: str) -> list[dict[str, Any]]:
-        return await generate_starter_wardrobe(self.db, self.llm_client, character_id)
+        return await _wardrobe_ai_mod.generate_starter_wardrobe(self.db, self.llm_client, character_id)
 
     async def _resolve_clothing_english_tags(
         self,
@@ -1716,8 +1714,12 @@ class WardrobeService:
         user_text: str,
         user_attachments: list[Any] | None = None,
         reply_items: list[dict[str, Any]] | None = None,
+        pre_decision: Any = None,
+        decision_client: Any = None,
+        allow_standalone_decision: bool = True,
+        pre_turn_outfit_snapshots: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return await process_chat_outfit_turn(
+        return await _wardrobe_ai_mod.process_chat_outfit_turn(
             self.db,
             self.llm_client,
             self.settings,
@@ -1728,6 +1730,10 @@ class WardrobeService:
             user_text=user_text,
             user_attachments=user_attachments,
             reply_items=reply_items,
+            pre_decision=pre_decision,
+            decision_client=decision_client,
+            allow_standalone_decision=allow_standalone_decision,
+            pre_turn_outfit_snapshots=pre_turn_outfit_snapshots,
         )
 
     # ------------------------------------------------------------------

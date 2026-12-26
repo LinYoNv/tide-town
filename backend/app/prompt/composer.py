@@ -511,6 +511,24 @@ def _format_transit_place(
     return r or p or "房间"
 
 
+def _is_transit_dressing(transit: dict[str, Any] | None) -> bool:
+    if not isinstance(transit, dict):
+        return False
+    return str(transit.get("phase") or "").strip().lower() == "dressing"
+
+
+def _format_dressing_action(raw_label: Any, *, include_ongoing: bool) -> str:
+    """Format transit dress_label cleanly without duplicating '正在'."""
+    label = str(raw_label or "").strip()
+    if include_ongoing:
+        if not label:
+            return "正在整理衣衫"
+        return label if label.startswith("正在") else f"正在{label}"
+    if not label:
+        return "整理衣衫"
+    return label[2:].strip() if label.startswith("正在") and len(label) > 2 else label
+
+
 def _format_today_important_events(
     cal_ctx: dict[str, Any],
     configured_dates: list[Any] | None = None,
@@ -2049,6 +2067,7 @@ class PromptComposer:
 
             if target_room_id and self.transit_service is not None:
                 heading_fn = getattr(self.transit_service, "get_characters_heading_to", None)
+                get_transit_fn = getattr(self.transit_service, "get_transit", None)
                 if callable(heading_fn):
                     try:
                         raw_heading = heading_fn(target_room_id) or []
@@ -2057,15 +2076,62 @@ class PromptComposer:
                             for cid in raw_heading
                             if str(cid or "").strip() and str(cid).strip() != character_id
                         ]
-                        heading_names = await self._resolve_heading_peer_names(other_heading_ids)
-                        if heading_names:
-                            lines.append(f"{'、'.join(heading_names)}正朝这边走来，很快进门。")
+                        dressing_heading_ids: list[str] = []
+                        walking_heading_ids: list[str] = []
+                        for cid in other_heading_ids:
+                            tr_item: Any = None
+                            if callable(get_transit_fn):
+                                try:
+                                    tr_item = get_transit_fn(cid)
+                                except Exception:  # noqa: BLE001
+                                    tr_item = None
+                            if _is_transit_dressing(tr_item):
+                                dressing_heading_ids.append(cid)
+                            else:
+                                walking_heading_ids.append(cid)
+                        dressing_names = await self._resolve_heading_peer_names(dressing_heading_ids)
+                        walking_names = await self._resolve_heading_peer_names(walking_heading_ids)
+                        if dressing_names:
+                            lines.append(f"{'、'.join(dressing_names)}正在整理穿衣，马上朝这边走来。")
+                        if walking_names:
+                            lines.append(f"{'、'.join(walking_names)}正朝这边走来，很快进门。")
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(
                             "Transit heading lookup failed for room=%s: %s",
                             target_room_id,
                             exc,
                         )
+                if callable(get_transit_fn):
+                    try:
+                        self_transit = get_transit_fn(character_id)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Self transit lookup failed for char=%s: %s",
+                            character_id,
+                            exc,
+                        )
+                        self_transit = None
+                    if (
+                        isinstance(self_transit, dict)
+                        and _is_transit_dressing(self_transit)
+                        and (self_transit.get("to_room_name") or self_transit.get("to_place_name"))
+                    ):
+                        from_rid = str(self_transit.get("from_room_id") or "").strip()
+                        if not from_rid or not target_room_id or from_rid == target_room_id:
+                            same_place = bool(
+                                self_transit.get("from_place_id")
+                                and self_transit.get("from_place_id") == self_transit.get("to_place_id")
+                            )
+                            to_label = _format_transit_place(
+                                self_transit.get("to_place_name"),
+                                self_transit.get("to_room_name"),
+                                omit_place=same_place,
+                            )
+                            dress_action = _format_dressing_action(
+                                self_transit.get("dress_label"),
+                                include_ongoing=False,
+                            )
+                            lines.append(f"你此刻正在{dress_action}，准备前往{to_label}。")
         else:
             u_place = user_loc["place_name"] if user_loc else world_name
             u_room = user_loc["room_name"] if user_loc else "另一处房间"
@@ -2084,7 +2150,6 @@ class PromptComposer:
                         logger.warning("Transit lookup failed for char=%s: %s", character_id, exc)
 
             if active_transit is not None:
-                is_phone_in_transit = True
                 same_place = bool(
                     active_transit.get("from_place_id")
                     and active_transit.get("from_place_id") == active_transit.get("to_place_id")
@@ -2099,12 +2164,41 @@ class PromptComposer:
                     active_transit.get("to_room_name"),
                     omit_place=same_place,
                 )
-                lines.append(
-                    f"你正从{from_label}步行前往{to_label}途中（马上就到），"
-                    f"{user_name}位于「{u_place} · {u_room}」，"
-                    "你们不在同一个房间，正在通过手机发消息联系"
-                    "（请保持自然的文字回复与步行途中的状态，勿描写跨房间直接肢体接触）。"
-                )
+                if _is_transit_dressing(active_transit):
+                    dress_action = _format_dressing_action(
+                        active_transit.get("dress_label"),
+                        include_ongoing=True,
+                    )
+                    from_room_id = str(
+                        active_transit.get("from_room_id")
+                        or (char_loc["room_id"] if char_loc else "")
+                        or ""
+                    ).strip()
+                    user_room_id_val = str(user_loc["room_id"] if user_loc else "").strip()
+                    same_room_as_user = bool(
+                        from_room_id and user_room_id_val and from_room_id == user_room_id_val
+                    )
+                    if same_room_as_user:
+                        lines.append(
+                            f"你此刻仍在{from_label}，{dress_action}，收拾好后就会前往{to_label}。"
+                            f"{user_name}此刻也正在同一房间，你们通过手机发消息联系"
+                            "（请保持自然的文字回复与你这头环境的描写）。"
+                        )
+                    else:
+                        lines.append(
+                            f"你此刻仍在{from_label}，{dress_action}，收拾好后就会前往{to_label}。"
+                            f"{user_name}位于「{u_place} · {u_room}」，"
+                            "你们不在同一个房间，正在通过手机发消息联系"
+                            "（请保持自然的文字回复与你这头环境的描写，勿描写跨房间直接肢体接触）。"
+                        )
+                else:
+                    is_phone_in_transit = True
+                    lines.append(
+                        f"你正从{from_label}步行前往{to_label}途中（马上就到），"
+                        f"{user_name}位于「{u_place} · {u_room}」，"
+                        "你们不在同一个房间，正在通过手机发消息联系"
+                        "（请保持自然的文字回复与步行途中的状态，勿描写跨房间直接肢体接触）。"
+                    )
             else:
                 c_place = char_loc["place_name"] if char_loc else world_name
                 c_room = char_loc["room_name"] if char_loc else "自己的位置"
@@ -2113,6 +2207,8 @@ class PromptComposer:
                     "你们不在同一个房间，正在通过手机发消息联系"
                     "（请保持自然的文字回复与你这头环境的描写，勿描写跨房间直接肢体接触）。"
                 )
+
+            if not is_phone_in_transit:
                 if char_loc and char_loc["place_description"]:
                     lines.append(f"你所在地点环境：{char_loc['place_description']}")
                 if char_loc and char_loc["room_description"]:

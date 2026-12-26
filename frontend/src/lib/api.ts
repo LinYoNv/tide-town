@@ -1,6 +1,7 @@
 import { normalizeAirRelayConfig } from './chatStreamMerge';
 import { DEFAULT_NATIVE_API_BASE } from './serverPresets';
 import { isProviderProtocol } from './providerProtocolHelpers';
+import { parseTransitPhaseFields } from './transitPhase';
 import type {
   ActiveChatDraft,
   ActiveChatGenerationsResponse,
@@ -1368,6 +1369,13 @@ export function normalizeCharacterTransit(
   const rawHops = asOptionalNumber(obj.hops);
   const hops =
     rawHops !== undefined && rawHops >= 0 ? Math.round(rawHops) : Math.max(1, waypoints.length);
+  const phaseFields = parseTransitPhaseFields(obj, {
+    effectiveNowMs,
+    localStartMs,
+    rawStartMs,
+    serverNowMs,
+    anchorMode,
+  });
 
   return {
     walk_id: walkId,
@@ -1395,6 +1403,7 @@ export function normalizeCharacterTransit(
     ...(normalizedServerNow !== undefined ? { server_now: normalizedServerNow } : {}),
     ...(elapsedMs !== undefined ? { elapsed_ms: Math.max(0, Math.round(elapsedMs)) } : {}),
     ...(remainingMs !== undefined ? { remaining_ms: Math.max(0, Math.round(remainingMs)) } : {}),
+    ...phaseFields,
     hops,
     source: typeof obj.source === 'string' && obj.source.trim() ? obj.source.trim() : undefined,
     waypoints,
@@ -4354,10 +4363,23 @@ export const api = {
       })
       .filter((d) => d.character_id !== '');
     const active = obj.active === undefined ? drafts.length > 0 : Boolean(obj.active);
+    const stage =
+      typeof obj.stage === 'string' && obj.stage.trim() ? obj.stage.trim() : undefined;
+    const pendingTargetIds = Array.isArray(obj.pending_target_ids)
+      ? Array.from(
+          new Set(
+            obj.pending_target_ids
+              .map((id) => (typeof id === 'string' ? id.trim() : ''))
+              .filter(Boolean),
+          ),
+        )
+      : undefined;
     return {
       active,
       room_key: typeof obj.room_key === 'string' ? obj.room_key : roomKey,
       run_id: typeof obj.run_id === 'string' ? obj.run_id : null,
+      ...(stage !== undefined ? { stage } : {}),
+      ...(pendingTargetIds !== undefined ? { pending_target_ids: pendingTargetIds } : {}),
       drafts,
     };
   },

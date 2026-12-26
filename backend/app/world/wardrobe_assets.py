@@ -69,11 +69,64 @@ _WARDROBE_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 0ms keyword regex: broad coverage for post-turn outfit change / gifting detection
+# Shared clothing neatness/state vocabulary fragments used by BOTH 0ms chat gating
+# (wardrobe_assets / wardrobe_ai) and pre-departure neatness rules (wardrobe_neatness)
+# so chat extraction and departure evaluation stay 100% aligned.
+SHARED_UNDRESSED_CUE_PATTERN: str = (
+    r"没穿衣服|未穿衣服|没有穿衣服|没穿衣|未穿衣|没着衣物|未着衣物|未着寸缕|不着寸缕|寸缕未着|一丝不挂"
+    r"|赤身裸体|赤身|光着身子|光着身体|光身子|全裸|半裸|赤裸|裸体|裸身|裸着(?:上身|下身|身子|身体)?|上身赤裸|下身赤裸|光着上身"
+    r"|脱光|脱得精光|衣服(?:已|全|都|被)?脱(?:掉|下|去|光|了)|衣物(?:已|全|都|被)?褪(?:尽|去|光|下)"
+    r"|(?:脱掉|脱下|脱去|脱了)(?:全身|全部)?(?:衣服|衣物|衣衫)|衣不蔽体"
+    r"|只盖着?被子|仅盖着?被子"
+    r"|(?:只|仅|单|光)(?:穿|着|剩|留)着?(?:贴身)?(?:内衣裤?|内裤|文胸|胸罩|蕾丝内衣|丝质内衣|吊带内衣|打底内衣)"
+    r"|仅着内衣|只穿内衣|仅穿内衣|身着内衣|内衣状态|只剩内衣|仅剩内衣"
+    r"|(?:只|仅|单)?(?:裹|围|披|包)着?(?:一条|条|块|件)?(?:白色|粉色|柔软|宽大|松垮|半湿|湿润)?浴巾"
+    r"|浴巾裹身|仅裹浴巾|裹浴巾|围浴巾|只围着?毛巾|仅裹着?毛巾"
+    r"|\b(?:completely\s+nude|nude|naked|undressed|topless|bottomless|no\s+clothes|bare\s+body"
+    r"|wearing\s+only\s+(?:a\s+)?(?:bath\s+)?towel|wrapped\s+in\s+(?:a\s+)?(?:bath\s+)?towel"
+    r"|bath\s+towel\s+only|towel\s+only|underwear\s+only|lingerie\s+only|bra\s+and\s+panties\s+only|only\s+underwear)\b"
+)
+
+SHARED_DISHEVELED_CUE_PATTERN: str = (
+    r"衣衫不整|衣服不整|衣冠不整|衣衫凌乱|衣服凌乱|衣着凌乱|衣衫半解|衣衫微敞"
+    r"|衣襟[^不没未非无]{0,4}(?:敞开|散开|大开|凌乱)"
+    r"|(?:领口|衣领)[^不没未非无]{0,4}(?:散开|敞开|微敞|大开|歪斜|凌乱)"
+    r"|(?:领口|衣领)(?:还|仍|都)?(?:没|未|没有|还没|还未|仍未|尚未)(?:整理好?|理好|扣好?)"
+    r"|(?:肩带)[^不没未非无]{0,4}(?:滑落|滑下|掉下|脱落)|滑落肩头"
+    r"|(?:衣服|衣衫|上衣|衬衫|衬衣|裙子|外套|睡衣|裤子)?(?:还|仍|都)?(?:没|未|没有|还没|还未|仍未|尚未)穿好"
+    r"|穿得不整齐|穿得歪歪扭扭|穿反了"
+    r"|(?:衣服|衣衫|上衣|衬衫|衬衣|裙子|外套|睡衣|裤子)[^不没未非无]{0,4}(?:凌乱|褶皱凌乱|皱巴巴|半褪|褪到|褪至|滑落|掀开|撩起|卷起)"
+    r"|(?:扣子|纽扣|衣扣)(?:还|仍|都)?(?:没|未|没有|还没|还未|仍未|尚未)(?:系|扣)好?"
+    r"|(?:扣子|纽扣|衣扣)[^不没未非无]{0,4}(?:解开|松开|散开|崩开|敞开|松了|开了)"
+    r"|(?:解开|松开|敞开)(?:了)?(?:几颗|两颗|三颗|上方|领口|胸前)?(?:扣子|纽扣|衣扣)"
+    r"|(?:拉链|裤链)(?:还|仍|都)?(?:没|未|没有|还没|还未|仍未|尚未)拉(?:好|上)?"
+    r"|(?:拉链|裤链)[^不没未非无]{0,4}(?:拉开|半开|滑落|敞开)"
+    r"|(?:裙摆|衣摆|下摆)(?:还|仍|都)?(?:没|未|没有|还没|还未|仍未|尚未)(?:理好|整理好?)"
+    r"|(?:裙摆|衣摆|下摆)[^不没未非无]{0,4}(?:撩起|掀起|卷起|凌乱|翻起)"
+    r"|半褪|褪至|褪到|扯松|扯乱|弄乱(?:了)?(?:衣服|衣衫|裙子|衬衫|领口)"
+    r"|湿透|湿漉漉|浑身湿|衣服湿|衣衫湿|打湿|淋湿|浸湿|湿身|湿答答|滴着水"
+    r"|\b(?:disheveled|untidy\s+clothes|messy\s+(?:clothes|outfit|shirt|skirt)|unbuttoned|unzipped"
+    r"|half[- ]?undressed|clothes\s+askew|collar\s+open|strap\s+slipped|skirt\s+lifted"
+    r"|soaked|drenched|wet\s+(?:clothes|shirt|dress|outfit))\b"
+)
+
+SHARED_TIDY_RESOLVE_CUE_PATTERN: str = (
+    r"穿回|套回|系好扣子|扣好扣子|扣上扣子|拉好拉链|拉上拉链"
+    r"|整理衣服|整理衣衫|整理衣领|整理裙摆|理好衣领|理好裙摆|理好裙子|穿好衣服|穿戴整齐|衣冠整齐"
+    r"|衣服整理好|衣衫整理好|扣子系好|扣子扣好|拉链拉好|裙摆理好|整理好了"
+    r"|\b(?:tidy\s+(?:up\s+)?(?:clothes|outfit)|get\s+dressed|put\s+clothes\s+back\s+on|already\s+(?:dressed|tidied|buttoned))\b"
+)
+
+# 0ms keyword regex: broad coverage for post-turn outfit change / gifting / neatness detection
 _OUTFIT_PROCESSING_RE = re.compile(
     r"(?:"
-    r"换衣|换装|换身|换套|换一套|换件|换条|换上|换掉|换回|换下|改穿|穿上|穿好|穿起|穿着|试穿|试一下这件"
-    r"|脱掉|脱下|脱去|脱了|解开|披上|套上|系上|戴上|摘下|整理衣领|整理裙摆|拉上拉链"
+    + SHARED_UNDRESSED_CUE_PATTERN
+    + r"|"
+    + SHARED_DISHEVELED_CUE_PATTERN
+    + r"|"
+    + SHARED_TIDY_RESOLVE_CUE_PATTERN
+    + r"|换衣|换装|换身|换套|换一套|换件|换条|换上|换掉|换回|换下|改穿|穿上|穿好|穿起|穿着|试穿|试一下这件"
+    r"|脱掉|脱下|脱去|脱了|解开|披上|套上|系上|戴上|摘下|浴巾"
     r"|新衣服|新衣|新裙子|新裙|买衣服|买了件|买了条|买了套|买了一件|买了一套|买了一条"
     r"|给你买|替你买|帮你买|赠衣|送的衣服|送你.{0,6}(?:衣|裙|裤|袜|鞋|帽|服|装|饰|衫|套)"
     r"|这件衣服|这条裙子|这套衣服|这身衣服|这双鞋"
@@ -88,7 +141,22 @@ _OUTFIT_PROCESSING_RE = re.compile(
     r"|帽子|贝雷帽|鸭舌帽|眼镜|墨镜|项链|项圈|choker|耳环|耳钉|手链|手镯|戒指|包包|背包"
     r"|鞋子|高跟鞋|皮鞋|运动鞋|帆布鞋|乐福鞋|靴子|拖鞋"
     r"|\b(?:wardrobe|outfit|clothes|clothing|pajamas?|hoodie|sweater|jacket|coat|skirt|dress"
-    r"|stockings?|tights|maid|cosplay|accessor(?:y|ies)|change\s+into|put\s+on|take\s+off|try\s+on)\b"
+    r"|stockings?|tights|maid|cosplay|accessor(?:y|ies)|change\s+into|put\s+on|take\s+off|try\s+on|towel)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# High-precision 0ms regex: explicit clothing state change (undressed/disheveled/wet/redressing/tidying)
+# used by wardrobe_ai Gate 1.5 so post-intimacy/daily untidiness or re-dressing is never skipped as small talk.
+_OUTFIT_STATE_CHANGE_RE = re.compile(
+    r"(?:"
+    + SHARED_UNDRESSED_CUE_PATTERN
+    + r"|"
+    + SHARED_DISHEVELED_CUE_PATTERN
+    + r"|"
+    + SHARED_TIDY_RESOLVE_CUE_PATTERN
+    + r"|脱掉(?:上衣|衬衫|裙子|睡衣|外套|裤子|内衣)|脱下(?:上衣|衬衫|裙子|睡衣|外套|裤子|内衣)"
+    r"|脱了(?:上衣|衬衫|裙子|睡衣|外套|裤子|内衣)|脱去(?:上衣|衬衫|裙子|睡衣|外套|裤子|内衣)"
     r")",
     re.IGNORECASE,
 )
@@ -118,6 +186,9 @@ __all__ = [
     "OUTFIT_DESC_MAX_CHARS",
     "WARDROBE_ITEM_DESC_MAX_CHARS",
     "WEATHER_MAX_CHARS",
+    "SHARED_UNDRESSED_CUE_PATTERN",
+    "SHARED_DISHEVELED_CUE_PATTERN",
+    "SHARED_TIDY_RESOLVE_CUE_PATTERN",
     "normalize_etag",
     "format_http_etag",
     "etag_matches",
@@ -130,6 +201,7 @@ __all__ = [
     "format_outfit_one_line",
     "needs_wardrobe_prompt_context",
     "needs_outfit_processing",
+    "has_explicit_outfit_state_cue",
     "needs_photo_lookback",
 ]
 
@@ -476,23 +548,36 @@ def needs_outfit_processing(
     reply_texts: list[str],
     has_images: bool,
 ) -> tuple[bool, str]:
-    """0ms post-turn gate: decide whether to run LLM outfit/gift extraction."""
-    if user_text:
-        match = _OUTFIT_PROCESSING_RE.search(user_text)
-        if match is not None:
-            return True, f"user_keyword:{match.group(0)}"
+    """0ms post-turn gate: decide whether to run LLM outfit/gift extraction.
+
+    Returns stable enum gate codes (never raw matched text) to uphold privacy log hygiene.
+    """
+    if user_text and _OUTFIT_PROCESSING_RE.search(user_text) is not None:
+        return True, "user_keyword"
 
     for reply in reply_texts or ():
         if not reply:
             continue
-        match = _OUTFIT_PROCESSING_RE.search(reply)
-        if match is not None:
-            return True, f"reply_keyword:{match.group(0)}"
+        if _OUTFIT_PROCESSING_RE.search(reply) is not None:
+            return True, "reply_keyword"
 
     if has_images:
         return True, "has_images"
 
     return False, "no_match"
+
+
+def has_explicit_outfit_state_cue(
+    user_text: str,
+    reply_texts: list[str] | None = None,
+) -> bool:
+    """0ms high-precision check for explicit disheveled/undressed/wet/tidying/redressing cues."""
+    if user_text and _OUTFIT_STATE_CHANGE_RE.search(user_text) is not None:
+        return True
+    for reply in reply_texts or ():
+        if reply and _OUTFIT_STATE_CHANGE_RE.search(reply) is not None:
+            return True
+    return False
 
 
 def needs_photo_lookback(user_text: str) -> bool:

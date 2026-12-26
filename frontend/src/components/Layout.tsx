@@ -32,6 +32,11 @@ import {
   isAndroidNativeUpdaterAvailable,
   type AppUpdateCheckResult,
 } from '../lib/appUpdater';
+import {
+  formatIncomingTransitSummary,
+  getNextDressingEndMs,
+  type IncomingTransitSummary,
+} from '../lib/transitPhase';
 import type { Character, ToastItem } from '../lib/types';
 import { townWs, type WsConnectionStatus } from '../lib/ws';
 import { findRoomMeta, isSameRoomAsUser, useAppStore } from '../stores/appStore';
@@ -299,18 +304,16 @@ function prefersReducedMotion(): boolean {
 /** Compact overlapping mini avatars + incoming-walker breathing dot for live room portals. */
 function RoomPortalCompanions({
   companions,
-  incomingNames,
+  incomingSummary,
   compact = false,
 }: {
   companions: Character[];
-  incomingNames: string[];
+  incomingSummary: IncomingTransitSummary;
   compact?: boolean;
 }) {
-  if (companions.length === 0 && incomingNames.length === 0) return null;
+  if (companions.length === 0 && !incomingSummary.hasAny) return null;
   const shown = companions.slice(0, 3);
   const overflow = Math.max(0, companions.length - shown.length);
-  const incomingTitle =
-    incomingNames.length > 0 ? `有人正走来：${incomingNames.join('、')}` : '有人正走来';
 
   return (
     <span className="inline-flex items-center gap-1.5 shrink-0">
@@ -339,12 +342,13 @@ function RoomPortalCompanions({
           )}
         </span>
       )}
-      {incomingNames.length > 0 && (
+      {incomingSummary.hasAny && (
         <span
           data-testid="portal-incoming-dot"
+          data-phase={incomingSummary.hasDressing && !incomingSummary.hasWalking ? 'dressing' : 'walking'}
           role="img"
-          aria-label="有人正走来"
-          title={incomingTitle}
+          aria-label={incomingSummary.shortAriaLabel}
+          title={incomingSummary.title}
           className="tide-portal-incoming-dot"
         />
       )}
@@ -929,6 +933,7 @@ export function Layout({ children }: { children: ReactNode }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [dressPhaseTick, setDressPhaseTick] = useState(0);
   const moreDialogId = useId();
   const desktopNavIdPrefix = useId();
   const webBundleConfirmedRef = useRef(false);
@@ -1016,15 +1021,19 @@ export function Layout({ children }: { children: ReactNode }) {
 
   const currentLoc = findRoomMeta(places, userRoomId);
   const sameRoomCompanions = useMemo(() => {
+    void dressPhaseTick;
     if (!userRoomId) return [];
-    return characters.filter((c) => c.enabled !== false && isSameRoomAsUser(c, userRoomId));
-  }, [characters, userRoomId]);
+    return characters.filter(
+      (c) => c.enabled !== false && isSameRoomAsUser(c, userRoomId, transitsByChar[c.id] ?? null),
+    );
+  }, [characters, userRoomId, transitsByChar, dressPhaseTick]);
 
-  const incomingToUserRoomNames = useMemo(() => {
+  const incomingToUserRoomEntries = useMemo(() => {
+    void dressPhaseTick;
     if (!userRoomId) return [];
     const nowMs = Date.now();
     const charNameById = new Map(characters.map((c) => [c.id, c.name]));
-    const names: string[] = [];
+    const entries: Array<{ name: string; transit: (typeof transitsByChar)[string] }> = [];
     for (const transit of Object.values(transitsByChar)) {
       if (
         transit &&
@@ -1032,11 +1041,32 @@ export function Layout({ children }: { children: ReactNode }) {
         transit.from_room_id !== userRoomId &&
         !isCharacterTransitExpired(transit, undefined, nowMs)
       ) {
-        names.push(transit.character_name || charNameById.get(transit.character_id) || '居民');
+        entries.push({
+          name: transit.character_name || charNameById.get(transit.character_id) || '居民',
+          transit,
+        });
       }
     }
-    return names;
-  }, [transitsByChar, userRoomId, characters]);
+    return entries;
+  }, [transitsByChar, userRoomId, characters, dressPhaseTick]);
+
+  useEffect(() => {
+    const relevantTransits = userRoomId
+      ? Object.values(transitsByChar).filter(
+          (t) => t && (t.to_room_id === userRoomId || t.from_room_id === userRoomId),
+        )
+      : [];
+    const nextEndMs = getNextDressingEndMs(relevantTransits);
+    if (nextEndMs === null || typeof window === 'undefined') return;
+    const delayMs = Math.max(50, nextEndMs - Date.now() + 50);
+    const timer = window.setTimeout(() => setDressPhaseTick((n) => n + 1), delayMs);
+    return () => window.clearTimeout(timer);
+  }, [transitsByChar, userRoomId, dressPhaseTick]);
+
+  const incomingToUserRoomSummary = useMemo(() => {
+    void dressPhaseTick;
+    return formatIncomingTransitSummary(incomingToUserRoomEntries);
+  }, [incomingToUserRoomEntries, dressPhaseTick]);
 
   const roomPortalTarget = currentLoc ? `/room/${encodeURIComponent(currentLoc.room.id)}` : '/';
   const roomPortalLabel = currentLoc
@@ -1050,11 +1080,11 @@ export function Layout({ children }: { children: ReactNode }) {
     if (sameRoomCompanions.length > 0) {
       extras.push(`此刻同室：${sameRoomCompanions.map((c) => c.name).join('、')}`);
     }
-    if (incomingToUserRoomNames.length > 0) {
-      extras.push(`有人正走来：${incomingToUserRoomNames.join('、')}`);
+    if (incomingToUserRoomSummary.hasAny) {
+      extras.push(incomingToUserRoomSummary.ariaLabel);
     }
     return extras.length > 0 ? `${base}（${extras.join('；')}）` : base;
-  }, [currentLoc, worldShortName, sameRoomCompanions, incomingToUserRoomNames]);
+  }, [currentLoc, worldShortName, sameRoomCompanions, incomingToUserRoomSummary]);
 
   const isChatScreen =
     location.pathname.startsWith('/room/') ||
@@ -1214,7 +1244,7 @@ export function Layout({ children }: { children: ReactNode }) {
               </span>
               <RoomPortalCompanions
                 companions={sameRoomCompanions}
-                incomingNames={incomingToUserRoomNames}
+                incomingSummary={incomingToUserRoomSummary}
               />
             </div>
             <div
@@ -1315,7 +1345,7 @@ export function Layout({ children }: { children: ReactNode }) {
               <span className="truncate min-w-0">{roomPortalLabel}</span>
               <RoomPortalCompanions
                 companions={sameRoomCompanions}
-                incomingNames={incomingToUserRoomNames}
+                incomingSummary={incomingToUserRoomSummary}
                 compact
               />
             </Link>

@@ -30,12 +30,16 @@ from app.config import AppError, Settings
 from app.db.database import Database
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.world.map_service import get_active_world_id
+from app.world.wardrobe_assets import has_explicit_outfit_state_cue
 from app.world.wardrobe_store import (
+    EMPTY_OUTFIT_FINGERPRINT,
+    UNAVAILABLE_OUTFIT_FINGERPRINT,
     WARDROBE_ASSET_MAX_BYTES,
     WARDROBE_CATEGORIES,
     WARDROBE_SEASONS,
     build_compact_wardrobe_catalog,
     build_wardrobe_asset_url,
+    compute_outfit_fingerprint,
     copy_chat_upload_to_wardrobe,
     create_pending_gift,
     create_wardrobe_item,
@@ -47,6 +51,7 @@ from app.world.wardrobe_store import (
     needs_photo_lookback,
     resolve_wardrobe_asset,
     wear_outfit,
+    wear_outfit_if_unchanged,
 )
 
 logger = logging.getLogger(__name__)
@@ -457,7 +462,7 @@ async def _broadcast_ws(ws_hub: Any, event_type: str, payload: dict[str, Any]) -
         if inspect.isawaitable(res):
             await res
     except Exception as exc:  # noqa: BLE001
-        logger.warning("ws_hub.broadcast(%s) failed: %s", event_type, exc)
+        logger.warning("ws_hub.broadcast(%s) failed: err_type=%s", event_type, type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -540,8 +545,8 @@ def prepare_vision_data_uri(
                     )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "In-memory Pillow resize failed (%s); falling back to original image bytes (%d bytes)",
-                exc,
+                "In-memory Pillow resize failed (err_type=%s); falling back to original image bytes (%d bytes)",
+                type(exc).__name__,
                 orig_size,
             )
             send_bytes = raw_bytes
@@ -604,7 +609,7 @@ async def _complete_with_vision_fallback(
     Returns ``(llm_result, validated_payload_or_content, purpose_used)``.
     Raises ``AppError`` with a clear Chinese message if both routes fail.
     """
-    from app.world.schedule_service import _is_moderation_refusal, _preview_llm_text
+    from app.world.schedule_service import _is_moderation_refusal
 
     if llm_client is None:
         raise AppError(
@@ -659,40 +664,38 @@ async def _complete_with_vision_fallback(
             if idx == 0:
                 first_identity = route_identity
                 first_rate_limited = exc.code == "ERR_UPSTREAM_RATE_LIMITED"
-            errors.append({"purpose": purpose, "code": exc.code, "reason": exc.message})
+            errors.append({"purpose": purpose, "code": exc.code, "status_code": exc.status_code})
             if idx == 0:
                 logger.warning(
-                    "Vision call via purpose=%s failed (code=%s, msg=%s); falling back to chat_main",
+                    "Vision call via purpose=%s failed (code=%s status=%s); falling back to chat_main",
                     purpose,
                     exc.code,
-                    exc.message,
+                    exc.status_code,
                 )
             else:
                 logger.warning(
-                    "Vision fallback via purpose=%s also failed (code=%s, msg=%s)",
+                    "Vision fallback via purpose=%s also failed (code=%s status=%s)",
                     purpose,
                     exc.code,
-                    exc.message,
+                    exc.status_code,
                 )
             continue
         except Exception as exc:  # noqa: BLE001
             all_unconfigured = False
             if idx == 0:
                 first_identity = route_identity
-            errors.append({"purpose": purpose, "code": type(exc).__name__, "reason": str(exc)})
+            errors.append({"purpose": purpose, "code": type(exc).__name__})
             if idx == 0:
                 logger.warning(
-                    "Vision call via purpose=%s raised %s (%s); falling back to chat_main",
+                    "Vision call via purpose=%s failed (err=%s); falling back to chat_main",
                     purpose,
                     type(exc).__name__,
-                    exc,
                 )
             else:
                 logger.warning(
-                    "Vision fallback via purpose=%s raised %s (%s)",
+                    "Vision fallback via purpose=%s failed (err=%s)",
                     purpose,
                     type(exc).__name__,
-                    exc,
                 )
             continue
 
@@ -700,35 +703,31 @@ async def _complete_with_vision_fallback(
         raw_content = str(getattr(llm_res, "content", "") or "")
 
         if _is_vision_unavailable_reply(raw_content):
-            preview = _preview_llm_text(raw_content, 120)
             errors.append(
                 {
                     "purpose": purpose,
                     "code": "ERR_VISION_UNSUPPORTED_BY_MODEL",
-                    "reason": f"模型回复不支持识图或返回空内容（{preview}）",
+                    "reason": "vision_unavailable",
                 }
             )
             logger.warning(
-                "Vision call via purpose=%s indicated vision unavailable (preview=%r); %s",
+                "Vision call via purpose=%s indicated vision unavailable; %s",
                 purpose,
-                preview,
                 "falling back to chat_main" if idx == 0 else "no further fallback",
             )
             continue
 
         if _is_moderation_refusal(raw_content):
-            preview = _preview_llm_text(raw_content, 120)
             errors.append(
                 {
                     "purpose": purpose,
                     "code": "ERR_VISION_MODERATION_REFUSED",
-                    "reason": f"模型安全风控拒答（{preview}）",
+                    "reason": "moderation_refused",
                 }
             )
             logger.warning(
-                "Vision call via purpose=%s hit moderation refusal (preview=%r); %s",
+                "Vision call via purpose=%s hit moderation refusal; %s",
                 purpose,
-                preview,
                 "falling back to chat_main" if idx == 0 else "no further fallback",
             )
             continue
@@ -738,19 +737,17 @@ async def _complete_with_vision_fallback(
                 parsed = validator(raw_content)
                 return llm_res, parsed, purpose
             except Exception as exc:  # noqa: BLE001
-                preview = _preview_llm_text(raw_content, 120)
                 errors.append(
                     {
                         "purpose": purpose,
                         "code": "ERR_VISION_PARSE_FAILED",
-                        "reason": f"JSON 解析失败：{exc}（{preview}）",
+                        "reason": type(exc).__name__,
                     }
                 )
                 logger.warning(
-                    "Vision response from purpose=%s failed validation (%s, preview=%r); %s",
+                    "Vision response from purpose=%s failed validation (err=%s); %s",
                     purpose,
-                    exc,
-                    preview,
+                    type(exc).__name__,
                     "falling back to chat_main" if idx == 0 else "no further fallback",
                 )
                 continue
@@ -958,18 +955,17 @@ async def generate_starter_wardrobe(
         if _is_moderation_refusal(raw_content):
             hit_moderation = True
             logger.warning(
-                "generate_starter_wardrobe hit moderation refusal for char=%s (preview=%r); retrying once with SFW persona",
+                "generate_starter_wardrobe hit moderation refusal for char=%s; retrying once with SFW persona",
                 character_id,
-                _preview_llm_text(raw_content, 120),
             )
     except AppError as exc:
         err_text = f"{exc.message} {json.dumps(exc.detail, ensure_ascii=False) if exc.detail else ''}"
         if exc.code in ("ERR_UPSTREAM_HTTP", "ERR_PSEUDO_SUCCESS_ERROR") and _MODERATION_ERR_HINT_RE.search(err_text):
             hit_moderation = True
             logger.warning(
-                "generate_starter_wardrobe upstream moderation error for char=%s (%s); retrying once with SFW persona",
+                "generate_starter_wardrobe upstream moderation error for char=%s (code=%s); retrying once with SFW persona",
                 character_id,
-                exc.message,
+                exc.code,
             )
         else:
             raise
@@ -993,10 +989,9 @@ async def generate_starter_wardrobe(
         return _normalize_starter_candidates(raw_content, existing_names=existing_name_set)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "generate_starter_wardrobe parse failed for char=%s: %s (preview=%r)",
+            "generate_starter_wardrobe parse failed for char=%s: err_type=%s",
             character_id,
-            exc,
-            _preview_llm_text(raw_content, 160),
+            type(exc).__name__,
         )
         raise AppError(
             "ERR_WARDROBE_AI_PARSE",
@@ -1057,7 +1052,7 @@ async def recognize_outfit_from_image(
         try:
             resolved_bytes = path.read_bytes()
         except OSError as exc:
-            logger.error("Failed reading wardrobe asset %s: %s", resolved_asset_id, exc)
+            logger.error("Failed reading wardrobe asset %s: err_type=%s", resolved_asset_id, type(exc).__name__)
             raise AppError(
                 "ERR_IMAGE_READ_FAILED",
                 f"读取衣橱图片失败：{resolved_asset_id}",
@@ -1309,7 +1304,7 @@ async def _load_chat_images_with_lookback(
             path, mime = resolve_upload_file(settings, uid)
             raw = path.read_bytes()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Skipping unreadable chat attachment upload_id=%r: %s", uid, exc)
+            logger.warning("Skipping unreadable chat attachment upload_id=%r: err=%s", uid, type(exc).__name__)
             continue
         data_uri, meta = prepare_vision_data_uri(raw, mime, max_edge=VISION_MAX_EDGE_PX)
         images.append(
@@ -1344,8 +1339,19 @@ def resolve_chat_outfit_attribution(
     if not char_ids:
         return True, [], "no_characters"
 
-    if len(char_ids) == 1 or (room_key or "").startswith("phone:"):
-        return False, char_ids[:1] if (room_key or "").startswith("phone:") else list(char_ids), "single_character"
+    clean_room_key = str(room_key or "").strip()
+    is_phone_group = clean_room_key == "phone:group" or clean_room_key.startswith("phone:group:")
+    is_phone_dm = clean_room_key.startswith("phone:dm:") or (
+        clean_room_key.startswith("phone:") and not is_phone_group and len(char_ids) == 1
+    )
+    if len(char_ids) == 1:
+        return False, list(char_ids), "single_character"
+    if is_phone_dm:
+        if clean_room_key.startswith("phone:dm:"):
+            dm_cid = clean_room_key[len("phone:dm:") :].strip()
+            if dm_cid in char_ids:
+                return False, [dm_cid], "single_character"
+        return False, char_ids[:1], "single_character"
 
     text = user_text or ""
     text_lower = text.lower()
@@ -1489,9 +1495,9 @@ async def _is_wardrobe_decision_client_active(
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "process_chat_outfit_turn gate1.5 route active check failed (%s); failing open: %s",
+                "process_chat_outfit_turn gate1.5 route active check failed (%s); failing open: err=%s",
                 purpose,
-                exc,
+                type(exc).__name__,
             )
             return False
     resolve_fn = getattr(decision_client, "resolve_decision_route", None)
@@ -1505,12 +1511,49 @@ async def _is_wardrobe_decision_client_active(
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "process_chat_outfit_turn gate1.5 route resolution failed (%s); failing open: %s",
+                "process_chat_outfit_turn gate1.5 route resolution failed (%s); failing open: err=%s",
                 purpose,
-                exc,
+                type(exc).__name__,
             )
             return False
     return True
+
+
+def _normalize_outfit_snapshots_dict(raw: Any) -> dict[str, tuple[str, str]]:
+    """Normalize ``{char_id: {"updated_at": ..., "fingerprint": ...} | (u, fp)}`` into tuples."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    for raw_cid, val in raw.items():
+        cid = str(raw_cid or "").strip()
+        if not cid:
+            continue
+        if isinstance(val, dict):
+            u = str(val.get("updated_at") or "")
+            fp = str(val.get("fingerprint") or "")
+            if u or fp:
+                out[cid] = (u, fp)
+        elif isinstance(val, (tuple, list)) and len(val) == 2:
+            u = str(val[0] or "")
+            fp = str(val[1] or "")
+            if u or fp:
+                out[cid] = (u, fp)
+    return out
+
+
+def _extract_pre_decision_outfit_snapshots(pre_decision: Any) -> dict[str, tuple[str, str]]:
+    """Extract optional pre-decision CAS snapshots ``{char_id: (updated_at, fingerprint)}``."""
+    return _normalize_outfit_snapshots_dict(_verdict_field(pre_decision, "outfit_snapshots", None))
+
+
+def _resolve_pre_turn_outfit_snapshots(
+    pre_turn_outfit_snapshots: Any,
+    pre_decision: Any,
+) -> dict[str, tuple[str, str]]:
+    """Merge explicit ``pre_turn_outfit_snapshots`` (highest priority) with ``pre_decision.outfit_snapshots``."""
+    merged = _extract_pre_decision_outfit_snapshots(pre_decision)
+    merged.update(_normalize_outfit_snapshots_dict(pre_turn_outfit_snapshots))
+    return merged
 
 
 def _parse_wardrobe_pre_decision(pre_decision: Any) -> dict[str, Any] | None:
@@ -1599,8 +1642,9 @@ async def _run_standalone_wardrobe_gate15(
             type="noul",
             instructions=(
                 "Did any present character actually change clothes, put on/take off garments or accessories, "
-                "or undergo an explicit clothing state change in this turn (not mere praise, casual chat, "
-                "or talking about future outfits)?"
+                "become undressed/bare/in underwear/wrapped only in a bath towel, have their clothes become "
+                "disheveled/unbuttoned/wet/messy, or tidy up/fasten/re-dress previously disheveled clothing "
+                "in this turn (not mere praise, casual chat, or talking about future outfits)?"
             ),
         ),
         "has_text_gift": DecisionQuestion(
@@ -1616,7 +1660,7 @@ async def _run_standalone_wardrobe_gate15(
             type="noul",
             instructions=(
                 "Is the character simply switching cleanly into one existing wardrobe outfit without extra "
-                "custom accessories, custom clothing details, or special wet/wrinkled state notes?"
+                "custom accessories, custom clothing details, or special disheveled/undressed/wet/tidying state notes?"
             ),
         )
         questions["matched_item"] = DecisionQuestion(
@@ -1641,7 +1685,7 @@ async def _run_standalone_wardrobe_gate15(
             "process_chat_outfit_turn standalone gate1.5 decision failed; failing open to text LLM: "
             "room_key=%s err=%s",
             room_key,
-            exc,
+            type(exc).__name__,
         )
         return None
 
@@ -1698,10 +1742,9 @@ async def process_chat_outfit_turn(
     pre_decision: Any = None,
     decision_client: Any = None,
     allow_standalone_decision: bool = True,
+    pre_turn_outfit_snapshots: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Post-turn wardrobe & outfit processor supporting vision lookback and Plan B gift confirmation."""
-    from app.world.schedule_service import _preview_llm_text
-
     clean_room_chars = await _load_room_characters(db, room_char_ids)
     clean_char_ids = [c["id"] for c in clean_room_chars]
     char_name_map = {c["id"]: c["name"] for c in clean_room_chars}
@@ -1784,6 +1827,33 @@ async def process_chat_outfit_turn(
         attribution_reason,
     )
 
+    # T41 + T50 + T51: Resolve authoritative pre-turn CAS snapshots (independent of pre_decision
+    # verdict so decision-timeout fallbacks still protect manual swaps; None outfit uses
+    # EMPTY_OUTFIT_FINGERPRINT so empty->manual swaps are strictly detected).
+    provided_snapshots = _resolve_pre_turn_outfit_snapshots(
+        pre_turn_outfit_snapshots,
+        pre_decision,
+    )
+    baseline_snapshots: dict[str, tuple[str, str]] = {}
+    for ch in clean_room_chars:
+        cid_snap = ch["id"]
+        if cid_snap in provided_snapshots:
+            baseline_snapshots[cid_snap] = provided_snapshots[cid_snap]
+        else:
+            try:
+                cur_snap = await get_current_outfit(db, cid_snap)
+                baseline_snapshots[cid_snap] = (
+                    str(cur_snap.get("updated_at") or "") if cur_snap else "",
+                    compute_outfit_fingerprint(cur_snap),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "process_chat_outfit_turn failed capturing baseline snapshot; failing closed: char=%s err_type=%s",
+                    cid_snap,
+                    type(exc).__name__,
+                )
+                baseline_snapshots[cid_snap] = ("", UNAVAILABLE_OUTFIT_FINGERPRINT)
+
     # Gate 1.5 (strictly text-only turns; image turns ALWAYS go straight to VLM _complete_with_vision_fallback)
     if effective_images:
         if pre_decision is not None:
@@ -1825,34 +1895,47 @@ async def process_chat_outfit_turn(
             v_change = bool(wardrobe_verdict["has_outfit_change"])
             v_gift = bool(wardrobe_verdict["has_text_gift"])
             v_trace_id = wardrobe_verdict.get("trace_id")
+            explicit_state_cue = has_explicit_outfit_state_cue(user_text or "", reply_texts)
 
             if not v_change and not v_gift:
-                logger.info(
-                    "process_chat_outfit_turn skipped at gate1.5: reason=decision_no_outfit_change "
-                    "room_key=%s trigger_msg=%s source=%s trace_id=%s",
-                    room_key,
-                    trigger_message_id,
-                    wardrobe_verdict.get("source"),
-                    v_trace_id,
-                )
-                return {
-                    "processed": False,
-                    "skipped_reason": "decision_no_outfit_change",
-                    "gate_reason": gate_reason,
-                    "photo_lookback_used": lookback_used,
-                    "ambiguous": ambiguous,
-                    "changes": [],
-                    "gifts": [],
-                    "pending_gift": None,
-                    "trace_id": v_trace_id,
-                }
+                if explicit_state_cue:
+                    logger.info(
+                        "process_chat_outfit_turn bypassing gate1.5 skip due to explicit clothing state cue: "
+                        "room_key=%s trigger_msg=%s source=%s trace_id=%s",
+                        room_key,
+                        trigger_message_id,
+                        wardrobe_verdict.get("source"),
+                        v_trace_id,
+                    )
+                else:
+                    logger.info(
+                        "process_chat_outfit_turn skipped at gate1.5: reason=decision_no_outfit_change "
+                        "room_key=%s trigger_msg=%s source=%s trace_id=%s",
+                        room_key,
+                        trigger_message_id,
+                        wardrobe_verdict.get("source"),
+                        v_trace_id,
+                    )
+                    return {
+                        "processed": False,
+                        "skipped_reason": "decision_no_outfit_change",
+                        "gate_reason": gate_reason,
+                        "photo_lookback_used": lookback_used,
+                        "ambiguous": ambiguous,
+                        "changes": [],
+                        "gifts": [],
+                        "pending_gift": None,
+                        "trace_id": v_trace_id,
+                    }
 
             # Single-character high-confidence direct switch (0 generative LLM calls!)
+            # Bypassed whenever an explicit disheveled/undressed/tidying cue is present so state_note is accurately extracted.
             v_item_id = wardrobe_verdict.get("matched_item_id")
             v_conf = wardrobe_verdict.get("matched_confidence")
             v_plain = bool(wardrobe_verdict.get("is_plain_switch"))
             if (
-                len(clean_char_ids) == 1
+                not explicit_state_cue
+                and len(clean_char_ids) == 1
                 and not ambiguous
                 and v_change
                 and not v_gift
@@ -1862,6 +1945,7 @@ async def process_chat_outfit_turn(
                 and v_conf >= WARDROBE_DIRECT_SWITCH_MIN_CONFIDENCE
             ):
                 solo_cid = clean_char_ids[0]
+                snap_updated_at, snap_fp = baseline_snapshots.get(solo_cid, ("", EMPTY_OUTFIT_FINGERPRINT))
                 item_rec = await get_wardrobe_item(db, v_item_id, character_id=solo_cid)
                 item_cat = str(item_rec.get("category") or "").strip().lower() if item_rec else ""
                 if (
@@ -1870,13 +1954,34 @@ async def process_chat_outfit_turn(
                     and not item_rec.get("archived")
                     and item_cat != "accessory"
                 ):
-                    wear_res = await wear_outfit(
+                    wear_res = await wear_outfit_if_unchanged(
                         db,
                         solo_cid,
+                        expected_updated_at=snap_updated_at,
+                        expected_fingerprint=snap_fp,
+                        forbid_override_if_locked=True,
+                        skip_if_dressed_for_message=True,
                         wardrobe_item_id=v_item_id,
                         source="chat_change",
                         trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
                     )
+                    if str(wear_res.get("status") or "applied") != "applied":
+                        logger.info(
+                            "process_chat_outfit_turn direct-switch skipped by atomic CAS: char=%s status=%s",
+                            solo_cid,
+                            wear_res.get("status"),
+                        )
+                        return {
+                            "processed": False,
+                            "skipped_reason": str(wear_res.get("status") or "skipped_changed"),
+                            "gate_reason": gate_reason,
+                            "photo_lookback_used": lookback_used,
+                            "ambiguous": ambiguous,
+                            "changes": [],
+                            "gifts": [],
+                            "pending_gift": None,
+                            "trace_id": v_trace_id,
+                        }
                     cur_outfit, _log = _unpack_wear_result(wear_res)
                     outfit_evt = {
                         "character_id": solo_cid,
@@ -1934,14 +2039,16 @@ async def process_chat_outfit_turn(
             "pending_gift": None,
         }
 
-    # Build per-character current outfit + compact wardrobe catalog context
+    # Build per-character current outfit + CAS snapshot + compact wardrobe catalog context
     char_context_blocks: list[str] = []
     current_outfit_map: dict[str, dict[str, Any] | None] = {}
+    outfit_snapshot_map: dict[str, tuple[str, str]] = {}
     for ch in clean_room_chars:
         cid = ch["id"]
         cname = ch["name"]
         cur_outfit = await get_current_outfit(db, cid)
         current_outfit_map[cid] = cur_outfit
+        outfit_snapshot_map[cid] = baseline_snapshots[cid]
         cur_line = format_outfit_one_line(cur_outfit) if cur_outfit else "暂无记录"
         catalog = await build_compact_wardrobe_catalog(db, cid, limit=24)
         char_context_blocks.append(
@@ -1969,6 +2076,12 @@ async def process_chat_outfit_turn(
         "如果只是闲聊夸赞、讨论以后买什么、或询问意见而尚未更换，必须返回 `\"changes\": []`。\n"
         "   - 若换上了该角色衣橱目录中已有条目，使用 `\"action\": \"wear_item\"` 并填写精确的 `wardrobe_item_id`。\n"
         "   - 若是目录外的新穿搭或仅微调配饰/状态（如披外套、摘围巾、微湿），使用 `\"action\": \"custom_change\"`。\n"
+        "   - **衣物不整/未正常着衣与重新整理记录规则**：\n"
+        "     * 当对话中角色衣物变得凌乱、衣衫不整、扣子解开/松开、领口散开、肩带滑落、裙摆撩起/凌乱、湿身/湿透，"
+        "或处于仅穿内衣、仅裹浴巾、未着衣物等状态时，即使未换衣橱新衣服，也**必须**输出 `\"action\": \"custom_change\"`，"
+        "并把具体的凌乱/不整/未着衣状态如实写入 `state_note`（保留原衣物 `name` 与 `description`，严禁虚构新衣）。\n"
+        "     * 当对话中角色已经重新穿好、扣好、拉好拉链或整理好原本不整的衣物恢复规整时，必须输出 `\"action\": \"custom_change\"`"
+        "（若换上衣橱其他衣服则用 `\"wear_item\"`）并将 `state_note` 显式置为空字符串 `\"\"`。\n"
         "2. `gift`（用户赠送/购入新衣物入库）：\n"
         "   - 只有当用户明确给角色送衣/买衣/展示打算收入角色衣橱的**真实服饰或服饰配饰**时，才将 `is_clothing_gift` 设为 true。\n"
         "   - 若附图是风景、食物、宠物、聊天截图、表情包等非服饰图片，或用户并非赠衣，必须将 `is_clothing_gift` 设为 false！\n"
@@ -2036,7 +2149,6 @@ async def process_chat_outfit_turn(
     parsed: dict[str, Any] | None = None
     trace_id: str | None = None
     route_used = "schedule_revisor"
-    raw_text_for_log = ""
 
     try:
         if effective_images:
@@ -2065,20 +2177,19 @@ async def process_chat_outfit_turn(
                 text_complete_kwargs["params"] = {"disable_thinking": True}
             llm_res = await llm_client.complete(**text_complete_kwargs)
             trace_id = getattr(llm_res, "trace_id", None)
-            raw_text_for_log = str(getattr(llm_res, "content", "") or "")
-            parsed = _validate_chat_outfit_payload(raw_text_for_log)
+            parsed = _validate_chat_outfit_payload(str(getattr(llm_res, "content", "") or ""))
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "process_chat_outfit_turn LLM extraction failed (room_key=%s trigger_msg=%s preview=%r): %s",
+            "process_chat_outfit_turn LLM extraction failed (room_key=%s trigger_msg=%s gate=%s err=%s)",
             room_key,
             trigger_message_id,
-            _preview_llm_text(raw_text_for_log, 120),
-            exc,
+            gate_reason,
+            type(exc).__name__,
         )
         return {
             "processed": False,
             "skipped_reason": "llm_failed",
-            "error": str(exc),
+            "error": type(exc).__name__,
             "gate_reason": gate_reason,
             "photo_lookback_used": lookback_used,
             "ambiguous": ambiguous,
@@ -2228,23 +2339,40 @@ async def process_chat_outfit_turn(
 
                     worn_now = False
                     if wear_immediately:
-                        wear_res = await wear_outfit(
+                        gift_snap_updated_at, gift_snap_fp = outfit_snapshot_map.get(cid, ("", EMPTY_OUTFIT_FINGERPRINT))
+                        wear_res = await wear_outfit_if_unchanged(
                             db,
                             cid,
+                            expected_updated_at=gift_snap_updated_at,
+                            expected_fingerprint=gift_snap_fp,
+                            forbid_override_if_locked=True,
+                            skip_if_dressed_for_message=True,
                             wardrobe_item_id=created_item["id"],
                             source="chat_gift",
                             trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
                         )
-                        cur_outfit, _log = _unpack_wear_result(wear_res)
-                        worn_now = True
-                        gifted_and_worn_char_ids.add(cid)
-                        outfit_evt = {
-                            "character_id": cid,
-                            "current_outfit": cur_outfit,
-                            "room_key": room_key,
-                            "source": "chat_gift",
-                        }
-                        await _broadcast_ws(ws_hub, "outfit.updated", {**outfit_evt, "data": dict(outfit_evt)})
+                        if str(wear_res.get("status") or "applied") == "applied":
+                            cur_outfit, _log = _unpack_wear_result(wear_res)
+                            current_outfit_map[cid] = cur_outfit
+                            outfit_snapshot_map[cid] = (
+                                str(cur_outfit.get("updated_at") or "") if cur_outfit else "",
+                                compute_outfit_fingerprint(cur_outfit),
+                            )
+                            worn_now = True
+                            gifted_and_worn_char_ids.add(cid)
+                            outfit_evt = {
+                                "character_id": cid,
+                                "current_outfit": cur_outfit,
+                                "room_key": room_key,
+                                "source": "chat_gift",
+                            }
+                            await _broadcast_ws(ws_hub, "outfit.updated", {**outfit_evt, "data": dict(outfit_evt)})
+                        else:
+                            logger.info(
+                                "Gift saved to wardrobe but skipped wear_immediately via CAS: char=%s status=%s",
+                                cid,
+                                wear_res.get("status"),
+                            )
 
                     gift_evt = {
                         "action": "gift_added",
@@ -2267,17 +2395,34 @@ async def process_chat_outfit_turn(
                         }
                     )
 
-    # ---- Step B: Outfit change handling (only for unambiguously addressed characters) ----
+    # ---- Step B: Outfit change handling ----
+    # Separate gift recipient ambiguity from self-reported character clothing changes:
+    # in multi-character rooms / phone:group, any character whose own reply explicitly
+    # describes a clothing/state change is authorized to update their OWN outfit state.
     raw_changes = parsed.get("changes")
     if isinstance(raw_changes, list) and raw_changes:
-        if ambiguous:
+        valid_room_char_set = set(clean_char_ids)
+        reply_outfit_char_ids: set[str] = set()
+        for r in normalized_replies:
+            rcid = r.get("character_id") or ""
+            rtext = r.get("content") or ""
+            if rcid in valid_room_char_set and rtext:
+                r_matched, _ = needs_outfit_processing("", [rtext], False)
+                if r_matched:
+                    reply_outfit_char_ids.add(rcid)
+
+        allowed_change_chars = (
+            set(reply_outfit_char_ids)
+            if ambiguous
+            else (set(target_char_ids) | reply_outfit_char_ids)
+        )
+        if not allowed_change_chars:
             logger.info(
                 "Skipped %d chat outfit change(s) due to ambiguous multi-char attribution (room_key=%s)",
                 len(raw_changes),
                 room_key,
             )
         else:
-            allowed_change_chars = set(target_char_ids)
             for chg in raw_changes:
                 if not isinstance(chg, dict):
                     continue
@@ -2300,14 +2445,22 @@ async def process_chat_outfit_turn(
                 action = str(chg.get("action") or "").strip()
                 acc_text = _clean_text(chg.get("accessories_text"), 160)
                 state_note = _clean_text(chg.get("state_note"), 160)
+                snap_updated_at, snap_fp = outfit_snapshot_map.get(cid, ("", EMPTY_OUTFIT_FINGERPRINT))
 
                 if action == "wear_item":
                     wid = str(chg.get("wardrobe_item_id") or "").strip() or None
                     item_rec = await get_wardrobe_item(db, wid) if wid else None
                     if item_rec is not None and item_rec.get("character_id") == cid:
-                        wear_res = await wear_outfit(
+                        base_for_wear = current_outfit_map.get(cid) or {}
+                        same_base_item = bool(wid and wid == base_for_wear.get("wardrobe_item_id"))
+                        wear_res = await wear_outfit_if_unchanged(
                             db,
                             cid,
+                            expected_updated_at=snap_updated_at,
+                            expected_fingerprint=snap_fp,
+                            increment_wear_count=not same_base_item,
+                            forbid_override_if_locked=not same_base_item,
+                            skip_if_dressed_for_message=True,
                             wardrobe_item_id=wid,
                             accessories_text=acc_text,
                             state_note=state_note,
@@ -2324,9 +2477,13 @@ async def process_chat_outfit_turn(
                         fallback_desc = _clean_text(chg.get("description"), 300)
                         if not fallback_name and not fallback_desc:
                             continue
-                        wear_res = await wear_outfit(
+                        wear_res = await wear_outfit_if_unchanged(
                             db,
                             cid,
+                            expected_updated_at=snap_updated_at,
+                            expected_fingerprint=snap_fp,
+                            forbid_override_if_locked=True,
+                            skip_if_dressed_for_message=True,
                             name=fallback_name,
                             category=_normalize_category(chg.get("category"), default="outdoor"),
                             description=fallback_desc or fallback_name,
@@ -2340,37 +2497,114 @@ async def process_chat_outfit_turn(
                     chg_name = _clean_text(chg.get("name"), 32)
                     chg_desc = _clean_text(chg.get("description"), 300)
                     chg_vtags = _normalize_visual_tags(chg.get("visual_tags"), max_chars=300)
-                    if not any((chg_name, chg_desc, acc_text, state_note)):
+                    base = current_outfit_map.get(cid) or {}
+                    base_state_note = str(base.get("state_note") or "")
+                    has_explicit_state_clear = (
+                        "state_note" in chg
+                        and state_note == ""
+                        and bool(base_state_note.strip())
+                    )
+                    if not any((chg_name, chg_desc, acc_text, state_note)) and not has_explicit_state_clear:
                         logger.debug("Skipped empty custom_change for char=%s", cid)
                         continue
 
-                    base = current_outfit_map.get(cid) or {}
-                    # If only accessories/state changed (no new garment description), preserve base outfit
-                    keep_base = bool(base) and not chg_desc and (not chg_name or chg_name == base.get("name"))
-                    wear_res = await wear_outfit(
-                        db,
-                        cid,
-                        wardrobe_item_id=base.get("wardrobe_item_id") if keep_base else None,
-                        name=chg_name or str(base.get("name") or ""),
-                        category=_normalize_category(
-                            chg.get("category") or (base.get("category") if keep_base else None),
+                    base_name = _clean_text(base.get("name"), 32)
+                    base_desc = _clean_text(base.get("description"), 300)
+                    chg_wid = str(chg.get("wardrobe_item_id") or "").strip() or None
+                    same_wid = bool(chg_wid and chg_wid == base.get("wardrobe_item_id"))
+                    same_name = (not chg_name) or (bool(base_name) and chg_name == base_name)
+                    same_desc = (not chg_desc) or (bool(base_desc) and chg_desc == base_desc)
+                    # Preserve base outfit metadata/assets when only state/accessories changed
+                    # or when the LLM kept the existing garment's name/description/wardrobe_item_id.
+                    keep_base = bool(base) and (same_wid or (same_name and same_desc))
+                    state_note_changed = ("state_note" in chg) and (state_note != base_state_note)
+                    base_locked = bool(base.get("locked_by_user", False))
+
+                    if keep_base or base_locked:
+                        if base_locked and not keep_base:
+                            logger.info(
+                                "Respecting locked_by_user on custom_change for char=%s: preserving base outfit and applying state_note update",
+                                cid,
+                            )
+                        preserved_wid = base.get("wardrobe_item_id")
+                        if preserved_wid:
+                            existing_item = await get_wardrobe_item(db, str(preserved_wid), character_id=cid)
+                            if existing_item is None:
+                                preserved_wid = None
+                        preserved_name = str(base.get("name") or "") or chg_name
+                        preserved_desc = str(base.get("description") or "") or chg_desc or preserved_name
+                        preserved_cat = _normalize_category(
+                            base.get("category") or chg.get("category"),
                             default="outdoor",
-                        ),
-                        description=chg_desc or str(base.get("description") or chg_name),
-                        visual_tags=chg_vtags or (str(base.get("visual_tags") or "") if keep_base else ""),
-                        accessories_text=acc_text,
-                        state_note=state_note,
-                        image_asset_id=base.get("image_asset_id") if keep_base else None,
-                        image_etag=base.get("image_etag") if keep_base else None,
-                        source="chat_change",
-                        trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
-                    )
+                        )
+                        preserved_vtags = chg_vtags or str(base.get("visual_tags") or "")
+                        if acc_text:
+                            preserved_acc = acc_text
+                        elif state_note_changed or (base_locked and not keep_base):
+                            preserved_acc = str(base.get("accessories_text") or "")
+                        else:
+                            preserved_acc = acc_text
+                        wear_res = await wear_outfit_if_unchanged(
+                            db,
+                            cid,
+                            expected_updated_at=snap_updated_at,
+                            expected_fingerprint=snap_fp,
+                            increment_wear_count=False,
+                            forbid_override_if_locked=False,
+                            skip_if_dressed_for_message=True,
+                            wardrobe_item_id=preserved_wid,
+                            name=preserved_name,
+                            category=preserved_cat,
+                            description=preserved_desc,
+                            visual_tags=preserved_vtags,
+                            accessories_text=preserved_acc,
+                            state_note=state_note,
+                            image_asset_id=base.get("image_asset_id"),
+                            image_etag=base.get("image_etag"),
+                            image_style=str(base.get("image_style") or ""),
+                            source="chat_change",
+                            locked_by_user=base_locked,
+                            trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
+                        )
+                    else:
+                        wear_res = await wear_outfit_if_unchanged(
+                            db,
+                            cid,
+                            expected_updated_at=snap_updated_at,
+                            expected_fingerprint=snap_fp,
+                            forbid_override_if_locked=True,
+                            skip_if_dressed_for_message=True,
+                            wardrobe_item_id=None,
+                            name=chg_name or str(base.get("name") or ""),
+                            category=_normalize_category(chg.get("category"), default="outdoor"),
+                            description=chg_desc or str(base.get("description") or chg_name),
+                            visual_tags=chg_vtags,
+                            accessories_text=acc_text,
+                            state_note=state_note,
+                            image_asset_id=None,
+                            image_etag=None,
+                            source="chat_change",
+                            trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
+                        )
                 else:
                     logger.warning("Ignored unknown outfit change action=%r for char=%s", action, cid)
                     continue
 
+                if str(wear_res.get("status") or "applied") != "applied":
+                    logger.info(
+                        "Skipped stale/locked chat outfit write via CAS: char=%s action=%s status=%s",
+                        cid,
+                        action,
+                        wear_res.get("status"),
+                    )
+                    continue
+
                 cur_outfit, _log = _unpack_wear_result(wear_res)
                 current_outfit_map[cid] = cur_outfit
+                outfit_snapshot_map[cid] = (
+                    str(cur_outfit.get("updated_at") or "") if cur_outfit else "",
+                    compute_outfit_fingerprint(cur_outfit),
+                )
                 outfit_evt = {
                     "character_id": cid,
                     "current_outfit": cur_outfit,

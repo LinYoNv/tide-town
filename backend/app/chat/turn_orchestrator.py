@@ -125,7 +125,10 @@ def _has_future_schedule_time_cue(user_text: str, reply_text: str = "") -> bool:
                 combined = f"{user_text or ''}\n{reply_text or ''}"
                 return bool(shared_fn(combined))
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Fallback to local future time cue regex (schedule_service lookup failed): %r", exc)
+        logger.debug(
+            "Fallback to local future time cue regex (schedule_service lookup failed): err_type=%s",
+            type(exc).__name__,
+        )
     combined_text = f"{user_text or ''}\n{reply_text or ''}"
     return bool(combined_text.strip() and _FUTURE_SCHEDULE_TIME_CUE_RE.search(combined_text))
 
@@ -862,6 +865,24 @@ class _CharacterDraft:
         return payload
 
 
+def _is_transit_physically_departed(active_transit: Any, room_id: str) -> bool:
+    """Return True if an active transit means the character has physically departed ``room_id``.
+
+    During ``phase == "dressing"``, the character is still physically preparing inside
+    ``from_room_id`` and has NOT left the origin room yet.
+    """
+    if not isinstance(active_transit, dict):
+        return False
+    if active_transit.get("to_room_id") == room_id:
+        return False
+    phase = str(active_transit.get("phase") or "").strip().lower()
+    if phase == "dressing":
+        from_room = str(active_transit.get("from_room_id") or "").strip()
+        if not from_room or from_room == room_id:
+            return False
+    return True
+
+
 @dataclass
 class _RoomGenerationRun:
     run_id: str
@@ -875,6 +896,8 @@ class _RoomGenerationRun:
     task: asyncio.Task[Any] | None = None
     drafts: dict[str, _CharacterDraft] = field(default_factory=dict)
     active_draft_by_char: dict[str, str] = field(default_factory=dict)
+    stage: str = "selecting"  # selecting | streaming | relay_deciding | finishing
+    pending_target_ids: list[str] = field(default_factory=list)
     subscribers: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
     finished: bool = False
     stopped: bool = False
@@ -1014,9 +1037,9 @@ class TurnOrchestrator:
                         cancel_dec_fn(clean_room_id)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        "encounter_service.cancel_pending_room_decision failed (room_id=%s): %s",
+                        "encounter_service.cancel_pending_room_decision failed (room_id=%s err_type=%s)",
                         clean_room_id,
-                        exc,
+                        type(exc).__name__,
                     )
         entries = self._encounter_tasks.pop(room_key, None)
         if not entries:
@@ -1059,9 +1082,9 @@ class TurnOrchestrator:
             notify_fn(clean_room)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "encounter_service.notify_user_room_message failed (room_id=%s): %s",
+                "encounter_service.notify_user_room_message failed (room_id=%s err_type=%s)",
                 clean_room,
-                exc,
+                type(exc).__name__,
             )
 
     def _enrich_message_for_broadcast(self, msg: Any) -> Any:
@@ -1089,7 +1112,11 @@ class TurnOrchestrator:
             active_wid = await get_active_world_id(self.db)
             notify_fn(active_wid, room_id)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("tv_service.notify_user_activity failed (room_id=%s): %s", room_id, exc)
+            logger.warning(
+                "tv_service.notify_user_activity failed (room_id=%s err_type=%s)",
+                room_id,
+                type(exc).__name__,
+            )
 
     async def _resolve_active_tv_tag(
         self,
@@ -1109,7 +1136,11 @@ class TurnOrchestrator:
             tag = await res if inspect.isawaitable(res) else res
             return tag if isinstance(tag, dict) else None
         except Exception as exc:  # noqa: BLE001
-            logger.warning("tv_service.get_active_tv_tag failed (room_id=%s): %s", room_id, exc)
+            logger.warning(
+                "tv_service.get_active_tv_tag failed (room_id=%s err_type=%s)",
+                room_id,
+                type(exc).__name__,
+            )
             return None
 
     async def _resolve_ephemeral_tv_images(
@@ -1131,9 +1162,9 @@ class TurnOrchestrator:
             return list(frames) if isinstance(frames, list) else []
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "tv_service.get_ephemeral_frame_for_chat failed (room_id=%s): %s",
+                "tv_service.get_ephemeral_frame_for_chat failed (room_id=%s err_type=%s)",
                 room_id,
-                exc,
+                type(exc).__name__,
             )
             return []
 
@@ -1161,7 +1192,11 @@ class TurnOrchestrator:
                 (int(message_id), world_id, room_id, tv_title, source_kind, utc_now_iso()),
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed persisting tv_message_tags for message_id=%s: %s", message_id, exc)
+            logger.warning(
+                "Failed persisting tv_message_tags for message_id=%s err_type=%s",
+                message_id,
+                type(exc).__name__,
+            )
 
     # ------------------------------------------------------------------
     # Background run lifecycle, active draft inspection & explicit stop
@@ -1205,16 +1240,35 @@ class TurnOrchestrator:
                 "drafts": [],
             }
 
+        latest_run = runs[-1]
         drafts: list[dict[str, Any]] = []
+        streaming_char_ids: set[str] = set()
         for run in runs:
             for draft in run.drafts.values():
                 if draft.status == "streaming":
                     drafts.append(draft.to_public_dict())
+                    streaming_char_ids.add(draft.character_id)
+
+        pending_target_ids = _dedupe_str_ids(
+            [
+                cid
+                for run in runs
+                for cid in run.pending_target_ids
+                if cid not in streaming_char_ids
+            ]
+        )
+        effective_stage = latest_run.stage
+        if drafts:
+            effective_stage = "streaming"
+        elif effective_stage not in ("selecting", "streaming", "relay_deciding", "finishing"):
+            effective_stage = "selecting"
 
         return {
             "active": True,
             "room_key": room_key,
-            "run_id": runs[-1].run_id,
+            "run_id": latest_run.run_id,
+            "stage": effective_stage,
+            "pending_target_ids": pending_target_ids,
             "drafts": drafts,
         }
 
@@ -1297,7 +1351,11 @@ class TurnOrchestrator:
             if inspect.isawaitable(res):
                 await res
         except Exception as exc:
-            logger.warning("WS broadcast failed for event=%s: %s", event_type, exc)
+            logger.warning(
+                "WS broadcast failed for event=%s err_type=%s",
+                event_type,
+                type(exc).__name__,
+            )
 
     async def _emit_run_event(
         self,
@@ -1320,13 +1378,34 @@ class TurnOrchestrator:
                     return run.drafts[active_did]
             return None
 
-        if evt_type == "character_start":
+        if evt_type == "air_decision":
+            raw_targets = evt.get("targets") or []
+            targets = _dedupe_str_ids(
+                [str(t).strip() for t in raw_targets if str(t or "").strip()]
+            )
+            run.pending_target_ids = list(targets)
+            run.stage = "streaming" if targets else "finishing"
+        elif evt_type == "relay_deciding":
+            run.stage = "relay_deciding"
+            run.pending_target_ids.clear()
+            await self._broadcast_ws(
+                "chat.relay_deciding",
+                {
+                    "run_id": run.run_id,
+                    "room_key": run.room_key,
+                    "channel": run.channel,
+                },
+            )
+        elif evt_type == "character_start":
             cid = str(evt.get("character_id") or "")
             cname = str(evt.get("character_name") or "")
             is_followup = bool(evt.get("is_followup", False))
             followup_style = str(evt.get("followup_style") or "").strip() or None
             replaced_draft_id = str(evt.get("replaced_draft_id") or "").strip() or None
             if cid:
+                if cid in run.pending_target_ids:
+                    run.pending_target_ids = [x for x in run.pending_target_ids if x != cid]
+                run.stage = "streaming"
                 if replaced_draft_id and replaced_draft_id in run.drafts:
                     prev_replaced = run.drafts[replaced_draft_id]
                     if prev_replaced.status == "streaming":
@@ -1422,6 +1501,8 @@ class TurnOrchestrator:
                 )
         elif evt_type == "character_done":
             cid = str(evt.get("character_id") or "")
+            if cid and cid in run.pending_target_ids:
+                run.pending_target_ids = [x for x in run.pending_target_ids if x != cid]
             silent = bool(evt.get("silent", False))
             followup_style = str(evt.get("followup_style") or "").strip() or None
             draft = _resolve_active_draft(cid, evt.get("draft_id")) if cid else None
@@ -1481,6 +1562,8 @@ class TurnOrchestrator:
         elif evt_type == "error":
             cid = evt.get("character_id")
             if isinstance(cid, str) and cid:
+                if cid in run.pending_target_ids:
+                    run.pending_target_ids = [x for x in run.pending_target_ids if x != cid]
                 draft = _resolve_active_draft(cid, evt.get("draft_id"))
                 if draft is not None:
                     draft.status = "error"
@@ -1499,14 +1582,21 @@ class TurnOrchestrator:
                     "trace_id": evt.get("trace_id"),
                 },
             )
+        elif evt_type == "done":
+            run.stage = "finishing"
+            run.pending_target_ids.clear()
         elif evt_type == "superseded":
             run.superseded = True
+            run.stage = "finishing"
+            run.pending_target_ids.clear()
             for draft in run.drafts.values():
                 if draft.status == "streaming":
                     draft.status = "stopped"
             run.active_draft_by_char.clear()
         elif evt_type == "stopped":
             run.stopped = True
+            run.stage = "finishing"
+            run.pending_target_ids.clear()
             for draft in run.drafts.values():
                 if draft.status == "streaming":
                     draft.status = "stopped"
@@ -1514,6 +1604,8 @@ class TurnOrchestrator:
 
     async def _finalize_run(self, run: _RoomGenerationRun) -> None:
         run.finished = True
+        run.stage = "finishing"
+        run.pending_target_ids.clear()
         for draft in run.drafts.values():
             if draft.status == "streaming":
                 draft.status = (
@@ -1589,7 +1681,11 @@ class TurnOrchestrator:
                         cfg = res
                         break
                 except Exception as exc:
-                    logger.warning("Failed reading TTS voice config via %s: %s", getter_name, exc)
+                    logger.warning(
+                        "Failed reading TTS voice config via %s err_type=%s",
+                        getter_name,
+                        type(exc).__name__,
+                    )
                     return defaults
 
         if cfg is None:
@@ -1628,7 +1724,11 @@ class TurnOrchestrator:
         try:
             raw = await self.db.get_config(VOICE_META_CONFIG_KEY, {})
         except Exception as exc:
-            logger.warning("Failed reading system_config.%s: %s", VOICE_META_CONFIG_KEY, exc)
+            logger.warning(
+                "Failed reading system_config.%s err_type=%s",
+                VOICE_META_CONFIG_KEY,
+                type(exc).__name__,
+            )
             return {}
         if not isinstance(raw, dict):
             logger.warning("Expected dict in system_config.%s, got %s", VOICE_META_CONFIG_KEY, type(raw).__name__)
@@ -1686,11 +1786,10 @@ class TurnOrchestrator:
             except Exception as exc:
                 logger.error(
                     "Aborting system_config.%s write for message_id=%s due to read/write error "
-                    "(existing history preserved): %s",
+                    "(existing history preserved) err_type=%s",
                     VOICE_META_CONFIG_KEY,
                     key,
-                    exc,
-                    exc_info=True,
+                    type(exc).__name__,
                 )
 
     async def _is_proactive_voice_in_cooldown(
@@ -1832,9 +1931,9 @@ class TurnOrchestrator:
                 await res
         except Exception as exc:
             logger.warning(
-                "proactive_engine.on_user_message_arrived failed for chars=%s: %s",
+                "proactive_engine.on_user_message_arrived failed for chars=%s err_type=%s",
                 targets,
-                exc,
+                type(exc).__name__,
             )
 
     def _on_post_turn_task_done(self, task: asyncio.Task[Any]) -> None:
@@ -1845,9 +1944,8 @@ class TurnOrchestrator:
         exc = task.exception()
         if exc is not None:
             logger.error(
-                "Unhandled exception in post-turn background task: %s",
-                exc,
-                exc_info=(type(exc), exc, exc.__traceback__),
+                "Unhandled exception in post-turn background task err_type=%s",
+                type(exc).__name__,
             )
 
     def _schedule_post_turn(
@@ -1923,13 +2021,12 @@ class TurnOrchestrator:
                 )
             except Exception as exc:
                 logger.warning(
-                    "Post-turn hook '%s' failed for char=%s room_key=%s trigger_msg=%s: %s",
+                    "Post-turn hook '%s' failed for char=%s room_key=%s trigger_msg=%s err_type=%s",
                     name,
                     char_id,
                     room_key,
                     trigger_message_id,
-                    exc,
-                    exc_info=True,
+                    type(exc).__name__,
                 )
 
         async def _hook_reinforce() -> None:
@@ -2182,14 +2279,13 @@ class TurnOrchestrator:
                     return
                 err_msg = exc.message if isinstance(exc, AppError) else (str(exc) or "语音合成失败")
                 logger.warning(
-                    "Async voice TTS synthesis failed: char=%s room_key=%s msg_id=%s source=%s target_sec=%s err=%s",
+                    "Async voice TTS synthesis failed: char=%s room_key=%s msg_id=%s source=%s target_sec=%s err_type=%s",
                     char_id,
                     room_key,
                     reply_message_id,
                     voice_source,
                     target_sec,
-                    err_msg,
-                    exc_info=not isinstance(exc, AppError),
+                    type(exc).__name__,
                 )
                 await self._broadcast_ws(
                     "message.audio_failed",
@@ -2286,12 +2382,11 @@ class TurnOrchestrator:
                         return
                     err_msg = exc.message if isinstance(exc, AppError) else (str(exc) or "语音合成失败")
                     logger.warning(
-                        "Auto-TTS synthesis failed: char=%s room_key=%s msg_id=%s err=%s",
+                        "Auto-TTS synthesis failed: char=%s room_key=%s msg_id=%s err_type=%s",
                         char_id,
                         room_key,
                         reply_message_id,
-                        err_msg,
-                        exc_info=not isinstance(exc, AppError),
+                        type(exc).__name__,
                     )
                     await self._broadcast_ws(
                         "message.audio_failed",
@@ -2384,11 +2479,10 @@ class TurnOrchestrator:
                 for res in results:
                     if isinstance(res, Exception):
                         logger.warning(
-                            "Unexpected exception in post-turn gather for char=%s room_key=%s: %s",
+                            "Unexpected exception in post-turn gather for char=%s room_key=%s err_type=%s",
                             char_id,
                             room_key,
-                            res,
-                            exc_info=(type(res), res, res.__traceback__),
+                            type(res).__name__,
                         )
 
         task = asyncio.create_task(_runner())
@@ -2402,22 +2496,30 @@ class TurnOrchestrator:
         room_key: str,
         room_char_ids: list[str],
         outcomes: list[dict[str, Any]],
+        followup_outcomes: list[dict[str, Any]] | None = None,
         pre_decision: Any = None,
+        pre_turn_outfit_snapshots: dict[str, dict[str, str]] | None = None,
         allow_standalone_decision: bool = True,
     ) -> asyncio.Task[Any] | None:
         """Schedule exactly ONE room-level async wardrobe/gift extraction task per completed turn."""
         if self.wardrobe_service is None:
             return None
 
-        valid_outcomes = [
-            o
-            for o in outcomes
-            if isinstance(o, dict)
-            and not o.get("is_followup")
-            and not o.get("aborted")
-            and not o.get("silent")
-            and o.get("saved_msg") is not None
-        ]
+        valid_outcomes: list[dict[str, Any]] = []
+        seen_outcome_ids: set[int] = set()
+        for o in (*outcomes, *(followup_outcomes or ())):
+            if not isinstance(o, dict):
+                continue
+            oid = id(o)
+            if oid in seen_outcome_ids:
+                continue
+            seen_outcome_ids.add(oid)
+            if (
+                not o.get("aborted")
+                and not o.get("silent")
+                and o.get("saved_msg") is not None
+            ):
+                valid_outcomes.append(o)
         if not valid_outcomes:
             return None
 
@@ -2437,15 +2539,33 @@ class TurnOrchestrator:
         if not clean_room_char_ids:
             clean_room_char_ids = _dedupe_str_ids([r["character_id"] for r in reply_items])
 
-        expected_epochs: dict[str, int] = {
-            str(o["character_id"]): int(o["expected_epoch"])
-            for o in valid_outcomes
-            if o.get("character_id") and o.get("expected_epoch") is not None
-        }
-        anchor = valid_outcomes[-1]
+        expected_epochs: dict[str, int] = {}
+        for o in valid_outcomes:
+            if o.get("character_id") and o.get("expected_epoch") is not None:
+                expected_epochs[str(o["character_id"])] = int(o["expected_epoch"])
+
+        primary_valid = [o for o in valid_outcomes if not o.get("is_followup")]
+        anchor = primary_valid[-1] if primary_valid else valid_outcomes[-1]
         trigger_message_id: int | None = anchor.get("trigger_message_id")
+        if trigger_message_id is None:
+            for o in reversed(valid_outcomes):
+                if o.get("trigger_message_id") is not None:
+                    trigger_message_id = o.get("trigger_message_id")
+                    break
         user_text = str(anchor.get("user_text") or "")
+        if not user_text.strip():
+            for o in reversed(valid_outcomes):
+                ut = str(o.get("user_text") or "")
+                if ut.strip():
+                    user_text = ut
+                    break
         user_attachments = list(anchor.get("user_attachments") or [])
+        if not user_attachments:
+            for o in reversed(valid_outcomes):
+                atts = o.get("user_attachments") or []
+                if atts:
+                    user_attachments = list(atts)
+                    break
 
         async def _wardrobe_runner() -> None:
             try:
@@ -2507,32 +2627,33 @@ class TurnOrchestrator:
                 accepts_pre = _accepts_kwarg(wardrobe_fn, "pre_decision")
                 accepts_dc = _accepts_kwarg(wardrobe_fn, "decision_client")
                 accepts_standalone = _accepts_kwarg(wardrobe_fn, "allow_standalone_decision")
+                accepts_snapshots = _accepts_kwarg(wardrobe_fn, "pre_turn_outfit_snapshots")
                 if accepts_pre and pre_decision is not None:
                     call_kwargs["pre_decision"] = pre_decision
                 if accepts_dc and self.decision_client is not None and allow_standalone_decision:
                     call_kwargs["decision_client"] = self.decision_client
                 if accepts_standalone and not allow_standalone_decision:
                     call_kwargs["allow_standalone_decision"] = False
+                if accepts_snapshots and pre_turn_outfit_snapshots:
+                    call_kwargs["pre_turn_outfit_snapshots"] = dict(pre_turn_outfit_snapshots)
 
                 # Production WardrobeService.process_chat_turn is a thin facade over
                 # wardrobe_ai.process_chat_outfit_turn; if the facade signature doesn't yet forward
-                # pre_decision/decision_client/allow_standalone_decision (and hasn't been monkeypatched
-                # in a test), invoke wardrobe_ai.process_chat_outfit_turn directly so bundled verdicts
-                # and storm-prevention flags actually take effect.
+                # pre_decision/decision_client/allow_standalone_decision/pre_turn_outfit_snapshots
+                # (and hasn't been monkeypatched in a test), invoke wardrobe_ai.process_chat_outfit_turn
+                # directly so bundled verdicts, pre-turn CAS snapshots, and storm-prevention flags
+                # actually take effect.
                 # Keep try/except strictly around import/facade/signature probing so any runtime
                 # exception from ai_fn propagates to the outer warning handler instead of falling
                 # through and executing wardrobe_fn a second time.
                 direct_bridge_fn: Any = None
                 direct_bridge_kwargs: dict[str, Any] = {}
                 ws_for_bridge: Any = None
-                if (
-                    not accepts_pre
-                    and (
-                        pre_decision is not None
-                        or not allow_standalone_decision
-                        or self.decision_client is not None
-                    )
-                ):
+                needs_bridge = (
+                    (not accepts_pre and (pre_decision is not None or not allow_standalone_decision or self.decision_client is not None))
+                    or (bool(pre_turn_outfit_snapshots) and not accepts_snapshots)
+                )
+                if needs_bridge:
                     try:
                         from app.world import wardrobe_ai as _wardrobe_ai_mod
                         from app.world.wardrobe_service import WardrobeService as _WardrobeServiceCls
@@ -2560,13 +2681,17 @@ class TurnOrchestrator:
                                 ai_fn, "allow_standalone_decision"
                             ):
                                 ai_kwargs["allow_standalone_decision"] = False
+                            if pre_turn_outfit_snapshots and _accepts_kwarg(
+                                ai_fn, "pre_turn_outfit_snapshots"
+                            ):
+                                ai_kwargs["pre_turn_outfit_snapshots"] = dict(pre_turn_outfit_snapshots)
                             direct_bridge_fn = ai_fn
                             direct_bridge_kwargs = ai_kwargs
                             ws_for_bridge = ws
                     except Exception as bridge_exc:  # noqa: BLE001
                         logger.debug(
-                            "Wardrobe direct pre_decision bridge probe skipped; falling back to facade: %r",
-                            bridge_exc,
+                            "Wardrobe direct pre_decision bridge probe skipped; falling back to facade: err_type=%s",
+                            type(bridge_exc).__name__,
                         )
 
                 if direct_bridge_fn is not None:
@@ -2583,10 +2708,10 @@ class TurnOrchestrator:
                         await res
             except Exception as exc:
                 logger.warning(
-                    "Post-turn room wardrobe task failed for room_key=%s trigger_msg=%s: %s",
+                    "Post-turn room wardrobe task failed for room_key=%s trigger_msg=%s err_type=%s",
                     room_key,
                     trigger_message_id,
-                    exc,
+                    type(exc).__name__,
                 )
 
         task = asyncio.create_task(_wardrobe_runner())
@@ -2642,9 +2767,9 @@ class TurnOrchestrator:
             )
         except Exception as exc:
             logger.warning(
-                "Failed loading recent room messages for image intent (room_key=%s): %s",
+                "Failed loading recent room messages for image intent (room_key=%s err_type=%s)",
                 room_key,
-                exc,
+                type(exc).__name__,
             )
             return []
 
@@ -2722,10 +2847,10 @@ class TurnOrchestrator:
                             )
                 except Exception as exc:
                     logger.warning(
-                        "Blocked quoted reply_to id=%s after visibility check failure (room_key=%s): %s",
+                        "Blocked quoted reply_to id=%s after visibility check failure (room_key=%s err_type=%s)",
                         quoted_id,
                         room_key,
-                        exc,
+                        type(exc).__name__,
                     )
                 if quote_visible:
                     quoted_item = {
@@ -2756,7 +2881,10 @@ class TurnOrchestrator:
             if inspect.isawaitable(raw_cfg):
                 raw_cfg = await raw_cfg
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed checking image_gen_service.get_raw_config(): %s", exc)
+            logger.warning(
+                "Failed checking image_gen_service.get_raw_config() err_type=%s",
+                type(exc).__name__,
+            )
             return False, "config_read_error"
         if not isinstance(raw_cfg, dict) or not raw_cfg.get("enabled"):
             return False, "image_gen_disabled"
@@ -2936,10 +3064,10 @@ class TurnOrchestrator:
                             effective_reply_to = dict(trig_msg["reply_to"])
                     except Exception as exc:
                         logger.warning(
-                            "Failed loading trigger message reply_to (trigger_msg=%s room_key=%s): %s",
+                            "Failed loading trigger message reply_to (trigger_msg=%s room_key=%s err_type=%s)",
                             trigger_message_id,
                             room_key,
-                            exc,
+                            type(exc).__name__,
                         )
 
                 if pre_recent_messages is not None:
@@ -3176,14 +3304,13 @@ class TurnOrchestrator:
             except Exception as exc:
                 logger.warning(
                     "Auto chat image task failed (isolated from main chat): "
-                    "room_key=%s channel=%s mode=%s reason=%s trigger_msg=%s user_text_preview=%r err=%s",
+                    "room_key=%s channel=%s mode=%s reason=%s trigger_msg=%s err_type=%s",
                     room_key,
                     effective_channel,
                     mode,
                     intent_reason,
                     trigger_message_id,
-                    user_text_preview,
-                    exc,
+                    type(exc).__name__,
                 )
 
         task = asyncio.create_task(_image_runner())
@@ -3352,7 +3479,11 @@ class TurnOrchestrator:
                 for r in rows
             ]
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Skipped loading single-char wardrobe items for post-turn decision (char=%s): %r", cid, exc)
+            logger.debug(
+                "Skipped loading single-char wardrobe items for post-turn decision (char=%s): err_type=%s",
+                cid,
+                type(exc).__name__,
+            )
             return []
 
     def _flush_aborted_turn_deferred_hooks(self, outcomes: list[dict[str, Any]]) -> None:
@@ -3459,6 +3590,58 @@ class TurnOrchestrator:
             attempted_schedule_chars: set[str] = set()
             attempted_wardrobe_text = False
             bundle_decision_attempted = False
+            pre_decision_outfit_snapshots: dict[str, dict[str, str]] = {}
+
+            # T50/T51/T62: Capture pre-turn outfit snapshots strictly BEFORE any unified decision or
+            # fallback wardrobe extraction (including empty/None initial outfit sentinel), and fail
+            # closed with UNAVAILABLE_OUTFIT_FINGERPRINT if a read fails so a decision timeout or
+            # unlocked manual outfit change can NEVER fall back to re-reading a post-manual baseline.
+            if self.wardrobe_service is not None and valid_any and clean_room_char_ids:
+                _unavailable_fp = "__snapshot_unavailable__"
+                try:
+                    from app.world import wardrobe_store as _wardrobe_store_mod
+
+                    _compute_outfit_fp = _wardrobe_store_mod.compute_outfit_fingerprint
+                    _get_cur_outfit = _wardrobe_store_mod.get_current_outfit
+                    _unavailable_fp = str(
+                        getattr(_wardrobe_store_mod, "UNAVAILABLE_OUTFIT_FINGERPRINT", _unavailable_fp)
+                        or _unavailable_fp
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "Pre-turn outfit snapshot import failed (room_key=%s err_type=%s); "
+                        "marking %d char(s) snapshot unavailable",
+                        room_key,
+                        type(exc).__name__,
+                        len(clean_room_char_ids),
+                    )
+                    for _cid in clean_room_char_ids:
+                        pre_decision_outfit_snapshots[_cid] = {
+                            "updated_at": "",
+                            "fingerprint": _unavailable_fp,
+                        }
+                else:
+                    for _cid in clean_room_char_ids:
+                        try:
+                            _cur_out = await _get_cur_outfit(self.db, _cid)
+                            pre_decision_outfit_snapshots[_cid] = {
+                                "updated_at": str(_cur_out.get("updated_at") or "") if _cur_out is not None else "",
+                                "fingerprint": _compute_outfit_fp(_cur_out),
+                            }
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "Pre-turn outfit snapshot capture failed (room_key=%s char=%s err_type=%s); "
+                                "failing closed",
+                                room_key,
+                                _cid,
+                                type(exc).__name__,
+                            )
+                            pre_decision_outfit_snapshots[_cid] = {
+                                "updated_at": "",
+                                "fingerprint": _unavailable_fp,
+                            }
 
             try:
                 # Check image_gen enabled FIRST (0 overhead when disabled, never enters decision questions)
@@ -3482,10 +3665,11 @@ class TurnOrchestrator:
                                 pre_img_reply_to = dict(trig_msg["reply_to"])
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(
-                                "Failed loading trigger reply_to in post-turn bundle (trigger_msg=%s room_key=%s): %s",
+                                "Failed loading trigger reply_to in post-turn bundle "
+                                "(trigger_msg=%s room_key=%s err_type=%s)",
                                 trigger_message_id,
                                 room_key,
-                                exc,
+                                type(exc).__name__,
                             )
 
                     # Image subdomain candidate (ONLY when image_enabled == True AND Gate 1 hits)
@@ -3518,7 +3702,7 @@ class TurnOrchestrator:
                     # Pure-text wardrobe subdomain candidate (STRICTLY excluded when images/lookback present)
                     check_wardrobe_text = False
                     single_char_wardrobe_items: list[dict[str, Any]] | None = None
-                    if self.wardrobe_service is not None and valid_primary:
+                    if self.wardrobe_service is not None and valid_any:
                         has_direct_images = any(
                             isinstance(att, dict)
                             and bool(att.get("upload_id") or att.get("id") or att.get("path") or att.get("url"))
@@ -3532,14 +3716,14 @@ class TurnOrchestrator:
 
                             has_lookback = _needs_photo_lb(effective_user_text or "")
                             if not has_direct_images and not has_lookback:
-                                primary_reply_texts = [
+                                all_reply_texts = [
                                     str(o.get("content") or "").strip()
-                                    for o in valid_primary
+                                    for o in valid_any
                                     if str(o.get("content") or "").strip()
                                 ]
                                 matched_w, _w_reason = _needs_outfit_proc(
                                     effective_user_text or "",
-                                    primary_reply_texts,
+                                    all_reply_texts,
                                     False,
                                 )
                                 if matched_w:
@@ -3551,7 +3735,10 @@ class TurnOrchestrator:
                                             )
                                         )
                         except Exception as exc:  # noqa: BLE001
-                            logger.debug("Wardrobe text candidate pre-check failed: %r", exc)
+                            logger.debug(
+                                "Wardrobe text candidate pre-check failed: err_type=%s",
+                                type(exc).__name__,
+                            )
                     attempted_wardrobe_text = bool(check_wardrobe_text)
 
                     # Memory curation subdomain candidate (0ms router OR non-trivial user text for recall)
@@ -3665,16 +3852,24 @@ class TurnOrchestrator:
                         self.decision_client,
                         **bundle_call_kwargs,
                     )
+                    if (
+                        bundle is not None
+                        and bundle.wardrobe is not None
+                        and pre_decision_outfit_snapshots
+                    ):
+                        if isinstance(bundle.wardrobe, dict):
+                            bundle.wardrobe["outfit_snapshots"] = dict(pre_decision_outfit_snapshots)
+                        elif hasattr(bundle.wardrobe, "outfit_snapshots"):
+                            bundle.wardrobe.outfit_snapshots = dict(pre_decision_outfit_snapshots)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "Post-turn room decision pre-evaluation failed (room_key=%s trigger_msg=%s): %s; "
+                    "Post-turn room decision pre-evaluation failed (room_key=%s trigger_msg=%s err_type=%s); "
                     "continuing with native post-turn hooks",
                     room_key,
                     trigger_message_id,
-                    exc,
-                    exc_info=True,
+                    type(exc).__name__,
                 )
                 bundle = None
 
@@ -3712,10 +3907,11 @@ class TurnOrchestrator:
                         return
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        "Post-turn room bundle recall fence check failed (room_key=%s trigger_msg=%s): %s",
+                        "Post-turn room bundle recall fence check failed "
+                        "(room_key=%s trigger_msg=%s err_type=%s)",
                         room_key,
                         trigger_message_id,
-                        exc,
+                        type(exc).__name__,
                     )
 
             if expected_epochs:
@@ -3742,10 +3938,11 @@ class TurnOrchestrator:
                             return
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        "Post-turn room bundle input_epoch fence check failed (room_key=%s trigger_msg=%s): %s",
+                        "Post-turn room bundle input_epoch fence check failed "
+                        "(room_key=%s trigger_msg=%s err_type=%s)",
                         room_key,
                         trigger_message_id,
-                        exc,
+                        type(exc).__name__,
                     )
 
             spawned: list[asyncio.Task[Any]] = []
@@ -3776,7 +3973,9 @@ class TurnOrchestrator:
                 room_key=room_key,
                 room_char_ids=clean_room_char_ids,
                 outcomes=outcomes,
+                followup_outcomes=followup_outcomes,
                 pre_decision=bundle.wardrobe if bundle is not None else None,
+                pre_turn_outfit_snapshots=pre_decision_outfit_snapshots or None,
                 allow_standalone_decision=allow_wardrobe_standalone,
             )
             if isinstance(wt, asyncio.Task):
@@ -4004,11 +4203,11 @@ class TurnOrchestrator:
                 await res
         except Exception as exc:
             logger.warning(
-                "rest_gate.record_deferred_phone_message failed (char=%s room_key=%s seq=%s): %s",
+                "rest_gate.record_deferred_phone_message failed (char=%s room_key=%s seq=%s err_type=%s)",
                 character_id,
                 room_key,
                 msg_seq,
-                exc,
+                type(exc).__name__,
             )
 
     async def _clear_wakeup_pending(
@@ -4033,11 +4232,11 @@ class TurnOrchestrator:
                 await res
         except Exception as exc:
             logger.warning(
-                "rest_gate.clear_wakeup_pending failed (char=%s room_key=%s up_to_seq=%s): %s",
+                "rest_gate.clear_wakeup_pending failed (char=%s room_key=%s up_to_seq=%s err_type=%s)",
                 character_id,
                 room_key,
                 up_to_seq,
-                exc,
+                type(exc).__name__,
             )
 
     async def _record_manual_wake_timestamps(
@@ -4060,9 +4259,9 @@ class TurnOrchestrator:
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Failed recording manual wake hold timestamps for char_ids=%s: %s",
+                "Failed recording manual wake hold timestamps for char_ids=%s err_type=%s",
                 clean,
-                exc,
+                type(exc).__name__,
             )
 
     async def _wake_in_person_characters(
@@ -4094,9 +4293,9 @@ class TurnOrchestrator:
                     updated = True
                 except Exception as exc:
                     logger.warning(
-                        "rest_gate.set_sleep_state failed while waking char=%s in_person (%s); falling back to DB update",
+                        "rest_gate.set_sleep_state failed while waking char=%s in_person err_type=%s; falling back to DB update",
                         cid,
-                        exc,
+                        type(exc).__name__,
                     )
             if not updated:
                 await self.db.execute_write(
@@ -4161,10 +4360,7 @@ class TurnOrchestrator:
                 cid = str(row["id"])
                 if callable(get_transit):
                     active_transit = get_transit(cid)
-                    if (
-                        isinstance(active_transit, dict)
-                        and active_transit.get("to_room_id") != effective_room_id
-                    ):
+                    if _is_transit_physically_departed(active_transit, effective_room_id):
                         continue
                 discovered.append(cid)
             if discovered:
@@ -4384,10 +4580,9 @@ class TurnOrchestrator:
                 )
                 return _SLEEP_DECISION_CANCELLED, []
             logger.warning(
-                "In-person sleep wake decision failed (%s, room_key=%s): %s; falling back to 0ms regex",
+                "In-person sleep wake decision failed (err_type=%s, room_key=%s); falling back to 0ms regex",
                 type(exc).__name__,
                 room_key,
-                exc,
             )
             return None
         finally:
@@ -4829,10 +5024,7 @@ class TurnOrchestrator:
                 return False
             if callable(get_transit):
                 active_transit = get_transit(cid)
-                if (
-                    isinstance(active_transit, dict)
-                    and active_transit.get("to_room_id") != user_room_id
-                ):
+                if _is_transit_physically_departed(active_transit, user_room_id):
                     return False
             return True
 
@@ -4921,11 +5113,10 @@ class TurnOrchestrator:
                         reverted_slot_ids.append(cid)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        "Failed to retain active schedule slot in room_id=%s for char=%s after walk cancel: %s",
+                        "Failed to retain active schedule slot in room_id=%s for char=%s after walk cancel err_type=%s",
                         clean_room_id,
                         cid,
-                        exc,
-                        exc_info=True,
+                        type(exc).__name__,
                     )
 
         logger.info(
@@ -5464,9 +5655,8 @@ class TurnOrchestrator:
                                 )
                             except AppError as exc:
                                 logger.info(
-                                    "Directed scene rejected (%s: %s); falling back to normal chat in room_key=%s",
+                                    "Directed scene rejected (code=%s); falling back to normal chat in room_key=%s",
                                     exc.code,
-                                    exc.message,
                                     room_key,
                                 )
                             else:
@@ -5511,6 +5701,7 @@ class TurnOrchestrator:
                         trigger_message_id=user_msg_id,
                         merged_from_superseded=merged_from_superseded,
                         allow_immediate_move=(user_msg_id is not None),
+                        run_state=run,
                     ):
                         await self._emit_run_event(run, event)
             except asyncio.CancelledError:
@@ -5532,10 +5723,11 @@ class TurnOrchestrator:
                     },
                 )
             except Exception as exc:
-                logger.exception(
-                    "Unhandled error in background send_turn: room_key=%s run_id=%s",
+                logger.error(
+                    "Unhandled error in background send_turn: room_key=%s run_id=%s err_type=%s",
                     room_key,
                     run.run_id,
+                    type(exc).__name__,
                 )
                 await self._emit_run_event(
                     run,
@@ -5635,10 +5827,7 @@ class TurnOrchestrator:
                 continue
             if callable(get_transit):
                 active_transit = get_transit(cid)
-                if (
-                    isinstance(active_transit, dict)
-                    and active_transit.get("to_room_id") != clean_room_id
-                ):
+                if _is_transit_physically_departed(active_transit, clean_room_id):
                     continue
             present_ids.append(cid)
             if str(row["sleep_state"] or "awake").strip().lower() == "asleep":
@@ -5935,6 +6124,7 @@ class TurnOrchestrator:
                         reply_to=user_reply_to,
                         trigger_message_id=resolved_msg_id,
                         allow_immediate_move=(resolved_msg_id is not None),
+                        run_state=run,
                     ):
                         await self._emit_run_event(run, event)
             except asyncio.CancelledError:
@@ -5956,10 +6146,11 @@ class TurnOrchestrator:
                     },
                 )
             except Exception as exc:
-                logger.exception(
-                    "Unhandled error in background wake_in_person_room: room_key=%s run_id=%s",
+                logger.error(
+                    "Unhandled error in background wake_in_person_room: room_key=%s run_id=%s err_type=%s",
                     clean_room_key,
                     run.run_id,
+                    type(exc).__name__,
                 )
                 await self._emit_run_event(
                     run,
@@ -6086,7 +6277,11 @@ class TurnOrchestrator:
                     try:
                         cancel_fn(cid)
                     except Exception as exc:
-                        logger.warning("Failed cancelling pending summarization for %s: %s", cid, exc)
+                        logger.warning(
+                            "Failed cancelling pending summarization for %s err_type=%s",
+                            cid,
+                            type(exc).__name__,
+                        )
 
         regen_trigger_msg_id: int | None = None
         regen_user_content = ""
@@ -6161,6 +6356,7 @@ class TurnOrchestrator:
                         allow_auto_image=False,
                         trigger_message_id=regen_trigger_msg_id,
                         allow_immediate_move=(regen_trigger_msg_id is not None),
+                        run_state=run,
                     ):
                         await self._emit_run_event(run, event)
             except asyncio.CancelledError:
@@ -6181,10 +6377,11 @@ class TurnOrchestrator:
                     },
                 )
             except Exception as exc:
-                logger.exception(
-                    "Unhandled error in background regenerate: room_key=%s run_id=%s",
+                logger.error(
+                    "Unhandled error in background regenerate: room_key=%s run_id=%s err_type=%s",
                     room_key,
                     run.run_id,
+                    type(exc).__name__,
                 )
                 await self._emit_run_event(
                     run,
@@ -6483,10 +6680,11 @@ class TurnOrchestrator:
                 )
                 return _result("failed", fail_reason)
         except Exception as exc:  # noqa: BLE001
-            logger.exception(
-                "Unhandled exception in run_wakeup_catchup_turn: char=%s room_key=%s",
+            logger.error(
+                "Unhandled exception in run_wakeup_catchup_turn: char=%s room_key=%s err_type=%s",
                 character_id,
                 room_key,
+                type(exc).__name__,
             )
             return _result("failed", f"exception:{exc}")
 
@@ -7229,7 +7427,11 @@ class TurnOrchestrator:
                 outcome["aborted"] = True
                 raise
             except Exception as exc:
-                logger.exception("Unexpected error in parallel turn worker for char=%s", cid)
+                logger.error(
+                    "Unexpected error in parallel turn worker for char=%s err_type=%s",
+                    cid,
+                    type(exc).__name__,
+                )
                 outcome["aborted"] = True
                 await event_queue.put(
                     (
@@ -7289,6 +7491,7 @@ class TurnOrchestrator:
         trigger_message_id: int | None = None,
         merged_from_superseded: bool = False,
         allow_immediate_move: bool = False,
+        run_state: _RoomGenerationRun | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Execute character responses while guaranteeing deferred post-turn hooks flush on any exit."""
         tracked_outcome_lists: list[list[dict[str, Any]]] = []
@@ -7309,6 +7512,7 @@ class TurnOrchestrator:
             trigger_message_id=trigger_message_id,
             merged_from_superseded=merged_from_superseded,
             allow_immediate_move=allow_immediate_move,
+            run_state=run_state,
             _tracked_outcome_lists=tracked_outcome_lists,
             _tracked_single_outcomes=tracked_single_outcomes,
         )
@@ -7318,8 +7522,11 @@ class TurnOrchestrator:
         finally:
             try:
                 await inner.aclose()
-            except Exception:  # noqa: BLE001
-                logger.debug("Ignoring error closing inner character response stream", exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "Ignoring error closing inner character response stream err_type=%s",
+                    type(exc).__name__,
+                )
             finally:
                 for outcome_list in tracked_outcome_lists:
                     self._flush_aborted_turn_deferred_hooks(outcome_list)
@@ -7343,6 +7550,7 @@ class TurnOrchestrator:
         trigger_message_id: int | None = None,
         merged_from_superseded: bool = False,
         allow_immediate_move: bool = False,
+        run_state: _RoomGenerationRun | None = None,
         _tracked_outcome_lists: list[list[dict[str, Any]]] | None = None,
         _tracked_single_outcomes: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
@@ -7489,6 +7697,9 @@ class TurnOrchestrator:
         # Multi-character AirCoordinator path (room lock already held by caller).
         # Strictly pass awake `deduped_targets` as speaker candidates while preserving
         # `deduped_visible` on persisted replies for symmetric phone:group visibility.
+        if run_state is not None:
+            run_state.stage = "selecting"
+            run_state.pending_target_ids.clear()
         self.air_coordinator.reset_bot_chain(room_key)
         air_user_message = await self._collect_pending_user_turn_text(
             room_key,
@@ -7628,6 +7839,9 @@ class TurnOrchestrator:
             o for o in initial_outcomes if not o.get("silent") and not o.get("aborted")
         ]
         if non_silent_initial and len(deduped_targets) >= 2:
+            if run_state is not None:
+                run_state.stage = "relay_deciding"
+                run_state.pending_target_ids.clear()
             if hasattr(self.air_coordinator, "load_relay_config"):
                 relay_cfg = await self.air_coordinator.load_relay_config()
                 configured_max_chain = int(relay_cfg["max_bot_chain"])
@@ -7718,6 +7932,15 @@ class TurnOrchestrator:
                             and speak_counts.get(p.id, 0) < per_char_cap
                         ]
                         hop_initial_followup = bool(decision.followup) if hop == 0 else False
+                        if run_state is not None:
+                            run_state.stage = "relay_deciding"
+                            run_state.pending_target_ids.clear()
+                        if eligible_profiles and bot_chain_count < configured_max_chain:
+                            yield {
+                                "type": "relay_deciding",
+                                "room_key": room_key,
+                                "run_id": run_state.run_id if run_state is not None else None,
+                            }
                         fu_decision = await self.air_coordinator.decide_followup_speaker(
                             room_key=room_key,
                             speak_counts=dict(speak_counts),
@@ -7793,6 +8016,9 @@ class TurnOrchestrator:
                         followup_outcome: dict[str, Any] = {}
                         if _tracked_single_outcomes is not None:
                             _tracked_single_outcomes.append(followup_outcome)
+                        if run_state is not None:
+                            run_state.pending_target_ids = [next_char_id]
+                            run_state.stage = "streaming"
                         async for evt in self._execute_single_character_turn(
                             char_id=next_char_id,
                             channel=channel,
@@ -7905,6 +8131,15 @@ class TurnOrchestrator:
                     if _accepts_kwarg(eval_fn, "recent_messages"):
                         eval_kwargs["recent_messages"] = recent_messages
 
+                    if run_state is not None:
+                        run_state.stage = "relay_deciding"
+                        run_state.pending_target_ids.clear()
+                    if hop < configured_max_chain and len(spoken_ids) < len(deduped_targets):
+                        yield {
+                            "type": "relay_deciding",
+                            "room_key": room_key,
+                            "run_id": run_state.run_id if run_state is not None else None,
+                        }
                     next_char_id = await eval_fn(**eval_kwargs)
                     if next_char_id is None or next_char_id == last_speaker_id or next_char_id in spoken_ids:
                         break
@@ -7919,6 +8154,9 @@ class TurnOrchestrator:
                     followup_outcome = {}
                     if _tracked_single_outcomes is not None:
                         _tracked_single_outcomes.append(followup_outcome)
+                    if run_state is not None:
+                        run_state.pending_target_ids = [next_char_id]
+                        run_state.stage = "streaming"
                     async for evt in self._execute_single_character_turn(
                         char_id=next_char_id,
                         channel=channel,
@@ -7965,6 +8203,9 @@ class TurnOrchestrator:
                     last_reply_content = str(followup_outcome.get("content") or "")
                     hop += 1
 
+        if run_state is not None:
+            run_state.stage = "finishing"
+            run_state.pending_target_ids.clear()
         self._schedule_room_post_turn_bundle(
             room_key=room_key,
             room_char_ids=deduped_targets,
@@ -8189,7 +8430,12 @@ class TurnOrchestrator:
                 return
             raise
         except AppError as exc:
-            logger.error("Prompt composition failed for character_id=%s: %s", char_id, exc.message)
+            logger.error(
+                "Prompt composition failed for character_id=%s code=%s err_type=%s",
+                char_id,
+                exc.code,
+                type(exc).__name__,
+            )
             outcome["aborted"] = True
             yield {
                 "type": "error",
@@ -8405,10 +8651,10 @@ class TurnOrchestrator:
             if not err_trace_id and isinstance(exc.detail, dict) and exc.detail.get("trace_id"):
                 err_trace_id = str(exc.detail["trace_id"])
             logger.warning(
-                "AppError during LLM stream for char=%s code=%s msg=%s trace_id=%s",
+                "AppError during LLM stream for char=%s code=%s err_type=%s trace_id=%s",
                 char_id,
                 exc.code,
-                exc.message,
+                type(exc).__name__,
                 err_trace_id,
             )
             outcome["aborted"] = True
@@ -8423,7 +8669,11 @@ class TurnOrchestrator:
             }
             return
         except Exception as exc:
-            logger.exception("Unexpected error during LLM stream for char=%s", char_id)
+            logger.error(
+                "Unexpected error during LLM stream for char=%s err_type=%s",
+                char_id,
+                type(exc).__name__,
+            )
             outcome["aborted"] = True
             yield {
                 "type": "error",
@@ -8800,6 +9050,43 @@ class TurnOrchestrator:
             elif self.schedule_service is not None:
                 apply_move_fn = getattr(self.schedule_service, "apply_immediate_chat_move", None)
                 if callable(apply_move_fn):
+                    clean_reply_text = str(saved_msg.get("content") or "")
+                    if clean_reply_text.strip():
+                        try:
+                            from app.world.wardrobe_neatness import (
+                                apply_chat_reply_outfit_signal,
+                            )
+
+                            signal_trigger_msg_id = (
+                                int(latest_user_msg_id)
+                                if latest_user_msg_id is not None
+                                else int(saved_msg["id"])
+                            )
+                            outfit_signal_res = await apply_chat_reply_outfit_signal(
+                                self.db,
+                                char_id,
+                                clean_reply_text,
+                                trigger_message_id=signal_trigger_msg_id,
+                                ws_hub=self.ws_hub,
+                            )
+                            if outfit_signal_res is not None:
+                                logger.info(
+                                    "Applied 0ms chat reply outfit signal before immediate <move>: "
+                                    "char=%s reply_msg=%s signal=%s",
+                                    char_id,
+                                    saved_msg["id"],
+                                    outfit_signal_res.get("signal")
+                                    if isinstance(outfit_signal_res, dict)
+                                    else None,
+                                )
+                        except Exception as sig_exc:  # noqa: BLE001
+                            logger.warning(
+                                "apply_chat_reply_outfit_signal failed before immediate <move> "
+                                "(non-blocking): char=%s reply_msg=%s err_type=%s",
+                                char_id,
+                                saved_msg["id"],
+                                type(sig_exc).__name__,
+                            )
                     try:
                         raw_user_room = await self.db.get_config("user_room_id", None)
                         current_user_room_id = (
@@ -8842,11 +9129,10 @@ class TurnOrchestrator:
                             )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(
-                            "apply_immediate_chat_move failed for char=%s raw_target=%r: %s",
+                            "apply_immediate_chat_move failed for char=%s reply_msg=%s err_type=%s",
                             char_id,
-                            move_result.move.target_room,
-                            exc,
-                            exc_info=True,
+                            saved_msg["id"],
+                            type(exc).__name__,
                         )
 
         # Async post-turn hooks: reinforce injected memories + M2 mood/schedule + M3 curate/summarize + M4 voice TTS.

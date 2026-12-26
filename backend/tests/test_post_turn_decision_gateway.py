@@ -216,6 +216,7 @@ def test_wave2_dataclasses_match_contract() -> None:
             "noul_change",
             "noul_gift",
             "trace_id",
+            "outfit_snapshots",
         ],
         PostTurnImageVerdict: [
             "should_generate",
@@ -1823,11 +1824,16 @@ async def test_p2_4_wardrobe_direct_bridge_runtime_error_never_double_executes(
             )
             await orchestrator.flush_post_turn_tasks(timeout=5.0)
 
-        # Executed strictly ONCE via direct bridge; runtime error logged as WARNING without double execution!
+        # Executed strictly ONCE via direct bridge; runtime error logged as WARNING with sanitized err_type only!
         assert len(ai_invocations) == 1
         assert ai_invocations[0]["pre_decision"] is verdict
         assert ai_invocations[0]["allow_standalone_decision"] is False
-        assert any("synthetic wardrobe runtime boom" in r.getMessage() for r in caplog.records)
+        assert any(
+            "Post-turn room wardrobe task failed" in r.getMessage()
+            and "err_type=RuntimeError" in r.getMessage()
+            for r in caplog.records
+        )
+        assert all("synthetic wardrobe runtime boom" not in r.getMessage() for r in caplog.records)
     finally:
         await db.close()
 

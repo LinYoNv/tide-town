@@ -51,6 +51,12 @@ import { PlaceRoomsView } from '../components/PlaceRoomsView';
 import { StorybookAvatar } from '../components/StorybookAvatar';
 import { TownMapSvg } from '../components/TownMapSvg';
 import { api, buildApiUrl, isCharacterTransitExpired } from '../lib/api';
+import {
+  formatIncomingTransitSummary,
+  getNextDressingEndMs,
+  runEpochScopedFetch,
+  type EpochScopedFetchState,
+} from '../lib/transitPhase';
 import type {
   FloorItemInput,
   MapAssetRole,
@@ -299,6 +305,7 @@ export function TownMapPage() {
   const [movingRoomId, setMovingRoomId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [clockTick, setClockTick] = useState(0);
+  const [dressPhaseTick, setDressPhaseTick] = useState(0);
 
   // Space & Map Assets native <dialog> management state
   const [spaceDialogOpen, setSpaceDialogOpen] = useState(false);
@@ -347,7 +354,7 @@ export function TownMapPage() {
   // Request de-duplication & self-move echo suppression refs (eliminates mount double-fetch & 6-7x move storm)
   const placeIdRef = useRef<string | undefined>(placeId);
   placeIdRef.current = placeId;
-  const townMapInFlightRef = useRef<Promise<void> | null>(null);
+  const townMapInFlightRef = useRef<EpochScopedFetchState | null>(null);
   const digestInFlightRef = useRef<Promise<void> | null>(null);
   const readinessInFlightRef = useRef<Promise<void> | null>(null);
   const placeDetailInFlightRef = useRef<{ placeId: string; promise: Promise<void> } | null>(null);
@@ -437,33 +444,34 @@ export function TownMapPage() {
   // Prefer storeUserRoomId so moveUserToRoom updates UI instantaneously without extra /api/map/town calls
   const effectiveUserRoomId = storeUserRoomId ?? mapUserRoomId;
 
-  const fetchTownMap = useCallback(async (silent = false) => {
-    if (townMapInFlightRef.current) {
-      return townMapInFlightRef.current;
-    }
-    if (!silent) setLoadingMap(true);
-    const task = (async () => {
-      try {
-        const res = await api.getTownMap();
-        setMapPlaces(res.places);
-        setMapConfig(res.map_config ?? {});
-        if (res.user_room_id) setMapUserRoomId(res.user_room_id);
-        if (res.world) {
-          const current = useAppStore.getState().activeWorld;
-          if (!current || current.id !== res.world.id) {
-            setActiveWorld(res.world);
+  const fetchTownMap = useCallback(
+    (silent = false) =>
+      runEpochScopedFetch(
+        townMapInFlightRef,
+        () => useAppStore.getState().worldStateEpoch,
+        () => api.getTownMap(),
+        (res) => {
+          setMapPlaces(res.places);
+          setMapConfig(res.map_config ?? {});
+          if (res.user_room_id) setMapUserRoomId(res.user_room_id);
+          if (res.world) {
+            const current = useAppStore.getState().activeWorld;
+            if (!current || current.id !== res.world.id) {
+              setActiveWorld(res.world);
+            }
           }
-        }
-      } catch {
-        // Fallback smoothly to store places on initial load if map endpoint is temporarily unavailable
-      } finally {
-        townMapInFlightRef.current = null;
-        if (!silent) setLoadingMap(false);
-      }
-    })();
-    townMapInFlightRef.current = task;
-    return task;
-  }, []);
+        },
+        {
+          onStart: () => {
+            if (!silent) setLoadingMap(true);
+          },
+          onFinallyLatest: () => {
+            if (!silent) setLoadingMap(false);
+          },
+        },
+      ),
+    [setActiveWorld],
+  );
 
   const fetchTownDigest = useCallback(async (silent = false) => {
     if (digestInFlightRef.current) {
@@ -1410,15 +1418,19 @@ export function TownMapPage() {
 
   // E2 Live Room Portal companions & incoming walkers for the map topbar capsule
   const sameRoomCompanions = useMemo(() => {
+    void dressPhaseTick;
     if (!effectiveUserRoomId) return [];
-    return enabledChars.filter((c) => isSameRoomAsUser(c, effectiveUserRoomId));
-  }, [enabledChars, effectiveUserRoomId]);
+    return enabledChars.filter((c) =>
+      isSameRoomAsUser(c, effectiveUserRoomId, transitsByChar[c.id] ?? null),
+    );
+  }, [enabledChars, effectiveUserRoomId, transitsByChar, dressPhaseTick]);
 
-  const incomingToUserRoomNames = useMemo(() => {
+  const incomingToUserRoomEntries = useMemo(() => {
+    void dressPhaseTick;
     if (!effectiveUserRoomId) return [];
     const nowMs = Date.now();
     const charNameById = new Map(storeChars.map((c) => [c.id, c.name]));
-    const names: string[] = [];
+    const entries: Array<{ name: string; transit: (typeof transitsByChar)[string] }> = [];
     for (const transit of Object.values(transitsByChar)) {
       if (
         transit &&
@@ -1426,11 +1438,34 @@ export function TownMapPage() {
         transit.from_room_id !== effectiveUserRoomId &&
         !isCharacterTransitExpired(transit, undefined, nowMs)
       ) {
-        names.push(transit.character_name || charNameById.get(transit.character_id) || '居民');
+        entries.push({
+          name: transit.character_name || charNameById.get(transit.character_id) || '居民',
+          transit,
+        });
       }
     }
-    return names;
-  }, [transitsByChar, effectiveUserRoomId, storeChars]);
+    return entries;
+  }, [transitsByChar, effectiveUserRoomId, storeChars, dressPhaseTick]);
+
+  useEffect(() => {
+    const relevantTransits = effectiveUserRoomId
+      ? Object.values(transitsByChar).filter(
+          (t) =>
+            t &&
+            (t.to_room_id === effectiveUserRoomId || t.from_room_id === effectiveUserRoomId),
+        )
+      : [];
+    const nextEndMs = getNextDressingEndMs(relevantTransits);
+    if (nextEndMs === null || typeof window === 'undefined') return;
+    const delayMs = Math.max(50, nextEndMs - Date.now() + 50);
+    const timer = window.setTimeout(() => setDressPhaseTick((n) => n + 1), delayMs);
+    return () => window.clearTimeout(timer);
+  }, [transitsByChar, effectiveUserRoomId, dressPhaseTick]);
+
+  const incomingToUserRoomSummary = useMemo(() => {
+    void dressPhaseTick;
+    return formatIncomingTransitSummary(incomingToUserRoomEntries);
+  }, [incomingToUserRoomEntries, dressPhaseTick]);
 
   const mapLocationPortalTarget =
     effectiveUserRoomId && currentLoc ? `/room/${encodeURIComponent(effectiveUserRoomId)}` : '/town';
@@ -1444,11 +1479,11 @@ export function TownMapPage() {
     if (sameRoomCompanions.length > 0) {
       extras.push(`此刻同室：${sameRoomCompanions.map((c) => c.name).join('、')}`);
     }
-    if (incomingToUserRoomNames.length > 0) {
-      extras.push(`有人正走来：${incomingToUserRoomNames.join('、')}`);
+    if (incomingToUserRoomSummary.hasAny) {
+      extras.push(incomingToUserRoomSummary.ariaLabel);
     }
     return extras.length > 0 ? `${base}（${extras.join('；')}）` : base;
-  }, [currentLoc, effectiveUserRoomId, worldShortName, sameRoomCompanions, incomingToUserRoomNames]);
+  }, [currentLoc, effectiveUserRoomId, worldShortName, sameRoomCompanions, incomingToUserRoomSummary]);
 
   // E4 Golden ribbon badge when today has an anniversary, festival, or solar term
   const todayRibbonBadge = useMemo(() => {
@@ -1585,12 +1620,17 @@ export function TownMapPage() {
                     )}
                   </span>
                 )}
-                {incomingToUserRoomNames.length > 0 && (
+                {incomingToUserRoomSummary.hasAny && (
                   <span
                     data-testid="town-portal-incoming-dot"
+                    data-phase={
+                      incomingToUserRoomSummary.hasDressing && !incomingToUserRoomSummary.hasWalking
+                        ? 'dressing'
+                        : 'walking'
+                    }
                     role="img"
-                    aria-label="有人正走来"
-                    title={`有人正走来：${incomingToUserRoomNames.join('、')}`}
+                    aria-label={incomingToUserRoomSummary.shortAriaLabel}
+                    title={incomingToUserRoomSummary.title}
                     className="tide-portal-incoming-dot ml-0.5"
                   />
                 )}

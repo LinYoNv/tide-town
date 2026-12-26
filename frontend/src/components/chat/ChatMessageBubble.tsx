@@ -987,9 +987,6 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
               aria-live="polite"
               className="inline-flex items-center gap-2 text-xs text-[#7D6E62]"
             >
-              {resolvedAvatarChar && (
-                <StorybookAvatar char={resolvedAvatarChar} size={20} showMoodDot={false} />
-              )}
               <BreathingTypingDots />
               <span>{resolvedTypingLabel}</span>
             </span>

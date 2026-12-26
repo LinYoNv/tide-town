@@ -402,7 +402,11 @@ class DirectedSceneService:
             if inspect.isawaitable(res):
                 await res
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Directed scene WS broadcast(%s) failed: %s", event_type, exc)
+            logger.warning(
+                "Directed scene WS broadcast(%s) failed: err_type=%s",
+                event_type,
+                type(exc).__name__,
+            )
 
     async def _broadcast_scene_updated(self, scene: Mapping[str, Any]) -> None:
         await self._broadcast(
@@ -522,18 +526,30 @@ class DirectedSceneService:
             if row is None or row["recalled_at"] is not None:
                 raise AppError("ERR_SCENE_SOURCE", "发起消息已撤回，停止角色交流", status_code=409)
 
-    async def _cancel_walk_safe(self, char_id: str, *, reason: str) -> None:
+    async def _cancel_walk_safe(
+        self,
+        char_id: str,
+        *,
+        reason: str,
+        expected_walk_id: str | None = None,
+        expected_owner_token: str | None = None,
+    ) -> None:
         if self.transit_service is None:
             return
         cancel_fn = getattr(self.transit_service, "cancel_walk", None)
         if not callable(cancel_fn):
             return
         try:
-            res = cancel_fn(char_id, reason=reason, broadcast=True)
+            kwargs: dict[str, Any] = {"reason": reason, "broadcast": True}
+            if expected_walk_id and _accepts_kwarg(cancel_fn, "expected_walk_id"):
+                kwargs["expected_walk_id"] = expected_walk_id
+            if expected_owner_token and _accepts_kwarg(cancel_fn, "expected_owner_token"):
+                kwargs["expected_owner_token"] = expected_owner_token
+            res = cancel_fn(char_id, **kwargs)
             if inspect.isawaitable(res):
                 await res
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Directed scene cancel_walk failed for %s: %s", char_id, exc)
+            logger.warning("Directed scene cancel_walk failed for %s: %s", char_id, type(exc).__name__)
 
     # ------------------------------------------------------------------
     # LLM & DecisionClient routing helpers
@@ -551,7 +567,7 @@ class DirectedSceneService:
                     active = await active
                 return bool(active)
             except Exception as exc:  # noqa: BLE001
-                logger.info("DirectedScene decision route check failed: %s", exc)
+                logger.info("DirectedScene decision route check failed: err_type=%s", type(exc).__name__)
                 return False
         resolve_fn = getattr(dc, "resolve_decision_route", None)
         if callable(resolve_fn):
@@ -565,7 +581,7 @@ class DirectedSceneService:
                     return False
                 return True
             except Exception as exc:  # noqa: BLE001
-                logger.info("DirectedScene decision route resolve failed: %s", exc)
+                logger.info("DirectedScene decision route resolve failed: err_type=%s", type(exc).__name__)
                 return False
         return True
 
@@ -584,7 +600,7 @@ class DirectedSceneService:
             except AppError:
                 continue
             except Exception as exc:  # noqa: BLE001
-                logger.info("DirectedScene route probe failed for %s: %s", purpose, exc)
+                logger.info("DirectedScene route probe failed for %s: err_type=%s", purpose, type(exc).__name__)
                 continue
         return None
 
@@ -1255,8 +1271,12 @@ class DirectedSceneService:
                 await self.resume_scene(sid, cancel_event=cancel_ev)
             except asyncio.CancelledError:
                 logger.info("Directed scene background task cancelled: scene_id=%s", sid)
-            except Exception:
-                logger.exception("Unhandled error in directed scene background task: scene_id=%s", sid)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "Unhandled error in directed scene background task: scene_id=%s err_type=%s",
+                    sid,
+                    type(exc).__name__,
+                )
             finally:
                 if self._active_tasks.get(sid) is asyncio.current_task():
                     self._active_tasks.pop(sid, None)
@@ -1284,10 +1304,9 @@ class DirectedSceneService:
                 return
             if exc is not None:
                 logger.error(
-                    "Directed scene task failed: scene_id=%s err=%s",
+                    "Directed scene task failed: scene_id=%s err_type=%s",
                     sid,
-                    exc,
-                    exc_info=(type(exc), exc, exc.__traceback__),
+                    type(exc).__name__,
                 )
 
         task.add_done_callback(_on_done)
@@ -1324,8 +1343,12 @@ class DirectedSceneService:
                         report_after = str(latest["report_status"])
             except asyncio.CancelledError:
                 logger.info("Directed scene report compensation cancelled: scene_id=%s", sid)
-            except Exception:
-                logger.exception("Directed scene report compensation failed: scene_id=%s", sid)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "Directed scene report compensation failed: scene_id=%s err_type=%s",
+                    sid,
+                    type(exc).__name__,
+                )
             finally:
                 if self._active_tasks.get(sid) is asyncio.current_task():
                     self._active_tasks.pop(sid, None)
@@ -1343,10 +1366,9 @@ class DirectedSceneService:
                 return
             if exc is not None:
                 logger.error(
-                    "Directed scene report task failed: scene_id=%s err=%s",
+                    "Directed scene report task failed: scene_id=%s err_type=%s",
                     sid,
-                    exc,
-                    exc_info=(type(exc), exc, exc.__traceback__),
+                    type(exc).__name__,
                 )
 
         task.add_done_callback(_on_done)
@@ -1975,6 +1997,14 @@ class DirectedSceneService:
             target_activity_basis="confirmed",
             source="peer_interaction",
         )
+        if isinstance(transit_payload, Mapping) and transit_payload.get("superseded"):
+            logger.info(
+                "Directed scene %s move superseded/cancelled for %s (reason=%s)",
+                sid,
+                a["id"],
+                transit_payload.get("reason"),
+            )
+            raise AppError("ERR_SCENE_MOVE", "角色行程已被改道或取消，未前往目的地", status_code=409)
         if transit_payload is None:
             now_iso = utc_now_iso()
             async with self.db.write_transaction() as conn:
@@ -2002,10 +2032,65 @@ class DirectedSceneService:
             )
         else:
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + self._move_timeout_s
-            while self.transit_service.get_transit(a["id"]):
+            my_walk_id = (
+                str(transit_payload.get("walk_id") or "").strip()
+                if isinstance(transit_payload, Mapping)
+                else ""
+            )
+            my_owner_token = (
+                str(transit_payload.get("owner_token") or "").strip()
+                if isinstance(transit_payload, Mapping)
+                else ""
+            )
+            raw_duration_ms = (
+                transit_payload.get("duration_ms")
+                if isinstance(transit_payload, Mapping)
+                else None
+            )
+            try:
+                duration_s = float(raw_duration_ms or 0) / 1000.0
+            except (TypeError, ValueError):
+                duration_s = 0.0
+            if duration_s > 0.0 and math.isfinite(duration_s):
+                move_wait_s = max(self._move_timeout_s, duration_s + 15.0)
+            else:
+                move_wait_s = self._move_timeout_s
+            deadline = loop.time() + move_wait_s
+            while True:
+                cur_transit = self.transit_service.get_transit(a["id"])
+                if not cur_transit:
+                    break
+                cur_wid = (
+                    str(cur_transit.get("walk_id") or "").strip()
+                    if isinstance(cur_transit, Mapping)
+                    else ""
+                )
+                cur_owner = (
+                    str(cur_transit.get("owner_token") or "").strip()
+                    if isinstance(cur_transit, Mapping)
+                    else ""
+                )
+                walk_replaced = bool(my_walk_id and cur_wid and cur_wid != my_walk_id)
+                owner_taken_over = bool(my_owner_token and cur_owner and cur_owner != my_owner_token)
+                if walk_replaced or owner_taken_over:
+                    logger.info(
+                        "Directed scene %s aborted move wait (taken_over=%s rerouted=%s): char=%s my_walk_id=%s cur_walk_id=%s",
+                        sid,
+                        owner_taken_over,
+                        walk_replaced,
+                        a["id"],
+                        my_walk_id,
+                        cur_wid,
+                    )
+                    raise AppError("ERR_SCENE_MOVE", "角色行程已被新安排接管或改道，停止前往", status_code=409)
+
                 if self._closed or (cancel_event is not None and cancel_event.is_set()):
-                    await self._cancel_walk_safe(a["id"], reason="directed_scene_cancelled")
+                    await self._cancel_walk_safe(
+                        a["id"],
+                        reason="directed_scene_cancelled",
+                        expected_walk_id=my_walk_id or None,
+                        expected_owner_token=my_owner_token or None,
+                    )
                     raise asyncio.CancelledError("Directed scene cancelled while walking")
 
                 status_row = await self.db.fetchone(
@@ -2013,17 +2098,32 @@ class DirectedSceneService:
                     (sid,),
                 )
                 if status_row is None or str(status_row["status"]) != "running":
-                    await self._cancel_walk_safe(a["id"], reason="directed_scene_cancelled")
+                    await self._cancel_walk_safe(
+                        a["id"],
+                        reason="directed_scene_cancelled",
+                        expected_walk_id=my_walk_id or None,
+                        expected_owner_token=my_owner_token or None,
+                    )
                     raise AppError("ERR_SCENE_CANCELLED", "场景已取消，停止移动", status_code=409)
 
                 if loop.time() > deadline:
-                    await self._cancel_walk_safe(a["id"], reason="directed_scene_move_timeout")
+                    await self._cancel_walk_safe(
+                        a["id"],
+                        reason="directed_scene_move_timeout",
+                        expected_walk_id=my_walk_id or None,
+                        expected_owner_token=my_owner_token or None,
+                    )
                     raise AppError("ERR_SCENE_MOVE", "前往超时，已取消移动", status_code=409)
 
                 if cancel_event is not None:
                     try:
                         await asyncio.wait_for(cancel_event.wait(), timeout=0.15)
-                        await self._cancel_walk_safe(a["id"], reason="directed_scene_cancelled")
+                        await self._cancel_walk_safe(
+                            a["id"],
+                            reason="directed_scene_cancelled",
+                            expected_walk_id=my_walk_id or None,
+                            expected_owner_token=my_owner_token or None,
+                        )
                         raise asyncio.CancelledError("Directed scene cancelled while walking")
                     except asyncio.TimeoutError:
                         pass
@@ -2369,8 +2469,12 @@ class DirectedSceneService:
                     scene = updated_scene
                 try:
                     await self._record_in_person_receipts(scene)
-                except Exception:
-                    logger.exception("Directed scene schedule receipt failed: %s", sid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "Directed scene schedule receipt failed: scene_id=%s err_type=%s",
+                        sid,
+                        type(exc).__name__,
+                    )
                     await self._update(sid, error="对话已保存，但日程回执未能同步")
 
                 await self._report(scene, eff_cancel)
@@ -2392,7 +2496,7 @@ class DirectedSceneService:
                 final_status, final_report_status = "cancelled", "withheld"
                 raise
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Directed scene %s stopped: %s (%s)", sid, type(exc).__name__, exc)
+                logger.warning("Directed scene %s stopped: err_type=%s", sid, type(exc).__name__)
                 latest = await self.db.fetchone(
                     "SELECT status, report_status FROM directed_scenes WHERE scene_id = ?",
                     (sid,),
@@ -2554,7 +2658,11 @@ class DirectedSceneService:
             except asyncio.CancelledError:
                 logger.info("Directed scene external push task cancelled: scene_id=%s", sid)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Directed scene external push failed: scene_id=%s err=%s", sid, exc)
+                logger.warning(
+                    "Directed scene external push failed: scene_id=%s err_type=%s",
+                    sid,
+                    type(exc).__name__,
+                )
                 if not self._closed:
                     await self._finish_report_error(
                         sid,
@@ -3214,7 +3322,7 @@ class DirectedSceneService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Directed scene poll tick failed: %s", exc)
+                logger.warning("Directed scene poll tick failed: err_type=%s", type(exc).__name__)
 
     async def shutdown(self) -> None:
         """Stop poller and cancel/drain all active scene and external push tasks cleanly."""

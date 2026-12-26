@@ -7,6 +7,15 @@ import {
   pickRepresentativeBubble,
   selectThoughtBubble,
 } from '../lib/thoughtBubble';
+import {
+  formatFloorplanDressingBubble,
+  formatTransitHeadline,
+  formatTransitRemainingLabel,
+  getTransitDressLabel,
+  getTransitDressShortLabel,
+  isTransitDressing,
+  isWalkIdTombstoned,
+} from '../lib/transitPhase';
 import type { CharacterTransit, MapCharacterBrief, PlaceFloor, PlaceRoomDetail, Room, TimeOfDay, TownPlace, TransitWaypoint } from '../lib/types';
 import { getWorldThemeMeta } from '../lib/worldThemes';
 import { useAppStore } from '../stores/appStore';
@@ -245,6 +254,7 @@ export function PlaceFloorplanView({
   const [pendingPos, setPendingPos] = useState<{ roomId: string; x: number; y: number } | null>(null);
 
   const transitsByChar = useAppStore((s) => s.transitsByChar);
+  const endedWalkTombstones = useAppStore((s) => s.endedWalkTombstones);
   const storeCharacters = useAppStore((s) => s.characters);
   const clearCharacterTransit = useAppStore((s) => s.clearCharacterTransit);
   const isNarrowFloorplan = useMediaQuery('(max-width: 640px)');
@@ -334,35 +344,57 @@ export function PlaceFloorplanView({
   }, [place.floors, place.rooms, rooms, characters, storeCharacters, activeFloorId]);
 
   const candidateTransits = useMemo(() => {
+    const checkNowMs = Date.now();
+    const storeCharById = new Map(storeCharacters.map((c) => [c.id, c]));
     const merged = new Map<string, CharacterTransit>();
     for (const [charId, transit] of propTransits.entries()) {
+      if (isWalkIdTombstoned(endedWalkTombstones, transit.walk_id, checkNowMs)) {
+        continue;
+      }
+      const storeChar = storeCharById.get(charId);
+      if (storeChar && !(charId in transitsByChar)) {
+        // Store is authoritative: do not resurrect a transit cleared on store character or already arrived.
+        if (storeChar.transit === null) continue;
+        if (
+          storeChar.room_id &&
+          storeChar.room_id === transit.to_room_id &&
+          transit.from_room_id !== transit.to_room_id
+        ) {
+          continue;
+        }
+      }
       merged.set(charId, transit);
     }
     for (const [charId, transit] of Object.entries(transitsByChar)) {
-      if (transit) merged.set(charId, transit);
+      if (transit && !isWalkIdTombstoned(endedWalkTombstones, transit.walk_id, checkNowMs)) {
+        merged.set(charId, transit);
+      }
     }
     return Array.from(merged.values());
-  }, [transitsByChar, propTransits]);
+  }, [transitsByChar, propTransits, endedWalkTombstones, storeCharacters]);
 
   const nowMs = useActiveTransitClock(candidateTransits);
 
-  const expiredStoreTransitIds = useMemo(() => {
+  const expiredStoreTransits = useMemo(() => {
     if (nowMs === 0) return EMPTY_IDS;
     const expired: string[] = [];
     for (const [charId, transit] of Object.entries(transitsByChar)) {
       if (isCharacterTransitExpired(transit, undefined, nowMs)) {
-        expired.push(charId);
+        expired.push(`${charId}\u0000${transit.walk_id || ''}`);
       }
     }
     return expired.length > 0 ? expired : EMPTY_IDS;
   }, [transitsByChar, nowMs]);
 
   useEffect(() => {
-    if (expiredStoreTransitIds.length === 0) return;
-    for (const charId of expiredStoreTransitIds) {
-      clearCharacterTransit(charId);
+    if (expiredStoreTransits.length === 0) return;
+    for (const entry of expiredStoreTransits) {
+      const [charId, walkId] = entry.split('\u0000');
+      if (charId) {
+        clearCharacterTransit(charId, { walkId: walkId || undefined });
+      }
     }
-  }, [expiredStoreTransitIds, clearCharacterTransit]);
+  }, [expiredStoreTransits, clearCharacterTransit]);
 
   const resolveFloorId = useCallback(
     (rawFloorId: string | null | undefined): string | null => {
@@ -447,11 +479,20 @@ export function PlaceFloorplanView({
   const isSelectedBusy = Boolean(selectedEntry && movingRoomId === selectedEntry.room.id);
   const isSelectedSecret = Boolean(selectedEntry && isSecretBasementRoom(selectedEntry.room));
   const selectedSpecialIcon = selectedEntry ? normalizeSpecialRoomIcon(selectedEntry.room.icon) : null;
+  const effectiveNowMs = nowMs || Date.now();
   const selectedStaticOccupants = selectedEntry
     ? selectedEntry.occupants.filter((ch) => !activeTransitIds.has(ch.id))
     : [];
   const incomingToSelected = selectedEntry
     ? sampledPoses.filter((p) => p.transit.to_room_id === selectedEntry.room.id)
+    : [];
+  const dressingInSelected = selectedEntry
+    ? sampledPoses.filter(
+        (p) =>
+          p.transit.from_room_id === selectedEntry.room.id &&
+          p.transit.to_room_id !== selectedEntry.room.id &&
+          isTransitDressing(p.transit, effectiveNowMs),
+      )
     : [];
 
   return (
@@ -468,11 +509,11 @@ export function PlaceFloorplanView({
             const fRooms = roomsByFloorId.get(floor.id) ?? [];
             const isBasement = isBasementFloor(floor, fRooms);
             const floorRoomIcon = fRooms.find((r) => normalizeSpecialRoomIcon(r.icon))?.icon;
-            const floorPresenceMap = new Map<string, { name: string; walking: boolean }>();
+            const floorPresenceMap = new Map<string, { name: string; statusLabel: string | null }>();
             for (const r of fRooms) {
               for (const ch of occupantsByRoomId.get(r.id) ?? []) {
                 if (!activeTransitIds.has(ch.id)) {
-                  floorPresenceMap.set(ch.id, { name: ch.name, walking: false });
+                  floorPresenceMap.set(ch.id, { name: ch.name, statusLabel: null });
                 }
               }
             }
@@ -490,12 +531,17 @@ export function PlaceFloorplanView({
                 const charId = pose.transit.character_id;
                 const displayName =
                   charInfoById.get(charId)?.name || pose.transit.character_name || '角色';
-                floorPresenceMap.set(charId, { name: displayName, walking: true });
+                const statusLabel = isTransitDressing(pose.transit, effectiveNowMs)
+                  ? getTransitDressShortLabel(pose.transit)
+                  : '步行中';
+                floorPresenceMap.set(charId, { name: displayName, statusLabel });
               }
             }
             const fEntries = Array.from(floorPresenceMap.values());
             const hasUser = Boolean(userRoomId && fRooms.some((r) => r.id === userRoomId));
-            const names = fEntries.map((c) => (c.walking ? `${c.name}（步行中）` : c.name)).join('、');
+            const names = fEntries
+              .map((c) => (c.statusLabel ? `${c.name}（${c.statusLabel}）` : c.name))
+              .join('、');
             const tabAria = [
               floor.name,
               isBasement ? '仅邀约进入' : null,
@@ -688,24 +734,41 @@ export function PlaceFloorplanView({
               mood_whisper: null,
             };
             const destRoomName = pose.transit.to_room_name || pose.transit.to_room_id;
-            const walkBubble = selectThoughtBubble(
-              {
-                ...avatarChar,
-                transit: { ...pose.transit, to_room_name: destRoomName },
-              },
-              {
-                scope: 'l2',
-                nowMs: nowMs || Date.now(),
-                transitGraceMs: 5_000,
-                maxChars: isNarrowFloorplan ? 12 : 16,
-              },
-            );
+            const dressing = isTransitDressing(pose.transit, effectiveNowMs);
+            const maxChars = isNarrowFloorplan ? 12 : 16;
+            const dressingBubble = dressing
+              ? formatFloorplanDressingBubble(pose.transit, destRoomName, effectiveNowMs, maxChars)
+              : null;
+            const walkBubble = dressingBubble
+              ? {
+                  charId,
+                  charName: avatarChar.name,
+                  kind: 'walking' as const,
+                  text: dressingBubble.text,
+                  fullText: dressingBubble.fullText,
+                }
+              : selectThoughtBubble(
+                  {
+                    ...avatarChar,
+                    transit: { ...pose.transit, to_room_name: destRoomName },
+                  },
+                  {
+                    scope: 'l2',
+                    nowMs: effectiveNowMs,
+                    transitGraceMs: 5_000,
+                    maxChars,
+                  },
+                );
             const walkPlacement = computeBubblePlacement(pose.x, pose.y, 'l2');
+            const actorAriaLabel = dressing
+              ? `${avatarChar.name} ${formatTransitHeadline(pose.transit, destRoomName, effectiveNowMs)}（${formatTransitRemainingLabel(pose.transit, effectiveNowMs) || `还剩 ${pose.remainingSec} 秒`}）`
+              : `${avatarChar.name} 正在去往 ${destRoomName}，还剩 ${pose.remainingSec} 秒`;
             return (
               <div
                 key={charId}
                 data-testid={`floorplan-walking-actor-${charId}`}
-                aria-label={`${avatarChar.name} 正在去往 ${destRoomName}，还剩 ${pose.remainingSec} 秒`}
+                data-phase={dressing ? 'dressing' : 'walking'}
+                aria-label={actorAriaLabel}
                 title={walkBubble?.fullText}
                 className="floorplan-walking-actor"
                 style={{
@@ -774,6 +837,32 @@ export function PlaceFloorplanView({
               <p className="text-xs leading-relaxed line-clamp-2 floorplan-muted">
                 {selectedEntry.room.description || '安静舒适的小空间，点右侧按钮即可进入聊聊。'}
               </p>
+              {dressingInSelected.length > 0 && (
+                <div
+                  data-testid="floorplan-dressing-status"
+                  role="status"
+                  aria-live="polite"
+                  className="floorplan-incoming-bar"
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--t-accent)' }} aria-hidden="true" />
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
+                    {dressingInSelected.map((pose) => {
+                      const charId = pose.transit.character_id;
+                      const name = charInfoById.get(charId)?.name || pose.transit.character_name || '她';
+                      const destName = pose.transit.to_room_name || pose.transit.to_room_id;
+                      const remainingLabel =
+                        formatTransitRemainingLabel(pose.transit, effectiveNowMs) ||
+                        `还剩 ${pose.remainingSec}s`;
+                      return (
+                        <span key={charId} className="truncate max-w-full">
+                          <strong className="font-semibold">{name}</strong>{' '}
+                          {formatTransitHeadline(pose.transit, destName, effectiveNowMs)}（{remainingLabel}）
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               {incomingToSelected.length > 0 && (
                 <div
                   data-testid="floorplan-incoming-status"
@@ -786,9 +875,22 @@ export function PlaceFloorplanView({
                     {incomingToSelected.map((pose) => {
                       const charId = pose.transit.character_id;
                       const name = charInfoById.get(charId)?.name || pose.transit.character_name || '她';
+                      const dressing = isTransitDressing(pose.transit, effectiveNowMs);
+                      const remainingLabel =
+                        formatTransitRemainingLabel(pose.transit, effectiveNowMs) ||
+                        `还剩 ${pose.remainingSec}s`;
                       return (
                         <span key={charId} className="truncate max-w-full">
-                          <strong className="font-semibold">{name}</strong> 正在走过来（还剩 {pose.remainingSec}s）
+                          {dressing ? (
+                            <>
+                              <strong className="font-semibold">{name}</strong>{' '}
+                              {getTransitDressLabel(pose.transit)}，稍后走过来（{remainingLabel}）
+                            </>
+                          ) : (
+                            <>
+                              <strong className="font-semibold">{name}</strong> 正在走过来（还剩 {pose.remainingSec}s）
+                            </>
+                          )}
                         </span>
                       );
                     })}
@@ -823,7 +925,7 @@ export function PlaceFloorplanView({
                     );
                   })}
                 </div>
-              ) : incomingToSelected.length === 0 ? (
+              ) : incomingToSelected.length === 0 && dressingInSelected.length === 0 ? (
                 <p className="text-[11.5px] floorplan-muted">房间此刻安静空着 · 双击平面图房间名也可直接进房</p>
               ) : null}
             </div>

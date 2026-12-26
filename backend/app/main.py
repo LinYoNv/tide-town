@@ -705,6 +705,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             db=db,
             ws_hub=ws_hub,
             seconds_per_hop=cfg.walk_seconds_per_hop,
+            decision_client=decision_client,
+            dress_tidy_seconds=getattr(cfg, "dress_tidy_seconds", 10.0),
+            dress_change_seconds=getattr(cfg, "dress_change_seconds", 18.0),
         )
         map_kwargs: dict[str, Any] = {"db": db, "settings": cfg, "ws_hub": ws_hub}
         if _accepts_kwarg(MapService, "transit_service"):

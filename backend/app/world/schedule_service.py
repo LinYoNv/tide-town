@@ -1607,6 +1607,98 @@ async def get_active_slot_for_time(
     )
 
 
+def is_superseded_transit_payload(payload: Any) -> bool:
+    """Return True when ``start_walk`` signalled a superseded/skipped race outcome rather than a real transit."""
+    return isinstance(payload, dict) and bool(payload.get("superseded"))
+
+
+async def cancel_walk_safe(
+    transit_svc: Any,
+    character_id: str,
+    *,
+    reason: str | None = None,
+    expected_walk_id: str | None = None,
+) -> Any:
+    """Invoke ``transit_svc.cancel_walk`` while remaining backward-compatible with narrower stub signatures."""
+    cancel_fn = getattr(transit_svc, "cancel_walk", None)
+    if not callable(cancel_fn):
+        return None
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(cancel_fn)
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if reason is not None and (has_var_kw or "reason" in sig.parameters):
+            kwargs["reason"] = reason
+        if expected_walk_id is not None and (
+            has_var_kw or "expected_walk_id" in sig.parameters
+        ):
+            kwargs["expected_walk_id"] = expected_walk_id
+    except (TypeError, ValueError):
+        pass
+    res = cancel_fn(character_id, **kwargs)
+    if inspect.isawaitable(res):
+        return await res
+    return res
+
+
+def invalidate_pending_walks_safe(
+    transit_svc: Any,
+    character_id: str,
+    *,
+    reason: str = "stay_in_room",
+) -> None:
+    """Safely invalidate any unregistered lock-free walk evaluation for ``character_id`` (T37)."""
+    if transit_svc is None:
+        return
+    invalidate_fn = getattr(transit_svc, "invalidate_pending_walks", None)
+    if not callable(invalidate_fn):
+        return
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(invalidate_fn)
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if has_var_kw or "reason" in sig.parameters:
+            kwargs["reason"] = reason
+    except (TypeError, ValueError):
+        pass
+    try:
+        invalidate_fn(character_id, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(
+            "invalidate_pending_walks failed for char=%s reason=%s err_type=%s",
+            character_id,
+            reason,
+            type(exc).__name__,
+        )
+
+
+def resolve_reroute_origin_for_active_transit(
+    active_transit: dict[str, Any],
+    target_room_id: str,
+    *,
+    fallback_origin_room_id: str | None = None,
+) -> tuple[str, str | None]:
+    """Determine how to reroute an active transit toward ``target_room_id``.
+
+    Returns ``("cancel_origin", None)`` when the character is still in the ``dressing`` phase
+    and ``target_room_id`` returns to ``from_room_id`` (must cancel rather than synthesize a
+    fake return walk from an unreached ``to_room_id``), or ``("reroute", origin_room_id)``
+    with the physically accurate origin room.
+    """
+    phase = str(active_transit.get("phase") or "").strip().lower()
+    from_room = str(active_transit.get("from_room_id") or "").strip()
+    if phase == "dressing":
+        if from_room and str(target_room_id) == from_room:
+            return "cancel_origin", None
+        origin = from_room or str(fallback_origin_room_id or "").strip()
+        return "reroute", origin
+    return "reroute", str(active_transit.get("to_room_id") or "").strip()
+
+
 async def sync_character_state_from_slot(
     conn: Any,
     character_id: str,
@@ -4348,6 +4440,18 @@ class ScheduleService:
                 source=source,
                 on_arrived=on_arrived,
             )
+            if is_superseded_transit_payload(transit_payload):
+                sync_diff["walk_superseded"] = True
+                logger.info(
+                    "schedule_service start_walk superseded/skipped (no immediate fallback): "
+                    "char=%s %s->%s source=%s reason=%s",
+                    character_id,
+                    old_room_id,
+                    new_room_id,
+                    source,
+                    transit_payload.get("reason"),
+                )
+                return None
             if transit_payload is not None:
                 return transit_payload
 
@@ -4375,6 +4479,7 @@ class ScheduleService:
         elif effective_transit is not None:
             active_transit = effective_transit.get_transit(character_id)
             if active_transit is not None:
+                active_walk_id = str(active_transit.get("walk_id") or "").strip() or None
                 if (
                     source != "daily_regen"
                     and walk_enabled
@@ -4382,16 +4487,45 @@ class ScheduleService:
                     and new_room_id
                     and active_transit.get("to_room_id") != new_room_id
                 ):
+                    reroute_action, reroute_origin = resolve_reroute_origin_for_active_transit(
+                        active_transit,
+                        str(new_room_id),
+                        fallback_origin_room_id=str(old_room_id) if old_room_id else None,
+                    )
+                    if reroute_action == "cancel_origin":
+                        logger.info(
+                            "schedule_service cancelling dressing walk returned to origin room: "
+                            "char=%s origin=%s prev_to=%s walk_id=%s source=%s",
+                            character_id,
+                            active_transit.get("from_room_id"),
+                            active_transit.get("to_room_id"),
+                            active_walk_id,
+                            source,
+                        )
+                        await cancel_walk_safe(
+                            effective_transit,
+                            character_id,
+                            reason="returned_to_origin_while_dressing",
+                            expected_walk_id=active_walk_id,
+                        )
+                        invalidate_pending_walks_safe(
+                            effective_transit,
+                            character_id,
+                            reason="returned_to_origin_while_dressing",
+                        )
+                        return None
                     logger.info(
-                        "schedule_service rerouting active walk back to origin room: char=%s prev_to=%s new_to=%s source=%s",
+                        "schedule_service rerouting active walk: char=%s from=%s prev_to=%s new_to=%s phase=%s source=%s",
                         character_id,
+                        reroute_origin,
                         active_transit.get("to_room_id"),
                         new_room_id,
+                        active_transit.get("phase") or "walking",
                         source,
                     )
                     rerouted = await effective_transit.start_walk(
                         character_id,
-                        str(active_transit.get("to_room_id") or ""),
+                        str(reroute_origin or ""),
                         str(new_room_id),
                         target_activity=target_activity,
                         target_sleep_state=target_sleep_state,
@@ -4399,6 +4533,18 @@ class ScheduleService:
                         source=source,
                         on_arrived=on_arrived,
                     )
+                    if is_superseded_transit_payload(rerouted):
+                        sync_diff["walk_superseded"] = True
+                        logger.info(
+                            "schedule_service reroute start_walk superseded/skipped: "
+                            "char=%s %s->%s source=%s reason=%s",
+                            character_id,
+                            reroute_origin,
+                            new_room_id,
+                            source,
+                            rerouted.get("reason"),
+                        )
+                        return None
                     if rerouted is not None:
                         return rerouted
                 logger.info(
@@ -4409,7 +4555,24 @@ class ScheduleService:
                     new_room_id,
                     source,
                 )
-                await effective_transit.cancel_walk(character_id)
+                await cancel_walk_safe(
+                    effective_transit,
+                    character_id,
+                    expected_walk_id=active_walk_id,
+                )
+                invalidate_pending_walks_safe(
+                    effective_transit,
+                    character_id,
+                    reason="stay_in_room" if not sync_diff.get("room_changed") else "immediate_state_sync",
+                )
+            else:
+                # T37: Invalidate any unregistered lock-free departure evaluation even when
+                # `_active` currently holds no walk for this character.
+                invalidate_pending_walks_safe(
+                    effective_transit,
+                    character_id,
+                    reason="stay_in_room" if not sync_diff.get("room_changed") else "immediate_state_sync",
+                )
 
         if sync_diff.get("room_changed") and new_room_id:
             # Capture arrival timestamp strictly before any awaited WS broadcast or on_arrived callback.
@@ -9871,7 +10034,11 @@ class ScheduleService:
             ),
             "applied": applied,
             "skipped": skipped,
-            "moved": None if transit_payload is not None else moved_event,
+            "moved": (
+                None
+                if (transit_payload is not None or (sync_diff and sync_diff.get("walk_superseded")))
+                else moved_event
+            ),
             "transit": transit_payload,
             "daily_outfit": outfit_updated,
             "promises": saved_promises,
@@ -12935,7 +13102,11 @@ class ScheduleService:
             "applied": applied,
             "skipped_reason": None,
             "transit": transit_payload,
-            "moved_event": None if transit_payload is not None else moved_event,
+            "moved_event": (
+                None
+                if (transit_payload is not None or (sync_diff and sync_diff.get("walk_superseded")))
+                else moved_event
+            ),
         }
 
     async def follow_user_to_room_if_promised(
@@ -13341,7 +13512,11 @@ class ScheduleService:
                     "to_room_id": new_rid,
                     "applied": applied_items,
                     "transit": transit_payload,
-                    "moved_event": None if transit_payload is not None else moved_event,
+                    "moved_event": (
+                        None
+                        if (transit_payload is not None or (sync_diff and sync_diff.get("walk_superseded")))
+                        else moved_event
+                    ),
                 }
             )
 

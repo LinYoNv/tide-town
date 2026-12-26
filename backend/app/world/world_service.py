@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -821,6 +822,7 @@ class WorldService:
         self.transit_service = transit_service
         self.tv_service = tv_service
         self.directed_scene_service = directed_scene_service
+        self._activate_lock = asyncio.Lock()
         self.map_service = map_service or MapService(
             db=db,
             settings=settings,
@@ -842,10 +844,10 @@ class WorldService:
                 await res
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "WorldService directed_scene_service.cancel_scenes_for_world failed (world_id=%s, reason=%s): %r",
+                "WorldService directed_scene_service.cancel_scenes_for_world failed (world_id=%s, reason=%s): err_type=%s",
                 world_id,
                 reason,
-                exc,
+                type(exc).__name__,
             )
 
     async def _notify_tv_world_switched(self, new_world_id: str) -> None:
@@ -860,9 +862,9 @@ class WorldService:
                 await res
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "WorldService tv_service.on_world_switched failed (world_id=%s): %r",
+                "WorldService tv_service.on_world_switched failed (world_id=%s): err_type=%s",
                 new_world_id,
-                exc,
+                type(exc).__name__,
             )
 
     @staticmethod
@@ -877,7 +879,11 @@ class WorldService:
             if inspect.isawaitable(res):
                 await res
         except Exception as exc:  # noqa: BLE001
-            logger.warning("WorldService failed to broadcast event=%s: %r", event_type, exc)
+            logger.warning(
+                "WorldService failed to broadcast event=%s: err_type=%s",
+                event_type,
+                type(exc).__name__,
+            )
 
     async def _serialize_world_row(
         self,
@@ -1342,7 +1348,11 @@ class WorldService:
                 await conn.execute("DELETE FROM directed_scenes WHERE world_id = ?", (world_id,))
             except sqlite3.OperationalError as exc:
                 if "no such table" in str(exc).lower():
-                    logger.debug("directed_scenes table unavailable during delete_world(%s): %s", world_id, exc)
+                    logger.debug(
+                        "directed_scenes table unavailable during delete_world(%s): err_type=%s",
+                        world_id,
+                        type(exc).__name__,
+                    )
                 else:
                     raise
             await conn.execute("DELETE FROM worldbook_entries WHERE scope_world_id = ?", (world_id,))
@@ -1357,7 +1367,11 @@ class WorldService:
             if world_dir.resolve().parent == root and world_dir.exists():
                 shutil.rmtree(world_dir, ignore_errors=True)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to clean asset dir for deleted world=%s: %r", world_id, exc)
+            logger.warning(
+                "Failed to clean asset dir for deleted world=%s: err_type=%s",
+                world_id,
+                type(exc).__name__,
+            )
 
         await self._broadcast("world.updated", {"action": "deleted", "world_id": world_id})
         return {"deleted": True, "id": world_id}
@@ -1386,11 +1400,55 @@ class WorldService:
                             await res
                         cancelled += 1
         except Exception as exc:  # noqa: BLE001
-            logger.warning("WorldService failed while cancelling in-flight walks: %r", exc)
+            logger.warning(
+                "WorldService failed while cancelling in-flight walks: err_type=%s",
+                type(exc).__name__,
+            )
         return cancelled
+
+    async def _begin_world_switch(self) -> bool:
+        """Enter transit world-switch barrier if supported; fallback to _cancel_all_in_flight_walks."""
+        transit = self.transit_service
+        if transit is None:
+            return False
+        begin_fn = getattr(transit, "begin_world_switch", None)
+        if callable(begin_fn):
+            try:
+                res = begin_fn()
+                if inspect.isawaitable(res):
+                    await res
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "WorldService begin_world_switch failed: err_type=%s",
+                    type(exc).__name__,
+                )
+                return False
+        await self._cancel_all_in_flight_walks()
+        return False
+
+    def _end_world_switch(self) -> None:
+        """Leave transit world-switch barrier safely."""
+        transit = self.transit_service
+        if transit is None:
+            return
+        end_fn = getattr(transit, "end_world_switch", None)
+        if callable(end_fn):
+            try:
+                end_fn()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "WorldService end_world_switch failed: err_type=%s",
+                    type(exc).__name__,
+                )
 
     async def activate_world(self, world_id: str, *, force_rebalance: bool = False) -> dict[str, Any]:
         """Atomically switch active world (or force-rebalance characters in-place after overwrite) and broadcast."""
+        # T49: Serialize end-to-end world activation + world.switched publish to prevent reversed WS/DB order.
+        async with self._activate_lock:
+            return await self._activate_world_locked(world_id, force_rebalance=force_rebalance)
+
+    async def _activate_world_locked(self, world_id: str, *, force_rebalance: bool = False) -> dict[str, Any]:
         target_exists = await self.db.fetchone("SELECT id FROM worlds WHERE id = ?", (world_id,))
         if target_exists is None:
             raise AppError(
@@ -1400,102 +1458,241 @@ class WorldService:
                 detail={"world_id": world_id},
             )
 
-        # Step 2 (pre-tx): Cancel all in-flight walking transits & old-world directed scenes before switching
-        await self._cancel_all_in_flight_walks()
-        pre_old_world_id = await get_active_world_id(self.db)
-        cancelled_directed_world_id: str | None = None
-        if pre_old_world_id != world_id:
-            await self._cancel_directed_scenes_for_world(pre_old_world_id, reason="已切换世界")
-            cancelled_directed_world_id = pre_old_world_id
+        # Step 2 (pre-tx): Enter world-switch barrier, cancel all in-flight walking transits & old-world directed scenes
+        world_switch_entered = await self._begin_world_switch()
+        try:
+            pre_old_world_id = await get_active_world_id(self.db)
+            cancelled_directed_world_id: str | None = None
+            if pre_old_world_id != world_id:
+                await self._cancel_directed_scenes_for_world(pre_old_world_id, reason="已切换世界")
+                cancelled_directed_world_id = pre_old_world_id
 
-        now = utc_now_iso()
-        old_world_id = BUILTIN_TIDE_TOWN_WORLD_ID
-        target_spawn_room_id: str | None = None
+            now = utc_now_iso()
+            old_world_id = BUILTIN_TIDE_TOWN_WORLD_ID
+            target_spawn_room_id: str | None = None
 
-        async with self.db.write_transaction() as conn:
-            old_world_id = await get_active_world_id(conn)
-            async with conn.execute("SELECT * FROM worlds WHERE id = ?", (world_id,)) as cur:
-                target_world = await cur.fetchone()
-            if target_world is None:
-                raise AppError(
-                    "ERR_WORLD_NOT_FOUND",
-                    f"目标世界不存在：{world_id}",
-                    status_code=404,
-                    detail={"world_id": world_id},
-                )
+            async with self.db.write_transaction() as conn:
+                old_world_id = await get_active_world_id(conn)
+                async with conn.execute("SELECT * FROM worlds WHERE id = ?", (world_id,)) as cur:
+                    target_world = await cur.fetchone()
+                if target_world is None:
+                    raise AppError(
+                        "ERR_WORLD_NOT_FOUND",
+                        f"目标世界不存在：{world_id}",
+                        status_code=404,
+                        detail={"world_id": world_id},
+                    )
 
-            # Query target world's enabled rooms (ordered by place sort_order, room sort_order)
-            async with conn.execute(
-                """
-                SELECT r.id, r.place_id, r.room_role, r.auto_schedule_excluded
-                FROM rooms r
-                JOIN town_places tp ON tp.id = r.place_id
-                WHERE tp.world_id = ? AND r.enabled = 1 AND tp.enabled = 1
-                ORDER BY tp.sort_order ASC, r.sort_order ASC, r.id ASC
-                """,
-                (world_id,),
-            ) as cur:
-                target_rooms = await cur.fetchall()
-            target_room_ids = {str(r["id"]) for r in target_rooms}
+                # Query target world's enabled rooms (ordered by place sort_order, room sort_order)
+                async with conn.execute(
+                    """
+                    SELECT r.id, r.place_id, r.room_role, r.auto_schedule_excluded
+                    FROM rooms r
+                    JOIN town_places tp ON tp.id = r.place_id
+                    WHERE tp.world_id = ? AND r.enabled = 1 AND tp.enabled = 1
+                    ORDER BY tp.sort_order ASC, r.sort_order ASC, r.id ASC
+                    """,
+                    (world_id,),
+                ) as cur:
+                    target_rooms = await cur.fetchall()
+                target_room_ids = {str(r["id"]) for r in target_rooms}
 
-            raw_default_spawn = target_world["default_spawn_room_id"]
-            resolved_spawn_room_id: str | None
-            if isinstance(raw_default_spawn, str) and raw_default_spawn in target_room_ids:
-                resolved_spawn_room_id = raw_default_spawn
-            else:
-                living_room = next((str(r["id"]) for r in target_rooms if str(r["room_role"]) == "living"), None)
-                if living_room is not None:
-                    resolved_spawn_room_id = living_room
-                elif target_rooms:
-                    resolved_spawn_room_id = str(target_rooms[0]["id"])
+                raw_default_spawn = target_world["default_spawn_room_id"]
+                resolved_spawn_room_id: str | None
+                if isinstance(raw_default_spawn, str) and raw_default_spawn in target_room_ids:
+                    resolved_spawn_room_id = raw_default_spawn
                 else:
-                    resolved_spawn_room_id = None
+                    living_room = next((str(r["id"]) for r in target_rooms if str(r["room_role"]) == "living"), None)
+                    if living_room is not None:
+                        resolved_spawn_room_id = living_room
+                    elif target_rooms:
+                        resolved_spawn_room_id = str(target_rooms[0]["id"])
+                    else:
+                        resolved_spawn_room_id = None
 
-            # Step 1: Snapshot all characters' current position & routine into old world's character_world_profiles.
-            # When force_rebalance=True with old_world_id == world_id (e.g. overwrite of active world),
-            # skip snapshotting so nulled-out character_states do not clobber target profiles.
-            is_world_change = old_world_id != world_id
-            should_rebalance = is_world_change or force_rebalance
-            if is_world_change:
-                async with conn.execute("SELECT id FROM worlds WHERE id = ?", (old_world_id,)) as cur:
-                    old_world_exists = (await cur.fetchone()) is not None
+                # Step 1: Snapshot all characters' current position & routine into old world's character_world_profiles.
+                # When force_rebalance=True with old_world_id == world_id (e.g. overwrite of active world),
+                # skip snapshotting so nulled-out character_states do not clobber target profiles.
+                is_world_change = old_world_id != world_id
+                should_rebalance = is_world_change or force_rebalance
+                if is_world_change:
+                    async with conn.execute("SELECT id FROM worlds WHERE id = ?", (old_world_id,)) as cur:
+                        old_world_exists = (await cur.fetchone()) is not None
 
-                if old_world_exists:
-                    async with conn.execute(
+                    if old_world_exists:
+                        async with conn.execute(
+                            """
+                            SELECT r.id
+                            FROM rooms r
+                            JOIN town_places tp ON tp.id = r.place_id
+                            WHERE tp.world_id = ?
+                            """,
+                            (old_world_id,),
+                        ) as cur:
+                            old_world_room_ids = {str(r["id"]) for r in await cur.fetchall()}
+
+                        async with conn.execute(
+                            """
+                            SELECT c.id AS character_id, c.default_routine_json, cs.room_id
+                            FROM characters c
+                            LEFT JOIN character_states cs ON cs.character_id = c.id
+                            """
+                        ) as cur:
+                            old_char_rows = await cur.fetchall()
+
+                        for crow in old_char_rows:
+                            cid = str(crow["character_id"])
+                            cur_rid = str(crow["room_id"]) if crow["room_id"] else None
+                            snap_room = cur_rid if cur_rid in old_world_room_ids else None
+                            routine = _safe_json_loads(crow["default_routine_json"], {})
+                            raw_bed = routine.get("bedroom_room_id")
+                            snap_bed = raw_bed.strip() if isinstance(raw_bed, str) and raw_bed.strip() in old_world_room_ids else None
+                            raw_favs = routine.get("favorite_rooms")
+                            snap_favs: list[str] = []
+                            if isinstance(raw_favs, list):
+                                seen: set[str] = set()
+                                for item in raw_favs:
+                                    if isinstance(item, str) and item.strip() in old_world_room_ids and item.strip() not in seen:
+                                        seen.add(item.strip())
+                                        snap_favs.append(item.strip())
+
+                            await conn.execute(
+                                """
+                                INSERT INTO character_world_profiles
+                                  (character_id, world_id, room_id, bedroom_room_id, favorite_rooms_json, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(character_id, world_id) DO UPDATE SET
+                                  room_id = excluded.room_id,
+                                  bedroom_room_id = excluded.bedroom_room_id,
+                                  favorite_rooms_json = excluded.favorite_rooms_json,
+                                  updated_at = excluded.updated_at
+                                """,
+                                (
+                                    cid,
+                                    old_world_id,
+                                    snap_room,
+                                    snap_bed,
+                                    json.dumps(snap_favs, ensure_ascii=False),
+                                    now,
+                                ),
+                            )
+
+                # Step 3: Switch system_config (active_world_id, town_world_prompt, town_map_config, user_room_id)
+                target_map_cfg = _safe_json_loads(target_world["map_config_json"], {})
+                next_user_room_id = resolved_spawn_room_id
+                if not should_rebalance:
+                    async with conn.execute("SELECT value_json FROM system_config WHERE key = 'user_room_id'") as cur:
+                        urow = await cur.fetchone()
+                    if urow is not None and urow["value_json"]:
+                        try:
+                            cur_user_room = json.loads(urow["value_json"])
+                            if isinstance(cur_user_room, str) and cur_user_room in target_room_ids:
+                                next_user_room_id = cur_user_room
+                        except (TypeError, ValueError):
+                            pass
+                target_spawn_room_id = next_user_room_id
+
+                for cfg_key, cfg_val in (
+                    ("active_world_id", world_id),
+                    ("town_world_prompt", str(target_world["world_prompt"] or "")),
+                    ("town_map_config", target_map_cfg),
+                    ("user_room_id", next_user_room_id),
+                ):
+                    await conn.execute(
                         """
-                        SELECT r.id
-                        FROM rooms r
-                        JOIN town_places tp ON tp.id = r.place_id
-                        WHERE tp.world_id = ?
+                        INSERT INTO system_config (key, value_json, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
                         """,
-                        (old_world_id,),
+                        (cfg_key, json.dumps(cfg_val, ensure_ascii=False), now),
+                    )
+
+                # Step 4: Restore target world character_world_profiles (or re-place characters into target world)
+                if should_rebalance:
+                    async with conn.execute(
+                        """
+                        SELECT character_id, room_id, bedroom_room_id, favorite_rooms_json
+                        FROM character_world_profiles
+                        WHERE world_id = ?
+                        """,
+                        (world_id,),
                     ) as cur:
-                        old_world_room_ids = {str(r["id"]) for r in await cur.fetchall()}
+                        existing_profiles = {str(p["character_id"]): p for p in await cur.fetchall()}
+
+                    char_bedrooms = [
+                        str(r["id"]) for r in target_rooms if str(r["room_role"]) == "char_bedroom"
+                    ]
+                    char_bedroom_set = set(char_bedrooms)
+                    claimed_bedrooms: set[str] = set()
+                    for prof in existing_profiles.values():
+                        pbed = prof["bedroom_room_id"]
+                        if isinstance(pbed, str) and pbed in target_room_ids:
+                            claimed_bedrooms.add(pbed)
 
                     async with conn.execute(
                         """
-                        SELECT c.id AS character_id, c.default_routine_json, cs.room_id
+                        SELECT c.id AS character_id, c.default_routine_json,
+                               cs.character_id AS has_state, cs.sleep_state
                         FROM characters c
                         LEFT JOIN character_states cs ON cs.character_id = c.id
+                        ORDER BY c.sort_order ASC, c.id ASC
                         """
                     ) as cur:
-                        old_char_rows = await cur.fetchall()
+                        all_chars = await cur.fetchall()
 
-                    for crow in old_char_rows:
+                    # On same-world force_rebalance (e.g. after active-world overwrite where FK ON DELETE SET NULL
+                    # cleared character_world_profiles.bedroom_room_id), preserve still-valid char_bedroom IDs first.
+                    recovered_bedrooms: dict[str, str] = {}
+                    if force_rebalance and not is_world_change:
+                        for crow in all_chars:
+                            cid = str(crow["character_id"])
+                            prof = existing_profiles.get(cid)
+                            if (
+                                prof is not None
+                                and isinstance(prof["bedroom_room_id"], str)
+                                and prof["bedroom_room_id"] in target_room_ids
+                            ):
+                                continue
+                            routine = _safe_json_loads(crow["default_routine_json"], {})
+                            raw_bed = routine.get("bedroom_room_id")
+                            if isinstance(raw_bed, str):
+                                cand_bed = raw_bed.strip()
+                                if cand_bed in char_bedroom_set and cand_bed not in claimed_bedrooms:
+                                    claimed_bedrooms.add(cand_bed)
+                                    recovered_bedrooms[cid] = cand_bed
+
+                    for crow in all_chars:
                         cid = str(crow["character_id"])
-                        cur_rid = str(crow["room_id"]) if crow["room_id"] else None
-                        snap_room = cur_rid if cur_rid in old_world_room_ids else None
-                        routine = _safe_json_loads(crow["default_routine_json"], {})
-                        raw_bed = routine.get("bedroom_room_id")
-                        snap_bed = raw_bed.strip() if isinstance(raw_bed, str) and raw_bed.strip() in old_world_room_ids else None
-                        raw_favs = routine.get("favorite_rooms")
-                        snap_favs: list[str] = []
-                        if isinstance(raw_favs, list):
-                            seen: set[str] = set()
+                        sleep_state = str(crow["sleep_state"] or "awake")
+                        prof = existing_profiles.get(cid)
+
+                        next_bedroom: str | None = None
+                        if prof is not None and isinstance(prof["bedroom_room_id"], str) and prof["bedroom_room_id"] in target_room_ids:
+                            next_bedroom = str(prof["bedroom_room_id"])
+                        elif cid in recovered_bedrooms:
+                            next_bedroom = recovered_bedrooms[cid]
+                        else:
+                            free_bed = next((b for b in char_bedrooms if b not in claimed_bedrooms), None)
+                            if free_bed is not None:
+                                claimed_bedrooms.add(free_bed)
+                                next_bedroom = free_bed
+
+                        next_favs: list[str] = []
+                        if prof is not None:
+                            raw_favs = _safe_json_loads(prof["favorite_rooms_json"], [])
+                            seen_favs: set[str] = set()
                             for item in raw_favs:
-                                if isinstance(item, str) and item.strip() in old_world_room_ids and item.strip() not in seen:
-                                    seen.add(item.strip())
-                                    snap_favs.append(item.strip())
+                                if isinstance(item, str) and item in target_room_ids and item not in seen_favs:
+                                    seen_favs.add(item)
+                                    next_favs.append(item)
+
+                        next_room: str | None = None
+                        if prof is not None and isinstance(prof["room_id"], str) and prof["room_id"] in target_room_ids:
+                            next_room = str(prof["room_id"])
+                        elif sleep_state == "asleep" and next_bedroom is not None:
+                            next_room = next_bedroom
+                        else:
+                            next_room = resolved_spawn_room_id
 
                         await conn.execute(
                             """
@@ -1510,217 +1707,86 @@ class WorldService:
                             """,
                             (
                                 cid,
-                                old_world_id,
-                                snap_room,
-                                snap_bed,
-                                json.dumps(snap_favs, ensure_ascii=False),
+                                world_id,
+                                next_room,
+                                next_bedroom,
+                                json.dumps(next_favs, ensure_ascii=False),
                                 now,
                             ),
                         )
 
-            # Step 3: Switch system_config (active_world_id, town_world_prompt, town_map_config, user_room_id)
-            target_map_cfg = _safe_json_loads(target_world["map_config_json"], {})
-            next_user_room_id = resolved_spawn_room_id
-            if not should_rebalance:
-                async with conn.execute("SELECT value_json FROM system_config WHERE key = 'user_room_id'") as cur:
-                    urow = await cur.fetchone()
-                if urow is not None and urow["value_json"]:
-                    try:
-                        cur_user_room = json.loads(urow["value_json"])
-                        if isinstance(cur_user_room, str) and cur_user_room in target_room_ids:
-                            next_user_room_id = cur_user_room
-                    except (TypeError, ValueError):
-                        pass
-            target_spawn_room_id = next_user_room_id
+                        if crow["has_state"] is not None:
+                            await conn.execute(
+                                "UPDATE character_states SET room_id = ?, updated_at = ? WHERE character_id = ?",
+                                (next_room, now, cid),
+                            )
+                        elif next_room is not None:
+                            await conn.execute(
+                                """
+                                INSERT INTO character_states
+                                  (character_id, room_id, activity_text, activity_basis, sleep_state, mood_updated_at, updated_at)
+                                VALUES (?, ?, '', 'planned', 'awake', ?, ?)
+                                """,
+                                (cid, next_room, now, now),
+                            )
 
-            for cfg_key, cfg_val in (
-                ("active_world_id", world_id),
-                ("town_world_prompt", str(target_world["world_prompt"] or "")),
-                ("town_map_config", target_map_cfg),
-                ("user_room_id", next_user_room_id),
-            ):
-                await conn.execute(
-                    """
-                    INSERT INTO system_config (key, value_json, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-                    """,
-                    (cfg_key, json.dumps(cfg_val, ensure_ascii=False), now),
-                )
-
-            # Step 4: Restore target world character_world_profiles (or re-place characters into target world)
-            if should_rebalance:
-                async with conn.execute(
-                    """
-                    SELECT character_id, room_id, bedroom_room_id, favorite_rooms_json
-                    FROM character_world_profiles
-                    WHERE world_id = ?
-                    """,
-                    (world_id,),
-                ) as cur:
-                    existing_profiles = {str(p["character_id"]): p for p in await cur.fetchall()}
-
-                char_bedrooms = [
-                    str(r["id"]) for r in target_rooms if str(r["room_role"]) == "char_bedroom"
-                ]
-                char_bedroom_set = set(char_bedrooms)
-                claimed_bedrooms: set[str] = set()
-                for prof in existing_profiles.values():
-                    pbed = prof["bedroom_room_id"]
-                    if isinstance(pbed, str) and pbed in target_room_ids:
-                        claimed_bedrooms.add(pbed)
-
-                async with conn.execute(
-                    """
-                    SELECT c.id AS character_id, c.default_routine_json,
-                           cs.character_id AS has_state, cs.sleep_state
-                    FROM characters c
-                    LEFT JOIN character_states cs ON cs.character_id = c.id
-                    ORDER BY c.sort_order ASC, c.id ASC
-                    """
-                ) as cur:
-                    all_chars = await cur.fetchall()
-
-                # On same-world force_rebalance (e.g. after active-world overwrite where FK ON DELETE SET NULL
-                # cleared character_world_profiles.bedroom_room_id), preserve still-valid char_bedroom IDs first.
-                recovered_bedrooms: dict[str, str] = {}
-                if force_rebalance and not is_world_change:
-                    for crow in all_chars:
-                        cid = str(crow["character_id"])
-                        prof = existing_profiles.get(cid)
-                        if (
-                            prof is not None
-                            and isinstance(prof["bedroom_room_id"], str)
-                            and prof["bedroom_room_id"] in target_room_ids
-                        ):
-                            continue
                         routine = _safe_json_loads(crow["default_routine_json"], {})
-                        raw_bed = routine.get("bedroom_room_id")
-                        if isinstance(raw_bed, str):
-                            cand_bed = raw_bed.strip()
-                            if cand_bed in char_bedroom_set and cand_bed not in claimed_bedrooms:
-                                claimed_bedrooms.add(cand_bed)
-                                recovered_bedrooms[cid] = cand_bed
-
-                for crow in all_chars:
-                    cid = str(crow["character_id"])
-                    sleep_state = str(crow["sleep_state"] or "awake")
-                    prof = existing_profiles.get(cid)
-
-                    next_bedroom: str | None = None
-                    if prof is not None and isinstance(prof["bedroom_room_id"], str) and prof["bedroom_room_id"] in target_room_ids:
-                        next_bedroom = str(prof["bedroom_room_id"])
-                    elif cid in recovered_bedrooms:
-                        next_bedroom = recovered_bedrooms[cid]
-                    else:
-                        free_bed = next((b for b in char_bedrooms if b not in claimed_bedrooms), None)
-                        if free_bed is not None:
-                            claimed_bedrooms.add(free_bed)
-                            next_bedroom = free_bed
-
-                    next_favs: list[str] = []
-                    if prof is not None:
-                        raw_favs = _safe_json_loads(prof["favorite_rooms_json"], [])
-                        seen_favs: set[str] = set()
-                        for item in raw_favs:
-                            if isinstance(item, str) and item in target_room_ids and item not in seen_favs:
-                                seen_favs.add(item)
-                                next_favs.append(item)
-
-                    next_room: str | None = None
-                    if prof is not None and isinstance(prof["room_id"], str) and prof["room_id"] in target_room_ids:
-                        next_room = str(prof["room_id"])
-                    elif sleep_state == "asleep" and next_bedroom is not None:
-                        next_room = next_bedroom
-                    else:
-                        next_room = resolved_spawn_room_id
-
-                    await conn.execute(
-                        """
-                        INSERT INTO character_world_profiles
-                          (character_id, world_id, room_id, bedroom_room_id, favorite_rooms_json, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(character_id, world_id) DO UPDATE SET
-                          room_id = excluded.room_id,
-                          bedroom_room_id = excluded.bedroom_room_id,
-                          favorite_rooms_json = excluded.favorite_rooms_json,
-                          updated_at = excluded.updated_at
-                        """,
-                        (
-                            cid,
-                            world_id,
-                            next_room,
-                            next_bedroom,
-                            json.dumps(next_favs, ensure_ascii=False),
-                            now,
-                        ),
-                    )
-
-                    if crow["has_state"] is not None:
+                        routine["bedroom_room_id"] = next_bedroom
+                        routine["favorite_rooms"] = next_favs
                         await conn.execute(
-                            "UPDATE character_states SET room_id = ?, updated_at = ? WHERE character_id = ?",
-                            (next_room, now, cid),
-                        )
-                    elif next_room is not None:
-                        await conn.execute(
-                            """
-                            INSERT INTO character_states
-                              (character_id, room_id, activity_text, activity_basis, sleep_state, mood_updated_at, updated_at)
-                            VALUES (?, ?, '', 'planned', 'awake', ?, ?)
-                            """,
-                            (cid, next_room, now, now),
+                            "UPDATE characters SET default_routine_json = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(routine, ensure_ascii=False), now, cid),
                         )
 
-                    routine = _safe_json_loads(crow["default_routine_json"], {})
-                    routine["bedroom_room_id"] = next_bedroom
-                    routine["favorite_rooms"] = next_favs
-                    await conn.execute(
-                        "UPDATE characters SET default_routine_json = ?, updated_at = ? WHERE id = ?",
-                        (json.dumps(routine, ensure_ascii=False), now, cid),
-                    )
-
-                # Reset today's (and future) unlocked schedule_slots so planner regenerates cleanly for the new world
-                tz_name = self.settings.system_timezone
-                async with conn.execute("SELECT value_json FROM system_config WHERE key = 'system_timezone'") as cur:
-                    tz_row = await cur.fetchone()
-                if tz_row is not None and tz_row["value_json"]:
+                    # Reset today's (and future) unlocked schedule_slots so planner regenerates cleanly for the new world
+                    tz_name = self.settings.system_timezone
+                    async with conn.execute("SELECT value_json FROM system_config WHERE key = 'system_timezone'") as cur:
+                        tz_row = await cur.fetchone()
+                    if tz_row is not None and tz_row["value_json"]:
+                        try:
+                            parsed_tz = json.loads(tz_row["value_json"])
+                            if isinstance(parsed_tz, str) and parsed_tz.strip():
+                                tz_name = parsed_tz.strip()
+                        except (TypeError, ValueError):
+                            pass
                     try:
-                        parsed_tz = json.loads(tz_row["value_json"])
-                        if isinstance(parsed_tz, str) and parsed_tz.strip():
-                            tz_name = parsed_tz.strip()
-                    except (TypeError, ValueError):
-                        pass
-                try:
-                    tz = ZoneInfo(tz_name)
-                except ZoneInfoNotFoundError:
-                    tz = ZoneInfo("Asia/Shanghai")
-                today_str = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
-                await conn.execute(
-                    "DELETE FROM schedule_slots WHERE local_date >= ? AND locked_by_user = 0",
-                    (today_str,),
-                )
-                if is_world_change:
-                    try:
-                        await conn.execute(
-                            """
-                            UPDATE directed_scenes
-                            SET status = 'cancelled', error = '已切换世界', updated_at = ?
-                            WHERE world_id = ? AND status IN ('waiting', 'running')
-                            """,
-                            (now, old_world_id),
-                        )
-                    except sqlite3.OperationalError as exc:
-                        if "no such table" in str(exc).lower():
-                            logger.debug("directed_scenes table unavailable during activate_world(%s): %s", world_id, exc)
-                        else:
-                            raise
+                        tz = ZoneInfo(tz_name)
+                    except ZoneInfoNotFoundError:
+                        tz = ZoneInfo("Asia/Shanghai")
+                    today_str = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+                    await conn.execute(
+                        "DELETE FROM schedule_slots WHERE local_date >= ? AND locked_by_user = 0",
+                        (today_str,),
+                    )
+                    if is_world_change:
+                        try:
+                            await conn.execute(
+                                """
+                                UPDATE directed_scenes
+                                SET status = 'cancelled', error = '已切换世界', updated_at = ?
+                                WHERE world_id = ? AND status IN ('waiting', 'running')
+                                """,
+                                (now, old_world_id),
+                            )
+                        except sqlite3.OperationalError as exc:
+                            if "no such table" in str(exc).lower():
+                                logger.debug(
+                                    "directed_scenes table unavailable during activate_world(%s): err_type=%s",
+                                    world_id,
+                                    type(exc).__name__,
+                                )
+                            else:
+                                raise
 
-        # Step 4.5: Immediately clean up any TV sessions & concurrent old-world directed scenes
-        if old_world_id != world_id and old_world_id != cancelled_directed_world_id:
-            await self._cancel_directed_scenes_for_world(old_world_id, reason="已切换世界")
-        await self._notify_tv_world_switched(world_id)
+            # Step 4.5: Immediately clean up any TV sessions & concurrent old-world directed scenes
+            if old_world_id != world_id and old_world_id != cancelled_directed_world_id:
+                await self._cancel_directed_scenes_for_world(old_world_id, reason="已切换世界")
+            await self._notify_tv_world_switched(world_id)
+        finally:
+            if world_switch_entered:
+                self._end_world_switch()
 
-        # Step 5: Broadcast world.switched event
+        # Step 5: Broadcast world.switched event (guarded by latest DB active_world_id under _activate_lock)
         full_world = await self.get_world(world_id, include_places=True)
         world_summary = {
             "id": full_world["id"],
@@ -1735,16 +1801,18 @@ class WorldService:
             "user_bedroom_room_id": full_world["user_bedroom_room_id"],
             "is_builtin": full_world["is_builtin"],
         }
-        await self._broadcast(
-            "world.switched",
-            {
-                "previous_world_id": old_world_id,
-                "world_id": world_id,
-                "world": world_summary,
-                "user_room_id": target_spawn_room_id,
-                "map_config": full_world["map_config"],
-            },
-        )
+        latest_active_wid = await get_active_world_id(self.db)
+        if latest_active_wid == world_id:
+            await self._broadcast(
+                "world.switched",
+                {
+                    "previous_world_id": old_world_id,
+                    "world_id": world_id,
+                    "world": world_summary,
+                    "user_room_id": target_spawn_room_id,
+                    "map_config": full_world["map_config"],
+                },
+            )
         return {
             "activated": True,
             "previous_world_id": old_world_id,
@@ -2675,6 +2743,7 @@ class WorldService:
 
         now = utc_now_iso()
         overwrote_active_world = False
+        activate_lock_held = False
         try:
             # 1. Write staged image assets
             map_cfg: dict[str, Any] = {
@@ -2734,6 +2803,11 @@ class WorldService:
                         atomic_write_bytes(staging_dir / f"{raw_stem}.{ext}", raw_bytes, mode=0o600)
                         aid = encode_world_asset_id(target_world_id, raw_stem)
                         rm["bg_image_url"] = f"/api/map/assets/{aid}"
+
+            # T61: Serialize overwrite commit + active-world broadcast with activate_world() under _activate_lock.
+            if is_overwrite:
+                await self._activate_lock.acquire()
+                activate_lock_held = True
 
             # 2. Single atomic SQLite transaction
             async with self.db.write_transaction() as conn:
@@ -3011,7 +3085,10 @@ class WorldService:
                 shutil.rmtree(staging_dir, ignore_errors=True)
             if backup_dir.exists():
                 shutil.rmtree(backup_dir, ignore_errors=True)
-        except Exception:
+        except BaseException:
+            if activate_lock_held:
+                activate_lock_held = False
+                self._activate_lock.release()
             shutil.rmtree(staging_dir, ignore_errors=True)
             if backup_dir.exists() and not final_asset_dir.exists():
                 try:
@@ -3020,34 +3097,42 @@ class WorldService:
                     pass
             raise
 
-        if overwrote_active_world:
-            removed_room_ids = set(impact["removed_room_ids"])
-            transit = self.transit_service
-            get_transits = getattr(transit, "get_all_transits", None)
-            cancel_walk = getattr(transit, "cancel_walk", None)
-            affected_character_ids = {
-                str(row["character_id"])
-                for row in active_overwrite_snapshot["characters"]
-                if row["state_room_id"] in removed_room_ids or row["profile_room_id"] in removed_room_ids
-            }
-            if callable(get_transits) and callable(cancel_walk):
-                active_transits = get_transits()
-                if isinstance(active_transits, dict):
-                    for cid, walk in active_transits.items():
-                        if cid in affected_character_ids or walk.get("from_room_id") in removed_room_ids or walk.get("to_room_id") in removed_room_ids:
-                            result = cancel_walk(cid)
-                            if inspect.isawaitable(result):
-                                await result
-            world = await self.get_world(target_world_id, include_places=True)
-            world_summary = {key: world[key] for key in (
-                "id", "name", "badge_char", "subtitle", "theme_key", "genre_style", "visual_style_prompt",
-                "home_place_id", "default_spawn_room_id", "user_bedroom_room_id", "is_builtin")}
-            await self._broadcast("world.switched", {
-                "previous_world_id": target_world_id, "world_id": target_world_id, "world": world_summary,
-                "user_room_id": await self.db.get_config("user_room_id"), "map_config": world["map_config"],
-            })
-            await self._broadcast("map.updated", {"action": "world_overwritten", "world_id": target_world_id})
-        elif activate:
+        try:
+            if overwrote_active_world:
+                removed_room_ids = set(impact["removed_room_ids"])
+                transit = self.transit_service
+                get_transits = getattr(transit, "get_all_transits", None)
+                cancel_walk = getattr(transit, "cancel_walk", None)
+                affected_character_ids = {
+                    str(row["character_id"])
+                    for row in active_overwrite_snapshot["characters"]
+                    if row["state_room_id"] in removed_room_ids or row["profile_room_id"] in removed_room_ids
+                }
+                if callable(get_transits) and callable(cancel_walk):
+                    active_transits = get_transits()
+                    if isinstance(active_transits, dict):
+                        for cid, walk in active_transits.items():
+                            if cid in affected_character_ids or walk.get("from_room_id") in removed_room_ids or walk.get("to_room_id") in removed_room_ids:
+                                result = cancel_walk(cid)
+                                if inspect.isawaitable(result):
+                                    await result
+                world = await self.get_world(target_world_id, include_places=True)
+                world_summary = {key: world[key] for key in (
+                    "id", "name", "badge_char", "subtitle", "theme_key", "genre_style", "visual_style_prompt",
+                    "home_place_id", "default_spawn_room_id", "user_bedroom_room_id", "is_builtin")}
+                latest_active_wid = await get_active_world_id(self.db)
+                if latest_active_wid == target_world_id:
+                    await self._broadcast("world.switched", {
+                        "previous_world_id": target_world_id, "world_id": target_world_id, "world": world_summary,
+                        "user_room_id": await self.db.get_config("user_room_id"), "map_config": world["map_config"],
+                    })
+                    await self._broadcast("map.updated", {"action": "world_overwritten", "world_id": target_world_id})
+        finally:
+            if activate_lock_held:
+                activate_lock_held = False
+                self._activate_lock.release()
+
+        if not overwrote_active_world and activate:
             await self.activate_world(target_world_id)
 
         full_world = await self.get_world(target_world_id, include_places=True)

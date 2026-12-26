@@ -903,7 +903,15 @@ async def test_transit_smooth_cross_floor_paths_with_b1(
         assert (segs_b1[-1]["to_x"], segs_b1[-1]["to_y"]) == (50.0, 52.0)
         await transit.cancel_walk("char_a")
 
+        async def _place_char_a(rid: str) -> None:
+            async with db.write_transaction() as conn:
+                await conn.execute(
+                    "UPDATE character_states SET room_id = ? WHERE character_id = 'char_a'",
+                    (rid,),
+                )
+
         # 2. home b1 -> 1f (2 hops, b1 room -> b1 stairs -> 1f basement stairs -> kitchen)
+        await _place_char_a("home_secret_basement")
         w_b1_1f = await transit.start_walk("char_a", "home_secret_basement", "home_kitchen", source="schedule")
         assert w_b1_1f is not None
         assert w_b1_1f["hops"] == 2
@@ -921,6 +929,7 @@ async def test_transit_smooth_cross_floor_paths_with_b1(
         await transit.cancel_walk("char_a")
 
         # 3. home 2f -> b1 (3 hops, fast summon invite pace: min(3 * 2s, 6s) = 6000ms)
+        await _place_char_a("home_char_a_bedroom")
         w_2f_b1 = await transit.start_walk("char_a", "home_char_a_bedroom", "home_secret_basement", source="invite")
         assert w_2f_b1 is not None
         assert w_2f_b1["hops"] == 3
@@ -944,6 +953,7 @@ async def test_transit_smooth_cross_floor_paths_with_b1(
         await transit.cancel_walk("char_a")
 
         # 4. home b1 -> 2f (3 hops, passes smoothly through b1 -> 1f corridor -> 2f)
+        await _place_char_a("home_secret_basement")
         w_b1_2f = await transit.start_walk("char_a", "home_secret_basement", "home_my_bedroom", source="schedule")
         assert w_b1_2f is not None
         assert w_b1_2f["hops"] == 3
@@ -966,6 +976,7 @@ async def test_transit_smooth_cross_floor_paths_with_b1(
         await transit.cancel_walk("char_a")
 
         # 5. Cross-building cafe 1f <-> home b1 (4 hops, fast summon invite pace capped at 6000ms)
+        await _place_char_a("cafe_bar")
         w_cafe_b1 = await transit.start_walk("char_a", "cafe_bar", "home_secret_basement", source="invite")
         assert w_cafe_b1 is not None
         assert w_cafe_b1["hops"] == 4
@@ -983,6 +994,7 @@ async def test_transit_smooth_cross_floor_paths_with_b1(
         assert (home_1f_segs[-1]["to_x"], home_1f_segs[-1]["to_y"]) == (50.0, 62.0)
         await transit.cancel_walk("char_a")
 
+        await _place_char_a("home_secret_basement")
         w_b1_cafe = await transit.start_walk("char_a", "home_secret_basement", "cafe_bar", source="schedule")
         assert w_b1_cafe is not None
         assert w_b1_cafe["hops"] == 4

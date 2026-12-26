@@ -21,6 +21,7 @@ import {
   parseWalkCancelledPayload,
   shouldClearMovedNoticeOnWalkCancelled,
 } from './lib/transitNotice';
+import { isWalkIdTombstoned } from './lib/transitPhase';
 import { townWs } from './lib/ws';
 import { useAppStore } from './stores/appStore';
 
@@ -132,6 +133,9 @@ function AppShell() {
   const authStatus = useAppStore((s) => s.authStatus);
   const checkAuth = useAppStore((s) => s.checkAuth);
   const refreshWorld = useAppStore((s) => s.refreshWorld);
+  const resetTransitSeqWatermarksOnReconnect = useAppStore(
+    (s) => s.resetTransitSeqWatermarksOnReconnect,
+  );
   const setMovedNotice = useAppStore((s) => s.setMovedNotice);
   const setCharacterTransit = useAppStore((s) => s.setCharacterTransit);
   const clearCharacterTransit = useAppStore((s) => s.clearCharacterTransit);
@@ -160,6 +164,7 @@ function AppShell() {
 
     townWs.connect();
     const unsubReconnect = townWs.onReconnect(() => {
+      resetTransitSeqWatermarksOnReconnect();
       void refreshWorld();
     });
     const unsubscribe = townWs.subscribe((msg) => {
@@ -167,26 +172,47 @@ function AppShell() {
         case 'character.walking': {
           const transit = normalizeCharacterTransit(msg);
           if (!transit) break;
+          const preState = useAppStore.getState();
+          const instanceChanged =
+            Boolean(transit.transit_instance_id) &&
+            transit.transit_instance_id !== preState.lastTransitInstanceId;
+          if (!instanceChanged && isWalkIdTombstoned(preState.endedWalkTombstones, transit.walk_id)) {
+            break;
+          }
           setCharacterTransit(transit);
+          const effectiveTransit =
+            useAppStore.getState().transitsByChar[transit.character_id];
+          // If the store rejected this packet as stale (older transit_seq / older walk_id),
+          // do not overwrite movedNotice with the rejected stale walk.
+          if (!effectiveTransit || (transit.walk_id && effectiveTransit.walk_id !== transit.walk_id)) {
+            break;
+          }
           const charName =
-            transit.character_name ||
-            useAppStore.getState().characters.find((c) => c.id === transit.character_id)?.name ||
+            effectiveTransit.character_name ||
+            useAppStore.getState().characters.find((c) => c.id === effectiveTransit.character_id)?.name ||
             '她';
           setMovedNotice({
-            character_id: transit.character_id,
+            character_id: effectiveTransit.character_id,
             character_name: charName,
-            from_room_id: transit.from_room_id,
-            from_room_name: transit.from_room_name || undefined,
-            to_room_id: transit.to_room_id,
-            to_room_name: transit.to_room_name || undefined,
-            to_place_id: transit.to_place_id || undefined,
-            to_place_name: transit.to_place_name || undefined,
+            from_room_id: effectiveTransit.from_room_id,
+            from_room_name: effectiveTransit.from_room_name || undefined,
+            to_room_id: effectiveTransit.to_room_id,
+            to_room_name: effectiveTransit.to_room_name || undefined,
+            to_place_id: effectiveTransit.to_place_id || undefined,
+            to_place_name: effectiveTransit.to_place_name || undefined,
             reason: typeof msg.reason === 'string' && msg.reason ? msg.reason : undefined,
-            walk_id: transit.walk_id || undefined,
+            walk_id: effectiveTransit.walk_id || undefined,
             is_walking: true,
-            arrive_at: transit.arrive_at,
-            duration_ms: transit.duration_ms,
-            hops: transit.hops,
+            arrive_at: effectiveTransit.arrive_at,
+            duration_ms: effectiveTransit.duration_ms,
+            phase: effectiveTransit.phase,
+            dress_ends_at: effectiveTransit.dress_ends_at,
+            dress_label: effectiveTransit.dress_label,
+            timeline_revision: effectiveTransit.timeline_revision,
+            transit_seq: effectiveTransit.transit_seq,
+            owner_token: effectiveTransit.owner_token,
+            transit_instance_id: effectiveTransit.transit_instance_id,
+            hops: effectiveTransit.hops,
             timestamp: Date.now(),
           });
           break;
@@ -200,7 +226,21 @@ function AppShell() {
             });
             break;
           }
-          clearCharacterTransit(parsed.characterId);
+          const transitSeq =
+            typeof msg.transit_seq === 'number' &&
+            Number.isFinite(msg.transit_seq) &&
+            msg.transit_seq >= 1
+              ? Math.round(msg.transit_seq)
+              : undefined;
+          const transitInstanceId =
+            typeof msg.transit_instance_id === 'string' && msg.transit_instance_id.trim()
+              ? msg.transit_instance_id.trim()
+              : undefined;
+          clearCharacterTransit(parsed.characterId, {
+            walkId: parsed.walkId,
+            transitSeq,
+            transitInstanceId,
+          });
           if (shouldClearMovedNoticeOnWalkCancelled(useAppStore.getState().movedNotice, parsed)) {
             setMovedNotice(null);
           }
@@ -209,8 +249,22 @@ function AppShell() {
         }
         case 'character.moved': {
           const charId = typeof msg.character_id === 'string' ? msg.character_id.trim() : '';
+          const walkId =
+            typeof msg.walk_id === 'string' && msg.walk_id.trim()
+              ? msg.walk_id.trim()
+              : undefined;
+          const transitSeq =
+            typeof msg.transit_seq === 'number' &&
+            Number.isFinite(msg.transit_seq) &&
+            msg.transit_seq >= 1
+              ? Math.round(msg.transit_seq)
+              : undefined;
+          const transitInstanceId =
+            typeof msg.transit_instance_id === 'string' && msg.transit_instance_id.trim()
+              ? msg.transit_instance_id.trim()
+              : undefined;
           if (charId) {
-            clearCharacterTransit(charId);
+            clearCharacterTransit(charId, { walkId, transitSeq, transitInstanceId });
           }
           const rawName = typeof msg.character_name === 'string' ? msg.character_name.trim() : '';
           const charName =
@@ -227,10 +281,6 @@ function AppShell() {
             const hopsVal =
               typeof msg.hops === 'number' && Number.isFinite(msg.hops)
                 ? Math.round(msg.hops)
-                : undefined;
-            const walkId =
-              typeof msg.walk_id === 'string' && msg.walk_id.trim()
-                ? msg.walk_id.trim()
                 : undefined;
             setMovedNotice({
               character_id: charId,
@@ -365,6 +415,7 @@ function AppShell() {
   }, [
     authStatus,
     refreshWorld,
+    resetTransitSeqWatermarksOnReconnect,
     setMovedNotice,
     setCharacterTransit,
     clearCharacterTransit,

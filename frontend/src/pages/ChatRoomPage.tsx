@@ -118,6 +118,28 @@ import {
   type ProgrammaticScrollGuard,
 } from '../lib/chatAutoScroll';
 import {
+  applyAirTypingSseStep,
+  createSelectingAirTypingStatus,
+  formatTypingStatus,
+  hasActiveSnapshotPendingWork,
+  pruneAirTypingStatus,
+  resolveAirTypingStatusFromSnapshot,
+  resolveVisibleAirTypingStatus,
+  shouldSyncRoomAfterSseEnd,
+  type AirTypingState,
+} from '../lib/chatTypingStatus';
+import {
+  formatIncomingTransitActivityText,
+  formatIncomingTransitPillHint,
+  formatIncomingTransitsBannerText,
+  formatIncomingTransitsHeadline,
+  formatMixedPhaseTransitSummary,
+  formatTransitHeadingVerb,
+  getNextDressingEndMs,
+  isTransitDressing,
+  isWalkIdTombstoned,
+} from '../lib/transitPhase';
+import {
   StreamDraftRegistry,
   applyActiveSnapshotToTimeline,
   extractStreamFallbackMeta,
@@ -139,6 +161,7 @@ import { formatMoveNoticeReason } from '../lib/transitNotice';
 import type { TvConfigResponse, TvRoomSession } from '../lib/tvTypes';
 import type {
   Character,
+  CharacterMovedNotice,
   CharacterTransit,
   ChatAttachment,
   ChatImageMode,
@@ -179,7 +202,6 @@ const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D4E]';
 const EMPTY_TRANSITS: CharacterTransit[] = [];
 const EMPTY_CHARS: Character[] = [];
-const EMPTY_IDS: string[] = [];
 const EMPTY_MENTION_CANDIDATES: ChatMentionCandidate[] = [];
 
 const TOD_AMBIENCE_TINT_CLS: Record<TimeOfDay, string> = {
@@ -443,6 +465,8 @@ interface ActiveSseSession {
   serverAccepted: boolean;
   userStopped: boolean;
   userSaved: boolean;
+  streamEndedNormally?: boolean;
+  expectingFollowup?: boolean;
   sendAttemptId?: string;
   sendRawContent?: string;
   regenerateOriginalMsg?: TimelineMessage;
@@ -985,44 +1009,6 @@ function parsePersistedMessageFromEvent(
     },
     hasExplicitContent: explicitContent !== undefined,
     hasExplicitThought: explicitThought !== undefined,
-  };
-}
-
-interface AirTypingState {
-  charIds: string[];
-  label: string;
-  kind: 'typing' | 'waking';
-}
-
-function getSituationalTypingPhrase(
-  mode: 'in_person' | 'phone',
-  kind: 'typing' | 'waking' = 'typing',
-): string {
-  if (kind === 'waking') return '揉揉眼睛醒来中…';
-  return mode === 'phone' ? '正在低头打字…' : '正组织语言…';
-}
-
-function formatTypingStatus(
-  charIds: Iterable<string>,
-  charMap: Map<string, Character>,
-  mode: 'in_person' | 'phone',
-  kind: 'typing' | 'waking' = 'typing',
-): AirTypingState | null {
-  const uniqueIds: string[] = [];
-  const names: string[] = [];
-  const seen = new Set<string>();
-  for (const cid of charIds) {
-    if (!cid || seen.has(cid)) continue;
-    seen.add(cid);
-    uniqueIds.push(cid);
-    names.push(charMap.get(cid)?.name ?? cid);
-  }
-  if (uniqueIds.length === 0) return null;
-  const phrase = getSituationalTypingPhrase(mode, kind);
-  return {
-    charIds: uniqueIds,
-    label: `${names.join('、')} ${phrase}`,
-    kind,
   };
 }
 
@@ -1608,6 +1594,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
   const movedNotice = useAppStore((s) => s.movedNotice);
   const transitsByChar = useAppStore((s) => s.transitsByChar);
+  const endedWalkTombstones = useAppStore((s) => s.endedWalkTombstones);
   const moveUserToRoom = useAppStore((s) => s.moveUserToRoom);
   const refreshWorld = useAppStore((s) => s.refreshWorld);
   const setMovedNotice = useAppStore((s) => s.setMovedNotice);
@@ -1637,14 +1624,15 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const mergedTransits = useMemo(() => {
     const map = new Map<string, CharacterTransit>();
-    for (const ch of enabledChars) {
-      if (ch.transit) map.set(ch.id, ch.transit);
-    }
+    const enabledIds = new Set(enabledChars.map((c) => c.id));
     for (const [charId, transit] of Object.entries(transitsByChar)) {
-      if (transit) map.set(charId, transit);
+      if (!transit) continue;
+      if (charMap.has(charId) && !enabledIds.has(charId)) continue;
+      if (isWalkIdTombstoned(endedWalkTombstones, transit.walk_id)) continue;
+      map.set(charId, transit);
     }
     return map;
-  }, [enabledChars, transitsByChar]);
+  }, [enabledChars, charMap, transitsByChar, endedWalkTombstones]);
 
   const rawIncomingTransits = useMemo(() => {
     if (mode !== 'in_person' || !roomId || mergedTransits.size === 0) return EMPTY_TRANSITS;
@@ -1694,15 +1682,24 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   );
   const followNoticeTransit =
     followBannerActive && movedNotice
-      ? transitsByChar[movedNotice.character_id] ??
-        charMap.get(movedNotice.character_id)?.transit ??
-        null
+      ? transitsByChar[movedNotice.character_id] ?? null
       : null;
   const followNoticeArriveAt = followNoticeTransit?.arrive_at ?? movedNotice?.arrive_at;
+
+  const hasOriginDressingWalk = useMemo(() => {
+    if (mode !== 'in_person' || !roomId || mergedTransits.size === 0) return false;
+    for (const transit of mergedTransits.values()) {
+      if (transit.from_room_id === roomId && transit.phase === 'dressing') {
+        return true;
+      }
+    }
+    return false;
+  }, [mode, roomId, mergedTransits]);
 
   const hasCandidateWalk =
     rawIncomingTransits.length > 0 ||
     rawPhoneTransits.length > 0 ||
+    hasOriginDressingWalk ||
     Boolean(followBannerActive && movedNotice?.is_walking);
   const walkNowMs = useMemo(() => {
     void walkClockTick;
@@ -1764,35 +1761,79 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     return () => window.clearInterval(id);
   }, [needsWalkClock, walkClockIntervalMs]);
 
-  const expiredChatTransitIds = useMemo(() => {
-    if (walkNowMs === 0) return EMPTY_IDS;
-    const expired: string[] = [];
+  const nextDressingEndMs = useMemo(() => {
+    const candidates: Array<CharacterTransit | CharacterMovedNotice | null | undefined> = [
+      ...incomingTransits,
+      ...activePhoneTransits,
+      followNoticeIsWalking ? (followNoticeTransit ?? movedNotice) : null,
+    ];
+    if (mode === 'in_person' && roomId) {
+      for (const transit of mergedTransits.values()) {
+        if (transit.from_room_id === roomId) {
+          candidates.push(transit);
+        }
+      }
+    }
+    return getNextDressingEndMs(candidates, walkNowMs > 0 ? walkNowMs : Date.now());
+  }, [
+    incomingTransits,
+    activePhoneTransits,
+    followNoticeIsWalking,
+    followNoticeTransit,
+    movedNotice,
+    mode,
+    roomId,
+    mergedTransits,
+    walkNowMs,
+  ]);
+
+  useEffect(() => {
+    if (nextDressingEndMs === null || typeof window === 'undefined') return;
+    const delayMs = Math.max(20, nextDressingEndMs - Date.now() + 25);
+    const timerId = window.setTimeout(() => {
+      setWalkClockTick((n) => (n + 1) & 0x3fffffff);
+    }, delayMs);
+    return () => window.clearTimeout(timerId);
+  }, [nextDressingEndMs]);
+
+  const expiredChatTransits = useMemo(() => {
+    if (walkNowMs === 0) return EMPTY_TRANSITS;
+    const expired: CharacterTransit[] = [];
     for (const [charId, transit] of Object.entries(transitsByChar)) {
       const relevant =
         (mode === 'in_person' && Boolean(roomId && transit.to_room_id === roomId)) ||
         movedNotice?.character_id === charId ||
         (mode === 'phone' && (isGroup || charId === (dmChar?.id ?? target)));
       if (relevant && isCharacterTransitExpired(transit, undefined, walkNowMs)) {
-        expired.push(charId);
+        expired.push(transit);
       }
     }
-    return expired.length > 0 ? expired : EMPTY_IDS;
+    return expired.length > 0 ? expired : EMPTY_TRANSITS;
   }, [transitsByChar, mode, roomId, isGroup, dmChar?.id, target, movedNotice, walkNowMs]);
 
   useEffect(() => {
-    if (expiredChatTransitIds.length === 0) return;
-    for (const charId of expiredChatTransitIds) {
-      clearCharacterTransit(charId);
+    if (expiredChatTransits.length === 0) return;
+    for (const transit of expiredChatTransits) {
+      clearCharacterTransit(transit.character_id, { walkId: transit.walk_id });
     }
-  }, [expiredChatTransitIds, clearCharacterTransit]);
+  }, [expiredChatTransits, clearCharacterTransit]);
 
   const stationaryPresentChars = useMemo(() => {
     if (mode === 'in_person') {
-      return enabledChars.filter((c) => c.room_id === roomId);
+      return enabledChars.filter((c) => {
+        const transit = mergedTransits.get(c.id);
+        if (transit && !isCharacterTransitExpired(transit, undefined, walkNowMs)) {
+          if (isTransitDressing(transit, walkNowMs > 0 ? walkNowMs : Date.now())) {
+            return transit.from_room_id === roomId;
+          }
+          return false;
+        }
+        return c.room_id === roomId;
+      });
     }
     if (isGroup) return enabledChars;
     return dmChar ? [dmChar] : [];
-  }, [mode, enabledChars, roomId, isGroup, dmChar]);
+  }, [mode, enabledChars, mergedTransits, walkNowMs, roomId, isGroup, dmChar]);
 
   const incomingChars = useMemo(() => {
     if (mode !== 'in_person' || incomingTransitByCharId.size === 0) return EMPTY_CHARS;
@@ -1825,16 +1866,39 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     return target ? [target] : [];
   }, [mode, presentChars, incomingTransits, isGroup, enabledChars, target]);
 
-  // Same-room phone guard (M1-10c)
+  const isCharSameRoomAsUserNow = useCallback(
+    (c: Character): boolean => {
+      const effectiveNow = walkNowMs > 0 ? walkNowMs : Date.now();
+      const transit = mergedTransits.get(c.id);
+      const activeTransit =
+        transit && !isCharacterTransitExpired(transit, undefined, effectiveNow) ? transit : null;
+      return isSameRoomAsUser(c, userRoomId, activeTransit, effectiveNow);
+    },
+    [mergedTransits, walkNowMs, userRoomId],
+  );
+
+  // Same-room phone guard (M1-10c): respects dressing physical location in from_room_id
   const blockedSameRoom = useMemo(() => {
     if (mode !== 'phone') return false;
     if (isGroup) {
-      return enabledChars.length > 0 && enabledChars.every((c) => isSameRoomAsUser(c, userRoomId));
+      return enabledChars.length > 0 && enabledChars.every((c) => isCharSameRoomAsUserNow(c));
     }
-    return Boolean(dmChar && isSameRoomAsUser(dmChar, userRoomId));
-  }, [mode, isGroup, enabledChars, dmChar, userRoomId]);
+    return Boolean(dmChar && isCharSameRoomAsUserNow(dmChar));
+  }, [mode, isGroup, enabledChars, dmChar, isCharSameRoomAsUserNow]);
 
-  const guardTargetRoomId = isGroup ? userRoomId : dmChar?.room_id ?? userRoomId;
+  const guardTargetRoomId = isGroup
+    ? userRoomId
+    : (() => {
+        const dmTransit = dmChar ? mergedTransits.get(dmChar.id) : undefined;
+        if (
+          dmTransit &&
+          !isCharacterTransitExpired(dmTransit, undefined, walkNowMs) &&
+          isTransitDressing(dmTransit, walkNowMs > 0 ? walkNowMs : Date.now())
+        ) {
+          return dmTransit.from_room_id || dmChar?.room_id || userRoomId;
+        }
+        return dmChar?.room_id ?? userRoomId;
+      })();
 
   const searchInputId = useId();
   const moreMenuTriggerId = useId();
@@ -1885,6 +1949,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [sending, setSending] = useState(false);
   const [submittingSend, setSubmittingSend] = useState(false);
   const [airStatus, setAirStatus] = useState<AirTypingState | null>(null);
+  const visibleAirStatus = useMemo(
+    () => resolveVisibleAirTypingStatus(airStatus, messages, charMap, mode),
+    [airStatus, messages, charMap, mode],
+  );
   const [recentlyWokenCharIds, setRecentlyWokenCharIds] = useState<Record<string, boolean>>({});
   const [asleepNotices, setAsleepNotices] = useState<AsleepNoticeItem[]>([]);
   const [wakingInPerson, setWakingInPerson] = useState(false);
@@ -2494,18 +2562,14 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     [pushToast],
   );
 
-  const syncTypingAirStatus = useCallback(() => {
-    const activeIds = Array.from(streamDraftsRef.current.getActiveCharacterIds());
-    const hasWoken = activeIds.some((cid) => Boolean(recentlyWokenCharIdsRef.current[cid]));
-    setAirStatus(
-      formatTypingStatus(
-        activeIds,
-        charMapRef.current,
-        modeRef.current,
-        hasWoken ? 'waking' : 'typing',
-      ),
-    );
-  }, []);
+  const prunePendingAirStatus = useCallback(
+    (excludeIds: Iterable<string>, opts?: { clearGeneric?: boolean }) => {
+      setAirStatus((prev) =>
+        pruneAirTypingStatus(prev, excludeIds, charMapRef.current, modeRef.current, opts),
+      );
+    },
+    [],
+  );
 
   const enqueueAutoPlayMessage = useCallback((msgId: number) => {
     if (!autoPlayVoiceRef.current || msgId <= 0) return;
@@ -2707,7 +2771,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           draftId: res.draft.draftId,
         });
         setMessages((prev) => (prev.some((m) => m.id === stub.id) ? prev : [...prev, stub]));
-        syncTypingAirStatus();
+        prunePendingAirStatus([res.draft.characterId], { clearGeneric: true });
       }
 
       if (deltaRafIdRef.current === null && typeof window !== 'undefined') {
@@ -2717,7 +2781,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       }
       return true;
     },
-    [buildStreamingDraftStub, flushPendingDeltas, syncTypingAirStatus],
+    [buildStreamingDraftStub, flushPendingDeltas, prunePendingAirStatus],
   );
 
   const syncPhoneReadReceipt = useCallback(
@@ -2813,8 +2877,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           rawDraftId: draftId,
         });
         if (matched) {
-          syncTypingAirStatus();
+          prunePendingAirStatus([matched.characterId]);
           setMessages((prev) => prev.filter((m) => m.id !== matched.tempId));
+        } else if (cid) {
+          prunePendingAirStatus([cid]);
         }
         return null;
       }
@@ -2859,7 +2925,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         skipStreamCleanup: skipCleanup,
       });
       if (matched) {
-        syncTypingAirStatus();
+        prunePendingAirStatus([matched.characterId]);
+      } else if (cid && !skipCleanup) {
+        prunePendingAirStatus([cid]);
       }
 
       if (!parsed) {
@@ -2942,7 +3010,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       flushPendingDeltas,
       notifyModelFallbackOnce,
       syncPhoneReadReceipt,
-      syncTypingAirStatus,
+      prunePendingAirStatus,
     ],
   );
 
@@ -2997,7 +3065,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           finalizedMsgIdByCharRef.current.set(msg.sender_id, msg.id);
         }
         if (consumed.matched) {
-          syncTypingAirStatus();
+          prunePendingAirStatus([msg.sender_id]);
+        } else if (!alreadyPersisted && !msg.is_proactive) {
+          prunePendingAirStatus([msg.sender_id]);
         }
         setAsleepNotices((prev) =>
           prev.some((item) => item.characterId === msg.sender_id)
@@ -3040,7 +3110,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         }
       }
     },
-    [enqueueAutoPlayMessage, flushPendingDeltas, syncPhoneReadReceipt, syncTypingAirStatus],
+    [enqueueAutoPlayMessage, flushPendingDeltas, syncPhoneReadReceipt, prunePendingAirStatus],
   );
 
   const applyStreamError = useCallback(
@@ -3066,7 +3136,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         if (matched && matched.tempId < 0) {
           setMessages((prev) => prev.filter((m) => m.id !== matched.tempId));
         }
-        syncTypingAirStatus();
+        const failedCid = matched?.characterId || cid;
+        if (failedCid) {
+          prunePendingAirStatus([failedCid]);
+        }
       } else if (cid) {
         // Surgical cleanup: remove ONLY the failed character's unpersisted temp bubble;
         // never delete persisted messages or other concurrent characters' bubbles.
@@ -3074,7 +3147,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         if (matched && matched.tempId < 0) {
           setMessages((prev) => prev.filter((m) => m.id !== matched.tempId));
         }
-        syncTypingAirStatus();
+        prunePendingAirStatus([cid]);
       } else {
         clearPendingDeltas();
         const tempIdsToDrop = streamDraftsRef.current.clearActiveAndMarkClosed();
@@ -3087,7 +3160,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       setStreamError({ code: params.code, message: params.message, cid: cid || null });
       pushToast({ type: 'error', code: params.code, message: params.message });
     },
-    [clearPendingDeltas, pushToast, syncTypingAirStatus],
+    [clearPendingDeltas, pushToast, prunePendingAirStatus],
   );
 
   const applyStreamDone = useCallback(
@@ -3187,7 +3260,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             });
           }
           setSending(true);
-          syncTypingAirStatus();
+          prunePendingAirStatus([cid], { clearGeneric: true });
           break;
         }
         case 'chat.delta': {
@@ -3229,6 +3302,28 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             skipStreamCleanup: isStaleRun,
             draftId: evtDraftId,
           });
+          break;
+        }
+        case 'chat.relay_deciding': {
+          if (stoppingRef.current) return;
+          if (evtRunId && activeWsRunIdRef.current && evtRunId !== activeWsRunIdRef.current) {
+            return;
+          }
+          if (evtRunId && !activeWsRunIdRef.current) {
+            activeWsRunIdRef.current = evtRunId;
+          }
+          setSending(true);
+          setAirStatus((prev) =>
+            applyAirTypingSseStep(
+              prev,
+              {
+                type: 'relay_deciding',
+                hasActiveDrafts: streamDraftsRef.current.hasActiveDrafts(),
+              },
+              charMapRef.current,
+              modeRef.current,
+            ),
+          );
           break;
         }
         case 'message.new': {
@@ -3285,7 +3380,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       flushPendingDeltas,
       notifyModelFallbackOnce,
       syncPhoneReadReceipt,
-      syncTypingAirStatus,
+      prunePendingAirStatus,
     ],
   );
 
@@ -3402,7 +3497,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             deltaRafIdRef.current = null;
           }
 
-          activeWsRunIdRef.current = reconciled.runId;
+          const activeIds = Array.from(streamDraftsRef.current.getActiveCharacterIds());
+          const effectiveKeepSending =
+            reconciled.shouldKeepSending || hasActiveSnapshotPendingWork(activeRes, activeIds);
+          activeWsRunIdRef.current = effectiveKeepSending
+            ? (reconciled.runId ?? activeRes.run_id ?? activeWsRunIdRef.current)
+            : null;
           setMessages((prev) => {
             const merged = mergeTimelineById(prev, latestList, {
               preserveLocalAudio: true,
@@ -3419,18 +3519,18 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             );
           });
 
-          if (reconciled.shouldKeepSending) {
+          if (effectiveKeepSending) {
             setSending(true);
-            setAirStatus(
-              formatTypingStatus(
-                streamDraftsRef.current.getActiveCharacterIds(),
-                charMapRef.current,
-                modeRef.current,
-              ) ?? {
-                charIds: [],
-                label: getSituationalTypingPhrase(modeRef.current),
-                kind: 'typing',
-              },
+            setAirStatus((prev) =>
+              resolveAirTypingStatusFromSnapshot({
+                snapshot: activeRes,
+                shouldKeepSending: true,
+                activeStreamingCharIds: activeIds,
+                prevAirStatus: prev,
+                charMap: charMapRef.current,
+                mode: modeRef.current,
+                isHydration: false,
+              }),
             );
           } else {
             setSending(false);
@@ -3549,6 +3649,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         'chat.character_start',
         'chat.delta',
         'chat.character_done',
+        'chat.relay_deciding',
         'message.new',
         'chat.error',
         'chat.done',
@@ -3644,19 +3745,24 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               }),
             );
           }
-          activeWsRunIdRef.current = reconciled.runId;
-          if (reconciled.shouldKeepSending) {
+          const activeIds = Array.from(streamDraftsRef.current.getActiveCharacterIds());
+          const effectiveKeepSending =
+            reconciled.shouldKeepSending || hasActiveSnapshotPendingWork(activeRes, activeIds);
+          activeWsRunIdRef.current = effectiveKeepSending
+            ? (reconciled.runId ?? activeRes.run_id ?? null)
+            : null;
+          if (effectiveKeepSending) {
             setSending(true);
             setAirStatus(
-              formatTypingStatus(
-                streamDraftsRef.current.getActiveCharacterIds(),
-                charMapRef.current,
+              resolveAirTypingStatusFromSnapshot({
+                snapshot: activeRes,
+                shouldKeepSending: true,
+                activeStreamingCharIds: activeIds,
+                prevAirStatus: null,
+                charMap: charMapRef.current,
                 mode,
-              ) ?? {
-                charIds: [],
-                label: getSituationalTypingPhrase(mode),
-                kind: 'typing',
-              },
+                isHydration: true,
+              }),
             );
           }
         }
@@ -5112,7 +5218,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           ? latestState.characters.find((c) => c.id === sharedByCharId)
           : undefined;
         const sharedCharTransit = sharedByCharId
-          ? (latestState.transitsByChar[sharedByCharId] ?? sharedChar?.transit ?? null)
+          ? (latestState.transitsByChar[sharedByCharId] ?? null)
           : null;
         const isSharedCharComing = Boolean(
           sharedCharTransit &&
@@ -6285,11 +6391,29 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         }
         case 'air_decision': {
           const targets = Array.isArray(d.targets) ? (d.targets as string[]) : [];
-          if (targets.length > 0) {
-            setAirStatus(formatTypingStatus(targets, charMapRef.current, modeRef.current));
-          } else {
-            setAirStatus(null);
-          }
+          session.expectingFollowup = Boolean(d.followup);
+          setAirStatus((prev) =>
+            applyAirTypingSseStep(
+              prev,
+              { type: 'air_decision', targets },
+              charMapRef.current,
+              modeRef.current,
+            ),
+          );
+          break;
+        }
+        case 'relay_deciding': {
+          setAirStatus((prev) =>
+            applyAirTypingSseStep(
+              prev,
+              {
+                type: 'relay_deciding',
+                hasActiveDrafts: streamDraftsRef.current.hasActiveDrafts(),
+              },
+              charMapRef.current,
+              modeRef.current,
+            ),
+          );
           break;
         }
         case 'character_start': {
@@ -6321,7 +6445,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               fallbackToModel: fbMeta.fallbackToModel,
             });
           }
-          syncTypingAirStatus();
+          prunePendingAirStatus([cid], { clearGeneric: true });
           break;
         }
         case 'thought_delta': {
@@ -6348,6 +6472,22 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           if (persistedId && persistedId > 0) {
             session.replacementSaved = true;
           }
+          if (session.expectingFollowup && !streamDraftsRef.current.hasActiveDrafts()) {
+            session.expectingFollowup = false;
+            setAirStatus((prev) =>
+              applyAirTypingSseStep(
+                prev,
+                {
+                  type: 'character_done',
+                  characterId: cid,
+                  expectingFollowup: true,
+                  hasActiveDrafts: false,
+                },
+                charMapRef.current,
+                modeRef.current,
+              ),
+            );
+          }
           break;
         }
         case 'memory.curated': {
@@ -6360,6 +6500,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           break;
         }
         case 'stopped': {
+          session.streamEndedNormally = true;
           applyStreamDone({ stopped: true });
           if (session.regenerateOriginalMsg && !session.replacementSaved) {
             const orig = session.regenerateOriginalMsg;
@@ -6370,6 +6511,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           break;
         }
         case 'superseded': {
+          session.streamEndedNormally = true;
           applyStreamDone({ superseded: true });
           break;
         }
@@ -6385,8 +6527,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             }
             return [...prev, item];
           });
-          if (item.characterId && streamDraftsRef.current.getActiveByChar(item.characterId)) {
-            syncTypingAirStatus();
+          if (item.characterId) {
+            prunePendingAirStatus([item.characterId]);
           }
           break;
         }
@@ -6430,6 +6572,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           break;
         }
         case 'done': {
+          session.streamEndedNormally = true;
           const stopped = Boolean(d.stopped);
           const superseded = Boolean(d.superseded);
           const directedSceneId = readTrimmedString(d.directed_scene_id);
@@ -6693,7 +6836,18 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       setUploadError(null);
       setAsleepNotices([]);
       setWakeError(null);
-      setAirStatus(null);
+      const hasAwakeTarget =
+        targetMode === 'phone'
+          ? targetVisibleCharIds.length > 0
+          : targetVisibleCharIds.some((id) => charMapRef.current.get(id)?.sleep_state !== 'asleep');
+      setAirStatus(
+        applyAirTypingSseStep(
+          null,
+          { type: 'send_start', hasAwakeTarget },
+          charMapRef.current,
+          targetMode,
+        ),
+      );
       setSending(true);
 
       const attachmentsToSend = [...pendingAttachments];
@@ -6956,11 +7110,21 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             hasActiveSseRef.current = false;
           }
           if (!session.detached && activeRoomKeyRef.current === session.roomKey) {
+            const syncDecision = shouldSyncRoomAfterSseEnd({
+              detached: session.detached,
+              isSameRoom: true,
+              userSaved: session.userSaved,
+              userStopped: session.userStopped,
+              streamEndedNormally: Boolean(session.streamEndedNormally),
+              hadDiscardedStreamingDraft,
+              needsDirectedSceneSync: Boolean(session.needsDirectedSceneSync),
+            });
             applyStreamDone({ clearSending: true });
-            if (hadDiscardedStreamingDraft || session.needsDirectedSceneSync) {
-              const bypassThrottle = Boolean(session.needsDirectedSceneSync);
+            if (syncDecision.shouldSync) {
               session.needsDirectedSceneSync = false;
-              void syncLatestRoomStateSilent(session.roomKey, { bypassThrottle });
+              void syncLatestRoomStateSilent(session.roomKey, {
+                bypassThrottle: syncDecision.bypassThrottle,
+              });
             }
           }
         }
@@ -7083,6 +7247,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       stoppingRef.current = false;
       setStreamError(null);
       setBusyMsgId(msg.id);
+      setAirStatus(
+        formatTypingStatus([msg.sender_id], charMapRef.current, modeRef.current) ??
+          createSelectingAirTypingStatus(modeRef.current),
+      );
       setSending(true);
       setMessages((prev) => prev.filter((m) => m.id !== msg.id));
 
@@ -7130,15 +7298,25 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           hasActiveSseRef.current = false;
         }
         if (!session.detached && activeRoomKeyRef.current === session.roomKey) {
+          const syncDecision = shouldSyncRoomAfterSseEnd({
+            detached: session.detached,
+            isSameRoom: true,
+            userSaved: session.userSaved,
+            userStopped: session.userStopped,
+            streamEndedNormally: Boolean(session.streamEndedNormally),
+            needsDirectedSceneSync: Boolean(session.needsDirectedSceneSync),
+          });
           if (session.regenerateOriginalMsg && !session.replacementSaved) {
             const orig = session.regenerateOriginalMsg;
             session.regenerateOriginalMsg = undefined;
             setMessages((prev) => restoreMessageInTimeline(prev, orig));
           }
           applyStreamDone({ clearSending: true });
-          if (session.needsDirectedSceneSync) {
+          if (syncDecision.shouldSync) {
             session.needsDirectedSceneSync = false;
-            void syncLatestRoomStateSilent(session.roomKey, { bypassThrottle: true });
+            void syncLatestRoomStateSilent(session.roomKey, {
+              bypassThrottle: syncDecision.bypassThrottle,
+            });
           }
           setBusyMsgId(null);
         }
@@ -7439,6 +7617,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                       dmActiveTransit.duration_ms,
                     )
                   : null;
+                const dmTransitIsDressing = isTransitDressing(
+                  dmActiveTransit,
+                  walkNowMs > 0 ? walkNowMs : Date.now(),
+                );
                 return (
                   <div
                     data-testid="chat-header-presence"
@@ -7446,12 +7628,25 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                   >
                     {dmActiveTransit ? (
                       <>
-                        <Footprints
-                          className="w-3 h-3 text-[#C86D4E] shrink-0"
-                          aria-hidden="true"
-                        />
+                        {dmTransitIsDressing ? (
+                          <Shirt
+                            className="w-3 h-3 text-[#C86D4E] shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Footprints
+                            className="w-3 h-3 text-[#C86D4E] shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
                         <span className="truncate font-medium text-[#9E4F34] tabular-nums">
-                          正赶往 {dmTransitTargetLabel} · 约 {dmTransitRemSec} 秒
+                          {formatTransitHeadingVerb(
+                            [dmActiveTransit],
+                            dmTransitTargetLabel,
+                            walkNowMs,
+                            '正赶往',
+                          )}{' '}
+                          · 约 {dmTransitRemSec} 秒
                         </span>
                       </>
                     ) : (
@@ -7805,13 +8000,6 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                   mode === 'in_person' && ch.room_id !== roomId
                     ? incomingTransitByCharId.get(ch.id)
                     : undefined;
-                const incomingSec = incomingWalk
-                  ? computeTransitRemainingSec(
-                      incomingWalk.arrive_at,
-                      walkNowMs,
-                      incomingWalk.duration_ms,
-                    )
-                  : null;
                 const groupWalk = isGroup ? activePhoneTransitByCharId.get(ch.id) : undefined;
                 const groupWalkRoomName = groupWalk
                   ? groupWalk.to_room_name?.trim() ||
@@ -7826,9 +8014,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                     )
                   : null;
                 const activityHint = incomingWalk
-                  ? `正在走来 · ${incomingSec}s`
+                  ? formatIncomingTransitPillHint(incomingWalk, walkNowMs)
                   : groupWalk
-                    ? `正赶往 ${groupWalkRoomName} · ${groupWalkSec}s`
+                    ? isTransitDressing(groupWalk, walkNowMs > 0 ? walkNowMs : Date.now())
+                      ? formatIncomingTransitPillHint(groupWalk, walkNowMs)
+                      : `正赶往 ${groupWalkRoomName} · ${groupWalkSec}s`
                     : ch.activity_text || (sleepMeta.isAsleep ? '正在休息' : '在房间里');
                 const moodText = ch.mood_whisper?.trim() || '';
                 const isSelected = activePopoverCharId === ch.id;
@@ -7885,14 +8075,23 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                   </button>
                 );
               })
-            ) : incomingTransits.length > 0 ? (
-              <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FDF6EF] border border-[#F1DDD0] text-[11px] text-[#8E4B2E] max-w-full">
-                <Footprints className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
-                <span className="truncate">
-                  {incomingTransits.map((t) => t.character_name || '她').join('、')} 正在走过来…
+            ) : incomingTransits.length > 0 ? (() => {
+              const allIncomingDressing = incomingTransits.every((t) =>
+                isTransitDressing(t, walkNowMs > 0 ? walkNowMs : Date.now()),
+              );
+              return (
+                <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FDF6EF] border border-[#F1DDD0] text-[11px] text-[#8E4B2E] max-w-full">
+                  {allIncomingDressing ? (
+                    <Shirt className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Footprints className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="truncate">
+                    {formatIncomingTransitsHeadline(incomingTransits, charMap, walkNowMs)}…
+                  </span>
                 </span>
-              </span>
-            ) : (
+              );
+            })() : (
               <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] text-[#8C7F74]">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#C2B5A7]" />
                 <span>{isGroup ? '群聊 · 暂无成员' : '当面聊 · 房间里目前只有你'}</span>
@@ -8167,6 +8366,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                 followNoticeTransit?.duration_ms ?? movedNotice.duration_ms,
               )
             : null;
+          const followTransitTarget = followNoticeTransit ?? movedNotice;
+          const followNoticeIsDressing =
+            followNoticeIsWalking &&
+            isTransitDressing(followTransitTarget, walkNowMs > 0 ? walkNowMs : Date.now());
           return (
             <div
               data-testid="chat-follow-banner"
@@ -8175,15 +8378,26 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               className="shrink-0 px-3 sm:px-5 py-2 bg-[#FDF6E9] border-b border-[#EFE0BE] flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2.5 gap-y-1.5 text-xs text-[#8A5D1F]"
             >
               <div className="flex items-start sm:items-center gap-1.5 min-w-[160px] flex-1">
-                {followNoticeIsWalking && (
-                  <Footprints
-                    className="w-3.5 h-3.5 text-[#C86D4E] shrink-0 mt-0.5 sm:mt-0"
-                    aria-hidden="true"
-                  />
-                )}
+                {followNoticeIsWalking &&
+                  (followNoticeIsDressing ? (
+                    <Shirt
+                      className="w-3.5 h-3.5 text-[#C86D4E] shrink-0 mt-0.5 sm:mt-0"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Footprints
+                      className="w-3.5 h-3.5 text-[#C86D4E] shrink-0 mt-0.5 sm:mt-0"
+                      aria-hidden="true"
+                    />
+                  ))}
                 <span className="min-w-0 break-words leading-snug tabular-nums">
                   {followNoticeIsWalking
-                    ? `${movedNotice.character_name} 正走向 ${targetLabel}（约 ${walkSec} 秒）...`
+                    ? `${movedNotice.character_name} ${formatTransitHeadingVerb(
+                        [followTransitTarget],
+                        targetLabel,
+                        walkNowMs,
+                        '正走向',
+                      )}（约 ${walkSec} 秒）...`
                     : `${movedNotice.character_name}刚起身去了 ${targetLabel}${displayMoveReason ? `（${displayMoveReason}）` : ''}`}
                 </span>
               </div>
@@ -8211,13 +8425,13 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
       {/* Non-blocking incoming character walking toward current room notice */}
       {mode === 'in_person' && incomingTransits.length > 0 && (() => {
-          const names = incomingTransits
-            .map((t) => charMap.get(t.character_id)?.name || t.character_name || '她')
-            .join('、');
-          const minSec = Math.min(
-            ...incomingTransits.map((t) =>
-              computeTransitRemainingSec(t.arrive_at, walkNowMs, t.duration_ms),
-            ),
+          const allIncomingDressing = incomingTransits.every((t) =>
+            isTransitDressing(t, walkNowMs > 0 ? walkNowMs : Date.now()),
+          );
+          const bannerText = formatIncomingTransitsBannerText(
+            incomingTransits,
+            charMap,
+            walkNowMs,
           );
           return (
             <div
@@ -8226,12 +8440,19 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               aria-live="polite"
               className="shrink-0 px-3 sm:px-5 py-2 bg-[#FDF6EF] border-b border-[#F1DDD0] flex items-start sm:items-center gap-2 text-xs text-[#7D452B]"
             >
-              <Footprints
-                className="w-3.5 h-3.5 text-[#C86D4E] shrink-0 mt-0.5 sm:mt-0"
-                aria-hidden="true"
-              />
+              {allIncomingDressing ? (
+                <Shirt
+                  className="w-3.5 h-3.5 text-[#C86D4E] shrink-0 mt-0.5 sm:mt-0"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Footprints
+                  className="w-3.5 h-3.5 text-[#C86D4E] shrink-0 mt-0.5 sm:mt-0"
+                  aria-hidden="true"
+                />
+              )}
               <span className="min-w-0 flex-1 break-words leading-snug tabular-nums">
-                {names} 正在走过来（还剩 {minSec} 秒），直接发消息她会立刻推门进来～
+                {bannerText}
               </span>
             </div>
           );
@@ -8265,7 +8486,13 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                 <div className="phone-transit-banner__body">
                   <span className="phone-transit-banner__dot" aria-hidden="true" />
                   <span className="phone-transit-banner__text">
-                    {subjectName} 正在赶往 {targetRoomName}
+                    {subjectName}{' '}
+                    {formatTransitHeadingVerb(
+                      [dmActiveTransit],
+                      targetRoomName,
+                      walkNowMs,
+                      '正在赶往',
+                    )}
                     <span className="phone-transit-banner__sub tabular-nums" aria-hidden="true">
                       （约 {remSec} 秒后到达）
                     </span>
@@ -8303,17 +8530,20 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
         const targetRoomId = primaryTransit.to_room_id;
         const targetRoomName = resolveRoomLabel(primaryTransit);
-        const focusNames = focusTransits
-          .map((t) => charMap.get(t.character_id)?.name || t.character_name || '她')
-          .join('、');
-        const minRemSec = Math.min(
-          ...focusTransits.map((t) =>
-            computeTransitRemainingSec(t.arrive_at, walkNowMs, t.duration_ms),
-          ),
-        );
         const otherWalkingCount = activePhoneTransits.length - focusTransits.length;
         const isMoving = movingToTransitRoomId === targetRoomId;
         const waitPronoun = focusTransits.length > 1 ? '她们' : '她';
+        const groupSummary = formatMixedPhaseTransitSummary(
+          focusTransits,
+          targetRoomName,
+          charMap,
+          walkNowMs > 0 ? walkNowMs : Date.now(),
+          {
+            walkingVerb: '正在赶往',
+            isUserRoom: towardUser.length > 0,
+            otherCount: otherWalkingCount,
+          },
+        );
 
         return (
           <div className="shrink-0 px-3 sm:px-6 pt-2.5 pb-0.5">
@@ -8326,12 +8556,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               <div className="phone-transit-banner__body">
                 <span className="phone-transit-banner__dot" aria-hidden="true" />
                 <span className="phone-transit-banner__text">
-                  {focusNames} 正在赶往 {targetRoomName}
-                  {towardUser.length > 0 ? '（你所在房间）' : ''}
-                  {otherWalkingCount > 0 ? `，另有 ${otherWalkingCount} 位在路上` : ''}
-                  <span className="phone-transit-banner__sub tabular-nums" aria-hidden="true">
-                    （约 {minRemSec} 秒后到达）
-                  </span>
+                  {groupSummary.headline}
+                  {groupSummary.etaText && (
+                    <span className="phone-transit-banner__sub tabular-nums" aria-hidden="true">
+                      {groupSummary.etaText}
+                    </span>
+                  )}
                 </span>
               </div>
               <button
@@ -8681,9 +8911,23 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold text-[#6E6259]">
                             {stationaryPresentChars.length === 0
-                              ? `正在走来 · ${presentChars.length} 位角色`
+                              ? incomingTransits.length > 0 &&
+                                incomingTransits.every((t) =>
+                                  isTransitDressing(t, walkNowMs > 0 ? walkNowMs : Date.now()),
+                                )
+                                ? `正在穿衣准备过来 · ${presentChars.length} 位角色`
+                                : `正在走来 · ${presentChars.length} 位角色`
                               : incomingChars.length > 0
-                                ? `此刻在房间里 · ${stationaryPresentChars.length} 位（另有 ${incomingChars.length} 位正在走来）`
+                                ? `此刻在房间里 · ${stationaryPresentChars.length} 位（另有 ${incomingChars.length} 位${
+                                    incomingChars.every((c) =>
+                                      isTransitDressing(
+                                        incomingTransitByCharId.get(c.id),
+                                        walkNowMs > 0 ? walkNowMs : Date.now(),
+                                      ),
+                                    )
+                                      ? '正在穿衣准备过来'
+                                      : '正在走来'
+                                  }）`
                                 : `此刻在房间里 · ${presentChars.length} 位角色`}
                           </span>
                           <span className="inline-flex items-center gap-1 text-[11px] text-[#9C8F84]">
@@ -8709,11 +8953,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                             const incomingWalk =
                               ch.room_id !== roomId ? incomingTransitByCharId.get(ch.id) : undefined;
                             const activityText = incomingWalk
-                              ? `正在走过来（还剩 ${computeTransitRemainingSec(
-                                  incomingWalk.arrive_at,
-                                  walkNowMs,
-                                  incomingWalk.duration_ms,
-                                )} 秒）`
+                              ? formatIncomingTransitActivityText(incomingWalk, walkNowMs)
                               : ch.activity_text?.trim() ||
                                 (sleepMeta.isAsleep ? '正在安安静静地休息' : '正在房间里待着');
 
@@ -8825,20 +9065,34 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
                         <p className="text-center text-xs text-[#9C8F84] pt-1">
                           {stationaryPresentChars.length === 0
-                            ? '直接发消息，她会立刻推门进来和你对话～'
+                            ? incomingTransits.length > 0 &&
+                              incomingTransits.every((t) =>
+                                isTransitDressing(t, walkNowMs > 0 ? walkNowMs : Date.now()),
+                              )
+                              ? '直接发消息，她会整理好立刻过来和你对话～'
+                              : '直接发消息，她会立刻推门进来和你对话～'
                             : '由你发出第一句话开启今天的对话，也可以直接发送图片或赠送新衣。'}
                         </p>
                       </>
-                    ) : incomingTransits.length > 0 ? (
-                      <div className="rounded-2xl bg-[#FDF6EF] border border-[#F1DDD0] px-4 py-3.5 text-center space-y-1">
-                        <p className="text-sm font-semibold text-[#7D452B]">
-                          {incomingTransits.map((t) => t.character_name || '她').join('、')} 正在走过来
-                        </p>
-                        <p className="text-xs text-[#9A654A] leading-relaxed">
-                          直接发消息，她会立刻推门进来和你对话～
-                        </p>
-                      </div>
-                    ) : (
+                    ) : incomingTransits.length > 0 ? (() => {
+                      const allIncomingDressing = incomingTransits.every((t) =>
+                        isTransitDressing(t, walkNowMs > 0 ? walkNowMs : Date.now()),
+                      );
+                      return (
+                        <div className="rounded-2xl bg-[#FDF6EF] border border-[#F1DDD0] px-4 py-3.5 text-center space-y-1">
+                          <p className="text-sm font-semibold text-[#7D452B]">
+                            {formatIncomingTransitsHeadline(incomingTransits, charMap, walkNowMs, {
+                              includeEta: true,
+                            })}
+                          </p>
+                          <p className="text-xs text-[#9A654A] leading-relaxed">
+                            {allIncomingDressing
+                              ? '直接发消息，她会整理好立刻过来和你对话～'
+                              : '直接发消息，她会立刻推门进来和你对话～'}
+                          </p>
+                        </div>
+                      );
+                    })() : (
                       /* Nobody in this room: gentle message + full town character locator */
                       <div className="space-y-4">
                         <div className="rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] px-4 py-3.5 text-center space-y-1">
@@ -9108,16 +9362,16 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             </div>
           )}
 
-          {airStatus && (
+          {visibleAirStatus && (
             <div
               data-testid="chat-air-typing-status"
               role="status"
               aria-live="polite"
               className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#FFFDFA]/92 border border-[#EAE0D3] text-xs text-[#7D6E62] shadow-[0_1px_4px_rgba(44,37,32,0.04)]"
             >
-              {airStatus.charIds.length > 0 && (
+              {visibleAirStatus.charIds.length > 0 && (
                 <span className="inline-flex items-center -space-x-1.5 shrink-0">
-                  {airStatus.charIds.slice(0, 3).map((cid) => {
+                  {visibleAirStatus.charIds.slice(0, 3).map((cid) => {
                     const ch = charMap.get(cid);
                     return (
                       <StorybookAvatar
@@ -9138,7 +9392,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                 </span>
               )}
               <BreathingTypingDots />
-              <span className="truncate">{airStatus.label}</span>
+              <span className="truncate">{visibleAirStatus.label}</span>
             </div>
           )}
 

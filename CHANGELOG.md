@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+> **主干持续演进（`v1.1.0` 之后）** —— 引入全局专用决策模型体系（SystemOne / Jev 与 Gemini Decisions）、OneBot v11 QQ 手机桥接、用户委托小剧场与实景房间旁观（DB v16）、按需 15 分钟精细排班与同居合餐协调、60 秒准点约定履约闭环、切场景前穿衣规整判定以及客厅刷视频分享 / `<move>` 极速赴约 / 到场偶遇等一系列活人感与稳定性升级。
+
+### Added（新增能力）
+
+- **切场景/出门前穿衣规整判定与穿衣准备期**：
+  - 角色切换场景或出门前自动评估当前穿搭是否处于未着衣、衣衫不整或穿睡衣外出状态；若需整理或换装，角色在准备阶段仍位于原房间完成整理或换上应季外出服（同步广播 `outfit.updated`）后再动身，极速邀约会压缩穿衣准备及步行耗时，决策兜底采用有限超时 fail-open，关闭步行或将对应穿衣耗时设为 `0` 时按配置策略执行；
+  - 前端地图与顶栏实时展示角色穿衣准备状态，实时提示词同步感知当前整理/换装过程；
+  - 新增两个可选环境变量：`RP_TOWN_DRESS_TIDY_SECONDS`（默认 `10.0`，轻微整理衣衫耗时秒数，`0` 为关闭，上限保护 `<= 600` 秒）与 `RP_TOWN_DRESS_CHANGE_SECONDS`（默认 `18.0`，穿衣/换外出装耗时秒数，`0` 为关闭，上限保护 `<= 600` 秒）。
+- **专用决策模型体系（`decision_default` · DB v15）与 Decision Inspector**：
+  - 新增专用决策双协议客户端（`decision_client.py`），原生支持 `decision_systemone`（SystemOne / Jev / Decider）与 `decision_gemini`（Gemini Decisions），同时支持在通用供应商（`openai_chat` / `openai_responses` / `gemini_native`）下自动识别并路由兼容决策模型 ID，严格隔离绝不回落普通聊天补全模型；
+  - 统一升级为 **13 条模型路由**（`route_registry.py`）并推进数据库至 **Schema v15**（放宽 `model_routes` 与 `llm_call_traces` 的 `purpose` 约束）；`air_judge_a` / `air_judge_b` 留空自动继承 `decision_default`；
+  - 新增单次前向的**后处理门控批处理**（`post_turn_decision.py`：0ms 主聊 TTFT 后台单次裁决日程修订、换装/赠衣、自动生图、记忆整理与语义情绪归因），并将电视伴看、到场偶遇、睡眠唤醒与主动消息 `PersonaJudge` 全面接入决策模型；
+  - 在 Prompt Inspector 中新增 **Decision Inspector** 可视化面板，支持查看结构化决策输入、候选概率分布与耗时；
+  - 群聊唤醒词与裸名提及升级至 **Level 4 语义消歧**与 `address_all` 集合广播（覆盖 3+ 人通用集合表达，避免日常独白误触）。
+- **QQ 手机桥接（OneBot v11 反向 WebSocket）**：
+  - 新增 `backend/app/qq_bridge/` 与 `/api/qq-bridge/onebot/ws` 反向 WebSocket 服务端，兼容 NapCatQQ 等 OneBot v11 协议端，与网页端/Android 端手机时间线完全互通；
+  - 支持 **单小号多人模式**（角色专属 2 人小群、全员家庭群与私聊 `/切` `/列表` `/状态` 快捷指令）与 **多小号独立绑定模式**（一人一小号独立身份 + 兜底小号）；
+  - 支持文本、SSRF 防护拉取的双向图片与 Fish Audio 语音条（`record`）收发，主动消息支持直达 QQ（可选抑制重复 `ntfy` 并在失败时自动兜底）；
+  - Access Token 经 AES-256-GCM 加密存库并采用常量时间校验，禁用或轮换 Token 实时断开旧连接，严格执行主人 QQ 白名单；前端新增「设置 → QQ 手机桥接」面板，并配套 `deploy/napcat/` 脱敏容器模板与图文部署指南。
+- **用户委托小剧场与实景房间旁观（DB v16）**：
+  - 新增 `directed_scene_service.py` 与数据库 **Schema v16**（`directed_scenes` 持久化表），支持聊天中自然委托角色给另一位同伴发私信、同房交流或先走过去再谈；
+  - 采用决策模型优先识别 + 零阻塞异步执行，身处同一房间或进入实景房间时通过 `message.new` 实时流式旁观角色互动，独立守护 `phone:peer` 信息隔离，完成后按人设自然汇报并遵守睡眠门禁与免打扰静默；
+  - 前端新增紧凑型定向小剧场面板、回忆录徽章同步与聊天室实时横幅。
+- **60 秒准点「答应叫我 / 提醒我」`UserPromise` 履约闭环**：
+  - 新增 `promise_service.py`（原子持久化于 `system_config.user_promises_v1`，零 DB 迁移），在 `schedule_revisor` 与 0ms 启发式回落中统一提取明确约定、改期替换（`replaces_promise_id`）及精准/批量取消，并严格过滤第三方执行者误提取；
+  - `BackgroundLifeScheduler` 每 60 秒按角色串行、有界并发巡检到期约定，支持步行在途自动延后至到达后兑现并校验投递回执；
+  - `ProactiveEngine` 新增 `intent="user_promise"` 路径，豁免 6 项闲聊防刷屏门禁的同时在单事务 CAS 中严守全部 7 重安全门禁与 `input_epoch`/`user_seq` 竞态保护。
+- **24h 排班拟真升级：15 分钟精细子时段 & 同居合餐协调**：
+  - 每日日程规划支持按需拆分 **15 / 30 / 45 分钟精细子时段**，短时洗漱、买早餐、接水等不再硬占整小时，前端日程弹窗同步适配编辑与展示；
+  - 新增 `household_meal_planner.py` 同居合餐协调机制：按日期轮转主厨、同住角色串行规划并内置防重复做饭冲突门禁（仅作用于共享厨房与餐桌，不干扰非厨房空间互动）。
+- **客厅刷视频主动分享、`<move>` 极速赴约与到场偶遇自然打招呼**：
+  - 新增 `TvDiscoverService` 无登录 Bilibili 热门视频发现与人设向分享卡片（`TvShareCard`），自动过滤付费/广告/热点资讯分区并去重；
+  - 新增流式零延迟隐形 `<move>` 标签解析器（`move_tag.py`），主对话回复即可触发角色极速赴约（若当前穿搭不规整，会先进入压缩时长的快速穿衣准备期再动身）；
+  - 新增 `encounter_service.py` 到场偶遇调度：角色物理走进你所在房间时以 2 秒防抖聚合区分邀约赴约与随机偶遇并自然打招呼，绝不发送生硬系统播报或外部手机推送；同步补齐主动消息同城空间守卫，防止同房误发异地手机私信。
+- **记忆日期标签与已过期计划自动清理**：
+  - 为长期记忆补齐日期标签展示，并自动识别清理已过期的计划类记忆（`planned`）。
+
+### Changed（演进与优化）
+
+- **日程、穿搭与记忆后台健壮性提升**：
+  - 放宽单角色日程生成与主动草稿超时（150s / 30s），回填真实子时段与分段统计至 `llm_call_traces`；为每日自由穿搭推导可读名称，并约束日常排班不过度穿着礼服；
+  - 新生成的每日日记自动执行向量化嵌入（10s 本地超时），并提供非破坏性缺失向量补算能力（`backfill_missing_embeddings`）；
+  - `TvDiscoverService` 分享文案起草支持从 `utility_default` 平滑回落至 `backstage`；同轮拌嘴接力按 `char_id` 去重延迟后处理决策钩子，并将后处理决策超时提升至 `6s`。
+- **决策客户端与人设质检安全加固**：
+  - 加固 `decision_client.py` 与 `persona_judge.py` 对部分显式拒答、超长整数 JSON 与截断 JSON 的线性词法容错及写锁防争用，确保全部新增日志与错误码严格脱敏。
+
+### Fixed（问题修复与加固）
+
+- **修复聊天流式等待时重复出现两个打字提示并完善排队恢复**：修复流式生成期间顶部回复气泡与底部输入胶囊同时显示两个「正在低头打字…」提示的视觉重复缺陷，同步补齐选人期、接力间隙及切房/重连时的待回复排队提示恢复（已开始流式输出的角色自动去重不重复提示）。
+- **隔离上游 429 等瞬时故障冷却**：修复主动消息审核遇到上游 HTTP 429 限流、超时或网络/解析等瞬时 fail-closed 错误时错误计入 6 小时 `dedupe_key` 锁定与每日 6 次 `judged_drop` 上限的问题（真实 OOC/人设硬规拦截仍严格计数）。
+- **修复 QQ 桥接 `voice_only` 文本兜底与 `audio_ready` 竞态**：改用 `asyncio.Future` 精确协调文本兜底结果与竞速到达的语音事件，消除文本与语音重复发送及慢速兜底失败时的丢消息隐患。
+- **修复活跃定向小剧场留房、90 秒重复偶遇与窄屏横幅挤压**：跨整点 `minute_sync` 保持活跃同房定向小剧场角色不被误调离，抑制同房刚发言 90 秒内的冗余邀约偶遇，修复移动端窄屏下定向小剧场与跟随横幅 Flexbox 文字挤压。
+- **修复开放式计划记忆误过期与时区日期徽章偏差**：保留无明确截止时间的开放式计划类记忆，校验 `event_time` 合法性，并修正知识库前端本地时区下的日期徽章显示。
+
+---
+
 ## [1.1.0] - 2026-12-17
 
 > **正式版重磅更新（v1.1.0）** —— 在 `v1.0.0` 基础上迎来全面进化：新增自定义多世界地图、可选「一起看电视」伴看扩展、SillyTavern PNG 角色卡入镇与带图角色包、羁绊温度册与拍立得明信片、客厅冰箱贴与穿搭情感回响等一系列活人感巧思；同时彻底打通历法纪念日、睡眠与日程联动、主动消息、双模型 30 秒首字超时回退、在线改密与设备踢下线等前后端全链路体验。
@@ -124,5 +182,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 零硬编码私有域名、私有 IP 或第三方中转地址：前端地址与快捷预设通过 `frontend/.env.local` 或 App 内动态配置，Android 明文主机白名单通过 `mobile/android/local.properties`（`rp.cleartextHosts`）构建期校验注入；
   - 配套 Ubuntu 一键幂等部署脚本（`deploy.sh --dry-run` / `deploy.sh`）、Caddy 托管块无损合并、私有 `deny-all` `ntfy` 模板与 SQLite 在线备份/恢复脚本。
 
+[Unreleased]: https://github.com/LinYoNv/tide-town/compare/v1.1.0...HEAD
 [1.1.0]: https://github.com/LinYoNv/tide-town/releases/tag/v1.1.0
 [1.0.0]: https://github.com/LinYoNv/tide-town/releases/tag/v1.0.0

@@ -11,7 +11,7 @@
 [![Android 16 / Capacitor 8](https://img.shields.io/badge/Android%2016-Capacitor%208%20%28API%2036%29-3DDC84?style=flat-square&logo=android&logoColor=white)](mobile/README.md)
 [![SQLite WAL + FTS5](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57?style=flat-square&logo=sqlite&logoColor=white)](backend/app/db/migrations.py)
 
-[为什么做潮汐小镇](#为什么做潮汐小镇) · [核心能力](#核心能力全景) · [系统架构](#系统架构) · [5 分钟快速启动](#5-分钟本地快速启动) · [自定义世界与地图](#自定义世界观与地图) · [模型路由推荐](#推荐模型路由搭配) · [生产部署](#ubuntu-生产自托管部署) · [Android 16 & 热更新](#android-16-伴侣-app-与-2-秒-web-ota-热更新) · [FAQ](#常见问题排查)
+[为什么做潮汐小镇](#为什么做潮汐小镇) · [核心能力](#核心能力全景) · [系统架构](#系统架构) · [5 分钟快速启动](#5-分钟本地快速启动) · [自定义世界与地图](#自定义世界观与地图) · [模型路由推荐](#推荐模型路由搭配) · [QQ 手机桥接](#qq-手机桥接可选) · [生产部署](#ubuntu-生产自托管部署) · [Android 16 & 热更新](#android-16-伴侣-app-与-2-秒-web-ota-热更新) · [FAQ](#常见问题排查)
 
 </div>
 
@@ -30,16 +30,19 @@
 
 ## 核心能力全景
 
-| 能力模块 | 核心特性一览（`v1.1.0`） |
+| 能力模块 | 核心特性一览（`v1.1.0` + 主干演进） |
 |---|---|
-| **多角色读空气 & 接力导演裁判** | 解除单轮每人仅发言一次的限制，支持 `A → B → A` 自然回嘴拌嘴（单人上限 2 次，严禁 `A → A` 连发）与 3+ 人同房/手机群聊多轮接梗；`air_judge_a` / `air_judge_b` 双裁判支持自动关思考降级与 `0ms` 纯规则切换；支持**主/备双模型回退**与 **30 秒首字超时零双等切换**、房间级**随时插话打断**、输入框 `@` 角色联想、切房不丢草稿与撤回二次确认。 |
+| **专用决策模型体系 & 多角色读空气** | 新增全局专职决策路由 **`decision_default`**（原生支持 **SystemOne / Jev / Decider** 与 **Gemini Decisions** 双协议，通用供应商亦可自动识别兼容决策模型路由，严格隔离绝不混用普通聊天模型），0 思考 1~2 秒输出结构化判定，并配 **Decision Inspector** 可视化透视；统一驱动多角色读空气与 `A → B → A` 接力拌嘴（`air_judge_a` / `air_judge_b` 双路竞速且留空自动继承 `decision_default`）、群聊唤醒词与裸名提及 **Level 4 语义消歧与 `address_all` 广播**、单次前向的**后处理门控批处理**（日程修订、换装/赠衣、自动生图、记忆整理、语义情绪归因，0ms 主聊 TTFT）、电视选片/到场偶遇门控与 **`PersonaJudge`**；保留主/备双模型回退、30 秒首字超时零双等切换、房间级随时插话打断、`@` 角色联想、草稿防丢与撤回二次确认。 |
+| **QQ 手机桥接（OneBot v11）** | 内置 **OneBot v11 反向 WebSocket** 服务端（兼容 NapCatQQ 等协议端），无需暴露额外端口即可将手机 QQ 与小镇手机私聊/家庭群实时互通；支持**单小号多角色**（角色专属 2 人小群 + 全员家庭群 + 私聊 `/切` `/列表` `/状态` 快捷指令）与**多小号独立绑定**双模式；支持文本、图片（SSRF 安全拉取）与 Fish Audio 语音条双向同步、主动消息直达 QQ（可选抑制重复 `ntfy` 并自动兜底），采用 AES-256-GCM 加密 Access Token 与主人 QQ 白名单强鉴权。 |
+| **用户委托小剧场 & 实景房间旁观（DB v16）** | 聊天中自然委托角色「帮我去问问/转告/找她聊聊」时，由决策模型优先识别意图并在后台异步执行角色间手机私信、同房交流或先走过去再谈的定向互动（`directed_scenes`，DB v16）；你身处现场或推门进入房间时可**实时流式旁观**互动并收到人设化主动汇报，严守可见性隔离、睡眠门禁与免打扰规则。 |
+| **24h 自主作息、合餐协调、准点履约与穿衣规整** | 后台分钟级调度器按真实时区、农历/节气/调休与用户纪念日规划 24 小时行程；支持按需 **15 分钟精细子时段排班**、**同居合餐防重复做饭协调**（轮流主厨 + 串行规划）、**60 秒准点「答应叫我 / 提醒我」`UserPromise` 履约闭环**（支持改期/取消、步行在途到达后兑现，并隔离上游 HTTP 429 等瞬时故障避免误锁主动冷却）；新增**切场景/出门前穿衣规整判定**——若当前未着衣、衣衫不整或穿睡衣外出，角色在准备阶段仍位于原房间整理衣衫或换上应季外出服（广播 `outfit.updated`）后再动身，极速邀约会压缩穿衣准备及步行耗时，决策兜底采用有限超时 fail-open，关闭步行或将对应穿衣耗时设为 `0` 时按配置策略执行，地图/顶栏与实时提示词同步感知；保留「你送我的那件」穿搭情感回响、热聊留房与统一睡眠门禁。 |
+| **客厅刷视频分享、`<move>` 极速赴约与到场偶遇** | 可选**「一起看电视」扩展**支持网页直链、同屏伴看与**客厅无登录刷视频主动推荐分享**（过滤付费/广告/资讯分区，支持共看留房与片单沉淀回忆录）；主对话回复内置流式隐形 `<move>` 标签，响应「过来找我」极速赴约；角色物理走进你所在房间时触发**到场偶遇自然打招呼**（区分邀约赴约与随机偶遇，带防抖聚合与防刷屏冷却），并内置同城空间守卫防止同房误发异地私信。 |
 | **多世界观、活体地图与温暖质感** | 内置经典「潮汐小镇」并支持创建、AI 建图与导入任意多套自定义世界（历史消息、世界书与回忆录按世界精准隔离），内置 **5 套视觉主题皮肤**；**L1 总览地图**支持昼夜双层平滑 Crossfade、极克制纯 CSS 天气/萤火虫/花瓣微层与全站「当前所在」活体传送门；**L2 多楼层户型**支持自由新增楼层与房间水彩氛围底纹延续进对话；首页内置**客厅冰箱贴（明日小纸条）**与新手开镇引导卡。 |
-| **24h 自主作息、活人感与一起看电视** | 后台分钟级调度器按真实时区、农历/节气/调休与用户纪念日规划 24 小时行程与换装；支持「你送我的那件」穿搭情感回响、步行在途与推门而入空间感知、同伴日程联动解绑、热聊留房与统一**睡眠门禁/轻唤醒**；睡前日记与幕后小剧场支持心境察言观色、金句回流与昨日余韵入次日排班；内置可选**「一起看电视」扩展**（放置任意房间一起刷视频伴看吐槽，播放中自动留房，共看片单自动沉淀进回忆录）。 |
-| **五层长期记忆、温度册与拍立得手账** | 按 `character_id` 硬隔离的五层记忆架构（`pinned` / `atom` / `episodic` / `self_experience` / `diary`），结合 `jieba` 分词、SQLite FTS5 与专用 **`openai_embeddings` / `openai_rerank`** 混合检索（批量写入 + TTL 缓存 + 故障平滑降级）；内置**「她眼中的我们」羁绊温度册**（盘活社交圈图谱与刻骨印记，无冰冷数值条）；**潮汐回忆录**支持金句手账批注编辑、离线内嵌缩略图 HTML 导出、30 天跨月导出与纯本地**拍立得明信片 PNG 一键出图**；**Prompt Inspector** 内置路由耗时与 KV-Cache 命中率统计条。 |
+| **五层长期记忆、温度册与拍立得手账** | 按 `character_id` 硬隔离的五层记忆架构（`pinned` / `atom` / `episodic` / `self_experience` / `diary`），支持**记忆日期标签、自动清理已过期计划类记忆**（保留开放式长期计划）与每日日记自动向量化/补算；结合 `jieba` 分词、SQLite FTS5 与专用 **`openai_embeddings` / `openai_rerank`** 混合检索；内置**「她眼中的我们」羁绊温度册**、**潮汐回忆录**（含定向小剧场档案、金句手账批注、离线内嵌缩略图 HTML、30 天跨月导出与纯本地**拍立得明信片 PNG**）以及 **Prompt & Decision Inspector**。 |
 | **角色生态、衣橱换装与双轨生图** | 支持 **SillyTavern PNG v2/v3 角色卡一键入镇**与**潮汐带图完整角色包（`.zip`）脱敏导入导出**；支持衣橱管理、对话赠衣自动入柜、NAI V5 上身图一致参考闭环与随日程自动换装；对话内自拍/场景生图（`auto` / `scene` / `selfie`）支持**角色参考图 + 主角形象参考图**双轨联动及房间固定场景锚点，兼容 **NovelAI 原生**、**NovelAI 兼容中转** 与 **OpenAI Image**。 |
-| **全链路语音 TTS + 情感主动推送** | 集成 **Fish Audio** 语音合成（`s2.1-pro` / `s2-pro` / `drama-3` / `speech-1.6`），内置 RP 旁白正则清洗与 500MB 本地 LRU 缓存；主动消息支持换房分享、纪念日首醒祝福与低落余韵悄悄记挂，严守同房防撞车与 **Fail-Closed 人设审查（`PersonaJudge`）**，优先走 Android 原生 OkHttp WebSocket（带 ACK 回执），离线或超时自动降级至自托管私有 `ntfy`。 |
+| **全链路语音 TTS + 多通道主动推送** | 集成 **Fish Audio** 语音合成（`s2.1-pro` / `s2-pro` / `drama-3` / `speech-1.6`），内置 RP 旁白正则清洗与 500MB 本地 LRU 缓存；主动消息涵盖换房分享、纪念日首醒祝福、低落余韵记挂与准点约定履约，严守同房防撞车与 **Fail-Closed 人设审查（`PersonaJudge`）**，支持优先走 **Android 原生 OkHttp WS**（带 ACK）或 **QQ 手机桥接**，离线/超时自动降级至自托管私有 `ntfy`。 |
 | **Android 16 伴侣 App + 2 秒 Web OTA** | 基于 **Capacitor 8（`compileSdk=36` / `targetSdk=36`）**，适配 Android 16 Edge-to-Edge 安全区与 `remoteMessaging` 前台保活（内置小米/华为/OPPO/vivo/通用 Android 多品牌保活指南，严格零 `dataSync`）；日常前端更新通过 2 秒免重装 Web OTA 原子热更与 SHA-256 校验，异常自动回滚防变砖。 |
-| **安全优先与零锁定开源自托管** | 单用户强口令鉴权 + 单 IP 滑窗防爆破限流 + **页面在线改密、已登录设备管理（同步断开实时 WS）与默认弱口令告警** + `app.secret` 静态加密 API Key；内置只读实例存储面板、SQLite 一致在线备份（含 `user-assets`）与 `68MB` Caddy 世界包支持；仓库零硬编码私有域名、私有 IP 或个人数据。 |
+| **安全优先与零锁定开源自托管** | 单用户强口令鉴权 + 单 IP 滑窗防爆破限流 + 在线改密、已登录设备管理（同步断开实时 WS）与默认弱口令告警 + `app.secret` 静态加密 API Key 与桥接 Token；SQLite Schema v16 在线一致备份（含 `user-assets`）与 `68MB` Caddy 世界包支持；仓库零硬编码私有域名、私有 IP、真实 QQ 号或个人数据。 |
 
 ---
 
@@ -47,11 +50,12 @@
 
 ```mermaid
 flowchart TD
-  subgraph Clients["客户端层"]
+  subgraph Clients["客户端与消息接入层"]
     WEB["Web SPA (React 19 / Vite 6 / Tailwind 4)"]
     APP["Android 16 伴侣 App (Capacitor 8 API 36)"]
     OTA["AppUpdater 热更新 (SHA-256 原子切换 / 自动回滚)"]
     FGS["CompanionPushService (remoteMessaging / OkHttp WS)"]
+    QQ["手机 QQ (NapCatQQ / OneBot v11 反向 WS)"]
     APP --> OTA
     APP --> FGS
   end
@@ -63,23 +67,25 @@ flowchart TD
 
   subgraph Backend["FastAPI 单 Worker 核心引擎 (127.0.0.1:8410)"]
     API["REST / SSE / WS 网关 (口令鉴权 + 滑窗防爆破)"]
-    AIR["多角色读空气与接力导演 (AirCoordinator + TurnOrchestrator)"]
+    QQB["QQ 手机桥接引擎 (单/多小号路由 / 图文语音双向同步)"]
+    AIR["多角色读空气与接力导演 (AirCoordinator + TurnOrchestrator + PostTurn)"]
     PROMPT["KV-Cache 提示词拼装 (静态前缀 + 动态尾注 + 世界书)"]
-    WORLD["24h 自主生活引擎 (排班 / 漫游 / 幕后小剧场 / 日记 / 睡眠门禁)"]
-    MEM["五层角色隔离记忆 (SQLite FTS5 + jieba + numpy 向量桶)"]
-    MEDIA["衣橱换装 / 双轨生图 / Fish Audio TTS 缓存"]
-    PUSH["主动推送引擎 (PersonaJudge + PushDispatcher)"]
+    WORLD["24h 自主生活与小剧场 (15m子时段 / 合餐协调 / 穿衣规整 / 委托小剧场 / 60s履约)"]
+    MEM["五层角色隔离记忆 (SQLite FTS5 + jieba + 向量桶 + 过期计划清理)"]
+    MEDIA["衣橱换装 / 双轨生图 / 客厅电视发现 / Fish Audio TTS"]
+    PUSH["主动推送引擎 (PersonaJudge + 同城守卫 + PushDispatcher)"]
     REL["OTA 发布服务 (web-latest.json / android-latest.json)"]
   end
 
   subgraph Storage["本地数据主权 (RP_TOWN_DATA_DIR)"]
-    DB[("SQLite WAL + FTS5 (rp_town.db)")]
+    DB[("SQLite WAL + FTS5 (rp_town.db / Schema v16)")]
     SEC["主密钥与持久化资产 (app.secret / uploads / map-assets / releases)"]
   end
 
   subgraph Upstream["外部模型与可选推送 (全部由用户自配)"]
     LLM_MAIN["主力对话模型 (chat_main / OpenAI / Gemini)"]
-    LLM_JUDGE["极速小模型路由 (air_judge_a / air_judge_b / utility_default)"]
+    LLM_DEC["专用决策模型 (decision_default / SystemOne Jev / Gemini Decisions)"]
+    LLM_UTIL["辅助小模型与检索 (utility_default / embedding / rerank)"]
     IMG_TTS["生图与语音服务 (NovelAI / OpenAI Image / Fish Audio)"]
     NTFY["自托管私有 ntfy (127.0.0.1:8415 / deny-all)"]
   end
@@ -87,22 +93,29 @@ flowchart TD
   WEB -->|"HTTP / SSE / WS"| CADDY_WEB
   FGS -->|"Bearer WS + ACK"| CADDY_WEB
   OTA -->|"Web Bundle ZIP"| CADDY_WEB
+  QQ -->|"OneBot v11 反向 WS + Token"| CADDY_WEB
   CADDY_WEB --> API
 
+  API --> QQB
   API --> AIR
   API --> WORLD
   API --> MEDIA
   API --> REL
+  QQB -->|"手机私聊 / 家庭群双向同步"| AIR
   AIR --> PROMPT
   AIR --> MEM
   WORLD --> MEM
   WORLD --> PUSH
 
-  AIR -->|"初始选人 + 接力裁决 (自动关思考)"| LLM_JUDGE
-  PROMPT -->|"流式角色回复"| LLM_MAIN
+  AIR -->|"读空气 / Level 4 消歧 / 后处理门控批处理"| LLM_DEC
+  WORLD -->|"委托小剧场 / 偶遇 / 选片门控"| LLM_DEC
+  PUSH -->|"Fail-Closed 人设审查"| LLM_DEC
+  PROMPT -->|"流式角色回复 (move 标签极速赴约)"| LLM_MAIN
+  WORLD -->|"24h 排班 / 记忆提炼 / 幕后剧场"| LLM_UTIL
+  MEM -->|"可选向量 / 重排"| LLM_UTIL
   MEDIA --> IMG_TTS
-  PUSH -->|"优先 WS 推送 + ACK"| API
-  PUSH -->|"离线或 20s 超时降级"| NTFY
+  PUSH -->|"优先 WS 推送 + ACK / QQ 桥接直达"| API
+  PUSH -->|"离线或超时降级"| NTFY
   NTFY --> CADDY_NTFY
   CADDY_NTFY -->|"兜底通知"| APP
 
@@ -162,8 +175,8 @@ pnpm run dev
 ### 4. 首次初始化
 
 1. 使用 `.env` 中设置的密码登录；
-2. 进入 **「设置 → 模型供应方」** 添加支持 OpenAI Chat / OpenAI Responses / Gemini Native 协议的供应方与 API Key（密钥经本地 `app.secret` 加密落库）；
-3. 按下方推荐搭配绑定 `chat_main` 与 `utility_default`（以及可选的 `air_judge_a` / `air_judge_b`）；
+2. 进入 **「设置 → 模型供应方」** 添加支持 OpenAI Chat / OpenAI Responses / Gemini Native / SystemOne（Jev） / Gemini Decisions / Embedding / Rerank 协议的供应方与 API Key（密钥经本地 `app.secret` 加密落库）；
+3. 按下方推荐搭配绑定 `chat_main`、`utility_default` 与可选的专用决策模型 `decision_default`（以及按需细分的 `air_judge_a` / `air_judge_b`）；
 4. 进入 **「角色」** 创建或导入角色卡，回到小镇地图即可开启 24 小时多角色生活。
 
 ---
@@ -179,27 +192,49 @@ pnpm run dev
 
 ## 推荐模型路由搭配
 
-潮汐小镇支持 **12 条独立模型路由**（同一供应方支持多 Key 分组），建议把「文笔细腻的主力模型」与「低延迟便宜小模型」分工搭配，既保角色扮演质感，又让多人接力保持 1 秒级响应：
+潮汐小镇支持 **13 条独立模型路由**（同一供应方支持多 Key 分组，核心对话、决策与默认小模型均支持主/备双模型自动回退），建议将「主力文笔对话」、「专用结构化决策」与「日常辅助文本」三类分工搭配，既保角色扮演质感，又让多人读空气、接力与后处理门控保持 1~2 秒级低延迟：
 
-| 路由标识 | 用途说明 | 推荐模型类型 | 回落链路与 `v1.0.0` 优化说明 |
+| 路由标识 | 用途说明 | 推荐模型类型 | 回落链路与架构说明 |
 |---|---|---|---|
-| `chat_main` | 全部角色日常主对话 | 强文笔/强人设旗舰模型（如 Gemini / Claude / GPT / DeepSeek 等主力模型） | **必填**，永不静默降级至小模型；配合静态前缀分离最大化 KV-Cache 命中率 |
-| `air_judge_a` | **多角色初始发言选人裁判** | **极速非思考小模型**（如 `flash` / `mini` / `nano` / 轻量高速模型） | 未配时回落 `air_judge_b` → `utility_default`；内置自动关思考（`disable_thinking`） |
-| `air_judge_b` | **回复后接力与插话导演裁判** | **极速非思考小模型**（低 TTFT 优先，输出仅 ~15–32 tokens） | `v1.0.0` 新增：仅输出极简 JSON `{"n":"id\|null","s":"banter\|add_on\|answer\|stop"}`；未配时依次回落 `air_judge_a` → `utility_default` → 纯规则 |
-| `utility_default` | 默认辅助小模型兜底 | 性价比高的轻量稳定模型 | 所有未单独配置的辅助文本路由均自动回落至此 |
-| `schedule_planner` / `schedule_revisor` | 每日 24h 日程规划 / 对话触发动态修订 | 结构化 JSON 稳定的中轻模型 | 未配自动回落 `utility_default` |
-| `memory_summarizer` | 长期记忆提炼与每日睡前日记 | 擅长总结与文风保真的中轻模型 | 未配自动回落 `utility_default` |
-| `persona_judge` / `backstage` | 主动消息 Fail-Closed 人设质检 / 幕后小剧场 | 理解人设细节的中轻模型 | 未配自动回落 `utility_default` |
-| `chat_image_prompt` | 对话场景/自拍生图提示词编写 | 熟悉图像标签的轻模型或主力模型 | 未配自动回落 `utility_default` → `chat_main` |
-| `embedding` / `rerank` | 长期记忆语义向量检索 / 候选精排 | 可选（如主流中文 Embedding / Rerank 接口） | 未配置或上游超时会自动平滑降级至 SQLite FTS5，零报错 |
+| `chat_main` | **主对话模型**（全部角色日常主对话） | 强文笔/强人设旗舰模型（如 Gemini / Claude / GPT / DeepSeek 等主力模型） | **必填**，支持主/备回退与 30 秒首字超时切备，永不静默降级至小模型；配合静态前缀分离最大化 KV-Cache 命中率 |
+| `decision_default` | **默认决策模型**（全局专职决策入口） | **专用决策模型**（原生支持 `decision_systemone` SystemOne / Jev / Decider 与 `decision_gemini` Gemini Decisions，亦支持在通用供应商下自动路由 `jev-*` / `decider-*` / `gemini-decision-*` 兼容模型） | **强烈推荐**，0 思考输出（约 1~2 秒），支持主/备回退与页面一键联通测试；统一驱动读空气、Level 4 语义消歧、后处理批处理门控、电视/偶遇/委托小剧场识别及 `PersonaJudge`。**严格隔离，绝不混用普通聊天模型或回落 `utility_default`** |
+| `air_judge_a` | **多角色群聊判读 A**（初始发言选人） | 专用决策模型（通常留空即可） | **留空自动继承 `decision_default`**（支持双路竞速 + Hedge 与主/备回退，不参与默认小模型一键套用）；均未配置时退回本地规则 |
+| `air_judge_b` | **多角色群聊判读 B**（回复后接力导演） | 专用决策模型（通常留空即可） | **留空自动继承 `decision_default`**（支持主/备回退）；均未配置或切换纯规则时退回 `0ms` 本地规则 |
+| `utility_default` | **默认便宜小模型**（辅助文本兜底） | 性价比高的轻量稳定文本模型 | 支持主/备回退；所有未单独配置的辅助文本路由均自动回落至此 |
+| `schedule_planner` | **每日日程规划** | 结构化 JSON 稳定的中轻模型 | 生成 24h 日程（含按需 15 分钟子时段、同居合餐协调与每日穿搭）；未配自动回落 `utility_default` |
+| `schedule_revisor` | **日程与穿搭动态修订** | 响应较快、JSON 稳定的轻中模型 | 响应对话即时调整日程、提取/修订/取消 `UserPromise` 准点约定与即时换装；未配自动回落 `utility_default` |
+| `memory_summarizer` | **长期记忆提炼** | 擅长总结与事实抽取的中轻模型 | 长期记忆批量沉淀与一句话纠偏（不含睡前日记）；未配自动回落 `utility_default` |
+| `persona_judge` | **主动消息人设质检** | 理解人设细节的中轻模型（可选兜底） | **已配置 `decision_default` 时优先自动走决策模型**，未配置时回退此文本模型 → `utility_default` |
+| `backstage` | **幕后小剧场** | 擅长轻量对白的中轻模型 | 生成离线幕后互动片段（亦作为客厅刷视频文案起草的备选回落）；未配自动回落 `utility_default` |
+| `chat_image_prompt` | **生图提示词编写** | 熟悉图像标签的轻模型或主力模型 | 对话内自拍/场景生图提示词编写；未配自动回落 `utility_default` → `chat_main` |
+| `embedding` | **向量嵌入模型** | 专用 `openai_embeddings` 或兼容 Embedding 接口（可选） | 为长期记忆与每日日记生成语义向量；未配置或上游故障自动平滑降级至 SQLite FTS5，零报错 |
+| `rerank` | **记忆重排模型** | 专用 `openai_rerank` 或兼容 Rerank 接口（可选） | 对召回候选记忆做相关性精排；未配置或上游故障自动平滑降级 |
 
 > [!TIP]
-> **关于 `v1.0.0` 极速裁判与自动关思考**：
-> - `air_judge_a` 与 `air_judge_b` 在内部调用时会自动下发跨协议关闭思考参数（OpenAI Responses `reasoning.effort="none"`、OpenAI Chat `reasoning_effort="none"`、Gemini Native `thinkingConfig.thinkingBudget=0`），避免思考模型把 1 秒裁判拖慢到 5–10 秒；若你的中转接口拒收该字段（返回 HTTP 400/422），后端会**自动剥离参数重试并按模型缓存降级**，无需人工干预。
+> **关于专职决策模型（`decision_default`）与多角色发言控制**：
+> - **只需配置 `decision_default` 一条即可点亮全镇决策能力**：无需重复填写 `air_judge_a` 与 `air_judge_b`（两者留空会自动继承 `decision_default`）；只有在需要给 A/B 双路分别绑定不同决策供应方做竞速容灾时，才需要单独配置 `air_judge_a` / `air_judge_b`。
+> - **零配置亦可平稳运行**：如果你暂时没有接入 SystemOne / Jev 或 Gemini Decisions 决策模型，小镇仍可开箱即用——群聊读空气/接力自动走本地规则，`PersonaJudge` 与其余后处理钩子平滑沿 `utility_default` 文本链路工作；所有决策请求均可在 **「提示词透视 → Decision Inspector」** 中实时查看输入、选项概率分布与延迟。
 > - 在 **「设置 → 我的资料与场景 → 多角色发言控制」** 中可随时热调三项参数（无需重启）：
 >   - **多人互动深度（`air_max_bot_chain`）**：`关闭 (0)` / `安静 (1 跳)` / `自然 (2 跳 · 默认)` / `热闹 (3 跳)`（API 上限 `4`）；
 >   - **允许同伴互相回嘴（`air_allow_banter`）**：默认开启，支持 `A → B → A` 简短回嘴（单人每轮上限 2 次，严禁同人连发）；
->   - **接力裁决模式（`air_followup_mode`）**：`智能小模型裁判 (judge · 默认)` 或 `纯规则极速 (rule · 0ms 零额外模型调用)`。
+>   - **接力裁决模式（`air_followup_mode`）**：`决策模型裁判 (judge · 默认)` 或 `纯规则极速 (rule · 0ms 零额外模型调用)`。
+
+---
+
+## QQ 手机桥接（可选）
+
+潮汐小镇原生内置 **OneBot v11 反向 WebSocket** 服务端（固定路径 `/api/qq-bridge/onebot/ws`），可搭配 **NapCatQQ** 等协议端把小镇的手机私聊、家庭群聊、图文消息、语音条与主动提醒直接同步到你的日常手机 QQ，同时与网页端 / Android 伴侣 App 保持时间线完全互通。
+
+- **双运行模式按需选择**：
+  - **单小号多人模式（推荐入门）**：只需维护 **1 个专门 QQ 小号**——既可为每位角色建一个「只有你 + 小号」的专属 2 人小群（零串行、像独立私聊窗），也可直接与小号私聊并用 `/切 <角色名>`、`/列表`、`/状态` 本地快捷指令随时切换，还能另建一个全员家庭群映射至 `phone:group`；
+  - **多小号独立模式（进阶体验）**：为每位角色绑定独立小号，各自拥有独立好友名片与头像，在家庭群内由本人小号自然接力发言，并支持配置兜底小号防漏消息。
+- **3 步快速接入**：
+  1. 在网页端进入 **「设置 → QQ 手机桥接」**，打开总开关，点击 **「生成/重置随机 Token」** 并复制保存（AES-256-GCM 加密落库，明文仅展示一次）；
+  2. 在 **「主人 QQ 白名单」** 中填入你本人用于聊天的 QQ 号（例如 `<你的QQ号>`；非白名单陌生消息一律丢弃），按需选择单/多小号模式并保存；
+  3. 参考 [`deploy/napcat/docker-compose.example.yml`](deploy/napcat/docker-compose.example.yml) 启动 NapCatQQ 并扫码登录 **专用 QQ 小号**，在 NapCat WebUI 添加「Websocket 客户端」，URL 填 `wss://<你的服务器地址>/api/qq-bridge/onebot/ws`（本地同机可用 `ws://host.docker.internal:8410/api/qq-bridge/onebot/ws`），Token 填 `<你的随机AccessToken>`，消息格式选 `array`；回到小镇点击刷新状态与在线测试发送即可。
+
+> [!CAUTION]
+> **账号与端口安全红线**：务必使用**专门的 QQ 小号**登录协议端，切勿使用日常主号；NapCat WebUI 端口（`6099`）必须仅绑定回环 `127.0.0.1`（远程管理请走 SSH 本地转发），严禁暴露到公网。完整图文部署与跨机器接入指引请参阅 [`deploy/napcat/README.md`](deploy/napcat/README.md)。
 
 ---
 
@@ -228,26 +263,28 @@ tide-town/
 │   ├── app/
 │   │   ├── config.py            # 环境变量、APP_VERSION 与数据目录配置（默认 ./data）
 │   │   ├── main.py              # FastAPI 应用入口、中间件、日志、调度器与 SPA 托管
-│   │   ├── api/                 # REST & WebSocket 路由（auth/chat/map/worlds/schedule/memory/wardrobe/image_gen/tts/proactive/app_release 等）
-│   │   ├── auth/                # 单人密码认证、滑窗防爆破限流、会话管理
-│   │   ├── chat/                # 多角色读空气与接力导演 (AirCoordinator)、时间线与回合编排 (TurnOrchestrator)
-│   │   ├── db/                  # SQLite WAL + FTS5 封装、迁移脚本与密钥加密存储
+│   │   ├── api/                 # REST & WebSocket 路由（auth/chat/map/worlds/schedule/memory/wardrobe/image_gen/tts/tv/backstage/proactive/qq_bridge/app_release 等）
+│   │   ├── auth/                # 单人密码认证、滑窗防爆破限流、设备会话管理
+│   │   ├── chat/                # 多角色读空气与 Level 4 消歧 (air_coordinator)、后处理决策批处理 (post_turn_decision)、<move> 赴约 (move_tag) 与回合编排 (turn_orchestrator)
+│   │   ├── db/                  # SQLite WAL + FTS5 封装、Schema v16 迁移与密钥加密存储
 │   │   ├── image_gen/           # NovelAI 原生 / 兼容中转 / OpenAI Image 双轨参考图生图服务
-│   │   ├── llm/                 # 统一 LLM 客户端（跨协议关思考降级）、中转兼容层与 Wire Inspector
-│   │   ├── memory/              # 五层角色隔离长期记忆分类、FTS5/向量检索、总结与生命周期
-│   │   ├── proactive/           # 主动发言引擎、Fail-Closed 人设审查与双通道推送分发器
+│   │   ├── llm/                 # 统一 LLM 客户端、专用决策双协议客户端 (decision_client)、13 路由注册表 (route_registry)、中转兼容层与 Wire Inspector
+│   │   ├── memory/              # 五层角色隔离长期记忆分类、日期标签与过期计划清理、FTS5/向量检索与总结
+│   │   ├── proactive/           # 主动发言引擎、同城空间守卫、Fail-Closed 人设审查 (persona_judge) 与多通道推送分发器
 │   │   ├── prompt/              # KV-Cache 友好静态前缀 / 动态尾注提示词拼装
+│   │   ├── qq_bridge/           # OneBot v11 反向 WS 桥接（单/多小号路由、SSRF 安全拉图、语音同步与鉴权）
 │   │   ├── realtime/            # WebSocket 连接中心 (WSHub)
 │   │   ├── tts/                 # Fish Audio 语音合成、RP 文本过滤与本地 500MB LRU 缓存
-│   │   ├── world/               # 自主生活调度、幕后小剧场、漫游路网、睡眠隔离与衣橱系统
+│   │   ├── tv/                  # 一起看电视扩展、客厅无登录视频发现与主动分享 (discover)
+│   │   ├── world/               # 自主生活调度、15 分钟子时段、同居合餐协调 (household_meal_planner)、60s 准点履约 (promise_service)、用户委托小剧场 (directed_scene_service)、到场偶遇 (encounter_service)、漫游路网、睡眠门禁与衣橱/穿衣规整判定 (wardrobe_neatness)
 │   │   └── worldbook/           # 世界书引擎（兼容 SillyTavern JSON）
-│   └── tests/                   # 后端自动化与多角色接力回归测试套件
+│   └── tests/                   # 后端自动化与端到端回归测试套件
 ├── frontend/                    # React + Vite + Tailwind 前端 SPA
 │   ├── .env.example             # 前端 API 地址、预设与开发代理模板
 │   ├── vite.config.ts           # Vite 构建与本地开发代理配置
 │   ├── src/
-│   │   ├── pages/               # 小镇地图、聊天室、手机、日程、回忆录、衣橱、画廊、世界书、模型设置、保活体检等页面
-│   │   ├── components/          # 通用业务、楼层户型视图与设置面板组件
+│   │   ├── pages/               # 小镇地图、聊天室、手机、日程、回忆录、衣橱、画廊、世界书、模型/桥接设置、Prompt & Decision Inspector、保活体检等页面
+│   │   ├── components/          # 通用业务、楼层户型视图、定向小剧场、电视分享卡与设置面板组件
 │   │   ├── lib/                 # API 封装、服务器预设解析、原生桥接与前端工具
 │   │   └── stores/              # Zustand 全局状态管理
 │   └── e2e/                     # 端到端回归测试脚本
@@ -258,6 +295,7 @@ tide-town/
 │   └── scripts/                 # APK 静态合规校验、APK 与 Web OTA 原子发布脚本
 ├── deploy/                      # 自托管生产运维配置
 │   ├── caddy/rp-town.caddy      # Caddy 反向代理片段（:8411 Web / :8416 ntfy）
+│   ├── napcat/                  # QQ 手机桥接 NapCatQQ 容器模板与图文接入指南
 │   ├── ntfy/server.yml          # 私有 deny-all ntfy 配置模板
 │   ├── systemd/                 # rp-town、rp-town-backup(.timer) 与 ntfy systemd 单元
 │   └── scripts/                 # deploy.sh / backup.sh / restore.sh 运维脚本
@@ -288,6 +326,8 @@ tide-town/
 | `RP_TOWN_LOGIN_WINDOW_S` | `300` | 登录防爆破滑动窗口时长（秒） |
 | `RP_TOWN_CORS_ORIGINS` | 本地 + Capacitor 默认来源 | 允许的 CORS / PNA 来源白名单（逗号分隔） |
 | `RP_TOWN_WALK_SECONDS_PER_HOP` | `5.0` | 角色步行漫游每跳耗时（秒，`0` 为瞬移） |
+| `RP_TOWN_DRESS_TIDY_SECONDS` | `10.0` | 角色切场景/出门前衣衫轻微不整时的整理耗时（秒；`0` 为关闭，上限保护 `<= 600` 秒） |
+| `RP_TOWN_DRESS_CHANGE_SECONDS` | `18.0` | 角色切场景/出门前未着衣或穿睡衣外出时换上应季外出服的耗时（秒；`0` 为关闭，上限保护 `<= 600` 秒） |
 | `RP_TOWN_MINUTE_SYNC_INTERVAL_S` | `60` | 后台分钟级世界状态同步周期（秒） |
 | `RP_TOWN_OPS_MAINTENANCE_INTERVAL_S` | `3600` | 低频后台运维检查周期（过期会话清理、孤儿上传 GC、WAL checkpoint） |
 | `RP_TOWN_PERSONA_JUDGE_TIMEOUT_S` | `25.0` | 主动消息人设审查超时（秒，范围 `0.05 ~ 120.0`） |
@@ -420,10 +460,11 @@ bash mobile/scripts/publish_web_bundle.sh --changelog "v1.1.0 活人感巧思、
 </details>
 
 <details>
-<summary><strong>2. 为什么小模型裁判偶尔慢，或者接入某些中转站会报 HTTP 400？</strong></summary>
+<summary><strong>2. 专用决策模型（<code>decision_default</code>）必须配置吗？如何排查决策结果？</strong></summary>
 
-- 若 `air_judge_a` / `air_judge_b` 绑定了默认开启长思考的大模型，单次裁判耗时会被思考链拉长；建议为这两条路由绑定低 TTFT 的轻量快速模型（例如各类 `flash` / `mini` / 轻量非思考模型）。
-- `v1.0.0` 已为内部裁判自动注入跨协议关思考参数；即使某些兼容中转不认识该字段并返回 HTTP 400/422，后端也会自动剥离重试并写入内存降级缓存，后续请求不再重复试错。
+- **不是强制项，但强烈推荐**：配置 `decision_default`（支持 `decision_systemone` SystemOne / Jev / Decider 与 `decision_gemini` Gemini Decisions，或在通用供应商下直接选配识别出的兼容决策模型 ID）后，群聊读空气、接力、Level 4 裸名消歧、后处理门控批处理、委托小剧场、电视选片/偶遇与 `PersonaJudge` 都会以 0 思考 1~2 秒高速运行；`air_judge_a` / `air_judge_b` 留空会自动继承 `decision_default`。
+- **严格隔离与平滑降级**：决策路由绝不会静默退回普通聊天补全模型；若未配置 `decision_default`，群聊读空气会退回本地规则，其余后处理与人设审查会平滑沿 `utility_default` 文本链路工作。
+- 如想查看某次群聊为什么选了某位角色或门控为何放行/拦截，可在 **「提示词透视 → Decision Inspector」** 中查看完整的结构化问题、候选概率分布与耗时日志。
 
 </details>
 
@@ -450,6 +491,14 @@ bash mobile/scripts/publish_web_bundle.sh --changelog "v1.1.0 活人感巧思、
 
 </details>
 
+<details>
+<summary><strong>6. QQ 手机桥接该选「单小号」还是「多小号」？会有账号风险吗？</strong></summary>
+
+- **单小号多人模式**维护成本最低，只需 1 个小号即可通过「角色专属 2 人小群 + 全员家庭群」实现接近独立窗口的体验，推荐绝大多数用户优先采用；若希望每个角色在 QQ 上都拥有独立好友资料与群内本人账号，再考虑**多小号独立模式**（需为每个 NapCat 容器隔离端口与持久化目录）。
+- 第三方协议端存在平台风控可能，**务必使用专门注册的 QQ 小号**并控制正常聊天频率，切勿登录日常主号；同时务必配置 **主人 QQ 白名单** 并保持 NapCat WebUI 仅监听 `127.0.0.1:6099`。详见 [`deploy/napcat/README.md`](deploy/napcat/README.md)。
+
+</details>
+
 ---
 
 ## 安全与隐私说明
@@ -463,7 +512,7 @@ bash mobile/scripts/publish_web_bundle.sh --changelog "v1.1.0 活人感巧思、
 
 ## 更新日志
 
-完整版本演进与 `v1.1.0` 正式版发布说明请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
+完整版本演进（含 `Unreleased` 主干更新与 `v1.1.0` 正式版发布说明）请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 

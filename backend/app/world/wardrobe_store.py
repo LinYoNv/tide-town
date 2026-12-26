@@ -6,6 +6,7 @@ Re-exports all constants, asset/ETag utilities, and 0ms gating pure functions fr
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -18,6 +19,7 @@ import aiosqlite
 
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
+from app.db.migrations import BUILTIN_TIDE_TOWN_WORLD_ID
 from app.world.wardrobe_assets import (
     OUTFIT_DESC_MAX_CHARS,
     OUTFIT_LOG_SOURCES,
@@ -275,7 +277,10 @@ __all__ = [
     "needs_photo_lookback",
     # Store helpers & DB operations
     "WARDROBE_IMAGE_STYLES",
+    "EMPTY_OUTFIT_FINGERPRINT",
+    "UNAVAILABLE_OUTFIT_FINGERPRINT",
     "parse_current_outfit_json",
+    "compute_outfit_fingerprint",
     "list_wardrobe_items",
     "get_wardrobe_item",
     "create_wardrobe_item",
@@ -285,6 +290,7 @@ __all__ = [
     "match_wardrobe_item_by_text",
     "get_current_outfit",
     "wear_outfit",
+    "wear_outfit_if_unchanged",
     "set_outfit_lock",
     "list_outfit_logs",
     "get_town_weather",
@@ -672,6 +678,16 @@ def _row_to_outfit_log(row: aiosqlite.Row) -> dict[str, Any]:
     }
 
 
+def _clean_optional_msg_id(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
 def _build_current_outfit_dict(
     *,
     local_date: str,
@@ -690,6 +706,8 @@ def _build_current_outfit_dict(
     updated_at: str,
     item_source: str | None = None,
     wear_count: int | None = None,
+    trigger_message_id: int | None = None,
+    dressed_for_message_id: int | None = None,
 ) -> dict[str, Any]:
     clean_aid, clean_etag = _clean_optional_asset(image_asset_id, image_etag)
     clean_style = _normalize_image_style_safe(image_style) if clean_aid else ""
@@ -723,6 +741,8 @@ def _build_current_outfit_dict(
         "item_source": clean_item_source,
         "wear_count": clean_wear_count,
         "locked_by_user": bool(locked_by_user),
+        "trigger_message_id": _clean_optional_msg_id(trigger_message_id),
+        "dressed_for_message_id": _clean_optional_msg_id(dressed_for_message_id),
         "updated_at": updated_at,
     }
 
@@ -752,6 +772,8 @@ def parse_current_outfit_json(raw: Any) -> dict[str, Any] | None:
         item_source=data.get("item_source"),
         wear_count=data.get("wear_count"),
         locked_by_user=bool(data.get("locked_by_user", False)),
+        trigger_message_id=data.get("trigger_message_id"),
+        dressed_for_message_id=data.get("dressed_for_message_id"),
         updated_at=str(data.get("updated_at") or ""),
     )
 
@@ -792,6 +814,8 @@ def _outfit_from_log_row(row: aiosqlite.Row, *, updated_at: str | None = None) -
         item_source=effective_item_source,
         wear_count=joined_wear_count,
         locked_by_user=bool(row["locked_by_user"]),
+        trigger_message_id=row["trigger_message_id"] if "trigger_message_id" in keys else None,
+        dressed_for_message_id=None,
         updated_at=updated_at or str(row["created_at"]),
     )
 
@@ -1371,7 +1395,40 @@ async def get_current_outfit(
     return None
 
 
-async def wear_outfit(
+EMPTY_OUTFIT_FINGERPRINT: str = "__empty_outfit__"
+UNAVAILABLE_OUTFIT_FINGERPRINT: str = "__snapshot_unavailable__"
+
+
+def compute_outfit_fingerprint(outfit: dict[str, Any] | None) -> str:
+    """Compute a deterministic content+version fingerprint for CAS concurrency checks.
+
+    Returns ``EMPTY_OUTFIT_FINGERPRINT`` (not ``""``) when ``outfit`` is ``None`` so CAS
+    strictly distinguishes "observed empty initial outfit" from "no snapshot provided".
+    """
+    if not isinstance(outfit, dict):
+        return EMPTY_OUTFIT_FINGERPRINT
+    canonical = {
+        "local_date": str(outfit.get("local_date") or ""),
+        "wardrobe_item_id": str(outfit.get("wardrobe_item_id") or ""),
+        "name": str(outfit.get("name") or ""),
+        "category": str(outfit.get("category") or ""),
+        "description": str(outfit.get("description") or ""),
+        "visual_tags": str(outfit.get("visual_tags") or ""),
+        "accessories_text": str(outfit.get("accessories_text") or ""),
+        "state_note": str(outfit.get("state_note") or ""),
+        "image_asset_id": str(outfit.get("image_asset_id") or ""),
+        "image_etag": str(outfit.get("image_etag") or ""),
+        "source": str(outfit.get("source") or ""),
+        "locked_by_user": bool(outfit.get("locked_by_user", False)),
+        "trigger_message_id": _clean_optional_msg_id(outfit.get("trigger_message_id")),
+        "dressed_for_message_id": _clean_optional_msg_id(outfit.get("dressed_for_message_id")),
+        "updated_at": str(outfit.get("updated_at") or ""),
+    }
+    raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+async def _write_wear_outfit_atomic(
     db: Database,
     character_id: str,
     *,
@@ -1388,11 +1445,23 @@ async def wear_outfit(
     source: str = "manual",
     locked_by_user: bool | None = None,
     trigger_message_id: int | None = None,
+    dressed_for_message_id: int | None = None,
     local_date: str | None = None,
     hour: int | None = None,
+    increment_wear_count: bool = True,
+    clear_visual_tags: bool = False,
+    cas_check: bool = False,
+    expected_updated_at: str | None = None,
+    expected_fingerprint: str | None = None,
+    expected_world_id: str | None = None,
+    forbid_override_if_locked: bool = False,
+    allow_same_base_chat_reconcile: bool = False,
+    reconcile_predicate: Any = None,
+    skip_if_dressed_for_message: bool = False,
+    enforce_message_monotonicity: bool | None = None,
 ) -> dict[str, Any]:
+    """Single-transaction outfit write with optional atomic CAS version & lock guards."""
     char_id = _validate_character_id(character_id)
-    await _ensure_character_exists(db, char_id)
     clean_source = _validate_outfit_source(source)
     _validate_category(category)
 
@@ -1420,97 +1489,219 @@ async def wear_outfit(
     target_date = await _resolve_local_date(db, local_date)
     clean_item_id = wardrobe_item_id.strip() if isinstance(wardrobe_item_id, str) and wardrobe_item_id.strip() else None
 
-    if clean_item_id:
-        item_row = await db.fetchone("SELECT * FROM wardrobe_items WHERE id = ?", (clean_item_id,))
-        if item_row is None:
-            raise AppError(
-                "ERR_WARDROBE_ITEM_NOT_FOUND",
-                f"衣橱服饰不存在：{clean_item_id}",
-                status_code=404,
-                detail={"wardrobe_item_id": clean_item_id},
-            )
-        if str(item_row["character_id"]) != char_id:
-            raise AppError(
-                "ERR_WARDROBE_ITEM_FORBIDDEN",
-                "禁止跨角色穿戴其他角色的衣橱服饰",
-                status_code=400,
-                detail={"wardrobe_item_id": clean_item_id, "character_id": char_id},
-            )
-        resolved_name = name.strip() if isinstance(name, str) and name.strip() else str(item_row["name"])
-        if len(resolved_name) > WARDROBE_ITEM_NAME_MAX_CHARS:
+    if not clean_item_id:
+        pre_name = name.strip() if isinstance(name, str) else ""
+        if len(pre_name) > WARDROBE_ITEM_NAME_MAX_CHARS:
             raise AppError(
                 "ERR_INVALID_INPUT",
                 f"服饰名称不能超过 {WARDROBE_ITEM_NAME_MAX_CHARS} 个字符",
                 status_code=400,
             )
         if isinstance(description, str) and description.strip():
-            resolved_desc = _validate_item_description(description)
-        else:
-            resolved_desc = str(item_row["description"])
-        resolved_category = str(item_row["category"])
-        resolved_item_source: str | None = str(item_row["source"] or "").strip() or None
-        resolved_vtags = raw_visual_tags_input if raw_visual_tags_input.strip() else str(item_row["visual_tags"] or "")
-        item_row_keys = set(item_row.keys())
-        item_row_style = (
-            _normalize_image_style_safe(item_row["image_style"])
-            if "image_style" in item_row_keys
-            else ""
-        )
-        if image_asset_id and image_asset_id.strip():
-            resolved_aid, resolved_etag = _clean_optional_asset(image_asset_id, image_etag)
-            if image_style is not None:
-                resolved_image_style = _validate_image_style(image_style)
-            elif resolved_aid and resolved_aid == (item_row["image_asset_id"] or None):
-                resolved_image_style = item_row_style
-            else:
-                resolved_image_style = ""
-        else:
-            resolved_aid, resolved_etag = _clean_optional_asset(
-                item_row["image_asset_id"],
-                item_row["image_etag"],
-            )
-            resolved_image_style = (
-                _validate_image_style(image_style)
-                if image_style is not None
-                else item_row_style
-            )
-    else:
-        resolved_name = name.strip() if isinstance(name, str) else ""
-        if len(resolved_name) > WARDROBE_ITEM_NAME_MAX_CHARS:
-            raise AppError(
-                "ERR_INVALID_INPUT",
-                f"服饰名称不能超过 {WARDROBE_ITEM_NAME_MAX_CHARS} 个字符",
-                status_code=400,
-            )
-        if isinstance(description, str) and description.strip():
-            resolved_desc = _validate_item_description(description)
-        elif resolved_name:
-            resolved_desc = resolved_name
-        else:
+            _validate_item_description(description)
+        elif not pre_name:
             raise AppError("ERR_INVALID_INPUT", "穿搭描述与名称不能同时为空", status_code=400)
-        resolved_category = category
-        resolved_item_source = "gift" if clean_source == "chat_gift" else None
-        resolved_vtags = raw_visual_tags_input
-        resolved_aid, resolved_etag = _clean_optional_asset(image_asset_id, image_etag)
-        resolved_image_style = _validate_image_style(image_style) if image_style is not None else ""
 
     now_iso = utc_now_iso()
     log_id = _new_id("ol")
-    msg_id = int(trigger_message_id) if trigger_message_id is not None else None
+    msg_id = _clean_optional_msg_id(trigger_message_id)
+    clean_dressed_for_msg_id = _clean_optional_msg_id(dressed_for_message_id)
+    clean_expected_world_id = (
+        expected_world_id.strip()
+        if isinstance(expected_world_id, str) and expected_world_id.strip()
+        else None
+    )
 
     async with db.write_transaction() as conn:
-        # Resolve effective lock flag
+        if clean_expected_world_id is not None:
+            async with conn.execute(
+                "SELECT value_json FROM system_config WHERE key = 'active_world_id'"
+            ) as w_cur:
+                w_row = await w_cur.fetchone()
+            active_wid = BUILTIN_TIDE_TOWN_WORLD_ID
+            if w_row is not None and w_row["value_json"]:
+                try:
+                    parsed_wid = json.loads(w_row["value_json"])
+                    if isinstance(parsed_wid, str) and parsed_wid.strip():
+                        active_wid = parsed_wid.strip()
+                except (TypeError, ValueError):
+                    pass
+            if active_wid != clean_expected_world_id:
+                return {
+                    "status": "skipped_world_changed",
+                    "current_outfit": None,
+                    "log": None,
+                }
+
+        async with conn.execute("SELECT id FROM characters WHERE id = ?", (char_id,)) as ch_cur:
+            if await ch_cur.fetchone() is None:
+                raise AppError(
+                    "ERR_CHARACTER_NOT_FOUND",
+                    f"角色 '{char_id}' 不存在",
+                    status_code=404,
+                    detail={"character_id": char_id},
+                )
+
+        async with conn.execute(
+            "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+            (char_id,),
+        ) as cur:
+            st_row = await cur.fetchone()
+        prev_outfit = parse_current_outfit_json(st_row["current_outfit_json"]) if st_row else None
+
+        prev_dressed_for = (
+            _clean_optional_msg_id(prev_outfit.get("dressed_for_message_id"))
+            if prev_outfit is not None
+            else None
+        )
+        prev_trigger_msg_id = (
+            _clean_optional_msg_id(prev_outfit.get("trigger_message_id"))
+            if prev_outfit is not None
+            else None
+        )
+
+        effective_enforce_monotonicity = (
+            bool(enforce_message_monotonicity)
+            if enforce_message_monotonicity is not None
+            else (bool(skip_if_dressed_for_message) or clean_source in ("chat_change", "chat_gift"))
+        )
+
+        if effective_enforce_monotonicity and msg_id is not None and prev_outfit is not None:
+            if prev_dressed_for is not None and msg_id <= prev_dressed_for:
+                return {
+                    "status": "skipped_already_dressed",
+                    "current_outfit": prev_outfit,
+                    "log": None,
+                }
+            if prev_trigger_msg_id is not None and msg_id < prev_trigger_msg_id:
+                return {
+                    "status": "skipped_stale_message",
+                    "current_outfit": prev_outfit,
+                    "log": None,
+                }
+
+        if cas_check:
+            if expected_fingerprint == UNAVAILABLE_OUTFIT_FINGERPRINT:
+                return {
+                    "status": "skipped_snapshot_unavailable",
+                    "current_outfit": None,
+                    "log": None,
+                }
+            if expected_fingerprint == EMPTY_OUTFIT_FINGERPRINT and prev_outfit is not None:
+                return {
+                    "status": "skipped_changed",
+                    "current_outfit": prev_outfit,
+                    "log": None,
+                }
+            latest_updated_at = str(prev_outfit.get("updated_at") or "") if prev_outfit else ""
+            latest_fp = compute_outfit_fingerprint(prev_outfit)
+            cas_mismatch = (
+                (expected_updated_at is not None and latest_updated_at != expected_updated_at)
+                or (expected_fingerprint is not None and latest_fp != expected_fingerprint)
+            )
+            if cas_mismatch:
+                can_reconcile = bool(
+                    allow_same_base_chat_reconcile
+                    and prev_outfit is not None
+                    and callable(reconcile_predicate)
+                    and reconcile_predicate(prev_outfit)
+                )
+                if not can_reconcile:
+                    return {
+                        "status": "skipped_changed",
+                        "current_outfit": prev_outfit,
+                        "log": None,
+                    }
+            if forbid_override_if_locked and prev_outfit is not None and bool(prev_outfit.get("locked_by_user", False)):
+                return {
+                    "status": "skipped_locked",
+                    "current_outfit": prev_outfit,
+                    "log": None,
+                }
+
+        resolved_wear_count: int | None = 1 if (not clean_item_id and clean_source == "chat_gift") else None
+        if clean_item_id:
+            async with conn.execute("SELECT * FROM wardrobe_items WHERE id = ?", (clean_item_id,)) as it_cur:
+                item_row = await it_cur.fetchone()
+            if item_row is None:
+                raise AppError(
+                    "ERR_WARDROBE_ITEM_NOT_FOUND",
+                    f"衣橱服饰不存在：{clean_item_id}",
+                    status_code=404,
+                    detail={"wardrobe_item_id": clean_item_id},
+                )
+            if str(item_row["character_id"]) != char_id:
+                raise AppError(
+                    "ERR_WARDROBE_ITEM_FORBIDDEN",
+                    "禁止跨角色穿戴其他角色的衣橱服饰",
+                    status_code=400,
+                    detail={"wardrobe_item_id": clean_item_id, "character_id": char_id},
+                )
+            resolved_name = name.strip() if isinstance(name, str) and name.strip() else str(item_row["name"])
+            if len(resolved_name) > WARDROBE_ITEM_NAME_MAX_CHARS:
+                raise AppError(
+                    "ERR_INVALID_INPUT",
+                    f"服饰名称不能超过 {WARDROBE_ITEM_NAME_MAX_CHARS} 个字符",
+                    status_code=400,
+                )
+            if isinstance(description, str) and description.strip():
+                resolved_desc = _validate_item_description(description)
+            else:
+                resolved_desc = str(item_row["description"])
+            resolved_category = str(item_row["category"])
+            resolved_item_source: str | None = str(item_row["source"] or "").strip() or None
+            if clear_visual_tags and not raw_visual_tags_input.strip():
+                resolved_vtags = ""
+            else:
+                resolved_vtags = (
+                    raw_visual_tags_input
+                    if raw_visual_tags_input.strip()
+                    else str(item_row["visual_tags"] or "")
+                )
+            item_row_keys = set(item_row.keys())
+            item_row_style = (
+                _normalize_image_style_safe(item_row["image_style"])
+                if "image_style" in item_row_keys
+                else ""
+            )
+            if image_asset_id and image_asset_id.strip():
+                resolved_aid, resolved_etag = _clean_optional_asset(image_asset_id, image_etag)
+                if image_style is not None:
+                    resolved_image_style = _validate_image_style(image_style)
+                elif resolved_aid and resolved_aid == (item_row["image_asset_id"] or None):
+                    resolved_image_style = item_row_style
+                else:
+                    resolved_image_style = ""
+            else:
+                resolved_aid, resolved_etag = _clean_optional_asset(
+                    item_row["image_asset_id"],
+                    item_row["image_etag"],
+                )
+                resolved_image_style = (
+                    _validate_image_style(image_style)
+                    if image_style is not None
+                    else item_row_style
+                )
+            if item_row["wear_count"] is not None:
+                resolved_wear_count = int(item_row["wear_count"])
+        else:
+            resolved_name = name.strip() if isinstance(name, str) else ""
+            if isinstance(description, str) and description.strip():
+                resolved_desc = _validate_item_description(description)
+            else:
+                resolved_desc = resolved_name
+            resolved_category = category
+            resolved_item_source = "gift" if clean_source == "chat_gift" else None
+            resolved_vtags = raw_visual_tags_input
+            resolved_aid, resolved_etag = _clean_optional_asset(image_asset_id, image_etag)
+            resolved_image_style = _validate_image_style(image_style) if image_style is not None else ""
+
+        # Resolve effective lock flag inside the same write transaction
         if locked_by_user is not None:
             effective_locked = bool(locked_by_user)
         elif clean_source in ("daily_gen", "fallback"):
             effective_locked = False
         else:
-            async with conn.execute(
-                "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
-                (char_id,),
-            ) as cur:
-                st_row = await cur.fetchone()
-            prev_outfit = parse_current_outfit_json(st_row["current_outfit_json"]) if st_row else None
             effective_locked = bool(
                 prev_outfit
                 and prev_outfit.get("local_date") == target_date
@@ -1546,8 +1737,7 @@ async def wear_outfit(
             ),
         )
 
-        resolved_wear_count: int | None = 1 if (not clean_item_id and clean_source == "chat_gift") else None
-        if clean_item_id:
+        if clean_item_id and increment_wear_count:
             await conn.execute(
                 """
                 UPDATE wardrobe_items
@@ -1569,6 +1759,13 @@ async def wear_outfit(
             if wc_row is not None and wc_row["wear_count"] is not None:
                 resolved_wear_count = int(wc_row["wear_count"])
 
+        if prev_dressed_for is not None and clean_dressed_for_msg_id is not None:
+            effective_dressed_for = max(prev_dressed_for, clean_dressed_for_msg_id)
+        elif clean_dressed_for_msg_id is not None:
+            effective_dressed_for = clean_dressed_for_msg_id
+        else:
+            effective_dressed_for = prev_dressed_for
+
         current_outfit = _build_current_outfit_dict(
             local_date=target_date,
             wardrobe_item_id=clean_item_id,
@@ -1585,6 +1782,8 @@ async def wear_outfit(
             item_source=resolved_item_source,
             wear_count=resolved_wear_count,
             locked_by_user=effective_locked,
+            trigger_message_id=msg_id,
+            dressed_for_message_id=effective_dressed_for,
             updated_at=now_iso,
         )
         await _upsert_character_outfit_in_conn(conn, char_id, current_outfit, now_iso)
@@ -1623,9 +1822,129 @@ async def wear_outfit(
         "created_at": now_iso,
     }
     return {
+        "status": "applied",
         "current_outfit": current_outfit,
         "log": log_dict,
     }
+
+
+async def wear_outfit(
+    db: Database,
+    character_id: str,
+    *,
+    wardrobe_item_id: str | None = None,
+    name: str = "",
+    description: str = "",
+    category: str = "outdoor",
+    visual_tags: str = "",
+    accessories_text: str = "",
+    state_note: str = "",
+    image_asset_id: str | None = None,
+    image_etag: str | None = None,
+    image_style: str | None = None,
+    source: str = "manual",
+    locked_by_user: bool | None = None,
+    trigger_message_id: int | None = None,
+    dressed_for_message_id: int | None = None,
+    local_date: str | None = None,
+    hour: int | None = None,
+    increment_wear_count: bool = True,
+    clear_visual_tags: bool = False,
+    enforce_message_monotonicity: bool | None = None,
+) -> dict[str, Any]:
+    res = await _write_wear_outfit_atomic(
+        db,
+        character_id,
+        wardrobe_item_id=wardrobe_item_id,
+        name=name,
+        description=description,
+        category=category,
+        visual_tags=visual_tags,
+        accessories_text=accessories_text,
+        state_note=state_note,
+        image_asset_id=image_asset_id,
+        image_etag=image_etag,
+        image_style=image_style,
+        source=source,
+        locked_by_user=locked_by_user,
+        trigger_message_id=trigger_message_id,
+        dressed_for_message_id=dressed_for_message_id,
+        local_date=local_date,
+        hour=hour,
+        increment_wear_count=increment_wear_count,
+        clear_visual_tags=clear_visual_tags,
+        cas_check=False,
+        enforce_message_monotonicity=enforce_message_monotonicity,
+    )
+    return {
+        "current_outfit": res["current_outfit"],
+        "log": res["log"],
+    }
+
+
+async def wear_outfit_if_unchanged(
+    db: Database,
+    character_id: str,
+    *,
+    expected_updated_at: str | None = None,
+    expected_fingerprint: str | None = None,
+    expected_world_id: str | None = None,
+    increment_wear_count: bool = True,
+    clear_visual_tags: bool = False,
+    forbid_override_if_locked: bool = False,
+    allow_same_base_chat_reconcile: bool = False,
+    reconcile_predicate: Any = None,
+    skip_if_dressed_for_message: bool = False,
+    enforce_message_monotonicity: bool | None = None,
+    wardrobe_item_id: str | None = None,
+    name: str = "",
+    description: str = "",
+    category: str = "outdoor",
+    visual_tags: str = "",
+    accessories_text: str = "",
+    state_note: str = "",
+    image_asset_id: str | None = None,
+    image_etag: str | None = None,
+    image_style: str | None = None,
+    source: str = "manual",
+    locked_by_user: bool | None = None,
+    trigger_message_id: int | None = None,
+    dressed_for_message_id: int | None = None,
+    local_date: str | None = None,
+    hour: int | None = None,
+) -> dict[str, Any]:
+    """Atomic single-transaction CAS wear_outfit that aborts if outfit changed, locked, world switched, or already dressed."""
+    return await _write_wear_outfit_atomic(
+        db,
+        character_id,
+        wardrobe_item_id=wardrobe_item_id,
+        name=name,
+        description=description,
+        category=category,
+        visual_tags=visual_tags,
+        accessories_text=accessories_text,
+        state_note=state_note,
+        image_asset_id=image_asset_id,
+        image_etag=image_etag,
+        image_style=image_style,
+        source=source,
+        locked_by_user=locked_by_user,
+        trigger_message_id=trigger_message_id,
+        dressed_for_message_id=dressed_for_message_id,
+        local_date=local_date,
+        hour=hour,
+        increment_wear_count=increment_wear_count,
+        clear_visual_tags=clear_visual_tags,
+        cas_check=True,
+        expected_updated_at=expected_updated_at,
+        expected_fingerprint=expected_fingerprint,
+        expected_world_id=expected_world_id,
+        forbid_override_if_locked=forbid_override_if_locked,
+        allow_same_base_chat_reconcile=allow_same_base_chat_reconcile,
+        reconcile_predicate=reconcile_predicate,
+        skip_if_dressed_for_message=skip_if_dressed_for_message,
+        enforce_message_monotonicity=enforce_message_monotonicity,
+    )
 
 
 async def set_outfit_lock(

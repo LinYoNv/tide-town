@@ -116,6 +116,7 @@ class PostTurnWardrobeVerdict:
     noul_change: float | None = None
     noul_gift: float | None = None
     trace_id: str | None = None
+    outfit_snapshots: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -214,9 +215,9 @@ async def has_active_decision_route_safe(
             return bool(res)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Decision route active check failed via has_active_decision_route(%s): %s",
+                "Decision route active check failed via has_active_decision_route(%s) err_type=%s",
                 purpose,
-                exc,
+                type(exc).__name__,
             )
             return False
 
@@ -229,16 +230,17 @@ async def has_active_decision_route_safe(
         except AppError as exc:
             if exc.code not in _DECISION_ROUTE_UNCONFIGURED_CODES:
                 logger.warning(
-                    "Decision route resolution failed via resolve_decision_route(%s): %s",
+                    "Decision route resolution failed via resolve_decision_route(%s) code=%s err_type=%s",
                     purpose,
-                    exc.message,
+                    exc.code,
+                    type(exc).__name__,
                 )
             return False
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Decision route resolution failed via resolve_decision_route(%s): %s",
+                "Decision route resolution failed via resolve_decision_route(%s) err_type=%s",
                 purpose,
-                exc,
+                type(exc).__name__,
             )
             return False
         if resolved is None:
@@ -351,9 +353,9 @@ async def _load_common_visible_recent_messages(
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "Failed loading common-visible recent messages for post-turn decision (room_key=%s): %s",
+            "Failed loading common-visible recent messages for post-turn decision (room_key=%s err_type=%s)",
             room_key,
-            exc,
+            type(exc).__name__,
         )
         return []
 
@@ -406,11 +408,11 @@ async def _check_recall_and_epoch_fences(
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Post-turn decision recall fence check failed (%s, room_key=%s trigger_msg=%s): %s",
+                "Post-turn decision recall fence check failed (%s, room_key=%s trigger_msg=%s err_type=%s)",
                 stage,
                 room_key,
                 trigger_message_id,
-                exc,
+                type(exc).__name__,
             )
             return "error"
         if row is None or row["recalled_at"] is not None:
@@ -438,10 +440,10 @@ async def _check_recall_and_epoch_fences(
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "Post-turn decision input_epoch fence check failed (%s, room_key=%s): %s",
+                    "Post-turn decision input_epoch fence check failed (%s, room_key=%s err_type=%s)",
                     stage,
                     room_key,
-                    exc,
+                    type(exc).__name__,
                 )
                 return "error"
             current_epochs = {str(r["character_id"]): int(r["input_epoch"]) for r in rows}
@@ -968,6 +970,58 @@ async def evaluate_post_turn_decisions(
         wardrobe_option_lines=wardrobe_option_lines,
     )
 
+    # T41/T50/T62: Capture pre-decision outfit snapshots strictly BEFORE invoking decision_client.decide()
+    # so concurrent manual outfit changes during unified decision evaluation are never overwritten.
+    # On any snapshot read error, fail closed with UNAVAILABLE_OUTFIT_FINGERPRINT instead of omitting
+    # the character (which would allow late re-read of a post-manual outfit as baseline).
+    pre_outfit_snapshots: dict[str, dict[str, str]] = {}
+    if eff_wardrobe and db is not None and all_target_chars:
+        _unavailable_fp = "__snapshot_unavailable__"
+        try:
+            from app.world import wardrobe_store as _wardrobe_store_mod
+
+            _compute_outfit_fp = _wardrobe_store_mod.compute_outfit_fingerprint
+            _get_cur_outfit = _wardrobe_store_mod.get_current_outfit
+            _unavailable_fp = str(
+                getattr(_wardrobe_store_mod, "UNAVAILABLE_OUTFIT_FINGERPRINT", _unavailable_fp)
+                or _unavailable_fp
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "Pre-decision outfit snapshot import failed in evaluate_post_turn_decisions "
+                "(room_key=%s err_type=%s); marking %d char(s) snapshot unavailable",
+                room_key,
+                type(exc).__name__,
+                len(all_target_chars),
+            )
+            for _cid in all_target_chars:
+                pre_outfit_snapshots[_cid] = {
+                    "updated_at": "",
+                    "fingerprint": _unavailable_fp,
+                }
+        else:
+            for _cid in all_target_chars:
+                try:
+                    _cur_out = await _get_cur_outfit(db, _cid)
+                    pre_outfit_snapshots[_cid] = {
+                        "updated_at": str(_cur_out.get("updated_at") or "") if _cur_out is not None else "",
+                        "fingerprint": _compute_outfit_fp(_cur_out),
+                    }
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "Pre-decision outfit snapshot read failed in evaluate_post_turn_decisions "
+                        "(room_key=%s char=%s err_type=%s); failing closed",
+                        room_key,
+                        _cid,
+                        type(exc).__name__,
+                    )
+                    pre_outfit_snapshots[_cid] = {
+                        "updated_at": "",
+                        "fingerprint": _unavailable_fp,
+                    }
+
     eff_timeout = max(
         0.2,
         float(DEFAULT_POST_TURN_DECISION_TIMEOUT_S if timeout_s is None else timeout_s),
@@ -1041,22 +1095,21 @@ async def evaluate_post_turn_decisions(
             )
             return None
         logger.warning(
-            "Post-turn decision failed with AppError code=%s (room_key=%s subdomains=%s): %s; "
+            "Post-turn decision failed with AppError code=%s (room_key=%s subdomains=%s err_type=%s); "
             "falling back to native hook logic",
             exc.code,
             room_key,
             active_subdomains,
-            exc.message,
+            type(exc).__name__,
         )
         return None
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "Post-turn decision failed unexpectedly (%s, room_key=%s subdomains=%s): %s; "
+            "Post-turn decision failed unexpectedly (err_type=%s, room_key=%s subdomains=%s); "
             "falling back to native hook logic",
             type(exc).__name__,
             room_key,
             active_subdomains,
-            exc,
         )
         return None
     finally:
@@ -1162,6 +1215,7 @@ async def evaluate_post_turn_decisions(
             noul_change=noul_change,
             noul_gift=noul_gift,
             trace_id=trace_id,
+            outfit_snapshots=dict(pre_outfit_snapshots),
         )
 
     # Parse 3. Image verdict

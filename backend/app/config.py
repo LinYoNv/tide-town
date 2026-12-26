@@ -11,29 +11,68 @@ logger = logging.getLogger(__name__)
 
 APP_VERSION = "1.1.0"
 DEFAULT_WALK_SECONDS_PER_HOP: float = 5.0
+DEFAULT_DRESS_TIDY_SECONDS: float = 10.0
+DEFAULT_DRESS_CHANGE_SECONDS: float = 18.0
+MAX_DRESS_SECONDS: float = 600.0
 
 
-def _parse_walk_seconds_per_hop(default: float = DEFAULT_WALK_SECONDS_PER_HOP) -> float:
-    raw = os.environ.get("RP_TOWN_WALK_SECONDS_PER_HOP")
+def _parse_nonneg_float_env(
+    env_name: str,
+    default: float,
+    *,
+    max_value: float | None = None,
+) -> float:
+    raw = os.environ.get(env_name)
     if raw is None:
         return default
     try:
         value = float(raw.strip())
     except (TypeError, ValueError):
         logger.warning(
-            "Invalid RP_TOWN_WALK_SECONDS_PER_HOP=%r; falling back to %.1f",
+            "Invalid %s=%r; falling back to %.1f",
+            env_name,
             raw,
             default,
         )
         return default
     if not math.isfinite(value) or value < 0.0:
         logger.warning(
-            "Invalid RP_TOWN_WALK_SECONDS_PER_HOP=%r (must be finite and >= 0.0); falling back to %.1f",
+            "Invalid %s=%r (must be finite and >= 0.0); falling back to %.1f",
+            env_name,
             raw,
             default,
         )
         return default
+    if max_value is not None and value > max_value:
+        logger.warning(
+            "Invalid %s=%r (must be <= %.1f); falling back to %.1f",
+            env_name,
+            raw,
+            max_value,
+            default,
+        )
+        return default
     return value
+
+
+def _parse_walk_seconds_per_hop(default: float = DEFAULT_WALK_SECONDS_PER_HOP) -> float:
+    return _parse_nonneg_float_env("RP_TOWN_WALK_SECONDS_PER_HOP", default)
+
+
+def _parse_dress_tidy_seconds(default: float = DEFAULT_DRESS_TIDY_SECONDS) -> float:
+    return _parse_nonneg_float_env(
+        "RP_TOWN_DRESS_TIDY_SECONDS",
+        default,
+        max_value=MAX_DRESS_SECONDS,
+    )
+
+
+def _parse_dress_change_seconds(default: float = DEFAULT_DRESS_CHANGE_SECONDS) -> float:
+    return _parse_nonneg_float_env(
+        "RP_TOWN_DRESS_CHANGE_SECONDS",
+        default,
+        max_value=MAX_DRESS_SECONDS,
+    )
 
 
 class AppError(Exception):
@@ -93,6 +132,8 @@ class Settings:
         default_factory=lambda: int(os.environ.get("RP_TOWN_UPLOAD_MAX_BYTES", str(10 * 1024 * 1024)))
     )
     walk_seconds_per_hop: float = field(default_factory=_parse_walk_seconds_per_hop)
+    dress_tidy_seconds: float = field(default_factory=_parse_dress_tidy_seconds)
+    dress_change_seconds: float = field(default_factory=_parse_dress_change_seconds)
     cors_origins: list[str] = field(
         default_factory=lambda: [
             o.strip()

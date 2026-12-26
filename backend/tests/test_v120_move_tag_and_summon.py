@@ -344,8 +344,16 @@ async def test_transit_fast_summon_speed_and_global_arrival_listeners(
         assert w_sched["duration_ms"] == 20_000
         await transit_prod.cancel_walk("char_a", broadcast=False)
 
+        async def _set_char_room(cid: str, rid: str) -> None:
+            async with db.write_transaction() as conn:
+                await conn.execute(
+                    "UPDATE character_states SET room_id = ? WHERE character_id = ?",
+                    (rid, cid),
+                )
+
         for summon_src in ("move_tag", "user_interaction", "invite", "follow_user"):
             # 1-hop same floor: 2.0s
+            await _set_char_room("char_a", "home_living")
             w1 = await transit_prod.start_walk(
                 "char_a", "home_living", "home_kitchen", source=summon_src
             )
@@ -353,6 +361,7 @@ async def test_transit_fast_summon_speed_and_global_arrival_listeners(
             await transit_prod.cancel_walk("char_a", broadcast=False)
 
             # 4-hop cross-building: min(4 * 2.0, 6.0) = 6.0s cap!
+            await _set_char_room("char_a", "cafe_window")
             w4 = await transit_prod.start_walk(
                 "char_a", "cafe_window", "home_char_a_bedroom", source=summon_src
             )
@@ -393,6 +402,7 @@ async def test_transit_fast_summon_speed_and_global_arrival_listeners(
 
         with caplog.at_level(logging.WARNING, logger="app.world.transit_service"):
             caplog.clear()
+            await _set_char_room("char_a", "home_living")
             walk_ok = await transit_fast.start_walk(
                 "char_a", "home_living", "home_kitchen", source="move_tag"
             )
@@ -406,7 +416,11 @@ async def test_transit_fast_summon_speed_and_global_arrival_listeners(
             assert evt1.walk_id == walk_ok["walk_id"]
             assert evt1.early_arrival is False
             assert evt1.arrived_at > 0
-            assert any("arrival listener" in rec.message and "listener boom" in rec.message for rec in caplog.records)
+            assert any(
+                "arrival listener" in rec.message and "err_type=RuntimeError" in rec.message
+                for rec in caplog.records
+            )
+            assert all("listener boom" not in rec.message for rec in caplog.records)
 
         # Early arrival sets early_arrival=True
         unreg_bad()
@@ -1688,6 +1702,10 @@ async def test_p2_07_arrival_timestamp_sampled_at_commit_before_broadcast_and_sl
             cb_times["end"] = time.time()
 
         transit_walk.add_arrival_listener(lambda evt: walk_arrivals.append(evt))
+        async with db.write_transaction() as conn:
+            await conn.execute(
+                "UPDATE character_states SET room_id = 'home_living' WHERE character_id = 'char_a'"
+            )
         w = await transit_walk.start_walk(
             "char_a",
             "home_living",

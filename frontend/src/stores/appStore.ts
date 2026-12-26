@@ -8,6 +8,19 @@ import {
   normalizeWorldSummary,
   setUnauthorizedHandler,
 } from '../lib/api';
+import {
+  isSameCharacterTransit,
+  isTransitDressing,
+  isTransitInstanceRetired,
+  isWalkIdTombstoned,
+  mergeCharacterTransits,
+  pruneEndedWalkTombstones,
+  purgeTransitsFromOtherInstances,
+  recordEndedWalkTombstone,
+  retireTransitInstanceIdSet,
+  stabilizeCharacterTransitAnchor,
+  type EndedWalkTombstones,
+} from '../lib/transitPhase';
 import type {
   Character,
   CharacterMovedNotice,
@@ -58,6 +71,14 @@ interface AppState {
   userRoomId: string | null;
   characters: Character[];
   transitsByChar: Record<string, CharacterTransit>;
+  endedWalkTombstones: EndedWalkTombstones;
+  worldStateEpoch: number;
+  transitMutationEpoch: number;
+  transitInstanceEpoch: number;
+  lastWsTransitEpochByChar: Record<string, number>;
+  lastTransitSeqByChar: Record<string, number>;
+  lastTransitInstanceId: string | null;
+  retiredTransitInstanceIds: Set<string>;
 
   unreadPhoneCount: number;
   /** Per-channel unread counts keyed by canonical room_key (`phone:dm:<charId>` / `phone:group`). */
@@ -78,6 +99,8 @@ interface AppState {
   loadBootstrap: (force?: boolean) => Promise<void>;
   loadWorlds: () => Promise<void>;
   setActiveWorld: (world: WorldSummary | null) => void;
+  handleWorldSwitched: (opts?: { world?: WorldSummary | null; userRoomId?: string | null }) => void;
+  resetTransitSeqWatermarksOnReconnect: () => void;
   refreshWorld: (opts?: { immediate?: boolean }) => Promise<void>;
   moveUserToRoom: (roomId: string) => Promise<void>;
 
@@ -99,8 +122,14 @@ interface AppState {
   dismissToast: (id: string) => void;
   setMovedNotice: (notice: CharacterMovedNotice | null) => void;
   setCharacterTransit: (transit: CharacterTransit) => void;
-  clearCharacterTransit: (characterId: string) => void;
-  syncTransitsFromCharacters: (chars: CharacterTransitSyncItem[]) => void;
+  clearCharacterTransit: (
+    characterId: string,
+    opts?: { walkId?: string | null; transitSeq?: number | null; transitInstanceId?: string | null },
+  ) => void;
+  syncTransitsFromCharacters: (
+    chars: CharacterTransitSyncItem[],
+    opts?: { pollStartEpoch?: number; pollInstanceEpoch?: number },
+  ) => void;
 }
 
 const REFRESH_WORLD_DEBOUNCE_MS = 250;
@@ -187,18 +216,7 @@ function cancelPendingWorldRefresh(): void {
 }
 
 function isSameTransit(a: CharacterTransit | undefined, b: CharacterTransit): boolean {
-  if (!a) return false;
-  return (
-    a.walk_id === b.walk_id &&
-    a.character_id === b.character_id &&
-    a.from_room_id === b.from_room_id &&
-    a.to_room_id === b.to_room_id &&
-    a.started_at === b.started_at &&
-    a.arrive_at === b.arrive_at &&
-    a.duration_ms === b.duration_ms &&
-    a.hops === b.hops &&
-    a.waypoints.length === b.waypoints.length
-  );
+  return isSameCharacterTransit(a, b);
 }
 
 function stabilizeTransitAnchor(
@@ -206,37 +224,145 @@ function stabilizeTransitAnchor(
   incoming: CharacterTransit,
   nowMs: number,
 ): CharacterTransit {
-  if (
-    existing &&
-    existing.walk_id &&
-    existing.walk_id === incoming.walk_id &&
-    !isCharacterTransitExpired(existing, undefined, nowMs)
-  ) {
-    return {
-      ...incoming,
-      started_at: existing.started_at,
-      arrive_at: existing.arrive_at,
-    };
-  }
-  return incoming;
+  return stabilizeCharacterTransitAnchor(existing, incoming, nowMs, (transit, ts) =>
+    isCharacterTransitExpired(transit, undefined, ts),
+  );
+}
+
+function purgeCharactersTransitsFromOtherInstances(
+  characters: Character[],
+  newInstanceId: string,
+): Character[] {
+  const cleanedNew = newInstanceId.trim();
+  if (!cleanedNew) return characters;
+  let changed = false;
+  const next = characters.map((ch) => {
+    if (!ch.transit) return ch;
+    const inst =
+      typeof ch.transit.transit_instance_id === 'string'
+        ? ch.transit.transit_instance_id.trim()
+        : '';
+    if (inst === cleanedNew) return ch;
+    changed = true;
+    return { ...ch, transit: null };
+  });
+  return changed ? next : characters;
+}
+
+function reconcilePolledCharactersTransits(
+  characters: Character[],
+  authoritativeTransits: Record<string, CharacterTransit>,
+  tombstones: EndedWalkTombstones,
+  retiredInstanceIds: ReadonlySet<string>,
+  lastWsEpochByChar: Readonly<Record<string, number>>,
+  lastTransitSeqByChar: Readonly<Record<string, number>>,
+  pollStartEpoch?: number,
+  nowMs = Date.now(),
+  forceAuthoritativeFromStore = false,
+): Character[] {
+  let changed = false;
+  const next = characters.map((ch) => {
+    const hasNewerWs =
+      forceAuthoritativeFromStore ||
+      (pollStartEpoch !== undefined && (lastWsEpochByChar[ch.id] ?? 0) > pollStartEpoch);
+    if (hasNewerWs) {
+      const authoritative = authoritativeTransits[ch.id] ?? null;
+      if (ch.transit !== authoritative) {
+        changed = true;
+        return { ...ch, transit: authoritative };
+      }
+      return ch;
+    }
+    if (ch.transit) {
+      const retiredInst = isTransitInstanceRetired(
+        retiredInstanceIds,
+        ch.transit.transit_instance_id,
+      );
+      const tombstoned = isWalkIdTombstoned(tombstones, ch.transit.walk_id, nowMs);
+      const maxSeq = lastTransitSeqByChar[ch.id];
+      const staleSeq =
+        typeof ch.transit.transit_seq === 'number' &&
+        Number.isFinite(ch.transit.transit_seq) &&
+        maxSeq !== undefined &&
+        ch.transit.transit_seq < maxSeq;
+      if (retiredInst || tombstoned || staleSeq) {
+        const authoritative = authoritativeTransits[ch.id] ?? null;
+        if (ch.transit !== authoritative) {
+          changed = true;
+          return { ...ch, transit: authoritative };
+        }
+      }
+    }
+    return ch;
+  });
+  return changed ? next : characters;
 }
 
 function mergeTransitsFromCharacters(
   prev: Record<string, CharacterTransit>,
   chars: CharacterTransitSyncItem[],
-  nowMs = Date.now(),
+  opts?: {
+    tombstones?: EndedWalkTombstones;
+    retiredInstanceIds?: ReadonlySet<string>;
+    lastWsEpochByChar?: Readonly<Record<string, number>>;
+    lastTransitSeqByChar?: Readonly<Record<string, number>>;
+    pollStartEpoch?: number;
+    nowMs?: number;
+  },
 ): Record<string, CharacterTransit> {
-  const next: Record<string, CharacterTransit> = {};
-  let changed = false;
+  return mergeCharacterTransits(prev, chars, {
+    tombstones: opts?.tombstones,
+    retiredInstanceIds: opts?.retiredInstanceIds,
+    lastWsEpochByChar: opts?.lastWsEpochByChar,
+    lastTransitSeqByChar: opts?.lastTransitSeqByChar,
+    pollStartEpoch: opts?.pollStartEpoch,
+    nowMs: opts?.nowMs,
+    isExpired: (transit, ts) => isCharacterTransitExpired(transit, undefined, ts),
+    onDroppedExpired: (charId, incoming) => {
+      console.warn('[transit] dropped expired transit', {
+        source: 'syncTransitsFromCharacters',
+        character_id: charId,
+        walk_id: incoming.walk_id,
+        arrive_at: incoming.arrive_at,
+      });
+    },
+  });
+}
 
-  for (const [charId, transit] of Object.entries(prev)) {
-    if (isCharacterTransitExpired(transit, undefined, nowMs)) {
-      changed = true;
+function findIncomingTransitInstanceId(
+  chars: ReadonlyArray<CharacterTransitSyncItem>,
+  lastWsEpochByChar: Readonly<Record<string, number>>,
+  retiredInstanceIds: ReadonlySet<string>,
+  pollStartEpoch?: number,
+): string | null {
+  for (const item of chars) {
+    if (!item || typeof item !== 'object') continue;
+    const charId =
+      typeof item.character_id === 'string' && item.character_id.trim()
+        ? item.character_id.trim()
+        : typeof item.id === 'string' && item.id.trim()
+          ? item.id.trim()
+          : '';
+    if (charId && pollStartEpoch !== undefined && (lastWsEpochByChar[charId] ?? 0) > pollStartEpoch) {
       continue;
     }
-    next[charId] = transit;
+    const inst =
+      typeof item.transit?.transit_instance_id === 'string'
+        ? item.transit.transit_instance_id.trim()
+        : '';
+    if (inst && !isTransitInstanceRetired(retiredInstanceIds, inst)) return inst;
   }
+  return null;
+}
 
+function updateMaxTransitSeqMap(
+  prevMap: Record<string, number>,
+  chars: ReadonlyArray<CharacterTransitSyncItem>,
+  lastWsEpochByChar: Readonly<Record<string, number>>,
+  retiredInstanceIds: ReadonlySet<string>,
+  pollStartEpoch?: number,
+): Record<string, number> {
+  let next: Record<string, number> | null = null;
   for (const item of chars) {
     if (!item || typeof item !== 'object') continue;
     const charId =
@@ -246,31 +372,22 @@ function mergeTransitsFromCharacters(
           ? item.id.trim()
           : '';
     if (!charId) continue;
-
-    const incoming = item.transit;
-    if (incoming && !isCharacterTransitExpired(incoming, undefined, nowMs)) {
-      const stabilized = stabilizeTransitAnchor(next[charId], incoming, nowMs);
-      if (!isSameTransit(next[charId], stabilized)) {
-        next[charId] = stabilized;
-        changed = true;
-      }
-    } else {
-      if (incoming) {
-        console.warn('[transit] dropped expired transit', {
-          source: 'syncTransitsFromCharacters',
-          character_id: charId,
-          walk_id: incoming.walk_id,
-          arrive_at: incoming.arrive_at,
-        });
-      }
-      if (charId in next) {
-        delete next[charId];
-        changed = true;
-      }
+    if (pollStartEpoch !== undefined && (lastWsEpochByChar[charId] ?? 0) > pollStartEpoch) {
+      continue;
+    }
+    if (isTransitInstanceRetired(retiredInstanceIds, item.transit?.transit_instance_id)) {
+      continue;
+    }
+    const seq = item.transit?.transit_seq;
+    if (typeof seq !== 'number' || !Number.isFinite(seq) || seq < 1) continue;
+    const rounded = Math.round(seq);
+    const cur = (next ?? prevMap)[charId];
+    if (cur === undefined || rounded > cur) {
+      if (!next) next = { ...prevMap };
+      next[charId] = rounded;
     }
   }
-
-  return changed ? next : prev;
+  return next ?? prevMap;
 }
 
 export const useAppStore = create<AppState>((set, get) => {
@@ -280,13 +397,21 @@ export const useAppStore = create<AppState>((set, get) => {
     phoneRoomMutationEpoch.clear();
     lastPhoneUnreadRefreshAt = 0;
     rerunPhoneUnreadQueued = false;
-    set({
+    set((prev) => ({
       authStatus: 'unauthenticated',
       bootstrapLoaded: false,
       bootstrapError: null,
       activeWorld: null,
       worlds: [],
       transitsByChar: {},
+      endedWalkTombstones: {},
+      worldStateEpoch: prev.worldStateEpoch + 1,
+      transitMutationEpoch: prev.transitMutationEpoch + 1,
+      transitInstanceEpoch: prev.transitInstanceEpoch + 1,
+      lastWsTransitEpochByChar: {},
+      lastTransitSeqByChar: {},
+      lastTransitInstanceId: null,
+      retiredTransitInstanceIds: new Set<string>(),
       movedNotice: null,
       unreadPhoneCount: 0,
       unreadPhoneByRoom: {},
@@ -295,7 +420,7 @@ export const useAppStore = create<AppState>((set, get) => {
       unreadBackstageCount: 0,
       unreadDiaryCount: 0,
       unreadJournalCount: 0,
-    });
+    }));
     applyWorldThemeToDocument(null);
   };
 
@@ -311,22 +436,22 @@ export const useAppStore = create<AppState>((set, get) => {
         msg.world && typeof msg.world === 'object' && !Array.isArray(msg.world)
           ? normalizeWorldSummary(msg.world as Record<string, unknown>)
           : null;
-      if (worldRaw) {
-        get().setActiveWorld({ ...worldRaw, is_active: true });
-      }
       const nextUserRoomId =
         typeof msg.user_room_id === 'string' && msg.user_room_id ? msg.user_room_id : undefined;
-      set((prev) => ({
-        transitsByChar: {},
-        movedNotice: null,
-        userRoomId: nextUserRoomId !== undefined ? nextUserRoomId : prev.userRoomId,
-      }));
+      get().handleWorldSwitched({
+        world: worldRaw ? { ...worldRaw, is_active: true } : undefined,
+        userRoomId: nextUserRoomId,
+      });
+      const switchedWorldEpoch = get().worldStateEpoch;
       void get().loadWorlds();
       void get().refreshWorld({ immediate: true });
       void api
         .getSystemConfig()
         .then((cfg) => {
-          if (get().authStatus === 'authenticated') {
+          if (
+            get().authStatus === 'authenticated' &&
+            get().worldStateEpoch === switchedWorldEpoch
+          ) {
             set({ systemConfig: cfg });
           }
         })
@@ -361,19 +486,115 @@ export const useAppStore = create<AppState>((set, get) => {
     }
     const run = (async () => {
       if (get().authStatus !== 'authenticated') return;
+      const reqWorldEpoch = get().worldStateEpoch;
+      const pollStartEpoch = get().transitMutationEpoch;
+      const pollInstanceEpoch = get().transitInstanceEpoch;
       try {
         const [placesRes, characters] = await Promise.all([
           api.getPlaces(),
           api.getCharacters(),
         ]);
-        if (get().authStatus !== 'authenticated') return;
-        set((prev) => ({
-          places: placesRes.places,
-          userRoomId: placesRes.user_room_id ?? prev.userRoomId,
-          characters,
-          transitsByChar: mergeTransitsFromCharacters(prev.transitsByChar, characters),
-        }));
+        if (get().authStatus !== 'authenticated' || get().worldStateEpoch !== reqWorldEpoch) {
+          return;
+        }
+        set((prev) => {
+          if (prev.worldStateEpoch !== reqWorldEpoch) {
+            return prev;
+          }
+          const nowMs = Date.now();
+          if (prev.transitInstanceEpoch !== pollInstanceEpoch) {
+            // T56: Reconnect or backend restart switched transit instance while this HTTP poll was in flight.
+            // Skip transit merge and instance voting entirely; keep authoritative store transits & watermarks.
+            const sanitizedCharacters = reconcilePolledCharactersTransits(
+              characters,
+              prev.transitsByChar,
+              prev.endedWalkTombstones,
+              prev.retiredTransitInstanceIds,
+              prev.lastWsTransitEpochByChar,
+              prev.lastTransitSeqByChar,
+              pollStartEpoch,
+              nowMs,
+              true,
+            );
+            return {
+              places: placesRes.places,
+              userRoomId: placesRes.user_room_id ?? prev.userRoomId,
+              characters: sanitizedCharacters,
+            };
+          }
+          const incomingInstanceId = findIncomingTransitInstanceId(
+            characters,
+            prev.lastWsTransitEpochByChar,
+            prev.retiredTransitInstanceIds,
+            pollStartEpoch,
+          );
+          const instanceChanged =
+            Boolean(incomingInstanceId) && incomingInstanceId !== prev.lastTransitInstanceId;
+          const switchedFromKnownInstance =
+            instanceChanged && prev.lastTransitInstanceId !== null;
+          const nextRetired = switchedFromKnownInstance
+            ? retireTransitInstanceIdSet(prev.retiredTransitInstanceIds, prev.lastTransitInstanceId)
+            : prev.retiredTransitInstanceIds;
+          const nextInstanceEpoch = switchedFromKnownInstance
+            ? prev.transitInstanceEpoch + 1
+            : prev.transitInstanceEpoch;
+          const effectiveTombstones = instanceChanged
+            ? {}
+            : pruneEndedWalkTombstones(prev.endedWalkTombstones, nowMs);
+          const effectiveSeqByChar = instanceChanged ? {} : prev.lastTransitSeqByChar;
+          const effectiveWsEpochByChar = switchedFromKnownInstance
+            ? {}
+            : prev.lastWsTransitEpochByChar;
+          const baseTransits =
+            switchedFromKnownInstance && incomingInstanceId
+              ? purgeTransitsFromOtherInstances(prev.transitsByChar, incomingInstanceId)
+              : prev.transitsByChar;
+          const nextInstanceId = instanceChanged ? incomingInstanceId : prev.lastTransitInstanceId;
+          const nextTransits = mergeTransitsFromCharacters(baseTransits, characters, {
+            tombstones: effectiveTombstones,
+            retiredInstanceIds: nextRetired,
+            lastWsEpochByChar: effectiveWsEpochByChar,
+            lastTransitSeqByChar: effectiveSeqByChar,
+            pollStartEpoch,
+            nowMs,
+          });
+          const nextSeqByChar = updateMaxTransitSeqMap(
+            effectiveSeqByChar,
+            characters,
+            effectiveWsEpochByChar,
+            nextRetired,
+            pollStartEpoch,
+          );
+          const sanitizedCharacters = reconcilePolledCharactersTransits(
+            characters,
+            nextTransits,
+            effectiveTombstones,
+            nextRetired,
+            effectiveWsEpochByChar,
+            nextSeqByChar,
+            pollStartEpoch,
+            nowMs,
+          );
+          const clearStaleNotice =
+            switchedFromKnownInstance &&
+            Boolean(prev.movedNotice) &&
+            prev.movedNotice?.transit_instance_id !== incomingInstanceId;
+          return {
+            places: placesRes.places,
+            userRoomId: placesRes.user_room_id ?? prev.userRoomId,
+            characters: sanitizedCharacters,
+            endedWalkTombstones: effectiveTombstones,
+            lastWsTransitEpochByChar: effectiveWsEpochByChar,
+            lastTransitSeqByChar: nextSeqByChar,
+            lastTransitInstanceId: nextInstanceId,
+            retiredTransitInstanceIds: nextRetired,
+            transitInstanceEpoch: nextInstanceEpoch,
+            transitsByChar: nextTransits,
+            ...(clearStaleNotice ? { movedNotice: null } : {}),
+          };
+        });
       } catch (err) {
+        if (get().worldStateEpoch !== reqWorldEpoch) return;
         if (!(err instanceof ApiError && err.status === 401)) {
           get().pushApiError(err, '刷新小镇状态失败');
         }
@@ -403,6 +624,14 @@ export const useAppStore = create<AppState>((set, get) => {
     userRoomId: null,
     characters: [],
     transitsByChar: {},
+    endedWalkTombstones: {},
+    worldStateEpoch: 0,
+    transitMutationEpoch: 0,
+    transitInstanceEpoch: 0,
+    lastWsTransitEpochByChar: {},
+    lastTransitSeqByChar: {},
+    lastTransitInstanceId: null,
+    retiredTransitInstanceIds: new Set<string>(),
 
     unreadPhoneCount: 0,
     unreadPhoneByRoom: {},
@@ -474,7 +703,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch {
         // still clear local state
       }
-      set({
+      set((prev) => ({
         authStatus: 'unauthenticated',
         bootstrapLoaded: false,
         bootstrapError: null,
@@ -484,6 +713,14 @@ export const useAppStore = create<AppState>((set, get) => {
         places: [],
         characters: [],
         transitsByChar: {},
+        endedWalkTombstones: {},
+        worldStateEpoch: prev.worldStateEpoch + 1,
+        transitMutationEpoch: prev.transitMutationEpoch + 1,
+        transitInstanceEpoch: prev.transitInstanceEpoch + 1,
+        lastWsTransitEpochByChar: {},
+        lastTransitSeqByChar: {},
+        lastTransitInstanceId: null,
+        retiredTransitInstanceIds: new Set<string>(),
         movedNotice: null,
         userRoomId: null,
         unreadPhoneCount: 0,
@@ -493,26 +730,56 @@ export const useAppStore = create<AppState>((set, get) => {
         unreadBackstageCount: 0,
         unreadDiaryCount: 0,
         unreadJournalCount: 0,
-      });
+      }));
       applyWorldThemeToDocument(null);
     },
 
     loadWorlds: async () => {
       if (get().authStatus !== 'authenticated') return;
+      const reqWorldEpoch = get().worldStateEpoch;
       try {
         const res = await listWorlds();
-        if (get().authStatus !== 'authenticated') return;
+        if (get().authStatus !== 'authenticated' || get().worldStateEpoch !== reqWorldEpoch) {
+          return;
+        }
         const active =
           res.worlds.find((w) => w.id === res.active_world_id) ??
           res.worlds.find((w) => w.is_active) ??
           res.worlds[0] ??
           null;
-        set({
-          worlds: res.worlds,
-          activeWorld: active,
+        let committed = false;
+        set((prev) => {
+          if (prev.authStatus !== 'authenticated' || prev.worldStateEpoch !== reqWorldEpoch) {
+            return prev;
+          }
+          committed = true;
+          // T64 & T65: Discovering a different active world via HTTP advances worldStateEpoch
+          // and clears stale world transits identically to handleWorldSwitched.
+          const discoveredWorldSwitch =
+            prev.activeWorld !== null && prev.activeWorld.id !== (active?.id ?? null);
+          if (discoveredWorldSwitch) {
+            return {
+              worlds: res.worlds,
+              activeWorld: active,
+              worldStateEpoch: prev.worldStateEpoch + 1,
+              transitMutationEpoch: prev.transitMutationEpoch + 1,
+              transitsByChar: {},
+              endedWalkTombstones: {},
+              lastWsTransitEpochByChar: {},
+              lastTransitSeqByChar: {},
+              movedNotice: null,
+            };
+          }
+          return {
+            worlds: res.worlds,
+            activeWorld: active,
+          };
         });
-        applyWorldThemeToDocument(active);
+        if (committed) {
+          applyWorldThemeToDocument(active);
+        }
       } catch (err) {
+        if (get().worldStateEpoch !== reqWorldEpoch) return;
         if (!(err instanceof ApiError && err.status === 401)) {
           console.warn('[worlds] loadWorlds failed:', err);
         }
@@ -522,8 +789,23 @@ export const useAppStore = create<AppState>((set, get) => {
     setActiveWorld: (world) => {
       set((prev) => {
         if (!world) {
-          return { activeWorld: null };
+          const changed = prev.activeWorld !== null;
+          return {
+            activeWorld: null,
+            ...(changed
+              ? {
+                  worldStateEpoch: prev.worldStateEpoch + 1,
+                  transitMutationEpoch: prev.transitMutationEpoch + 1,
+                  transitsByChar: {},
+                  endedWalkTombstones: {},
+                  lastWsTransitEpochByChar: {},
+                  lastTransitSeqByChar: {},
+                  movedNotice: null,
+                }
+              : {}),
+          };
         }
+        const switchedWorld = Boolean(prev.activeWorld && prev.activeWorld.id !== world.id);
         const exists = prev.worlds.some((w) => w.id === world.id);
         const nextWorlds = exists
           ? prev.worlds.map((w) =>
@@ -535,9 +817,74 @@ export const useAppStore = create<AppState>((set, get) => {
         return {
           activeWorld: { ...world, is_active: true },
           worlds: nextWorlds,
+          ...(switchedWorld
+            ? {
+                worldStateEpoch: prev.worldStateEpoch + 1,
+                transitMutationEpoch: prev.transitMutationEpoch + 1,
+                transitsByChar: {},
+                endedWalkTombstones: {},
+                lastWsTransitEpochByChar: {},
+                lastTransitSeqByChar: {},
+                movedNotice: null,
+              }
+            : {}),
         };
       });
       applyWorldThemeToDocument(world);
+    },
+
+    handleWorldSwitched: (opts) => {
+      const nextWorld = opts?.world;
+      const nextUserRoomId = opts?.userRoomId;
+      set((prev) => {
+        let nextWorlds = prev.worlds;
+        let activeWorld = prev.activeWorld;
+        if (nextWorld !== undefined) {
+          if (nextWorld === null) {
+            activeWorld = null;
+          } else {
+            const exists = prev.worlds.some((w) => w.id === nextWorld.id);
+            nextWorlds = exists
+              ? prev.worlds.map((w) =>
+                  w.id === nextWorld.id
+                    ? { ...w, ...nextWorld, is_active: true }
+                    : { ...w, is_active: false },
+                )
+              : [
+                  ...prev.worlds.map((w) => ({ ...w, is_active: false })),
+                  { ...nextWorld, is_active: true },
+                ];
+            activeWorld = { ...nextWorld, is_active: true };
+          }
+        }
+        return {
+          activeWorld,
+          worlds: nextWorlds,
+          userRoomId: nextUserRoomId !== undefined ? nextUserRoomId : prev.userRoomId,
+          worldStateEpoch: prev.worldStateEpoch + 1,
+          transitMutationEpoch: prev.transitMutationEpoch + 1,
+          transitsByChar: {},
+          endedWalkTombstones: {},
+          lastWsTransitEpochByChar: {},
+          lastTransitSeqByChar: {},
+          movedNotice: null,
+        };
+      });
+      if (nextWorld !== undefined) {
+        applyWorldThemeToDocument(nextWorld);
+      }
+    },
+
+    resetTransitSeqWatermarksOnReconnect: () => {
+      // T66: Ordinary WS reconnect must NOT retire lastTransitInstanceId or clear it to null;
+      // bump transitInstanceEpoch to discard pre-reconnect in-flight HTTP polls while keeping
+      // the still-live backend instance ID eligible for new WS/HTTP events.
+      set((prev) => ({
+        lastTransitSeqByChar: {},
+        endedWalkTombstones: {},
+        transitInstanceEpoch: prev.transitInstanceEpoch + 1,
+        transitMutationEpoch: prev.transitMutationEpoch + 1,
+      }));
     },
 
     loadBootstrap: async (force = false) => {
@@ -545,6 +892,9 @@ export const useAppStore = create<AppState>((set, get) => {
       if (state.bootstrapLoading) return;
       if (state.bootstrapLoaded && !force) return;
       set({ bootstrapLoading: true, bootstrapError: null });
+      const reqWorldEpoch = get().worldStateEpoch;
+      const pollStartEpoch = get().transitMutationEpoch;
+      const pollInstanceEpoch = get().transitInstanceEpoch;
       try {
         const [config, placesRes, characters, worldsRes] = await Promise.all([
           api.getSystemConfig(),
@@ -552,6 +902,10 @@ export const useAppStore = create<AppState>((set, get) => {
           api.getCharacters(),
           listWorlds().catch(() => null),
         ]);
+        if (get().authStatus !== 'authenticated' || get().worldStateEpoch !== reqWorldEpoch) {
+          set({ bootstrapLoading: false });
+          return;
+        }
         const userRoomId = placesRes.user_room_id ?? config.user_room_id ?? null;
         const nextWorlds = worldsRes?.worlds ?? get().worlds;
         const nextActiveWorld = worldsRes
@@ -560,18 +914,115 @@ export const useAppStore = create<AppState>((set, get) => {
               worldsRes.worlds[0] ??
               null)
           : get().activeWorld;
-        set((prev) => ({
-          systemConfig: config,
-          activeWorld: nextActiveWorld,
-          worlds: nextWorlds,
-          places: placesRes.places,
-          userRoomId,
-          characters,
-          transitsByChar: mergeTransitsFromCharacters(prev.transitsByChar, characters),
-          bootstrapLoaded: true,
-          bootstrapLoading: false,
-          bootstrapError: null,
-        }));
+        let committed = false;
+        set((prev) => {
+          if (prev.worldStateEpoch !== reqWorldEpoch) {
+            return { bootstrapLoading: false };
+          }
+          committed = true;
+          const nowMs = Date.now();
+          if (prev.transitInstanceEpoch !== pollInstanceEpoch) {
+            const sanitizedCharacters = reconcilePolledCharactersTransits(
+              characters,
+              prev.transitsByChar,
+              prev.endedWalkTombstones,
+              prev.retiredTransitInstanceIds,
+              prev.lastWsTransitEpochByChar,
+              prev.lastTransitSeqByChar,
+              pollStartEpoch,
+              nowMs,
+              true,
+            );
+            return {
+              systemConfig: config,
+              activeWorld: nextActiveWorld,
+              worlds: nextWorlds,
+              places: placesRes.places,
+              userRoomId,
+              characters: sanitizedCharacters,
+              bootstrapLoaded: true,
+              bootstrapLoading: false,
+              bootstrapError: null,
+            };
+          }
+          const incomingInstanceId = findIncomingTransitInstanceId(
+            characters,
+            prev.lastWsTransitEpochByChar,
+            prev.retiredTransitInstanceIds,
+            pollStartEpoch,
+          );
+          const instanceChanged =
+            Boolean(incomingInstanceId) && incomingInstanceId !== prev.lastTransitInstanceId;
+          const switchedFromKnownInstance =
+            instanceChanged && prev.lastTransitInstanceId !== null;
+          const nextRetired = switchedFromKnownInstance
+            ? retireTransitInstanceIdSet(prev.retiredTransitInstanceIds, prev.lastTransitInstanceId)
+            : prev.retiredTransitInstanceIds;
+          const nextInstanceEpoch = switchedFromKnownInstance
+            ? prev.transitInstanceEpoch + 1
+            : prev.transitInstanceEpoch;
+          const effectiveTombstones = instanceChanged
+            ? {}
+            : pruneEndedWalkTombstones(prev.endedWalkTombstones, nowMs);
+          const effectiveSeqByChar = instanceChanged ? {} : prev.lastTransitSeqByChar;
+          const effectiveWsEpochByChar = switchedFromKnownInstance
+            ? {}
+            : prev.lastWsTransitEpochByChar;
+          const baseTransits =
+            switchedFromKnownInstance && incomingInstanceId
+              ? purgeTransitsFromOtherInstances(prev.transitsByChar, incomingInstanceId)
+              : prev.transitsByChar;
+          const nextInstanceId = instanceChanged ? incomingInstanceId : prev.lastTransitInstanceId;
+          const nextTransits = mergeTransitsFromCharacters(baseTransits, characters, {
+            tombstones: effectiveTombstones,
+            retiredInstanceIds: nextRetired,
+            lastWsEpochByChar: effectiveWsEpochByChar,
+            lastTransitSeqByChar: effectiveSeqByChar,
+            pollStartEpoch,
+            nowMs,
+          });
+          const nextSeqByChar = updateMaxTransitSeqMap(
+            effectiveSeqByChar,
+            characters,
+            effectiveWsEpochByChar,
+            nextRetired,
+            pollStartEpoch,
+          );
+          const sanitizedCharacters = reconcilePolledCharactersTransits(
+            characters,
+            nextTransits,
+            effectiveTombstones,
+            nextRetired,
+            effectiveWsEpochByChar,
+            nextSeqByChar,
+            pollStartEpoch,
+            nowMs,
+          );
+          const clearStaleNotice =
+            switchedFromKnownInstance &&
+            Boolean(prev.movedNotice) &&
+            prev.movedNotice?.transit_instance_id !== incomingInstanceId;
+          return {
+            systemConfig: config,
+            activeWorld: nextActiveWorld,
+            worlds: nextWorlds,
+            places: placesRes.places,
+            userRoomId,
+            characters: sanitizedCharacters,
+            endedWalkTombstones: effectiveTombstones,
+            lastWsTransitEpochByChar: effectiveWsEpochByChar,
+            lastTransitSeqByChar: nextSeqByChar,
+            lastTransitInstanceId: nextInstanceId,
+            retiredTransitInstanceIds: nextRetired,
+            transitInstanceEpoch: nextInstanceEpoch,
+            transitsByChar: nextTransits,
+            ...(clearStaleNotice ? { movedNotice: null } : {}),
+            bootstrapLoaded: true,
+            bootstrapLoading: false,
+            bootstrapError: null,
+          };
+        });
+        if (!committed) return;
         applyWorldThemeToDocument(nextActiveWorld);
         // Non-blocking: fetch authoritative server unread counts right after bootstrap
         void get().refreshPhoneUnread({ force: true });
@@ -627,18 +1078,107 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     moveUserToRoom: async (roomId: string) => {
+      const reqWorldEpoch = get().worldStateEpoch;
       const res = await api.moveUser(roomId);
+      if (get().worldStateEpoch !== reqWorldEpoch) return;
       const nextRoomId = res?.user_room_id ?? roomId;
+      const pollStartEpoch = get().transitMutationEpoch;
+      const pollInstanceEpoch = get().transitInstanceEpoch;
       const characters = await api.getCharacters();
-      set((prev) => ({
-        userRoomId: nextRoomId,
-        characters,
-        transitsByChar: mergeTransitsFromCharacters(prev.transitsByChar, characters),
-        systemConfig: prev.systemConfig
-          ? { ...prev.systemConfig, user_room_id: nextRoomId }
-          : null,
-        movedNotice: null,
-      }));
+      if (get().worldStateEpoch !== reqWorldEpoch) return;
+      set((prev) => {
+        if (prev.worldStateEpoch !== reqWorldEpoch) return prev;
+        const nowMs = Date.now();
+        if (prev.transitInstanceEpoch !== pollInstanceEpoch) {
+          const sanitizedCharacters = reconcilePolledCharactersTransits(
+            characters,
+            prev.transitsByChar,
+            prev.endedWalkTombstones,
+            prev.retiredTransitInstanceIds,
+            prev.lastWsTransitEpochByChar,
+            prev.lastTransitSeqByChar,
+            pollStartEpoch,
+            nowMs,
+            true,
+          );
+          return {
+            userRoomId: nextRoomId,
+            characters: sanitizedCharacters,
+            systemConfig: prev.systemConfig
+              ? { ...prev.systemConfig, user_room_id: nextRoomId }
+              : null,
+            movedNotice: null,
+          };
+        }
+        const incomingInstanceId = findIncomingTransitInstanceId(
+          characters,
+          prev.lastWsTransitEpochByChar,
+          prev.retiredTransitInstanceIds,
+          pollStartEpoch,
+        );
+        const instanceChanged =
+          Boolean(incomingInstanceId) && incomingInstanceId !== prev.lastTransitInstanceId;
+        const switchedFromKnownInstance =
+          instanceChanged && prev.lastTransitInstanceId !== null;
+        const nextRetired = switchedFromKnownInstance
+          ? retireTransitInstanceIdSet(prev.retiredTransitInstanceIds, prev.lastTransitInstanceId)
+          : prev.retiredTransitInstanceIds;
+        const nextInstanceEpoch = switchedFromKnownInstance
+          ? prev.transitInstanceEpoch + 1
+          : prev.transitInstanceEpoch;
+        const effectiveTombstones = instanceChanged
+          ? {}
+          : pruneEndedWalkTombstones(prev.endedWalkTombstones, nowMs);
+        const effectiveSeqByChar = instanceChanged ? {} : prev.lastTransitSeqByChar;
+        const effectiveWsEpochByChar = switchedFromKnownInstance
+          ? {}
+          : prev.lastWsTransitEpochByChar;
+        const baseTransits =
+          switchedFromKnownInstance && incomingInstanceId
+            ? purgeTransitsFromOtherInstances(prev.transitsByChar, incomingInstanceId)
+            : prev.transitsByChar;
+        const nextInstanceId = instanceChanged ? incomingInstanceId : prev.lastTransitInstanceId;
+        const nextTransits = mergeTransitsFromCharacters(baseTransits, characters, {
+          tombstones: effectiveTombstones,
+          retiredInstanceIds: nextRetired,
+          lastWsEpochByChar: effectiveWsEpochByChar,
+          lastTransitSeqByChar: effectiveSeqByChar,
+          pollStartEpoch,
+          nowMs,
+        });
+        const nextSeqByChar = updateMaxTransitSeqMap(
+          effectiveSeqByChar,
+          characters,
+          effectiveWsEpochByChar,
+          nextRetired,
+          pollStartEpoch,
+        );
+        const sanitizedCharacters = reconcilePolledCharactersTransits(
+          characters,
+          nextTransits,
+          effectiveTombstones,
+          nextRetired,
+          effectiveWsEpochByChar,
+          nextSeqByChar,
+          pollStartEpoch,
+          nowMs,
+        );
+        return {
+          userRoomId: nextRoomId,
+          characters: sanitizedCharacters,
+          endedWalkTombstones: effectiveTombstones,
+          lastWsTransitEpochByChar: effectiveWsEpochByChar,
+          lastTransitSeqByChar: nextSeqByChar,
+          lastTransitInstanceId: nextInstanceId,
+          retiredTransitInstanceIds: nextRetired,
+          transitInstanceEpoch: nextInstanceEpoch,
+          transitsByChar: nextTransits,
+          systemConfig: prev.systemConfig
+            ? { ...prev.systemConfig, user_room_id: nextRoomId }
+            : null,
+          movedNotice: null,
+        };
+      });
     },
 
     refreshPhoneUnread: (opts) => {
@@ -1005,6 +1545,16 @@ export const useAppStore = create<AppState>((set, get) => {
       const charId = transit?.character_id?.trim();
       if (!charId) return;
       const nowMs = Date.now();
+      const incomingSeq =
+        typeof transit.transit_seq === 'number' &&
+        Number.isFinite(transit.transit_seq) &&
+        transit.transit_seq >= 1
+          ? Math.round(transit.transit_seq)
+          : undefined;
+      const incomingInstanceId =
+        typeof transit.transit_instance_id === 'string' && transit.transit_instance_id.trim()
+          ? transit.transit_instance_id.trim()
+          : null;
       if (isCharacterTransitExpired(transit, undefined, nowMs)) {
         console.warn('[transit] dropped expired transit', {
           source: 'setCharacterTransit',
@@ -1012,39 +1562,369 @@ export const useAppStore = create<AppState>((set, get) => {
           walk_id: transit.walk_id,
           arrive_at: transit.arrive_at,
         });
-        get().clearCharacterTransit(charId);
+        get().clearCharacterTransit(charId, {
+          walkId: transit.walk_id,
+          transitSeq: incomingSeq,
+          transitInstanceId: incomingInstanceId,
+        });
         return;
       }
       set((prev) => {
-        const stabilized = stabilizeTransitAnchor(prev.transitsByChar[charId], transit, nowMs);
-        if (isSameTransit(prev.transitsByChar[charId], stabilized)) {
+        // T56: Reject packets from any retired backend instance whole.
+        if (isTransitInstanceRetired(prev.retiredTransitInstanceIds, incomingInstanceId)) {
           return prev;
         }
+        const instanceChanged =
+          Boolean(incomingInstanceId) && incomingInstanceId !== prev.lastTransitInstanceId;
+        const switchedFromKnownInstance =
+          instanceChanged && prev.lastTransitInstanceId !== null;
+        const nextRetired = switchedFromKnownInstance
+          ? retireTransitInstanceIdSet(prev.retiredTransitInstanceIds, prev.lastTransitInstanceId)
+          : prev.retiredTransitInstanceIds;
+        const nextInstanceEpoch = switchedFromKnownInstance
+          ? prev.transitInstanceEpoch + 1
+          : prev.transitInstanceEpoch;
+        let tombstones = instanceChanged
+          ? {}
+          : pruneEndedWalkTombstones(prev.endedWalkTombstones, nowMs);
+        const baseSeqByChar = instanceChanged ? {} : prev.lastTransitSeqByChar;
+        const baseWsEpochByChar = switchedFromKnownInstance ? {} : prev.lastWsTransitEpochByChar;
+        const baseTransits =
+          switchedFromKnownInstance && incomingInstanceId
+            ? purgeTransitsFromOtherInstances(prev.transitsByChar, incomingInstanceId)
+            : prev.transitsByChar;
+        const baseCharacters =
+          switchedFromKnownInstance && incomingInstanceId
+            ? purgeCharactersTransitsFromOtherInstances(prev.characters, incomingInstanceId)
+            : prev.characters;
+        const clearStaleNotice =
+          switchedFromKnownInstance &&
+          Boolean(prev.movedNotice) &&
+          prev.movedNotice?.transit_instance_id !== incomingInstanceId;
+        const nextInstanceId = instanceChanged ? incomingInstanceId : prev.lastTransitInstanceId;
+
+        if (isWalkIdTombstoned(tombstones, transit.walk_id, nowMs)) {
+          return tombstones === prev.endedWalkTombstones &&
+            nextInstanceId === prev.lastTransitInstanceId &&
+            baseTransits === prev.transitsByChar
+            ? prev
+            : {
+                endedWalkTombstones: tombstones,
+                lastTransitSeqByChar: baseSeqByChar,
+                lastWsTransitEpochByChar: baseWsEpochByChar,
+                lastTransitInstanceId: nextInstanceId,
+                retiredTransitInstanceIds: nextRetired,
+                transitInstanceEpoch: nextInstanceEpoch,
+                transitsByChar: baseTransits,
+                ...(baseCharacters !== prev.characters ? { characters: baseCharacters } : {}),
+                ...(clearStaleNotice ? { movedNotice: null } : {}),
+              };
+        }
+        const prevMaxSeq = baseSeqByChar[charId];
+        if (incomingSeq !== undefined && prevMaxSeq !== undefined && incomingSeq < prevMaxSeq) {
+          return tombstones === prev.endedWalkTombstones &&
+            nextInstanceId === prev.lastTransitInstanceId &&
+            baseTransits === prev.transitsByChar
+            ? prev
+            : {
+                endedWalkTombstones: tombstones,
+                lastTransitSeqByChar: baseSeqByChar,
+                lastWsTransitEpochByChar: baseWsEpochByChar,
+                lastTransitInstanceId: nextInstanceId,
+                retiredTransitInstanceIds: nextRetired,
+                transitInstanceEpoch: nextInstanceEpoch,
+                transitsByChar: baseTransits,
+                ...(baseCharacters !== prev.characters ? { characters: baseCharacters } : {}),
+                ...(clearStaleNotice ? { movedNotice: null } : {}),
+              };
+        }
+
+        const existing = baseTransits[charId];
+        const stabilized = stabilizeTransitAnchor(existing, transit, nowMs);
+        // If anchor stabilization rejected the incoming stale packet whole, do not bump WS epoch.
+        if (existing && stabilized === existing) {
+          return tombstones === prev.endedWalkTombstones &&
+            nextInstanceId === prev.lastTransitInstanceId &&
+            baseTransits === prev.transitsByChar
+            ? prev
+            : {
+                endedWalkTombstones: tombstones,
+                lastTransitSeqByChar: baseSeqByChar,
+                lastWsTransitEpochByChar: baseWsEpochByChar,
+                lastTransitInstanceId: nextInstanceId,
+                retiredTransitInstanceIds: nextRetired,
+                transitInstanceEpoch: nextInstanceEpoch,
+                transitsByChar: baseTransits,
+                ...(baseCharacters !== prev.characters ? { characters: baseCharacters } : {}),
+                ...(clearStaleNotice ? { movedNotice: null } : {}),
+              };
+        }
+
+        // Replacing an older walk_id with a newer walk_id: tombstone the superseded walk_id too.
+        if (existing?.walk_id && stabilized.walk_id && existing.walk_id !== stabilized.walk_id) {
+          tombstones = recordEndedWalkTombstone(tombstones, existing.walk_id, nowMs);
+        }
+
+        const nextEpoch = prev.transitMutationEpoch + 1;
+        const nextSeqByChar =
+          incomingSeq !== undefined && (prevMaxSeq === undefined || incomingSeq > prevMaxSeq)
+            ? { ...baseSeqByChar, [charId]: incomingSeq }
+            : baseSeqByChar;
+        const nextTransits = isSameTransit(existing, stabilized)
+          ? baseTransits
+          : {
+              ...baseTransits,
+              [charId]: stabilized,
+            };
+
         return {
-          transitsByChar: {
-            ...prev.transitsByChar,
-            [charId]: stabilized,
+          endedWalkTombstones: tombstones,
+          transitMutationEpoch: nextEpoch,
+          transitInstanceEpoch: nextInstanceEpoch,
+          retiredTransitInstanceIds: nextRetired,
+          lastWsTransitEpochByChar: {
+            ...baseWsEpochByChar,
+            [charId]: nextEpoch,
           },
+          lastTransitSeqByChar: nextSeqByChar,
+          lastTransitInstanceId: nextInstanceId,
+          ...(nextTransits !== prev.transitsByChar ? { transitsByChar: nextTransits } : {}),
+          ...(baseCharacters !== prev.characters ? { characters: baseCharacters } : {}),
+          ...(clearStaleNotice ? { movedNotice: null } : {}),
         };
       });
     },
 
-    clearCharacterTransit: (characterId) => {
+    clearCharacterTransit: (characterId, opts) => {
       const charId = characterId.trim();
       if (!charId) return;
+      const expectedWalkId =
+        typeof opts?.walkId === 'string' && opts.walkId.trim() ? opts.walkId.trim() : '';
+      const incomingSeq =
+        typeof opts?.transitSeq === 'number' &&
+        Number.isFinite(opts.transitSeq) &&
+        opts.transitSeq >= 1
+          ? Math.round(opts.transitSeq)
+          : undefined;
+      const incomingInstanceId =
+        typeof opts?.transitInstanceId === 'string' && opts.transitInstanceId.trim()
+          ? opts.transitInstanceId.trim()
+          : null;
+      const nowMs = Date.now();
       set((prev) => {
-        if (!(charId in prev.transitsByChar)) return prev;
-        const next = { ...prev.transitsByChar };
-        delete next[charId];
-        return { transitsByChar: next };
+        // T56: Reject clear/cancel events from retired backend instances whole.
+        if (isTransitInstanceRetired(prev.retiredTransitInstanceIds, incomingInstanceId)) {
+          return prev;
+        }
+        const instanceChanged =
+          Boolean(incomingInstanceId) && incomingInstanceId !== prev.lastTransitInstanceId;
+        const switchedFromKnownInstance =
+          instanceChanged && prev.lastTransitInstanceId !== null;
+        const nextRetired = switchedFromKnownInstance
+          ? retireTransitInstanceIdSet(prev.retiredTransitInstanceIds, prev.lastTransitInstanceId)
+          : prev.retiredTransitInstanceIds;
+        const nextInstanceEpoch = switchedFromKnownInstance
+          ? prev.transitInstanceEpoch + 1
+          : prev.transitInstanceEpoch;
+        const baseTransits =
+          switchedFromKnownInstance && incomingInstanceId
+            ? purgeTransitsFromOtherInstances(prev.transitsByChar, incomingInstanceId)
+            : prev.transitsByChar;
+        const baseCharacters =
+          switchedFromKnownInstance && incomingInstanceId
+            ? purgeCharactersTransitsFromOtherInstances(prev.characters, incomingInstanceId)
+            : prev.characters;
+        const baseWsEpochByChar = switchedFromKnownInstance ? {} : prev.lastWsTransitEpochByChar;
+        const clearStaleNotice =
+          switchedFromKnownInstance &&
+          Boolean(prev.movedNotice) &&
+          prev.movedNotice?.transit_instance_id !== incomingInstanceId;
+        const existing = baseTransits[charId];
+        const charEntry = baseCharacters.find((c) => c.id === charId);
+        const baseSeqByChar = instanceChanged ? {} : prev.lastTransitSeqByChar;
+        const nextInstanceId = instanceChanged ? incomingInstanceId : prev.lastTransitInstanceId;
+        const prevMaxSeq = baseSeqByChar[charId];
+        const isStaleSeqClear =
+          incomingSeq !== undefined && prevMaxSeq !== undefined && incomingSeq < prevMaxSeq;
+
+        let tombstones = instanceChanged
+          ? {}
+          : pruneEndedWalkTombstones(prev.endedWalkTombstones, nowMs);
+        if (expectedWalkId) {
+          tombstones = recordEndedWalkTombstone(tombstones, expectedWalkId, nowMs);
+        } else if (!isStaleSeqClear) {
+          if (existing?.walk_id) {
+            tombstones = recordEndedWalkTombstone(tombstones, existing.walk_id, nowMs);
+          }
+          if (charEntry?.transit?.walk_id) {
+            tombstones = recordEndedWalkTombstone(tombstones, charEntry.transit.walk_id, nowMs);
+          }
+        }
+
+        const shouldClearStoreTransit =
+          Boolean(existing) &&
+          !isStaleSeqClear &&
+          (!expectedWalkId || !existing.walk_id || existing.walk_id === expectedWalkId);
+        const nextTransitsByChar = shouldClearStoreTransit
+          ? (() => {
+              const next = { ...baseTransits };
+              delete next[charId];
+              return next;
+            })()
+          : baseTransits;
+
+        let charsChanged = baseCharacters !== prev.characters;
+        const nextCharacters = baseCharacters.map((ch) => {
+          if (ch.id !== charId || !ch.transit) return ch;
+          const matchesWalk = expectedWalkId
+            ? !ch.transit.walk_id || ch.transit.walk_id === expectedWalkId
+            : !isStaleSeqClear;
+          if (!matchesWalk) return ch;
+          charsChanged = true;
+          return { ...ch, transit: null };
+        });
+
+        const nextSeqByChar =
+          incomingSeq !== undefined && (prevMaxSeq === undefined || incomingSeq > prevMaxSeq)
+            ? { ...baseSeqByChar, [charId]: incomingSeq }
+            : baseSeqByChar;
+
+        if (isStaleSeqClear) {
+          if (
+            !charsChanged &&
+            nextTransitsByChar === prev.transitsByChar &&
+            tombstones === prev.endedWalkTombstones &&
+            nextSeqByChar === prev.lastTransitSeqByChar &&
+            nextInstanceId === prev.lastTransitInstanceId
+          ) {
+            return prev;
+          }
+          return {
+            endedWalkTombstones: tombstones,
+            lastTransitInstanceId: nextInstanceId,
+            lastWsTransitEpochByChar: baseWsEpochByChar,
+            retiredTransitInstanceIds: nextRetired,
+            transitInstanceEpoch: nextInstanceEpoch,
+            ...(nextTransitsByChar !== prev.transitsByChar
+              ? { transitsByChar: nextTransitsByChar }
+              : {}),
+            ...(charsChanged ? { characters: nextCharacters } : {}),
+            ...(nextSeqByChar !== prev.lastTransitSeqByChar
+              ? { lastTransitSeqByChar: nextSeqByChar }
+              : {}),
+            ...(clearStaleNotice ? { movedNotice: null } : {}),
+          };
+        }
+
+        const nextEpoch = prev.transitMutationEpoch + 1;
+        return {
+          endedWalkTombstones: tombstones,
+          transitMutationEpoch: nextEpoch,
+          transitInstanceEpoch: nextInstanceEpoch,
+          retiredTransitInstanceIds: nextRetired,
+          lastWsTransitEpochByChar: {
+            ...baseWsEpochByChar,
+            [charId]: nextEpoch,
+          },
+          lastTransitSeqByChar: nextSeqByChar,
+          lastTransitInstanceId: nextInstanceId,
+          ...(nextTransitsByChar !== prev.transitsByChar
+            ? { transitsByChar: nextTransitsByChar }
+            : {}),
+          ...(charsChanged ? { characters: nextCharacters } : {}),
+          ...(clearStaleNotice ? { movedNotice: null } : {}),
+        };
       });
     },
 
-    syncTransitsFromCharacters: (chars) => {
+    syncTransitsFromCharacters: (chars, opts) => {
       if (!Array.isArray(chars)) return;
+      const nowMs = Date.now();
+      const pollStartEpoch = opts?.pollStartEpoch;
+      const pollInstanceEpoch = opts?.pollInstanceEpoch;
       set((prev) => {
-        const next = mergeTransitsFromCharacters(prev.transitsByChar, chars);
-        return next === prev.transitsByChar ? prev : { transitsByChar: next };
+        // T56: If a reconnect or backend instance switch occurred after this poll started, skip whole.
+        if (
+          pollInstanceEpoch !== undefined &&
+          prev.transitInstanceEpoch !== pollInstanceEpoch
+        ) {
+          return prev;
+        }
+        const incomingInstanceId = findIncomingTransitInstanceId(
+          chars,
+          prev.lastWsTransitEpochByChar,
+          prev.retiredTransitInstanceIds,
+          pollStartEpoch,
+        );
+        const instanceChanged =
+          Boolean(incomingInstanceId) && incomingInstanceId !== prev.lastTransitInstanceId;
+        const switchedFromKnownInstance =
+          instanceChanged && prev.lastTransitInstanceId !== null;
+        const nextRetired = switchedFromKnownInstance
+          ? retireTransitInstanceIdSet(prev.retiredTransitInstanceIds, prev.lastTransitInstanceId)
+          : prev.retiredTransitInstanceIds;
+        const nextInstanceEpoch = switchedFromKnownInstance
+          ? prev.transitInstanceEpoch + 1
+          : prev.transitInstanceEpoch;
+        const effectiveTombstones = instanceChanged
+          ? {}
+          : pruneEndedWalkTombstones(prev.endedWalkTombstones, nowMs);
+        const effectiveSeqByChar = instanceChanged ? {} : prev.lastTransitSeqByChar;
+        const effectiveWsEpochByChar = switchedFromKnownInstance
+          ? {}
+          : prev.lastWsTransitEpochByChar;
+        const baseTransits =
+          switchedFromKnownInstance && incomingInstanceId
+            ? purgeTransitsFromOtherInstances(prev.transitsByChar, incomingInstanceId)
+            : prev.transitsByChar;
+        const baseCharacters =
+          switchedFromKnownInstance && incomingInstanceId
+            ? purgeCharactersTransitsFromOtherInstances(prev.characters, incomingInstanceId)
+            : prev.characters;
+        const clearStaleNotice =
+          switchedFromKnownInstance &&
+          Boolean(prev.movedNotice) &&
+          prev.movedNotice?.transit_instance_id !== incomingInstanceId;
+        const nextInstanceId = instanceChanged ? incomingInstanceId : prev.lastTransitInstanceId;
+        const next = mergeTransitsFromCharacters(baseTransits, chars, {
+          tombstones: effectiveTombstones,
+          retiredInstanceIds: nextRetired,
+          lastWsEpochByChar: effectiveWsEpochByChar,
+          lastTransitSeqByChar: effectiveSeqByChar,
+          pollStartEpoch,
+          nowMs,
+        });
+        const nextSeqByChar = updateMaxTransitSeqMap(
+          effectiveSeqByChar,
+          chars,
+          effectiveWsEpochByChar,
+          nextRetired,
+          pollStartEpoch,
+        );
+        if (
+          next === prev.transitsByChar &&
+          baseCharacters === prev.characters &&
+          effectiveTombstones === prev.endedWalkTombstones &&
+          effectiveWsEpochByChar === prev.lastWsTransitEpochByChar &&
+          nextSeqByChar === prev.lastTransitSeqByChar &&
+          nextInstanceId === prev.lastTransitInstanceId &&
+          nextRetired === prev.retiredTransitInstanceIds &&
+          nextInstanceEpoch === prev.transitInstanceEpoch &&
+          !clearStaleNotice
+        ) {
+          return prev;
+        }
+        return {
+          endedWalkTombstones: effectiveTombstones,
+          lastWsTransitEpochByChar: effectiveWsEpochByChar,
+          lastTransitSeqByChar: nextSeqByChar,
+          lastTransitInstanceId: nextInstanceId,
+          retiredTransitInstanceIds: nextRetired,
+          transitInstanceEpoch: nextInstanceEpoch,
+          transitsByChar: next,
+          ...(baseCharacters !== prev.characters ? { characters: baseCharacters } : {}),
+          ...(clearStaleNotice ? { movedNotice: null } : {}),
+        };
       });
     },
   };
@@ -1066,8 +1946,24 @@ export function findRoomMeta(
 export function isSameRoomAsUser(
   char: Character,
   userRoomId: string | null | undefined,
+  activeTransit?: CharacterTransit | null,
+  nowMs = Date.now(),
 ): boolean {
+  const effectiveTransit = activeTransit !== undefined ? activeTransit : char.transit;
+  if (effectiveTransit && !isCharacterTransitExpired(effectiveTransit, undefined, nowMs)) {
+    // Physical location semantics: during `dressing`, the character is still physically in `from_room_id`;
+    // once `walking`, they have departed and are in transit.
+    if (isTransitDressing(effectiveTransit, nowMs)) {
+      if (userRoomId) {
+        return effectiveTransit.from_room_id === userRoomId;
+      }
+      return Boolean(char.same_room_as_user);
+    }
+    return false;
+  }
+  if (userRoomId && char.room_id) {
+    return char.room_id === userRoomId;
+  }
   if (char.same_room_as_user) return true;
-  if (userRoomId && char.room_id && char.room_id === userRoomId) return true;
   return false;
 }

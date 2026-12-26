@@ -95,12 +95,16 @@ from app.world.schedule_service import (
     _resolve_local_dt,
     _resolve_user_bedroom_room_id,
     _row_get,
+    cancel_walk_safe,
     floor_quarter_minute,
     format_slot_time_label,
     get_active_slot_for_time,
+    invalidate_pending_walks_safe,
     is_sleep_slot,
+    is_superseded_transit_payload,
     load_active_world_meta,
     load_character_core_card_brief,
+    resolve_reroute_origin_for_active_transit,
     serialize_slot_row,
     sync_character_state_from_slot,
 )
@@ -6003,6 +6007,12 @@ class BackgroundLifeScheduler:
                 current_hour, slot_start_minute, slot_duration_minutes
             )
             if skipped_for_active_walk or skipped_for_room_hold or sync_diff is None:
+                if skipped_for_room_hold and active_transit is None and self.transit_service is not None:
+                    invalidate_pending_walks_safe(
+                        self.transit_service,
+                        char_id,
+                        reason="stay_in_room",
+                    )
                 active_act = str(active_slot["activity"] or "")
                 active_note = str(active_slot["detail_note"] or "")
                 advanced_slots.append(
@@ -6048,6 +6058,12 @@ class BackgroundLifeScheduler:
             else:
                 if active_transit is not None and active_transit.get("to_room_id") != sync_diff.get("new_room_id"):
                     stale_walk_resets.append((char, char_id, sync_diff, active_transit, slot_entry))
+                elif active_transit is None and self.transit_service is not None:
+                    invalidate_pending_walks_safe(
+                        self.transit_service,
+                        char_id,
+                        reason="stay_in_room" if not sync_diff.get("room_changed") else "immediate_state_sync",
+                    )
                 moved_event = ScheduleService._build_moved_event(
                     character_id=char_id,
                     character_name=char_name,
@@ -6100,6 +6116,16 @@ class BackgroundLifeScheduler:
                 source="minute_sync",
                 on_arrived=on_arrived_cb,
             )
+            if is_superseded_transit_payload(transit_payload):
+                logger.info(
+                    "%s start_walk superseded/skipped (no immediate fallback): char=%s %s->%s reason=%s",
+                    move_reason,
+                    char_id,
+                    sync_diff["old_room_id"],
+                    sync_diff["new_room_id"],
+                    transit_payload.get("reason"),
+                )
+                continue
             if transit_payload is not None:
                 walking_events.append(transit_payload)
             else:
@@ -6144,22 +6170,52 @@ class BackgroundLifeScheduler:
         # Cancel or smoothly turn around any stale walk whose destination no longer matches active slot
         for char, char_id, sync_diff, active_transit, slot_entry in stale_walk_resets:
             target_room_id = sync_diff.get("new_room_id")
+            active_walk_id = str(active_transit.get("walk_id") or "").strip() or None
             if walk_enabled and not sync_diff.get("room_changed") and target_room_id:
+                reroute_action, reroute_origin = resolve_reroute_origin_for_active_transit(
+                    active_transit,
+                    str(target_room_id),
+                    fallback_origin_room_id=str(sync_diff.get("old_room_id") or "").strip() or None,
+                )
+                if reroute_action == "cancel_origin":
+                    logger.info(
+                        "%s cancelling dressing walk returned to origin room: "
+                        "char=%s origin=%s prev_to=%s walk_id=%s",
+                        move_reason,
+                        char_id,
+                        active_transit.get("from_room_id"),
+                        active_transit.get("to_room_id"),
+                        active_walk_id,
+                    )
+                    await cancel_walk_safe(
+                        self.transit_service,
+                        char_id,
+                        reason="returned_to_origin_while_dressing",
+                        expected_walk_id=active_walk_id,
+                    )
+                    invalidate_pending_walks_safe(
+                        self.transit_service,
+                        char_id,
+                        reason="returned_to_origin_while_dressing",
+                    )
+                    continue
                 on_arrived_cb = (
                     on_arrived_factory(char, sync_diff, slot_entry)
                     if on_arrived_factory is not None
                     else None
                 )
                 logger.info(
-                    "%s rerouting stale walk back to active slot room: char=%s prev_to=%s new_to=%s",
+                    "%s rerouting stale walk to active slot room: char=%s from=%s prev_to=%s new_to=%s phase=%s",
                     move_reason,
                     char_id,
+                    reroute_origin,
                     active_transit.get("to_room_id"),
                     target_room_id,
+                    active_transit.get("phase") or "walking",
                 )
                 rerouted = await self.transit_service.start_walk(
                     char_id,
-                    str(active_transit.get("to_room_id") or ""),
+                    str(reroute_origin or ""),
                     str(target_room_id),
                     target_activity=str(sync_diff["new_activity_text"] or ""),
                     target_sleep_state=str(sync_diff["new_sleep_state"] or "awake"),
@@ -6167,6 +6223,16 @@ class BackgroundLifeScheduler:
                     source="minute_sync",
                     on_arrived=on_arrived_cb,
                 )
+                if is_superseded_transit_payload(rerouted):
+                    logger.info(
+                        "%s reroute start_walk superseded/skipped: char=%s %s->%s reason=%s",
+                        move_reason,
+                        char_id,
+                        reroute_origin,
+                        target_room_id,
+                        rerouted.get("reason"),
+                    )
+                    continue
                 if rerouted is not None:
                     walking_events.append(rerouted)
                     continue
@@ -6177,7 +6243,11 @@ class BackgroundLifeScheduler:
                 active_transit.get("to_room_id"),
                 target_room_id,
             )
-            await self.transit_service.cancel_walk(char_id)
+            await cancel_walk_safe(
+                self.transit_service,
+                char_id,
+                expected_walk_id=active_walk_id,
+            )
 
         for moved in moved_events:
             arrived_at = moved_arrived_at.get(id(moved))

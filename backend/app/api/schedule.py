@@ -26,9 +26,13 @@ from app.world.schedule_service import (
     _collect_overlapping_peer_detach_specs,
     _load_character_identity_index,
     _normalize_companion_tokens,
+    cancel_walk_safe,
     floor_quarter_minute,
     format_slot_time_label,
+    invalidate_pending_walks_safe,
+    is_superseded_transit_payload,
     load_active_world_meta,
+    resolve_reroute_origin_for_active_transit,
     serialize_slot_row,
     sync_character_state_from_slot,
 )
@@ -1212,7 +1216,17 @@ async def invite_character_schedule(
                     target_activity_basis=str(sync_diff.get("activity_basis") or "planned"),
                     source="invite",
                 )
-                if transit_payload is None and sync_diff["new_room_id"]:
+                if is_superseded_transit_payload(transit_payload):
+                    logger.info(
+                        "invite_character_schedule start_walk superseded/skipped (no immediate fallback): "
+                        "char=%s %s->%s reason=%s",
+                        char_id,
+                        sync_diff["old_room_id"],
+                        sync_diff["new_room_id"],
+                        transit_payload.get("reason"),
+                    )
+                    transit_payload = None
+                elif transit_payload is None and sync_diff["new_room_id"]:
                     logger.warning(
                         "invite_character_schedule start_walk returned None; falling back to immediate move: "
                         "char=%s %s->%s",
@@ -1262,18 +1276,78 @@ async def invite_character_schedule(
                 existing_tr = transit_svc.get_transit(char_id)
                 target_rid = sync_diff.get("new_room_id")
                 if existing_tr is not None and existing_tr.get("to_room_id") != target_rid:
+                    existing_walk_id = str(existing_tr.get("walk_id") or "").strip() or None
                     if walk_enabled and not sync_diff.get("room_changed") and target_rid:
-                        transit_payload = await transit_svc.start_walk(
-                            char_id,
-                            str(existing_tr.get("to_room_id") or ""),
+                        reroute_action, reroute_origin = resolve_reroute_origin_for_active_transit(
+                            existing_tr,
                             str(target_rid),
-                            target_activity=str(sync_diff.get("new_activity_text") or final_activity),
-                            target_sleep_state=str(sync_diff.get("new_sleep_state") or "awake"),
-                            target_activity_basis=str(sync_diff.get("activity_basis") or "planned"),
-                            source="invite",
+                            fallback_origin_room_id=str(sync_diff.get("old_room_id") or "").strip() or None,
                         )
+                        if reroute_action == "cancel_origin":
+                            logger.info(
+                                "invite_character_schedule cancelling dressing walk returned to origin room: "
+                                "char=%s origin=%s prev_to=%s walk_id=%s",
+                                char_id,
+                                existing_tr.get("from_room_id"),
+                                existing_tr.get("to_room_id"),
+                                existing_walk_id,
+                            )
+                            await cancel_walk_safe(
+                                transit_svc,
+                                char_id,
+                                reason="returned_to_origin_while_dressing",
+                                expected_walk_id=existing_walk_id,
+                            )
+                            invalidate_pending_walks_safe(
+                                transit_svc,
+                                char_id,
+                                reason="returned_to_origin_while_dressing",
+                            )
+                        else:
+                            reroute_payload = await transit_svc.start_walk(
+                                char_id,
+                                str(reroute_origin or ""),
+                                str(target_rid),
+                                target_activity=str(sync_diff.get("new_activity_text") or final_activity),
+                                target_sleep_state=str(sync_diff.get("new_sleep_state") or "awake"),
+                                target_activity_basis=str(sync_diff.get("activity_basis") or "planned"),
+                                source="invite",
+                            )
+                            if is_superseded_transit_payload(reroute_payload):
+                                logger.info(
+                                    "invite_character_schedule reroute start_walk superseded/skipped: "
+                                    "char=%s %s->%s reason=%s",
+                                    char_id,
+                                    reroute_origin,
+                                    target_rid,
+                                    reroute_payload.get("reason"),
+                                )
+                            elif reroute_payload is not None:
+                                transit_payload = reroute_payload
+                            else:
+                                await cancel_walk_safe(
+                                    transit_svc,
+                                    char_id,
+                                    expected_walk_id=existing_walk_id,
+                                )
                     else:
-                        await transit_svc.cancel_walk(char_id)
+                        await cancel_walk_safe(
+                            transit_svc,
+                            char_id,
+                            expected_walk_id=existing_walk_id,
+                        )
+                        invalidate_pending_walks_safe(
+                            transit_svc,
+                            char_id,
+                            reason="stay_in_room" if not sync_diff.get("room_changed") else "immediate_state_sync",
+                        )
+                elif existing_tr is None:
+                    # T37: Invalidate unregistered lock-free departure evaluations on stay-in-room / immediate invite.
+                    invalidate_pending_walks_safe(
+                        transit_svc,
+                        char_id,
+                        reason="stay_in_room" if not sync_diff.get("room_changed") else "immediate_state_sync",
+                    )
             if moved_event is not None:
                 arrived_at = direct_arrived_at if direct_arrived_at is not None else time.time()
                 await _broadcast_ws(container.ws_hub, "character.moved", moved_event)

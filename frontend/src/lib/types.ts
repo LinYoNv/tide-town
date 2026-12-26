@@ -390,6 +390,8 @@ export interface TransitWaypoint {
   t_end: number;   // 0..1
 }
 
+export type TransitPhase = 'dressing' | 'walking';
+
 export interface CharacterTransit {
   walk_id: string;
   character_id: string;
@@ -410,6 +412,17 @@ export interface CharacterTransit {
   server_now?: string;
   elapsed_ms?: number;
   remaining_ms?: number;
+  phase?: TransitPhase;
+  dress_duration_ms?: number;
+  dress_ends_at?: string | null;
+  dress_remaining_ms?: number;
+  dress_reason?: string;
+  dress_label?: string;
+  walk_duration_ms?: number;
+  timeline_revision?: number;
+  transit_seq?: number;
+  owner_token?: string;
+  transit_instance_id?: string;
   hops: number;
   source?: string;
   waypoints: TransitWaypoint[];
@@ -676,6 +689,13 @@ export interface CharacterMovedNotice {
   via_walk?: boolean;
   arrive_at?: string;
   duration_ms?: number;
+  phase?: TransitPhase;
+  dress_ends_at?: string | null;
+  dress_label?: string;
+  timeline_revision?: number;
+  transit_seq?: number;
+  owner_token?: string;
+  transit_instance_id?: string;
   hops?: number;
   timestamp?: number;
 }
@@ -1297,6 +1317,8 @@ export interface ActiveChatGenerationsResponse {
   active: boolean;
   room_key: string;
   run_id?: string | null;
+  stage?: string;
+  pending_target_ids?: string[];
   drafts: ActiveChatDraft[];
 }
 
