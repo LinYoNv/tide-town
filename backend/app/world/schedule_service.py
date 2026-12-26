@@ -52,6 +52,15 @@ from app.world.household_meal_planner import (
     resolve_household_groups,
 )
 from app.world.map_service import get_active_world_id
+from app.world.promise_service import (
+    extract_fallback_promises_from_revisions,
+    has_user_promise_cancel_cue,
+    has_user_promise_notify_cue,
+    has_user_promise_reschedule_cue,
+    list_pending_user_promises,
+    normalize_promise_item,
+    upsert_user_promises,
+)
 from app.world.rest_gate import (
     DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES,
     MANUAL_WAKE_HOLD_CONFIG_KEY,
@@ -330,13 +339,14 @@ _FUTURE_RELATIVE_TIME_RE = re.compile(
 
 
 def has_future_schedule_time_cue(user_text: str, reply_text: str = "") -> bool:
-    """Return True when user_text or reply_text mentions a future schedule time beyond 'right now'.
+    """Return True when user_text or reply_text mentions a future schedule time or promise-to-notify cue.
 
     Single-source future-intent classifier shared between turn orchestration (deciding whether a
     post-turn ``schedule_revisor`` pass is still needed after an immediate ``<move>`` tag) and
     schedule pre-filtering. Covers relative delays (15分钟后 / 分钟后 / 半小时后 / 小时后 / 过会儿),
-    deferred markers (稍后 / 待会 / 等下 / 晚上 / 明天 / 下午), and explicit clock times (3点 / 14:30),
-    while NOT misclassifying pure immediate summons (现在过来 / 快来 / 马上来).
+    deferred markers (稍后 / 待会 / 等下 / 晚上 / 明天 / 下午), explicit clock times (3点 / 14:30),
+    and explicit user-promise notification cues (煮好叫我 / 煮好叫你 / 发消息提醒我), while NOT
+    misclassifying pure immediate summons (现在过来 / 快来 / 马上来) or negations (不用叫我).
     """
     for raw in (user_text, reply_text):
         if not isinstance(raw, str):
@@ -349,6 +359,11 @@ def has_future_schedule_time_cue(user_text: str, reply_text: str = "") -> bool:
                 return True
         if _EXPLICIT_CLOCK_RE.search(text) or _FUTURE_RELATIVE_TIME_RE.search(text):
             return True
+
+    clean_user = user_text.strip() if isinstance(user_text, str) else ""
+    clean_reply = strip_inner_monologue_blocks(reply_text) if isinstance(reply_text, str) and reply_text else ""
+    if has_user_promise_notify_cue(clean_user, clean_reply):
+        return True
     return False
 
 _SELF_TIMELINE_DIRECT_PHRASES: tuple[str, ...] = (
@@ -691,6 +706,7 @@ def _match_schedule_revision_trigger(
     allow_bare_place_names: bool = True,
     include_user_summon: bool = True,
     include_phone_cross_room_summon: bool = False,
+    include_user_promise_notify: bool = True,
 ) -> str | None:
     """Return the first matched 0ms intent trigger tag, or None for pure chitchat.
 
@@ -733,7 +749,9 @@ def _match_schedule_revision_trigger(
             cleaned = (name or "").strip()
             if len(cleaned) >= 2 and cleaned in text:
                 return f"place_room:{cleaned}"
-        return None
+
+    if include_user_promise_notify and has_user_promise_notify_cue(text, ""):
+        return "user_promise_notify"
 
     return None
 
@@ -870,8 +888,10 @@ def _supports_disable_thinking_kwarg(complete_fn: Any) -> bool:
 def _match_reply_schedule_revision_trigger(
     reply_content: str,
     place_room_names: Iterable[str] = (),
+    *,
+    user_text: str = "",
 ) -> str | None:
-    """0ms trigger detector for character replies (requires explicit intent or movement+place)."""
+    """0ms trigger detector for character replies (requires explicit intent, promise notify, or movement+place)."""
     cleaned_reply = strip_inner_monologue_blocks(reply_content)
     if not cleaned_reply:
         return None
@@ -881,6 +901,7 @@ def _match_reply_schedule_revision_trigger(
         allow_bare_place_names=False,
         include_user_summon=False,
         include_phone_cross_room_summon=False,
+        include_user_promise_notify=False,
     )
     if base_hit is not None:
         return base_hit
@@ -890,6 +911,8 @@ def _match_reply_schedule_revision_trigger(
     reply_re_hit = _REPLY_SUMMON_RE.search(cleaned_reply)
     if reply_re_hit:
         return f"reply_summon:{reply_re_hit.group(0)}"
+    if has_user_promise_notify_cue(user_text, cleaned_reply):
+        return "user_promise_notify"
     return None
 
 
@@ -915,7 +938,10 @@ def needs_schedule_revision(
         is not None
     ):
         return True
-    if reply_content and _match_reply_schedule_revision_trigger(reply_content, place_room_names) is not None:
+    if (
+        reply_content
+        and _match_reply_schedule_revision_trigger(reply_content, place_room_names, user_text=text) is not None
+    ):
         return True
     return False
 
@@ -7587,6 +7613,20 @@ class ScheduleService:
                 return False
         return True
 
+    async def _load_user_display_name(self) -> str:
+        """Load custom user display name from system_config.user_persona (empty for generic defaults)."""
+        try:
+            raw_persona = await self.db.get_config("user_persona")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Failed reading user_persona for promise fallback: err_type=%s", type(exc).__name__)
+            return ""
+        if not isinstance(raw_persona, dict):
+            return ""
+        name = str(raw_persona.get("name") or "").strip()
+        if not name or name in ("你", "您", "用户", "我"):
+            return ""
+        return name
+
     async def _run_standalone_schedule_gate15(
         self,
         *,
@@ -7599,6 +7639,7 @@ class ScheduleService:
         gate1_trigger: str,
         user_text: str,
         effective_reply: str,
+        has_pending_promise: bool = False,
     ) -> dict[str, Any] | None:
         """Run optional lightweight standalone Gate 1.5 when pre_decision was not provided."""
         if not await self._is_decision_client_active("decision_default"):
@@ -7608,37 +7649,89 @@ class ScheduleService:
 
         stripped_reply = strip_inner_monologue_blocks(effective_reply) if effective_reply else ""
         reply_display = stripped_reply or effective_reply
+        pending_line = (
+            f"待履行约定提醒：角色「{char_name}」当前存在待履行的提醒约定\n"
+            if has_pending_promise
+            else ""
+        )
         state = (
             f"目标角色：{char_name}（id={character_id}）\n"
             f"当前本地时间：{today_str} {current_hour:02d}:{current_minute:02d}\n"
             f"通道：{normalized_channel or 'unknown'} | 触发词：{gate1_trigger}\n"
+            f"{pending_line}"
             f"用户发言：{_preview_llm_text(user_text or '', limit=500)}\n"
             f"角色回复：{_preview_llm_text(reply_display or '（无）', limit=500)}"
         )
+        if has_pending_promise:
+            rev_instructions = (
+                f"结合本轮对话与角色「{char_name}」的回复，判断「{char_name}」是否确实需要修改日程、移动去向或登记/取消/变更未来约定提醒"
+                "（满足以下任一情形即应给高分：① 存在明确的答应前往、改期、提前/推迟或行程变化；"
+                "② 用户提出在稍后或某事完成后由角色主动发消息叫/喊/提醒自己"
+                "（例如「煮好饭发消息叫我下楼」「半小时后提醒我吃药」「9点喊我看电视」），"
+                "且角色已答应，即使暂不立刻换房间，也必须判定为需要修订日程/登记未来安排；"
+                f"③ 该角色「{char_name}」当前存在待履行的提醒约定，若用户明确要求取消/不用再叫或改期，"
+                "也必须判定为需要修订（高分），以便及时撤销或更新旧提醒。"
+                "若只是随口闲聊、提起过去去过的地方、撒娇逗趣或未涉及行程与既有提醒变更，应给低分）。"
+            )
+            timing_instructions = (
+                f"若角色「{char_name}」需要修改日程、移动去向或登记/取消/变更稍后主动发消息叫/提醒用户的未来约定，"
+                "变动的时间范围属于哪一类？（注意：① 若角色已答应稍后或某事完成后发消息叫/提醒用户，"
+                "即使暂不立刻换房间，也不要选 none，应选 future 或 both；"
+                f"② 该角色「{char_name}」当前存在待履行的提醒约定，若用户明确要求取消/不用再叫或改期，"
+                "也必须判定为需要修订，不要选 none，应选 future，若同时伴随当前立刻换房或行动则选 both）"
+            )
+            timing_criteria = {
+                "none": "无需修改日程、地点或变更/取消既有提醒约定（纯闲聊/过去回忆/口头玩笑/未确认）",
+                "immediate": "仅需立刻改变当前时段活动或马上前往新房间",
+                "future": (
+                    "仅需安排或修改稍后/今晚/明天等未来时段，或登记/取消/改期稍后主动发消息叫或提醒用户的未来约定"
+                    "（含用户取消或不用再叫既有待履行提醒，当前暂不立刻换房间）"
+                ),
+                "both": (
+                    "同时涉及当前立刻变动（如立刻开始做事或换房）以及后续未来时段安排或登记/取消/改期稍后提醒约定"
+                ),
+            }
+        else:
+            rev_instructions = (
+                f"结合本轮对话与角色「{char_name}」的回复，判断「{char_name}」是否确实需要修改日程、移动去向或登记未来约定提醒"
+                "（满足以下任一情形即应给高分：① 存在明确的答应前往、改期、提前/推迟或行程变化；"
+                "② 用户提出在稍后或某事完成后由角色主动发消息叫/喊/提醒自己"
+                "（例如「煮好饭发消息叫我下楼」「半小时后提醒我吃药」「9点喊我看电视」），"
+                "且角色已答应，即使暂不立刻换房间，也必须判定为需要修订日程/登记未来安排。"
+                "若只是随口闲聊、提起过去去过的地方、撒娇逗趣、用户明确拒绝提醒或角色尚未答应，应给低分）。"
+            )
+            timing_instructions = (
+                f"若角色「{char_name}」需要修改日程、移动去向或登记稍后主动发消息叫/提醒用户的未来约定，"
+                "变动的时间范围属于哪一类？（注意：若角色已答应稍后或某事完成后发消息叫/提醒用户，"
+                "即使暂不立刻换房间，也不要选 none，应选 future 或 both）"
+            )
+            timing_criteria = {
+                "none": "无需修改日程、地点或未来提醒约定（纯闲聊/过去回忆/口头玩笑/未答应/明确拒绝提醒）",
+                "immediate": "仅需立刻改变当前时段活动或马上前往新房间",
+                "future": (
+                    "仅需安排或修改稍后/今晚/明天等未来时段，或登记稍后/某事完成后主动发消息叫/提醒用户的未来约定"
+                    "（当前暂不立刻换房间）"
+                ),
+                "both": (
+                    "同时涉及当前立刻变动（如立刻开始做事或换房）以及后续未来时段安排或稍后主动发消息叫/提醒用户的约定"
+                ),
+            }
+
         questions: dict[str, DecisionQuestion] = {
             "should_revise_schedule": DecisionQuestion(
                 type="noul",
-                instructions=(
-                    f"Did this turn establish a real schedule/room change, immediate movement, or concrete "
-                    f"future appointment for {char_name}? Answer low for casual chitchat, static mentions, "
-                    f"or playful teasing where nobody actually leaves or schedules a plan."
-                ),
+                instructions=rev_instructions,
             ),
             "revision_timing": DecisionQuestion(
                 type="choice",
-                instructions=f"If {char_name}'s schedule should be revised, what is the timing?",
-                criteria={
-                    "none": "No concrete schedule or room change is needed.",
-                    "immediate": "Character is immediately moving or changing activity right now.",
-                    "future": "Only a later/future time slot is planned; character has not moved right now.",
-                    "both": "Both immediate change right now and a later/future time slot are planned.",
-                },
+                instructions=timing_instructions,
+                criteria=timing_criteria,
             ),
             "should_revise_outfit": DecisionQuestion(
                 type="noul",
                 instructions=(
-                    f"Did {char_name} actually put on a different outfit in this turn "
-                    f"(not merely mentioning or complimenting what they are already wearing)?"
+                    f"判断本轮对话是否明确约定修改角色「{char_name}」在日程上的每日穿搭计划"
+                    "（非顺口夸赞衣服或讨论天气）。"
                 ),
             ),
         }
@@ -7657,9 +7750,9 @@ class ScheduleService:
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "schedule_revisor gate1.5 standalone decision failed; failing open to Gate 2: "
-                "character_id=%s err=%s",
+                "character_id=%s err_type=%s",
                 character_id,
-                exc,
+                type(exc).__name__,
             )
             return None
 
@@ -7697,8 +7790,10 @@ class ScheduleService:
         norm_timing = str(revision_timing or "").strip().lower()
         if should_revise_schedule and norm_timing == "future":
             return (
-                "前置语义预判提示：本轮对话主要涉及稍后/未来行程安排，角色尚未立刻动身换房；"
-                "除非对话明确表明此刻已起身行动，否则不要改写当前正在进行的时段（勿输出 timing='now'）。"
+                "前置语义预判提示：本轮对话主要涉及稍后/未来行程安排或未来约定提醒，角色尚未立刻动身换房；"
+                "除非对话明确表明此刻已起身行动，否则不要改写当前正在进行的时段（勿输出 timing='now'），"
+                "若存在稍后主动发消息叫/提醒用户的约定请务必填写 promises（改期请填 replaces_promise_id），"
+                "若用户明确取消既有提醒请输出 cancel_promise_ids 或 cancel_promises=true。"
             )
         if should_revise_schedule and norm_timing == "immediate":
             return (
@@ -7707,8 +7802,9 @@ class ScheduleService:
             )
         if should_revise_schedule and norm_timing == "both":
             return (
-                "前置语义预判提示：本轮对话同时涉及当前立即变动与后续未来安排，"
-                "请按规则 1 与规则 2 分别准确排程。"
+                "前置语义预判提示：本轮对话同时涉及当前立即变动与后续未来安排或约定提醒，"
+                "请按规则 1、规则 2 与规则 8 分别准确排程并按需填写 promises（改期填 replaces_promise_id）、"
+                "cancel_promise_ids 或 cancel_promises。"
             )
         if not should_revise_schedule and should_revise_outfit:
             return (
@@ -7729,6 +7825,7 @@ class ScheduleService:
         now: datetime | None = None,
         channel: str | None = None,
         current_room_id: str | None = None,
+        room_key: str | None = None,
         pre_decision: Any = None,
         allow_standalone_decision: bool = True,
     ) -> dict[str, Any]:
@@ -7739,6 +7836,15 @@ class ScheduleService:
             if isinstance(current_room_id, str) and current_room_id.strip()
             else None
         )
+        explicit_room_key = str(room_key).strip() if isinstance(room_key, str) and room_key.strip() else ""
+        if explicit_room_key:
+            resolved_source_room_key = explicit_room_key
+        elif normalized_channel == "phone":
+            resolved_source_room_key = f"phone:dm:{character_id}"
+        elif explicit_room_id:
+            resolved_source_room_key = f"room:{explicit_room_id}"
+        else:
+            resolved_source_room_key = ""
         valid_rooms = await self._load_valid_rooms()
         place_room_names = _build_place_room_match_names(valid_rooms)
 
@@ -7819,10 +7925,56 @@ class ScheduleService:
                     effective_reply = str(reply_row["content"]).strip()
 
             if effective_reply:
-                reply_trigger = _match_reply_schedule_revision_trigger(effective_reply, place_room_names)
+                reply_trigger = _match_reply_schedule_revision_trigger(
+                    effective_reply,
+                    place_room_names,
+                    user_text=user_text,
+                )
                 if reply_trigger is not None:
                     gate1_trigger = reply_trigger
                     gate1_source = "reply"
+
+        def _filter_pending_for_turn(raw_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if trigger_message_id is None:
+                return list(raw_list)
+            cutoff = int(trigger_message_id)
+            filtered: list[dict[str, Any]] = []
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                src_mid = item.get("source_message_id")
+                if isinstance(src_mid, int) and not isinstance(src_mid, bool) and src_mid > cutoff:
+                    continue
+                filtered.append(item)
+            return filtered
+
+        has_pending_promise: bool | None = None
+        existing_pending_promises: list[dict[str, Any]] | None = None
+        if gate1_trigger is None:
+            is_cancel_cue = has_user_promise_cancel_cue(user_text)
+            cleaned_reply_for_gate1 = strip_inner_monologue_blocks(effective_reply) if effective_reply else ""
+            is_reschedule_cue = has_user_promise_reschedule_cue(user_text, cleaned_reply_for_gate1)
+            if is_cancel_cue or is_reschedule_cue:
+                try:
+                    existing_pending_promises = _filter_pending_for_turn(
+                        await list_pending_user_promises(
+                            self.db,
+                            character_id=character_id,
+                        )
+                    )
+                    has_pending_promise = bool(existing_pending_promises)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "schedule_revisor failed checking pending promises at gate1 probe: "
+                        "character_id=%s err_type=%s",
+                        character_id,
+                        type(exc).__name__,
+                    )
+                    existing_pending_promises = []
+                    has_pending_promise = False
+                if has_pending_promise:
+                    gate1_trigger = "user_promise_cancel" if is_cancel_cue else "user_promise_reschedule"
+                    gate1_source = gate1_trigger
 
         if gate1_trigger is None:
             logger.info(
@@ -7948,6 +8100,24 @@ class ScheduleService:
                     character_id,
                 )
         elif allow_standalone_decision and self.decision_client is not None:
+            if has_pending_promise is None:
+                try:
+                    existing_pending_promises = _filter_pending_for_turn(
+                        await list_pending_user_promises(
+                            self.db,
+                            character_id=character_id,
+                        )
+                    )
+                    has_pending_promise = bool(existing_pending_promises)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "schedule_revisor failed checking pending promises before standalone gate1.5: "
+                        "character_id=%s err_type=%s",
+                        character_id,
+                        type(exc).__name__,
+                    )
+                    existing_pending_promises = []
+                    has_pending_promise = False
             gate15_info = await self._run_standalone_schedule_gate15(
                 character_id=character_id,
                 char_name=char_name,
@@ -7958,6 +8128,7 @@ class ScheduleService:
                 gate1_trigger=gate1_trigger,
                 user_text=user_text,
                 effective_reply=effective_reply,
+                has_pending_promise=has_pending_promise,
             )
         elif not allow_standalone_decision and self.decision_client is not None:
             logger.debug(
@@ -8175,13 +8346,18 @@ class ScheduleService:
             )
         )
         system_prompt = (
-            f"你是{world_name}的互动日程实时改写器。请根据最近对话判断是否需要改写当前目标角色的当前或后续日程（或今日穿搭）。\n"
+            f"你是{world_name}的互动日程实时改写器。请根据最近对话判断是否需要改写当前目标角色的当前或后续日程（或今日穿搭），以及是否需要登记或取消用户约定提醒。\n"
             "严格只输出一个 JSON 对象，格式如下：\n"
             '{"should_revise": true/false, "daily_outfit": "可选，仅当角色确实换上了另一套不同衣服时填写<=80字；仅提及当前已穿衣服时务必留空或省略", '
             '"revisions": [{"local_date": "YYYY-MM-DD", "hour": 14, "timing": "now或scheduled", '
             '"start_minute": 0, "duration_minutes": 60, "room_id": "合法room_id", '
             '"activity": "改写后的活动", "detail_note": "与改写后活动一致的简短补充细节（<=40字，无补充留空字符串）", '
-            '"companion_with": ["user"], "reason": "改写原因"}]}\n'
+            '"companion_with": ["user"], "reason": "改写原因"}], '
+            '"promises": [{"local_date": "YYYY-MM-DD", "trigger_time": "HH:MM", '
+            '"purpose": "到期要发手机消息通知用户的具体事项（<=80字）", "target_room_id": "可选合法room_id或空字符串", '
+            '"replaces_promise_id": "可选，仅改期替换某条既有待履行提醒时填写对应的 promise_id，否则省略"}], '
+            '"cancel_promise_ids": ["可选，仅定向取消特定既有待履行提醒时填写对应的 promise_id 列表"], '
+            '"cancel_promises": false}\n'
             "规则：\n"
             "1. 【立即生效与同房留人规则】严格区分两类情形：\n"
             "   (a) 已实际起身行动、明确立刻独自离开（如「我去厨房给你热牛奶」「我先回房拿东西」），或手机聊天中约好立刻前往某地："
@@ -8204,8 +8380,56 @@ class ScheduleService:
             f"（或明确包含所有在场角色）时才输出改写，切勿把仅针对其他同伴的约定套用到「{char_name}」身上。\n"
             f"{overnight_rule}"
             "7. 改写房间或活动时，请同步更新与改写后活动一致的简短 detail_note（<=40字）或留空字符串 \"\"，切勿沿用旧活动细节。\n"
-            "8. 若对话并未改变任何行程或穿搭，返回 {\"should_revise\": false, \"revisions\": []}。"
+            "8. 【用户约定提醒 promises 规则】仅当用户明确要求稍后/做完某事后主动发消息叫/喊/提醒"
+            "（或角色明确主动承诺到点主动发消息通知用户）且角色已答应时才填写 promises；日常无提醒诉求的普通日程改写留空 []。"
+            "trigger_time 必须为 24 小时制 \"HH:MM\" 且在当前本地时间之后"
+            "（若约的是“做完某事后叫我”，应把 trigger_time 设为该改写后活动结束的时刻，例如 17:30–18:30 做饭 → \"18:30\"；"
+            "若约“10分钟后提醒我”且当前 20:10 → \"20:20\"）；target_room_id 仅在约定前往特定房间时填合法 room_id，否则留空 \"\"。"
+            "若本次是改期或替换下方待履行列表中的某条既有提醒（如把 18:10 的提醒改到 20:00），务必在对应新条目中填写 \"replaces_promise_id\": \"原promise_id\"；"
+            "若用户仅取消其中某一条或特定几条既有提醒，请优先使用顶层 \"cancel_promise_ids\": [\"prm_xxx\"] 定向取消，切勿误删同角色其他无关提醒；"
+            "\"cancel_promises\": true 仅用于用户明确取消全部既有提醒，或仅存在单条提醒且用户明确取消时填写，否则填 false 或省略。"
+            "即使无需改动房间日程（should_revise: false, revisions: []），只要存在需登记的新提醒、改期或取消既有提醒，仍可输出 promises、cancel_promise_ids 或 \"cancel_promises\": true。\n"
+            "9. 若对话并未改变任何行程、穿搭，且无需登记或取消约定提醒，返回 {\"should_revise\": false, \"revisions\": [], \"promises\": []}。"
         )
+        if existing_pending_promises is None:
+            try:
+                existing_pending_promises = _filter_pending_for_turn(
+                    await list_pending_user_promises(
+                        self.db,
+                        character_id=character_id,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "schedule_revisor failed loading pending promises for prompt: character_id=%s err_type=%s",
+                    character_id,
+                    type(exc).__name__,
+                )
+                existing_pending_promises = []
+        else:
+            existing_pending_promises = _filter_pending_for_turn(existing_pending_promises)
+
+        baseline_pending_promise_ids: frozenset[str] = frozenset(
+            str(p["id"]).strip()
+            for p in existing_pending_promises
+            if isinstance(p, dict) and str(p.get("id") or "").strip()
+        )
+
+        pending_promise_block = ""
+        if existing_pending_promises:
+            promise_lines = [
+                f"- promise_id={p.get('id', '')} | {p.get('local_date', '')} {p.get('trigger_local_time', '')} "
+                f"| {_truncate_clean(str(p.get('purpose') or ''), 80)}"
+                for p in existing_pending_promises
+                if isinstance(p, dict) and p.get("id")
+            ]
+            if promise_lines:
+                pending_promise_block = (
+                    "当前角色已登记的待履行约定提醒（改期请填 replaces_promise_id，定向取消请填 cancel_promise_ids）：\n"
+                    + "\n".join(promise_lines)
+                    + "\n\n"
+                )
+
         location_context_lines = [
             f"当前通道：{channel_desc}",
             f"目标角色当前所在房间：{_fmt_room_label(char_current_room_id)}",
@@ -8221,7 +8445,8 @@ class ScheduleService:
             + "\n"
             + prior_hint_block
             + f"最近对话：\n" + "\n".join(dialogue_lines) + "\n\n"
-            f"当前及后续未锁定日程：\n" + ("\n".join(slot_lines) if slot_lines else "（暂无已排槽位）") + "\n\n"
+            + pending_promise_block
+            + f"当前及后续未锁定日程：\n" + ("\n".join(slot_lines) if slot_lines else "（暂无已排槽位）") + "\n\n"
             f"合法房间列表：\n" + "\n".join(room_lines)
         )
 
@@ -8258,16 +8483,15 @@ class ScheduleService:
         if self.llm_client is None:
             last_exc = RuntimeError("llm_client is not configured")
             logger.warning(
-                "schedule_revisor LLM call/parse failed: character_id=%s trace_id=%s refusal=False err=%s raw_preview=%r",
+                "schedule_revisor LLM call/parse failed: character_id=%s trace_id=%s refusal=False err_type=%s raw_len=0",
                 character_id,
                 trace_id,
-                last_exc,
-                "",
+                type(last_exc).__name__,
             )
             return {
                 "revised": False,
                 "skipped_reason": "llm_error",
-                "error": str(last_exc),
+                "error": type(last_exc).__name__,
                 "applied": [],
                 "skipped": [],
                 "moved": None,
@@ -8304,28 +8528,29 @@ class ScheduleService:
             last_exc = exc
             is_refusal = is_refusal or _is_moderation_refusal_error(exc, raw_revisor_content)
             logger.warning(
-                "schedule_revisor LLM call/parse failed: character_id=%s trace_id=%s refusal=%s err=%s raw_preview=%r",
+                "schedule_revisor LLM call/parse failed: character_id=%s trace_id=%s refusal=%s "
+                "err_type=%s raw_len=%d",
                 character_id,
                 trace_id,
                 is_refusal,
-                exc,
-                _preview_llm_text(raw_revisor_content),
+                type(exc).__name__,
+                len(raw_revisor_content),
             )
             if is_refusal:
                 logger.info(
                     "schedule_revisor skipping utility_default fallback due to non-retryable moderation refusal: "
-                    "character_id=%s trace_id=%s err=%s",
+                    "character_id=%s trace_id=%s err_type=%s",
                     character_id,
                     trace_id,
-                    exc,
+                    type(exc).__name__,
                 )
             else:
                 logger.warning(
                     "schedule_revisor falling back once to utility_default (disable_thinking=True): "
-                    "character_id=%s prev_trace_id=%s err=%s",
+                    "character_id=%s prev_trace_id=%s err_type=%s",
                     character_id,
                     trace_id,
-                    exc,
+                    type(exc).__name__,
                 )
                 utility_manifest = {
                     **manifest,
@@ -8354,19 +8579,19 @@ class ScheduleService:
                     is_refusal = is_refusal or _is_moderation_refusal_error(fb_exc, raw_revisor_content)
                     logger.warning(
                         "schedule_revisor utility_default fallback also failed: character_id=%s trace_id=%s "
-                        "refusal=%s err=%s raw_preview=%r",
+                        "refusal=%s err_type=%s raw_len=%d",
                         character_id,
                         trace_id,
                         is_refusal,
-                        fb_exc,
-                        _preview_llm_text(raw_revisor_content),
+                        type(fb_exc).__name__,
+                        len(raw_revisor_content),
                     )
 
         if patch is None:
             return {
                 "revised": False,
                 "skipped_reason": "llm_error",
-                "error": str(last_exc or "schedule_revisor failed"),
+                "error": type(last_exc).__name__ if last_exc is not None else "schedule_revisor_failed",
                 "applied": [],
                 "skipped": [],
                 "moved": None,
@@ -8382,8 +8607,65 @@ class ScheduleService:
             if isinstance(raw_outfit, str) and raw_outfit.strip()
             else None
         )
+        raw_promises_field = patch.get("promises")
+        if isinstance(raw_promises_field, list):
+            raw_promises = raw_promises_field
+        elif isinstance(raw_promises_field, dict):
+            logger.warning(
+                "schedule_revisor received single dict for promises; wrapping in list: character_id=%s trace_id=%s",
+                character_id,
+                trace_id,
+            )
+            raw_promises = [raw_promises_field]
+        elif raw_promises_field is not None:
+            logger.warning(
+                "schedule_revisor ignored non-list promises field (%s): character_id=%s trace_id=%s",
+                type(raw_promises_field).__name__,
+                character_id,
+                trace_id,
+            )
+            raw_promises = []
+        else:
+            raw_promises = []
 
-        if not should_revise and not raw_revisions and not new_outfit:
+        raw_cancel_promises = patch.get("cancel_promises")
+        if isinstance(raw_cancel_promises, bool):
+            cancel_promises = raw_cancel_promises
+        elif isinstance(raw_cancel_promises, str):
+            cancel_promises = raw_cancel_promises.strip().lower() == "true"
+        else:
+            cancel_promises = False
+
+        raw_cancel_ids_field = patch.get("cancel_promise_ids")
+        cancel_promise_ids: list[str] = []
+        if isinstance(raw_cancel_ids_field, list):
+            seen_cancel_ids: set[str] = set()
+            for raw_cid in raw_cancel_ids_field:
+                if isinstance(raw_cid, str):
+                    cleaned_cid = raw_cid.strip()
+                    if cleaned_cid and cleaned_cid not in seen_cancel_ids:
+                        seen_cancel_ids.add(cleaned_cid)
+                        cancel_promise_ids.append(cleaned_cid)
+        elif isinstance(raw_cancel_ids_field, str):
+            cleaned_cid = raw_cancel_ids_field.strip()
+            if cleaned_cid:
+                cancel_promise_ids.append(cleaned_cid)
+        elif raw_cancel_ids_field is not None:
+            logger.warning(
+                "schedule_revisor ignored non-list cancel_promise_ids field (%s): character_id=%s trace_id=%s",
+                type(raw_cancel_ids_field).__name__,
+                character_id,
+                trace_id,
+            )
+
+        if (
+            not should_revise
+            and not raw_revisions
+            and not new_outfit
+            and not raw_promises
+            and not cancel_promises
+            and not cancel_promise_ids
+        ):
             logger.info(
                 "schedule_revisor decided no revision needed: character_id=%s trace_id=%s",
                 character_id,
@@ -8401,6 +8683,7 @@ class ScheduleService:
 
         # Gate 3: Safety fences + transactional sub-segment commit + 0s immediate live state sync
         applied: list[dict[str, Any]] = []
+        applied_for_fallback: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         sync_diff: dict[str, Any] | None = None
         moved_event: dict[str, Any] | None = None
@@ -8410,6 +8693,7 @@ class ScheduleService:
         pending_outfit_text: str | None = None
         walk_enabled = self._is_walk_enabled()
         now_iso = utc_now_iso()
+        guard_dt = local_dt
 
         async with self.db.write_transaction() as conn:
             # Fence 1: Trigger-message recall / newer-revision guard (or legacy epoch check when trigger_message_id omitted)
@@ -8583,20 +8867,32 @@ class ScheduleService:
 
             for rev in raw_revisions:
                 if not isinstance(rev, dict) or "hour" not in rev:
-                    logger.info("schedule_revisor skipped malformed revision entry: %r", rev)
+                    logger.info(
+                        "schedule_revisor skipped malformed revision entry: character_id=%s item_type=%s",
+                        character_id,
+                        type(rev).__name__,
+                    )
                     skipped.append({"reason": "malformed_entry", "entry": rev})
                     continue
 
                 slot_date = str(rev.get("local_date") or today_str).strip()
                 if not _DATE_RE.match(slot_date):
-                    logger.info("schedule_revisor skipped invalid date: %r", slot_date)
+                    logger.info(
+                        "schedule_revisor skipped invalid date: character_id=%s date_len=%d",
+                        character_id,
+                        len(slot_date),
+                    )
                     skipped.append({"local_date": slot_date, "reason": "invalid_date"})
                     continue
 
                 try:
                     hour = int(rev["hour"])
                 except (TypeError, ValueError):
-                    logger.info("schedule_revisor skipped non-integer hour: %r", rev.get("hour"))
+                    logger.info(
+                        "schedule_revisor skipped non-integer hour: character_id=%s hour_type=%s",
+                        character_id,
+                        type(rev.get("hour")).__name__,
+                    )
                     skipped.append({"local_date": slot_date, "reason": "invalid_hour"})
                     continue
 
@@ -8611,21 +8907,21 @@ class ScheduleService:
                 parsed_dm, dm_snapped = self._parse_optional_quarter_duration(rev.get("duration_minutes"))
                 if sm_snapped:
                     logger.info(
-                        "schedule_revisor snapped start_minute %r -> %d: char=%s date=%s hour=%d",
-                        rev.get("start_minute"),
+                        "schedule_revisor snapped start_minute -> %d: char=%s date=%s hour=%d sm_type=%s",
                         parsed_sm,
                         character_id,
                         slot_date,
                         hour,
+                        type(rev.get("start_minute")).__name__,
                     )
                 if dm_snapped:
                     logger.info(
-                        "schedule_revisor snapped duration_minutes %r -> %d: char=%s date=%s hour=%d",
-                        rev.get("duration_minutes"),
+                        "schedule_revisor snapped duration_minutes -> %d: char=%s date=%s hour=%d dm_type=%s",
                         parsed_dm,
                         character_id,
                         slot_date,
                         hour,
+                        type(rev.get("duration_minutes")).__name__,
                     )
 
                 is_pre_llm_current_hour = (slot_date == today_str and hour == current_hour)
@@ -8879,6 +9175,7 @@ class ScheduleService:
                         if primary_existing is not None
                         else f"在{valid_rooms[new_room_id]['room_name']}活动"
                     )
+                raw_activity_for_fallback = new_activity
                 old_room_id = (
                     str(primary_existing["room_id"] or "").strip()
                     if primary_existing is not None
@@ -8900,8 +9197,10 @@ class ScheduleService:
                     or (new_activity != old_activity)
                 )
                 if rev.get("detail_note") is not None:
-                    new_detail = _truncate_clean(str(rev.get("detail_note") or ""), 120)
+                    raw_detail_for_fallback = re.sub(r"\s+", " ", str(rev.get("detail_note") or "").strip())
+                    new_detail = _truncate_clean(raw_detail_for_fallback, 120)
                 elif room_or_activity_changed:
+                    raw_detail_for_fallback = ""
                     new_detail = ""
                     if old_detail:
                         logger.info(
@@ -8919,6 +9218,7 @@ class ScheduleService:
                             _truncate_clean(old_detail, 40),
                         )
                 else:
+                    raw_detail_for_fallback = old_detail
                     new_detail = old_detail
                 comp_raw = rev.get("companion_with")
                 companions = _normalize_companion_tokens(
@@ -9071,21 +9371,28 @@ class ScheduleService:
                         ),
                     )
 
-                    applied.append(
+                    applied_entry = {
+                        "slot_id": int(wseg["id"]),
+                        "local_date": slot_date,
+                        "hour": hour,
+                        "start_minute": w_sm,
+                        "duration_minutes": w_dm,
+                        "end_minute": w_sm + w_dm,
+                        "time_label": format_slot_time_label(hour, w_sm, w_dm),
+                        "room_id": new_room_id,
+                        "room_name": valid_rooms[new_room_id]["room_name"],
+                        "place_name": valid_rooms[new_room_id]["place_name"],
+                        "activity": new_activity,
+                        "detail_note": new_detail,
+                        "companion_with": companions,
+                        "reason": reason_text,
+                    }
+                    applied.append(applied_entry)
+                    applied_for_fallback.append(
                         {
-                            "slot_id": int(wseg["id"]),
-                            "local_date": slot_date,
-                            "hour": hour,
-                            "start_minute": w_sm,
-                            "duration_minutes": w_dm,
-                            "end_minute": w_sm + w_dm,
-                            "time_label": format_slot_time_label(hour, w_sm, w_dm),
-                            "room_id": new_room_id,
-                            "room_name": valid_rooms[new_room_id]["room_name"],
-                            "place_name": valid_rooms[new_room_id]["place_name"],
-                            "activity": new_activity,
-                            "companion_with": companions,
-                            "reason": reason_text,
+                            **applied_entry,
+                            "_raw_activity": raw_activity_for_fallback,
+                            "_raw_detail_note": raw_detail_for_fallback,
                         }
                     )
 
@@ -9355,7 +9662,133 @@ class ScheduleService:
                         fb_exc,
                     )
 
+        # Gate 4b: Normalize, 0ms-fallback extract, and atomically persist user promises (error-isolated)
+        saved_promises: list[dict[str, Any]] = []
+        promises_cancelled = False
+        cancelled_promise_ids: list[str] = []
+        fallback_promises_used = False
+        try:
+            valid_room_id_set = set(valid_rooms.keys())
+            now_utc = guard_dt.astimezone(timezone.utc)
+            fallback_reply = effective_reply
+            if not fallback_reply and reply_message_id is not None:
+                for msg in reversed(visible_recent):
+                    if (
+                        int(msg.get("id") or 0) == int(reply_message_id)
+                        and str(msg.get("sender_id") or "") == character_id
+                    ):
+                        fallback_reply = str(msg.get("content") or "").strip()
+                        break
+            cleaned_reply_for_promise = strip_inner_monologue_blocks(fallback_reply)
+
+            user_display_name: str | None = None
+
+            async def _get_user_display_name() -> str:
+                nonlocal user_display_name
+                if user_display_name is None:
+                    user_display_name = await self._load_user_display_name()
+                return user_display_name
+
+            normalized_promises: list[dict[str, Any]] = []
+            for idx, raw_item in enumerate(raw_promises):
+                if not isinstance(raw_item, dict):
+                    logger.warning(
+                        "schedule_revisor dropped non-dict promise item[%d]: character_id=%s trace_id=%s item_type=%s",
+                        idx,
+                        character_id,
+                        trace_id,
+                        type(raw_item).__name__,
+                    )
+                    continue
+                norm_item = normalize_promise_item(
+                    raw_item,
+                    character_id=character_id,
+                    tz=tz,
+                    now_utc=now_utc,
+                    valid_room_ids=valid_room_id_set,
+                    source_room_key=resolved_source_room_key,
+                    source_message_id=trigger_message_id,
+                    reply_message_id=reply_message_id,
+                    user_name=await _get_user_display_name(),
+                )
+                if norm_item is None:
+                    logger.warning(
+                        "schedule_revisor dropped invalid promise item[%d]: character_id=%s trace_id=%s item_type=%s field_count=%d",
+                        idx,
+                        character_id,
+                        trace_id,
+                        type(raw_item).__name__,
+                        len(raw_item),
+                    )
+                    continue
+                normalized_promises.append(norm_item)
+
+            if not normalized_promises and not cancel_promises and not cancel_promise_ids and applied:
+                if has_user_promise_notify_cue(user_text, cleaned_reply_for_promise):
+                    fallback_items = extract_fallback_promises_from_revisions(
+                        character_id=character_id,
+                        user_text=user_text,
+                        reply_text=cleaned_reply_for_promise,
+                        applied_revisions=applied_for_fallback,
+                        tz=tz,
+                        now_utc=now_utc,
+                        source_room_key=resolved_source_room_key,
+                        source_message_id=trigger_message_id,
+                        reply_message_id=reply_message_id,
+                        user_name=await _get_user_display_name(),
+                    )
+                    if fallback_items:
+                        normalized_promises = fallback_items
+                        fallback_promises_used = True
+
+            if normalized_promises or cancel_promises or cancel_promise_ids:
+                allow_topic_reschedule = has_user_promise_reschedule_cue(
+                    user_text,
+                    cleaned_reply_for_promise,
+                )
+                saved_promises = await upsert_user_promises(
+                    self.db,
+                    character_id=character_id,
+                    new_promises=normalized_promises,
+                    cancel_existing=cancel_promises,
+                    cancel_promise_ids=cancel_promise_ids or None,
+                    cancel_scope_ids=baseline_pending_promise_ids,
+                    cancel_max_source_message_id=trigger_message_id,
+                    allow_topic_reschedule=allow_topic_reschedule,
+                    user_name=await _get_user_display_name(),
+                    now_utc=now_utc,
+                )
+                promises_cancelled = bool(cancel_promises or cancel_promise_ids)
+                cancelled_promise_ids = list(cancel_promise_ids)
+                logger.info(
+                    "schedule_revisor persisted user promises: character_id=%s saved=%d "
+                    "cancel_existing=%s cancel_ids_count=%d fallback=%s source_room_key=%r trace_id=%s",
+                    character_id,
+                    len(saved_promises),
+                    cancel_promises,
+                    len(cancelled_promise_ids),
+                    fallback_promises_used,
+                    resolved_source_room_key,
+                    trace_id,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "schedule_revisor failed persisting user promises (isolated): "
+                "character_id=%s cancel_existing=%s cancel_ids_count=%d trace_id=%s err_type=%s",
+                character_id,
+                cancel_promises,
+                len(cancel_promise_ids),
+                trace_id,
+                type(exc).__name__,
+            )
+            saved_promises = []
+            promises_cancelled = False
+            cancelled_promise_ids = []
+
         revised = bool(applied or outfit_updated)
+        promise_changed = bool(saved_promises or promises_cancelled)
         if revised:
             changed_slots = [
                 {
@@ -9431,12 +9864,19 @@ class ScheduleService:
 
         return {
             "revised": revised,
-            "skipped_reason": None if revised else ("all_revisions_blocked" if skipped else "no_changes"),
+            "skipped_reason": (
+                None
+                if (revised or promise_changed)
+                else ("all_revisions_blocked" if skipped else "no_changes")
+            ),
             "applied": applied,
             "skipped": skipped,
             "moved": None if transit_payload is not None else moved_event,
             "transit": transit_payload,
             "daily_outfit": outfit_updated,
+            "promises": saved_promises,
+            "cancel_promises": promises_cancelled,
+            "cancel_promise_ids": cancelled_promise_ids,
             "trace_id": trace_id,
         }
 

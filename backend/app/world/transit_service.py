@@ -16,10 +16,10 @@ import re
 import sqlite3
 import time
 import uuid
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterable
+from typing import Any, AsyncIterator, Callable, Iterable
 
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_WORLD_ID, DEFAULT_FALLBACK_FLOORS, DEFAULT_PLACE_FLOORS
@@ -511,6 +511,16 @@ class CharacterTransitService:
 
     def _get_lock(self, character_id: str) -> asyncio.Lock:
         return self._locks.setdefault(character_id, asyncio.Lock())
+
+    @asynccontextmanager
+    async def character_lock(self, character_id: str) -> AsyncIterator[None]:
+        """Acquire the per-character transit lock shared with start/commit/cancel.
+
+        Callers that also write to SQLite must acquire ``character_lock`` before
+        ``db.write_transaction()`` (fixed lock order ``transit_lock -> db._write_lock``).
+        """
+        async with self._get_lock(character_id):
+            yield
 
     async def _broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
         if callable(fn := getattr(self.ws_hub, "broadcast", None)):

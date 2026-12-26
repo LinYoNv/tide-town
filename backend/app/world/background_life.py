@@ -50,6 +50,8 @@ from app.proactive.dispatcher import (
 )
 from app.proactive.engine import (
     ACTIVITY_CURVE_24H,
+    DELIVERED_STATUSES,
+    NON_QUOTA_PROACTIVE_INTENTS_SQL,
     PROACTIVE_DRAFT_SKIP_TOKEN,
     ProactiveOpportunity,
     _QUOTA_OCCUPYING_SQL,
@@ -64,7 +66,18 @@ from app.tv.models import TV_CONFIG_KEY, TvConfig
 from app.world import schedule_service as _schedule_service
 from app.world.calendar_context import get_calendar_context
 from app.world.map_service import get_active_world_id
-from app.world.rest_gate import _is_sleep_closing_message, parse_bool_config
+from app.world.promise_service import (
+    expire_stale_user_promises,
+    get_user_promise,
+    list_due_user_promises,
+    sanitize_promise_error_code,
+    update_user_promise_status,
+)
+from app.world.rest_gate import (
+    _is_sleep_closing_message,
+    has_active_wake_or_hot_chat_hold,
+    parse_bool_config,
+)
 from app.world.transit_service import RoomArrivalEvent
 from app.world.schedule_service import (
     DEFAULT_IN_PERSON_SLEEP_PROTECT_MINUTES,
@@ -97,6 +110,38 @@ from app.world.wardrobe_assets import format_outfit_one_line
 logger = logging.getLogger(__name__)
 
 _PROACTIVE_BLOCKED_SLEEP_STATES: frozenset[str] = frozenset({"asleep", "drowsy"})
+
+DEFAULT_USER_PROMISE_MAX_CONCURRENCY: int = 4
+
+_USER_PROMISE_DEFER_GATES: frozenset[str] = frozenset(
+    {
+        "global_switch",
+        "character_switch",
+        "user_rest_silence",
+        "character_busy",
+        "character_asleep",
+        "character_drowsy",
+        "user_message_arrived",
+        "stale_pending_reclaimed",
+        "task_cancelled",
+        "character_in_transit",
+    }
+)
+_USER_PROMISE_DEFER_REASONS: frozenset[str] = frozenset(
+    {
+        "global_disabled",
+        "character_disabled",
+        "character_not_found",
+        "user_rest_silence",
+        "character_busy",
+        "character_asleep",
+        "character_drowsy",
+        "cancelled_by_user_message",
+        "stale_pending_reclaimed",
+        "task_cancelled",
+        "character_in_transit",
+    }
+)
 
 _EXCLUDE_ABSENT_DIRECTED_SQL: str = (
     "NOT (metadata_json IS NOT NULL AND json_valid(metadata_json) "
@@ -465,9 +510,19 @@ class BackgroundLifeScheduler:
         self._wakeup_retry_counts: dict[tuple[str, str, int], int] = {}
         self._wakeup_tasks: set[asyncio.Task[Any]] = set()
         self._tv_auto_browse_lock = asyncio.Lock()
+        self._promise_semaphore = asyncio.Semaphore(DEFAULT_USER_PROMISE_MAX_CONCURRENCY)
+        self._active_promise_ids: set[str] = set()
+        self._active_promise_chars: set[str] = set()
+        self._promise_tasks: set[asyncio.Task[Any]] = set()
+        self._transit_deferred_promise_chars: set[str] = set()
+        self._transit_deferred_promise_meta: dict[str, dict[str, Any]] = {}
+        self._pending_promise_recheck_chars: set[str] = set()
+        self._pending_promise_recheck_meta: dict[str, dict[str, Any]] = {}
+        self._promise_arrival_listener_unregister: Callable[[], None] | None = None
         self._task: asyncio.Task[None] | None = None
         self._minute_sync_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._register_promise_arrival_listener()
 
     def _is_walk_enabled(self) -> bool:
         return bool(self.transit_service is not None and self.transit_service.is_enabled())
@@ -1533,6 +1588,1567 @@ class BackgroundLifeScheduler:
             "; ".join(errors),
         )
         return None
+
+    async def _draft_user_promise_message(
+        self,
+        *,
+        char_info: dict[str, Any],
+        promise_id: str,
+        purpose: str,
+        trigger_local_time: str,
+        natural_room: str,
+        activity_text: str,
+        weather_text: str,
+        local_dt: datetime,
+        detail_note: str = "",
+        spatial_relation: str = "",
+        user_name: str = "",
+    ) -> tuple[str | None, str | None]:
+        """Draft 1 short natural mobile message fulfilling an explicit user-requested promise.
+
+        Reuses ``DEFAULT_PROACTIVE_DRAFT_PURPOSES`` (``utility_default`` -> ``backstage``) and
+        ``DEFAULT_PROACTIVE_DRAFT_TIMEOUT_SECONDS``. Treats ``[SKIP]``, empty, or invalid output
+        as a generation failure so the fallback chain runs and retry tracking applies.
+        """
+        llm = self._resolve_llm_client()
+        if llm is None:
+            logger.warning(
+                "User promise draft failed (llm_client unavailable): promise_id=%s char=%s",
+                promise_id,
+                char_info.get("id"),
+            )
+            return None, "llm_client_unavailable"
+
+        char_id = str(char_info["id"])
+        char_name = str(char_info["name"])
+        short_bio = str(char_info.get("short_bio") or "").strip()
+        persona_summary = _extract_persona_profile(str(char_info.get("persona_text") or ""), max_chars=600)
+        effective_user_name = user_name or await self._load_user_display_name()
+        core_card_brief, outfit_summary, mood_whisper = await self._load_character_draft_context(
+            char_id, local_dt
+        )
+        recent_snippet = await self._load_recent_chat_snippet(
+            char_id, char_name, limit=6, user_name=effective_user_name
+        )
+
+        recipient_label = f"「{effective_user_name}」" if effective_user_name else "对方"
+        addressing_rule = (
+            f"称呼对方时请顺应人设自然称呼「{effective_user_name}」（或人设习惯的昵称），绝不要生硬直呼“用户”；"
+            if effective_user_name
+            else "称呼对方时请用“你”或人设习惯的自然称呼，绝不要生硬直呼“用户”；"
+        )
+        effective_spatial_relation = (
+            " ".join(str(spatial_relation or "").split()).strip()
+            or build_proactive_spatial_relation()
+        )
+
+        system_prompt = (
+            f"你是{char_name}，此刻正是履行你和{recipient_label}约好的提醒/通知的时刻，"
+            f"请直接给{recipient_label}发一条自然简短的手机消息（1~2句，约15~65字）。\n"
+            "严格要求：\n"
+            "1. 【自然履约铁律】用你平时的微信/QQ 日常聊天口吻真诚自然地叫/提醒对方，"
+            f"高度贴合你的角色人设与口癖；{addressing_rule}\n"
+            "2. 【禁止跳过与机械播报】这是你答应过对方的提醒，绝不要输出 [SKIP]，"
+            "也绝不要像系统闹钟或机器人定时播报（严禁出现“定时提醒”“系统提示”“到点播报”等出戏字眼）；\n"
+            "3. 【同镇空间一致铁律】你和对方同住一个小镇（甚至此刻就在同一栋屋檐下或同一地点），"
+            "共享同一片天空、同一场天气与同一个本地时间；"
+            "严禁使用异地网友口吻（例如绝不要问「你那边冷不冷」「你那边下雪/下雨了吗」「你那边天气怎么样」「你那边几点了」）；\n"
+            "4. 严禁照搬系统地名或机械占位符（绝不出现“角色A的卧室”“角色B的卧室”“主角的家·”等字眼），"
+            "严禁出现任何能量/心情数字或系统字段；\n"
+            "5. 紧扣本次约定事项自然表达即可（例如“到点啦，快下来吃饭吧”“时间差不多了，记得喝水/吃药”），"
+            "严禁无依据地以第一人称声称自己刚完成了未核实的具体现实动作（例如不要写“我刚买了/我刚煮好了/我刚拍了照/刚做完饭了”），"
+            "也不要添油加醋胡编与约定无关的离谱经历；\n"
+            "6. 只直接输出消息正文，不要引号、不要角色名前缀、不要 JSON 或任何解释，绝不要输出 [SKIP]。"
+        )
+
+        clean_note = " ".join(str(detail_note or "").split()).strip()
+        activity_line = activity_text.strip()
+        if activity_line and clean_note:
+            activity_line = f"{activity_line}（{clean_note[:80]}）"
+        elif clean_note:
+            activity_line = clean_note[:80]
+
+        lines = [
+            f"当前本地时间：{local_dt.strftime('%Y-%m-%d %H:%M')}",
+            f"角色名：{char_name}",
+        ]
+        if effective_user_name:
+            lines.append(f"对方称呼：{effective_user_name}")
+        lines.extend(
+            [
+                f"角色简介：{short_bio or '（无）'}",
+                f"人设摘要：{persona_summary or '（无）'}",
+            ]
+        )
+        if core_card_brief:
+            lines.append(f"角色核心记忆卡：{core_card_brief}")
+        lines.extend(
+            [
+                f"当前位置（自然口语）：{natural_room}",
+                f"空间关系：{effective_spatial_relation}",
+            ]
+        )
+        if activity_line:
+            lines.append(f"当前手头安排：{activity_line}")
+        if outfit_summary:
+            lines.append(f"当前穿搭：{outfit_summary}")
+        if mood_whisper:
+            lines.append(f"当前心境与余韵：{mood_whisper}")
+        if weather_text:
+            lines.append(f"小镇今日天气（你们共享同一片天气）：{weather_text}")
+        if trigger_local_time:
+            lines.append(f"约定触发时间：{trigger_local_time}")
+        lines.append(f"【此刻必须履行的约定事项】：{purpose}")
+        if recent_snippet:
+            lines.append(f"最近互动语境：\n{recent_snippet}")
+        lines.append(
+            "现在已经到约好的时间了，请以你的自然日常口吻直接写出 1~2 句简短手机消息提醒/叫对方（不要输出 [SKIP]）："
+        )
+        user_prompt = "\n".join(lines)
+
+        errors: list[str] = []
+        for draft_purpose in DEFAULT_PROACTIVE_DRAFT_PURPOSES:
+            try:
+                llm_res = await asyncio.wait_for(
+                    llm.complete(
+                        purpose=draft_purpose,
+                        system_prompt=system_prompt,
+                        messages=[{"role": "user", "content": user_prompt}],
+                        manifest={
+                            "source": "user_promise_draft",
+                            "draft_purpose": draft_purpose,
+                            "character_id": char_id,
+                            "intent": "user_promise",
+                            "promise_id": promise_id,
+                            "natural_room": natural_room,
+                        },
+                        character_id=char_id,
+                        params={
+                            "temperature": 0.7,
+                            "timeout_s": DEFAULT_PROACTIVE_DRAFT_TIMEOUT_SECONDS,
+                            "disable_thinking": True,
+                        },
+                    ),
+                    timeout=DEFAULT_PROACTIVE_DRAFT_TIMEOUT_SECONDS,
+                )
+                raw_content = str(getattr(llm_res, "content", "") or "")
+                if is_proactive_skip_draft(raw_content):
+                    errors.append(f"{draft_purpose}:draft_skipped")
+                    logger.warning(
+                        "User promise draft via purpose=%s returned [SKIP] (treating as failure): "
+                        "promise_id=%s char=%s",
+                        draft_purpose,
+                        promise_id,
+                        char_id,
+                    )
+                    continue
+                cleaned = _clean_proactive_draft(raw_content, char_name)
+                if cleaned:
+                    return cleaned, None
+                errors.append(f"{draft_purpose}:empty_or_invalid_draft")
+            except Exception as exc:  # noqa: BLE001
+                err_code = sanitize_promise_error_code(
+                    f"{draft_purpose}:{type(exc).__name__}",
+                    fallback="draft_error",
+                )
+                errors.append(err_code)
+                logger.warning(
+                    "User promise draft attempt via purpose=%s failed for promise_id=%s char=%s err_type=%s",
+                    draft_purpose,
+                    promise_id,
+                    char_id,
+                    type(exc).__name__,
+                )
+
+        err_summary = sanitize_promise_error_code(
+            "/".join(errors) if errors else "empty_or_invalid_draft",
+            fallback="draft_failed",
+        )
+        logger.warning(
+            "All user promise draft attempts failed for promise_id=%s char=%s err_code=%s",
+            promise_id,
+            char_id,
+            err_summary,
+        )
+        return None, err_summary
+
+    def _register_promise_arrival_listener(self) -> None:
+        """Register unified transit arrival listener so deferred promises never miss walk completion."""
+        if self._promise_arrival_listener_unregister is not None or self.transit_service is None:
+            return
+        add_listener = getattr(self.transit_service, "add_arrival_listener", None)
+        if callable(add_listener):
+            unreg = add_listener(self._on_transit_arrival_event)
+            if callable(unreg):
+                self._promise_arrival_listener_unregister = unreg
+
+    def _unregister_promise_arrival_listener(self) -> None:
+        """Unregister unified transit arrival listener on shutdown."""
+        unreg = self._promise_arrival_listener_unregister
+        self._promise_arrival_listener_unregister = None
+        if callable(unreg):
+            try:
+                unreg()
+            except Exception:  # noqa: BLE001
+                pass
+        elif self.transit_service is not None:
+            rem_listener = getattr(self.transit_service, "remove_arrival_listener", None)
+            if callable(rem_listener):
+                try:
+                    rem_listener(self._on_transit_arrival_event)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _get_active_transit(self, character_id: str) -> Any:
+        transit_svc = self.transit_service
+        get_fn = getattr(transit_svc, "get_transit", None) if transit_svc is not None else None
+        return get_fn(character_id) if callable(get_fn) else None
+
+    def _mark_char_deferred_in_transit(
+        self,
+        character_id: str,
+        *,
+        local_dt: datetime,
+        now_utc: datetime,
+        use_wall_clock: bool,
+    ) -> None:
+        cid = str(character_id or "").strip()
+        if not cid:
+            return
+        self._transit_deferred_promise_chars.add(cid)
+        self._transit_deferred_promise_meta[cid] = {
+            "local_dt": local_dt,
+            "now_utc": now_utc,
+            "use_wall_clock": use_wall_clock,
+        }
+
+    def _on_transit_arrival_event(self, event: RoomArrivalEvent) -> None:
+        cid = str(getattr(event, "character_id", "") or "").strip()
+        if not cid or cid not in self._transit_deferred_promise_chars:
+            return
+        self._notify_character_walk_arrived_for_promises(
+            cid,
+            trigger_source="transit_arrival_listener",
+        )
+
+    def _notify_character_walk_arrived_for_promises(
+        self,
+        character_id: str,
+        *,
+        characters: list[Any] | None = None,
+        valid_rooms: dict[str, dict[str, Any]] | None = None,
+        local_dt: datetime | None = None,
+        now_utc: datetime | None = None,
+        use_wall_clock: bool | None = None,
+        trigger_source: str = "walk_arrived",
+    ) -> None:
+        """Record arrival into recheck queue first, then dispatch bounded non-blocking re-evaluation."""
+        cid = str(character_id or "").strip()
+        if not cid or self._stop_event.is_set():
+            return
+        if cid not in self._transit_deferred_promise_chars:
+            return
+        self._transit_deferred_promise_chars.discard(cid)
+        saved_meta = self._transit_deferred_promise_meta.pop(cid, None) or {}
+
+        eff_use_wall = (
+            use_wall_clock
+            if use_wall_clock is not None
+            else bool(saved_meta.get("use_wall_clock", True))
+        )
+        eff_local_dt = local_dt if local_dt is not None else saved_meta.get("local_dt")
+        eff_now_utc = now_utc if now_utc is not None else saved_meta.get("now_utc")
+        self._pending_promise_recheck_chars.add(cid)
+        self._pending_promise_recheck_meta[cid] = {
+            "characters": characters,
+            "valid_rooms": valid_rooms,
+            "local_dt": eff_local_dt,
+            "now_utc": eff_now_utc,
+            "use_wall_clock": eff_use_wall,
+        }
+        self._drain_pending_promise_rechecks_bg(trigger_source=trigger_source)
+
+    def _drain_pending_promise_rechecks_bg(
+        self,
+        *,
+        trigger_source: str = "promise_recheck",
+    ) -> asyncio.Task[list[dict[str, Any]]] | None:
+        """Drain queued arrival/recheck characters that are not currently active into a background task."""
+        if self._stop_event.is_set() or not self._pending_promise_recheck_chars:
+            return None
+        ready_chars = [
+            c for c in list(self._pending_promise_recheck_chars)
+            if c not in self._active_promise_chars
+        ]
+        if not ready_chars:
+            return None
+
+        chosen_meta: dict[str, Any] = {}
+        for c in ready_chars:
+            self._pending_promise_recheck_chars.discard(c)
+            meta = self._pending_promise_recheck_meta.pop(c, None)
+            if meta and not chosen_meta:
+                chosen_meta = meta
+
+        return self._schedule_due_user_promises_bg(
+            characters=chosen_meta.get("characters"),
+            valid_rooms=chosen_meta.get("valid_rooms"),
+            local_dt=chosen_meta.get("local_dt"),
+            now_utc=chosen_meta.get("now_utc"),
+            use_wall_clock=bool(chosen_meta.get("use_wall_clock", True)),
+            trigger_source=trigger_source,
+        )
+
+    async def _is_source_message_recalled(self, source_message_id: Any) -> tuple[bool, bool]:
+        """Return ``(is_recalled_or_missing, is_missing)`` for a promise's ``source_message_id``."""
+        if source_message_id is None:
+            return False, False
+        if isinstance(source_message_id, bool):
+            return True, True
+        try:
+            msg_id = int(source_message_id)
+        except (TypeError, ValueError):
+            return True, True
+        src_row = await self.db.fetchone(
+            "SELECT recalled_at FROM timeline_messages WHERE id = ?",
+            (msg_id,),
+        )
+        if src_row is None:
+            return True, True
+        return (src_row["recalled_at"] is not None), False
+
+    @staticmethod
+    def _parse_positive_int(raw: Any) -> int | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return val if val > 0 else None
+
+    async def _verify_dedupe_delivery_receipt(
+        self,
+        *,
+        character_id: str,
+        dedupe_key: str,
+        detail: dict[str, Any] | None,
+    ) -> tuple[bool, int | None]:
+        """Verify whether a dedupe collision represents a genuine delivery receipt.
+
+        Never trusts contradictory metadata: ``existing_status == "pending"`` with
+        ``existing_message_id is None`` ALWAYS returns ``(False, None)`` regardless of
+        any ``has_delivery_receipt`` flag.
+        """
+        if isinstance(detail, dict):
+            existing_status = str(detail.get("existing_status") or "").strip()
+            parsed_mid = self._parse_positive_int(detail.get("existing_message_id"))
+            if existing_status == "pending" and parsed_mid is None:
+                return False, None
+            if parsed_mid is not None:
+                return True, parsed_mid
+            if existing_status and existing_status != "pending" and existing_status in DELIVERED_STATUSES:
+                return True, None
+            if existing_status:
+                return False, None
+
+        rows = await self.db.fetchall(
+            """
+            SELECT status, message_id
+            FROM proactive_records
+            WHERE character_id = ?
+              AND dedupe_key = ?
+            ORDER BY id DESC
+            LIMIT 5
+            """,
+            (character_id, dedupe_key),
+        )
+        for row in rows:
+            parsed_mid = self._parse_positive_int(row["message_id"])
+            st = str(row["status"] or "").strip()
+            if parsed_mid is not None:
+                return True, parsed_mid
+            if st and st != "pending" and st in DELIVERED_STATUSES:
+                return True, None
+        return False, None
+
+    async def _settle_user_promise_gate_block(
+        self,
+        *,
+        promise_id: str,
+        character_id: str,
+        dedupe_key: str,
+        stage: str,
+        gate: str,
+        reason: str,
+        action: str = "blocked",
+        detail: dict[str, Any] | None = None,
+        local_dt: datetime,
+        now_utc: datetime,
+        use_wall_clock: bool,
+    ) -> dict[str, Any]:
+        """Map a blocked precheck/evaluate outcome to its canonical CAS-safe promise status update."""
+        if gate == "promise_inactive":
+            actual_status = (
+                str(detail.get("actual_status") or "").strip()
+                if isinstance(detail, dict)
+                else ""
+            )
+            if not actual_status:
+                cur = await get_user_promise(self.db, promise_id)
+                actual_status = str(cur.get("status") or "missing") if cur is not None else "missing"
+            logger.info(
+                "Stopped user promise id=%s via %s (promise_inactive): char=%s actual_status=%s",
+                promise_id,
+                stage,
+                character_id,
+                actual_status,
+            )
+            return {
+                "promise_id": promise_id,
+                "character_id": character_id,
+                "status": actual_status,
+                "allowed": False,
+                "action": "cancelled",
+                "gate": "promise_inactive",
+                "reason": reason or f"promise_{actual_status}",
+            }
+
+        if gate == "promise_recalled":
+            updated = await update_user_promise_status(
+                self.db,
+                promise_id,
+                status="cancelled_recalled",
+                expected_status="pending",
+                now_utc=now_utc,
+            )
+            actual_status = (
+                str(updated.get("status") or "cancelled_recalled")
+                if updated is not None
+                else "missing"
+            )
+            logger.info(
+                "Cancelled due user promise id=%s via %s (promise_recalled): char=%s status=%s",
+                promise_id,
+                stage,
+                character_id,
+                actual_status,
+            )
+            return {
+                "promise_id": promise_id,
+                "character_id": character_id,
+                "status": actual_status,
+                "allowed": False,
+                "action": "cancelled",
+                "gate": "promise_recalled",
+                "reason": reason or "source_message_recalled",
+            }
+
+        if gate == "character_in_transit" or reason == "character_in_transit":
+            self._mark_char_deferred_in_transit(
+                character_id,
+                local_dt=local_dt,
+                now_utc=now_utc,
+                use_wall_clock=use_wall_clock,
+            )
+            logger.info(
+                "Deferring due user promise id=%s via %s (character_in_transit): char=%s",
+                promise_id,
+                stage,
+                character_id,
+            )
+            return {
+                "promise_id": promise_id,
+                "character_id": character_id,
+                "status": "pending",
+                "allowed": False,
+                "action": "deferred",
+                "gate": "character_in_transit",
+                "reason": "character_in_transit",
+            }
+
+        if gate == "same_room_as_user" or reason == "character_in_same_room":
+            updated = await update_user_promise_status(
+                self.db,
+                promise_id,
+                status="cancelled_same_room",
+                expected_status="pending",
+                now_utc=now_utc,
+            )
+            actual_status = (
+                str(updated.get("status") or "cancelled_same_room")
+                if updated is not None
+                else "missing"
+            )
+            logger.info(
+                "Cancelled due user promise id=%s via %s (cancelled_same_room): char=%s status=%s",
+                promise_id,
+                stage,
+                character_id,
+                actual_status,
+            )
+            return {
+                "promise_id": promise_id,
+                "character_id": character_id,
+                "status": actual_status,
+                "allowed": False,
+                "action": "cancelled",
+                "gate": gate or "same_room_as_user",
+                "reason": "same_room_as_user",
+            }
+
+        if gate == "dedupe" or reason == "duplicate_dedupe_key":
+            has_receipt, receipt_msg_id = await self._verify_dedupe_delivery_receipt(
+                character_id=character_id,
+                dedupe_key=dedupe_key,
+                detail=detail,
+            )
+            if not has_receipt:
+                logger.info(
+                    "Deferring due user promise id=%s via %s (dedupe pending without delivery receipt): char=%s",
+                    promise_id,
+                    stage,
+                    character_id,
+                )
+                return {
+                    "promise_id": promise_id,
+                    "character_id": character_id,
+                    "status": "pending",
+                    "allowed": False,
+                    "action": "deferred",
+                    "gate": gate or "dedupe",
+                    "reason": "dedupe_pending_in_flight",
+                }
+            updated = await update_user_promise_status(
+                self.db,
+                promise_id,
+                status="delivered",
+                delivered_message_id=receipt_msg_id,
+                expected_status="pending",
+                now_utc=now_utc,
+            )
+            actual_status = (
+                str(updated.get("status") or "delivered")
+                if updated is not None
+                else "missing"
+            )
+            logger.info(
+                "Reconciled due user promise id=%s via %s (dedupe receipt): char=%s status=%s message_id=%s",
+                promise_id,
+                stage,
+                character_id,
+                actual_status,
+                receipt_msg_id,
+            )
+            return {
+                "promise_id": promise_id,
+                "character_id": character_id,
+                "status": actual_status,
+                "allowed": False,
+                "action": "already_delivered" if actual_status == "delivered" else "cancelled",
+                "gate": gate or "dedupe",
+                "reason": "duplicate_dedupe_key",
+                "message_id": receipt_msg_id,
+            }
+
+        if action == "defer" or gate in _USER_PROMISE_DEFER_GATES or reason in _USER_PROMISE_DEFER_REASONS:
+            safe_defer_reason = sanitize_promise_error_code(reason or gate, fallback="deferred")
+            logger.info(
+                "Deferring due user promise id=%s via %s (gate=%s reason=%s): char=%s",
+                promise_id,
+                stage,
+                gate,
+                safe_defer_reason,
+                character_id,
+            )
+            return {
+                "promise_id": promise_id,
+                "character_id": character_id,
+                "status": "pending",
+                "allowed": False,
+                "action": "deferred",
+                "gate": gate,
+                "reason": reason or gate,
+            }
+
+        raw_code = f"{gate}:{reason}" if gate and reason and gate != reason else (reason or gate)
+        safe_err = sanitize_promise_error_code(raw_code, fallback=f"{stage}_rejected")
+        updated = await update_user_promise_status(
+            self.db,
+            promise_id,
+            increment_attempts=True,
+            last_error=safe_err,
+            expected_status="pending",
+            now_utc=now_utc,
+        )
+        actual_status = str(updated.get("status") or "pending") if updated is not None else "missing"
+        actual_attempts = updated.get("attempts") if updated is not None else None
+        logger.warning(
+            "Due user promise id=%s rejected at %s (gate=%s err_code=%s): char=%s attempts=%s status=%s",
+            promise_id,
+            stage,
+            gate,
+            safe_err,
+            character_id,
+            actual_attempts,
+            actual_status,
+        )
+        return {
+            "promise_id": promise_id,
+            "character_id": character_id,
+            "status": actual_status,
+            "allowed": False,
+            "action": action or "blocked",
+            "gate": gate,
+            "reason": safe_err,
+            "attempts": actual_attempts,
+        }
+
+    def _schedule_due_user_promises_bg(
+        self,
+        *,
+        characters: list[Any] | None = None,
+        valid_rooms: dict[str, dict[str, Any]] | None = None,
+        local_dt: datetime | None = None,
+        now_utc: datetime | None = None,
+        use_wall_clock: bool = True,
+        trigger_source: str = "minute_sync",
+    ) -> asyncio.Task[list[dict[str, Any]]] | None:
+        """Dispatch due user-promise processing on a tracked background task without blocking minute_sync."""
+        if self._stop_event.is_set():
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            logger.debug(
+                "Skipping background user promise dispatch (%s): no running event loop",
+                trigger_source,
+            )
+            return None
+
+        async def _runner() -> list[dict[str, Any]]:
+            try:
+                if use_wall_clock or local_dt is None or now_utc is None:
+                    tz = await self.schedule_service._get_timezone()
+                    eff_local_dt = _resolve_local_dt(tz, None)
+                    eff_now_utc = eff_local_dt.astimezone(timezone.utc)
+                else:
+                    eff_local_dt = local_dt
+                    eff_now_utc = now_utc
+                eff_characters = characters
+                if eff_characters is None:
+                    eff_characters = await self.db.fetchall(
+                        """
+                        SELECT id, name
+                        FROM characters
+                        WHERE enabled = 1
+                        ORDER BY sort_order ASC, id ASC
+                        """
+                    )
+                eff_valid_rooms = valid_rooms
+                if eff_valid_rooms is None:
+                    eff_valid_rooms = await self.schedule_service._load_valid_rooms()
+                return await self._process_due_user_promises(
+                    characters=eff_characters,
+                    valid_rooms=eff_valid_rooms,
+                    local_dt=eff_local_dt,
+                    now_utc=eff_now_utc,
+                    use_wall_clock=use_wall_clock,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Background user promise task (%s) failed (isolated): err_type=%s",
+                    trigger_source,
+                    type(exc).__name__,
+                )
+                return []
+
+        task = loop.create_task(_runner(), name=f"user-promises-{trigger_source}")
+        self._promise_tasks.add(task)
+        task.add_done_callback(self._promise_tasks.discard)
+        return task
+
+    async def flush_promise_tasks(self, timeout: float = 5.0) -> None:
+        """Await any active background user-promise fulfillment tasks (including chained rechecks)."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            pending = [t for t in list(self._promise_tasks) if not t.done()]
+            if not pending:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "flush_promise_tasks timed out after %.1fs with %d task(s) still running",
+                    timeout,
+                    len(pending),
+                )
+                return
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "flush_promise_tasks timed out after %.1fs with %d task(s) still running",
+                    timeout,
+                    sum(1 for t in pending if not t.done()),
+                )
+                return
+
+    async def _process_due_user_promises(
+        self,
+        *,
+        characters: list[Any],
+        valid_rooms: dict[str, dict[str, Any]],
+        local_dt: datetime,
+        now_utc: datetime,
+        use_wall_clock: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Run expiry, 0ms safety pre-checks, bounded-concurrent drafting, and atomic ProactiveEngine delivery."""
+        # 1. Expire stale overdue promises (>120 min grace) with privacy-safe INFO logging.
+        expired = await expire_stale_user_promises(self.db, now_utc=now_utc)
+        for exp in expired:
+            logger.info(
+                "Expired stale user promise: id=%s char=%s trigger=%s",
+                exp.get("id"),
+                exp.get("character_id"),
+                exp.get("trigger_local_time") or exp.get("trigger_at_utc"),
+            )
+
+        # 2. Fast-path zero overhead when nothing is due.
+        due_promises = await list_due_user_promises(self.db, now_utc=now_utc)
+        if not due_promises:
+            return []
+
+        # 3. Synchronously claim eligible promises grouped by character_id:
+        #    distinct characters run concurrently (bounded by Semaphore), while multiple due
+        #    promises for the same character execute sequentially without self-blocking.
+        claimed_groups: list[tuple[str, list[tuple[int, dict[str, Any]]]]] = []
+        claimed_group_map: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for idx, promise in enumerate(due_promises):
+            pid = str(promise.get("id") or "").strip()
+            cid = str(promise.get("character_id") or "").strip()
+            if not pid:
+                continue
+            if pid in self._active_promise_ids:
+                logger.debug(
+                    "Skipping due user promise id=%s: promise already in flight (char=%s)",
+                    pid,
+                    cid,
+                )
+                continue
+            group_key = cid or f"__empty__:{pid}"
+            if cid and cid in claimed_group_map:
+                self._active_promise_ids.add(pid)
+                claimed_group_map[cid].append((idx, promise))
+                continue
+            if cid and cid in self._active_promise_chars:
+                logger.debug(
+                    "Deferring due user promise id=%s: character busy in earlier fulfillment (char=%s)",
+                    pid,
+                    cid,
+                )
+                self._pending_promise_recheck_chars.add(cid)
+                self._pending_promise_recheck_meta.setdefault(
+                    cid,
+                    {
+                        "characters": characters,
+                        "valid_rooms": valid_rooms,
+                        "local_dt": local_dt,
+                        "now_utc": now_utc,
+                        "use_wall_clock": use_wall_clock,
+                    },
+                )
+                continue
+            self._active_promise_ids.add(pid)
+            if cid:
+                self._active_promise_chars.add(cid)
+            bucket = [(idx, promise)]
+            claimed_group_map[group_key] = bucket
+            claimed_groups.append((cid, bucket))
+
+        if not claimed_groups:
+            return []
+
+        enabled_char_ids: set[str] = {str(char["id"]) for char in characters}
+
+        # Lazily populated ONLY when at least one promise passes all 0ms pre-checks and needs drafting.
+        draft_env: dict[str, Any] | None = None
+        draft_env_lock = asyncio.Lock()
+
+        async def _ensure_draft_env() -> dict[str, Any]:
+            nonlocal draft_env
+            if draft_env is not None:
+                return draft_env
+            async with draft_env_lock:
+                if draft_env is not None:
+                    return draft_env
+                env_dt = _resolve_local_dt(local_dt.tzinfo, None) if use_wall_clock else local_dt
+                world_meta = await load_active_world_meta(self.db)
+                active_world_name = str(world_meta.get("name") or "").strip()
+                active_home_place_id = _resolve_home_place_id(valid_rooms, world_meta)
+                active_user_bedroom_id = _resolve_user_bedroom_room_id(valid_rooms, world_meta)
+                weather_text = await self._load_today_weather(env_dt.strftime("%Y-%m-%d"))
+                user_name = await self._load_user_display_name()
+
+                char_rows = await self.db.fetchall(
+                    """
+                    SELECT id, name, short_bio, persona_text, default_routine_json
+                    FROM characters
+                    WHERE enabled = 1
+                    ORDER BY sort_order ASC, id ASC
+                    """
+                )
+                char_info_map: dict[str, dict[str, Any]] = {}
+                bedroom_by_char: dict[str, str] = {}
+                bedroom_owner_by_room_id: dict[str, tuple[str, str]] = {}
+                for crow in char_rows:
+                    c_id = str(crow["id"])
+                    c_name = str(crow["name"])
+                    char_info_map[c_id] = {
+                        "id": c_id,
+                        "name": c_name,
+                        "short_bio": str(crow["short_bio"] or ""),
+                        "persona_text": str(crow["persona_text"] or ""),
+                    }
+                    try:
+                        own_bed = await _resolve_character_bedroom(
+                            self.db,
+                            c_id,
+                            _parse_json_dict(crow["default_routine_json"]),
+                            valid_rooms,
+                            world_meta=world_meta,
+                        )
+                        bedroom_by_char[c_id] = own_bed
+                        bedroom_owner_by_room_id.setdefault(own_bed, (c_id, c_name))
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                draft_env = {
+                    "world_name": active_world_name,
+                    "home_place_id": active_home_place_id,
+                    "user_bedroom_id": active_user_bedroom_id,
+                    "weather_text": weather_text,
+                    "user_name": user_name,
+                    "char_info_map": char_info_map,
+                    "bedroom_by_char": bedroom_by_char,
+                    "bedroom_owner_by_room_id": bedroom_owner_by_room_id,
+                }
+                return draft_env
+
+        async def _run_char_group(
+            cid: str,
+            items: list[tuple[int, dict[str, Any]]],
+        ) -> list[tuple[int, dict[str, Any]]]:
+            group_outcomes: list[tuple[int, dict[str, Any]]] = []
+            try:
+                async with self._promise_semaphore:
+                    for item_idx, promise in items:
+                        pid = str(promise.get("id") or "").strip()
+                        try:
+                            res_item = await self._process_single_due_user_promise(
+                                promise=promise,
+                                enabled_char_ids=enabled_char_ids,
+                                valid_rooms=valid_rooms,
+                                local_dt=local_dt,
+                                now_utc=now_utc,
+                                use_wall_clock=use_wall_clock,
+                                ensure_draft_env=_ensure_draft_env,
+                            )
+                            group_outcomes.append((item_idx, res_item))
+                        finally:
+                            self._active_promise_ids.discard(pid)
+                return group_outcomes
+            finally:
+                for _, rem_promise in items:
+                    rem_pid = str(rem_promise.get("id") or "").strip()
+                    if rem_pid:
+                        self._active_promise_ids.discard(rem_pid)
+                if cid:
+                    self._active_promise_chars.discard(cid)
+                self._drain_pending_promise_rechecks_bg(trigger_source="promise_recheck_drain")
+
+        try:
+            nested_results = await asyncio.gather(
+                *(_run_char_group(cid, bucket) for cid, bucket in claimed_groups)
+            )
+            flat_results = [pair for sublist in nested_results for pair in sublist]
+            flat_results.sort(key=lambda pair: pair[0])
+            return [res for _, res in flat_results if isinstance(res, dict)]
+        finally:
+            self._drain_pending_promise_rechecks_bg(trigger_source="promise_recheck_drain")
+
+    async def _process_single_due_user_promise(
+        self,
+        *,
+        promise: dict[str, Any],
+        enabled_char_ids: set[str],
+        valid_rooms: dict[str, dict[str, Any]],
+        local_dt: datetime,
+        now_utc: datetime,
+        use_wall_clock: bool,
+        ensure_draft_env: Callable[[], Any],
+    ) -> dict[str, Any]:
+        """Process a single claimed due user promise through 0ms pre-checks, drafting, and atomic delivery."""
+        pid = str(promise.get("id") or "").strip()
+        cid = str(promise.get("character_id") or "").strip()
+        purpose = str(promise.get("purpose") or "").strip()
+        trigger_local_time = str(promise.get("trigger_local_time") or "").strip()
+        source_message_id = promise.get("source_message_id")
+        expected_updated_at = (
+            str(promise.get("updated_at")).strip()
+            if promise.get("updated_at") is not None
+            else None
+        )
+        dedupe_key = f"user_promise:{pid}"
+        eval_now: datetime | None = None if use_wall_clock else local_dt
+
+        def _status_now() -> datetime:
+            return datetime.now(timezone.utc) if use_wall_clock else now_utc
+
+        def _res_field(obj: Any, name: str, default: Any = None) -> Any:
+            if isinstance(obj, dict):
+                return obj.get(name, default)
+            return getattr(obj, name, default)
+
+        try:
+            # (a) Enabled character check
+            if not cid or cid not in enabled_char_ids:
+                logger.debug(
+                    "Skipping due user promise id=%s: character_id=%r not in enabled list",
+                    pid,
+                    cid,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": "pending",
+                    "action": "skipped",
+                    "reason": "character_disabled",
+                }
+
+            # (b) Recall awareness: if source_message_id was deleted or recalled -> cancelled_recalled
+            recalled, missing_src = await self._is_source_message_recalled(source_message_id)
+            if recalled:
+                updated = await update_user_promise_status(
+                    self.db,
+                    pid,
+                    status="cancelled_recalled",
+                    expected_status="pending",
+                    now_utc=_status_now(),
+                )
+                actual_status = (
+                    str(updated.get("status") or "cancelled_recalled")
+                    if updated is not None
+                    else "missing"
+                )
+                logger.info(
+                    "Cancelled due user promise id=%s (cancelled_recalled): "
+                    "char=%s source_message_id=%s missing=%s status=%s",
+                    pid,
+                    cid,
+                    source_message_id,
+                    missing_src,
+                    actual_status,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": actual_status,
+                    "action": "cancelled",
+                    "reason": "source_message_recalled",
+                }
+
+            # (b.5) In-transit deferral: never evaluate same-room or draft against stale pre-walk room_id
+            active_transit = self._get_active_transit(cid)
+            if active_transit is not None:
+                transit_to = (
+                    active_transit.get("to_room_id")
+                    if isinstance(active_transit, dict)
+                    else getattr(active_transit, "to_room_id", None)
+                )
+                self._mark_char_deferred_in_transit(
+                    cid,
+                    local_dt=local_dt,
+                    now_utc=now_utc,
+                    use_wall_clock=use_wall_clock,
+                )
+                logger.info(
+                    "User promise deferred (character_in_transit): promise_id=%s char=%s to=%s",
+                    pid,
+                    cid,
+                    transit_to,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": "pending",
+                    "action": "deferred",
+                    "reason": "character_in_transit",
+                }
+            self._transit_deferred_promise_chars.discard(cid)
+            self._transit_deferred_promise_meta.pop(cid, None)
+
+            # (c) Same-room auto-cancel + pre-draft input_epoch snapshot (P0-B)
+            state_row = await self.db.fetchone(
+                """
+                SELECT room_id, activity_text, sleep_state, input_epoch
+                FROM character_states
+                WHERE character_id = ?
+                """,
+                (cid,),
+            )
+            char_room_id = (
+                str(state_row["room_id"] or "").strip()
+                if state_row is not None and state_row["room_id"]
+                else ""
+            )
+            char_sleep_state = (
+                str(state_row["sleep_state"] or "awake").strip().lower()
+                if state_row is not None
+                else "awake"
+            )
+            baseline_input_epoch: int | None = None
+            if state_row is not None:
+                raw_epoch = state_row["input_epoch"]
+                if raw_epoch is not None and not isinstance(raw_epoch, bool):
+                    try:
+                        baseline_input_epoch = int(raw_epoch)
+                    except (TypeError, ValueError):
+                        baseline_input_epoch = None
+            user_room_id = await self._load_user_room_id()
+            if user_room_id and char_room_id and char_room_id == user_room_id:
+                updated = await update_user_promise_status(
+                    self.db,
+                    pid,
+                    status="cancelled_same_room",
+                    expected_status="pending",
+                    now_utc=_status_now(),
+                )
+                actual_status = (
+                    str(updated.get("status") or "cancelled_same_room")
+                    if updated is not None
+                    else "missing"
+                )
+                logger.info(
+                    "Cancelled due user promise id=%s (cancelled_same_room): char=%s room=%s status=%s",
+                    pid,
+                    cid,
+                    char_room_id,
+                    actual_status,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": actual_status,
+                    "action": "cancelled",
+                    "reason": "same_room_as_user",
+                }
+
+            # (d) Sleep deferral: asleep/drowsy defers cleanly without incrementing attempts,
+            # honoring active manual_wake_hold / hot-chat hold (aligned with ProactiveEngine).
+            check_dt = _resolve_local_dt(local_dt.tzinfo, None) if use_wall_clock else local_dt
+            blocked_sleep, sleep_detail = await self._check_proactive_sleep_block(
+                cid,
+                slot_sleep_state=char_sleep_state,
+                local_dt=check_dt,
+            )
+            if blocked_sleep is not None and char_sleep_state != "asleep":
+                held, hold_reason = await has_active_wake_or_hot_chat_hold(
+                    self.db,
+                    cid,
+                    room_id=char_room_id or None,
+                    reference_utc=check_dt.astimezone(timezone.utc),
+                )
+                if held:
+                    logger.info(
+                        "User promise sleep deferral bypassed due to active %s: "
+                        "promise_id=%s char=%s state_sleep=%s",
+                        hold_reason,
+                        pid,
+                        cid,
+                        char_sleep_state,
+                    )
+                    blocked_sleep = None
+            if blocked_sleep is not None:
+                logger.info(
+                    "Deferring due user promise id=%s (character_%s): char=%s source=%s",
+                    pid,
+                    blocked_sleep,
+                    cid,
+                    sleep_detail.get("source"),
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": "pending",
+                    "action": "deferred",
+                    "reason": f"character_{blocked_sleep}",
+                }
+
+            # (e) ProactiveEngine presence + 0ms precheck_opportunity (zero wasted draft tokens)
+            engine = self.proactive_engine
+            evaluate_fn = getattr(engine, "evaluate_opportunity", None) if engine is not None else None
+            if engine is None or not callable(evaluate_fn):
+                logger.warning(
+                    "Skipping due user promise id=%s: proactive_engine unavailable (char=%s)",
+                    pid,
+                    cid,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": "pending",
+                    "action": "deferred",
+                    "reason": "proactive_engine_unavailable",
+                }
+
+            precheck_fn = getattr(engine, "precheck_opportunity", None)
+            if callable(precheck_fn):
+                pre_kwargs: dict[str, Any] = {
+                    "character_id": cid,
+                    "intent": "user_promise",
+                    "dedupe_key": dedupe_key,
+                    "respect_interval_pacing": False,
+                    "now": eval_now,
+                }
+                if _accepts_kwarg(precheck_fn, "is_user_promise"):
+                    pre_kwargs["is_user_promise"] = True
+                pre_blocked = await self._maybe_await(precheck_fn(**pre_kwargs))
+                if pre_blocked is not None:
+                    pre_detail = _res_field(pre_blocked, "detail", None)
+                    return await self._settle_user_promise_gate_block(
+                        promise_id=pid,
+                        character_id=cid,
+                        dedupe_key=dedupe_key,
+                        stage="precheck",
+                        gate=str(_res_field(pre_blocked, "gate", "") or ""),
+                        reason=str(_res_field(pre_blocked, "reason", "") or ""),
+                        action=str(_res_field(pre_blocked, "action", "blocked") or "blocked"),
+                        detail=pre_detail if isinstance(pre_detail, dict) else None,
+                        local_dt=local_dt,
+                        now_utc=_status_now(),
+                        use_wall_clock=use_wall_clock,
+                    )
+
+            # 3. Lazy-load full persona + spatial context, then draft fulfillment message
+            env = await ensure_draft_env()
+            char_info = env["char_info_map"].get(cid)
+            if char_info is None:
+                logger.debug(
+                    "Skipping due user promise id=%s: character_id=%s no longer enabled",
+                    pid,
+                    cid,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": "pending",
+                    "action": "skipped",
+                    "reason": "character_disabled",
+                }
+
+            draft_dt = _resolve_local_dt(local_dt.tzinfo, None) if use_wall_clock else local_dt
+            room_meta = valid_rooms.get(char_room_id)
+            natural_room = _naturalize_room_name(
+                char_room_id,
+                room_meta,
+                char_id=cid,
+                char_bedroom_id=env["bedroom_by_char"].get(cid),
+                bedroom_owner_by_room_id=env["bedroom_owner_by_room_id"],
+                home_place_id=env["home_place_id"],
+                user_bedroom_room_id=env["user_bedroom_id"],
+            )
+            _, spatial_relation = classify_proactive_spatial_relation(
+                char_room_id=char_room_id,
+                user_room_id=user_room_id,
+                valid_rooms=valid_rooms,
+                char_place_id=str(room_meta.get("place_id") or "") if isinstance(room_meta, dict) else None,
+                char_place_name=str(room_meta.get("place_name") or "") if isinstance(room_meta, dict) else None,
+                char_room_name=str(room_meta.get("room_name") or "") if isinstance(room_meta, dict) else None,
+                char_room_role=str(room_meta.get("room_role") or "") if isinstance(room_meta, dict) else None,
+                home_place_id=env["home_place_id"],
+                world_name=env["world_name"] or None,
+                natural_char_room=natural_room,
+            )
+
+            active_slot = await get_active_slot_for_time(
+                self.db,
+                cid,
+                draft_dt.strftime("%Y-%m-%d"),
+                draft_dt.hour,
+                draft_dt.minute,
+            )
+            activity_text = (
+                str(active_slot["activity"] or "").strip()
+                if active_slot is not None and active_slot["activity"]
+                else (str(state_row["activity_text"] or "").strip() if state_row is not None else "")
+            )
+            detail_note = (
+                str(active_slot["detail_note"] or "").strip()
+                if active_slot is not None and active_slot["detail_note"]
+                else ""
+            )
+
+            draft_text, draft_err = await self._draft_user_promise_message(
+                char_info=char_info,
+                promise_id=pid,
+                purpose=purpose,
+                trigger_local_time=trigger_local_time,
+                natural_room=natural_room,
+                activity_text=activity_text,
+                weather_text=env["weather_text"],
+                local_dt=draft_dt,
+                detail_note=detail_note,
+                spatial_relation=spatial_relation,
+                user_name=env["user_name"],
+            )
+            if not draft_text:
+                draft_err_raw = (
+                    draft_err
+                    if (draft_err and draft_err.startswith("draft_failed"))
+                    else f"draft_failed:{draft_err or 'empty_draft'}"
+                )
+                safe_draft_err = sanitize_promise_error_code(
+                    draft_err_raw,
+                    fallback="draft_failed",
+                )
+                updated = await update_user_promise_status(
+                    self.db,
+                    pid,
+                    increment_attempts=True,
+                    last_error=safe_draft_err,
+                    expected_status="pending",
+                    now_utc=_status_now(),
+                )
+                actual_status = str(updated.get("status") or "pending") if updated is not None else "missing"
+                actual_attempts = updated.get("attempts") if updated is not None else None
+                logger.warning(
+                    "Due user promise draft failed: id=%s char=%s attempts=%s status=%s err_code=%s",
+                    pid,
+                    cid,
+                    actual_attempts,
+                    actual_status,
+                    safe_draft_err,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": actual_status,
+                    "allowed": False,
+                    "action": "draft_failed",
+                    "reason": safe_draft_err,
+                    "attempts": actual_attempts,
+                }
+
+            # Post-draft secondary in-transit guard (P1-03): if walk began during draft, defer with 0 attempts.
+            active_transit_post = self._get_active_transit(cid)
+            if active_transit_post is not None:
+                transit_to_post = (
+                    active_transit_post.get("to_room_id")
+                    if isinstance(active_transit_post, dict)
+                    else getattr(active_transit_post, "to_room_id", None)
+                )
+                self._mark_char_deferred_in_transit(
+                    cid,
+                    local_dt=local_dt,
+                    now_utc=_status_now(),
+                    use_wall_clock=use_wall_clock,
+                )
+                logger.info(
+                    "User promise deferred after draft (character_in_transit): promise_id=%s char=%s to=%s",
+                    pid,
+                    cid,
+                    transit_to_post,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": "pending",
+                    "allowed": False,
+                    "action": "deferred",
+                    "gate": "character_in_transit",
+                    "reason": "character_in_transit",
+                }
+
+            # Post-draft promise status CAS pre-check (P0-01): stop before evaluate if cancelled/superseded.
+            fresh_promise = await get_user_promise(self.db, pid)
+            fresh_status = (
+                str(fresh_promise.get("status") or "missing")
+                if fresh_promise is not None
+                else "missing"
+            )
+            fresh_updated_at = (
+                str(fresh_promise.get("updated_at")).strip()
+                if fresh_promise is not None and fresh_promise.get("updated_at") is not None
+                else None
+            )
+            if (
+                fresh_promise is None
+                or fresh_status != "pending"
+                or (expected_updated_at is not None and fresh_updated_at != expected_updated_at)
+            ):
+                logger.info(
+                    "Aborted user promise after draft (promise_inactive): promise_id=%s char=%s actual_status=%s",
+                    pid,
+                    cid,
+                    fresh_status,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": fresh_status,
+                    "allowed": False,
+                    "action": "cancelled",
+                    "gate": "promise_inactive",
+                    "reason": f"promise_{fresh_status}",
+                }
+
+            # Post-draft recall guard to close race window during LLM latency.
+            recalled_post, missing_post = await self._is_source_message_recalled(source_message_id)
+            if recalled_post:
+                updated = await update_user_promise_status(
+                    self.db,
+                    pid,
+                    status="cancelled_recalled",
+                    expected_status="pending",
+                    now_utc=_status_now(),
+                )
+                actual_status = (
+                    str(updated.get("status") or "cancelled_recalled")
+                    if updated is not None
+                    else "missing"
+                )
+                logger.info(
+                    "Cancelled due user promise id=%s after draft (cancelled_recalled): "
+                    "char=%s source_message_id=%s missing=%s status=%s",
+                    pid,
+                    cid,
+                    source_message_id,
+                    missing_post,
+                    actual_status,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": actual_status,
+                    "allowed": False,
+                    "action": "cancelled",
+                    "reason": "source_message_recalled",
+                }
+
+            # 4. Formal atomic delivery via ProactiveEngine.evaluate_opportunity (QQ + Web/APK)
+            ctx_parts = [f"履行与对方的约定提醒：{purpose}"]
+            if trigger_local_time:
+                ctx_parts.append(f"约定时间：{trigger_local_time}")
+            if natural_room:
+                ctx_parts.append(f"此刻在{natural_room}")
+            if activity_text:
+                ctx_parts.append(f"手头安排：{activity_text}")
+            context_summary = "；".join(ctx_parts)
+
+            parsed_source_mid = (
+                int(source_message_id)
+                if source_message_id is not None and not isinstance(source_message_id, bool)
+                else None
+            )
+
+            def _pre_commit_transit_check() -> str | None:
+                if self._get_active_transit(cid) is not None:
+                    self._mark_char_deferred_in_transit(
+                        cid,
+                        local_dt=local_dt,
+                        now_utc=_status_now(),
+                        use_wall_clock=use_wall_clock,
+                    )
+                    return "character_in_transit"
+                return None
+
+            char_lock_fn = (
+                getattr(self.transit_service, "character_lock", None)
+                if self.transit_service is not None
+                else None
+            )
+            pre_commit_lock = (
+                (lambda _fn=char_lock_fn, _cid=cid: _fn(_cid))
+                if callable(char_lock_fn)
+                else None
+            )
+
+            opp = ProactiveOpportunity(
+                character_id=cid,
+                intent="user_promise",
+                draft=draft_text,
+                dedupe_key=dedupe_key,
+                event_source="user_promise",
+                has_execution_receipt=False,
+                context_summary=context_summary,
+                respect_interval_pacing=False,
+                is_user_promise=True,
+                promise_id=pid,
+                promise_expected_updated_at=expected_updated_at,
+                promise_source_message_id=parsed_source_mid,
+                expected_input_epoch=baseline_input_epoch,
+                pre_commit_check=_pre_commit_transit_check,
+                pre_commit_lock=pre_commit_lock,
+            )
+            eval_res = await self._maybe_await(evaluate_fn(opp, now=eval_now))
+
+            eval_allowed = bool(_res_field(eval_res, "allowed", False))
+            eval_gate = str(_res_field(eval_res, "gate", "") or "")
+            eval_reason = str(_res_field(eval_res, "reason", "") or "")
+            eval_action = str(_res_field(eval_res, "action", "") or "")
+            eval_msg_id = _res_field(eval_res, "message_id", None)
+            eval_rec_id = _res_field(eval_res, "record_id", None)
+            eval_detail_raw = _res_field(eval_res, "detail", None)
+            eval_detail = eval_detail_raw if isinstance(eval_detail_raw, dict) else None
+
+            if eval_allowed:
+                parsed_eval_mid = self._parse_positive_int(eval_msg_id)
+                marked_in_stage9 = bool(
+                    eval_detail is not None and eval_detail.get("promise_marked_delivered") is True
+                )
+                if parsed_eval_mid is None:
+                    db_prm = await get_user_promise(self.db, pid)
+                    db_mid = (
+                        self._parse_positive_int(db_prm.get("delivered_message_id"))
+                        if db_prm is not None
+                        else None
+                    )
+                    if (
+                        db_prm is not None
+                        and str(db_prm.get("status") or "") == "delivered"
+                        and db_mid is not None
+                    ):
+                        parsed_eval_mid = db_mid
+                    else:
+                        actual_st = (
+                            str(db_prm.get("status") or "pending")
+                            if db_prm is not None
+                            else "missing"
+                        )
+                        logger.warning(
+                            "User promise eval_allowed without valid delivery message_id (fail-closed): "
+                            "promise_id=%s char=%s status=%s",
+                            pid,
+                            cid,
+                            actual_st,
+                        )
+                        return {
+                            "promise_id": pid,
+                            "character_id": cid,
+                            "status": actual_st,
+                            "allowed": False,
+                            "action": "deferred",
+                            "gate": "missing_delivery_receipt",
+                            "reason": "missing_delivery_receipt",
+                            "record_id": eval_rec_id,
+                        }
+                elif not marked_in_stage9:
+                    updated_del = await update_user_promise_status(
+                        self.db,
+                        pid,
+                        status="delivered",
+                        delivered_message_id=parsed_eval_mid,
+                        expected_status="pending",
+                        now_utc=_status_now(),
+                    )
+                    confirmed_status = (
+                        str(updated_del.get("status") or "missing")
+                        if updated_del is not None
+                        else "missing"
+                    )
+                    if confirmed_status != "delivered":
+                        logger.warning(
+                            "User promise delivery CAS rejected: promise_id=%s char=%s actual_status=%s message_id=%s",
+                            pid,
+                            cid,
+                            confirmed_status,
+                            parsed_eval_mid,
+                        )
+                        return {
+                            "promise_id": pid,
+                            "character_id": cid,
+                            "status": confirmed_status,
+                            "allowed": False,
+                            "action": "cas_rejected",
+                            "gate": "promise_inactive",
+                            "reason": f"cas_rejected:{confirmed_status}",
+                            "message_id": parsed_eval_mid,
+                            "record_id": eval_rec_id,
+                        }
+                logger.info(
+                    "Delivered user promise id=%s: char=%s message_id=%s record_id=%s action=%s",
+                    pid,
+                    cid,
+                    parsed_eval_mid,
+                    eval_rec_id,
+                    eval_action,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": "delivered",
+                    "allowed": True,
+                    "action": eval_action or "sent",
+                    "gate": eval_gate or "passed",
+                    "reason": eval_reason or "dispatched",
+                    "message_id": parsed_eval_mid,
+                    "record_id": eval_rec_id,
+                }
+
+            return await self._settle_user_promise_gate_block(
+                promise_id=pid,
+                character_id=cid,
+                dedupe_key=dedupe_key,
+                stage="evaluate",
+                gate=eval_gate,
+                reason=eval_reason,
+                action=eval_action or "blocked",
+                detail=eval_detail,
+                local_dt=local_dt,
+                now_utc=_status_now(),
+                use_wall_clock=use_wall_clock,
+            )
+        except Exception as exc:  # noqa: BLE001
+            err_code = sanitize_promise_error_code(
+                f"exception:{type(exc).__name__}",
+                fallback="exception",
+            )
+            logger.warning(
+                "Due user promise processing failed: id=%s char=%s err_code=%s",
+                pid,
+                cid,
+                err_code,
+            )
+            updated_err: dict[str, Any] | None = None
+            try:
+                updated_err = await update_user_promise_status(
+                    self.db,
+                    pid,
+                    increment_attempts=True,
+                    last_error=err_code,
+                    expected_status="pending",
+                    now_utc=_status_now(),
+                )
+            except Exception as upd_exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to persist attempt error for user promise id=%s: err_type=%s",
+                    pid,
+                    type(upd_exc).__name__,
+                )
+            return {
+                "promise_id": pid,
+                "character_id": cid,
+                "status": str(updated_err.get("status") or "pending") if updated_err is not None else "missing",
+                "allowed": False,
+                "action": "failed",
+                "reason": err_code,
+                "attempts": updated_err.get("attempts") if updated_err is not None else None,
+            }
 
     async def _check_proactive_sleep_block(
         self,
@@ -4650,7 +6266,7 @@ class BackgroundLifeScheduler:
         valid_rooms = await self.schedule_service._load_valid_rooms()
 
         minute_on_arrived_factory: Callable[[Any, dict[str, Any], dict[str, Any]], Any] | None = None
-        if self.proactive_engine is not None and self._is_walk_enabled():
+        if self._is_walk_enabled():
             def _make_minute_sync_arrival_cb(
                 _char_row: Any,
                 _sync_diff: dict[str, Any],
@@ -4658,14 +6274,26 @@ class BackgroundLifeScheduler:
             ) -> Callable[[dict[str, Any]], Any]:
                 def _on_minute_walk_arrived(moved_evt: dict[str, Any]) -> None:
                     arr_local_dt = _resolve_local_dt(tz, None) if not explicit_now else local_dt
-                    self._buffer_schedule_arrival(
-                        moved_event=moved_evt,
-                        slot_entry=slot_entry,
-                        local_date=arr_local_dt.strftime("%Y-%m-%d"),
-                        hour=arr_local_dt.hour,
-                        recorded_at_utc=arr_local_dt.astimezone(timezone.utc),
-                        source="minute_sync_walk",
-                    )
+                    if self.proactive_engine is not None:
+                        self._buffer_schedule_arrival(
+                            moved_event=moved_evt,
+                            slot_entry=slot_entry,
+                            local_date=arr_local_dt.strftime("%Y-%m-%d"),
+                            hour=arr_local_dt.hour,
+                            recorded_at_utc=arr_local_dt.astimezone(timezone.utc),
+                            source="minute_sync_walk",
+                        )
+                    moved_cid = str(moved_evt.get("character_id") or "").strip()
+                    if moved_cid:
+                        self._notify_character_walk_arrived_for_promises(
+                            moved_cid,
+                            characters=characters,
+                            valid_rooms=valid_rooms,
+                            local_dt=arr_local_dt,
+                            now_utc=arr_local_dt.astimezone(timezone.utc),
+                            use_wall_clock=(not explicit_now),
+                            trigger_source="minute_sync_walk_arrived",
+                        )
 
                 return _on_minute_walk_arrived
 
@@ -4704,6 +6332,47 @@ class BackgroundLifeScheduler:
                     source="minute_sync",
                 )
 
+        promise_results: list[dict[str, Any]] = []
+        try:
+            if explicit_now:
+                promise_results = await self._process_due_user_promises(
+                    characters=characters,
+                    valid_rooms=valid_rooms,
+                    local_dt=local_dt,
+                    now_utc=ref_utc,
+                    use_wall_clock=False,
+                )
+            else:
+                expired_now = await expire_stale_user_promises(self.db, now_utc=ref_utc)
+                for exp in expired_now:
+                    logger.info(
+                        "Expired stale user promise: id=%s char=%s trigger=%s",
+                        exp.get("id"),
+                        exp.get("character_id"),
+                        exp.get("trigger_local_time") or exp.get("trigger_at_utc"),
+                    )
+                due_now = await list_due_user_promises(self.db, now_utc=ref_utc)
+                has_unclaimed_due = any(
+                    str(p.get("id") or "").strip() not in self._active_promise_ids
+                    and str(p.get("character_id") or "").strip() not in self._active_promise_chars
+                    for p in due_now
+                    if str(p.get("id") or "").strip()
+                )
+                if has_unclaimed_due:
+                    self._schedule_due_user_promises_bg(
+                        characters=characters,
+                        valid_rooms=valid_rooms,
+                        local_dt=local_dt,
+                        now_utc=ref_utc,
+                        use_wall_clock=True,
+                        trigger_source="minute_sync",
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "run_minute_sync_tick user promise processing failed (isolated): err_type=%s",
+                type(exc).__name__,
+            )
+
         return {
             "local_date": sync_res["local_date"],
             "current_hour": sync_res["current_hour"],
@@ -4716,6 +6385,7 @@ class BackgroundLifeScheduler:
             "wakeup_catchup_swept": sync_res["wakeup_catchup_swept"],
             "schedule_updates": sync_res["schedule_updates"],
             "changed_count": sync_res["changed_count"],
+            "user_promises": promise_results,
         }
 
     def _resolve_timeline_service(self) -> TimelineService:
@@ -4760,7 +6430,7 @@ class BackgroundLifeScheduler:
                   AND NOT EXISTS (
                     SELECT 1 FROM proactive_records pr
                     WHERE pr.message_id = timeline_messages.id
-                      AND pr.intent IN ('test_push', 'directed_scene_report')
+                      AND pr.intent IN {NON_QUOTA_PROACTIVE_INTENTS_SQL}
                   )
                 ORDER BY seq DESC
                 LIMIT 50
@@ -4819,7 +6489,7 @@ class BackgroundLifeScheduler:
               AND NOT EXISTS (
                 SELECT 1 FROM proactive_records pr
                 WHERE pr.message_id = timeline_messages.id
-                  AND pr.intent IN ('test_push', 'directed_scene_report')
+                  AND pr.intent IN {NON_QUOTA_PROACTIVE_INTENTS_SQL}
               )
             ORDER BY seq DESC
             LIMIT 50
@@ -6285,23 +7955,36 @@ class BackgroundLifeScheduler:
 
         # Step 2: Advance elapsed/active sub-slots & sync character_states via shared minute-sync engine
         on_arrived_factory: Callable[[Any, dict[str, Any], dict[str, Any]], Any] | None = None
-        if self.proactive_engine is not None and self._is_walk_enabled():
+        if self._is_walk_enabled():
             def _make_arrival_cb(
                 char_row: Any,
                 _sync_diff: dict[str, Any],
                 slot_entry: dict[str, Any],
             ) -> Callable[[dict[str, Any]], Any]:
                 async def _on_walk_arrived(moved_evt: dict[str, Any]) -> None:
-                    await self._evaluate_schedule_arrival_proactive(
-                        moved_event=moved_evt,
-                        char_row=char_row,
-                        slot_entry=slot_entry,
-                        valid_rooms=valid_rooms,
-                        local_dt=local_dt,
-                        today_str=today_str,
-                        current_hour=current_hour,
-                        use_wall_clock=not explicit_now,
-                    )
+                    arr_local_dt = _resolve_local_dt(tz, None) if not explicit_now else local_dt
+                    moved_cid = str(moved_evt.get("character_id") or "").strip()
+                    if moved_cid:
+                        self._notify_character_walk_arrived_for_promises(
+                            moved_cid,
+                            characters=characters,
+                            valid_rooms=valid_rooms,
+                            local_dt=arr_local_dt,
+                            now_utc=arr_local_dt.astimezone(timezone.utc),
+                            use_wall_clock=(not explicit_now),
+                            trigger_source="run_tick_walk_arrived",
+                        )
+                    if self.proactive_engine is not None:
+                        await self._evaluate_schedule_arrival_proactive(
+                            moved_event=moved_evt,
+                            char_row=char_row,
+                            slot_entry=slot_entry,
+                            valid_rooms=valid_rooms,
+                            local_dt=local_dt,
+                            today_str=today_str,
+                            current_hour=current_hour,
+                            use_wall_clock=not explicit_now,
+                        )
 
                 return _on_walk_arrived
 
@@ -6474,6 +8157,7 @@ class BackgroundLifeScheduler:
         if main_running and minute_running:
             return
         self._stop_event.clear()
+        self._register_promise_arrival_listener()
         if not main_running:
             self._task = asyncio.create_task(self._loop(), name="background-life-scheduler")
         if not minute_running:
@@ -6530,12 +8214,14 @@ class BackgroundLifeScheduler:
                 )
 
     async def stop(self) -> None:
-        """Gracefully stop scheduler loops and any in-flight wakeup catchup tasks."""
+        """Gracefully stop scheduler loops and any in-flight wakeup/promise tasks."""
         self._stop_event.set()
+        self._unregister_promise_arrival_listener()
         tasks: list[asyncio.Task[Any]] = [
             task for task in (self._task, self._minute_sync_task) if task is not None
         ]
         tasks.extend(task for task in list(self._wakeup_tasks) if not task.done())
+        tasks.extend(task for task in list(self._promise_tasks) if not task.done())
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -6544,6 +8230,13 @@ class BackgroundLifeScheduler:
             except asyncio.CancelledError:
                 pass
         self._wakeup_tasks.clear()
+        self._promise_tasks.clear()
+        self._active_promise_ids.clear()
+        self._active_promise_chars.clear()
+        self._transit_deferred_promise_chars.clear()
+        self._transit_deferred_promise_meta.clear()
+        self._pending_promise_recheck_chars.clear()
+        self._pending_promise_recheck_meta.clear()
         self._wakeup_inflight.clear()
         self._pending_schedule_arrivals.clear()
         self._task = None

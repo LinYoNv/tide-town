@@ -605,8 +605,22 @@ class TimelineService:
     def _escape_like_query(text: str) -> str:
         return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    async def _load_user_display_name(self) -> str:
-        user_persona = await self.db.get_config("user_persona", {"name": "你"})
+    async def _load_user_display_name(self, conn: Any | None = None) -> str:
+        if conn is not None:
+            async with conn.execute(
+                "SELECT value_json FROM system_config WHERE key = ?",
+                ("user_persona",),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None and row["value_json"]:
+                try:
+                    user_persona = json.loads(row["value_json"])
+                except (TypeError, ValueError):
+                    user_persona = {"name": "你"}
+            else:
+                user_persona = {"name": "你"}
+        else:
+            user_persona = await self.db.get_config("user_persona", {"name": "你"})
         if isinstance(user_persona, dict):
             name = str(user_persona.get("name") or "").strip()
             return name or "你"
@@ -631,6 +645,7 @@ class TimelineService:
         reply_to_message_id: int | None = None,
         metadata: dict[str, Any] | None = None,
         bump_epoch_for: Iterable[str] | None = None,
+        conn: Any | None = None,
     ) -> dict[str, Any]:
         """Atomically assign next timeline seq and persist a message verbatim.
 
@@ -638,6 +653,9 @@ class TimelineService:
         transaction that the referenced message exists, is not recalled, and belongs
         to the exact same ``room_key`` (raising ``ValueError`` otherwise to prevent
         cross-room privacy leaks).
+
+        When ``conn`` is provided, reuses the caller's active write transaction instead
+        of opening a nested ``write_transaction()``.
         """
         validated_reply_id: int | None = None
         user_display_name = "你"
@@ -665,7 +683,7 @@ class TimelineService:
                     room_key,
                 )
                 raise ValueError("无效的引用消息 ID")
-            user_display_name = await self._load_user_display_name()
+            user_display_name = await self._load_user_display_name(conn=conn)
 
         deduped_visible = _dedupe_preserve_order(visible_char_ids)
         now = utc_now_iso()
@@ -683,11 +701,11 @@ class TimelineService:
             elif metadata:
                 normalized_metadata = dict(metadata)
                 metadata_json = json.dumps(normalized_metadata, ensure_ascii=False)
-        reply_to_summary: dict[str, Any] | None = None
 
-        async with self.db.write_transaction() as conn:
+        async def _persist_in_conn(tx_conn: Any) -> tuple[int, int, dict[str, Any] | None]:
+            local_reply_summary: dict[str, Any] | None = None
             if validated_reply_id is not None:
-                async with conn.execute(
+                async with tx_conn.execute(
                     """
                     SELECT tm.id, tm.seq, tm.room_key, tm.sender_type, tm.sender_id,
                            tm.visible_char_ids_json, tm.content, tm.attachments_json,
@@ -726,7 +744,7 @@ class TimelineService:
                     )
                     raise ValueError("不允许跨房间引用消息")
 
-                reply_to_summary = _build_reply_to_summary(
+                local_reply_summary = _build_reply_to_summary(
                     reply_to_message_id=validated_reply_id,
                     msg_id=None,
                     msg_room_key=room_key,
@@ -745,8 +763,8 @@ class TimelineService:
                     viewer_character_id=None,
                 )
 
-            seq = await self.db.next_timeline_seq(conn)
-            cursor = await conn.execute(
+            local_seq = await self.db.next_timeline_seq(tx_conn)
+            cursor = await tx_conn.execute(
                 """
                 INSERT INTO timeline_messages (
                   seq, channel, room_key, room_id, sender_type, sender_id,
@@ -758,7 +776,7 @@ class TimelineService:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                 """,
                 (
-                    seq,
+                    local_seq,
                     channel,
                     room_key,
                     room_id,
@@ -777,11 +795,11 @@ class TimelineService:
                     now,
                 ),
             )
-            msg_id = int(cursor.lastrowid or 0)
+            local_msg_id = int(cursor.lastrowid or 0)
 
             if bump_epoch_for:
                 for cid in _dedupe_preserve_order(bump_epoch_for):
-                    await conn.execute(
+                    await tx_conn.execute(
                         """
                         UPDATE character_states
                         SET input_epoch = input_epoch + 1, updated_at = ?
@@ -789,6 +807,13 @@ class TimelineService:
                         """,
                         (now, cid),
                     )
+            return local_msg_id, local_seq, local_reply_summary
+
+        if conn is not None:
+            msg_id, seq, reply_to_summary = await _persist_in_conn(conn)
+        else:
+            async with self.db.write_transaction() as tx_conn:
+                msg_id, seq, reply_to_summary = await _persist_in_conn(tx_conn)
 
         return {
             "id": msg_id,

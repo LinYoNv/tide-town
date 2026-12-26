@@ -37,9 +37,9 @@ def _clamp_timeout_seconds(value: Any, fallback: float) -> float:
         return fallback
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
-    if parsed <= 0:
+    if not math.isfinite(parsed) or parsed <= 0:
         return fallback
     return max(MIN_PERSONA_JUDGE_TIMEOUT_SECONDS, min(MAX_PERSONA_JUDGE_TIMEOUT_SECONDS, parsed))
 
@@ -54,6 +54,7 @@ def _resolve_default_timeout_seconds(settings: Settings | None) -> float:
     return DEFAULT_PERSONA_JUDGE_TIMEOUT_SECONDS
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_EXPLICIT_RAW_DROP_RE = re.compile(r'"decision"\s*:\s*"\s*drop(?:\s*"|\s*$)', re.IGNORECASE)
 
 # Concrete physical/real-world completed-action phrases that require an execution receipt.
 _COMPLETED_ACTION_CORE = (
@@ -203,6 +204,7 @@ class PersonaJudgeVerdict:
     source: str
     trace_id: str | None = None
     raw_output: str | None = None
+    is_parse_failure: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -268,6 +270,13 @@ def detect_remote_location_mismatch(draft: str) -> str | None:
     return f"remote_location_mismatch: 同镇/同屋设定下出现异地天气或时差问句（命中: {phrase}）"
 
 
+def _safe_parse_json_int(raw: str) -> int | float:
+    """Safely parse JSON integer tokens without tripping Python's int_max_str_digits limit."""
+    if len(raw) > 300:
+        return float("-inf") if raw.startswith("-") else float("inf")
+    return int(raw)
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
     """Extract a JSON object from raw LLM text (supporting optional markdown fences)."""
     cleaned = (raw_text or "").strip()
@@ -286,7 +295,7 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
 
     for candidate in candidates:
         try:
-            parsed = json.loads(candidate)
+            parsed = json.loads(candidate, parse_int=_safe_parse_json_int)
         except Exception:
             continue
         if isinstance(parsed, dict):
@@ -301,8 +310,22 @@ def _parse_judge_payload(
     trace_id: str | None,
 ) -> PersonaJudgeVerdict:
     """Strictly validate PersonaJudge JSON output with fail-closed semantics."""
-    payload = _extract_json_object(raw_text)
+    full_text = str(raw_text or "")
+    payload = _extract_json_object(full_text)
     if payload is None:
+        # Scan FULL raw_text BEFORE truncating raw_output[:400] so truncated or long-reason
+        # drop outputs (e.g. `{"decision":"drop`, `{"decision":" drop ","score":`, or >400-char JSON)
+        # are ALWAYS classified as explicit quality rejections, never fail_closed_parse.
+        if _EXPLICIT_RAW_DROP_RE.search(full_text):
+            return PersonaJudgeVerdict(
+                allow=False,
+                decision="drop",
+                score=0,
+                reason="explicit_drop_in_truncated_output",
+                source="persona_judge_drop",
+                trace_id=trace_id,
+                raw_output=full_text[:400],
+            )
         return PersonaJudgeVerdict(
             allow=False,
             decision="drop",
@@ -310,7 +333,8 @@ def _parse_judge_payload(
             reason="fail_closed: persona_judge 返回非合法 JSON",
             source="fail_closed_parse",
             trace_id=trace_id,
-            raw_output=raw_text[:400],
+            raw_output=full_text[:400],
+            is_parse_failure=True,
         )
 
     raw_decision = payload.get("decision")
@@ -319,25 +343,60 @@ def _parse_judge_payload(
             allow=False,
             decision="drop",
             score=0,
-            reason=f"fail_closed: persona_judge decision 非法 ({raw_decision!r})",
+            reason=f"fail_closed: persona_judge decision 非法 (type={type(raw_decision).__name__})",
             source="fail_closed_parse",
             trace_id=trace_id,
-            raw_output=raw_text[:400],
+            raw_output=full_text[:400],
+            is_parse_failure=True,
         )
     decision_norm = raw_decision.strip().lower()
 
+    raw_reason = payload.get("reason")
+    reason_str = str(raw_reason).strip() if raw_reason is not None else ""
+    if not reason_str:
+        reason_str = "no reason provided"
+
     raw_score = payload.get("score")
-    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+    score_float: float | None = None
+    if not isinstance(raw_score, bool) and isinstance(raw_score, (int, float)):
+        try:
+            cand_float = float(raw_score)
+        except (TypeError, ValueError, OverflowError):
+            cand_float = None
+        if cand_float is not None and math.isfinite(cand_float):
+            score_float = cand_float
+
+    parsed_score: int | None = None
+    if score_float is not None:
+        candidate_score = int(round(score_float))
+        if 0 <= candidate_score <= 100:
+            parsed_score = candidate_score
+
+    # Explicit "drop" is ALWAYS a real quality/persona rejection (never fail_closed_parse),
+    # even when score is omitted, non-numeric, or out of bounds.
+    if decision_norm == "drop":
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=parsed_score if parsed_score is not None else 0,
+            reason=reason_str,
+            source="persona_judge_drop",
+            trace_id=trace_id,
+            raw_output=full_text[:400],
+        )
+
+    if score_float is None:
         return PersonaJudgeVerdict(
             allow=False,
             decision="drop",
             score=0,
-            reason=f"fail_closed: persona_judge score 非法 ({raw_score!r})",
+            reason=f"fail_closed: persona_judge score 非法 (type={type(raw_score).__name__})",
             source="fail_closed_parse",
             trace_id=trace_id,
-            raw_output=raw_text[:400],
+            raw_output=full_text[:400],
+            is_parse_failure=True,
         )
-    score_int = int(round(float(raw_score)))
+    score_int = int(round(score_float))
     if score_int < 0 or score_int > 100:
         return PersonaJudgeVerdict(
             allow=False,
@@ -346,23 +405,8 @@ def _parse_judge_payload(
             reason=f"fail_closed: persona_judge score 越界 ({score_int})",
             source="fail_closed_parse",
             trace_id=trace_id,
-            raw_output=raw_text[:400],
-        )
-
-    raw_reason = payload.get("reason")
-    reason_str = str(raw_reason).strip() if raw_reason is not None else ""
-    if not reason_str:
-        reason_str = "no reason provided"
-
-    if decision_norm != "send":
-        return PersonaJudgeVerdict(
-            allow=False,
-            decision="drop",
-            score=score_int,
-            reason=reason_str,
-            source="persona_judge_drop",
-            trace_id=trace_id,
-            raw_output=raw_text[:400],
+            raw_output=full_text[:400],
+            is_parse_failure=True,
         )
 
     if score_int < min_score:
@@ -373,7 +417,7 @@ def _parse_judge_payload(
             reason=f"score_below_threshold ({score_int} < {min_score}): {reason_str}",
             source="fail_closed_score",
             trace_id=trace_id,
-            raw_output=raw_text[:400],
+            raw_output=full_text[:400],
         )
 
     return PersonaJudgeVerdict(
@@ -383,7 +427,7 @@ def _parse_judge_payload(
         reason=reason_str,
         source="persona_judge",
         trace_id=trace_id,
-        raw_output=raw_text[:400],
+        raw_output=full_text[:400],
     )
 
 
@@ -401,7 +445,7 @@ def _extract_decision_unit_noul(answer: Any) -> float | None:
         return None
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(val) or val < -1e-6 or val > 1.0 + 1e-6:
         return None
@@ -424,7 +468,7 @@ def _extract_decision_send_choice(answer: Any) -> str | None:
                 continue
             try:
                 p = float(raw_p)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if math.isfinite(p) and 0.0 <= p <= 1.0 and p > best_prob:
                 best_prob = p
@@ -522,75 +566,29 @@ def interpret_persona_judge_decision(
             reason="fail_closed: 决策模型返回空答案",
             source="decision_fail_closed",
             trace_id=trace_id,
+            is_parse_failure=True,
         )
 
     should_send_choice = _extract_decision_send_choice(answers.get("should_send"))
-    if should_send_choice is None:
-        return PersonaJudgeVerdict(
-            allow=False,
-            decision="drop",
-            score=0,
-            reason="fail_closed: 决策模型缺少有效 should_send 选项",
-            source="decision_fail_closed",
-            trace_id=trace_id,
-        )
-
     quality_noul = _extract_decision_unit_noul(answers.get("quality_pass"))
-    if quality_noul is None:
-        return PersonaJudgeVerdict(
-            allow=False,
-            decision="drop",
-            score=0,
-            reason="fail_closed: 决策模型缺少有效 quality_pass 概率",
-            source="decision_fail_closed",
-            trace_id=trace_id,
-        )
-
     sleep_noul = _extract_decision_unit_noul(answers.get("violates_sleep_or_schedule"))
-    if sleep_noul is None:
-        return PersonaJudgeVerdict(
-            allow=False,
-            decision="drop",
-            score=0,
-            reason="fail_closed: 决策模型缺少有效 violates_sleep_or_schedule 概率",
-            source="decision_fail_closed",
-            trace_id=trace_id,
-        )
-
     repeat_noul = _extract_decision_unit_noul(answers.get("is_repetitive_unanswered"))
-    if repeat_noul is None:
-        return PersonaJudgeVerdict(
-            allow=False,
-            decision="drop",
-            score=0,
-            reason="fail_closed: 决策模型缺少有效 is_repetitive_unanswered 概率",
-            source="decision_fail_closed",
-            trace_id=trace_id,
-        )
-
     ooc_noul = _extract_decision_unit_noul(answers.get("has_unverified_or_remote_ooc"))
-    if ooc_noul is None:
-        return PersonaJudgeVerdict(
-            allow=False,
-            decision="drop",
-            score=0,
-            reason="fail_closed: 决策模型缺少有效 has_unverified_or_remote_ooc 概率",
-            source="decision_fail_closed",
-            trace_id=trace_id,
-        )
 
-    score_int = max(0, min(100, int(round(quality_noul * 100.0))))
-
+    # Inspect all parsed fields for explicit rejection signals BEFORE returning decision_fail_closed
+    # on any missing field, so a partial response carrying a real drop/violation is never misclassified
+    # as an upstream failure or degraded to send.
+    score_int = max(0, min(100, int(round(quality_noul * 100.0)))) if quality_noul is not None else 0
     violations: list[str] = []
-    if sleep_noul >= hard_reject_threshold:
+    if sleep_noul is not None and sleep_noul >= hard_reject_threshold:
         violations.append(f"违反睡眠或日程作息规则(p={sleep_noul:.2f})")
-    if repeat_noul >= hard_reject_threshold:
+    if repeat_noul is not None and repeat_noul >= hard_reject_threshold:
         violations.append(f"复读近期未回复主动消息(p={repeat_noul:.2f})")
-    if ooc_noul >= hard_reject_threshold:
+    if ooc_noul is not None and ooc_noul >= hard_reject_threshold:
         violations.append(f"存在无回执自称动作或同镇异地穿帮(p={ooc_noul:.2f})")
     if should_send_choice == "drop":
         violations.append("综合决策判定丢弃")
-    if score_int < min_score:
+    if quality_noul is not None and score_int < min_score:
         violations.append(f"人设质量分低于阈值({score_int}<{min_score})")
 
     if violations:
@@ -601,6 +599,61 @@ def interpret_persona_judge_decision(
             reason="；".join(violations),
             source="decision_persona_judge_drop",
             trace_id=trace_id,
+        )
+
+    if should_send_choice is None:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型缺少有效 should_send 选项",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+            is_parse_failure=True,
+        )
+
+    if quality_noul is None:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型缺少有效 quality_pass 概率",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+            is_parse_failure=True,
+        )
+
+    if sleep_noul is None:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型缺少有效 violates_sleep_or_schedule 概率",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+            is_parse_failure=True,
+        )
+
+    if repeat_noul is None:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型缺少有效 is_repetitive_unanswered 概率",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+            is_parse_failure=True,
+        )
+
+    if ooc_noul is None:
+        return PersonaJudgeVerdict(
+            allow=False,
+            decision="drop",
+            score=0,
+            reason="fail_closed: 决策模型缺少有效 has_unverified_or_remote_ooc 概率",
+            source="decision_fail_closed",
+            trace_id=trace_id,
+            is_parse_failure=True,
         )
 
     return PersonaJudgeVerdict(
@@ -685,7 +738,10 @@ class PersonaJudge:
                         True,
                     )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("PersonaJudge failed to read dynamic timeout from system_config: %s", exc)
+                logger.debug(
+                    "PersonaJudge failed to read dynamic timeout from system_config: err_type=%s",
+                    type(exc).__name__,
+                )
 
         return max(MIN_PERSONA_JUDGE_TIMEOUT_SECONDS, float(self.timeout_seconds)), False
 
@@ -798,6 +854,7 @@ class PersonaJudge:
             "manifest": decision_manifest,
             "character_id": character_id,
             "task": "persona_judge",
+            "fallback_on_partial_answers": False,
         }
         if timeout_is_explicit:
             candidate_kwargs["timeout_s"] = effective_timeout
@@ -850,9 +907,74 @@ class PersonaJudge:
                 return None
             trace_id = (
                 str(exc.detail["trace_id"])
-                if isinstance(exc.detail, dict) and exc.detail.get("trace_id")
+                if isinstance(exc.detail, Mapping) and exc.detail.get("trace_id")
                 else None
             )
+            # Check both partial_answers and primary_partial_answers on ANY AppError (not only
+            # ERR_DECISION_PARSE_ERROR) so a primary partial explicit drop followed by a fallback
+            # 429/timeout/partial parse failure can NEVER degrade to send.
+            partial_candidates: list[Mapping[str, Any]] = []
+            if isinstance(exc.detail, Mapping):
+                for key in ("partial_answers", "primary_partial_answers"):
+                    cand = exc.detail.get(key)
+                    if isinstance(cand, Mapping) and cand:
+                        partial_candidates.append(cand)
+            for partial_answers in partial_candidates:
+                partial_verdict = interpret_persona_judge_decision(
+                    partial_answers,
+                    min_score=effective_min_score,
+                    trace_id=trace_id,
+                )
+                if partial_verdict.source == "decision_persona_judge_drop":
+                    self._consecutive_timeouts = 0
+                    self._consecutive_failures = 0
+                    if intent == "user_promise":
+                        logger.info(
+                            "PersonaJudge dropped proactive draft via partial decision_default: "
+                            "character_id=%s intent=%s source=%s score=%d trace_id=%s",
+                            character_id,
+                            intent,
+                            partial_verdict.source,
+                            partial_verdict.score,
+                            trace_id,
+                        )
+                    else:
+                        logger.info(
+                            "PersonaJudge dropped proactive draft via partial decision_default: "
+                            "character_id=%s intent=%s source=%s score=%d trace_id=%s reason=%s",
+                            character_id,
+                            intent,
+                            partial_verdict.source,
+                            partial_verdict.score,
+                            trace_id,
+                            partial_verdict.reason,
+                        )
+                    return partial_verdict
+            if exc.code == "ERR_DECISION_PARSE_ERROR":
+                self._consecutive_failures += 1
+                log_fn = (
+                    logger.error
+                    if self._consecutive_failures >= CONSECUTIVE_FAILURE_ALERT_THRESHOLD
+                    else logger.warning
+                )
+                log_fn(
+                    "PersonaJudge decision fail-closed parse error (code=%s, consecutive_failures=%d, trace_id=%s): "
+                    "character_id=%s intent=%s",
+                    exc.code,
+                    self._consecutive_failures,
+                    trace_id,
+                    character_id,
+                    intent,
+                )
+                return PersonaJudgeVerdict(
+                    allow=False,
+                    decision="drop",
+                    score=0,
+                    reason=f"fail_closed: decision_default 解析异常 ({exc.code})",
+                    source="decision_fail_closed_parse",
+                    trace_id=trace_id,
+                    is_parse_failure=True,
+                )
             self._consecutive_failures += 1
             log_fn = (
                 logger.error
@@ -861,19 +983,18 @@ class PersonaJudge:
             )
             log_fn(
                 "PersonaJudge decision fail-closed drop (code=%s, consecutive_failures=%d, trace_id=%s): "
-                "character_id=%s intent=%s err=%s",
+                "character_id=%s intent=%s",
                 exc.code,
                 self._consecutive_failures,
                 trace_id,
                 character_id,
                 intent,
-                exc.message,
             )
             return PersonaJudgeVerdict(
                 allow=False,
                 decision="drop",
                 score=0,
-                reason=f"fail_closed: decision_default 人设审核异常 ({exc.code}: {exc.message})",
+                reason=f"fail_closed: decision_default 人设审核异常 ({exc.code})",
                 source="decision_fail_closed",
                 trace_id=trace_id,
             )
@@ -885,53 +1006,111 @@ class PersonaJudge:
                 else logger.warning
             )
             log_fn(
-                "PersonaJudge decision fail-closed drop (exception=%s, consecutive_failures=%d): "
-                "character_id=%s intent=%s err=%s",
+                "PersonaJudge decision fail-closed drop (err_type=%s, consecutive_failures=%d): "
+                "character_id=%s intent=%s",
                 type(exc).__name__,
                 self._consecutive_failures,
                 character_id,
                 intent,
-                exc,
             )
             return PersonaJudgeVerdict(
                 allow=False,
                 decision="drop",
                 score=0,
-                reason=f"fail_closed: decision_default 人设审核异常 ({type(exc).__name__}: {exc})",
+                reason=f"fail_closed: decision_default 人设审核异常 ({type(exc).__name__})",
                 source="decision_fail_closed",
             )
 
         answers, trace_id = _extract_decision_answers_and_trace(decision_res)
+        primary_partial = (
+            decision_res.get("primary_partial_answers")
+            if isinstance(decision_res, Mapping)
+            else getattr(decision_res, "primary_partial_answers", None)
+        )
+        if isinstance(primary_partial, Mapping) and primary_partial:
+            primary_verdict = interpret_persona_judge_decision(
+                primary_partial,
+                min_score=effective_min_score,
+                trace_id=trace_id,
+            )
+            if primary_verdict.source == "decision_persona_judge_drop":
+                self._consecutive_timeouts = 0
+                self._consecutive_failures = 0
+                if intent == "user_promise":
+                    logger.info(
+                        "PersonaJudge vetoed fallback decision via primary_partial_answers: "
+                        "character_id=%s intent=%s source=%s score=%d trace_id=%s",
+                        character_id,
+                        intent,
+                        primary_verdict.source,
+                        primary_verdict.score,
+                        trace_id,
+                    )
+                else:
+                    logger.info(
+                        "PersonaJudge vetoed fallback decision via primary_partial_answers: "
+                        "character_id=%s intent=%s source=%s score=%d trace_id=%s reason=%s",
+                        character_id,
+                        intent,
+                        primary_verdict.source,
+                        primary_verdict.score,
+                        trace_id,
+                        primary_verdict.reason,
+                    )
+                return primary_verdict
+
         verdict = interpret_persona_judge_decision(
             answers,
             min_score=effective_min_score,
             trace_id=trace_id,
         )
-        if verdict.source == "decision_fail_closed":
+        if verdict.source in ("decision_fail_closed", "decision_fail_closed_parse"):
             self._consecutive_failures += 1
-            logger.warning(
-                "PersonaJudge decision fail-closed parse error (consecutive_failures=%d, trace_id=%s): "
-                "character_id=%s intent=%s reason=%s",
-                self._consecutive_failures,
-                trace_id,
-                character_id,
-                intent,
-                verdict.reason,
-            )
+            if intent == "user_promise":
+                logger.warning(
+                    "PersonaJudge decision fail-closed parse error (consecutive_failures=%d, trace_id=%s): "
+                    "character_id=%s intent=%s source=%s",
+                    self._consecutive_failures,
+                    trace_id,
+                    character_id,
+                    intent,
+                    verdict.source,
+                )
+            else:
+                logger.warning(
+                    "PersonaJudge decision fail-closed parse error (consecutive_failures=%d, trace_id=%s): "
+                    "character_id=%s intent=%s reason=%s",
+                    self._consecutive_failures,
+                    trace_id,
+                    character_id,
+                    intent,
+                    verdict.reason,
+                )
         else:
             self._consecutive_timeouts = 0
             self._consecutive_failures = 0
 
         if not verdict.allow:
-            logger.info(
-                "PersonaJudge dropped proactive draft via decision_default: "
-                "character_id=%s intent=%s source=%s score=%d reason=%s",
-                character_id,
-                intent,
-                verdict.source,
-                verdict.score,
-                verdict.reason,
-            )
+            if intent == "user_promise":
+                logger.info(
+                    "PersonaJudge dropped proactive draft via decision_default: "
+                    "character_id=%s intent=%s source=%s score=%d trace_id=%s",
+                    character_id,
+                    intent,
+                    verdict.source,
+                    verdict.score,
+                    trace_id,
+                )
+            else:
+                logger.info(
+                    "PersonaJudge dropped proactive draft via decision_default: "
+                    "character_id=%s intent=%s source=%s score=%d reason=%s",
+                    character_id,
+                    intent,
+                    verdict.source,
+                    verdict.score,
+                    verdict.reason,
+                )
         return verdict
 
     async def _route_defines_explicit_max_tokens(self) -> bool:
@@ -999,12 +1178,19 @@ class PersonaJudge:
 
         claim_violation = detect_unverified_self_claim(draft, has_execution_receipt)
         if claim_violation is not None:
-            logger.info(
-                "PersonaJudge pre-guard blocked unverified self-claim: character_id=%s intent=%s reason=%s",
-                character_id,
-                intent,
-                claim_violation,
-            )
+            if intent == "user_promise":
+                logger.info(
+                    "PersonaJudge pre-guard blocked unverified self-claim: character_id=%s intent=%s source=unverified_claim_rule",
+                    character_id,
+                    intent,
+                )
+            else:
+                logger.info(
+                    "PersonaJudge pre-guard blocked unverified self-claim: character_id=%s intent=%s reason=%s",
+                    character_id,
+                    intent,
+                    claim_violation,
+                )
             return PersonaJudgeVerdict(
                 allow=False,
                 decision="drop",
@@ -1015,12 +1201,19 @@ class PersonaJudge:
 
         remote_violation = detect_remote_location_mismatch(draft)
         if remote_violation is not None:
-            logger.info(
-                "PersonaJudge pre-guard blocked remote-location phrasing: character_id=%s intent=%s reason=%s",
-                character_id,
-                intent,
-                remote_violation,
-            )
+            if intent == "user_promise":
+                logger.info(
+                    "PersonaJudge pre-guard blocked remote-location phrasing: character_id=%s intent=%s source=remote_location_rule",
+                    character_id,
+                    intent,
+                )
+            else:
+                logger.info(
+                    "PersonaJudge pre-guard blocked remote-location phrasing: character_id=%s intent=%s reason=%s",
+                    character_id,
+                    intent,
+                    remote_violation,
+                )
             return PersonaJudgeVerdict(
                 allow=False,
                 decision="drop",
@@ -1090,19 +1283,18 @@ class PersonaJudge:
             )
             log_fn(
                 "PersonaJudge decision fail-closed drop during route resolution "
-                "(code=%s, consecutive_failures=%d, trace_id=%s): character_id=%s intent=%s err=%s",
+                "(code=%s, consecutive_failures=%d, trace_id=%s): character_id=%s intent=%s",
                 exc.code,
                 self._consecutive_failures,
                 trace_id,
                 character_id,
                 intent,
-                exc.message,
             )
             return PersonaJudgeVerdict(
                 allow=False,
                 decision="drop",
                 score=0,
-                reason=f"fail_closed: decision_default 路由解析异常 ({exc.code}: {exc.message})",
+                reason=f"fail_closed: decision_default 路由解析异常 ({exc.code})",
                 source="decision_fail_closed",
                 trace_id=trace_id,
             )
@@ -1115,18 +1307,17 @@ class PersonaJudge:
             )
             log_fn(
                 "PersonaJudge decision fail-closed drop during route resolution "
-                "(exception=%s, consecutive_failures=%d): character_id=%s intent=%s err=%s",
+                "(err_type=%s, consecutive_failures=%d): character_id=%s intent=%s",
                 type(exc).__name__,
                 self._consecutive_failures,
                 character_id,
                 intent,
-                exc,
             )
             return PersonaJudgeVerdict(
                 allow=False,
                 decision="drop",
                 score=0,
-                reason=f"fail_closed: decision_default 路由解析异常 ({type(exc).__name__}: {exc})",
+                reason=f"fail_closed: decision_default 路由解析异常 ({type(exc).__name__})",
                 source="decision_fail_closed",
             )
 
@@ -1214,19 +1405,18 @@ class PersonaJudge:
                 else logger.warning
             )
             log_fn(
-                "PersonaJudge fail-closed drop (exception=%s, consecutive_failures=%d): "
-                "character_id=%s intent=%s err=%s",
+                "PersonaJudge fail-closed drop (err_type=%s, consecutive_failures=%d): "
+                "character_id=%s intent=%s",
                 type(exc).__name__,
                 self._consecutive_failures,
                 character_id,
                 intent,
-                exc,
             )
             return PersonaJudgeVerdict(
                 allow=False,
                 decision="drop",
                 score=0,
-                reason=f"fail_closed: persona_judge 调用异常 ({type(exc).__name__}: {exc})",
+                reason=f"fail_closed: persona_judge 调用异常 ({type(exc).__name__})",
                 source="fail_closed_error",
             )
 
@@ -1239,25 +1429,46 @@ class PersonaJudge:
         )
         if verdict.source == "fail_closed_parse":
             self._consecutive_failures += 1
-            logger.warning(
-                "PersonaJudge fail-closed parse error (consecutive_failures=%d): "
-                "character_id=%s intent=%s reason=%s",
-                self._consecutive_failures,
-                character_id,
-                intent,
-                verdict.reason,
-            )
+            if intent == "user_promise":
+                logger.warning(
+                    "PersonaJudge fail-closed parse error (consecutive_failures=%d, trace_id=%s): "
+                    "character_id=%s intent=%s source=%s",
+                    self._consecutive_failures,
+                    trace_id,
+                    character_id,
+                    intent,
+                    verdict.source,
+                )
+            else:
+                logger.warning(
+                    "PersonaJudge fail-closed parse error (consecutive_failures=%d): "
+                    "character_id=%s intent=%s reason=%s",
+                    self._consecutive_failures,
+                    character_id,
+                    intent,
+                    verdict.reason,
+                )
         else:
             self._consecutive_timeouts = 0
             self._consecutive_failures = 0
 
         if not verdict.allow:
-            logger.info(
-                "PersonaJudge dropped proactive draft: character_id=%s intent=%s source=%s score=%d reason=%s",
-                character_id,
-                intent,
-                verdict.source,
-                verdict.score,
-                verdict.reason,
-            )
+            if intent == "user_promise":
+                logger.info(
+                    "PersonaJudge dropped proactive draft: character_id=%s intent=%s source=%s score=%d trace_id=%s",
+                    character_id,
+                    intent,
+                    verdict.source,
+                    verdict.score,
+                    trace_id,
+                )
+            else:
+                logger.info(
+                    "PersonaJudge dropped proactive draft: character_id=%s intent=%s source=%s score=%d reason=%s",
+                    character_id,
+                    intent,
+                    verdict.source,
+                    verdict.score,
+                    verdict.reason,
+                )
         return verdict

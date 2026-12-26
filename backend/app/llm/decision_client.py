@@ -65,6 +65,8 @@ DECISION_CIRCUIT_FAILURE_THRESHOLD: int = 3
 DECISION_CIRCUIT_COOLDOWN_S: float = 30.0
 DECISION_TRANSIENT_RETRY_DELAY_S: float = 0.12
 DECISION_TRANSIENT_RETRY_MIN_REMAINING_S: float = 1.5
+DECISION_TRACE_PERSIST_MAX_TIMEOUT_S: float = 0.25
+DECISION_TRACE_PERSIST_MIN_REMAINING_S: float = 0.05
 
 DECISION_HTTP_MAX_CONNECTIONS: int = 24
 DECISION_HTTP_MAX_KEEPALIVE_CONNECTIONS: int = 12
@@ -142,6 +144,7 @@ class DecisionResult:
     trace_id: str
     usage: dict[str, Any] = field(default_factory=dict)
     latency_ms: int = 0
+    primary_partial_answers: dict[str, Any] | None = None
 
 
 _DECISION_TEST_QUESTIONS: dict[str, DecisionQuestion] = {
@@ -286,6 +289,182 @@ def _redact_diagnostic_text(
     return text.strip()[:limit]
 
 
+def _safe_parse_json_int(raw: str) -> int | float:
+    """Decode JSON integers safely without triggering Python's int_max_str_digits limit."""
+    stripped = raw.lstrip("-")
+    if len(stripped) > 300:
+        return float("-inf") if raw.startswith("-") else float("inf")
+    return int(raw)
+
+
+def _decode_decision_response_json(resp: httpx.Response) -> Any:
+    """Decode an upstream HTTP JSON response safely for arbitrarily large integers."""
+    raw_text = getattr(resp, "text", None)
+    if isinstance(raw_text, str):
+        return json.loads(raw_text, parse_int=_safe_parse_json_int)
+    return resp.json()
+
+
+def _skip_json_ws(text: str, pos: int) -> int:
+    """Advance ``pos`` past JSON whitespace characters."""
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t", "\r", "\n"):
+        pos += 1
+    return pos
+
+
+def _scan_json_string_end(text: str, start_quote: int) -> tuple[int, bool]:
+    """Scan linearly from opening ``"`` to index past closing ``"``, honoring JSON escapes."""
+    n = len(text)
+    pos = start_quote + 1
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\":
+            pos += 2
+            continue
+        if ch == '"':
+            return pos + 1, True
+        pos += 1
+    return n, False
+
+
+def _decode_json_string_slice(text: str, start_quote: int, end_pos: int, closed: bool) -> str:
+    """Decode a scanned JSON string slice (supports strings truncated right at EOF)."""
+    raw_slice = text[start_quote:end_pos]
+    try:
+        candidate = raw_slice if closed else f'{raw_slice}"'
+        decoded = json.loads(candidate)
+        if isinstance(decoded, str):
+            return decoded
+    except Exception:
+        pass
+    return text[start_quote + 1 : end_pos - 1] if closed else text[start_quote + 1 : end_pos]
+
+
+def _skip_json_value(text: str, pos: int) -> int:
+    """Skip one JSON value (string, nested object/array, or arbitrary-length primitive) in O(L)."""
+    n = len(text)
+    if pos >= n:
+        return n
+    ch = text[pos]
+    if ch == '"':
+        end_pos, _ = _scan_json_string_end(text, pos)
+        return end_pos
+    if ch in ("{", "["):
+        depth = 0
+        while pos < n:
+            cur = text[pos]
+            if cur == '"':
+                pos, _ = _scan_json_string_end(text, pos)
+                continue
+            if cur in ("{", "["):
+                depth += 1
+            elif cur in ("}", "]"):
+                depth -= 1
+                if depth <= 0:
+                    return pos + 1
+            pos += 1
+        return n
+    while pos < n and text[pos] not in (",", "}", "]", " ", "\t", "\r", "\n"):
+        pos += 1
+    return pos
+
+
+def _find_object_key_open_brace(text: str, obj_open_pos: int, target_key: str) -> int | None:
+    """Locate the opening ``{`` of direct key ``target_key`` inside the object at ``obj_open_pos``."""
+    n = len(text)
+    pos = obj_open_pos + 1
+    while pos < n:
+        pos = _skip_json_ws(text, pos)
+        if pos >= n or text[pos] == "}":
+            return None
+        if text[pos] == ",":
+            pos += 1
+            continue
+        if text[pos] != '"':
+            nxt = _skip_json_value(text, pos)
+            pos = nxt if nxt > pos else pos + 1
+            continue
+        key_end, key_closed = _scan_json_string_end(text, pos)
+        if not key_closed:
+            return None
+        key = _decode_json_string_slice(text, pos, key_end, True)
+        pos = _skip_json_ws(text, key_end)
+        if pos >= n or text[pos] != ":":
+            return None
+        pos = _skip_json_ws(text, pos + 1)
+        if pos >= n:
+            return None
+        if key == target_key and text[pos] == "{":
+            return pos
+        nxt = _skip_json_value(text, pos)
+        pos = nxt if nxt > pos else pos + 1
+    return None
+
+
+def _scan_should_send_object_for_drop(text: str, obj_open_pos: int) -> bool:
+    """Scan direct keys (rel_depth == 1) of a ``should_send`` object for ``choice == "drop"``."""
+    n = len(text)
+    pos = obj_open_pos + 1
+    while pos < n:
+        pos = _skip_json_ws(text, pos)
+        if pos >= n or text[pos] == "}":
+            return False
+        if text[pos] == ",":
+            pos += 1
+            continue
+        if text[pos] != '"':
+            nxt = _skip_json_value(text, pos)
+            pos = nxt if nxt > pos else pos + 1
+            continue
+        key_end, key_closed = _scan_json_string_end(text, pos)
+        if not key_closed:
+            return False
+        key = _decode_json_string_slice(text, pos, key_end, True)
+        pos = _skip_json_ws(text, key_end)
+        if pos >= n or text[pos] != ":":
+            return False
+        pos = _skip_json_ws(text, pos + 1)
+        if pos >= n:
+            return False
+        if key == "choice" and text[pos] == '"':
+            val_end, val_closed = _scan_json_string_end(text, pos)
+            val_str = _decode_json_string_slice(text, pos, val_end, val_closed)
+            if val_str.strip().lower() == "drop":
+                return True
+            pos = val_end
+            continue
+        nxt = _skip_json_value(text, pos)
+        pos = nxt if nxt > pos else pos + 1
+    return False
+
+
+def _extract_truncated_raw_drop_partial(
+    raw_text: Any,
+    expected_questions: Mapping[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Recover an explicit ``should_send=drop`` signal from truncated/unparseable JSON via O(N) scan."""
+    if not isinstance(raw_text, str) or not raw_text:
+        return {}
+    if not isinstance(expected_questions, Mapping) or "should_send" not in expected_questions:
+        return {}
+    allowed_choices = _expected_question_criteria(expected_questions.get("should_send"))
+    if allowed_choices is not None and not any(c.casefold() == "drop" for c in allowed_choices):
+        return {}
+    text = raw_text[1:] if raw_text.startswith("\ufeff") else raw_text
+    pos = _skip_json_ws(text, 0)
+    if pos >= len(text) or text[pos] != "{":
+        return {}
+    answers_open = _find_object_key_open_brace(text, pos, "answers")
+    if answers_open is not None:
+        should_send_open = _find_object_key_open_brace(text, answers_open, "should_send")
+    else:
+        should_send_open = _find_object_key_open_brace(text, pos, "should_send")
+    if should_send_open is not None and _scan_should_send_object_for_drop(text, should_send_open):
+        return {"should_send": {"type": "choice", "choice": "drop"}}
+    return {}
+
+
 def _extract_http_error_detail(
     resp: httpx.Response,
     limit: int = 240,
@@ -294,7 +473,7 @@ def _extract_http_error_detail(
 ) -> str:
     """Extract a concise redacted error detail snippet from an HTTP error response."""
     try:
-        data: Any = resp.json()
+        data: Any = _decode_decision_response_json(resp)
     except Exception:
         data = None
     if isinstance(data, dict):
@@ -512,9 +691,20 @@ def _parse_finite_float(
         )
     try:
         val = float(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
+        if isinstance(exc, OverflowError):
+            raise AppError(
+                "ERR_DECISION_PARSE_ERROR",
+                f"决策问题 '{qid}' 的 {field_name} 字段数值溢出",
+                status_code=502,
+                detail={"question_id": qid, "field": field_name},
+            ) from exc
+        try:
+            raw_preview = repr(raw)
+        except ValueError:
+            raw_preview = f"<{type(raw).__name__}>"
         safe_val = _redact_diagnostic_text(
-            repr(raw), limit=80, secrets_to_redact=secrets_to_redact
+            raw_preview, limit=80, secrets_to_redact=secrets_to_redact
         )
         raise AppError(
             "ERR_DECISION_PARSE_ERROR",
@@ -573,7 +763,7 @@ def _normalize_decision_usage(data: dict[str, Any]) -> dict[str, int]:
         try:
             num = int(val)
             return num if num >= 0 else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     in_tokens: int | None = None
@@ -690,6 +880,433 @@ def _expected_question_criteria(spec: Any) -> set[str] | None:
     return None
 
 
+_SAFE_PARTIAL_CHOICE_TOKENS: frozenset[str] = frozenset(
+    {"send", "drop", "yes", "no", "true", "false"}
+)
+_SAFE_PARTIAL_QID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _parse_single_decision_answer(
+    qid: str,
+    raw_ans: Any,
+    expected_spec: Any,
+    *,
+    secrets_to_redact: Iterable[str] = (),
+) -> DecisionAnswer:
+    """Strictly parse and validate one question answer from a decision response."""
+    if not isinstance(raw_ans, dict):
+        raise AppError(
+            "ERR_DECISION_PARSE_ERROR",
+            f"决策问题 '{qid}' 的答案不是有效的对象",
+            status_code=502,
+            detail={"question_id": qid},
+        )
+
+    raw_type_field = raw_ans.get("type")
+    raw_type = ""
+    if raw_type_field is not None:
+        if not isinstance(raw_type_field, str):
+            raise AppError(
+                "ERR_DECISION_PARSE_ERROR",
+                f"决策问题 '{qid}' 的 type 字段类型无效",
+                status_code=502,
+                detail={"question_id": qid, "field": "type"},
+            )
+        raw_type = raw_type_field.strip().lower()
+        if raw_type not in _SUPPORTED_DECISION_QUESTION_TYPES:
+            safe_type = _redact_diagnostic_text(
+                raw_type_field, limit=48, secrets_to_redact=secrets_to_redact
+            )
+            raise AppError(
+                "ERR_DECISION_PARSE_ERROR",
+                f"决策问题 '{qid}' 返回了不支持的答案类型: {safe_type or '<empty>'}",
+                status_code=502,
+                detail={"question_id": qid, "actual_type": safe_type},
+            )
+
+    exp_type = _expected_question_type(expected_spec)
+    if exp_type and exp_type not in _SUPPORTED_DECISION_QUESTION_TYPES:
+        raise AppError(
+            "ERR_DECISION_PARSE_ERROR",
+            f"决策问题 '{qid}' 的预期类型不受支持: {exp_type}",
+            status_code=502,
+            detail={"question_id": qid, "expected_type": exp_type},
+        )
+    if raw_type and exp_type and raw_type != exp_type:
+        raise AppError(
+            "ERR_DECISION_PARSE_ERROR",
+            f"决策问题 '{qid}' 的答案类型 '{raw_type}' 与预期类型 '{exp_type}' 不匹配",
+            status_code=502,
+            detail={"question_id": qid, "expected_type": exp_type, "actual_type": raw_type},
+        )
+
+    ans_type = raw_type or exp_type
+    if not ans_type:
+        if raw_ans.get("noul") is not None:
+            ans_type = "noul"
+        elif raw_ans.get("choice") is not None:
+            ans_type = "choice"
+        elif raw_ans.get("score") is not None:
+            ans_type = "score"
+        else:
+            raise AppError(
+                "ERR_DECISION_PARSE_ERROR",
+                f"决策问题 '{qid}' 缺少有效的答案类型及字段",
+                status_code=502,
+                detail={"question_id": qid},
+            )
+
+    noul_val: float | None = None
+    if raw_ans.get("noul") is not None:
+        noul_val = _parse_unit_probability(
+            raw_ans["noul"],
+            qid=qid,
+            field_name="noul",
+            secrets_to_redact=secrets_to_redact,
+        )
+
+    allowed_choices = _expected_question_criteria(expected_spec)
+
+    choice_val: str | None = None
+    if raw_ans.get("choice") is not None:
+        raw_choice = raw_ans["choice"]
+        if isinstance(raw_choice, (dict, list)):
+            raise AppError(
+                "ERR_DECISION_PARSE_ERROR",
+                f"决策问题 '{qid}' 的 choice 字段类型无效",
+                status_code=502,
+                detail={"question_id": qid, "field": "choice"},
+            )
+        if isinstance(raw_choice, bool):
+            bool_str = "true" if raw_choice else "false"
+            if allowed_choices is not None and bool_str in allowed_choices:
+                logger.info(
+                    "Decision choice for question '%s' coerced JSON bool %r -> %r",
+                    qid,
+                    raw_choice,
+                    bool_str,
+                )
+                choice_val = bool_str
+            else:
+                raise AppError(
+                    "ERR_DECISION_PARSE_ERROR",
+                    f"决策问题 '{qid}' 的 choice 字段类型无效",
+                    status_code=502,
+                    detail={"question_id": qid, "field": "choice"},
+                )
+        else:
+            choice_str = str(raw_choice).strip()
+            if not choice_str:
+                raise AppError(
+                    "ERR_DECISION_PARSE_ERROR",
+                    f"决策问题 '{qid}' 的 choice 字段不能为空",
+                    status_code=502,
+                    detail={"question_id": qid, "field": "choice"},
+                )
+            choice_val = choice_str
+
+    score_val: float | None = None
+    if raw_ans.get("score") is not None:
+        score_val = _parse_finite_float(
+            raw_ans["score"],
+            qid=qid,
+            field_name="score",
+            secrets_to_redact=secrets_to_redact,
+        )
+
+    confidence_val: float | None = None
+    if raw_ans.get("confidence") is not None:
+        confidence_val = _parse_unit_probability(
+            raw_ans["confidence"],
+            qid=qid,
+            field_name="confidence",
+            secrets_to_redact=secrets_to_redact,
+        )
+
+    probs_val: dict[str, float] | list[float] | None = None
+    raw_probs = raw_ans.get("probabilities")
+    if raw_probs is not None:
+        if isinstance(raw_probs, dict):
+            probs_val = {
+                str(k): _parse_unit_probability(
+                    v,
+                    qid=qid,
+                    field_name=f"probabilities[{k!r}]",
+                    secrets_to_redact=secrets_to_redact,
+                )
+                for k, v in raw_probs.items()
+            }
+        elif isinstance(raw_probs, list):
+            probs_val = [
+                _parse_unit_probability(
+                    v,
+                    qid=qid,
+                    field_name=f"probabilities[{idx}]",
+                    secrets_to_redact=secrets_to_redact,
+                )
+                for idx, v in enumerate(raw_probs)
+            ]
+        else:
+            raise AppError(
+                "ERR_DECISION_PARSE_ERROR",
+                f"决策问题 '{qid}' 的 probabilities 字段格式无效",
+                status_code=502,
+                detail={"question_id": qid, "field": "probabilities"},
+            )
+
+    if ans_type == "noul" and noul_val is None:
+        raise AppError(
+            "ERR_DECISION_PARSE_ERROR",
+            f"noul 决策问题 '{qid}' 缺少有效的 noul 概率值",
+            status_code=502,
+            detail={"question_id": qid, "expected_type": "noul"},
+        )
+    if ans_type == "choice":
+        if choice_val is None:
+            raise AppError(
+                "ERR_DECISION_PARSE_ERROR",
+                f"choice 决策问题 '{qid}' 缺少有效的 choice 选项值",
+                status_code=502,
+                detail={"question_id": qid, "expected_type": "choice"},
+            )
+        if allowed_choices is not None and choice_val not in allowed_choices:
+            cf_matches = [c for c in allowed_choices if c.casefold() == choice_val.casefold()]
+            if len(cf_matches) == 1:
+                canonical_choice = cf_matches[0]
+                logger.info(
+                    "Decision choice for question '%s' matched via case-fold: %r -> %r",
+                    qid,
+                    choice_val,
+                    canonical_choice,
+                )
+                choice_val = canonical_choice
+            else:
+                safe_choice = _redact_diagnostic_text(
+                    choice_val, limit=48, secrets_to_redact=secrets_to_redact
+                )
+                raise AppError(
+                    "ERR_DECISION_PARSE_ERROR",
+                    f"choice 决策问题 '{qid}' 返回了非法选项 '{safe_choice}'",
+                    status_code=502,
+                    detail={
+                        "question_id": qid,
+                        "expected_type": "choice",
+                        "choice": safe_choice,
+                        "allowed_choices": sorted(allowed_choices),
+                    },
+                )
+    if ans_type == "score" and score_val is None:
+        raise AppError(
+            "ERR_DECISION_PARSE_ERROR",
+            f"score 决策问题 '{qid}' 缺少有效的 score 数值",
+            status_code=502,
+            detail={"question_id": qid, "expected_type": "score"},
+        )
+
+    return DecisionAnswer(
+        type=ans_type,
+        noul=noul_val,
+        choice=choice_val,
+        probabilities=probs_val,
+        score=score_val,
+        confidence=confidence_val,
+    )
+
+
+def _try_parse_unit_probability(raw: Any) -> float | None:
+    """Best-effort parse of a finite probability in [0, 1] without raising."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(val) or val < -_PROB_EPSILON or val > 1.0 + _PROB_EPSILON:
+        return None
+    return max(0.0, min(1.0, val))
+
+
+def _match_safe_partial_choice(
+    raw_choice: Any,
+    *,
+    allowed_choices: set[str] | None,
+) -> str | None:
+    """Validate a choice string against ``allowed_choices`` or fixed safe tokens."""
+    if not isinstance(raw_choice, str):
+        return None
+    choice_str = raw_choice.strip()
+    if not choice_str:
+        return None
+    if allowed_choices is not None:
+        if choice_str in allowed_choices:
+            return choice_str
+        cf_matches = [c for c in allowed_choices if c.casefold() == choice_str.casefold()]
+        return cf_matches[0] if len(cf_matches) == 1 else None
+    norm = choice_str.lower()
+    return norm if norm in _SAFE_PARTIAL_CHOICE_TOKENS else None
+
+
+def _filter_safe_partial_probabilities(
+    raw_probs: Any,
+    *,
+    allowed_choices: set[str] | None,
+) -> dict[str, float] | list[float] | None:
+    """Best-effort extract safe allowlisted probabilities without leaking unknown keys."""
+    if isinstance(raw_probs, list):
+        vals: list[float] = []
+        for item in raw_probs:
+            p = _try_parse_unit_probability(item)
+            if p is None:
+                return None
+            vals.append(p)
+        return vals or None
+    if not isinstance(raw_probs, dict):
+        return None
+    safe_probs: dict[str, float] = {}
+    if allowed_choices is not None:
+        cf_allowed: dict[str, str] = {}
+        ambiguous_cf: set[str] = set()
+        for c in allowed_choices:
+            cf = c.casefold()
+            if cf in cf_allowed and cf_allowed[cf] != c:
+                ambiguous_cf.add(cf)
+            else:
+                cf_allowed[cf] = c
+        for k, v in raw_probs.items():
+            p = _try_parse_unit_probability(v)
+            if p is None:
+                continue
+            k_str = str(k).strip()
+            if k_str in allowed_choices:
+                safe_probs[k_str] = p
+            else:
+                cf = k_str.casefold()
+                if cf in cf_allowed and cf not in ambiguous_cf:
+                    safe_probs.setdefault(cf_allowed[cf], p)
+    else:
+        for k, v in raw_probs.items():
+            p = _try_parse_unit_probability(v)
+            if p is None:
+                continue
+            k_norm = str(k).strip().lower()
+            if k_norm in _SAFE_PARTIAL_CHOICE_TOKENS:
+                safe_probs[k_norm] = p
+    return safe_probs or None
+
+
+def _extract_safe_partial_from_raw(
+    raw_ans: Any,
+    *,
+    expected_spec: Any,
+) -> dict[str, Any] | None:
+    """Extract validated primary signal (choice or noul) from a raw answer dict when auxiliary fields fail.
+
+    Ensures an explicit ``drop`` or high-risk probability is preserved even if ``confidence`` or
+    ``probabilities`` fails strict validation. Never emits unvalidated free text or unknown keys.
+    """
+    if not isinstance(raw_ans, dict):
+        return None
+
+    exp_type = _expected_question_type(expected_spec)
+    raw_type_field = raw_ans.get("type")
+    raw_type = raw_type_field.strip().lower() if isinstance(raw_type_field, str) else ""
+    allowed_choices = _expected_question_criteria(expected_spec)
+
+    is_choice_q = (
+        exp_type == "choice"
+        or (not exp_type and raw_type == "choice")
+        or (not exp_type and not raw_type and raw_ans.get("choice") is not None)
+    )
+    if is_choice_q:
+        mapped_choice = _match_safe_partial_choice(
+            raw_ans.get("choice"),
+            allowed_choices=allowed_choices,
+        )
+        safe_probs = _filter_safe_partial_probabilities(
+            raw_ans.get("probabilities"),
+            allowed_choices=allowed_choices,
+        )
+        has_labeled_probs = isinstance(safe_probs, dict) and bool(safe_probs)
+        if mapped_choice is None and not has_labeled_probs:
+            return None
+        item: dict[str, Any] = {"type": "choice"}
+        if mapped_choice is not None:
+            item["choice"] = mapped_choice
+        if safe_probs is not None and (mapped_choice is not None or has_labeled_probs):
+            item["probabilities"] = safe_probs
+        return item
+
+    is_noul_q = (
+        exp_type == "noul"
+        or (not exp_type and raw_type in ("noul", "probability"))
+        or (not exp_type and not raw_type and raw_ans.get("noul") is not None)
+    )
+    if is_noul_q:
+        noul_val = _try_parse_unit_probability(raw_ans.get("noul"))
+        if noul_val is None:
+            return None
+        return {"type": "noul", "noul": noul_val}
+
+    return None
+
+
+def _summarize_partial_answer(
+    ans: DecisionAnswer,
+    *,
+    allowed_choices: set[str] | None = None,
+) -> dict[str, Any]:
+    """Build a safe structured summary (type/choice/noul/probabilities only; zero raw text)."""
+    item: dict[str, Any] = {"type": ans.type}
+    if ans.type == "choice" and ans.choice is not None:
+        mapped_choice = _match_safe_partial_choice(
+            ans.choice,
+            allowed_choices=allowed_choices,
+        )
+        if mapped_choice is not None:
+            item["choice"] = mapped_choice
+    if ans.noul is not None:
+        item["noul"] = float(ans.noul)
+    if ans.probabilities is not None:
+        safe_probs = _filter_safe_partial_probabilities(
+            ans.probabilities,
+            allowed_choices=allowed_choices,
+        )
+        if safe_probs is not None:
+            item["probabilities"] = safe_probs
+    return item
+
+
+def _summarize_partial_answers(
+    answers: dict[str, DecisionAnswer],
+    *,
+    expected_map: dict[str, Any],
+    raw_answers: Mapping[str, Any] | None = None,
+    candidate_qids: Iterable[str] = (),
+) -> dict[str, dict[str, Any]]:
+    """Summarize validly parsed answers plus safe primary signals from partially invalid items."""
+    summary: dict[str, dict[str, Any]] = {}
+    has_expected = bool(expected_map)
+    for qid, ans in answers.items():
+        if not has_expected and not _SAFE_PARTIAL_QID_RE.fullmatch(qid):
+            continue
+        allowed_choices = _expected_question_criteria(expected_map.get(qid))
+        summary[qid] = _summarize_partial_answer(ans, allowed_choices=allowed_choices)
+
+    if isinstance(raw_answers, Mapping):
+        for qid in candidate_qids:
+            if qid in summary:
+                continue
+            if not has_expected and not _SAFE_PARTIAL_QID_RE.fullmatch(qid):
+                continue
+            extracted = _extract_safe_partial_from_raw(
+                raw_answers.get(qid),
+                expected_spec=expected_map.get(qid),
+            )
+            if extracted is not None:
+                summary[qid] = extracted
+    return summary
+
+
 def parse_decision_response(
     data: dict[str, Any],
     expected_questions: dict[str, Any],
@@ -701,6 +1318,8 @@ def parse_decision_response(
     Returns ``(answers_by_qid, normalized_usage)``.
     Raises ``AppError("ERR_DECISION_PARSE_ERROR", ...)`` on malformed payload, missing answers,
     unsupported/mismatched answer types, out-of-criteria choices, or out-of-range numeric probabilities.
+    When ``answers`` contains some valid expected items alongside missing/invalid ones, attaches a
+    sanitized ``detail["partial_answers"]`` summary so callers can still detect explicit rejections.
     """
     if not isinstance(data, dict):
         raise AppError(
@@ -731,239 +1350,56 @@ def parse_decision_response(
         )
 
     expected_map = expected_questions if isinstance(expected_questions, dict) else {}
+    missing: list[str] = []
     if expected_map:
-        missing = [str(qid) for qid in expected_map if str(qid) not in raw_answers]
-        if missing:
-            raise AppError(
-                "ERR_DECISION_PARSE_ERROR",
-                f"决策模型响应缺少预期问题答案: {', '.join(missing)}",
-                status_code=502,
-                detail={"missing_questions": missing},
-            )
-        target_qids = [str(qid) for qid in expected_map]
+        expected_qids = [str(qid) for qid in expected_map]
+        missing = [qid for qid in expected_qids if qid not in raw_answers]
+        present_qids = [qid for qid in expected_qids if qid in raw_answers]
     else:
-        target_qids = [str(qid) for qid in raw_answers]
+        present_qids = [str(qid) for qid in raw_answers]
 
     parsed_answers: dict[str, DecisionAnswer] = {}
-    for qid in target_qids:
-        raw_ans = raw_answers.get(qid)
-        if not isinstance(raw_ans, dict):
-            raise AppError(
-                "ERR_DECISION_PARSE_ERROR",
-                f"决策问题 '{qid}' 的答案不是有效的对象",
-                status_code=502,
-                detail={"question_id": qid},
-            )
-
-        raw_type_field = raw_ans.get("type")
-        raw_type = ""
-        if raw_type_field is not None:
-            if not isinstance(raw_type_field, str):
-                raise AppError(
-                    "ERR_DECISION_PARSE_ERROR",
-                    f"决策问题 '{qid}' 的 type 字段类型无效",
-                    status_code=502,
-                    detail={"question_id": qid, "field": "type"},
-                )
-            raw_type = raw_type_field.strip().lower()
-            if raw_type not in _SUPPORTED_DECISION_QUESTION_TYPES:
-                safe_type = _redact_diagnostic_text(
-                    raw_type_field, limit=48, secrets_to_redact=secrets_to_redact
-                )
-                raise AppError(
-                    "ERR_DECISION_PARSE_ERROR",
-                    f"决策问题 '{qid}' 返回了不支持的答案类型: {safe_type or '<empty>'}",
-                    status_code=502,
-                    detail={"question_id": qid, "actual_type": safe_type},
-                )
-
-        exp_type = _expected_question_type(expected_map.get(qid))
-        if exp_type and exp_type not in _SUPPORTED_DECISION_QUESTION_TYPES:
-            raise AppError(
-                "ERR_DECISION_PARSE_ERROR",
-                f"决策问题 '{qid}' 的预期类型不受支持: {exp_type}",
-                status_code=502,
-                detail={"question_id": qid, "expected_type": exp_type},
-            )
-        if raw_type and exp_type and raw_type != exp_type:
-            raise AppError(
-                "ERR_DECISION_PARSE_ERROR",
-                f"决策问题 '{qid}' 的答案类型 '{raw_type}' 与预期类型 '{exp_type}' 不匹配",
-                status_code=502,
-                detail={"question_id": qid, "expected_type": exp_type, "actual_type": raw_type},
-            )
-
-        ans_type = raw_type or exp_type
-        if not ans_type:
-            if raw_ans.get("noul") is not None:
-                ans_type = "noul"
-            elif raw_ans.get("choice") is not None:
-                ans_type = "choice"
-            elif raw_ans.get("score") is not None:
-                ans_type = "score"
-            else:
-                raise AppError(
-                    "ERR_DECISION_PARSE_ERROR",
-                    f"决策问题 '{qid}' 缺少有效的答案类型及字段",
-                    status_code=502,
-                    detail={"question_id": qid},
-                )
-
-        noul_val: float | None = None
-        if raw_ans.get("noul") is not None:
-            noul_val = _parse_unit_probability(
-                raw_ans["noul"],
-                qid=qid,
-                field_name="noul",
+    first_error: AppError | None = None
+    for qid in present_qids:
+        try:
+            parsed_answers[qid] = _parse_single_decision_answer(
+                qid,
+                raw_answers.get(qid),
+                expected_map.get(qid),
                 secrets_to_redact=secrets_to_redact,
             )
+        except AppError as exc:
+            if first_error is None:
+                first_error = exc
 
-        allowed_choices = _expected_question_criteria(expected_map.get(qid))
-
-        choice_val: str | None = None
-        if raw_ans.get("choice") is not None:
-            raw_choice = raw_ans["choice"]
-            if isinstance(raw_choice, (dict, list)):
-                raise AppError(
-                    "ERR_DECISION_PARSE_ERROR",
-                    f"决策问题 '{qid}' 的 choice 字段类型无效",
-                    status_code=502,
-                    detail={"question_id": qid, "field": "choice"},
-                )
-            if isinstance(raw_choice, bool):
-                bool_str = "true" if raw_choice else "false"
-                if allowed_choices is not None and bool_str in allowed_choices:
-                    logger.info(
-                        "Decision choice for question '%s' coerced JSON bool %r -> %r",
-                        qid,
-                        raw_choice,
-                        bool_str,
-                    )
-                    choice_val = bool_str
-                else:
-                    raise AppError(
-                        "ERR_DECISION_PARSE_ERROR",
-                        f"决策问题 '{qid}' 的 choice 字段类型无效",
-                        status_code=502,
-                        detail={"question_id": qid, "field": "choice"},
-                    )
-            else:
-                choice_str = str(raw_choice).strip()
-                if not choice_str:
-                    raise AppError(
-                        "ERR_DECISION_PARSE_ERROR",
-                        f"决策问题 '{qid}' 的 choice 字段不能为空",
-                        status_code=502,
-                        detail={"question_id": qid, "field": "choice"},
-                    )
-                choice_val = choice_str
-
-        score_val: float | None = None
-        if raw_ans.get("score") is not None:
-            score_val = _parse_finite_float(
-                raw_ans["score"],
-                qid=qid,
-                field_name="score",
-                secrets_to_redact=secrets_to_redact,
-            )
-
-        confidence_val: float | None = None
-        if raw_ans.get("confidence") is not None:
-            confidence_val = _parse_unit_probability(
-                raw_ans["confidence"],
-                qid=qid,
-                field_name="confidence",
-                secrets_to_redact=secrets_to_redact,
-            )
-
-        probs_val: dict[str, float] | list[float] | None = None
-        raw_probs = raw_ans.get("probabilities")
-        if raw_probs is not None:
-            if isinstance(raw_probs, dict):
-                probs_val = {
-                    str(k): _parse_unit_probability(
-                        v,
-                        qid=qid,
-                        field_name=f"probabilities[{k!r}]",
-                        secrets_to_redact=secrets_to_redact,
-                    )
-                    for k, v in raw_probs.items()
-                }
-            elif isinstance(raw_probs, list):
-                probs_val = [
-                    _parse_unit_probability(
-                        v,
-                        qid=qid,
-                        field_name=f"probabilities[{idx}]",
-                        secrets_to_redact=secrets_to_redact,
-                    )
-                    for idx, v in enumerate(raw_probs)
-                ]
-            else:
-                raise AppError(
-                    "ERR_DECISION_PARSE_ERROR",
-                    f"决策问题 '{qid}' 的 probabilities 字段格式无效",
-                    status_code=502,
-                    detail={"question_id": qid, "field": "probabilities"},
-                )
-
-        if ans_type == "noul" and noul_val is None:
-            raise AppError(
-                "ERR_DECISION_PARSE_ERROR",
-                f"noul 决策问题 '{qid}' 缺少有效的 noul 概率值",
-                status_code=502,
-                detail={"question_id": qid, "expected_type": "noul"},
-            )
-        if ans_type == "choice":
-            if choice_val is None:
-                raise AppError(
-                    "ERR_DECISION_PARSE_ERROR",
-                    f"choice 决策问题 '{qid}' 缺少有效的 choice 选项值",
-                    status_code=502,
-                    detail={"question_id": qid, "expected_type": "choice"},
-                )
-            if allowed_choices is not None and choice_val not in allowed_choices:
-                cf_matches = [c for c in allowed_choices if c.casefold() == choice_val.casefold()]
-                if len(cf_matches) == 1:
-                    canonical_choice = cf_matches[0]
-                    logger.info(
-                        "Decision choice for question '%s' matched via case-fold: %r -> %r",
-                        qid,
-                        choice_val,
-                        canonical_choice,
-                    )
-                    choice_val = canonical_choice
-                else:
-                    safe_choice = _redact_diagnostic_text(
-                        choice_val, limit=48, secrets_to_redact=secrets_to_redact
-                    )
-                    raise AppError(
-                        "ERR_DECISION_PARSE_ERROR",
-                        f"choice 决策问题 '{qid}' 返回了非法选项 '{safe_choice}'",
-                        status_code=502,
-                        detail={
-                            "question_id": qid,
-                            "expected_type": "choice",
-                            "choice": safe_choice,
-                            "allowed_choices": sorted(allowed_choices),
-                        },
-                    )
-        if ans_type == "score" and score_val is None:
-            raise AppError(
-                "ERR_DECISION_PARSE_ERROR",
-                f"score 决策问题 '{qid}' 缺少有效的 score 数值",
-                status_code=502,
-                detail={"question_id": qid, "expected_type": "score"},
-            )
-
-        parsed_answers[qid] = DecisionAnswer(
-            type=ans_type,
-            noul=noul_val,
-            choice=choice_val,
-            probabilities=probs_val,
-            score=score_val,
-            confidence=confidence_val,
+    if missing:
+        partial_answers = _summarize_partial_answers(
+            parsed_answers,
+            expected_map=expected_map,
+            raw_answers=raw_answers,
+            candidate_qids=present_qids,
         )
+        raise AppError(
+            "ERR_DECISION_PARSE_ERROR",
+            f"决策模型响应缺少预期问题答案: {', '.join(missing)}",
+            status_code=502,
+            detail={
+                "missing_questions": missing,
+                "partial_answers": partial_answers,
+            },
+        )
+
+    if first_error is not None:
+        partial_answers = _summarize_partial_answers(
+            parsed_answers,
+            expected_map=expected_map,
+            raw_answers=raw_answers,
+            candidate_qids=present_qids,
+        )
+        detail = dict(first_error.detail) if isinstance(first_error.detail, dict) else {}
+        detail["partial_answers"] = partial_answers
+        first_error.detail = detail
+        raise first_error
 
     usage = _normalize_decision_usage(data)
     return parsed_answers, usage
@@ -1945,6 +2381,29 @@ class DecisionClient:
             detail={"protocol": protocol},
         )
 
+    @staticmethod
+    def _compute_trace_timeout_s(deadline: float | None) -> float:
+        """Compute bounded trace persistence budget; returns 0.0 when remaining budget is tight."""
+        if deadline is None:
+            return DECISION_TRACE_PERSIST_MAX_TIMEOUT_S
+        remaining = deadline - time.monotonic()
+        if remaining <= DECISION_TRACE_PERSIST_MIN_REMAINING_S:
+            return 0.0
+        return min(DECISION_TRACE_PERSIST_MAX_TIMEOUT_S, remaining * 0.2)
+
+    def _is_trace_write_lock_busy(self) -> bool:
+        """Return True when the trace DB's asyncio write lock is currently held by another task."""
+        inspector_db = getattr(self.wire_inspector, "db", None)
+        db_obj = inspector_db if inspector_db is not None else self.db
+        write_lock = getattr(db_obj, "_write_lock", None)
+        locked_fn = getattr(write_lock, "locked", None)
+        if callable(locked_fn):
+            try:
+                return bool(locked_fn())
+            except Exception:
+                return False
+        return False
+
     async def _record_trace_safe(
         self,
         *,
@@ -1957,26 +2416,67 @@ class DecisionClient:
         wire_request: dict[str, Any],
         response_meta: dict[str, Any],
         status: str,
+        timeout_s: float | None = None,
     ) -> str:
-        try:
-            return await self.wire_inspector.record_trace(
-                trace_id=trace_id,
-                purpose=purpose,
-                character_id=character_id,
-                provider_id=provider_id,
-                model_id=model_id,
-                manifest=manifest,
-                wire_request=wire_request,
-                response_meta=response_meta,
-                status=status,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to persist decision trace (trace_id=%s, purpose=%s, status=%s): %s",
+        if self._is_trace_write_lock_busy():
+            logger.debug(
+                "Skipped decision trace persistence (db write lock busy): "
+                "trace_id=%s purpose=%s status=%s",
                 trace_id,
                 purpose,
                 status,
-                _redact_diagnostic_text(exc),
+            )
+            return trace_id
+
+        if timeout_s is not None:
+            try:
+                eff_trace_timeout = min(DECISION_TRACE_PERSIST_MAX_TIMEOUT_S, float(timeout_s))
+            except (TypeError, ValueError, OverflowError):
+                eff_trace_timeout = 0.0
+            if not math.isfinite(eff_trace_timeout) or eff_trace_timeout <= 0.0:
+                logger.debug(
+                    "Skipped decision trace persistence (tight deadline budget): "
+                    "trace_id=%s purpose=%s status=%s",
+                    trace_id,
+                    purpose,
+                    status,
+                )
+                return trace_id
+        else:
+            eff_trace_timeout = DECISION_TRACE_PERSIST_MAX_TIMEOUT_S
+
+        try:
+            return await asyncio.wait_for(
+                self.wire_inspector.record_trace(
+                    trace_id=trace_id,
+                    purpose=purpose,
+                    character_id=character_id,
+                    provider_id=provider_id,
+                    model_id=model_id,
+                    manifest=manifest,
+                    wire_request=wire_request,
+                    response_meta=response_meta,
+                    status=status,
+                ),
+                timeout=eff_trace_timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Skipped decision trace persistence after %.3fs timeout "
+                "(trace_id=%s, purpose=%s, status=%s)",
+                eff_trace_timeout,
+                trace_id,
+                purpose,
+                status,
+            )
+            return trace_id
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist decision trace (trace_id=%s, purpose=%s, status=%s, err_type=%s)",
+                trace_id,
+                purpose,
+                status,
+                type(exc).__name__,
             )
             return trace_id
 
@@ -1991,6 +2491,7 @@ class DecisionClient:
         manifest: dict[str, Any],
         wire_request: dict[str, Any],
         response_meta: dict[str, Any],
+        timeout_s: float | None = None,
     ) -> None:
         """Write an aborted trace protected by ``asyncio.shield`` without masking caller cancellation."""
         try:
@@ -2005,6 +2506,7 @@ class DecisionClient:
                     wire_request=wire_request,
                     response_meta=response_meta,
                     status="aborted",
+                    timeout_s=timeout_s,
                 )
             )
         except (asyncio.CancelledError, Exception):
@@ -2024,7 +2526,7 @@ class DecisionClient:
             raw_status = detail.get("upstream_status")
             try:
                 status_int = int(raw_status) if raw_status is not None else exc.status_code
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return False
             return status_int >= 500 or status_int in (429, 408)
         return False
@@ -2044,6 +2546,7 @@ class DecisionClient:
         extra_meta: dict[str, Any],
         character_id: str | None = None,
         error_trace_sink: dict[str, Any] | None = None,
+        trace_deadline: float | None = None,
     ) -> DecisionResult:
         protocol = str(target["protocol"])
         provider_protocol = str(target.get("provider_protocol") or protocol)
@@ -2075,6 +2578,12 @@ class DecisionClient:
         if provider_protocol != protocol:
             trace_manifest["provider_protocol"] = provider_protocol
 
+        effective_trace_deadline = (
+            trace_deadline
+            if trace_deadline is not None
+            else (time.monotonic() + max(0.5, float(eff_timeout)))
+        )
+
         async def _emit_error_trace(response_meta: dict[str, Any]) -> None:
             if error_trace_sink is not None:
                 error_trace_sink.clear()
@@ -2092,6 +2601,11 @@ class DecisionClient:
                     }
                 )
                 return
+            err_trace_timeout = (
+                DECISION_TRACE_PERSIST_MAX_TIMEOUT_S
+                if response_meta.get("error_code") == "ERR_DECISION_QUEUE_TIMEOUT"
+                else self._compute_trace_timeout_s(effective_trace_deadline)
+            )
             await self._record_trace_safe(
                 trace_id=trace_id,
                 purpose=purpose,
@@ -2102,6 +2616,7 @@ class DecisionClient:
                 wire_request=wire_request,
                 response_meta=response_meta,
                 status="error",
+                timeout_s=err_trace_timeout,
             )
 
         async def _raise_circuit_open(
@@ -2314,6 +2829,7 @@ class DecisionClient:
                         "latency_ms": latency_ms,
                         "reason": "cancelled",
                     },
+                    timeout_s=self._compute_trace_timeout_s(effective_trace_deadline),
                 )
                 raise
             except httpx.TimeoutException as exc:
@@ -2426,21 +2942,28 @@ class DecisionClient:
                 raise err
 
             try:
-                payload = resp.json()
+                payload = _decode_decision_response_json(resp)
             except Exception as exc:
                 self._release_circuit_probe(provider_id, model_id, probe_token)
                 probe_token = None
+                err_detail: dict[str, Any] = {
+                    "purpose": purpose,
+                    "provider_id": provider_id,
+                    "model_id": model_id,
+                    "protocol": protocol,
+                    "trace_id": trace_id,
+                }
+                truncated_partial = _extract_truncated_raw_drop_partial(
+                    getattr(resp, "text", None),
+                    expected_questions,
+                )
+                if truncated_partial:
+                    err_detail["partial_answers"] = truncated_partial
                 err = AppError(
                     "ERR_DECISION_PARSE_ERROR",
                     "决策模型上游返回 200 但响应不是合法 JSON",
                     status_code=502,
-                    detail={
-                        "purpose": purpose,
-                        "provider_id": provider_id,
-                        "model_id": model_id,
-                        "protocol": protocol,
-                        "trace_id": trace_id,
-                    },
+                    detail=err_detail,
                 )
                 await _emit_error_trace(
                     {
@@ -2467,6 +2990,13 @@ class DecisionClient:
                     exc.message, limit=300, secrets_to_redact=req_secrets
                 )
                 exc.message = safe_parse_err
+                detail = dict(exc.detail) if isinstance(exc.detail, dict) else {}
+                detail.setdefault("purpose", purpose)
+                detail.setdefault("provider_id", provider_id)
+                detail.setdefault("model_id", model_id)
+                detail.setdefault("protocol", protocol)
+                detail.setdefault("trace_id", trace_id)
+                exc.detail = detail
                 await _emit_error_trace(
                     {
                         **extra_meta,
@@ -2501,6 +3031,7 @@ class DecisionClient:
                 wire_request=wire_request,
                 response_meta=ok_meta,
                 status="ok",
+                timeout_s=self._compute_trace_timeout_s(effective_trace_deadline),
             )
             return DecisionResult(
                 answers=answers,
@@ -2531,7 +3062,7 @@ class DecisionClient:
                         and DECISION_ROUTE_MIN_TIMEOUT_S <= parsed <= DECISION_ROUTE_MAX_TIMEOUT_S
                     ):
                         return parsed
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     pass
         return DEFAULT_DECISION_TIMEOUT_S
 
@@ -2545,10 +3076,32 @@ class DecisionClient:
         cancel_event: asyncio.Event | None = None,
         manifest: dict[str, Any] | None = None,
         allow_fallback: bool = True,
+        fallback_on_partial_answers: bool = True,
         character_id: str | None = None,
         task: str | None = None,
     ) -> DecisionResult:
         """Execute a structured decision query against the configured decision model route."""
+        decide_started_at = time.monotonic()
+        raw_caller_timeout: float | None = None
+        if timeout_s is not None and not isinstance(timeout_s, bool):
+            try:
+                parsed_timeout = float(timeout_s)
+                if math.isfinite(parsed_timeout) and parsed_timeout > 0.0:
+                    raw_caller_timeout = parsed_timeout
+            except (TypeError, ValueError, OverflowError):
+                pass
+        initial_eff_timeout = (
+            max(0.5, raw_caller_timeout)
+            if raw_caller_timeout is not None
+            else DEFAULT_DECISION_TIMEOUT_S
+        )
+        overall_deadline = decide_started_at + initial_eff_timeout
+        trace_deadline = decide_started_at + (
+            min(initial_eff_timeout, raw_caller_timeout)
+            if raw_caller_timeout is not None
+            else initial_eff_timeout
+        )
+
         purpose = _validate_decision_purpose(purpose, caller="decide")
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Decision call cancelled before start")
@@ -2564,7 +3117,9 @@ class DecisionClient:
             )
 
         eff_timeout = self._resolve_effective_timeout(timeout_s, route.get("params") or {})
-        overall_deadline = time.monotonic() + eff_timeout
+        if timeout_s is None:
+            overall_deadline = decide_started_at + eff_timeout
+            trace_deadline = overall_deadline
         base_manifest = dict(manifest) if isinstance(manifest, dict) else {}
         if isinstance(task, str) and task.strip():
             base_manifest["task"] = task.strip()
@@ -2592,8 +3147,17 @@ class DecisionClient:
                 extra_meta={"attempt_role": "primary"},
                 character_id=clean_char_id,
                 error_trace_sink=primary_error_sink,
+                trace_deadline=trace_deadline,
             )
         except AppError as primary_exc:
+            primary_partial_answers: dict[str, Any] | None = None
+            if (
+                isinstance(primary_exc.detail, dict)
+                and isinstance(primary_exc.detail.get("partial_answers"), dict)
+                and primary_exc.detail["partial_answers"]
+            ):
+                primary_partial_answers = dict(primary_exc.detail["partial_answers"])
+
             can_fallback = fallback_target is not None and self._is_fallback_eligible(primary_exc)
             if (
                 can_fallback
@@ -2601,6 +3165,21 @@ class DecisionClient:
                 and (fallback_target["provider_id"], fallback_target["model_id"])
                 == (route["provider_id"], route["model_id"])
             ):
+                can_fallback = False
+            if (
+                can_fallback
+                and not fallback_on_partial_answers
+                and primary_exc.code == "ERR_DECISION_PARSE_ERROR"
+                and primary_partial_answers
+            ):
+                logger.info(
+                    "Decision fallback skipped due to primary partial_answers "
+                    "(purpose=%s, provider=%s, model=%s, partial_count=%d)",
+                    purpose,
+                    route["provider_id"],
+                    route["model_id"],
+                    len(primary_partial_answers),
+                )
                 can_fallback = False
 
             cancelled_before_fb = bool(cancel_event is not None and cancel_event.is_set())
@@ -2613,6 +3192,11 @@ class DecisionClient:
                         "provider_id": fallback_target["provider_id"],
                         "model_id": fallback_target["model_id"],
                     }
+                sink_trace_timeout = (
+                    DECISION_TRACE_PERSIST_MAX_TIMEOUT_S
+                    if primary_exc.code == "ERR_DECISION_QUEUE_TIMEOUT"
+                    else self._compute_trace_timeout_s(trace_deadline)
+                )
                 await self._record_trace_safe(
                     trace_id=primary_error_sink["trace_id"],
                     purpose=primary_error_sink["purpose"],
@@ -2623,6 +3207,7 @@ class DecisionClient:
                     wire_request=primary_error_sink["wire_request"],
                     response_meta=primary_meta,
                     status=primary_error_sink["status"],
+                    timeout_s=sink_trace_timeout,
                 )
 
             if not can_fallback or fallback_target is None:
@@ -2647,7 +3232,7 @@ class DecisionClient:
             )
             fallback_trace_id = f"tr_{uuid.uuid4().hex[:16]}"
             try:
-                return await self._execute_single_attempt(
+                fb_result = await self._execute_single_attempt(
                     purpose=purpose,
                     target=fallback_target,
                     state=state,
@@ -2666,12 +3251,20 @@ class DecisionClient:
                         "primary_error_code": primary_exc.code,
                     },
                     character_id=clean_char_id,
+                    trace_deadline=trace_deadline,
                 )
+                if primary_partial_answers:
+                    fb_result.primary_partial_answers = primary_partial_answers
+                return fb_result
             except AppError as fb_exc:
                 detail = dict(fb_exc.detail) if isinstance(fb_exc.detail, dict) else {}
                 detail.setdefault("fallback_used", True)
                 detail.setdefault("fallback_from_trace_id", primary_trace_id)
                 detail.setdefault("primary_error_code", primary_exc.code)
+                if primary_partial_answers:
+                    if not detail.get("partial_answers"):
+                        detail["partial_answers"] = primary_partial_answers
+                    detail.setdefault("primary_partial_answers", primary_partial_answers)
                 fb_exc.detail = detail
                 raise
 
@@ -3000,7 +3593,7 @@ class DecisionClient:
             return result
 
         try:
-            payload: Any = resp.json()
+            payload: Any = _decode_decision_response_json(resp)
         except Exception:
             result["error"] = "上游返回 200 但响应不是合法 JSON"
             return result

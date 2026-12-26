@@ -1020,6 +1020,7 @@ class PushDispatcher:
                 error_text = ?,
                 updated_at = ?
             WHERE id = ?
+              AND status != 'judged_drop'
             """,
             (
                 status,

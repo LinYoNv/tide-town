@@ -566,6 +566,87 @@ def _build_compact_post_turn_state(
     return "\n".join(lines)
 
 
+def _build_schedule_decision_questions(
+    idx: int,
+    cname: str,
+    *,
+    has_pending_promise: bool,
+) -> dict[str, DecisionQuestion]:
+    if has_pending_promise:
+        rev_instructions = (
+            f"结合本轮对话与角色「{cname}」的回复，判断「{cname}」是否确实需要修改日程、移动去向或登记/取消/变更未来约定提醒"
+            "（满足以下任一情形即应给高分：① 存在明确的答应前往、改期、提前/推迟或行程变化；"
+            "② 用户提出在稍后或某事完成后由角色主动发消息叫/喊/提醒自己"
+            "（例如「煮好饭发消息叫我下楼」「半小时后提醒我吃药」「9点喊我看电视」），"
+            "且角色已答应，即使暂不立刻换房间，也必须判定为需要修订日程/登记未来安排；"
+            f"③ 该角色「{cname}」当前存在待履行的提醒约定，若用户明确要求取消/不用再叫或改期，"
+            "也必须判定为需要修订（高分），以便及时撤销或更新旧提醒。"
+            "若只是随口闲聊、提起过去去过的地方、撒娇逗趣或未涉及行程与既有提醒变更，应给低分）。"
+        )
+        timing_instructions = (
+            f"若角色「{cname}」需要修改日程、移动去向或登记/取消/变更稍后主动发消息叫/提醒用户的未来约定，"
+            "变动的时间范围属于哪一类？（注意：① 若角色已答应稍后或某事完成后发消息叫/提醒用户，"
+            "即使暂不立刻换房间，也不要选 none，应选 future 或 both；"
+            f"② 该角色「{cname}」当前存在待履行的提醒约定，若用户明确要求取消/不用再叫或改期，"
+            "也必须判定为需要修订，不要选 none，应选 future，若同时伴随当前立刻换房或行动则选 both）"
+        )
+        timing_criteria = {
+            "none": "无需修改日程、地点或变更/取消既有提醒约定（纯闲聊/过去回忆/口头玩笑/未确认）",
+            "immediate": "仅需立刻改变当前时段活动或马上前往新房间",
+            "future": (
+                "仅需安排或修改稍后/今晚/明天等未来时段，或登记/取消/改期稍后主动发消息叫或提醒用户的未来约定"
+                "（含用户取消或不用再叫既有待履行提醒，当前暂不立刻换房间）"
+            ),
+            "both": (
+                "同时涉及当前立刻变动（如立刻开始做事或换房）以及后续未来时段安排或登记/取消/改期稍后提醒约定"
+            ),
+        }
+    else:
+        rev_instructions = (
+            f"结合本轮对话与角色「{cname}」的回复，判断「{cname}」是否确实需要修改日程、移动去向或登记未来约定提醒"
+            "（满足以下任一情形即应给高分：① 存在明确的答应前往、改期、提前/推迟或行程变化；"
+            "② 用户提出在稍后或某事完成后由角色主动发消息叫/喊/提醒自己"
+            "（例如「煮好饭发消息叫我下楼」「半小时后提醒我吃药」「9点喊我看电视」），"
+            "且角色已答应，即使暂不立刻换房间，也必须判定为需要修订日程/登记未来安排。"
+            "若只是随口闲聊、提起过去去过的地方、撒娇逗趣、用户明确拒绝提醒或角色尚未答应，应给低分）。"
+        )
+        timing_instructions = (
+            f"若角色「{cname}」需要修改日程、移动去向或登记稍后主动发消息叫/提醒用户的未来约定，"
+            "变动的时间范围属于哪一类？（注意：若角色已答应稍后或某事完成后发消息叫/提醒用户，"
+            "即使暂不立刻换房间，也不要选 none，应选 future 或 both）"
+        )
+        timing_criteria = {
+            "none": "无需修改日程、地点或未来提醒约定（纯闲聊/过去回忆/口头玩笑/未答应/明确拒绝提醒）",
+            "immediate": "仅需立刻改变当前时段活动或马上前往新房间",
+            "future": (
+                "仅需安排或修改稍后/今晚/明天等未来时段，或登记稍后/某事完成后主动发消息叫/提醒用户的未来约定"
+                "（当前暂不立刻换房间）"
+            ),
+            "both": (
+                "同时涉及当前立刻变动（如立刻开始做事或换房）以及后续未来时段安排或稍后主动发消息叫/提醒用户的约定"
+            ),
+        }
+
+    return {
+        f"sched_rev_{idx}": DecisionQuestion(
+            type="noul",
+            instructions=rev_instructions,
+        ),
+        f"sched_timing_{idx}": DecisionQuestion(
+            type="choice",
+            instructions=timing_instructions,
+            criteria=timing_criteria,
+        ),
+        f"sched_outfit_{idx}": DecisionQuestion(
+            type="noul",
+            instructions=(
+                f"判断本轮对话是否明确约定修改角色「{cname}」在日程上的每日穿搭计划"
+                "（非顺口夸赞衣服或讨论天气）。"
+            ),
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Public Entrypoint
 # ---------------------------------------------------------------------------
@@ -583,6 +664,7 @@ async def evaluate_post_turn_decisions(
     target_char_ids: Sequence[str] | None = None,
     char_names: Mapping[str, str] | None = None,
     schedule_candidate_char_ids: Sequence[str] | None = None,
+    pending_promise_char_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
     check_wardrobe_text: bool = False,
     single_char_wardrobe_items: Sequence[dict[str, Any]] | None = None,
     check_image: bool = False,
@@ -635,6 +717,11 @@ async def evaluate_post_turn_decisions(
             name_map[item["character_id"]] = item["character_name"]
 
     sched_chars = _dedupe_ids(schedule_candidate_char_ids)
+    pending_promise_chars: frozenset[str] = frozenset(
+        cid
+        for raw in (pending_promise_char_ids or ())
+        if (cid := str(raw or "").strip())
+    )
     raw_emo_chars = _dedupe_ids(emotion_candidate_char_ids)
     # Defense-in-depth: 0ms code_or_error protection is NEVER overridden by semantic emotion classification.
     is_code_or_error = bool(
@@ -661,35 +748,21 @@ async def evaluate_post_turn_decisions(
 
     # 1. Schedule revision subdomain
     sched_key_map: list[tuple[int, str]] = []
+    active_pending_promise_chars: list[str] = []
     if sched_chars:
         active_subdomains.append("schedule")
         for idx, cid in enumerate(sched_chars):
             cname = name_map.get(cid) or cid
+            has_pending = cid in pending_promise_chars
+            if has_pending:
+                active_pending_promise_chars.append(cid)
             sched_key_map.append((idx, cid))
-            questions[f"sched_rev_{idx}"] = DecisionQuestion(
-                type="noul",
-                instructions=(
-                    f"结合本轮对话与角色「{cname}」的回复，判断「{cname}」是否确实需要修改日程或移动去向"
-                    "（必须存在明确的约定、答应前往、改期、提前/推迟或行程变化；"
-                    "若只是随口闲聊、提起过去去过的地方、撒娇逗趣、或尚未答应动身，应给低分）。"
-                ),
-            )
-            questions[f"sched_timing_{idx}"] = DecisionQuestion(
-                type="choice",
-                instructions=f"若角色「{cname}」需要修改日程/去向，变动的时间范围属于哪一类？",
-                criteria={
-                    "none": "无需修改日程或地点（纯闲聊/过去回忆/口头玩笑/未确认）",
-                    "immediate": "仅需立刻改变当前时段活动或马上前往新房间",
-                    "future": "仅需安排或修改稍后/今晚/明天等未来时段，当前不立刻变动",
-                    "both": "同时涉及当前立刻变动以及后续未来时段的安排修改",
-                },
-            )
-            questions[f"sched_outfit_{idx}"] = DecisionQuestion(
-                type="noul",
-                instructions=(
-                    f"判断本轮对话是否明确约定修改角色「{cname}」在日程上的每日穿搭计划"
-                    "（非顺口夸赞衣服或讨论天气）。"
-                ),
+            questions.update(
+                _build_schedule_decision_questions(
+                    idx,
+                    cname,
+                    has_pending_promise=has_pending,
+                )
             )
 
     # 2. Pure-text wardrobe / gift subdomain
@@ -909,6 +982,8 @@ async def evaluate_post_turn_decisions(
         "target_char_ids": list(all_target_chars),
         "question_keys": list(questions.keys()),
     }
+    if active_pending_promise_chars:
+        manifest["pending_promise_char_ids"] = list(active_pending_promise_chars)
     single_char_id = all_target_chars[0] if len(all_target_chars) == 1 else None
 
     decide_fn = decision_client.decide

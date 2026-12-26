@@ -2658,3 +2658,212 @@ async def test_send_turn_real_banter_relay_dedupes_schedule_revisor_end_to_end(
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_schedule_questions_include_user_promise_reminder_guidance() -> None:
+    """Schedule subdomain questions explicitly guide Gate 1.5 to admit agreed future user-promise reminders."""
+    captured_questions: list[dict[str, Any]] = []
+
+    def _answers_future(questions: dict[str, Any], _call: dict[str, Any]) -> dict[str, DecisionAnswer]:
+        captured_questions.append(dict(questions))
+        return {
+            "sched_rev_0": DecisionAnswer(type="noul", noul=0.88),
+            "sched_timing_0": DecisionAnswer(type="choice", choice="future"),
+            "sched_outfit_0": DecisionAnswer(type="noul", noul=0.05),
+            "sched_rev_1": DecisionAnswer(type="noul", noul=0.81),
+            "sched_timing_1": DecisionAnswer(type="choice", choice="both"),
+            "sched_outfit_1": DecisionAnswer(type="noul", noul=0.04),
+        }
+
+    dc = _StubDecisionClient(active=True, answers_factory=_answers_future)
+    bundle = await evaluate_post_turn_decisions(
+        dc,
+        room_key="room:home_kitchen",
+        channel="in_person",
+        user_text="煮好饭发消息叫我下楼，另外测试乙你现在去书房准备一下、9点喊我看电视",
+        reply_items=[
+            {"character_id": "char_a", "character_name": "测试甲", "content": "好呀，煮好饭我立刻发消息叫你下楼！"},
+            {"character_id": "char_b", "character_name": "测试乙", "content": "没问题，我现在去书房，到9点喊你看电视！"},
+        ],
+        target_char_ids=["char_a", "char_b"],
+        char_names={"char_a": "测试甲", "char_b": "测试乙"},
+        schedule_candidate_char_ids=["char_a", "char_b"],
+    )
+
+    assert bundle is not None
+    assert len(captured_questions) == 1
+    qs = captured_questions[0]
+
+    for idx, cname in enumerate(("测试甲", "测试乙")):
+        rev_q = qs[f"sched_rev_{idx}"]
+        timing_q = qs[f"sched_timing_{idx}"]
+
+        assert rev_q.type == "noul"
+        assert cname in rev_q.instructions
+        assert "主动发消息" in rev_q.instructions
+        assert "煮好饭发消息叫我下楼" in rev_q.instructions
+        assert "半小时后提醒我吃药" in rev_q.instructions
+        assert "9点喊我看电视" in rev_q.instructions
+        assert "暂不立刻换房间" in rev_q.instructions
+        assert "已答应" in rev_q.instructions
+        assert "低分" in rev_q.instructions
+
+        assert timing_q.type == "choice"
+        assert cname in timing_q.instructions
+        assert "future" in timing_q.instructions and "both" in timing_q.instructions
+        assert "none" in timing_q.instructions
+        assert set(timing_q.criteria.keys()) == {"none", "immediate", "future", "both"}
+        for opt_key in timing_q.criteria.keys():
+            assert _ASCII_KEY_RE.fullmatch(opt_key)
+        assert "提醒" in timing_q.criteria["future"] and "暂不立刻换房间" in timing_q.criteria["future"]
+        assert "提醒" in timing_q.criteria["both"]
+        assert "未答应" in timing_q.criteria["none"]
+
+    # Both pure-future reminder (char_a) and immediate+future reminder (char_b) pass Gate 1.5
+    verdict_a = bundle.schedule_by_char["char_a"]
+    assert verdict_a.should_revise_schedule is True
+    assert verdict_a.revision_timing == "future"
+    assert verdict_a.should_revise_outfit is False
+
+    verdict_b = bundle.schedule_by_char["char_b"]
+    assert verdict_b.should_revise_schedule is True
+    assert verdict_b.revision_timing == "both"
+    assert verdict_b.should_revise_outfit is False
+
+    # Guardrail: low score or timing="none" still rejects non-promise chitchat cleanly
+    dc_reject = _StubDecisionClient(
+        active=True,
+        answers_factory=lambda _q, _c: {
+            "sched_rev_0": DecisionAnswer(type="noul", noul=0.12),
+            "sched_timing_0": DecisionAnswer(type="choice", choice="none"),
+            "sched_outfit_0": DecisionAnswer(type="noul", noul=0.05),
+        },
+    )
+    rejected = await evaluate_post_turn_decisions(
+        dc_reject,
+        room_key="room:home_living",
+        channel="in_person",
+        user_text="不用提醒我啦，我自己记得",
+        reply_items=[
+            {"character_id": "char_a", "character_name": "测试甲", "content": "好哒，那我就不打扰你啦。"},
+        ],
+        target_char_ids=["char_a"],
+        char_names={"char_a": "测试甲"},
+        schedule_candidate_char_ids=["char_a"],
+    )
+    assert rejected is not None
+    assert rejected.schedule_by_char["char_a"].should_revise_schedule is False
+    assert rejected.schedule_by_char["char_a"].revision_timing == "none"
+
+
+@pytest.mark.asyncio
+async def test_schedule_questions_pending_promise_cancel_guidance() -> None:
+    """Characters in pending_promise_char_ids get oral cancel/reschedule guidance while others stay unchanged."""
+    captured_calls: list[dict[str, Any]] = []
+
+    def _answers(questions: dict[str, Any], call_record: dict[str, Any]) -> dict[str, DecisionAnswer]:
+        captured_calls.append(call_record)
+        return {
+            "sched_rev_0": DecisionAnswer(type="noul", noul=0.91),
+            "sched_timing_0": DecisionAnswer(type="choice", choice="future"),
+            "sched_outfit_0": DecisionAnswer(type="noul", noul=0.05),
+            "sched_rev_1": DecisionAnswer(type="noul", noul=0.10),
+            "sched_timing_1": DecisionAnswer(type="choice", choice="none"),
+            "sched_outfit_1": DecisionAnswer(type="noul", noul=0.04),
+        }
+
+    dc = _StubDecisionClient(active=True, answers_factory=_answers)
+    bundle = await evaluate_post_turn_decisions(
+        dc,
+        room_key="room:home_living",
+        channel="in_person",
+        user_text="测试甲，晚饭不用叫我啦，我待会自己下楼",
+        reply_items=[
+            {"character_id": "char_a", "character_name": "测试甲", "content": "好哒，那我就不发消息催你啦。"},
+            {"character_id": "char_b", "character_name": "测试乙", "content": "嗯嗯，那我继续看书。"},
+        ],
+        target_char_ids=["char_a", "char_b"],
+        char_names={"char_a": "测试甲", "char_b": "测试乙"},
+        schedule_candidate_char_ids=["char_a", "char_b"],
+        pending_promise_char_ids={"char_a"},
+    )
+
+    assert bundle is not None
+    assert len(captured_calls) == 1
+    qs = captured_calls[0]["questions"]
+    assert captured_calls[0]["manifest"]["pending_promise_char_ids"] == ["char_a"]
+
+    # char_a (has pending promise): cancel/reschedule guidance active and free of contradictory refusal guardrail
+    rev_a = qs["sched_rev_0"]
+    timing_a = qs["sched_timing_0"]
+    assert rev_a.type == "noul"
+    assert "当前存在待履行的提醒约定" in rev_a.instructions
+    assert "取消/不用再叫或改期" in rev_a.instructions
+    assert "高分" in rev_a.instructions
+    assert "用户明确拒绝提醒" not in rev_a.instructions
+
+    assert timing_a.type == "choice"
+    assert "当前存在待履行的提醒约定" in timing_a.instructions
+    assert "取消/不用再叫或改期" in timing_a.instructions
+    assert "future" in timing_a.instructions and "both" in timing_a.instructions
+    assert set(timing_a.criteria.keys()) == {"none", "immediate", "future", "both"}
+    for opt_key in timing_a.criteria.keys():
+        assert _ASCII_KEY_RE.fullmatch(opt_key)
+    assert "取消" in timing_a.criteria["future"] and "既有待履行提醒" in timing_a.criteria["future"]
+    assert "取消/改期" in timing_a.criteria["both"]
+    assert "明确拒绝提醒" not in timing_a.criteria["none"]
+
+    # char_b (no pending promise): retains original strict anti-false-positive wording
+    rev_b = qs["sched_rev_1"]
+    timing_b = qs["sched_timing_1"]
+    assert "当前存在待履行的提醒约定" not in rev_b.instructions
+    assert "用户明确拒绝提醒" in rev_b.instructions
+    assert "当前存在待履行的提醒约定" not in timing_b.instructions
+    assert "明确拒绝提醒" in timing_b.criteria["none"]
+
+    # Verdicts: char_a passes Gate 1.5 as future; char_b stays rejected
+    assert bundle.schedule_by_char["char_a"].should_revise_schedule is True
+    assert bundle.schedule_by_char["char_a"].revision_timing == "future"
+    assert bundle.schedule_by_char["char_b"].should_revise_schedule is False
+    assert bundle.schedule_by_char["char_b"].revision_timing == "none"
+
+    # Sequence input with whitespace + immediate room change + cancel ("both") also works cleanly
+    dc_both = _StubDecisionClient(
+        active=True,
+        answers_factory=lambda _q, _c: {
+            "sched_rev_0": DecisionAnswer(type="noul", noul=0.87),
+            "sched_timing_0": DecisionAnswer(type="choice", choice="both"),
+            "sched_outfit_0": DecisionAnswer(type="noul", noul=0.02),
+        },
+    )
+    bundle_both = await evaluate_post_turn_decisions(
+        dc_both,
+        room_key="room:home_living",
+        channel="in_person",
+        user_text="不用叫我吃药了，你现在过来客厅陪我吧",
+        reply_items=[
+            {"character_id": "char_a", "character_name": "测试甲", "content": "好呀，我马上过来客厅，也不再提醒吃药啦。"},
+        ],
+        target_char_ids=["char_a"],
+        char_names={"char_a": "测试甲"},
+        schedule_candidate_char_ids=["char_a"],
+        pending_promise_char_ids=[" char_a ", ""],
+    )
+    assert bundle_both is not None
+    assert "当前存在待履行的提醒约定" in dc_both.calls[0]["questions"]["sched_rev_0"].instructions
+    assert bundle_both.schedule_by_char["char_a"].should_revise_schedule is True
+    assert bundle_both.schedule_by_char["char_a"].revision_timing == "both"
+
+    # Zero-cost guarantee: pending_promise_char_ids alone without schedule candidates triggers 0 calls
+    dc_idle = _StubDecisionClient(active=True)
+    idle_res = await evaluate_post_turn_decisions(
+        dc_idle,
+        room_key="room:home_living",
+        channel="in_person",
+        user_text="今天天气真不错",
+        schedule_candidate_char_ids=[],
+        pending_promise_char_ids={"char_a"},
+    )
+    assert idle_res is None
+    assert len(dc_idle.calls) == 0
+
+

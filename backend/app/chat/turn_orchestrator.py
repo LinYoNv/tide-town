@@ -1954,6 +1954,8 @@ class TurnOrchestrator:
                 revise_kwargs["reply_message_id"] = reply_message_id
             if channel and _accepts_kwarg(revise_fn, "channel"):
                 revise_kwargs["channel"] = channel
+            if isinstance(room_key, str) and room_key.strip() and _accepts_kwarg(revise_fn, "room_key"):
+                revise_kwargs["room_key"] = room_key.strip()
             if (
                 channel == "in_person"
                 and isinstance(room_key, str)
@@ -1969,10 +1971,12 @@ class TurnOrchestrator:
                 revise_kwargs["allow_standalone_decision"] = False
             res = await revise_fn(char_id, user_text, **revise_kwargs)
             if isinstance(res, dict):
+                saved_promises = res.get("promises") or []
+                cancelled_promises = bool(res.get("cancel_promises"))
                 if res.get("revised"):
                     logger.info(
                         "Post-turn hook 'schedule_revisor' applied: char=%s room_key=%s channel=%s "
-                        "trigger_msg=%s reply_msg=%s applied_count=%d moved=%s",
+                        "trigger_msg=%s reply_msg=%s applied_count=%d moved=%s promises=%d cancel_promises=%s",
                         char_id,
                         room_key,
                         channel,
@@ -1980,6 +1984,20 @@ class TurnOrchestrator:
                         reply_message_id,
                         len(res.get("applied") or []),
                         bool(res.get("moved")),
+                        len(saved_promises),
+                        cancelled_promises,
+                    )
+                elif saved_promises or cancelled_promises:
+                    logger.info(
+                        "Post-turn hook 'schedule_revisor' updated user promises without slot revision: "
+                        "char=%s room_key=%s channel=%s trigger_msg=%s reply_msg=%s promises=%d cancel_promises=%s",
+                        char_id,
+                        room_key,
+                        channel,
+                        trigger_message_id,
+                        reply_message_id,
+                        len(saved_promises),
+                        cancelled_promises,
                     )
                 elif res.get("skipped_reason"):
                     logger.info(
@@ -3249,7 +3267,9 @@ class TurnOrchestrator:
                 user_room_id = ""
                 char_room_map = {}
 
+        pending_promise_char_set: set[str] | None = None
         candidates: list[str] = []
+        reply_accepts_user_text = bool(callable(match_reply_fn) and _accepts_kwarg(match_reply_fn, "user_text"))
         for spec in specs:
             if spec.get("skip_schedule_revisor"):
                 continue
@@ -3270,7 +3290,32 @@ class TurnOrchestrator:
                         include_phone_cross_room_summon=True,
                     )
             if hit is None and rtext and callable(match_reply_fn):
-                hit = match_reply_fn(rtext, place_room_names)
+                if reply_accepts_user_text:
+                    hit = match_reply_fn(rtext, place_room_names, user_text=utext)
+                else:
+                    hit = match_reply_fn(rtext, place_room_names)
+            if hit is None and (utext.strip() or rtext.strip()):
+                try:
+                    from app.world.promise_service import (
+                        has_user_promise_cancel_cue,
+                        has_user_promise_reschedule_cue,
+                        list_pending_user_promises,
+                    )
+
+                    is_cancel_cue = bool(utext.strip() and has_user_promise_cancel_cue(utext))
+                    is_reschedule_cue = has_user_promise_reschedule_cue(utext, rtext)
+                    if is_cancel_cue or is_reschedule_cue:
+                        if pending_promise_char_set is None:
+                            pending_rows = await list_pending_user_promises(self.db)
+                            pending_promise_char_set = {
+                                str(p.get("character_id") or "").strip()
+                                for p in pending_rows
+                                if isinstance(p, dict) and p.get("character_id")
+                            }
+                        if cid in pending_promise_char_set:
+                            hit = "user_promise_cancel" if is_cancel_cue else "user_promise_reschedule"
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Skipped pending user promise Gate 1 check: %s", type(exc).__name__)
             if hit is not None:
                 candidates.append(cid)
         return candidates
@@ -3572,25 +3617,53 @@ class TurnOrchestrator:
                     ):
                         bundle_decision_attempted = True
 
+                    pending_promise_char_ids_for_bundle: list[str] = []
+                    if schedule_candidates:
+                        try:
+                            from app.world.promise_service import list_pending_user_promises
+
+                            pending_rows = await list_pending_user_promises(self.db)
+                            pending_set = {
+                                str(p.get("character_id") or "").strip()
+                                for p in pending_rows
+                                if isinstance(p, dict) and p.get("character_id")
+                            }
+                            pending_promise_char_ids_for_bundle = [
+                                cid for cid in schedule_candidates if cid in pending_set
+                            ]
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "Skipped loading pending_promise_char_ids for decision bundle: err_type=%s",
+                                type(exc).__name__,
+                            )
+
+                    bundle_call_kwargs: dict[str, Any] = {
+                        "db": self.db,
+                        "room_key": room_key,
+                        "channel": inferred_channel,
+                        "user_text": effective_user_text,
+                        "reply_items": reply_items_for_bundle,
+                        "recent_messages": pre_img_recent,
+                        "target_char_ids": clean_room_char_ids,
+                        "char_names": char_names,
+                        "schedule_candidate_char_ids": schedule_candidates,
+                        "check_wardrobe_text": check_wardrobe_text,
+                        "single_char_wardrobe_items": single_char_wardrobe_items,
+                        "check_image": check_image,
+                        "image_enabled": image_enabled,
+                        "check_curation": check_curation,
+                        "emotion_candidate_char_ids": emotion_candidates,
+                        "trigger_message_id": trigger_message_id,
+                        "expected_epochs": expected_epochs,
+                    }
+                    if pending_promise_char_ids_for_bundle and _accepts_kwarg(
+                        evaluate_post_turn_decisions,
+                        "pending_promise_char_ids",
+                    ):
+                        bundle_call_kwargs["pending_promise_char_ids"] = pending_promise_char_ids_for_bundle
                     bundle = await evaluate_post_turn_decisions(
                         self.decision_client,
-                        db=self.db,
-                        room_key=room_key,
-                        channel=inferred_channel,
-                        user_text=effective_user_text,
-                        reply_items=reply_items_for_bundle,
-                        recent_messages=pre_img_recent,
-                        target_char_ids=clean_room_char_ids,
-                        char_names=char_names,
-                        schedule_candidate_char_ids=schedule_candidates,
-                        check_wardrobe_text=check_wardrobe_text,
-                        single_char_wardrobe_items=single_char_wardrobe_items,
-                        check_image=check_image,
-                        image_enabled=image_enabled,
-                        check_curation=check_curation,
-                        emotion_candidate_char_ids=emotion_candidates,
-                        trigger_message_id=trigger_message_id,
-                        expected_epochs=expected_epochs,
+                        **bundle_call_kwargs,
                     )
             except asyncio.CancelledError:
                 raise
@@ -8800,7 +8873,39 @@ class TurnOrchestrator:
 
         effective_skip_revisor = bool(skip_schedule_revisor)
         if immediate_move_applied and not effective_skip_revisor:
-            if not _has_future_schedule_time_cue(latest_user_text, post_turn_reply_content):
+            keep_for_future = _has_future_schedule_time_cue(latest_user_text, post_turn_reply_content)
+            keep_for_promise_change_reason = ""
+            if not keep_for_future:
+                try:
+                    from app.world.promise_service import (
+                        has_user_promise_cancel_cue,
+                        has_user_promise_reschedule_cue,
+                        list_pending_user_promises,
+                    )
+
+                    clean_reply_for_cue = clean_reply_for_schedule(post_turn_reply_content)
+                    is_cancel_cue = has_user_promise_cancel_cue(latest_user_text)
+                    is_reschedule_cue = has_user_promise_reschedule_cue(
+                        latest_user_text,
+                        clean_reply_for_cue,
+                    )
+                    if is_cancel_cue or is_reschedule_cue:
+                        pending_for_char = await list_pending_user_promises(
+                            self.db,
+                            character_id=char_id,
+                        )
+                        if pending_for_char:
+                            keep_for_promise_change_reason = (
+                                "user_promise_cancel" if is_cancel_cue else "user_promise_reschedule"
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "Skipped pending user promise cue check after immediate <move> (char=%s): %s",
+                        char_id,
+                        type(exc).__name__,
+                    )
+
+            if not keep_for_future and not keep_for_promise_change_reason:
                 effective_skip_revisor = True
                 logger.info(
                     "Skipping redundant post-turn schedule_revisor after immediate <move> tag: "
@@ -8812,8 +8917,9 @@ class TurnOrchestrator:
                 )
             else:
                 logger.info(
-                    "Keeping post-turn schedule_revisor alongside immediate <move> tag due to future time cue: "
+                    "Keeping post-turn schedule_revisor alongside immediate <move> tag due to %s: "
                     "char=%s room_key=%s reply_msg=%s",
+                    keep_for_promise_change_reason or "future_time_cue",
                     char_id,
                     room_key,
                     saved_msg["id"],

@@ -7,8 +7,12 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import re
 import time
+import uuid
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -19,10 +23,12 @@ from app.config import AppError, Settings
 from app.db.crypto import SecretManager
 from app.db.database import Database, utc_now_iso
 from app.proactive.dispatcher import (
+    PROACTIVE_CONFIG_KEY,
     PROACTIVE_RUNTIME_STATE_KEY,
     USER_REST_SILENCE_KEY,
     PushDispatcher,
     PushDispatchResult,
+    _merge_proactive_defaults,
     load_proactive_config,
 )
 from app.proactive.persona_judge import (
@@ -69,6 +75,15 @@ _EXCLUDE_DIRECTED_REPORT_SQL: str = (
     "NOT (metadata_json IS NOT NULL AND json_valid(metadata_json) "
     "AND COALESCE(json_extract(metadata_json, '$.directed_report'), 0) = 1)"
 )
+# Intents excluded from normal proactive quota, unanswered circuit breaker, and judged_drop daily cap.
+_NON_QUOTA_PROACTIVE_INTENTS_SQL: str = "('test_push', 'directed_scene_report', 'user_promise')"
+NON_QUOTA_PROACTIVE_INTENTS_SQL: str = _NON_QUOTA_PROACTIVE_INTENTS_SQL
+
+STALE_PENDING_PROACTIVE_SECONDS: int = 180
+
+# Process-local set of active uncommitted reservation nonces so live sibling ProactiveEngine
+# instances in the same process never reclaim each other's in-flight reservations.
+_ACTIVE_RESERVATION_NONCES: set[str] = set()
 
 _PROACTIVE_BLOCKED_SLEEP_STATES: frozenset[str] = frozenset({"asleep", "drowsy"})
 _PROACTIVE_OUTFIT_MAX_CHARS: int = 24
@@ -120,6 +135,7 @@ _TRANSIENT_NON_JUDGE_GATES: frozenset[str] = frozenset(
         "character_busy",
         "character_asleep",
         "character_drowsy",
+        "character_in_transit",
         "same_room_as_user",
         "recent_chat_cooldown",
         "backoff_pacing",
@@ -129,8 +145,127 @@ _TRANSIENT_NON_JUDGE_GATES: frozenset[str] = frozenset(
         "conflicting_greeting",
         "judged_drop_cooldown",
         "empty_precheck_draft",
+        "task_cancelled",
+        "stale_pending_reclaimed",
+        "promise_inactive",
+        "promise_recalled",
+        "user_message_arrived",
+        "pre_commit_check_failed",
+        "pre_commit_check_invalid",
+        "atomic_commit_unsupported",
     }
 )
+
+# Transient upstream/infra fail-closed judge errors (e.g. HTTP 429 cooldown, timeout, parse error)
+# must NOT lock out a dedupe_key or consume the per-character daily judged_drop cap.
+_UPSTREAM_FAIL_CLOSED_SOURCES: frozenset[str] = frozenset(
+    {
+        "decision_fail_closed",
+        "decision_fail_closed_parse",
+        "fail_closed_parse",
+        "fail_closed_error",
+        "fail_closed_timeout",
+        "fail_closed_upstream",
+    }
+)
+
+# Strictly narrower subset eligible for user_promise anti-flake degradation:
+# parse failures (`fail_closed_parse` / `decision_fail_closed_parse`) NEVER degrade to send!
+_USER_PROMISE_DEGRADABLE_SOURCES: frozenset[str] = frozenset(
+    {
+        "decision_fail_closed",
+        "fail_closed_timeout",
+        "fail_closed_upstream",
+        "fail_closed_error",
+    }
+)
+
+_EXPLICIT_DROP_JSON_RE = re.compile(r'"decision"\s*:\s*"\s*drop(?:\s*"|\s*$)', re.IGNORECASE)
+
+
+def _has_explicit_drop_signal(verdict: PersonaJudgeVerdict) -> bool:
+    """Return True if a verdict carries any explicit rejection or non-degradable parse signal."""
+    if getattr(verdict, "is_parse_failure", False):
+        return True
+    if verdict.source not in _USER_PROMISE_DEGRADABLE_SOURCES:
+        return True
+    raw = str(verdict.raw_output or "")
+    if raw and _EXPLICIT_DROP_JSON_RE.search(raw):
+        return True
+    reason_raw = str(verdict.reason or "")
+    if reason_raw.startswith(("fail_closed: 决策模型缺少有效", "fail_closed: 决策模型返回空答案")):
+        return True
+    reason_l = reason_raw.lower()
+    return any(
+        tok in reason_l
+        for tok in (
+            "score_below_threshold",
+            "unverified_self_claim",
+            "remote_location_mismatch",
+            "综合决策判定丢弃",
+            "违反睡眠",
+            "复读近期未回复",
+            "人设质量分低于阈值",
+            "err_decision_parse_error",
+        )
+    )
+
+
+async def _conn_fetchone(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any | None:
+    async with conn.execute(sql, params) as cur:
+        return await cur.fetchone()
+
+
+async def _conn_get_config(conn: Any, key: str, default: Any = None) -> Any:
+    row = await _conn_fetchone(conn, "SELECT value_json FROM system_config WHERE key = ?", (key,))
+    if row is None or row["value_json"] is None:
+        return default
+    try:
+        return json.loads(row["value_json"])
+    except (TypeError, ValueError):
+        return default
+
+
+async def _conn_get_character_input_epoch(conn: Any, character_id: str) -> int:
+    row = await _conn_fetchone(
+        conn,
+        "SELECT input_epoch FROM character_states WHERE character_id = ?",
+        (character_id,),
+    )
+    if row is None or row["input_epoch"] is None:
+        return 0
+    try:
+        return int(row["input_epoch"])
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _conn_get_latest_visible_user_seq(conn: Any, character_id: str) -> int:
+    row = await _conn_fetchone(
+        conn,
+        """
+        SELECT COALESCE(MAX(seq), 0) AS max_seq
+        FROM timeline_messages
+        WHERE recalled_at IS NULL
+          AND room_key NOT LIKE 'phone:peer:%'
+          AND sender_type = 'user'
+          AND EXISTS (
+            SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json) WHERE value = ?
+          )
+        """,
+        (character_id,),
+    )
+    if row is None or row["max_seq"] is None:
+        return 0
+    return int(row["max_seq"])
+
+
+class _PromiseCommitConflictError(Exception):
+    """Internal rollback sentinel raised when atomic promise delivery CAS fails inside Stage 9."""
+
+    def __init__(self, actual_status: str | None = None) -> None:
+        super().__init__(f"promise_commit_conflict:{actual_status}")
+        self.actual_status = actual_status
 
 
 def _is_judged_drop_cooldown_trigger(row: Any) -> bool:
@@ -153,6 +288,8 @@ def _is_judged_drop_cooldown_trigger(row: Any) -> bool:
     source = str(payload.get("source") or "").strip()
     gate = str(payload.get("gate") or "").strip()
     if source == "user_message_arrived":
+        return False
+    if source in _UPSTREAM_FAIL_CLOSED_SOURCES:
         return False
     if gate in _TRANSIENT_NON_JUDGE_GATES:
         return False
@@ -836,6 +973,23 @@ class ProactiveOpportunity:
     has_execution_receipt: bool = False
     context_summary: str = ""
     respect_interval_pacing: bool = False
+    is_user_promise: bool = False
+    promise_id: str | None = None
+    promise_expected_updated_at: str | None = None
+    promise_source_message_id: int | None = None
+    expected_input_epoch: int | None = None
+    pre_commit_check: Callable[[], str | None] | None = None
+    pre_commit_lock: Callable[[], AbstractAsyncContextManager[Any]] | None = None
+
+
+def _is_user_promise_opp(opp: ProactiveOpportunity) -> bool:
+    """Return True when an opportunity represents an explicit user-requested promise/reminder."""
+    return bool(opp.is_user_promise or str(opp.intent or "").strip() == "user_promise")
+
+
+def _effective_proactive_intent(opp: ProactiveOpportunity) -> str:
+    """Normalize explicit user_promise opportunities to canonical 'user_promise' for DB & quota isolation."""
+    return "user_promise" if _is_user_promise_opp(opp) else opp.intent
 
 
 @dataclass(slots=True)
@@ -907,6 +1061,7 @@ class ProactiveEngine:
             ws_hub=ws_hub,
             http_client=http_client,
         )
+        self._instance_token: str = uuid.uuid4().hex[:12]
         self._bg_voice_tasks: set[asyncio.Task[Any]] = set()
 
     async def _get_timezone_name(self) -> str:
@@ -1140,23 +1295,235 @@ class ProactiveEngine:
         verdict: PersonaJudgeVerdict,
         error_text: str,
         now_iso: str,
+    ) -> bool:
+        """Transition a reserved pending record to judged_drop iff it is still pending."""
+        async with self.db.write_transaction() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE proactive_records
+                SET status = 'judged_drop',
+                    judge_result_json = ?,
+                    error_text = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND status = 'pending'
+                """,
+                (
+                    json.dumps(verdict.to_dict(), ensure_ascii=False),
+                    error_text,
+                    now_iso,
+                    record_id,
+                ),
+            )
+            return bool(cur.rowcount)
+
+    async def _release_aborted_pending(
+        self,
+        record_id: int | None,
+        *,
+        reservation_nonce: str | None = None,
+        character_id: str | None = None,
+        dedupe_key: str | None = None,
+        gate: str = "task_cancelled",
     ) -> None:
-        await self.db.execute_write(
-            """
-            UPDATE proactive_records
-            SET status = 'judged_drop',
-                judge_result_json = ?,
-                error_text = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                json.dumps(verdict.to_dict(), ensure_ascii=False),
-                error_text,
-                now_iso,
+        """Release an uncommitted pending reservation when a coroutine is cancelled or crashes.
+
+        Supports lookup by ``reservation_nonce`` when cancellation hit at COMMIT time before
+        ``record_id`` could be returned to the caller.
+        """
+        if record_id is None and not (reservation_nonce and character_id and dedupe_key):
+            return
+        payload = {
+            "allow": False,
+            "decision": "drop",
+            "action": "defer",
+            "gate": gate,
+            "reason": gate,
+            "source": f"gate:{gate}",
+        }
+        now_iso = utc_now_iso()
+        try:
+            async with self.db.write_transaction() as conn:
+                target_id = record_id
+                if target_id is None and reservation_nonce and character_id and dedupe_key:
+                    async with conn.execute(
+                        """
+                        SELECT id, judge_result_json
+                        FROM proactive_records
+                        WHERE character_id = ?
+                          AND dedupe_key = ?
+                          AND status = 'pending'
+                          AND message_id IS NULL
+                        ORDER BY id DESC
+                        LIMIT 10
+                        """,
+                        (character_id, dedupe_key),
+                    ) as cur:
+                        for row in await cur.fetchall():
+                            raw_j = row["judge_result_json"]
+                            if not raw_j:
+                                continue
+                            try:
+                                parsed = json.loads(raw_j) if isinstance(raw_j, str) else raw_j
+                            except Exception:  # noqa: BLE001
+                                continue
+                            if (
+                                isinstance(parsed, dict)
+                                and str(parsed.get("reservation_nonce") or "").strip() == reservation_nonce
+                            ):
+                                target_id = int(row["id"])
+                                break
+                if target_id is None:
+                    return
+                cur = await conn.execute(
+                    """
+                    UPDATE proactive_records
+                    SET status = 'judged_drop',
+                        judge_result_json = ?,
+                        error_text = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                      AND status = 'pending'
+                      AND message_id IS NULL
+                    """,
+                    (json.dumps(payload, ensure_ascii=False), gate, now_iso, target_id),
+                )
+                if cur.rowcount:
+                    logger.info(
+                        "Released aborted in-flight pending proactive record: record_id=%d gate=%s",
+                        target_id,
+                        gate,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to release aborted pending proactive record_id=%s (gate=%s): %s",
                 record_id,
-            ),
+                gate,
+                type(exc).__name__,
+            )
+
+    def _is_stale_pending_row(self, row: Any, now_utc: datetime) -> bool:
+        """Return True when an uncommitted pending row is genuinely orphaned or timed out."""
+        parsed: dict[str, Any] | None = None
+        raw_json = row["judge_result_json"]
+        if raw_json:
+            try:
+                obj = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+                if isinstance(obj, dict):
+                    parsed = obj
+            except Exception:  # noqa: BLE001
+                parsed = None
+
+        owner_token = ""
+        row_pid: int | None = None
+        row_nonce = ""
+        if parsed is not None:
+            owner_token = str(parsed.get("owner_token") or "").strip()
+            row_nonce = str(parsed.get("reservation_nonce") or "").strip()
+            raw_pid = parsed.get("pid")
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+                row_pid = raw_pid
+
+        # Never reclaim a reservation that is actively live in this process (sibling engine safety).
+        if row_nonce and row_nonce in _ACTIVE_RESERVATION_NONCES:
+            return False
+
+        created_dt = _parse_iso_utc(row["created_at"])
+        age_exceeded = (
+            created_dt is not None
+            and (now_utc - created_dt).total_seconds() > STALE_PENDING_PROACTIVE_SECONDS
         )
+        if owner_token and owner_token != self._instance_token:
+            if row_pid is None or row_pid == os.getpid():
+                # Same PID (or legacy row without pid) whose nonce is no longer active: safe immediate reclaim.
+                return True
+            # Cross-PID worker: only reclaim after timeout.
+            return age_exceeded
+        return age_exceeded
+
+    async def _reclaim_stale_pending_records(
+        self,
+        *,
+        character_id: str,
+        dedupe_key: str,
+        now_utc: datetime,
+        now_iso: str,
+        conn: Any | None = None,
+    ) -> list[int]:
+        """Reclaim stale/orphaned pending rows (message_id IS NULL) for `(character_id, dedupe_key)`."""
+        reclaim_payload = json.dumps(
+            {
+                "allow": False,
+                "decision": "drop",
+                "action": "defer",
+                "gate": "stale_pending_reclaimed",
+                "reason": "stale_pending_reclaimed",
+                "source": "gate:stale_pending_reclaimed",
+            },
+            ensure_ascii=False,
+        )
+
+        async def _run_in_conn(tx_conn: Any) -> list[int]:
+            async with tx_conn.execute(
+                """
+                SELECT id, judge_result_json, created_at
+                FROM proactive_records
+                WHERE character_id = ?
+                  AND dedupe_key = ?
+                  AND status = 'pending'
+                  AND message_id IS NULL
+                ORDER BY id DESC
+                LIMIT 20
+                """,
+                (character_id, dedupe_key),
+            ) as cur:
+                rows = await cur.fetchall()
+            stale_ids = [int(r["id"]) for r in rows if self._is_stale_pending_row(r, now_utc)]
+            if not stale_ids:
+                return []
+            placeholders = ",".join("?" for _ in stale_ids)
+            await tx_conn.execute(
+                f"""
+                UPDATE proactive_records
+                SET status = 'judged_drop',
+                    judge_result_json = ?,
+                    error_text = 'stale_pending_reclaimed',
+                    updated_at = ?
+                WHERE id IN ({placeholders})
+                  AND status = 'pending'
+                  AND message_id IS NULL
+                """,
+                (reclaim_payload, now_iso, *stale_ids),
+            )
+            logger.info(
+                "Reclaimed stale pending proactive records %s: char=%s dedupe=%s",
+                stale_ids,
+                character_id,
+                dedupe_key,
+            )
+            return stale_ids
+
+        if conn is not None:
+            return await _run_in_conn(conn)
+
+        # Fast read-only pre-scan avoids taking write_transaction on the common path with no stale pending.
+        probe_rows = await self.db.fetchall(
+            """
+            SELECT id, judge_result_json, created_at
+            FROM proactive_records
+            WHERE character_id = ?
+              AND dedupe_key = ?
+              AND status = 'pending'
+              AND message_id IS NULL
+            ORDER BY id DESC
+            LIMIT 20
+            """,
+            (character_id, dedupe_key),
+        )
+        if not any(self._is_stale_pending_row(r, now_utc) for r in probe_rows):
+            return []
+        async with self.db.write_transaction() as tx_conn:
+            return await _run_in_conn(tx_conn)
 
     async def on_user_message_arrived(
         self,
@@ -1213,11 +1580,15 @@ class ProactiveEngine:
                 ensure_ascii=False,
             )
             async with self.db.write_transaction() as conn:
+                # Cancel uncommitted in-flight pending proactive records (including user_promise) for the
+                # active character(s) to prevent DM collision & DND races; NEVER clobber committed rows
+                # that already have message_id IS NOT NULL.
                 async with conn.execute(
                     f"""
                     SELECT id FROM proactive_records
                     WHERE character_id IN ({placeholders})
                       AND status = 'pending'
+                      AND message_id IS NULL
                       AND intent NOT IN ('test_push', 'directed_scene_report')
                     """,
                     tuple(target_chars),
@@ -1234,6 +1605,8 @@ class ProactiveEngine:
                             error_text = 'cancelled_by_user_message',
                             updated_at = ?
                         WHERE id IN ({id_placeholders})
+                          AND status = 'pending'
+                          AND message_id IS NULL
                         """,
                         (cancel_judge_json, now_iso, *cancelled_ids),
                     )
@@ -1443,7 +1816,7 @@ class ProactiveEngine:
             SELECT created_at
             FROM proactive_records
             WHERE character_id = ?
-              AND intent NOT IN ('test_push', 'directed_scene_report')
+              AND intent NOT IN {_NON_QUOTA_PROACTIVE_INTENTS_SQL}
               AND {_DELIVERED_SQL}
             ORDER BY id DESC
             LIMIT 50
@@ -1496,6 +1869,9 @@ class ProactiveEngine:
 
         if cooldown_hours > 0.0:
             cooldown_start = now_utc - timedelta(hours=cooldown_hours)
+            # Filter in SQL by idx_proactive_dedupe(dedupe_key, created_at DESC) without a small LIMIT
+            # so a prolonged 429 storm (>100 rows) can never evict a real quality drop inside the 6h window.
+            sql_cooldown_floor = _format_utc_iso(cooldown_start - timedelta(seconds=1))
             drop_rows = await self.db.fetchall(
                 """
                 SELECT id, status, judge_result_json, error_text, created_at
@@ -1503,10 +1879,10 @@ class ProactiveEngine:
                 WHERE character_id = ?
                   AND dedupe_key = ?
                   AND status = 'judged_drop'
+                  AND created_at >= ?
                 ORDER BY id DESC
-                LIMIT 20
                 """,
-                (character_id, dedupe_key),
+                (character_id, dedupe_key, sql_cooldown_floor),
             )
             for row in drop_rows:
                 if not _is_judged_drop_cooldown_trigger(row):
@@ -1525,16 +1901,15 @@ class ProactiveEngine:
         if daily_drop_limit > 0:
             day_start_utc, day_end_utc = _local_day_utc_bounds(local_dt)
             daily_rows = await self.db.fetchall(
-                """
+                f"""
                 SELECT id, status, judge_result_json, error_text, created_at
                 FROM proactive_records
                 WHERE character_id = ?
-                  AND intent NOT IN ('test_push', 'directed_scene_report')
+                  AND intent NOT IN {_NON_QUOTA_PROACTIVE_INTENTS_SQL}
                   AND status = 'judged_drop'
                   AND created_at >= ?
                   AND created_at < ?
                 ORDER BY id DESC
-                LIMIT 100
                 """,
                 (character_id, _format_utc_iso(day_start_utc), _format_utc_iso(day_end_utc)),
             )
@@ -1557,12 +1932,16 @@ class ProactiveEngine:
         state_row: Any | None,
         local_dt: datetime,
         sync_stale_state: bool = False,
+        conn: Any | None = None,
     ) -> tuple[str | None, dict[str, Any], Any | None]:
         """Double-layer hard sleep gate checking character_states.sleep_state and active schedule_slot.
 
         Returns ``(blocked_state, detail, active_slot)`` where ``blocked_state`` is ``'asleep'`` or
         ``'drowsy'`` when blocked, or ``None`` when awake.
+        When ``conn`` is supplied, executes all reads and optional stale-state self-healing inside
+        the caller's active transaction without opening a nested ``write_transaction()``.
         """
+        db_or_conn: Any = conn if conn is not None else self.db
         state_sleep = (
             str(state_row["sleep_state"] or "awake").strip().lower()
             if state_row is not None
@@ -1579,7 +1958,7 @@ class ProactiveEngine:
 
         local_date = local_dt.strftime("%Y-%m-%d")
         active_slot = await get_active_slot_for_time(
-            self.db,
+            db_or_conn,
             character_id,
             local_date,
             local_dt.hour,
@@ -1608,7 +1987,7 @@ class ProactiveEngine:
                 else local_dt.replace(tzinfo=timezone.utc)
             )
             held, hold_reason = await has_active_wake_or_hot_chat_hold(
-                self.db,
+                db_or_conn,
                 character_id,
                 room_id=current_room_id,
                 reference_utc=ref_utc,
@@ -1646,10 +2025,16 @@ class ProactiveEngine:
 
         if sync_stale_state and slot_blocked and state_row is not None and state_sleep != slot_sleep:
             try:
-                await self.db.execute_write(
-                    "UPDATE character_states SET sleep_state = ?, updated_at = ? WHERE character_id = ?",
-                    (slot_sleep, utc_now_iso(), character_id),
-                )
+                if conn is not None:
+                    await conn.execute(
+                        "UPDATE character_states SET sleep_state = ?, updated_at = ? WHERE character_id = ?",
+                        (slot_sleep, utc_now_iso(), character_id),
+                    )
+                else:
+                    await self.db.execute_write(
+                        "UPDATE character_states SET sleep_state = ?, updated_at = ? WHERE character_id = ?",
+                        (slot_sleep, utc_now_iso(), character_id),
+                    )
                 logger.info(
                     "Proactive sleep gate self-healed stale character_states.sleep_state: "
                     "char=%s %s->%s (slot=%02d:00 activity=%r)",
@@ -1691,6 +2076,7 @@ class ProactiveEngine:
               AND NOT EXISTS (
                 SELECT 1 FROM proactive_records pr
                 WHERE pr.message_id = timeline_messages.id
+                  -- Keep 'user_promise' visible here so subsequent small talk avoids repeating fulfilled reminders.
                   AND pr.intent IN ('test_push', 'directed_scene_report')
               )
             ORDER BY seq DESC
@@ -1713,6 +2099,35 @@ class ProactiveEngine:
             summaries.append(f"[{time_str}] {reply_tag} {content[:90]}")
         return summaries
 
+    async def _check_user_rest_silence(
+        self,
+        now_utc: datetime,
+        *,
+        conn: Any | None = None,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Return ``(defer_iso, detail)`` when user-side rest silence is active at ``now_utc``."""
+        silence_raw = (
+            await _conn_get_config(conn, USER_REST_SILENCE_KEY, None)
+            if conn is not None
+            else await self.db.get_config(USER_REST_SILENCE_KEY, None)
+        )
+        silence_until_str: str | None = None
+        silence_src_reason = ""
+        if isinstance(silence_raw, dict):
+            silence_until_str = silence_raw.get("until")
+            silence_src_reason = str(silence_raw.get("reason") or "")
+        elif isinstance(silence_raw, str):
+            silence_until_str = silence_raw
+
+        silence_until_dt = _parse_iso_utc(silence_until_str)
+        if silence_until_dt is not None and now_utc < silence_until_dt:
+            defer_iso = _format_utc_iso(silence_until_dt)
+            return defer_iso, {
+                "user_rest_silence_until": defer_iso,
+                "silence_reason": silence_src_reason,
+            }
+        return None
+
     async def _evaluate_pre_gates(
         self,
         opp: ProactiveOpportunity,
@@ -1728,6 +2143,8 @@ class ProactiveEngine:
         record_outcomes: bool,
     ) -> ProactiveEvaluationResult | None:
         """Evaluate all 0ms gates (1..7 + judged_drop cooldown). Returns None when all pass."""
+        is_promise = _is_user_promise_opp(opp)
+        effective_intent = _effective_proactive_intent(opp)
 
         async def _maybe_record(
             *,
@@ -1741,7 +2158,7 @@ class ProactiveEngine:
                 return None
             return await self._record_gate_outcome(
                 character_id=opp.character_id,
-                intent=opp.intent,
+                intent=effective_intent,
                 dedupe_key=opp.dedupe_key,
                 gate=gate,
                 action=action,
@@ -1773,7 +2190,7 @@ class ProactiveEngine:
                 record_id=rec_id,
             )
 
-        if is_in_quiet_hours(local_dt, cfg["quiet_start"], cfg["quiet_end"]):
+        if not is_promise and is_in_quiet_hours(local_dt, cfg["quiet_start"], cfg["quiet_end"]):
             detail = {
                 "local_time": local_dt.strftime("%H:%M"),
                 "timezone": tz_name,
@@ -1791,22 +2208,9 @@ class ProactiveEngine:
             )
 
         # Gate 2: User-side rest silence (now < user_rest_silence_until)
-        silence_raw = await self.db.get_config(USER_REST_SILENCE_KEY, None)
-        silence_until_str: str | None = None
-        silence_src_reason = ""
-        if isinstance(silence_raw, dict):
-            silence_until_str = silence_raw.get("until")
-            silence_src_reason = str(silence_raw.get("reason") or "")
-        elif isinstance(silence_raw, str):
-            silence_until_str = silence_raw
-
-        silence_until_dt = _parse_iso_utc(silence_until_str)
-        if silence_until_dt is not None and now_utc < silence_until_dt:
-            defer_iso = _format_utc_iso(silence_until_dt)
-            detail = {
-                "user_rest_silence_until": defer_iso,
-                "silence_reason": silence_src_reason,
-            }
+        silence_hit = await self._check_user_rest_silence(now_utc)
+        if silence_hit is not None:
+            defer_iso, detail = silence_hit
             rec_id = await _maybe_record(
                 gate="user_rest_silence",
                 action="drop",
@@ -1911,68 +2315,77 @@ class ProactiveEngine:
             )
 
         # Gate 3: Recent-chat cooldown avoidance & conflicting greeting cancellation
-        cooldown_minutes = int(cfg["cooldown_minutes"])
-        last_chat_dt = await self._get_last_non_proactive_interaction(opp.character_id, runtime_entry)
-        if cooldown_minutes > 0 and last_chat_dt is not None:
-            elapsed_seconds = (now_utc - last_chat_dt).total_seconds()
-            if 0 <= elapsed_seconds < cooldown_minutes * 60:
-                defer_dt = last_chat_dt + timedelta(minutes=cooldown_minutes)
-                defer_iso = _format_utc_iso(defer_dt)
-                detail = {
-                    "elapsed_seconds": round(elapsed_seconds, 1),
-                    "cooldown_minutes": cooldown_minutes,
-                }
-                rec_id = await _maybe_record(
-                    gate="recent_chat_cooldown",
-                    action="defer",
-                    reason="recent_chat_cooldown",
-                    detail=detail,
-                    defer_until=defer_iso,
-                )
-                return ProactiveEvaluationResult(
-                    allowed=False,
-                    action="defer",
-                    reason="recent_chat_cooldown",
-                    gate="recent_chat_cooldown",
-                    record_id=rec_id,
-                    defer_until=defer_iso,
-                    detail=detail,
-                )
-
-        if opp.intent == "greeting" or opp.greeting_window:
-            window = opp.greeting_window or infer_greeting_window(local_dt)
-            if window:
-                bounds = greeting_window_bounds_utc(local_dt, window)
-                if bounds is not None:
-                    win_start_utc, win_end_utc = bounds
-                    spoken_dt = await self._has_user_spoken_in_window(
-                        opp.character_id, win_start_utc, win_end_utc, runtime_entry
+        # (exempt for explicit user_promise reminders so newly scheduled reminders never miss due to recent chat)
+        if not is_promise:
+            cooldown_minutes = int(cfg["cooldown_minutes"])
+            last_chat_dt = await self._get_last_non_proactive_interaction(opp.character_id, runtime_entry)
+            if cooldown_minutes > 0 and last_chat_dt is not None:
+                elapsed_seconds = (now_utc - last_chat_dt).total_seconds()
+                if 0 <= elapsed_seconds < cooldown_minutes * 60:
+                    defer_dt = last_chat_dt + timedelta(minutes=cooldown_minutes)
+                    defer_iso = _format_utc_iso(defer_dt)
+                    detail = {
+                        "elapsed_seconds": round(elapsed_seconds, 1),
+                        "cooldown_minutes": cooldown_minutes,
+                    }
+                    rec_id = await _maybe_record(
+                        gate="recent_chat_cooldown",
+                        action="defer",
+                        reason="recent_chat_cooldown",
+                        detail=detail,
+                        defer_until=defer_iso,
                     )
-                    if spoken_dt is not None:
-                        detail = {
-                            "greeting_window": window,
-                            "user_spoken_at": _format_utc_iso(spoken_dt),
-                        }
-                        rec_id = await _maybe_record(
-                            gate="conflicting_greeting",
-                            action="drop",
-                            reason="conflicting_greeting_cancelled",
-                            detail=detail,
-                        )
-                        return ProactiveEvaluationResult(
-                            allowed=False,
-                            action="blocked",
-                            reason="conflicting_greeting_cancelled",
-                            gate="conflicting_greeting",
-                            record_id=rec_id,
-                            detail=detail,
-                        )
+                    return ProactiveEvaluationResult(
+                        allowed=False,
+                        action="defer",
+                        reason="recent_chat_cooldown",
+                        gate="recent_chat_cooldown",
+                        record_id=rec_id,
+                        defer_until=defer_iso,
+                        detail=detail,
+                    )
 
-        # Gate 7a: Hard dedupe check across active/delivered (and persisted-failed) statuses in rolling 24h window
+            if opp.intent == "greeting" or opp.greeting_window:
+                window = opp.greeting_window or infer_greeting_window(local_dt)
+                if window:
+                    bounds = greeting_window_bounds_utc(local_dt, window)
+                    if bounds is not None:
+                        win_start_utc, win_end_utc = bounds
+                        spoken_dt = await self._has_user_spoken_in_window(
+                            opp.character_id, win_start_utc, win_end_utc, runtime_entry
+                        )
+                        if spoken_dt is not None:
+                            detail = {
+                                "greeting_window": window,
+                                "user_spoken_at": _format_utc_iso(spoken_dt),
+                            }
+                            rec_id = await _maybe_record(
+                                gate="conflicting_greeting",
+                                action="drop",
+                                reason="conflicting_greeting_cancelled",
+                                detail=detail,
+                            )
+                            return ProactiveEvaluationResult(
+                                allowed=False,
+                                action="blocked",
+                                reason="conflicting_greeting_cancelled",
+                                gate="conflicting_greeting",
+                                record_id=rec_id,
+                                detail=detail,
+                            )
+
+        # Gate 7a: Hard dedupe check across active/delivered (and persisted-failed) statuses in rolling 24h window.
+        # Reclaim stale/orphaned pending reservations (message_id IS NULL from dead process or >180s) first.
+        await self._reclaim_stale_pending_records(
+            character_id=opp.character_id,
+            dedupe_key=opp.dedupe_key,
+            now_utc=now_utc,
+            now_iso=now_iso,
+        )
         window_24h_start = now_utc - timedelta(hours=24)
         dedupe_rows = await self.db.fetchall(
             f"""
-            SELECT id, status, created_at
+            SELECT id, status, message_id, created_at
             FROM proactive_records
             WHERE character_id = ?
               AND dedupe_key = ?
@@ -1985,9 +2398,15 @@ class ProactiveEngine:
         for drow in dedupe_rows:
             dt = _parse_iso_utc(drow["created_at"])
             if dt is not None and dt >= window_24h_start:
+                existing_status = str(drow["status"])
+                existing_message_id = int(drow["message_id"]) if drow["message_id"] is not None else None
                 detail = {
                     "existing_record_id": int(drow["id"]),
-                    "existing_status": drow["status"],
+                    "existing_status": existing_status,
+                    "existing_message_id": existing_message_id,
+                    "has_delivery_receipt": bool(
+                        existing_message_id is not None or existing_status in DELIVERED_STATUSES
+                    ),
                     "dedupe_key": opp.dedupe_key,
                 }
                 rec_id = await _maybe_record(
@@ -2005,139 +2424,141 @@ class ProactiveEngine:
                     detail=detail,
                 )
 
-        # Gate 7b: judged_drop cooldown & per-character daily drop cap (zero DB spam, zero LLM calls)
-        drop_cooldown = await self._check_judged_drop_cooldown(
-            character_id=opp.character_id,
-            dedupe_key=opp.dedupe_key,
-            now_utc=now_utc,
-            local_dt=local_dt,
-            cfg=cfg,
-        )
-        if drop_cooldown is not None:
-            if record_outcomes:
-                logger.info(
-                    "Proactive skipped (reason=\"judged_drop_cooldown\"): char=%s intent=%s dedupe=%s detail=%s",
-                    opp.character_id,
-                    opp.intent,
-                    opp.dedupe_key,
-                    drop_cooldown,
+        # Gate 7b, Gate 6, Gate 5 & 6b: Idle-chitchat anti-spam gates (exempt for explicit user_promise)
+        if not is_promise:
+            # Gate 7b: judged_drop cooldown & per-character daily drop cap (zero DB spam, zero LLM calls)
+            drop_cooldown = await self._check_judged_drop_cooldown(
+                character_id=opp.character_id,
+                dedupe_key=opp.dedupe_key,
+                now_utc=now_utc,
+                local_dt=local_dt,
+                cfg=cfg,
+            )
+            if drop_cooldown is not None:
+                if record_outcomes:
+                    logger.info(
+                        "Proactive skipped (reason=\"judged_drop_cooldown\"): char=%s intent=%s dedupe=%s detail=%s",
+                        opp.character_id,
+                        opp.intent,
+                        opp.dedupe_key,
+                        drop_cooldown,
+                    )
+                return ProactiveEvaluationResult(
+                    allowed=False,
+                    action="blocked",
+                    reason="judged_drop_cooldown",
+                    gate="judged_drop_cooldown",
+                    record_id=None,
+                    defer_until=drop_cooldown.get("cooldown_until"),
+                    detail=drop_cooldown,
                 )
-            return ProactiveEvaluationResult(
-                allowed=False,
-                action="blocked",
-                reason="judged_drop_cooldown",
-                gate="judged_drop_cooldown",
-                record_id=None,
-                defer_until=drop_cooldown.get("cooldown_until"),
-                detail=drop_cooldown,
-            )
 
-        # Gate 6: Hard 24h rolling quota (counts pending + delivered + failed-with-message_id, excludes test_push & directed_scene_report)
-        daily_limit = int(cfg["daily_limit_per_char"])
-        quota_rows = await self.db.fetchall(
-            f"""
-            SELECT id, status, created_at
-            FROM proactive_records
-            WHERE character_id = ?
-              AND intent NOT IN ('test_push', 'directed_scene_report')
-              AND {_QUOTA_OCCUPYING_SQL}
-            ORDER BY id DESC
-            LIMIT 100
-            """,
-            (opp.character_id,),
-        )
-        used_24h = 0
-        pending_24h = 0
-        for qrow in quota_rows:
-            dt = _parse_iso_utc(qrow["created_at"])
-            if dt is not None and dt >= window_24h_start:
-                used_24h += 1
-                if qrow["status"] == "pending":
-                    pending_24h += 1
+            # Gate 6: Hard 24h rolling quota (counts pending + delivered + failed-with-message_id, excludes non-quota intents)
+            daily_limit = int(cfg["daily_limit_per_char"])
+            quota_rows = await self.db.fetchall(
+                f"""
+                SELECT id, status, created_at
+                FROM proactive_records
+                WHERE character_id = ?
+                  AND intent NOT IN {_NON_QUOTA_PROACTIVE_INTENTS_SQL}
+                  AND {_QUOTA_OCCUPYING_SQL}
+                ORDER BY id DESC
+                LIMIT 100
+                """,
+                (opp.character_id,),
+            )
+            used_24h = 0
+            pending_24h = 0
+            for qrow in quota_rows:
+                dt = _parse_iso_utc(qrow["created_at"])
+                if dt is not None and dt >= window_24h_start:
+                    used_24h += 1
+                    if qrow["status"] == "pending":
+                        pending_24h += 1
 
-        if used_24h >= daily_limit:
-            detail = {
-                "used_24h": used_24h,
-                "pending_24h": pending_24h,
-                "daily_limit_per_char": daily_limit,
-                "intensity": cfg["intensity"],
-            }
-            rec_id = await _maybe_record(
-                gate="daily_quota",
-                action="drop",
-                reason="daily_quota_exceeded",
-                detail=detail,
-            )
-            return ProactiveEvaluationResult(
-                allowed=False,
-                action="blocked",
-                reason="daily_quota_exceeded",
-                gate="daily_quota",
-                record_id=rec_id,
-                detail=detail,
-            )
-
-        # Gate 5 & 6b: Unanswered circuit breaker + linear backoff + 24h activity curve
-        last_user_at = await self._get_last_user_message_time(opp.character_id, runtime_entry)
-        unanswered_count, latest_proactive_at = await self._get_unanswered_proactive_stats(
-            opp.character_id, last_user_at, now_utc
-        )
-        pause_after = int(cfg["unanswered_pause_after"])
-        if unanswered_count >= pause_after:
-            detail = {
-                "unanswered_count": unanswered_count,
-                "unanswered_pause_after": pause_after,
-            }
-            rec_id = await _maybe_record(
-                gate="unanswered_circuit_breaker",
-                action="drop",
-                reason="unanswered_circuit_breaker",
-                detail=detail,
-            )
-            return ProactiveEvaluationResult(
-                allowed=False,
-                action="blocked",
-                reason="unanswered_circuit_breaker",
-                gate="unanswered_circuit_breaker",
-                record_id=rec_id,
-                detail=detail,
-            )
-
-        if latest_proactive_at is not None and (unanswered_count > 0 or opp.respect_interval_pacing):
-            required_interval_min = compute_effective_interval_minutes(
-                local_dt.hour,
-                cfg["intensity"],
-                unanswered_count,
-                base_interval_minutes=int(cfg["base_interval_minutes"]),
-            )
-            elapsed_min = (now_utc - latest_proactive_at).total_seconds() / 60.0
-            if 0 <= elapsed_min < required_interval_min:
-                defer_dt = latest_proactive_at + timedelta(minutes=required_interval_min)
-                defer_iso = _format_utc_iso(defer_dt)
+            if used_24h >= daily_limit:
                 detail = {
-                    "unanswered_count": unanswered_count,
-                    "backoff_multiplier": compute_backoff_multiplier(unanswered_count),
+                    "used_24h": used_24h,
+                    "pending_24h": pending_24h,
+                    "daily_limit_per_char": daily_limit,
                     "intensity": cfg["intensity"],
-                    "activity_curve_weight": ACTIVITY_CURVE_24H[local_dt.hour],
-                    "elapsed_minutes": round(elapsed_min, 2),
-                    "required_interval_minutes": required_interval_min,
                 }
                 rec_id = await _maybe_record(
-                    gate="backoff_pacing",
-                    action="defer",
-                    reason="backoff_interval_not_elapsed",
+                    gate="daily_quota",
+                    action="drop",
+                    reason="daily_quota_exceeded",
                     detail=detail,
-                    defer_until=defer_iso,
                 )
                 return ProactiveEvaluationResult(
                     allowed=False,
-                    action="defer",
-                    reason="backoff_interval_not_elapsed",
-                    gate="backoff_pacing",
+                    action="blocked",
+                    reason="daily_quota_exceeded",
+                    gate="daily_quota",
                     record_id=rec_id,
-                    defer_until=defer_iso,
                     detail=detail,
                 )
+
+            # Gate 5 & 6b: Unanswered circuit breaker + linear backoff + 24h activity curve
+            last_user_at = await self._get_last_user_message_time(opp.character_id, runtime_entry)
+            unanswered_count, latest_proactive_at = await self._get_unanswered_proactive_stats(
+                opp.character_id, last_user_at, now_utc
+            )
+            pause_after = int(cfg["unanswered_pause_after"])
+            if unanswered_count >= pause_after:
+                detail = {
+                    "unanswered_count": unanswered_count,
+                    "unanswered_pause_after": pause_after,
+                }
+                rec_id = await _maybe_record(
+                    gate="unanswered_circuit_breaker",
+                    action="drop",
+                    reason="unanswered_circuit_breaker",
+                    detail=detail,
+                )
+                return ProactiveEvaluationResult(
+                    allowed=False,
+                    action="blocked",
+                    reason="unanswered_circuit_breaker",
+                    gate="unanswered_circuit_breaker",
+                    record_id=rec_id,
+                    detail=detail,
+                )
+
+            if latest_proactive_at is not None and (unanswered_count > 0 or opp.respect_interval_pacing):
+                required_interval_min = compute_effective_interval_minutes(
+                    local_dt.hour,
+                    cfg["intensity"],
+                    unanswered_count,
+                    base_interval_minutes=int(cfg["base_interval_minutes"]),
+                )
+                elapsed_min = (now_utc - latest_proactive_at).total_seconds() / 60.0
+                if 0 <= elapsed_min < required_interval_min:
+                    defer_dt = latest_proactive_at + timedelta(minutes=required_interval_min)
+                    defer_iso = _format_utc_iso(defer_dt)
+                    detail = {
+                        "unanswered_count": unanswered_count,
+                        "backoff_multiplier": compute_backoff_multiplier(unanswered_count),
+                        "intensity": cfg["intensity"],
+                        "activity_curve_weight": ACTIVITY_CURVE_24H[local_dt.hour],
+                        "elapsed_minutes": round(elapsed_min, 2),
+                        "required_interval_minutes": required_interval_min,
+                    }
+                    rec_id = await _maybe_record(
+                        gate="backoff_pacing",
+                        action="defer",
+                        reason="backoff_interval_not_elapsed",
+                        detail=detail,
+                        defer_until=defer_iso,
+                    )
+                    return ProactiveEvaluationResult(
+                        allowed=False,
+                        action="defer",
+                        reason="backoff_interval_not_elapsed",
+                        gate="backoff_pacing",
+                        record_id=rec_id,
+                        defer_until=defer_iso,
+                        detail=detail,
+                    )
 
         return None
 
@@ -2149,6 +2570,7 @@ class ProactiveEngine:
         dedupe_key: str,
         greeting_window: str | None = None,
         respect_interval_pacing: bool = False,
+        is_user_promise: bool = False,
         now: datetime | None = None,
     ) -> ProactiveEvaluationResult | None:
         """Read-only 0ms pre-gate check so callers avoid spending LLM draft tokens when already blocked."""
@@ -2191,6 +2613,7 @@ class ProactiveEngine:
             dedupe_key=dedupe_key,
             greeting_window=greeting_window,
             respect_interval_pacing=respect_interval_pacing,
+            is_user_promise=is_user_promise,
         )
         return await self._evaluate_pre_gates(
             probe_opp,
@@ -2309,6 +2732,13 @@ class ProactiveEngine:
         context_summary: str = "",
         now: datetime | None = None,
         respect_interval_pacing: bool | None = None,
+        is_user_promise: bool = False,
+        promise_id: str | None = None,
+        promise_expected_updated_at: str | None = None,
+        promise_source_message_id: int | None = None,
+        expected_input_epoch: int | None = None,
+        pre_commit_check: Callable[[], str | None] | None = None,
+        pre_commit_lock: Callable[[], AbstractAsyncContextManager[Any]] | None = None,
         ack_timeout_seconds: float | None = None,
     ) -> ProactiveEvaluationResult:
         """Evaluate all 8 anti-harassment/anti-silly gates, run PersonaJudge, reinject timeline, and dispatch."""
@@ -2326,10 +2756,47 @@ class ProactiveEngine:
                 has_execution_receipt=has_execution_receipt,
                 context_summary=context_summary,
                 respect_interval_pacing=bool(respect_interval_pacing),
+                is_user_promise=is_user_promise,
+                promise_id=promise_id,
+                promise_expected_updated_at=promise_expected_updated_at,
+                promise_source_message_id=promise_source_message_id,
+                expected_input_epoch=expected_input_epoch,
+                pre_commit_check=pre_commit_check,
+                pre_commit_lock=pre_commit_lock,
             )
         else:
             opp = opportunity
-            if respect_interval_pacing is not None:
+            merged_promise = bool(opp.is_user_promise or is_user_promise)
+            merged_promise_id = opp.promise_id if opp.promise_id is not None else promise_id
+            merged_expected_updated_at = (
+                opp.promise_expected_updated_at
+                if opp.promise_expected_updated_at is not None
+                else promise_expected_updated_at
+            )
+            merged_source_msg_id = (
+                opp.promise_source_message_id
+                if opp.promise_source_message_id is not None
+                else promise_source_message_id
+            )
+            merged_expected_epoch = (
+                opp.expected_input_epoch
+                if opp.expected_input_epoch is not None
+                else expected_input_epoch
+            )
+            merged_pre_commit = opp.pre_commit_check if opp.pre_commit_check is not None else pre_commit_check
+            merged_pre_commit_lock = (
+                opp.pre_commit_lock if opp.pre_commit_lock is not None else pre_commit_lock
+            )
+            if (
+                respect_interval_pacing is not None
+                or merged_promise != opp.is_user_promise
+                or merged_promise_id != opp.promise_id
+                or merged_expected_updated_at != opp.promise_expected_updated_at
+                or merged_source_msg_id != opp.promise_source_message_id
+                or merged_expected_epoch != opp.expected_input_epoch
+                or merged_pre_commit is not opp.pre_commit_check
+                or merged_pre_commit_lock is not opp.pre_commit_lock
+            ):
                 opp = ProactiveOpportunity(
                     character_id=opp.character_id,
                     intent=opp.intent,
@@ -2339,8 +2806,22 @@ class ProactiveEngine:
                     greeting_window=opp.greeting_window,
                     has_execution_receipt=opp.has_execution_receipt,
                     context_summary=opp.context_summary,
-                    respect_interval_pacing=respect_interval_pacing,
+                    respect_interval_pacing=(
+                        respect_interval_pacing
+                        if respect_interval_pacing is not None
+                        else opp.respect_interval_pacing
+                    ),
+                    is_user_promise=merged_promise,
+                    promise_id=merged_promise_id,
+                    promise_expected_updated_at=merged_expected_updated_at,
+                    promise_source_message_id=merged_source_msg_id,
+                    expected_input_epoch=merged_expected_epoch,
+                    pre_commit_check=merged_pre_commit,
+                    pre_commit_lock=merged_pre_commit_lock,
                 )
+
+        is_promise = _is_user_promise_opp(opp)
+        effective_intent = _effective_proactive_intent(opp)
 
         eval_started_mono = time.monotonic()
         now_utc = _to_utc_datetime(now)
@@ -2404,7 +2885,7 @@ class ProactiveEngine:
                 "Proactive opportunity skipped due to empty draft after pre-gates "
                 "(preventing fail_closed_empty cooldown poison): char=%s intent=%s dedupe=%s",
                 opp.character_id,
-                opp.intent,
+                effective_intent,
                 opp.dedupe_key,
             )
             return ProactiveEvaluationResult(
@@ -2425,7 +2906,7 @@ class ProactiveEngine:
             logger.info(
                 "Proactive opportunity skipped via [SKIP] draft directive: char=%s intent=%s dedupe=%s",
                 opp.character_id,
-                opp.intent,
+                effective_intent,
                 opp.dedupe_key,
             )
             return ProactiveEvaluationResult(
@@ -2447,7 +2928,7 @@ class ProactiveEngine:
             )
             rec_id = await self._record_gate_outcome(
                 character_id=opp.character_id,
-                intent=opp.intent,
+                intent=effective_intent,
                 dedupe_key=opp.dedupe_key,
                 gate="unverified_self_claim",
                 action="drop",
@@ -2476,7 +2957,7 @@ class ProactiveEngine:
             )
             rec_id = await self._record_gate_outcome(
                 character_id=opp.character_id,
-                intent=opp.intent,
+                intent=effective_intent,
                 dedupe_key=opp.dedupe_key,
                 gate="remote_location_mismatch",
                 action="drop",
@@ -2496,81 +2977,199 @@ class ProactiveEngine:
 
         # ------------------------------------------------------------------
         # Atomic in-flight reservation (pending slot occupies quota & dedupe!)
+        # Wrap BOTH reservation write_transaction AND post-reservation stages in
+        # try/except/finally so COMMIT-time cancellations never leak a pending row.
         # ------------------------------------------------------------------
+        reservation_nonce = uuid.uuid4().hex[:16]
+        pending_owner_json = json.dumps(
+            {
+                "owner_token": self._instance_token,
+                "pid": os.getpid(),
+                "reservation_nonce": reservation_nonce,
+            },
+            ensure_ascii=False,
+        )
         reserved_id: int | None = None
+        reserved_input_epoch: int = 0
+        reserved_user_seq: int = 0
         race_reason: str | None = None
-        async with self.db.write_transaction() as conn:
-            # Re-verify dedupe inside write_transaction
-            async with conn.execute(
-                f"""
-                SELECT id, created_at FROM proactive_records
-                WHERE character_id = ?
-                  AND dedupe_key = ?
-                  AND {_QUOTA_OCCUPYING_SQL}
-                ORDER BY id DESC LIMIT 10
-                """,
-                (opp.character_id, opp.dedupe_key),
-            ) as cur:
-                for drow in await cur.fetchall():
-                    dt = _parse_iso_utc(drow["created_at"])
-                    if dt is not None and dt >= window_24h_start:
-                        race_reason = "duplicate_dedupe_key"
-                        break
+        race_detail: dict[str, Any] | None = None
+        _ACTIVE_RESERVATION_NONCES.add(reservation_nonce)
+        try:
+            async with self.db.write_transaction() as conn:
+                # Capture user-message version fence (input_epoch + latest visible user seq) atomically
+                reserved_input_epoch = await _conn_get_character_input_epoch(conn, opp.character_id)
+                reserved_user_seq = await _conn_get_latest_visible_user_seq(conn, opp.character_id)
+                if opp.expected_input_epoch is not None and reserved_input_epoch > int(opp.expected_input_epoch):
+                    race_reason = "cancelled_by_user_message"
+                    race_detail = {
+                        "expected_input_epoch": int(opp.expected_input_epoch),
+                        "current_input_epoch": reserved_input_epoch,
+                        "stage": "reservation",
+                    }
 
-            # Re-verify 24h quota inside write_transaction
-            if race_reason is None:
-                async with conn.execute(
-                    f"""
-                    SELECT created_at FROM proactive_records
-                    WHERE character_id = ?
-                      AND intent NOT IN ('test_push', 'directed_scene_report')
-                      AND {_QUOTA_OCCUPYING_SQL}
-                    ORDER BY id DESC LIMIT 100
-                    """,
-                    (opp.character_id,),
-                ) as cur:
-                    cnt = 0
-                    for qrow in await cur.fetchall():
-                        dt = _parse_iso_utc(qrow["created_at"])
-                        if dt is not None and dt >= window_24h_start:
-                            cnt += 1
-                    if cnt >= daily_limit:
-                        race_reason = "daily_quota_exceeded"
-
-            if race_reason is None:
-                cur = await conn.execute(
-                    """
-                    INSERT INTO proactive_records (
-                      character_id, intent, dedupe_key, status,
-                      judge_result_json, message_id, delivery_channel,
-                      fallback_used, error_text, created_at, updated_at
+                # Reclaim stale/orphaned pending rows atomically before re-verifying dedupe
+                if race_reason is None:
+                    await self._reclaim_stale_pending_records(
+                        character_id=opp.character_id,
+                        dedupe_key=opp.dedupe_key,
+                        now_utc=now_utc,
+                        now_iso=now_iso,
+                        conn=conn,
                     )
-                    VALUES (?, ?, ?, 'pending', NULL, NULL, NULL, 0, NULL, ?, ?)
-                    """,
-                    (opp.character_id, opp.intent, opp.dedupe_key, now_iso, now_iso),
+
+                # Re-verify dedupe inside write_transaction
+                if race_reason is None:
+                    async with conn.execute(
+                        f"""
+                        SELECT id, status, message_id, created_at FROM proactive_records
+                        WHERE character_id = ?
+                          AND dedupe_key = ?
+                          AND {_QUOTA_OCCUPYING_SQL}
+                        ORDER BY id DESC LIMIT 10
+                        """,
+                        (opp.character_id, opp.dedupe_key),
+                    ) as cur:
+                        for drow in await cur.fetchall():
+                            dt = _parse_iso_utc(drow["created_at"])
+                            if dt is not None and dt >= window_24h_start:
+                                race_reason = "duplicate_dedupe_key"
+                                existing_status = str(drow["status"])
+                                existing_message_id = (
+                                    int(drow["message_id"]) if drow["message_id"] is not None else None
+                                )
+                                race_detail = {
+                                    "existing_record_id": int(drow["id"]),
+                                    "existing_status": existing_status,
+                                    "existing_message_id": existing_message_id,
+                                    "has_delivery_receipt": bool(
+                                        existing_message_id is not None or existing_status in DELIVERED_STATUSES
+                                    ),
+                                    "dedupe_key": opp.dedupe_key,
+                                }
+                                break
+
+                # Re-verify 24h quota inside write_transaction (exempt for explicit user_promise)
+                if race_reason is None and not is_promise:
+                    async with conn.execute(
+                        f"""
+                        SELECT created_at FROM proactive_records
+                        WHERE character_id = ?
+                          AND intent NOT IN {_NON_QUOTA_PROACTIVE_INTENTS_SQL}
+                          AND {_QUOTA_OCCUPYING_SQL}
+                        ORDER BY id DESC LIMIT 100
+                        """,
+                        (opp.character_id,),
+                    ) as cur:
+                        cnt = 0
+                        for qrow in await cur.fetchall():
+                            dt = _parse_iso_utc(qrow["created_at"])
+                            if dt is not None and dt >= window_24h_start:
+                                cnt += 1
+                        if cnt >= daily_limit:
+                            race_reason = "daily_quota_exceeded"
+
+                if race_reason is None:
+                    cur = await conn.execute(
+                        """
+                        INSERT INTO proactive_records (
+                          character_id, intent, dedupe_key, status,
+                          judge_result_json, message_id, delivery_channel,
+                          fallback_used, error_text, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, 'pending', ?, NULL, NULL, 0, NULL, ?, ?)
+                        """,
+                        (opp.character_id, effective_intent, opp.dedupe_key, pending_owner_json, now_iso, now_iso),
+                    )
+                    reserved_id = int(cur.lastrowid or 0)
+
+            if race_reason is not None or reserved_id is None:
+                reason_val = race_reason or "daily_quota_exceeded"
+                if reason_val == "cancelled_by_user_message":
+                    gate_val = "user_message_arrived"
+                elif reason_val == "duplicate_dedupe_key":
+                    gate_val = "dedupe"
+                else:
+                    gate_val = "daily_quota"
+                rec_id = await self._record_gate_outcome(
+                    character_id=opp.character_id,
+                    intent=effective_intent,
+                    dedupe_key=opp.dedupe_key,
+                    gate=gate_val,
+                    action="drop",
+                    reason=reason_val,
+                    now_iso=now_iso,
+                    detail=race_detail,
                 )
-                reserved_id = int(cur.lastrowid or 0)
+                return ProactiveEvaluationResult(
+                    allowed=False,
+                    action="blocked",
+                    reason=reason_val,
+                    gate=gate_val,
+                    record_id=rec_id,
+                    detail=race_detail,
+                )
 
-        if race_reason is not None or reserved_id is None:
-            reason_val = race_reason or "daily_quota_exceeded"
-            gate_val = "dedupe" if reason_val == "duplicate_dedupe_key" else "daily_quota"
-            rec_id = await self._record_gate_outcome(
-                character_id=opp.character_id,
-                intent=opp.intent,
-                dedupe_key=opp.dedupe_key,
-                gate=gate_val,
-                action="drop",
-                reason=reason_val,
+            return await self._continue_after_reservation(
+                opp=opp,
+                reserved_id=reserved_id,
+                reserved_input_epoch=reserved_input_epoch,
+                reserved_user_seq=reserved_user_seq,
+                is_promise=is_promise,
+                effective_intent=effective_intent,
+                char_row=char_row,
+                char_name=char_name,
+                state_row=state_row,
+                cfg=cfg,
+                runtime_entry=runtime_entry,
+                tz=tz,
+                now=now,
+                now_utc=now_utc,
+                local_dt=local_dt,
                 now_iso=now_iso,
+                eval_started_mono=eval_started_mono,
+                ack_timeout_seconds=ack_timeout_seconds,
             )
-            return ProactiveEvaluationResult(
-                allowed=False,
-                action="blocked",
-                reason=reason_val,
-                gate=gate_val,
-                record_id=rec_id,
+        except BaseException:
+            release_task = asyncio.ensure_future(
+                self._release_aborted_pending(
+                    reserved_id,
+                    reservation_nonce=reservation_nonce,
+                    character_id=opp.character_id,
+                    dedupe_key=opp.dedupe_key,
+                    gate="task_cancelled",
+                )
             )
+            try:
+                await asyncio.shield(release_task)
+            except BaseException:
+                pass
+            raise
+        finally:
+            _ACTIVE_RESERVATION_NONCES.discard(reservation_nonce)
 
+    async def _continue_after_reservation(
+        self,
+        *,
+        opp: ProactiveOpportunity,
+        reserved_id: int,
+        reserved_input_epoch: int,
+        reserved_user_seq: int,
+        is_promise: bool,
+        effective_intent: str,
+        char_row: Any,
+        char_name: str,
+        state_row: Any | None,
+        cfg: dict[str, Any],
+        runtime_entry: dict[str, Any],
+        tz: ZoneInfo,
+        now: datetime | None,
+        now_utc: datetime,
+        local_dt: datetime,
+        now_iso: str,
+        eval_started_mono: float,
+        ack_timeout_seconds: float | None,
+    ) -> ProactiveEvaluationResult:
         # ------------------------------------------------------------------
         # Gate 8b: Read-only fail-closed PersonaJudge (trimmed context without physiological numbers)
         # ------------------------------------------------------------------
@@ -2583,7 +3182,7 @@ class ProactiveEngine:
         spatial_relation = await self._resolve_spatial_relation(state_row=state_row)
         trimmed_context = build_proactive_draft_context(
             state_row=state_row,
-            intent=opp.intent,
+            intent=effective_intent,
             room_name=state_row["room_name"] if state_row is not None else None,
             place_name=state_row["place_name"] if state_row is not None else None,
             town_weather=town_weather,
@@ -2646,7 +3245,7 @@ class ProactiveEngine:
             character_id=opp.character_id,
             character_name=char_name,
             draft=opp.draft,
-            intent=opp.intent,
+            intent=effective_intent,
             short_bio=str(char_row["short_bio"] or ""),
             persona_excerpt=persona_excerpt,
             context_summary=trimmed_context,
@@ -2658,13 +3257,87 @@ class ProactiveEngine:
             recent_proactive_messages=recent_proactive_summaries,
         )
 
+        # Anti-flake protection for explicit user_promise:
+        # 0ms hard rules (empty/skip/unverified_self_claim/remote_location) already passed above,
+        # parse errors (`fail_closed_parse` / `decision_fail_closed_parse`) and any explicit drop
+        # signal are NEVER degraded; ONLY pure upstream outage/429/timeout errors degrade gracefully.
+        if (
+            not verdict.allow
+            and is_promise
+            and verdict.source in _USER_PROMISE_DEGRADABLE_SOURCES
+            and not getattr(verdict, "is_parse_failure", False)
+            and not _has_explicit_drop_signal(verdict)
+        ):
+            degraded_score = min(100, max(int(cfg["persona_judge_min_score"]), 75))
+            logger.warning(
+                "PersonaJudge upstream fail-closed degraded to send for user_promise "
+                "(0ms guards passed): record_id=%d char=%s intent=%s dedupe=%s "
+                "orig_source=%s trace_id=%s degraded_score=%d",
+                reserved_id,
+                opp.character_id,
+                effective_intent,
+                opp.dedupe_key,
+                verdict.source,
+                verdict.trace_id,
+                degraded_score,
+            )
+            verdict = PersonaJudgeVerdict(
+                allow=True,
+                decision="send",
+                score=degraded_score,
+                reason="user_promise 上游审核异常降级放行（已通过0ms硬规则）",
+                source="user_promise_upstream_degraded",
+                trace_id=verdict.trace_id,
+            )
+
         if not verdict.allow:
-            await self._update_reserved_drop(
+            updated = await self._update_reserved_drop(
                 reserved_id,
                 verdict=verdict,
                 error_text=verdict.reason,
                 now_iso=now_iso,
             )
+            if not updated:
+                existing_row = await self.db.fetchone(
+                    "SELECT status, error_text FROM proactive_records WHERE id = ?",
+                    (reserved_id,),
+                )
+                existing_err = str(existing_row["error_text"] or "").strip() if existing_row is not None else ""
+                if existing_err == "cancelled_by_user_message":
+                    logger.info(
+                        "Preserved concurrent cancelled_by_user_message instead of overwriting with %s: "
+                        "record_id=%d char=%s intent=%s",
+                        verdict.source,
+                        reserved_id,
+                        opp.character_id,
+                        effective_intent,
+                    )
+                    return ProactiveEvaluationResult(
+                        allowed=False,
+                        action="blocked",
+                        reason="cancelled_by_user_message",
+                        gate="user_message_arrived",
+                        record_id=reserved_id,
+                        verdict=verdict,
+                    )
+                if existing_err in ("stale_pending_reclaimed", "task_cancelled"):
+                    logger.info(
+                        "Preserved transient %s instead of overwriting with %s: "
+                        "record_id=%d char=%s intent=%s",
+                        existing_err,
+                        verdict.source,
+                        reserved_id,
+                        opp.character_id,
+                        effective_intent,
+                    )
+                    return ProactiveEvaluationResult(
+                        allowed=False,
+                        action="defer",
+                        reason=existing_err,
+                        gate=existing_err,
+                        record_id=reserved_id,
+                        verdict=verdict,
+                    )
             return ProactiveEvaluationResult(
                 allowed=False,
                 action="blocked",
@@ -2675,65 +3348,66 @@ class ProactiveEngine:
                 detail={"judge_reason": verdict.reason, "score": verdict.score},
             )
 
-        # Re-check that this pending record was NOT cancelled by a concurrent user message while judging
-        check_row = await self.db.fetchone(
-            "SELECT status FROM proactive_records WHERE id = ?",
-            (reserved_id,),
-        )
-        if check_row is None or str(check_row["status"]) != "pending":
-            logger.info(
-                "Aborted proactive reinjection because record_id=%d status became %r while judging",
-                reserved_id,
-                check_row["status"] if check_row is not None else None,
+        # ------------------------------------------------------------------
+        # Stage 9: Single-transaction atomic validation + timeline reinjection + promise delivery CAS
+        # Lock order (when pre_commit_lock is provided): pre_commit_lock -> db.write_transaction.
+        # Timestamps (stage9_utc / stage9_local_dt / stage9_iso) are sampled AFTER acquiring locks.
+        # ------------------------------------------------------------------
+        append_fn = self.timeline_service.append_message
+        try:
+            append_sig = inspect.signature(append_fn)
+            append_accepts_conn = "conn" in append_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in append_sig.parameters.values()
             )
-            return ProactiveEvaluationResult(
-                allowed=False,
-                action="blocked",
-                reason="cancelled_by_user_message",
-                gate="user_message_arrived",
-                record_id=reserved_id,
-                verdict=verdict,
+        except (TypeError, ValueError):
+            append_accepts_conn = False
+
+        promise_helpers: tuple[Any, Any, Any] | None = None
+        if is_promise and opp.promise_id:
+            from app.world.promise_service import (
+                cancel_user_promise_in_conn,
+                get_user_promise_in_conn,
+                mark_user_promise_delivered_in_conn,
             )
 
-        # Re-verify character sleep_state & current active schedule_slot right before Stage 9
-        # to eliminate cross-hour race conditions (e.g. drafted at 14:59, asleep by 15:00).
-        stage9_utc = (
-            datetime.now(timezone.utc)
-            if now is None
-            else (now_utc + timedelta(seconds=max(0.0, time.monotonic() - eval_started_mono)))
-        )
-        stage9_local_dt = stage9_utc.astimezone(tz)
-        stage9_iso = _format_utc_iso(stage9_utc)
-        fresh_state_row = await self.db.fetchone(
-            """
-            SELECT cs.*, r.name AS room_name, tp.name AS place_name
-            FROM character_states cs
-            LEFT JOIN rooms r ON r.id = cs.room_id
-            LEFT JOIN town_places tp ON tp.id = r.place_id
-            WHERE cs.character_id = ?
-            """,
-            (opp.character_id,),
-        )
-        effective_state_row = fresh_state_row if fresh_state_row is not None else state_row
-        stage9_sleep_block, stage9_sleep_detail, _ = await self._check_character_sleep_gate(
-            opp.character_id,
-            state_row=effective_state_row,
-            local_dt=stage9_local_dt,
-            sync_stale_state=True,
-        )
-        if stage9_sleep_block is not None:
-            sleep_gate = "character_asleep" if stage9_sleep_block == "asleep" else "character_drowsy"
-            abort_detail = {**stage9_sleep_detail, "stage": "pre_stage9"}
-            abort_payload = {
+            promise_helpers = (
+                get_user_promise_in_conn,
+                mark_user_promise_delivered_in_conn,
+                cancel_user_promise_in_conn,
+            )
+
+        def _sample_stage9_clock() -> tuple[datetime, datetime, str]:
+            s_utc = (
+                datetime.now(timezone.utc)
+                if now is None
+                else (now_utc + timedelta(seconds=max(0.0, time.monotonic() - eval_started_mono)))
+            )
+            return s_utc, s_utc.astimezone(tz), _format_utc_iso(s_utc)
+
+        async def _abort_stage9_in_conn(
+            tx_conn: Any,
+            *,
+            gate: str,
+            reason: str,
+            action: Literal["blocked", "defer"],
+            abort_iso: str,
+            detail: dict[str, Any] | None = None,
+            defer_until: str | None = None,
+            source_override: str | None = None,
+        ) -> ProactiveEvaluationResult:
+            payload: dict[str, Any] = {
                 "allow": False,
                 "decision": "drop",
-                "action": "defer",
-                "gate": sleep_gate,
-                "reason": sleep_gate,
-                "source": f"gate:{sleep_gate}",
-                "detail": abort_detail,
+                "action": "defer" if action == "defer" else "drop",
+                "gate": gate,
+                "reason": reason,
+                "source": source_override or f"gate:{gate}",
             }
-            await self.db.execute_write(
+            if defer_until is not None:
+                payload["defer_until"] = defer_until
+            if detail is not None:
+                payload["detail"] = detail
+            await tx_conn.execute(
                 """
                 UPDATE proactive_records
                 SET status = 'judged_drop',
@@ -2741,122 +3415,507 @@ class ProactiveEngine:
                     error_text = ?,
                     updated_at = ?
                 WHERE id = ?
+                  AND status = 'pending'
+                  AND message_id IS NULL
                 """,
                 (
-                    json.dumps(abort_payload, ensure_ascii=False),
-                    sleep_gate,
-                    stage9_iso,
+                    json.dumps(payload, ensure_ascii=False),
+                    reason,
+                    abort_iso,
                     reserved_id,
                 ),
             )
             logger.info(
-                "Aborted proactive reinjection before Stage 9 (%s): record_id=%d char=%s intent=%s detail=%s",
-                sleep_gate,
+                "Aborted proactive reinjection before Stage 9 (%s): record_id=%d char=%s intent=%s reason=%s",
+                gate,
                 reserved_id,
                 opp.character_id,
-                opp.intent,
-                abort_detail,
+                effective_intent,
+                reason,
             )
             return ProactiveEvaluationResult(
                 allowed=False,
-                action="defer",
-                reason=sleep_gate,
-                gate=sleep_gate,
+                action=action,
+                reason=reason,
+                gate=gate,
                 record_id=reserved_id,
                 verdict=verdict,
-                detail=abort_detail,
+                defer_until=defer_until,
+                detail=detail,
             )
 
-        # Re-verify same-room guard right before Stage 9 phone:dm reinjection
-        # to eliminate races where the user or character entered the same room during PersonaJudge.
-        stage9_user_room_id = await self._resolve_user_room_id()
-        stage9_same_room, stage9_char_room = self._is_same_room_as_user(
-            effective_state_row, stage9_user_room_id
+        baseline_epoch = (
+            int(opp.expected_input_epoch)
+            if opp.expected_input_epoch is not None
+            else reserved_input_epoch
         )
-        if stage9_same_room:
-            same_room_detail = {
-                "user_room_id": stage9_user_room_id,
-                "character_room_id": stage9_char_room,
-                "stage": "pre_stage9",
-            }
-            same_room_payload = {
-                "allow": False,
-                "decision": "drop",
-                "action": "defer",
-                "gate": "same_room_as_user",
-                "reason": "character_in_same_room",
-                "source": "gate:same_room_as_user",
-                "detail": same_room_detail,
-            }
-            await self.db.execute_write(
-                """
-                UPDATE proactive_records
-                SET status = 'judged_drop',
-                    judge_result_json = ?,
-                    error_text = 'character_in_same_room',
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    json.dumps(same_room_payload, ensure_ascii=False),
-                    stage9_iso,
-                    reserved_id,
-                ),
-            )
-            logger.info(
-                "Aborted proactive reinjection before Stage 9 (same_room_as_user): "
-                "record_id=%d char=%s intent=%s room=%s",
-                reserved_id,
-                opp.character_id,
-                opp.intent,
-                stage9_char_room,
-            )
-            return ProactiveEvaluationResult(
-                allowed=False,
-                action="defer",
-                reason="character_in_same_room",
-                gate="same_room_as_user",
-                record_id=reserved_id,
-                verdict=verdict,
-                detail=same_room_detail,
-            )
+        stage9_abort_result: ProactiveEvaluationResult | None = None
+        msg: dict[str, Any] | None = None
+        message_id: int | None = None
+        char_room_id: str | None = None
+        stage9_iso: str = now_iso
+        promise_marked_delivered = False
 
-        # ------------------------------------------------------------------
-        # Stage 9: Reinject approved proactive message into unified timeline_messages
-        # ------------------------------------------------------------------
-        char_room_id = (
-            str(effective_state_row["room_id"])
-            if (effective_state_row is not None and effective_state_row["room_id"])
-            else None
-        )
-        msg = await self.timeline_service.append_message(
-            channel="phone",
-            room_key=f"phone:dm:{opp.character_id}",
-            room_id=char_room_id,
-            sender_type="character",
-            sender_id=opp.character_id,
-            visible_char_ids=[opp.character_id],
-            content=opp.draft,
-            is_proactive=True,
-            trace_id=verdict.trace_id,
-        )
-        message_id = int(msg["id"])
+        try:
+            async with AsyncExitStack() as stage9_stack:
+                if opp.pre_commit_lock is not None:
+                    await stage9_stack.enter_async_context(opp.pre_commit_lock())
+                async with self.db.write_transaction() as conn:
+                    # Sample commit clock AFTER acquiring pre_commit_lock + write_transaction
+                    stage9_utc, stage9_local_dt, stage9_iso = _sample_stage9_clock()
 
-        await self.db.execute_write(
-            """
-            UPDATE proactive_records
-            SET judge_result_json = ?,
-                message_id = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                json.dumps(verdict.to_dict(), ensure_ascii=False),
-                message_id,
-                now_iso,
-                reserved_id,
-            ),
-        )
+                    # (1) Verify reservation is still pending (not cancelled by concurrent user message)
+                    check_row = await _conn_fetchone(
+                        conn,
+                        "SELECT status, error_text FROM proactive_records WHERE id = ?",
+                        (reserved_id,),
+                    )
+                    if check_row is None or str(check_row["status"]) != "pending":
+                        existing_err = (
+                            str(check_row["error_text"] or "").strip() if check_row is not None else ""
+                        )
+                        logger.info(
+                            "Aborted proactive reinjection because record_id=%d status became %r while judging",
+                            reserved_id,
+                            check_row["status"] if check_row is not None else None,
+                        )
+                        if existing_err in ("stale_pending_reclaimed", "task_cancelled"):
+                            stage9_abort_result = ProactiveEvaluationResult(
+                                allowed=False,
+                                action="defer",
+                                reason=existing_err,
+                                gate=existing_err,
+                                record_id=reserved_id,
+                                verdict=verdict,
+                            )
+                        else:
+                            stage9_abort_result = ProactiveEvaluationResult(
+                                allowed=False,
+                                action="blocked",
+                                reason="cancelled_by_user_message",
+                                gate="user_message_arrived",
+                                record_id=reserved_id,
+                                verdict=verdict,
+                            )
+                    else:
+                        # (1b) User-message version fence (input_epoch + visible user seq) inside write_transaction
+                        fresh_epoch = await _conn_get_character_input_epoch(conn, opp.character_id)
+                        fresh_user_seq = await _conn_get_latest_visible_user_seq(conn, opp.character_id)
+                        if fresh_epoch > baseline_epoch or fresh_user_seq > reserved_user_seq:
+                            stage9_abort_result = await _abort_stage9_in_conn(
+                                conn,
+                                gate="user_message_arrived",
+                                reason="cancelled_by_user_message",
+                                action="blocked",
+                                abort_iso=stage9_iso,
+                                source_override="user_message_arrived",
+                                detail={
+                                    "stage": "pre_stage9",
+                                    "baseline_epoch": baseline_epoch,
+                                    "fresh_epoch": fresh_epoch,
+                                    "reserved_user_seq": reserved_user_seq,
+                                    "fresh_user_seq": fresh_user_seq,
+                                },
+                            )
+
+                        # (2) Re-check live global_switch via conn
+                        raw_live_cfg = await _conn_get_config(conn, PROACTIVE_CONFIG_KEY, {})
+                        live_cfg = _merge_proactive_defaults(raw_live_cfg)
+                        if stage9_abort_result is None and not bool(live_cfg["enabled"]):
+                            stage9_abort_result = await _abort_stage9_in_conn(
+                                conn,
+                                gate="global_switch",
+                                reason="global_disabled",
+                                action="blocked",
+                                abort_iso=stage9_iso,
+                                detail={"stage": "pre_stage9"},
+                            )
+
+                        # (3) Re-check live character_switch via conn
+                        if stage9_abort_result is None:
+                            live_char_row = await _conn_fetchone(
+                                conn,
+                                "SELECT enabled FROM characters WHERE id = ?",
+                                (opp.character_id,),
+                            )
+                            live_char_toggle = live_cfg["character_enabled"].get(opp.character_id, True)
+                            if (
+                                live_char_row is None
+                                or not bool(live_char_row["enabled"])
+                                or not bool(live_char_toggle)
+                            ):
+                                stage9_abort_result = await _abort_stage9_in_conn(
+                                    conn,
+                                    gate="character_switch",
+                                    reason="character_disabled",
+                                    action="blocked",
+                                    abort_iso=stage9_iso,
+                                    detail={"stage": "pre_stage9"},
+                                )
+
+                        # (4) Re-check live user_rest_silence via conn
+                        if stage9_abort_result is None:
+                            stage9_silence = await self._check_user_rest_silence(stage9_utc, conn=conn)
+                            if stage9_silence is not None:
+                                silence_defer_iso, silence_detail = stage9_silence
+                                stage9_abort_result = await _abort_stage9_in_conn(
+                                    conn,
+                                    gate="user_rest_silence",
+                                    reason="user_rest_silence",
+                                    action="defer",
+                                    abort_iso=stage9_iso,
+                                    defer_until=silence_defer_iso,
+                                    detail={**silence_detail, "stage": "pre_stage9"},
+                                )
+
+                        # Load fresh character_states via conn for checks (5), (6), (7)
+                        effective_state_row = state_row
+                        if stage9_abort_result is None:
+                            fresh_state_row = await _conn_fetchone(
+                                conn,
+                                """
+                                SELECT cs.*, r.name AS room_name, tp.name AS place_name
+                                FROM character_states cs
+                                LEFT JOIN rooms r ON r.id = cs.room_id
+                                LEFT JOIN town_places tp ON tp.id = r.place_id
+                                WHERE cs.character_id = ?
+                                """,
+                                (opp.character_id,),
+                            )
+                            if fresh_state_row is not None:
+                                effective_state_row = fresh_state_row
+
+                        # (5) Re-check live character_busy via conn
+                        if stage9_abort_result is None and effective_state_row is not None:
+                            busy_until_dt = _parse_iso_utc(effective_state_row["busy_until"])
+                            if busy_until_dt is not None and busy_until_dt > stage9_utc:
+                                busy_defer_iso = _format_utc_iso(busy_until_dt)
+                                stage9_abort_result = await _abort_stage9_in_conn(
+                                    conn,
+                                    gate="character_busy",
+                                    reason="character_busy",
+                                    action="defer",
+                                    abort_iso=stage9_iso,
+                                    defer_until=busy_defer_iso,
+                                    detail={"busy_until": busy_defer_iso, "stage": "pre_stage9"},
+                                )
+
+                        # (6) Re-check live double-layer sleep gate via conn (zero nested write_transaction)
+                        if stage9_abort_result is None:
+                            stage9_sleep_block, stage9_sleep_detail, _ = await self._check_character_sleep_gate(
+                                opp.character_id,
+                                state_row=effective_state_row,
+                                local_dt=stage9_local_dt,
+                                sync_stale_state=True,
+                                conn=conn,
+                            )
+                            if stage9_sleep_block is not None:
+                                sleep_gate = (
+                                    "character_asleep" if stage9_sleep_block == "asleep" else "character_drowsy"
+                                )
+                                stage9_abort_result = await _abort_stage9_in_conn(
+                                    conn,
+                                    gate=sleep_gate,
+                                    reason=sleep_gate,
+                                    action="defer",
+                                    abort_iso=stage9_iso,
+                                    detail={**stage9_sleep_detail, "stage": "pre_stage9"},
+                                )
+
+                        # (7) Re-check live same_room_as_user via conn
+                        if stage9_abort_result is None:
+                            raw_user_room = await _conn_get_config(conn, "user_room_id", None)
+                            stage9_user_room_id = (
+                                raw_user_room.strip()
+                                if isinstance(raw_user_room, str) and raw_user_room.strip()
+                                else None
+                            )
+                            stage9_same_room, stage9_char_room = self._is_same_room_as_user(
+                                effective_state_row, stage9_user_room_id
+                            )
+                            if stage9_same_room:
+                                stage9_abort_result = await _abort_stage9_in_conn(
+                                    conn,
+                                    gate="same_room_as_user",
+                                    reason="character_in_same_room",
+                                    action="defer",
+                                    abort_iso=stage9_iso,
+                                    detail={
+                                        "user_room_id": stage9_user_room_id,
+                                        "character_room_id": stage9_char_room,
+                                        "stage": "pre_stage9",
+                                    },
+                                )
+
+                        # (8) Strictly synchronous caller pre_commit_check (e.g. character_in_transit).
+                        # Never await inside write_transaction (prevents write-lock re-entry deadlock).
+                        if stage9_abort_result is None and callable(opp.pre_commit_check):
+                            try:
+                                raw_pre_commit = opp.pre_commit_check()
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Proactive Stage 9 pre_commit_check raised %s; aborting fail-closed: "
+                                    "record_id=%d char=%s",
+                                    type(exc).__name__,
+                                    reserved_id,
+                                    opp.character_id,
+                                )
+                                stage9_abort_result = await _abort_stage9_in_conn(
+                                    conn,
+                                    gate="pre_commit_check_failed",
+                                    reason="pre_commit_check_failed",
+                                    action="defer",
+                                    abort_iso=stage9_iso,
+                                    detail={"stage": "pre_stage9", "err_type": type(exc).__name__},
+                                )
+                            else:
+                                if inspect.isawaitable(raw_pre_commit):
+                                    close_fn = getattr(raw_pre_commit, "close", None)
+                                    if callable(close_fn):
+                                        close_fn()
+                                    logger.error(
+                                        "Proactive Stage 9 pre_commit_check returned an awaitable "
+                                        "(forbidden inside write_transaction): record_id=%d char=%s",
+                                        reserved_id,
+                                        opp.character_id,
+                                    )
+                                    stage9_abort_result = await _abort_stage9_in_conn(
+                                        conn,
+                                        gate="pre_commit_check_invalid",
+                                        reason="pre_commit_check_async_forbidden",
+                                        action="blocked",
+                                        abort_iso=stage9_iso,
+                                        detail={"stage": "pre_stage9"},
+                                    )
+                                else:
+                                    pre_commit_gate = str(raw_pre_commit or "").strip()
+                                    if pre_commit_gate:
+                                        stage9_abort_result = await _abort_stage9_in_conn(
+                                            conn,
+                                            gate=pre_commit_gate,
+                                            reason=pre_commit_gate,
+                                            action="defer",
+                                            abort_iso=stage9_iso,
+                                            detail={"stage": "pre_stage9"},
+                                        )
+
+                        # (9) Live promise eligibility & source message recall check via conn
+                        if stage9_abort_result is None and promise_helpers is not None and opp.promise_id:
+                            get_promise_fn, mark_delivered_fn, cancel_promise_fn = promise_helpers
+                            promise_row = await get_promise_fn(conn, opp.promise_id)
+                            if promise_row is None:
+                                stage9_abort_result = await _abort_stage9_in_conn(
+                                    conn,
+                                    gate="promise_inactive",
+                                    reason="promise_inactive",
+                                    action="blocked",
+                                    abort_iso=stage9_iso,
+                                    detail={
+                                        "promise_id": opp.promise_id,
+                                        "actual_status": None,
+                                        "stage": "pre_stage9",
+                                    },
+                                )
+                            else:
+                                actual_status = str(promise_row.get("status") or "").strip()
+                                actual_updated_at = promise_row.get("updated_at")
+                                if actual_status != "pending":
+                                    stage9_abort_result = await _abort_stage9_in_conn(
+                                        conn,
+                                        gate="promise_inactive",
+                                        reason="promise_inactive",
+                                        action="blocked",
+                                        abort_iso=stage9_iso,
+                                        detail={
+                                            "promise_id": opp.promise_id,
+                                            "actual_status": actual_status,
+                                            "stage": "pre_stage9",
+                                        },
+                                    )
+                                elif (
+                                    opp.promise_expected_updated_at is not None
+                                    and str(actual_updated_at or "") != str(opp.promise_expected_updated_at)
+                                ):
+                                    stage9_abort_result = await _abort_stage9_in_conn(
+                                        conn,
+                                        gate="promise_inactive",
+                                        reason="promise_inactive",
+                                        action="blocked",
+                                        abort_iso=stage9_iso,
+                                        detail={
+                                            "promise_id": opp.promise_id,
+                                            "actual_status": actual_status,
+                                            "actual_updated_at": actual_updated_at,
+                                            "expected_updated_at": opp.promise_expected_updated_at,
+                                            "stage": "pre_stage9",
+                                        },
+                                    )
+
+                            if stage9_abort_result is None and opp.promise_source_message_id is not None:
+                                try:
+                                    src_msg_id = int(opp.promise_source_message_id)
+                                    src_row = await _conn_fetchone(
+                                        conn,
+                                        "SELECT recalled_at FROM timeline_messages WHERE id = ?",
+                                        (src_msg_id,),
+                                    )
+                                    src_recalled = src_row is None or src_row["recalled_at"] is not None
+                                except (TypeError, ValueError):
+                                    src_recalled = True
+                                if src_recalled:
+                                    await cancel_promise_fn(
+                                        conn,
+                                        opp.promise_id,
+                                        status="cancelled_recalled",
+                                        now_iso=stage9_iso,
+                                        expected_status="pending",
+                                    )
+                                    stage9_abort_result = await _abort_stage9_in_conn(
+                                        conn,
+                                        gate="promise_recalled",
+                                        reason="promise_recalled",
+                                        action="blocked",
+                                        abort_iso=stage9_iso,
+                                        detail={
+                                            "promise_id": opp.promise_id,
+                                            "source_message_id": opp.promise_source_message_id,
+                                            "stage": "pre_stage9",
+                                        },
+                                    )
+
+                        # Fail-closed guard (5.2): explicit promise delivery MUST NOT enter a non-atomic
+                        # append_message fallback when timeline_service lacks `conn` transaction support.
+                        if (
+                            stage9_abort_result is None
+                            and is_promise
+                            and opp.promise_id
+                            and not append_accepts_conn
+                        ):
+                            logger.error(
+                                "Proactive Stage 9 refused non-atomic commit for user_promise "
+                                "(timeline_service.append_message lacks conn parameter): record_id=%d char=%s",
+                                reserved_id,
+                                opp.character_id,
+                            )
+                            stage9_abort_result = await _abort_stage9_in_conn(
+                                conn,
+                                gate="atomic_commit_unsupported",
+                                reason="timeline_append_missing_conn",
+                                action="blocked",
+                                abort_iso=stage9_iso,
+                                detail={"promise_id": opp.promise_id, "stage": "pre_stage9"},
+                            )
+
+                        # Atomic commit inside the exact same write_transaction when append_message supports conn
+                        if stage9_abort_result is None:
+                            char_room_id = (
+                                str(effective_state_row["room_id"])
+                                if (effective_state_row is not None and effective_state_row["room_id"])
+                                else None
+                            )
+                            if append_accepts_conn:
+                                msg = await self.timeline_service.append_message(
+                                    channel="phone",
+                                    room_key=f"phone:dm:{opp.character_id}",
+                                    room_id=char_room_id,
+                                    sender_type="character",
+                                    sender_id=opp.character_id,
+                                    visible_char_ids=[opp.character_id],
+                                    content=opp.draft,
+                                    is_proactive=True,
+                                    trace_id=verdict.trace_id,
+                                    conn=conn,
+                                )
+                                message_id = int(msg["id"])
+                                await conn.execute(
+                                    """
+                                    UPDATE proactive_records
+                                    SET judge_result_json = ?,
+                                        message_id = ?,
+                                        updated_at = ?
+                                    WHERE id = ?
+                                      AND status = 'pending'
+                                    """,
+                                    (
+                                        json.dumps(verdict.to_dict(), ensure_ascii=False),
+                                        message_id,
+                                        stage9_iso,
+                                        reserved_id,
+                                    ),
+                                )
+                                if promise_helpers is not None and opp.promise_id:
+                                    _, mark_delivered_fn, _ = promise_helpers
+                                    marked_ok, marked_row = await mark_delivered_fn(
+                                        conn,
+                                        opp.promise_id,
+                                        delivered_message_id=message_id,
+                                        now_iso=stage9_iso,
+                                        expected_status="pending",
+                                        expected_updated_at=opp.promise_expected_updated_at,
+                                    )
+                                    if not marked_ok:
+                                        raise _PromiseCommitConflictError(
+                                            actual_status=(
+                                                str(marked_row.get("status"))
+                                                if isinstance(marked_row, dict)
+                                                and marked_row.get("status") is not None
+                                                else None
+                                            )
+                                        )
+                                    promise_marked_delivered = True
+        except _PromiseCommitConflictError as conflict_exc:
+            # Transaction rolled back cleanly (0 timeline messages persisted); mark reservation inactive.
+            async with self.db.write_transaction() as conn:
+                _, _, conflict_iso = _sample_stage9_clock()
+                return await _abort_stage9_in_conn(
+                    conn,
+                    gate="promise_inactive",
+                    reason="promise_inactive",
+                    action="blocked",
+                    abort_iso=conflict_iso,
+                    detail={
+                        "promise_id": opp.promise_id,
+                        "actual_status": conflict_exc.actual_status,
+                        "stage": "pre_stage9",
+                    },
+                )
+
+        if stage9_abort_result is not None:
+            return stage9_abort_result
+
+        # Compatibility fallback ONLY for non-promise custom test-double timeline_service lacking `conn`
+        if not append_accepts_conn:
+            msg = await self.timeline_service.append_message(
+                channel="phone",
+                room_key=f"phone:dm:{opp.character_id}",
+                room_id=char_room_id,
+                sender_type="character",
+                sender_id=opp.character_id,
+                visible_char_ids=[opp.character_id],
+                content=opp.draft,
+                is_proactive=True,
+                trace_id=verdict.trace_id,
+            )
+            message_id = int(msg["id"])
+            async with self.db.write_transaction() as conn:
+                await conn.execute(
+                    """
+                    UPDATE proactive_records
+                    SET judge_result_json = ?,
+                        message_id = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                      AND status = 'pending'
+                    """,
+                    (
+                        json.dumps(verdict.to_dict(), ensure_ascii=False),
+                        message_id,
+                        stage9_iso,
+                        reserved_id,
+                    ),
+                )
+
+        assert msg is not None and message_id is not None
 
         # Stage 9b: Optional autonomous voice synthesis (non-blocking; isolated from push delivery)
         self._schedule_autonomous_voice(
@@ -2875,10 +3934,13 @@ class ProactiveEngine:
             character_name=char_name,
             message_id=message_id,
             content=opp.draft,
-            intent=opp.intent,
+            intent=effective_intent,
             ack_timeout_seconds=ack_timeout_seconds,
         )
 
+        result_detail: dict[str, Any] | None = (
+            {"promise_marked_delivered": True} if promise_marked_delivered else None
+        )
         return ProactiveEvaluationResult(
             allowed=True,
             action="sent" if push_res.ok else "failed",
@@ -2889,4 +3951,5 @@ class ProactiveEngine:
             message=msg,
             verdict=verdict,
             push_result=push_res,
+            detail=result_detail,
         )

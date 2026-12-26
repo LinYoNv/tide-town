@@ -1199,7 +1199,7 @@ async def test_planner_moderation_refusal_logs_preview_and_auto_sfw_retries_once
             for rec in caplog.records
         ), f"Expected refusal raw_preview log, got: {[r.message for r in caplog.records]}"
 
-        # Also verify schedule_revisor logs raw_preview on refusal instead of opaque parse error
+        # Also verify schedule_revisor logs refusal metadata without echoing raw model text (P1-03 privacy guard)
         caplog.clear()
         stub_revisor = StubPlannerLLM([_CPA_42_CHAR_REFUSAL])
         svc_rev = ScheduleService(db=db, settings=settings, llm_client=stub_revisor, ws_hub=ws_hub)
@@ -1215,7 +1215,10 @@ async def test_planner_moderation_refusal_logs_preview_and_auto_sfw_retries_once
         assert any(
             "schedule_revisor LLM call/parse failed" in rec.message
             and "refusal=True" in rec.message
-            and "抱歉，系统检测到您当前输入的信息存在敏感内容" in rec.message
+            and "err_type=ValueError" in rec.message
+            and f"raw_len={len(_CPA_42_CHAR_REFUSAL)}" in rec.message
+            and "raw_preview=" not in rec.message
+            and "抱歉，系统检测到您当前输入的信息存在敏感内容" not in rec.message
             for rec in caplog.records
         )
 
