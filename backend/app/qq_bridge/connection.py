@@ -50,6 +50,7 @@ class MessageIdBridge:
         self._qq_to_timeline: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._timeline_to_qq: OrderedDict[tuple[int, str], str] = OrderedDict()
         self._timeline_latest: OrderedDict[int, tuple[str, str]] = OrderedDict()
+        self._qq_to_char: OrderedDict[tuple[str, str], str] = OrderedDict()
 
     def __len__(self) -> int:
         return len(self._qq_to_timeline)
@@ -58,14 +59,69 @@ class MessageIdBridge:
         self._qq_to_timeline.clear()
         self._timeline_to_qq.clear()
         self._timeline_latest.clear()
+        self._qq_to_char.clear()
 
-    def bind(self, bot_qq: str, qq_msg_id: str | int, timeline_msg_id: int) -> None:
+    def bind_character(self, bot_qq: str, qq_msg_id: str | int, char_id: str) -> None:
+        """Record a bounded LRU mapping from (bot_qq, qq_msg_id) to character_id."""
+        bqq = str(bot_qq or "").strip()
+        qmid = str(qq_msg_id if qq_msg_id is not None else "").strip()
+        cid = str(char_id or "").strip()
+        if not bqq or not qmid or not cid:
+            logger.debug(
+                "Ignored empty MessageIdBridge.bind_character(bot_qq=%r, qq_msg_id=%r, char_id=%r)",
+                bot_qq,
+                qq_msg_id,
+                char_id,
+            )
+            return
+        qq_key = (bqq, qmid)
+        self._qq_to_char[qq_key] = cid
+        self._qq_to_char.move_to_end(qq_key)
+        while len(self._qq_to_char) > self._max_entries:
+            self._qq_to_char.popitem(last=False)
+
+    def get_character_id(
+        self,
+        bot_qq: str,
+        qq_msg_id: str | int,
+        *,
+        fallback_any_bot: bool = False,
+    ) -> str | None:
+        """Look up the character_id recorded for (bot_qq, qq_msg_id)."""
+        bqq = str(bot_qq or "").strip()
+        qmid = str(qq_msg_id if qq_msg_id is not None else "").strip()
+        if not qmid:
+            return None
+        if bqq:
+            key = (bqq, qmid)
+            val = self._qq_to_char.get(key)
+            if val is not None:
+                self._qq_to_char.move_to_end(key)
+                return val
+        if not fallback_any_bot:
+            return None
+        for (entry_bqq, entry_qmid), cid in reversed(self._qq_to_char.items()):
+            if entry_qmid == qmid:
+                self._qq_to_char.move_to_end((entry_bqq, entry_qmid))
+                return cid
+        return None
+
+    def bind(
+        self,
+        bot_qq: str,
+        qq_msg_id: str | int,
+        timeline_msg_id: int,
+        *,
+        char_id: str | None = None,
+    ) -> None:
         bqq = str(bot_qq or "").strip()
         qmid = str(qq_msg_id if qq_msg_id is not None else "").strip()
         if not bqq or not qmid:
             logger.debug("Ignored empty MessageIdBridge.bind(bot_qq=%r, qq_msg_id=%r)", bot_qq, qq_msg_id)
             return
         tmid = int(timeline_msg_id)
+        if char_id:
+            self.bind_character(bqq, qmid, char_id)
 
         qq_key = (bqq, qmid)
         prev_tmid = self._qq_to_timeline.get(qq_key)

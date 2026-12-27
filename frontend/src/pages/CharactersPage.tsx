@@ -48,6 +48,13 @@ import { ImageLightbox } from '../components/ImageLightbox';
 import { StorybookAvatar } from '../components/StorybookAvatar';
 import { getLocalTodayStr } from '../components/schedule/scheduleHelpers';
 import { ApiError, api } from '../lib/api';
+import {
+  CHARACTER_ARCHIVE_COPY,
+  formatArchivedSectionTitle,
+  formatDisableConfirmTitle,
+  formatToggleEnabledToast,
+  partitionCharactersByEnabled,
+} from '../lib/characterArchive';
 import { imageGenApi, type ConfiguredImageGenBackends } from '../lib/imageGenApi';
 import type { Character, CharacterImportCardResponse, TownPlace } from '../lib/types';
 import { useAppStore } from '../stores/appStore';
@@ -56,6 +63,7 @@ import { WardrobePage } from './WardrobePage';
 type CharacterSection = 'wardrobe' | 'persona' | 'schedule';
 
 type ConfirmDialogState =
+  | { kind: 'disable'; character: Character }
   | { kind: 'delete'; character: Character }
   | { kind: 'delete-ref'; character: Character }
   | { kind: 'leave-dirty'; scope: 'edit' | 'create'; actionLabel: string; onConfirm: () => void };
@@ -942,6 +950,8 @@ export function CharactersPage() {
   const activeWorld = useAppStore((s) => s.activeWorld);
   const systemConfig = useAppStore((s) => s.systemConfig);
   const refreshWorld = useAppStore((s) => s.refreshWorld);
+  const clearCharacterTransit = useAppStore((s) => s.clearCharacterTransit);
+  const setMovedNotice = useAppStore((s) => s.setMovedNotice);
   const pushToast = useAppStore((s) => s.pushToast);
   const pushApiError = useAppStore((s) => s.pushApiError);
   const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
@@ -966,6 +976,7 @@ export function CharactersPage() {
   const [focusMobileMenuItem, setFocusMobileMenuItem] = useState(false);
 
   const [deletingCharId, setDeletingCharId] = useState<string | null>(null);
+  const [togglingEnabledCharId, setTogglingEnabledCharId] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [lightbox, setLightbox] = useState<CharacterHeroPreviewPayload | null>(null);
 
@@ -995,6 +1006,7 @@ export function CharactersPage() {
   const userPickedBackendRef = useRef(false);
 
   const charTabIdPrefix = useId();
+  const archivedSectionLabelId = useId();
   const sectionTabIdPrefix = useId();
   const mobileMoreBtnId = useId();
   const mobileMenuId = useId();
@@ -1006,7 +1018,12 @@ export function CharactersPage() {
   const validQueryDate = isValidIsoDate(rawQueryDate) ? rawQueryDate : undefined;
   const section: CharacterSection = parseSection(searchParams.get('section'));
 
-  // Single source of truth: URL ?character_id= if valid, else local fallback, else first character
+  const { active: activeChars, archived: archivedChars } = useMemo(
+    () => partitionCharactersByEnabled(characters),
+    [characters],
+  );
+
+  // Single source of truth: URL ?character_id= if valid, else local fallback, else first active character
   const selectedChar = useMemo<Character | null>(() => {
     if (characters.length === 0) return null;
     if (queryCharId) {
@@ -1017,8 +1034,8 @@ export function CharactersPage() {
       const fromFallback = characters.find((c) => c.id === fallbackCharId);
       if (fromFallback) return fromFallback;
     }
-    return characters[0];
-  }, [characters, queryCharId, fallbackCharId]);
+    return activeChars[0] ?? archivedChars[0] ?? characters[0];
+  }, [characters, activeChars, archivedChars, queryCharId, fallbackCharId]);
 
   const roomMetaById = useMemo(() => buildRoomMetaById(places), [places]);
 
@@ -1359,6 +1376,42 @@ export function CharactersPage() {
     setConfirmDialog({ kind: 'delete', character: ch });
   };
 
+  const executeToggleCharacterEnabled = async (ch: Character, nextEnabled: boolean) => {
+    if (togglingEnabledCharId) return;
+    setTogglingEnabledCharId(ch.id);
+    // Anchor selection & URL before calling API so neither WS broadcast nor refreshWorld
+    // silently jumps selection/focus to the next active character.
+    setFallbackCharId(ch.id);
+    syncUrlParams(ch.id, section);
+    try {
+      await api.setCharacterEnabled(ch.id, nextEnabled);
+      if (!nextEnabled) {
+        clearCharacterTransit(ch.id);
+        if (useAppStore.getState().movedNotice?.character_id === ch.id) {
+          setMovedNotice(null);
+        }
+      }
+      await refreshWorld({ immediate: true });
+      pushToast({
+        type: 'success',
+        message: formatToggleEnabledToast(ch.name, nextEnabled),
+      });
+    } catch (err) {
+      pushApiError(err, nextEnabled ? '重新启用角色失败' : '停用封存角色失败');
+    } finally {
+      setTogglingEnabledCharId((cur) => (cur === ch.id ? null : cur));
+    }
+  };
+
+  const handleToggleCharacterEnabled = (ch: Character) => {
+    if (togglingEnabledCharId) return;
+    if (ch.enabled) {
+      setConfirmDialog({ kind: 'disable', character: ch });
+    } else {
+      void executeToggleCharacterEnabled(ch, true);
+    }
+  };
+
   const handleTriggerImportChar = () => {
     if (importingChar) return;
     setMobileRosterMenuOpen(false);
@@ -1601,7 +1654,9 @@ export function CharactersPage() {
     const active = confirmDialog;
     setConfirmDialog(null);
     if (!active) return;
-    if (active.kind === 'delete') {
+    if (active.kind === 'disable') {
+      void executeToggleCharacterEnabled(active.character, false);
+    } else if (active.kind === 'delete') {
       void executeDeleteCharacter(active.character);
     } else if (active.kind === 'delete-ref') {
       void executeDeleteRefImage(active.character);
@@ -1661,28 +1716,105 @@ export function CharactersPage() {
     confirmDialog?.kind === 'delete' || confirmDialog?.kind === 'delete-ref';
   const confirmTitle = !confirmDialog
     ? '操作确认'
-    : confirmDialog.kind === 'delete'
-      ? `删除角色「${confirmDialog.character.name}」`
-      : confirmDialog.kind === 'delete-ref'
-        ? `移除「${confirmDialog.character.name}」的角色参考图`
-        : '放弃未保存的修改？';
+    : confirmDialog.kind === 'disable'
+      ? formatDisableConfirmTitle(confirmDialog.character.name)
+      : confirmDialog.kind === 'delete'
+        ? `删除角色「${confirmDialog.character.name}」`
+        : confirmDialog.kind === 'delete-ref'
+          ? `移除「${confirmDialog.character.name}」的角色参考图`
+          : '放弃未保存的修改？';
   const confirmDescription = !confirmDialog
     ? ''
-    : confirmDialog.kind === 'delete'
-      ? `确定删除角色「${confirmDialog.character.name}」吗？此操作不可撤销，该角色的人设、作息与衣橱配置将被一并移除。`
-      : confirmDialog.kind === 'delete-ref'
-        ? `确定移除「${confirmDialog.character.name}」的角色参考图吗？若当前头像由该参考图同步，将一并恢复默认首字头像；永久外貌标签会保留。`
-        : confirmDialog.scope === 'create'
-          ? `新建角色表单中已有填写内容，${confirmDialog.actionLabel}将丢弃当前草稿。`
-          : `当前人设与作息表单有未保存的修改，${confirmDialog.actionLabel}将丢失这些修改。`;
+    : confirmDialog.kind === 'disable'
+      ? CHARACTER_ARCHIVE_COPY.disableConfirmDescription
+      : confirmDialog.kind === 'delete'
+        ? `确定删除角色「${confirmDialog.character.name}」吗？此操作不可撤销，该角色的人设、作息与衣橱配置将被一并移除。`
+        : confirmDialog.kind === 'delete-ref'
+          ? `确定移除「${confirmDialog.character.name}」的角色参考图吗？若当前头像由该参考图同步，将一并恢复默认首字头像；永久外貌标签会保留。`
+          : confirmDialog.scope === 'create'
+            ? `新建角色表单中已有填写内容，${confirmDialog.actionLabel}将丢弃当前草稿。`
+            : `当前人设与作息表单有未保存的修改，${confirmDialog.actionLabel}将丢失这些修改。`;
   const confirmCancelLabel =
-    confirmDialog?.kind === 'leave-dirty' ? '留在当前页' : '取消';
+    confirmDialog?.kind === 'leave-dirty'
+      ? '留在当前页'
+      : confirmDialog?.kind === 'disable'
+        ? CHARACTER_ARCHIVE_COPY.disableConfirmCancelLabel
+        : '取消';
   const confirmOkLabel =
-    confirmDialog?.kind === 'delete'
-      ? '确认删除'
-      : confirmDialog?.kind === 'delete-ref'
-        ? '确认移除'
-        : '放弃修改并继续';
+    confirmDialog?.kind === 'disable'
+      ? CHARACTER_ARCHIVE_COPY.disableConfirmOkLabel
+      : confirmDialog?.kind === 'delete'
+        ? '确认删除'
+        : confirmDialog?.kind === 'delete-ref'
+          ? '确认移除'
+          : '放弃修改并继续';
+
+  const activeBucketHasSelected = Boolean(
+    selectedChar && activeChars.some((ch) => ch.id === selectedChar.id),
+  );
+  const archivedBucketHasSelected = Boolean(
+    selectedChar && archivedChars.some((ch) => ch.id === selectedChar.id),
+  );
+
+  const renderCharacterTab = (ch: Character, indexInBucket: number, bucketHasSelected: boolean) => {
+    const active = ch.id === selectedChar?.id;
+    const isRovingTabStop = active || (!bucketHasSelected && indexInBucket === 0);
+    const isAsleep = ch.enabled && ch.sleep_state === 'asleep';
+    const isDrowsy = ch.enabled && ch.sleep_state === 'drowsy';
+    const roomLabel = ch.enabled
+      ? ch.room_name || (ch.room_id ? '当前房间' : '未分配房间')
+      : '已封存 · 记录已保留';
+    return (
+      <button
+        key={ch.id}
+        id={`${charTabIdPrefix}-${ch.id}`}
+        type="button"
+        role="tab"
+        aria-selected={active}
+        tabIndex={HAS_NATIVE_FOCUSGROUP ? undefined : isRovingTabStop ? 0 : -1}
+        data-testid={`character-tab-${ch.id}`}
+        onClick={() => handleSelectCharacter(ch.id)}
+        onFocus={(e) => scrollTabIntoView(e.currentTarget)}
+        {...(isRovingTabStop ? ({ focusgroupstart: '' } as Record<string, unknown>) : {})}
+        className={`tide-tab shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-9 rounded-full border text-xs font-semibold whitespace-nowrap cursor-pointer motion-safe:transition-colors lg:w-full lg:px-2.5 lg:py-2 lg:rounded-2xl lg:gap-2.5 lg:text-left lg:whitespace-normal ${TAB_FOCUS_RING_CLS} ${
+          active
+            ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#9E4B30] shadow-2xs'
+            : ch.enabled
+              ? 'bg-[#FFFDFA] lg:bg-transparent border-[#E8E0D5] lg:border-transparent text-[#534A43] hover:bg-[#FAF5EC] hover:border-[#D4C5B4] lg:hover:border-[#EFE6D9]'
+              : 'bg-[#F6F3ED] lg:bg-transparent border-[#E3DBD0] lg:border-transparent text-[#5E5248] hover:bg-[#EFEAE1] hover:border-[#D3C8B8] lg:hover:border-[#E8DFD2]'
+        }`}
+      >
+        <span className={ch.enabled ? 'shrink-0' : 'shrink-0 opacity-80 grayscale-[25%]'}>
+          <StorybookAvatar char={ch} size={isDesktop ? 28 : 22} showMoodDot={ch.enabled} />
+        </span>
+        <span className="min-w-0 flex-1 flex flex-col">
+          <span className="flex items-center gap-1.5 min-w-0">
+            <span
+              className={`truncate max-w-[6.5rem] lg:max-w-none font-semibold ${
+                active ? 'text-[#9E4B30]' : ch.enabled ? 'text-[#2C2520]' : 'text-[#4F463F]'
+              }`}
+            >
+              {ch.name}
+            </span>
+            {!ch.enabled && (
+              <span className="inline-flex px-1.5 py-0.5 rounded-md bg-[#EAE3D8] text-[#594F46] text-[10px] font-medium leading-tight shrink-0">
+                {CHARACTER_ARCHIVE_COPY.archivedCompactBadge}
+              </span>
+            )}
+          </span>
+          <span className="hidden lg:flex items-center gap-1 text-[11px] font-normal text-[#7A6E64] mt-0.5 min-w-0">
+            <span className="truncate">{roomLabel}</span>
+            {isAsleep && (
+              <span className="shrink-0 text-[10px] font-semibold text-[#4A5D7A]">· 熟睡</span>
+            )}
+            {isDrowsy && (
+              <span className="shrink-0 text-[10px] font-medium text-[#6C7B95]">· 犯困</span>
+            )}
+          </span>
+        </span>
+      </button>
+    );
+  };
 
   const isSelectedUploadingRef = Boolean(selectedChar && uploadingRefCharId === selectedChar.id);
   const isSelectedGeneratingRef = Boolean(selectedChar && generatingRefCharId === selectedChar.id);
@@ -1730,69 +1862,56 @@ export function CharactersPage() {
             {characters.length > 0 ? (
               <div
                 ref={charTabListRef}
-                role="tablist"
-                aria-label={`${worldShortName}居民列表`}
-                aria-orientation={isDesktop ? 'vertical' : 'horizontal'}
-                onKeyDown={(e) => handleTabListKeyDown(e, true)}
-                {...({ focusgroup: 'tablist wrap nomemory' } as Record<string, unknown>)}
                 className="flex-1 min-w-0 flex flex-nowrap items-center gap-1.5 overflow-x-auto no-scrollbar tide-tab-scroll py-1 px-1 -my-1 -mx-1 lg:flex-col lg:items-stretch lg:gap-1 lg:overflow-x-visible lg:overflow-y-auto lg:tide-thin-scrollbar lg:p-1 lg:-m-1"
               >
-                {characters.map((ch) => {
-                  const active = ch.id === selectedChar?.id;
-                  const isAsleep = ch.sleep_state === 'asleep';
-                  const isDrowsy = ch.sleep_state === 'drowsy';
-                  const roomLabel = ch.room_name || (ch.room_id ? '当前房间' : '未分配房间');
-                  return (
-                    <button
-                      key={ch.id}
-                      id={`${charTabIdPrefix}-${ch.id}`}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      tabIndex={HAS_NATIVE_FOCUSGROUP ? undefined : active ? 0 : -1}
-                      data-testid={`character-tab-${ch.id}`}
-                      onClick={() => handleSelectCharacter(ch.id)}
-                      onFocus={(e) => scrollTabIntoView(e.currentTarget)}
-                      {...(active ? ({ focusgroupstart: '' } as Record<string, unknown>) : {})}
-                      className={`tide-tab shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-9 rounded-full border text-xs font-semibold whitespace-nowrap cursor-pointer motion-safe:transition-colors lg:w-full lg:px-2.5 lg:py-2 lg:rounded-2xl lg:gap-2.5 lg:text-left lg:whitespace-normal ${TAB_FOCUS_RING_CLS} ${
-                        active
-                          ? 'bg-[#FCEEE8] border-[#C86D4E] text-[#B35B3D] shadow-2xs'
-                          : 'bg-[#FFFDFA] lg:bg-transparent border-[#E8E0D5] lg:border-transparent text-[#534A43] hover:bg-[#FAF5EC] hover:border-[#D4C5B4] lg:hover:border-[#EFE6D9]'
-                      } ${!ch.enabled ? 'opacity-70' : ''}`}
+                {activeChars.length > 0 && (
+                  <div
+                    role="tablist"
+                    aria-label={`${worldShortName}居民列表`}
+                    aria-orientation={isDesktop ? 'vertical' : 'horizontal'}
+                    onKeyDown={(e) => handleTabListKeyDown(e, isDesktop)}
+                    {...({ focusgroup: 'tablist wrap nomemory' } as Record<string, unknown>)}
+                    className="flex flex-nowrap items-center gap-1.5 shrink-0 lg:flex-col lg:items-stretch lg:gap-1 lg:shrink"
+                  >
+                    {activeChars.map((ch, idx) =>
+                      renderCharacterTab(ch, idx, activeBucketHasSelected),
+                    )}
+                  </div>
+                )}
+
+                {archivedChars.length > 0 && (
+                  <>
+                    {activeChars.length > 0 && (
+                      <span
+                        aria-hidden="true"
+                        className="lg:hidden h-5 w-px bg-[#DFD5C6] shrink-0 mx-0.5"
+                      />
+                    )}
+                    <div
+                      id={archivedSectionLabelId}
+                      data-testid="characters-archived-section-label"
+                      className={`shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-full bg-[#F1ECE4] border border-[#E3DBD0] text-[10.5px] font-semibold text-[#5E5248] whitespace-nowrap select-none lg:w-full lg:px-2 lg:py-1 lg:rounded-none lg:bg-transparent lg:border-0 lg:text-[11px] lg:text-[#6E6259] ${
+                        activeChars.length > 0
+                          ? 'lg:mt-2 lg:pt-2.5 lg:border-t lg:border-[#ECE4D8]'
+                          : ''
+                      }`}
                     >
-                      <StorybookAvatar char={ch} size={isDesktop ? 28 : 22} />
-                      <span className="min-w-0 flex-1 flex flex-col">
-                        <span className="flex items-center gap-1.5 min-w-0">
-                          <span
-                            className={`truncate max-w-[6.5rem] lg:max-w-none font-semibold ${
-                              active ? 'text-[#B35B3D]' : 'text-[#2C2520]'
-                            }`}
-                          >
-                            {ch.name}
-                          </span>
-                          {!ch.enabled && (
-                            <span className="hidden lg:inline-flex px-1.5 py-0.5 rounded-md bg-[#EFE9DF] text-[#7D7066] text-[10px] font-medium leading-tight shrink-0">
-                              已停用
-                            </span>
-                          )}
-                        </span>
-                        <span className="hidden lg:flex items-center gap-1 text-[11px] font-normal text-[#8C7F74] mt-0.5 min-w-0">
-                          <span className="truncate">{roomLabel}</span>
-                          {isAsleep && (
-                            <span className="shrink-0 text-[10px] font-semibold text-[#4A5D7A]">
-                              · 熟睡
-                            </span>
-                          )}
-                          {isDrowsy && (
-                            <span className="shrink-0 text-[10px] font-medium text-[#6C7B95]">
-                              · 犯困
-                            </span>
-                          )}
-                        </span>
-                      </span>
-                    </button>
-                  );
-                })}
+                      <span>{formatArchivedSectionTitle(archivedChars.length)}</span>
+                    </div>
+                    <div
+                      role="tablist"
+                      aria-labelledby={archivedSectionLabelId}
+                      aria-orientation={isDesktop ? 'vertical' : 'horizontal'}
+                      onKeyDown={(e) => handleTabListKeyDown(e, isDesktop)}
+                      {...({ focusgroup: 'tablist wrap nomemory' } as Record<string, unknown>)}
+                      className="flex flex-nowrap items-center gap-1.5 shrink-0 lg:flex-col lg:items-stretch lg:gap-1 lg:shrink"
+                    >
+                      {archivedChars.map((ch, idx) =>
+                        renderCharacterTab(ch, idx, archivedBucketHasSelected),
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             ) : (
               <div className="flex-1 min-w-0 flex items-center gap-2 lg:block lg:py-4 lg:text-center">
@@ -1959,6 +2078,7 @@ export function CharactersPage() {
                   character={selectedChar}
                   onOpenRefDrawer={handleOpenRefDrawer}
                   onEdit={() => handleStartEditPersona()}
+                  onToggleEnabled={() => handleToggleCharacterEnabled(selectedChar)}
                   onExport={() => handleExportCharacter(selectedChar)}
                   onExportPack={() => setExportPackTarget(selectedChar)}
                   onDelete={() => handleDeleteCharacter(selectedChar)}
@@ -1966,6 +2086,7 @@ export function CharactersPage() {
                   onOpenBondBook={() => setBondBookOpen(true)}
                   activeSection={section}
                   onPreviewImage={(payload) => setLightbox(payload)}
+                  togglingEnabled={togglingEnabledCharId === selectedChar.id}
                   exporting={exportingCharId === selectedChar.id}
                   exportingPack={exportingPackCharId === selectedChar.id}
                   deleting={deletingCharId === selectedChar.id}

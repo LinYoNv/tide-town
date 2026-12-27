@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
-  AlertCircle, CheckCircle2, Download, ExternalLink, Loader2, RefreshCw,
+  AlertCircle, CheckCircle2, ChevronDown, Download, ExternalLink, Loader2, RefreshCw,
   RotateCcw, ShieldAlert, Smartphone, Sparkles, X, Zap,
 } from 'lucide-react';
 import {
   buildApkDownloadUrl, cancelApkDownload, checkForAppUpdate, downloadAndApplyWebBundle,
   downloadAndInstallApk, getNativeAppInfo, installDownloadedApk, isAndroidNativeUpdaterAvailable,
-  openInstallPermissionSettings, registerUpdateProgressListener, resetWebBundle,
-  type AppUpdateCheckResult, type UpdateProgressEvent,
+  isWebBundleOtaSupported, openInstallPermissionSettings, registerUpdateProgressListener, resetWebBundle,
+  type AndroidReleaseInfo, type AppUpdateCheckResult, type NativeAppInfo,
+  type UpdateProgressEvent, type WebBundleReleaseInfo,
 } from '../lib/appUpdater';
+import { APP_WEB_VERSION, formatAppVersion } from '../lib/appVersion';
 
 export interface AppUpdateCardProps { compact?: boolean; className?: string }
 
@@ -42,7 +44,7 @@ const INITIAL_UI: UpdateUiState = {
 };
 const FOCUS_RING = 'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
 const BTN_BASE = `inline-flex items-center gap-1.5 min-h-[36px] rounded-xl text-xs transition-colors cursor-pointer disabled:opacity-60 ${FOCUS_RING}`;
-const BTN_PRIMARY = `${BTN_BASE} px-4 py-2 bg-[#C86D4E] hover:bg-[#B35B3D] text-white font-semibold shadow-xs`;
+const BTN_PRIMARY = `${BTN_BASE} px-4 py-2 bg-[#B35B3D] hover:bg-[#9C4427] text-white font-semibold shadow-xs`;
 const BTN_SECONDARY = `${BTN_BASE} px-3 py-1.5 bg-[#FAF7F2] hover:bg-[#F3ECE1] border border-[#E8E0D5] text-[#2C2520] font-medium hover:border-[#C86D4E]`;
 
 const fmtVer = (name: string, code: number) => `v${name.trim().replace(/^v/i, '')} (build ${code})`;
@@ -59,6 +61,134 @@ const fmtTime = (iso?: string) => {
   try { return d.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }); }
   catch { return iso; }
 };
+
+export interface NativeUpdateDisplayState {
+  webCompatibleWithShell: boolean;
+  webIncompatibleWithShell: boolean;
+  showUpToDateBadge: boolean;
+  showWebCurrentPanel: boolean;
+  latestCardPrimaryText: string;
+  latestCardSecondaryText: string | null;
+  latestCardSecondaryTone: 'accent' | 'muted';
+  latestCardBadgeText: string | null;
+  latestCardBadgeTone: 'accent' | 'muted';
+}
+
+export function resolveNativeUpdateDisplayState(params: {
+  checking: boolean;
+  checkError: string | null;
+  latest: AndroidReleaseInfo | null;
+  latestWeb: WebBundleReleaseInfo | null;
+  nativeInfo: NativeAppInfo | null;
+  hasNativeUpdate: boolean;
+  hasWebUpdate: boolean;
+  webOtaSupported: boolean;
+  currentWebVersion?: string;
+}): NativeUpdateDisplayState {
+  const {
+    checking,
+    checkError,
+    latest,
+    latestWeb,
+    nativeInfo,
+    hasNativeUpdate,
+    hasWebUpdate,
+    webOtaSupported,
+    currentWebVersion = APP_WEB_VERSION,
+  } = params;
+
+  const latestWebVer = latestWeb ? formatAppVersion(latestWeb.app_version, currentWebVersion) : null;
+  const latestNativeVer = latest ? fmtVer(latest.version_name, latest.version_code) : null;
+  const webCompatibleWithShell = Boolean(
+    nativeInfo &&
+      latestWeb &&
+      webOtaSupported &&
+      nativeInfo.versionCode >= latestWeb.min_native_version_code,
+  );
+  const webIncompatibleWithShell = Boolean(
+    !hasNativeUpdate &&
+      !hasWebUpdate &&
+      latestWeb &&
+      nativeInfo &&
+      (!webOtaSupported || nativeInfo.versionCode < latestWeb.min_native_version_code),
+  );
+  const showUpToDateBadge = Boolean(
+    !checking &&
+      !checkError &&
+      nativeInfo &&
+      (latest || latestWeb) &&
+      !hasNativeUpdate &&
+      !hasWebUpdate &&
+      !webIncompatibleWithShell,
+  );
+  const showWebCurrentPanel = Boolean(
+    !hasNativeUpdate && !hasWebUpdate && latestWeb && webCompatibleWithShell,
+  );
+
+  if (hasNativeUpdate && latest && latestNativeVer) {
+    return {
+      webCompatibleWithShell,
+      webIncompatibleWithShell,
+      showUpToDateBadge,
+      showWebCurrentPanel,
+      latestCardPrimaryText: latestNativeVer,
+      latestCardBadgeText: '原生新版本',
+      latestCardBadgeTone: 'accent',
+      latestCardSecondaryText: latestWeb && latestWebVer
+        ? `界面热更包 ${latestWebVer} · ${fmtSize(latestWeb.size_bytes)}`
+        : latest.built_at
+          ? `构建于 ${fmtTime(latest.built_at)}`
+          : null,
+      latestCardSecondaryTone: 'muted',
+    };
+  }
+
+  if (latestWeb && latestWebVer && webCompatibleWithShell) {
+    return {
+      webCompatibleWithShell,
+      webIncompatibleWithShell,
+      showUpToDateBadge,
+      showWebCurrentPanel,
+      latestCardPrimaryText: latestWebVer,
+      latestCardBadgeText: `${hasWebUpdate ? '界面热更' : '界面热更新'} · ${fmtSize(latestWeb.size_bytes)}`,
+      latestCardBadgeTone: hasWebUpdate ? 'accent' : 'muted',
+      latestCardSecondaryText: latestNativeVer
+        ? `原生壳最新 ${latestNativeVer}`
+        : latestWeb.built_at
+          ? `更新于 ${fmtTime(latestWeb.built_at)}`
+          : null,
+      latestCardSecondaryTone: 'muted',
+    };
+  }
+
+  if (webIncompatibleWithShell && latestWeb && latestWebVer) {
+    return {
+      webCompatibleWithShell,
+      webIncompatibleWithShell,
+      showUpToDateBadge,
+      showWebCurrentPanel,
+      latestCardPrimaryText: latestNativeVer ?? latestWebVer,
+      latestCardBadgeText: '需升级原生壳',
+      latestCardBadgeTone: 'accent',
+      latestCardSecondaryText: !webOtaSupported
+        ? `界面 ${latestWebVer} 需支持热更的原生安装包`
+        : `界面 ${latestWebVer} 需原生 build ${latestWeb.min_native_version_code}+`,
+      latestCardSecondaryTone: 'accent',
+    };
+  }
+
+  return {
+    webCompatibleWithShell,
+    webIncompatibleWithShell,
+    showUpToDateBadge,
+    showWebCurrentPanel,
+    latestCardPrimaryText: latestNativeVer ?? (checking ? '查询中…' : '暂未发布'),
+    latestCardBadgeText: null,
+    latestCardBadgeTone: 'muted',
+    latestCardSecondaryText: latest?.built_at ? `构建于 ${fmtTime(latest.built_at)}` : null,
+    latestCardSecondaryTone: 'muted',
+  };
+}
 
 export function AppUpdateCard({ compact = false, className = '' }: AppUpdateCardProps) {
   const progressId = useId();
@@ -82,18 +212,32 @@ export function AppUpdateCard({ compact = false, className = '' }: AppUpdateCard
       if (!mountedRef.current || seq !== checkSeqRef.current) return;
       setResult(next);
       if (manual) {
+        const nextWebIncompatible = Boolean(
+          next.isNative &&
+            !next.hasNativeUpdate &&
+            !next.hasWebUpdate &&
+            next.latestWeb &&
+            next.nativeInfo &&
+            (!isWebBundleOtaSupported() || next.nativeInfo.versionCode < next.latestWeb.min_native_version_code),
+        );
         patchUi({
           statusMessage: next.isNative
             ? next.updateKind === 'web_hot' && next.latestWeb
-              ? `发现界面热更新（${fmtSize(next.latestWeb.size_bytes)}），可 2 秒免重装生效。`
+              ? `发现界面热更新 ${formatAppVersion(next.latestWeb.app_version, APP_WEB_VERSION)}（${fmtSize(next.latestWeb.size_bytes)}），可 2 秒免重装生效。`
               : next.updateKind === 'native_apk' && next.latest
                 ? `发现原生新版本 ${fmtVer(next.latest.version_name, next.latest.version_code)}。`
-                : !next.available && !next.webAvailable
-                  ? '服务端暂未发布可检查的更新包。'
-                  : '当前客户端与界面均已是最新版本。'
-            : !next.available || !next.latest
-              ? '服务端暂未发布 Android 安装包。'
-              : `已获取到服务端最新版 ${fmtVer(next.latest.version_name, next.latest.version_code)}。`,
+                : nextWebIncompatible && next.latestWeb
+                  ? `最新界面热更新（${formatAppVersion(next.latestWeb.app_version, APP_WEB_VERSION)}）需升级原生客户端后启用。`
+                  : !next.available && !next.webAvailable
+                    ? '服务端暂未发布可检查的更新包。'
+                    : `当前界面 ${formatAppVersion(APP_WEB_VERSION)} 与客户端均已是最新版本。`
+            : next.latestWeb && next.latest
+              ? `服务端最新界面 ${formatAppVersion(next.latestWeb.app_version, APP_WEB_VERSION)}，Android 安装包 ${fmtVer(next.latest.version_name, next.latest.version_code)}。`
+              : next.latestWeb
+                ? `已获取到服务端最新界面 ${formatAppVersion(next.latestWeb.app_version, APP_WEB_VERSION)}。`
+                : next.available && next.latest
+                  ? `已获取到服务端最新版 ${fmtVer(next.latest.version_name, next.latest.version_code)}。`
+                  : '服务端暂未发布可检查的更新包。',
         });
       }
     } catch (err) {
@@ -164,10 +308,26 @@ export function AppUpdateCard({ compact = false, className = '' }: AppUpdateCard
   const updateKind = result?.updateKind ?? 'none';
   const hasNativeUpdate = Boolean(result?.hasNativeUpdate && latest);
   const hasWebUpdate = Boolean(result?.hasWebUpdate && latestWeb);
-  const hasUpdate = hasNativeUpdate || hasWebUpdate;
   const usingWebBundle = Boolean(nativeInfo?.usingWebBundle);
   const lastRollbackBundleId = nativeInfo?.lastRollbackBundleId ?? null;
   const anyBusy = ui.downloading || ui.resettingWeb;
+  const currentWebVer = formatAppVersion(APP_WEB_VERSION);
+  const latestWebVer = latestWeb ? formatAppVersion(latestWeb.app_version, APP_WEB_VERSION) : null;
+  const currentNativeVer = nativeInfo ? fmtVer(nativeInfo.versionName, nativeInfo.versionCode) : null;
+  const latestNativeVer = latest ? fmtVer(latest.version_name, latest.version_code) : null;
+  const latestNativeShortVer = latest ? formatAppVersion(latest.version_name, '') : '';
+  const webOtaSupported = isNative ? isWebBundleOtaSupported() : false;
+  const nativeDisplay = resolveNativeUpdateDisplayState({
+    checking,
+    checkError,
+    latest,
+    latestWeb,
+    nativeInfo,
+    hasNativeUpdate,
+    hasWebUpdate,
+    webOtaSupported,
+  });
+  const changelogScrollClass = compact ? 'max-h-44 overflow-y-auto' : '';
 
   const handleApplyWebHotUpdate = async () => {
     if (!latestWeb || anyBusy) return;
@@ -316,29 +476,34 @@ export function AppUpdateCard({ compact = false, className = '' }: AppUpdateCard
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm sm:text-[15px] font-semibold text-[#2C2520]">{isNative ? '应用版本与在线更新' : 'Android 客户端安装包'}</h2>
+              <h2 className="text-sm sm:text-[15px] font-semibold text-[#2C2520]">{isNative ? '应用版本与在线更新' : '应用版本与 Android 客户端'}</h2>
               {isNative && hasWebUpdate && (
                 <span data-testid="app-update-web-hot-badge" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#E8BBAE] text-[11px] font-semibold text-[#9C4427]">
                   <Zap className="w-3 h-3 shrink-0" aria-hidden="true" /><span>发现界面热更新 · 免重装</span>
                 </span>
               )}
               {isNative && hasNativeUpdate && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#F3D8CC] text-[11px] font-semibold text-[#B35B3D]">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#F3D8CC] text-[11px] font-semibold text-[#9C4427]">
                   <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" /><span>发现原生新版本</span>
                 </span>
               )}
-              {isNative && !checking && !checkError && (latest || latestWeb) && !hasUpdate && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EBF4EE] border border-[#C7E2D0] text-[11px] font-medium text-[#2F6A44]">
+              {isNative && nativeDisplay.webIncompatibleWithShell && (
+                <span data-testid="app-update-shell-upgrade-badge" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FEF6E7] border border-[#F4DBB0] text-[11px] font-medium text-[#8A5110]">
+                  <AlertCircle className="w-3 h-3 shrink-0" aria-hidden="true" /><span>需升级原生壳</span>
+                </span>
+              )}
+              {isNative && nativeDisplay.showUpToDateBadge && (
+                <span data-testid="app-update-up-to-date-badge" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EBF4EE] border border-[#C7E2D0] text-[11px] font-medium text-[#2F6A44]">
                   <CheckCircle2 className="w-3 h-3 shrink-0" aria-hidden="true" /><span>已是最新</span>
                 </span>
               )}
             </div>
-            <p className="text-xs text-[#6E6259] mt-0.5 break-words">
+            <p className="text-xs text-[#6B5F55] mt-0.5 break-words">
               {isNative
                 ? hasWebUpdate
                   ? '仅下载约几百 KB 界面包，2 秒免重装生效，不会重置电池优化与保活权限'
                   : '支持 2 秒免重装界面热更新（不重置电池优化），原生更新直达系统安装器'
-                : '直接从服务端获取最新潮汐小镇 Android 安装包'}
+                : '查看当前界面版本与最新更新说明，或直接下载潮汐小镇 Android 安装包'}
             </p>
           </div>
         </div>
@@ -352,42 +517,118 @@ export function AppUpdateCard({ compact = false, className = '' }: AppUpdateCard
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <div className="rounded-xl bg-[#FAF7F2] border border-[#ECE4D9] px-3 py-2.5 min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <span className="text-[11px] text-[#7D7065]">当前版本</span>
+              <span className="text-[11px] text-[#6B5F55]">当前版本</span>
               {usingWebBundle && (
                 <span data-testid="app-update-using-web-badge" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EBF4EE] border border-[#C7E2D0] text-[10px] font-medium text-[#2F6A44] shrink-0">
                   <Zap className="w-2.5 h-2.5 shrink-0" aria-hidden="true" /><span>热更新运行中</span>
                 </span>
               )}
             </div>
-            <div className="text-xs sm:text-sm font-semibold text-[#2C2520] mt-0.5 break-words">
-              {nativeInfo ? fmtVer(nativeInfo.versionName, nativeInfo.versionCode) : checking ? '读取中…' : '未知版本'}
+            <div data-testid="app-update-current-version" className="text-xs sm:text-sm font-semibold text-[#2C2520] mt-0.5 break-words">
+              {currentWebVer}
+            </div>
+            <div data-testid="app-update-current-native-shell" className="text-[11px] text-[#6B5F55] mt-0.5 break-words">
+              {currentNativeVer ? `原生壳 ${currentNativeVer}` : checking ? '原生壳读取中…' : '原生壳版本未知'}
             </div>
           </div>
           <div className="rounded-xl bg-[#FAF7F2] border border-[#ECE4D9] px-3 py-2.5 min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <span className="text-[11px] text-[#7D7065]">服务端最新</span>
-              {hasWebUpdate && latestWeb && (
-                <span className="text-[10px] font-medium text-[#9C4427] shrink-0">界面热更 · {fmtSize(latestWeb.size_bytes)}</span>
+              <span className="text-[11px] text-[#6B5F55]">服务端最新</span>
+              {nativeDisplay.latestCardBadgeText && (
+                <span className={`text-[10px] shrink-0 ${nativeDisplay.latestCardBadgeTone === 'accent' ? 'font-semibold text-[#9C4427]' : 'font-medium text-[#5C5148]'}`}>
+                  {nativeDisplay.latestCardBadgeText}
+                </span>
               )}
             </div>
-            <div className="text-xs sm:text-sm font-semibold text-[#2C2520] mt-0.5 break-words">
-              {latest ? fmtVer(latest.version_name, latest.version_code) : latestWeb ? '界面热更新包' : checking ? '查询中…' : '暂未发布'}
+            <div data-testid="app-update-latest-version" className="text-xs sm:text-sm font-semibold text-[#2C2520] mt-0.5 break-words">
+              {nativeDisplay.latestCardPrimaryText}
+            </div>
+            {nativeDisplay.latestCardSecondaryText && (
+              <div className={`text-[11px] mt-0.5 break-words ${nativeDisplay.latestCardSecondaryTone === 'accent' ? 'font-medium text-[#9C4427]' : 'text-[#6B5F55]'}`}>
+                {nativeDisplay.latestCardSecondaryText}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="rounded-xl bg-[#FAF7F2] border border-[#ECE4D9] px-3 py-2.5 min-w-0">
+              <div className="text-[11px] text-[#6B5F55]">当前版本</div>
+              <div data-testid="app-update-current-version" className="text-xs sm:text-sm font-semibold text-[#2C2520] mt-0.5 break-words">
+                {currentWebVer}
+              </div>
+              <div className="text-[11px] text-[#6B5F55] mt-0.5">网页端实时运行</div>
+            </div>
+            <div className="rounded-xl bg-[#FAF7F2] border border-[#ECE4D9] px-3 py-2.5 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="text-[11px] text-[#6B5F55]">服务端最新</span>
+                {latestWeb && (
+                  <span className="text-[10px] font-medium text-[#5C5148] shrink-0">界面热更 · {fmtSize(latestWeb.size_bytes)}</span>
+                )}
+              </div>
+              <div data-testid="app-update-latest-version" className="text-xs sm:text-sm font-semibold text-[#2C2520] mt-0.5 break-words">
+                {latestWebVer ?? (checking ? '查询中…' : currentWebVer)}
+              </div>
+              <div className="text-[11px] text-[#6B5F55] mt-0.5 break-words">
+                {latestWeb ? `更新于 ${fmtTime(latestWeb.built_at)}` : checking ? '查询发布状态中…' : '与当前服务端版本一致'}
+              </div>
             </div>
           </div>
+
+          {latestWeb && (
+            <div data-testid="app-update-web-current-panel" className="rounded-xl bg-[#FAF7F2] border border-[#ECE4D9] px-3.5 py-3 space-y-1.5 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#2C2520]">当前最新界面版本 · {latestWebVer}</span>
+                <span className="text-[11px] font-mono text-[#6B5F55]">{fmtSize(latestWeb.size_bytes)} · {fmtTime(latestWeb.built_at)}</span>
+              </div>
+              {latestWeb.changelog ? (
+                <p className={`rounded-lg bg-white border border-[#EFE8DE] px-3 py-2 text-xs text-[#4A4038] leading-relaxed whitespace-pre-line break-words ${changelogScrollClass}`}>
+                  {latestWeb.changelog}
+                </p>
+              ) : (
+                <p className="text-xs text-[#6B5F55]">服务端已同步最新界面热更新包。</p>
+              )}
+            </div>
+          )}
+
+          {latest ? (
+            <div className="rounded-xl bg-[#FAF7F2] border border-[#ECE4D9] px-3.5 py-2.5 space-y-2 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] text-[#6B5F55]">Android 原生安装包</div>
+                  <div className="text-sm font-semibold text-[#2C2520] mt-0.5 break-words">{latestNativeVer}</div>
+                </div>
+                <div className="text-xs text-[#5C5148] flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span>大小：{fmtSize(latest.size_bytes)}</span><span>构建：{fmtTime(latest.built_at)}</span>
+                </div>
+              </div>
+              {latest.changelog && (
+                latestWeb ? (
+                  <details
+                    data-testid="app-update-native-apk-details"
+                    className="group rounded-lg border border-[#E8E0D5] bg-white/80 text-xs text-[#5C5148] min-w-0"
+                  >
+                    <summary className={`flex items-center justify-between gap-2 px-2.5 py-1.5 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden text-[#5C5148] hover:text-[#2C2520] font-medium rounded-lg ${FOCUS_RING}`}>
+                      <span className="truncate">查看原生安装包说明 · {latestNativeShortVer}</span>
+                      <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#6B5F55] transition-transform group-open:rotate-180" aria-hidden="true" />
+                    </summary>
+                    <div className="px-2.5 pb-2.5 pt-1.5 border-t border-[#EFE8DE]">
+                      <p className="text-xs text-[#4A4038] leading-relaxed whitespace-pre-line break-words">{latest.changelog}</p>
+                    </div>
+                  </details>
+                ) : (
+                  <p className={`rounded-lg bg-white border border-[#EFE8DE] px-3 py-2 text-xs text-[#4A4038] leading-relaxed whitespace-pre-line break-words ${changelogScrollClass}`}>
+                    {latest.changelog}
+                  </p>
+                )
+              )}
+            </div>
+          ) : !checking && !checkError ? (
+            <div className="rounded-xl bg-[#FAF7F2] border border-[#ECE4D9] px-3.5 py-3 text-xs text-[#6B5F55]">服务端暂未发布 Android 安装包</div>
+          ) : null}
         </div>
-      ) : latest ? (
-        <div className="rounded-xl bg-[#FAF7F2] border border-[#ECE4D9] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 min-w-0">
-          <div className="min-w-0">
-            <div className="text-[11px] text-[#7D7065]">服务端最新版本</div>
-            <div className="text-sm font-semibold text-[#2C2520] mt-0.5 break-words">{fmtVer(latest.version_name, latest.version_code)}</div>
-          </div>
-          <div className="text-xs text-[#6E6259] flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span>大小：{fmtSize(latest.size_bytes)}</span><span>构建：{fmtTime(latest.built_at)}</span>
-          </div>
-        </div>
-      ) : !checking && !checkError ? (
-        <div className="rounded-xl bg-[#FAF7F2] border border-[#ECE4D9] px-3.5 py-3 text-xs text-[#6E6259]">服务端暂未发布 Android 安装包</div>
-      ) : null}
+      )}
 
       {isNative && lastRollbackBundleId && (
         <div data-testid="app-update-rollback-notice" className="rounded-xl bg-[#FEF6E7] border border-[#F4DBB0] px-3 py-2.5 flex items-start gap-2 text-xs text-[#8A5110] min-w-0">
@@ -396,12 +637,29 @@ export function AppUpdateCard({ compact = false, className = '' }: AppUpdateCard
         </div>
       )}
 
+      {isNative && hasNativeUpdate && latest && (
+        <div data-testid="app-update-native-apk-update-panel" className="rounded-xl bg-[#FCEEE8]/60 border border-[#F0CFC1] px-3.5 py-3 space-y-1.5 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#8F4329]">
+              <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#C86D4E]" aria-hidden="true" />
+              <span>发现原生安装包新版本 · {latestNativeVer}</span>
+            </span>
+            <span className="text-[11px] font-mono text-[#7D5445]">{fmtSize(latest.size_bytes)} · {fmtTime(latest.built_at)}</span>
+          </div>
+          {latest.changelog && (
+            <p className={`rounded-lg bg-white/90 border border-[#F0D8CD] px-3 py-2 text-xs text-[#4A4038] leading-relaxed whitespace-pre-line break-words ${changelogScrollClass}`}>
+              {latest.changelog}
+            </p>
+          )}
+        </div>
+      )}
+
       {isNative && hasWebUpdate && latestWeb && (
         <div data-testid="app-update-web-hot-panel" className="rounded-xl bg-[#FCEEE8]/70 border border-[#F0CFC1] px-3.5 py-3 space-y-1.5 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#8F4329]">
               <Zap className="w-3.5 h-3.5 shrink-0 text-[#C86D4E]" aria-hidden="true" />
-              <span>发现界面热更新 · 免重装</span>
+              <span>发现界面热更新 · {latestWebVer}</span>
             </span>
             <span className="text-[11px] font-mono text-[#7D5445]">{fmtSize(latestWeb.size_bytes)} · {fmtTime(latestWeb.built_at)}</span>
           </div>
@@ -409,22 +667,77 @@ export function AppUpdateCard({ compact = false, className = '' }: AppUpdateCard
             约几百 KB、2 秒生效，<strong className="font-semibold text-[#5C3122]">不会重置电池优化与保活权限</strong>。
           </p>
           {latestWeb.changelog && (
-            <p className={`rounded-lg bg-white/85 border border-[#F0D8CD] px-2.5 py-1.5 text-xs text-[#5C5148] leading-relaxed whitespace-pre-line break-words ${compact ? 'line-clamp-3' : ''}`}>
+            <p className={`rounded-lg bg-white/90 border border-[#F0D8CD] px-2.5 py-2 text-xs text-[#4A4038] leading-relaxed whitespace-pre-line break-words ${changelogScrollClass}`}>
               {latestWeb.changelog}
             </p>
           )}
         </div>
       )}
 
-      {!hasWebUpdate && latest && (isNative || latest.changelog) && (
-        <div className="space-y-1.5 text-xs text-[#5C5148] min-w-0">
-          {isNative && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#7D7065]">
+      {isNative && nativeDisplay.webIncompatibleWithShell && latestWeb && (
+        <div data-testid="app-update-shell-incompatible-notice" className="rounded-xl bg-[#FEF6E7] border border-[#F4DBB0] px-3.5 py-3 flex items-start gap-2 text-xs text-[#8A5110] min-w-0">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="min-w-0 space-y-0.5 break-words">
+            <div className="font-semibold">需升级原生安装包以支持最新界面热更新（{latestWebVer}）</div>
+            <p className="leading-relaxed">
+              {!webOtaSupported
+                ? '当前原生客户端暂不支持 2 秒免重装界面热更新，请升级至最新 Android 安装包后启用。'
+                : `最新界面热更新要求原生客户端达到 build ${latestWeb.min_native_version_code} 及以上（当前为 build ${nativeInfo?.versionCode ?? 0}），升级原生安装包后即可自动启用热更新。`}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {isNative && nativeDisplay.showWebCurrentPanel && latestWeb && (
+        <div data-testid="app-update-web-current-panel" className="rounded-xl bg-[#FAF7F2] border border-[#ECE4D9] px-3.5 py-3 space-y-2 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#2C2520]">当前最新界面版本 · {latestWebVer}</span>
+            <span className="text-[11px] font-mono text-[#6B5F55]">{fmtSize(latestWeb.size_bytes)} · 更新于 {fmtTime(latestWeb.built_at)}</span>
+          </div>
+          {latestWeb.changelog ? (
+            <div className="space-y-1">
+              <div className="text-[11px] font-medium text-[#6B5F55]">本次改动一览</div>
+              <p className={`rounded-lg bg-white border border-[#EFE8DE] px-3 py-2 text-xs text-[#4A4038] leading-relaxed whitespace-pre-line break-words ${changelogScrollClass}`}>
+                {latestWeb.changelog}
+              </p>
+            </div>
+          ) : (
+            <p className="text-xs text-[#6B5F55]">当前界面热更新包已是最新版本。</p>
+          )}
+        </div>
+      )}
+
+      {isNative && !hasNativeUpdate && latest && (
+        latestWeb && nativeDisplay.webCompatibleWithShell ? (
+          <details
+            data-testid="app-update-native-apk-details"
+            className="group rounded-xl border border-[#ECE4D9] bg-[#FAF7F2]/70 text-xs text-[#5C5148] min-w-0"
+          >
+            <summary className={`flex items-center justify-between gap-2 px-3 py-2 cursor-pointer select-none list-none [&::-webkit-details-marker]:hidden text-[#5C5148] hover:text-[#2C2520] font-medium rounded-xl ${FOCUS_RING}`}>
+              <span className="truncate">查看原生安装包信息 · {latestNativeShortVer}</span>
+              <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#6B5F55] transition-transform group-open:rotate-180" aria-hidden="true" />
+            </summary>
+            <div className="px-3 pb-3 pt-2 border-t border-[#EFE8DE] space-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#6B5F55]">
+                <span>版本：{latestNativeVer}</span>
+                <span>安装包大小：{fmtSize(latest.size_bytes)}</span>
+                <span>构建时间：{fmtTime(latest.built_at)}</span>
+              </div>
+              {latest.changelog && (
+                <p className="rounded-lg bg-white border border-[#EFE8DE] px-2.5 py-2 text-xs text-[#4A4038] leading-relaxed whitespace-pre-line break-words">
+                  {latest.changelog}
+                </p>
+              )}
+            </div>
+          </details>
+        ) : (
+          <div className="space-y-1.5 text-xs text-[#5C5148] min-w-0">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#6B5F55]">
               <span>安装包大小：{fmtSize(latest.size_bytes)}</span><span>构建时间：{fmtTime(latest.built_at)}</span>
             </div>
-          )}
-          {latest.changelog && <p className={`rounded-xl bg-[#FAF7F2]/80 border border-[#EFE8DE] px-3 py-2 leading-relaxed whitespace-pre-line break-words ${compact ? 'line-clamp-3' : ''}`}>{latest.changelog}</p>}
-        </div>
+            {latest.changelog && <p className={`rounded-xl bg-[#FAF7F2]/80 border border-[#EFE8DE] px-3 py-2 leading-relaxed whitespace-pre-line break-words ${changelogScrollClass}`}>{latest.changelog}</p>}
+          </div>
+        )
       )}
 
       {isNative && ui.downloading && (

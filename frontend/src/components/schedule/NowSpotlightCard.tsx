@@ -13,16 +13,19 @@ import {
   Edit3,
   Footprints,
   GitCompareArrows,
+  History,
   Loader2,
   Lock,
   MapPin,
   MessageCircle,
   Moon,
+  PauseCircle,
   Shirt,
   Star,
   X,
 } from 'lucide-react';
 import { StorybookAvatar } from '../StorybookAvatar';
+import { CHARACTER_ARCHIVE_COPY } from '../../lib/characterArchive';
 import type { Character, ScheduleSlot } from '../../lib/types';
 import {
   classifySlotMood,
@@ -188,20 +191,21 @@ export function NowSpotlightCard({
     });
   }, [slots.length, slotsByHour, isToday, currentHour]);
 
-  const isWalking = isToday && Boolean(character.transit);
+  const isArchived = !character.enabled;
+  const isWalking = !isArchived && isToday && Boolean(character.transit);
   const currentSleepBadge: SlotSleepBadgeKind = useMemo(() => {
-    if (!isToday) return null;
+    if (isArchived || !isToday) return null;
     if (currentSlot) return resolveSlotSleepBadge(currentSlot);
     if (character.sleep_state === 'asleep' || character.sleep_state === 'drowsy') {
       return character.sleep_state;
     }
     return null;
-  }, [isToday, currentSlot, character.sleep_state]);
+  }, [isArchived, isToday, currentSlot, character.sleep_state]);
   const currentSlotHasUserDate = Boolean(
     currentSlot && currentSlot.companion_with.includes('user'),
   );
   const canInviteCurrent = Boolean(
-    isToday && currentSlot && !currentSlotHasUserDate && onInviteSlot,
+    !isArchived && isToday && currentSlot && !currentSlotHasUserDate && onInviteSlot,
   );
   const isInvitingCurrent = Boolean(
     currentSlot && invitingSlotId !== null && invitingSlotId === currentSlot.id,
@@ -279,6 +283,17 @@ export function NowSpotlightCard({
   };
 
   const statusBadge = (() => {
+    if (isArchived) {
+      return (
+        <span
+          data-testid="spotlight-archived-badge"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EAE4DA] border border-[#DBD2C4] text-[#594F46] text-[11px] font-semibold"
+        >
+          <PauseCircle className="w-3 h-3 shrink-0 text-[#7A6E63]" aria-hidden="true" />
+          <span>{CHARACTER_ARCHIVE_COPY.archivedBadge}</span>
+        </span>
+      );
+    }
     if (isWalking && character.transit) {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E9F3EC] border border-[#C5DEC9] text-[#2F6346] text-[11px] font-semibold">
@@ -319,11 +334,14 @@ export function NowSpotlightCard({
       {/* Top Row: Avatar + Name + Status Badge + Revision Count */}
       <div className="flex items-start justify-between gap-2.5 min-w-0">
         <div className="flex items-center gap-3 min-w-0 flex-1">
-          <StorybookAvatar
-            char={character}
-            size={48}
-            moodWhisper={character.mood_whisper}
-          />
+          <div className={isArchived ? 'shrink-0 opacity-80 grayscale-[25%]' : 'shrink-0'}>
+            <StorybookAvatar
+              char={character}
+              size={48}
+              moodWhisper={isArchived ? undefined : character.mood_whisper}
+              showMoodDot={!isArchived}
+            />
+          </div>
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-1.5 min-w-0">
               <h2 className="text-base font-bold tracking-tight text-[#2C2520] truncate">
@@ -331,7 +349,7 @@ export function NowSpotlightCard({
               </h2>
               {statusBadge}
             </div>
-            {character.mood_whisper?.trim() && (
+            {!isArchived && character.mood_whisper?.trim() && (
               <p className="text-[11px] text-[#7D6E62] truncate">
                 心声：{character.mood_whisper.trim()}
               </p>
@@ -363,7 +381,7 @@ export function NowSpotlightCard({
         {isToday ? (
           <>
             <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-              {activeRoomId && activeLocationLabel ? (
+              {!isArchived && activeRoomId && activeLocationLabel ? (
                 <Link
                   to={`/room/${encodeURIComponent(activeRoomId)}`}
                   data-testid="spotlight-location-link"
@@ -374,13 +392,24 @@ export function NowSpotlightCard({
                   <ArrowUpRight className="w-3 h-3 shrink-0 opacity-70" aria-hidden="true" />
                 </Link>
               ) : activeLocationLabel ? (
-                <span className="inline-flex items-center gap-1 max-w-full px-2.5 py-1 rounded-full bg-[#E8F3EC] border border-[#C6DEC9] text-[#2C553E] text-xs font-semibold">
-                  <MapPin className="w-3.5 h-3.5 shrink-0 text-[#4C7A60]" aria-hidden="true" />
+                <span
+                  className={`inline-flex items-center gap-1 max-w-full px-2.5 py-1 rounded-full border text-xs font-semibold ${
+                    isArchived
+                      ? 'bg-[#EFEAE2] border-[#DDD4C7] text-[#594F46]'
+                      : 'bg-[#E8F3EC] border-[#C6DEC9] text-[#2C553E]'
+                  }`}
+                >
+                  <MapPin
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      isArchived ? 'text-[#7A6E63]' : 'text-[#4C7A60]'
+                    }`}
+                    aria-hidden="true"
+                  />
                   <span className="truncate">{activeLocationLabel}</span>
                 </span>
               ) : null}
 
-              {character.same_room_as_user && (
+              {!isArchived && character.same_room_as_user && (
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#F0CFC0] text-[#B35B3D] text-[10px] font-semibold">
                   与你同房
                 </span>
@@ -423,17 +452,21 @@ export function NowSpotlightCard({
 
             <div className="space-y-1 min-w-0">
               <p className="text-sm sm:text-[15px] font-semibold text-[#2C2520] leading-snug break-words">
-                {currentSlot?.activity ||
-                  character.activity_text?.trim() ||
-                  '正在小镇里享受片刻时光'}
+                {isArchived
+                  ? currentSlot?.activity || '已停用封存 · 活动已暂停'
+                  : currentSlot?.activity ||
+                    character.activity_text?.trim() ||
+                    '正在小镇里享受片刻时光'}
               </p>
               {currentSlot?.detail_note?.trim() ? (
                 <p className="text-xs text-[#6E6259] leading-relaxed line-clamp-2 break-words">
                   {currentSlot.detail_note.trim()}
                 </p>
               ) : slots.length === 0 ? (
-                <p className="text-[11px] text-[#8C7F74]">
-                  今日 24 小时日程尚未生成，可在时间轴区一键生成。
+                <p className="text-[11px] text-[#6E6259]">
+                  {isArchived
+                    ? '已停用封存 · 今日日程已暂停，重新启用后即可生成。'
+                    : '今日 24 小时日程尚未生成，可在时间轴区一键生成。'}
                 </p>
               ) : null}
             </div>
@@ -455,7 +488,7 @@ export function NowSpotlightCard({
             </div>
             {dayStats.highlightSlot && (
               <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                {activeRoomId && activeLocationLabel && (
+                {!isArchived && activeRoomId && activeLocationLabel ? (
                   <Link
                     to={`/room/${encodeURIComponent(activeRoomId)}`}
                     className={`inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full bg-[#E8F3EC] hover:bg-[#D9EBDF] border border-[#C6DEC9] text-[#2C553E] text-[11px] font-semibold motion-safe:transition-colors ${SAGE_FOCUS_RING}`}
@@ -463,7 +496,12 @@ export function NowSpotlightCard({
                     <MapPin className="w-3 h-3 shrink-0 text-[#4C7A60]" aria-hidden="true" />
                     <span className="truncate">{activeLocationLabel}</span>
                   </Link>
-                )}
+                ) : activeLocationLabel ? (
+                  <span className="inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full bg-[#EFEAE2] border border-[#DDD4C7] text-[#594F46] text-[11px] font-semibold">
+                    <MapPin className="w-3 h-3 shrink-0 text-[#7A6E63]" aria-hidden="true" />
+                    <span className="truncate">{activeLocationLabel}</span>
+                  </span>
+                ) : null}
                 <span className="text-xs text-[#5E5248] truncate min-w-0 flex-1">
                   {formatSlotTimeRange(dayStats.highlightSlot)} · {dayStats.highlightSlot.activity}
                 </span>
@@ -634,7 +672,7 @@ export function NowSpotlightCard({
 
       {/* One-handed Quick Action Pills (36px height, zero overflow at 390px) */}
       <div className="flex flex-wrap items-center gap-2">
-        {quickRoomId && (
+        {!isArchived && quickRoomId && (
           <Link
             to={`/room/${encodeURIComponent(quickRoomId)}`}
             data-testid="spotlight-go-room-link"
@@ -648,10 +686,22 @@ export function NowSpotlightCard({
         <Link
           to={`/phone/${encodeURIComponent(character.id)}`}
           data-testid="spotlight-message-link"
-          className={`min-h-9 flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white hover:bg-[#FAF6F0] border border-[#E3D7C8] hover:border-[#C86D4E] text-[#3F3630] hover:text-[#B35B3D] text-xs font-semibold motion-safe:transition-colors whitespace-nowrap ${FOCUS_RING}`}
+          className={`min-h-9 flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-full border text-xs font-semibold motion-safe:transition-colors whitespace-nowrap ${FOCUS_RING} ${
+            isArchived
+              ? 'bg-[#F3EFE8] hover:bg-[#EAE3D8] border-[#DDD3C4] text-[#534A43]'
+              : 'bg-white hover:bg-[#FAF6F0] border-[#E3D7C8] hover:border-[#C86D4E] text-[#3F3630] hover:text-[#B35B3D]'
+          }`}
         >
-          <MessageCircle className="w-3.5 h-3.5 shrink-0 text-[#C86D4E]" aria-hidden="true" />
-          <span>发消息</span>
+          {isArchived ? (
+            <History className="w-3.5 h-3.5 shrink-0 text-[#7A6E63]" aria-hidden="true" />
+          ) : (
+            <MessageCircle className="w-3.5 h-3.5 shrink-0 text-[#C86D4E]" aria-hidden="true" />
+          )}
+          <span>
+            {isArchived
+              ? CHARACTER_ARCHIVE_COPY.heroArchivedMessageLabel
+              : CHARACTER_ARCHIVE_COPY.heroActiveMessageLabel}
+          </span>
         </Link>
 
         {canInviteCurrent && currentSlot && (

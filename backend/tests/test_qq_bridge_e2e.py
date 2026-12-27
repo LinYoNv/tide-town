@@ -25,6 +25,8 @@ from app.qq_bridge import (
     ERR_INVALID_QQ_BRIDGE_CONFIG,
     ERR_INVALID_QQ_TARGET,
     ERR_QQ_BRIDGE_BOT_OFFLINE,
+    QQ_BRIDGE_CONFIG_KEY,
+    QQ_BRIDGE_RUNTIME_STATE_KEY,
     QQ_WS_ENDPOINT_PATH,
     QqBridgeService,
 )
@@ -822,7 +824,8 @@ def test_single_bot_e2e_commands_image_quote_and_group_routing(
             char_b_reply_entry = sent4[3]
             assert char_b_reply_entry["action"] == "send_private_msg"
             assert char_b_reply_entry["params"]["user_id"] == 10001
-            assert _extract_first_text(char_b_reply_entry) == "【测试乙】我是测试乙，看到你的照片了！"
+            # char_a is bound to dedicated DM group 90002, so only char_b uses the private window -> respects prefix_in_dm=False
+            assert _extract_first_text(char_b_reply_entry) == "我是测试乙，看到你的照片了！"
             char_b_qq_msg_id = char_b_reply_entry["message_id"]
 
             # P1-5: Replaying exact same private message_id=70010 is deduplicated!
@@ -1564,7 +1567,8 @@ def test_channel_isolation_and_proactive_tv_share_dedupe(
             assert res_on.delivery_channel == "qq_bridge"
             assert len(ntfy_requests) == 1
             sent1 = bot.wait_for_sent_count(1)
-            assert _extract_first_text(sent1[0]) == "下午茶时间到啦！"
+            # Both char_a and char_b share the single_bot private window -> 1B enforces 【角色名】 even on default char_a
+            assert _extract_first_text(sent1[0]) == "【测试甲】下午茶时间到啦！"
 
             # D. tv_share dual-trigger (non-blocking message.new + PushDispatcher.dispatch on SAME message_id):
             #    MUST send to QQ exactly ONCE AND suppress ntfy!
@@ -1610,6 +1614,7 @@ def test_channel_isolation_and_proactive_tv_share_dedupe(
             time.sleep(0.1)
             assert len(bot.sent_messages) == 2
             tv_text = _extract_first_text(sent2[1])
+            assert tv_text.startswith("【测试甲】\n")
             assert "刚看到一个超治愈的视频" in tv_text
             assert "📺 海边日落延时摄影" in tv_text
             assert "https://www.bilibili.com/video/BV1xx411c7mD" in tv_text
@@ -1800,7 +1805,7 @@ def test_outbound_image_voice_and_voice_only_fallbacks(
                 ),
             )
             sent4 = bot.wait_for_sent_count(4)
-            assert _extract_first_text(sent4[3]) == "合成失败兜底文字"
+            assert _extract_first_text(sent4[3]) == "【测试甲】合成失败兜底文字"
 
             # D. voice_only=True + OneBot record failure (missing ffmpeg) -> immediate fallback to text!
             bot.fail_record = True
@@ -1840,7 +1845,7 @@ def test_outbound_image_voice_and_voice_only_fallbacks(
                 ),
             )
             sent5 = bot.wait_for_sent_count(5)
-            assert _extract_first_text(sent5[4]) == "缺ffmpeg语音降级文字"
+            assert _extract_first_text(sent5[4]) == "【测试甲】缺ffmpeg语音降级文字"
 
             # E. voice_only=True + timeout -> fallback to text; P2-5 late audio_ready MUST NOT double-send!
             bot.fail_record = False
@@ -1868,7 +1873,7 @@ def test_outbound_image_voice_and_voice_only_fallbacks(
                 ),
             )
             sent6 = bot.wait_for_sent_count(6, timeout=2.0)
-            assert _extract_first_text(sent6[5]) == "语音超时自动回退文字"
+            assert _extract_first_text(sent6[5]) == "【测试甲】语音超时自动回退文字"
 
             # Late audio_ready after fallback already delivered -> skipped cleanly (still 6 messages)
             _run_on_app_loop(
@@ -1984,7 +1989,7 @@ def test_nonblocking_ws_broadcast_and_cancelled_error_resilience(
 
             # Message still delivers asynchronously in background
             sent_slow = bot.wait_for_sent_count(1, timeout=3.0)
-            assert _extract_first_text(sent_slow[0]) == "慢连接不阻塞主链路"
+            assert _extract_first_text(sent_slow[0]) == "【测试甲】慢连接不阻塞主链路"
 
             # B. P1-3: CancelledError on leader `_handle_ws_message_new` resolves Future to False (NO deadlock!)
             async def _test_leader_cancellation() -> dict[str, Any]:
@@ -2097,7 +2102,7 @@ def test_nonblocking_ws_broadcast_and_cancelled_error_resilience(
 
             _run_on_app_loop(client, _test_voice_only_audio_cancellation())
             sent_fallback = bot.wait_for_sent_count(2, timeout=3.0)
-            assert _extract_first_text(sent_fallback[1]) == "音频任务被取消也不丢文字"
+            assert _extract_first_text(sent_fallback[1]) == "【测试甲】音频任务被取消也不丢文字"
 
             # D. Codex P2 race:
             #    D1: fallback text in-flight -> racing audio_ready awaits it, sees True, skips (no double-send).
@@ -2162,7 +2167,7 @@ def test_nonblocking_ws_broadcast_and_cancelled_error_resilience(
             sent_d1 = bot.wait_for_sent_count(3, timeout=3.0)
             time.sleep(0.1)
             assert len(bot.sent_messages) == 3
-            assert _extract_first_text(sent_d1[2]) == "竞态测试文本"
+            assert _extract_first_text(sent_d1[2]) == "【测试甲】竞态测试文本"
             assert 8204 not in svc._voice_fallback_inflight
             assert 8204 in svc._voice_fallback_sent
 
@@ -2229,6 +2234,1004 @@ def test_nonblocking_ws_broadcast_and_cancelled_error_resilience(
             _run_on_app_loop(client, _test_voice_fallback_failure_handoff_to_same_audio_ready())
             sent_d2 = bot.wait_for_sent_count(4, timeout=3.0)
             assert sent_d2[3]["params"]["message"][0]["type"] == "record"
+            bot.stop()
+    finally:
+        client.__exit__(None, None, None)
+
+
+# ===========================================================================
+# 8. 1A: Single-bot outbound auto-follow, quote-reply precise routing, & disabled quote guard
+# ===========================================================================
+
+
+def test_single_bot_auto_follow_quote_routing_and_disabled_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, settings, _stub_llm = _make_app_client(
+        tmp_path,
+        monkeypatch,
+        llm_replies={
+            "char_a": "测试甲收到你的回复啦",
+            "char_b": "测试乙收到你的回复啦",
+        },
+    )
+    try:
+        container = client.app.state.container
+        svc: QqBridgeService = container.qq_bridge_service
+        headers = _login_admin(client)
+        token = client.post("/api/qq-bridge/token/rotate", headers=headers).json()["access_token"]
+
+        client.put(
+            "/api/qq-bridge/config",
+            headers=headers,
+            json={
+                "enabled": True,
+                "mode": "single_bot",
+                "owner_qq_ids": ["10001"],
+                "single_bot_qq": "20001",
+                "single_group_id": "90001",
+                "single_default_char_id": "char_a",
+                "single_allow_private_switch": True,
+                "send_voice": True,
+                "prefix_in_dm": False,
+            },
+        )
+
+        # Seed a real TTS audio asset for voice_only auto-follow verification
+        mp3_bytes = b"ID3\x03\x00\x00\x00\x00\x00\x08focus_voice_mp3"
+        (settings.audio_dir / "aud_focus_1.mp3").write_bytes(mp3_bytes)
+        _run_on_app_loop(
+            client,
+            container.db.execute_write(
+                """
+                INSERT INTO audio_assets (
+                  id, content_hash, character_id, provider, model_id,
+                  voice_id, format, file_path, byte_size, duration_ms, created_at
+                )
+                VALUES ('aud_focus_1', 'hash_focus_1', 'char_a', 'fish_audio', 's1', NULL, 'mp3', 'aud_focus_1.mp3', ?, 1000, ?)
+                """,
+                (len(mp3_bytes), utc_now_iso()),
+            ),
+        )
+
+        with client.websocket_connect(
+            QQ_WS_ENDPOINT_PATH,
+            headers={"Authorization": f"Bearer {token}", "X-Self-ID": "20001"},
+        ) as ws:
+            bot = MockOneBotWsClient(ws, bot_qq="20001")
+            bot.wait_for_action("get_login_info")
+
+            # A. Proactive message from non-default char_b auto-switches focus to char_b -> immediate unquoted reply goes to char_b!
+            char_b_pro_row = _run_on_app_loop(
+                client,
+                container.timeline_service.append_message(
+                    channel="phone",
+                    room_key="phone:dm:char_b",
+                    sender_type="character",
+                    sender_id="char_b",
+                    visible_char_ids=["char_b"],
+                    content="晚上要不要一起散步？",
+                ),
+            )
+            char_b_pro_mid = int(char_b_pro_row["id"])
+            res_pro_b = _run_on_app_loop(
+                client,
+                svc.deliver_proactive(
+                    record_id=101,
+                    character_id="char_b",
+                    character_name="测试乙",
+                    message_id=char_b_pro_mid,
+                    content="晚上要不要一起散步？",
+                    intent="life",
+                    room_key="phone:dm:char_b",
+                ),
+            )
+            assert res_pro_b["delivered"] is True
+            sent_a = bot.wait_for_sent_count(1)
+            assert _extract_first_text(sent_a[0]) == "【测试乙】晚上要不要一起散步？"
+            char_b_pro_qq_id = sent_a[0]["message_id"]
+            assert svc._active_single_dm_char_id == "char_b"
+            persisted_state = _run_on_app_loop(
+                client,
+                container.db.get_config(QQ_BRIDGE_RUNTIME_STATE_KEY),
+            )
+            assert persisted_state["active_single_dm_char_id"] == "char_b"
+
+            # User replies immediately WITHOUT /切 and WITHOUT quote -> routes to char_b, NOT default char_a!
+            bot.send_event(
+                {
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 20001,
+                    "user_id": 10001,
+                    "message_id": 91001,
+                    "message": "好呀，八点出发！",
+                }
+            )
+            sent_b = bot.wait_for_sent_count(2)
+            assert _extract_first_text(sent_b[1]) == "【测试乙】测试乙收到你的回复啦"
+            dm_a_msgs = _run_on_app_loop(
+                client,
+                container.timeline_service.list_messages(room_key="phone:dm:char_a"),
+            )
+            dm_b_msgs = _run_on_app_loop(
+                client,
+                container.timeline_service.list_messages(room_key="phone:dm:char_b"),
+            )
+            assert dm_a_msgs == []
+            assert any(m["sender_type"] == "user" and m["content"] == "好呀，八点出发！" for m in dm_b_msgs)
+
+            # B. TV share from char_a auto-switches focus to char_a (with forced 【测试甲】 prefix) -> immediate reply goes to char_a!
+            char_a_tv_row = _run_on_app_loop(
+                client,
+                container.timeline_service.append_message(
+                    channel="phone",
+                    room_key="phone:dm:char_a",
+                    sender_type="character",
+                    sender_id="char_a",
+                    visible_char_ids=["char_a"],
+                    content="这个灯塔夜景视频超美",
+                    metadata={
+                        "tv_share": {
+                            "title": "灯塔夜景延时",
+                            "bvid": "BV1aa411c7mD",
+                        }
+                    },
+                ),
+            )
+            char_a_tv_mid = int(char_a_tv_row["id"])
+            before_tv = len(bot.sent_messages)
+            _run_on_app_loop(
+                client,
+                container.ws_hub.broadcast(
+                    "message.new",
+                    {
+                        "room_key": "phone:dm:char_a",
+                        "channel": "phone",
+                        "character_id": "char_a",
+                        "message_id": char_a_tv_mid,
+                        "message": {
+                            "id": char_a_tv_mid,
+                            "room_key": "phone:dm:char_a",
+                            "sender_type": "character",
+                            "sender_id": "char_a",
+                            "sender_name": "测试甲",
+                            "content": "这个灯塔夜景视频超美",
+                            "metadata": {
+                                "tv_share": {
+                                    "title": "灯塔夜景延时",
+                                    "bvid": "BV1aa411c7mD",
+                                }
+                            },
+                        },
+                    },
+                ),
+            )
+            sent_tv = bot.wait_for_sent_count(before_tv + 1)
+            tv_msg_text = _extract_first_text(sent_tv[before_tv])
+            assert tv_msg_text.startswith("【测试甲】\n")
+            assert "📺 灯塔夜景延时" in tv_msg_text
+            char_a_tv_qq_id = sent_tv[before_tv]["message_id"]
+            deadline = time.monotonic() + 2.0
+            while svc._active_single_dm_char_id != "char_a" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert svc._active_single_dm_char_id == "char_a"
+
+            # Immediate unquoted reply goes to char_a!
+            before_rep_a = len(bot.sent_messages)
+            bot.send_event(
+                {
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 20001,
+                    "user_id": 10001,
+                    "message_id": 91002,
+                    "message": "我也超喜欢海边灯塔！",
+                }
+            )
+            sent_rep_a = bot.wait_for_sent_count(before_rep_a + 1)
+            assert _extract_first_text(sent_rep_a[before_rep_a]) == "【测试甲】测试甲收到你的回复啦"
+
+            # C. Proactive message WITHOUT message_id from char_b updates focus + LRU char_id map!
+            before_nomid = len(bot.sent_messages)
+            res_nomid = _run_on_app_loop(
+                client,
+                svc.deliver_proactive(
+                    record_id=102,
+                    character_id="char_b",
+                    character_name="测试乙",
+                    message_id=None,
+                    content="无ID兜底主动消息",
+                    intent="life",
+                    room_key="phone:dm:char_b",
+                ),
+            )
+            assert res_nomid["delivered"] is True
+            sent_nomid = bot.wait_for_sent_count(before_nomid + 1)
+            assert _extract_first_text(sent_nomid[before_nomid]) == "【测试乙】无ID兜底主动消息"
+            char_b_nomid_qq_id = sent_nomid[before_nomid]["message_id"]
+            assert svc._active_single_dm_char_id == "char_b"
+            assert svc.id_bridge.get_character_id("20001", char_b_nomid_qq_id) == "char_b"
+
+            # D. voice_only audio bar from char_a updates focus to char_a!
+            before_vo = len(bot.sent_messages)
+            _run_on_app_loop(
+                client,
+                container.ws_hub.broadcast(
+                    "message.new",
+                    {
+                        "room_key": "phone:dm:char_a",
+                        "character_id": "char_a",
+                        "message_id": 9201,
+                        "message": {
+                            "id": 9201,
+                            "room_key": "phone:dm:char_a",
+                            "sender_type": "character",
+                            "sender_id": "char_a",
+                            "sender_name": "测试甲",
+                            "content": "纯语音条切焦测试",
+                            "metadata": {"voice_only": True, "voice_text": "纯语音条切焦测试"},
+                        },
+                    },
+                ),
+            )
+            time.sleep(0.05)
+            # Pending voice_only has not delivered yet -> focus remains char_b
+            assert svc._active_single_dm_char_id == "char_b"
+            _run_on_app_loop(
+                client,
+                container.ws_hub.broadcast(
+                    "message.audio_ready",
+                    {
+                        "room_key": "phone:dm:char_a",
+                        "message_id": 9201,
+                        "character_id": "char_a",
+                        "audio_asset_id": "aud_focus_1",
+                    },
+                ),
+            )
+            sent_vo = bot.wait_for_sent_count(before_vo + 1)
+            assert sent_vo[before_vo]["params"]["message"][0]["type"] == "record"
+            deadline = time.monotonic() + 2.0
+            while svc._active_single_dm_char_id != "char_a" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert svc._active_single_dm_char_id == "char_a"
+
+            # E. voice_only text fallback from char_b updates focus to char_b AND binds char_id!
+            before_vfb = len(bot.sent_messages)
+            _run_on_app_loop(
+                client,
+                container.ws_hub.broadcast(
+                    "message.new",
+                    {
+                        "room_key": "phone:dm:char_b",
+                        "character_id": "char_b",
+                        "message_id": 9202,
+                        "message": {
+                            "id": 9202,
+                            "room_key": "phone:dm:char_b",
+                            "sender_type": "character",
+                            "sender_id": "char_b",
+                            "sender_name": "测试乙",
+                            "content": "语音降级切焦测试",
+                            "metadata": {"voice_only": True, "voice_text": "语音降级切焦测试"},
+                        },
+                    },
+                ),
+            )
+            _run_on_app_loop(
+                client,
+                container.ws_hub.broadcast(
+                    "message.audio_failed",
+                    {
+                        "room_key": "phone:dm:char_b",
+                        "message_id": 9202,
+                        "character_id": "char_b",
+                        "error": "tts_down",
+                    },
+                ),
+            )
+            sent_vfb = bot.wait_for_sent_count(before_vfb + 1)
+            assert _extract_first_text(sent_vfb[before_vfb]) == "【测试乙】语音降级切焦测试"
+            char_b_vfb_qq_id = sent_vfb[before_vfb]["message_id"]
+            deadline = time.monotonic() + 2.0
+            while svc._active_single_dm_char_id != "char_b" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert svc._active_single_dm_char_id == "char_b"
+
+            # F. Big group (phone:group) messages MUST NOT hijack focus, MUST NOT write _qq_to_char,
+            #    and quoting a phone:group message in private chat MUST NOT hijack focus or pass cross-room reply_to_message_id!
+            grp_a_row = _run_on_app_loop(
+                client,
+                container.timeline_service.append_message(
+                    channel="phone",
+                    room_key="phone:group",
+                    sender_type="character",
+                    sender_id="char_a",
+                    visible_char_ids=["char_a", "char_b"],
+                    content="群里喊一声",
+                ),
+            )
+            grp_a_mid = int(grp_a_row["id"])
+            before_grp = len(bot.sent_messages)
+            _run_on_app_loop(
+                client,
+                container.ws_hub.broadcast(
+                    "message.new",
+                    {
+                        "room_key": "phone:group",
+                        "character_id": "char_a",
+                        "message_id": grp_a_mid,
+                        "message": {
+                            "id": grp_a_mid,
+                            "room_key": "phone:group",
+                            "sender_type": "character",
+                            "sender_id": "char_a",
+                            "sender_name": "测试甲",
+                            "content": "群里喊一声",
+                            "metadata": {},
+                        },
+                    },
+                ),
+            )
+            sent_grp = bot.wait_for_sent_count(before_grp + 1)
+            grp_a_qq_id = sent_grp[before_grp]["message_id"]
+            deadline = time.monotonic() + 2.0
+            while svc._bg_tasks and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert svc._active_single_dm_char_id == "char_b"
+            assert svc.id_bridge.get_timeline_id("20001", grp_a_qq_id) == grp_a_mid
+            assert svc.id_bridge.get_character_id("20001", grp_a_qq_id) is None
+            assert _run_on_app_loop(
+                client,
+                svc._resolve_single_dm_quoted_character(bot_qq="20001", reply_qq_msg_id=grp_a_qq_id),
+            ) == (None, None)
+
+            # Also verify no-message_id phone:group proactive never writes _qq_to_char
+            before_grp_nomid = len(bot.sent_messages)
+            res_grp_nomid = _run_on_app_loop(
+                client,
+                svc.deliver_proactive(
+                    record_id=103,
+                    character_id="char_a",
+                    character_name="测试甲",
+                    message_id=None,
+                    content="群里无ID广播",
+                    room_key="phone:group",
+                ),
+            )
+            assert res_grp_nomid["delivered"] is True
+            sent_grp_nomid = bot.wait_for_sent_count(before_grp_nomid + 1)
+            grp_nomid_qq_id = sent_grp_nomid[before_grp_nomid]["message_id"]
+            assert svc._active_single_dm_char_id == "char_b"
+            assert svc.id_bridge.get_character_id("20001", grp_nomid_qq_id) is None
+            assert _run_on_app_loop(
+                client,
+                svc._resolve_single_dm_quoted_character(bot_qq="20001", reply_qq_msg_id=grp_nomid_qq_id),
+            ) == (None, None)
+
+            # Quoting a phone:group message in private chat keeps focus on char_b & strips cross-room reply_to_message_id!
+            caplog.clear()
+            before_q_grp = len(bot.sent_messages)
+            with caplog.at_level("WARNING"):
+                bot.send_event(
+                    {
+                        "post_type": "message",
+                        "message_type": "private",
+                        "self_id": 20001,
+                        "user_id": 10001,
+                        "message_id": 91008,
+                        "message": [
+                            {"type": "reply", "data": {"id": grp_a_qq_id}},
+                            {"type": "text", "data": {"text": "私聊误引大群消息不该串人"}},
+                        ],
+                    }
+                )
+                sent_q_grp = bot.wait_for_sent_count(before_q_grp + 1)
+            assert _extract_first_text(sent_q_grp[before_q_grp]) == "【测试乙】测试乙收到你的回复啦"
+            assert svc._active_single_dm_char_id == "char_b"
+            dm_b_after_qgrp = _run_on_app_loop(
+                client,
+                container.timeline_service.list_messages(room_key="phone:dm:char_b"),
+            )
+            qgrp_user_msg = [m for m in dm_b_after_qgrp if m["content"] == "私聊误引大群消息不该串人"][0]
+            assert qgrp_user_msg["reply_to_message_id"] is None
+            assert not any("retrying without reply target" in r.getMessage() for r in caplog.records)
+            deadline = time.monotonic() + 2.0
+            while svc._bg_tasks and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+            # F2. Pure-image-only message (linked_qq_id is None) delivered to shared private window auto-follows focus!
+            pure_img_png = _make_png((200, 90, 140))
+            (settings.generated_images_dir / "gen_focus_only_1.png").write_bytes(pure_img_png)
+            before_pure_img = len(bot.sent_messages)
+            _run_on_app_loop(
+                client,
+                container.ws_hub.broadcast(
+                    "message.image_ready",
+                    {
+                        "room_key": "phone:dm:char_a",
+                        "message_id": 9208,
+                        "character_id": "char_a",
+                        "attachment": {
+                            "id": "gen_focus_only_1",
+                            "asset_id": "gen_focus_only_1",
+                            "filename": "gen_focus_only_1.png",
+                            "mime": "image/png",
+                        },
+                    },
+                ),
+            )
+            sent_pure_img = bot.wait_for_sent_count(before_pure_img + 1)
+            assert sent_pure_img[before_pure_img]["params"]["message"][0]["type"] == "image"
+            pure_img_qq_id = sent_pure_img[before_pure_img]["message_id"]
+            deadline = time.monotonic() + 2.0
+            while svc._active_single_dm_char_id != "char_a" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert svc._active_single_dm_char_id == "char_a"
+            assert svc.id_bridge.get_character_id("20001", pure_img_qq_id) == "char_a"
+            persisted_after_img = _run_on_app_loop(
+                client,
+                container.db.get_config(QQ_BRIDGE_RUNTIME_STATE_KEY),
+            )
+            assert persisted_after_img["active_single_dm_char_id"] == "char_a"
+
+            # Reset focus back to char_b so Section G tests quoting char_a from focus=char_b
+            _run_on_app_loop(client, svc._set_active_single_dm_char_id("char_b", reason="test_before_g"))
+            assert svc._active_single_dm_char_id == "char_b"
+
+            # G. Quote-reply precise routing (highest priority):
+            #    Focus is currently char_b; user quotes char_a's TV share -> routes to phone:dm:char_a,
+            #    preserves reply_to_message_id, AND switches & persists focus to char_a!
+            before_qa = len(bot.sent_messages)
+            bot.send_event(
+                {
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 20001,
+                    "user_id": 10001,
+                    "message_id": 91010,
+                    "message": [
+                        {"type": "reply", "data": {"id": char_a_tv_qq_id}},
+                        {"type": "text", "data": {"text": "引用回复灯塔视频"}},
+                    ],
+                }
+            )
+            sent_qa = bot.wait_for_sent_count(before_qa + 1)
+            assert _extract_first_text(sent_qa[before_qa]) == "【测试甲】测试甲收到你的回复啦"
+            assert svc._active_single_dm_char_id == "char_a"
+            dm_a_after_q = _run_on_app_loop(
+                client,
+                container.timeline_service.list_messages(room_key="phone:dm:char_a"),
+            )
+            quoted_a_user = [m for m in dm_a_after_q if m["content"] == "引用回复灯塔视频"][0]
+            assert quoted_a_user["reply_to_message_id"] == char_a_tv_mid
+
+            # Quote-reply to char_b's NO-message_id proactive message -> routes to phone:dm:char_b via LRU char map!
+            before_qb_nomid = len(bot.sent_messages)
+            bot.send_event(
+                {
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 20001,
+                    "user_id": 10001,
+                    "message_id": 91011,
+                    "message": [
+                        {"type": "reply", "data": {"id": char_b_nomid_qq_id}},
+                        {"type": "text", "data": {"text": "引用无ID主动消息"}},
+                    ],
+                }
+            )
+            sent_qb_nomid = bot.wait_for_sent_count(before_qb_nomid + 1)
+            assert _extract_first_text(sent_qb_nomid[before_qb_nomid]) == "【测试乙】测试乙收到你的回复啦"
+            assert svc._active_single_dm_char_id == "char_b"
+
+            # Wait for char_b's outbound WS task to finish before resetting focus to char_a
+            deadline = time.monotonic() + 2.0
+            while svc._bg_tasks and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+            # Switch focus back to char_a, then quote char_b's voice_only fallback -> routes to char_b!
+            _run_on_app_loop(client, svc._set_active_single_dm_char_id("char_a", reason="test_reset"))
+            assert svc._active_single_dm_char_id == "char_a"
+            before_qb_vfb = len(bot.sent_messages)
+            bot.send_event(
+                {
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 20001,
+                    "user_id": 10001,
+                    "message_id": 91012,
+                    "message": [
+                        {"type": "reply", "data": {"id": char_b_vfb_qq_id}},
+                        {"type": "text", "data": {"text": "引用语音降级消息"}},
+                    ],
+                }
+            )
+            sent_qb_vfb = bot.wait_for_sent_count(before_qb_vfb + 1)
+            assert _extract_first_text(sent_qb_vfb[before_qb_vfb]) == "【测试乙】测试乙收到你的回复啦"
+            assert svc._active_single_dm_char_id == "char_b"
+            deadline = time.monotonic() + 2.0
+            while svc._bg_tasks and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+            # H. Quote-reply to a DISABLED character MUST NEVER silently route to another character!
+            _run_on_app_loop(
+                client,
+                container.db.execute_write("UPDATE characters SET enabled = 0 WHERE id = 'char_b'"),
+            )
+            _run_on_app_loop(client, svc.on_character_disabled("char_b"))
+            dm_a_count_before = len(
+                _run_on_app_loop(client, container.timeline_service.list_messages(room_key="phone:dm:char_a"))
+            )
+            dm_b_count_before = len(
+                _run_on_app_loop(client, container.timeline_service.list_messages(room_key="phone:dm:char_b"))
+            )
+
+            caplog.clear()
+            before_dis_q = len(bot.sent_messages)
+            with caplog.at_level("INFO"):
+                bot.send_event(
+                    {
+                        "post_type": "message",
+                        "message_type": "private",
+                        "self_id": 20001,
+                        "user_id": 10001,
+                        "message_id": 91020,
+                        "message": [
+                            {"type": "reply", "data": {"id": char_b_pro_qq_id}},
+                            {"type": "text", "data": {"text": "小乙你还在吗？"}},
+                        ],
+                    }
+                )
+                sent_dis_q = bot.wait_for_sent_count(before_dis_q + 1)
+            notice_text = _extract_first_text(sent_dis_q[before_dis_q])
+            assert "测试乙" in notice_text
+            assert "已停用封存" in notice_text
+            assert "/列表" in notice_text
+            assert any("is disabled" in r.getMessage() for r in caplog.records)
+
+            # Neither char_a nor char_b received the blocked quote message
+            assert (
+                len(_run_on_app_loop(client, container.timeline_service.list_messages(room_key="phone:dm:char_a")))
+                == dm_a_count_before
+            )
+            assert (
+                len(_run_on_app_loop(client, container.timeline_service.list_messages(room_key="phone:dm:char_b")))
+                == dm_b_count_before
+            )
+
+            # Even when ALL characters are disabled, quoting char_b still replies politely instead of silence!
+            _run_on_app_loop(
+                client,
+                container.db.execute_write("UPDATE characters SET enabled = 0 WHERE id = 'char_a'"),
+            )
+            before_all_dis = len(bot.sent_messages)
+            bot.send_event(
+                {
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 20001,
+                    "user_id": 10001,
+                    "message_id": 91021,
+                    "message": [
+                        {"type": "reply", "data": {"id": char_b_pro_qq_id}},
+                        {"type": "text", "data": {"text": "全员停用时引用测试乙"}},
+                    ],
+                }
+            )
+            sent_all_dis = bot.wait_for_sent_count(before_all_dis + 1)
+            assert "测试乙" in _extract_first_text(sent_all_dis[before_all_dis])
+            assert "已停用封存" in _extract_first_text(sent_all_dis[before_all_dis])
+            bot.stop()
+    finally:
+        client.__exit__(None, None, None)
+
+
+# ===========================================================================
+# 9. 1A: Focus persistence across restart, on_character_disabled, & outbound disabled guard
+# ===========================================================================
+
+
+def test_single_bot_focus_persistence_on_character_disabled_and_outbound_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, settings, _stub_llm = _make_app_client(
+        tmp_path,
+        monkeypatch,
+        llm_replies={
+            "char_a": "测试甲回复",
+            "char_b": "测试乙重启后收到啦",
+        },
+    )
+    try:
+        container = client.app.state.container
+        svc: QqBridgeService = container.qq_bridge_service
+        headers = _login_admin(client)
+        token = client.post("/api/qq-bridge/token/rotate", headers=headers).json()["access_token"]
+        client.put(
+            "/api/qq-bridge/config",
+            headers=headers,
+            json={
+                "enabled": True,
+                "mode": "single_bot",
+                "owner_qq_ids": ["10001"],
+                "single_bot_qq": "20001",
+                "single_default_char_id": "char_a",
+                "single_allow_private_switch": True,
+                "prefix_in_dm": False,
+            },
+        )
+        raw_cfg_before = _run_on_app_loop(client, container.db.get_config(QQ_BRIDGE_CONFIG_KEY))
+        assert raw_cfg_before["access_token_enc"]
+
+        with client.websocket_connect(
+            QQ_WS_ENDPOINT_PATH,
+            headers={"Authorization": f"Bearer {token}", "X-Self-ID": "20001"},
+        ) as ws:
+            bot = MockOneBotWsClient(ws, bot_qq="20001")
+            bot.wait_for_action("get_login_info")
+
+            # A. /切 2 persists active_single_dm_char_id to independent qq_bridge_runtime_state key
+            bot.send_event(
+                {
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 20001,
+                    "user_id": 10001,
+                    "message_id": 93001,
+                    "message": "/切 2",
+                }
+            )
+            bot.wait_for_sent_count(1)
+            runtime_state = _run_on_app_loop(
+                client,
+                container.db.get_config(QQ_BRIDGE_RUNTIME_STATE_KEY),
+            )
+            assert runtime_state["active_single_dm_char_id"] == "char_b"
+
+            # Verify qq_bridge_config (and encrypted access_token_enc) was NOT rewritten/corrupted
+            raw_cfg_after = _run_on_app_loop(client, container.db.get_config(QQ_BRIDGE_CONFIG_KEY))
+            assert raw_cfg_after == raw_cfg_before
+
+            # B. Simulate server restart: brand-new QqBridgeService lazily loads focus on status & inbound!
+            async def _verify_restart_lazy_load() -> None:
+                restarted_status_svc = QqBridgeService(
+                    db=container.db,
+                    settings=settings,
+                    secrets=container.secrets,
+                    turn_orchestrator=container.turn_orchestrator,
+                    tts_service=container.tts_service,
+                    ws_hub=container.ws_hub,
+                )
+                try:
+                    assert restarted_status_svc._active_single_dm_char_id == ""
+                    status_resp = await restarted_status_svc.get_status_response()
+                    assert status_resp["runtime"]["active_single_dm_char_id"] == "char_b"
+                finally:
+                    await restarted_status_svc.aclose()
+
+                restarted_inbound_svc = QqBridgeService(
+                    db=container.db,
+                    settings=settings,
+                    secrets=container.secrets,
+                    turn_orchestrator=container.turn_orchestrator,
+                    tts_service=container.tts_service,
+                    ws_hub=container.ws_hub,
+                )
+                try:
+                    assert restarted_inbound_svc._active_single_dm_char_id == ""
+                    await restarted_inbound_svc.handle_onebot_event(
+                        "20001",
+                        {
+                            "post_type": "message",
+                            "message_type": "private",
+                            "self_id": 20001,
+                            "user_id": 10001,
+                            "message_id": 93002,
+                            "message": "重启后直接发消息给上次角色",
+                        },
+                    )
+                    assert restarted_inbound_svc._active_single_dm_char_id == "char_b"
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        msgs = await container.timeline_service.list_messages(room_key="phone:dm:char_b")
+                        if any(m["content"] == "重启后直接发消息给上次角色" for m in msgs):
+                            break
+                        await asyncio.sleep(0.02)
+                    msgs_b = await container.timeline_service.list_messages(room_key="phone:dm:char_b")
+                    msgs_a = await container.timeline_service.list_messages(room_key="phone:dm:char_a")
+                    assert any(m["content"] == "重启后直接发消息给上次角色" for m in msgs_b)
+                    assert msgs_a == []
+                finally:
+                    await restarted_inbound_svc.aclose()
+
+            _run_on_app_loop(client, _verify_restart_lazy_load())
+
+            # C. on_character_disabled: non-matching char keeps focus; matching char clears memory + DB!
+            _run_on_app_loop(client, svc.on_character_disabled("char_a"))
+            assert svc._active_single_dm_char_id == "char_b"
+
+            caplog.clear()
+            with caplog.at_level("INFO"):
+                _run_on_app_loop(client, svc.on_character_disabled("char_b"))
+            assert svc._active_single_dm_char_id == ""
+            cleared_state = _run_on_app_loop(
+                client,
+                container.db.get_config(QQ_BRIDGE_RUNTIME_STATE_KEY),
+            )
+            assert cleared_state["active_single_dm_char_id"] == ""
+            assert any("cleared active_single_dm_char_id=char_b" in r.getMessage() for r in caplog.records)
+
+            # Also verify on_character_disabled works right after restart BEFORE lazy load!
+            async def _verify_on_disabled_after_restart() -> None:
+                await container.db.set_config(
+                    QQ_BRIDGE_RUNTIME_STATE_KEY,
+                    {"active_single_dm_char_id": "char_b", "updated_at": utc_now_iso()},
+                )
+                fresh_svc = QqBridgeService(
+                    db=container.db,
+                    settings=settings,
+                    secrets=container.secrets,
+                    turn_orchestrator=container.turn_orchestrator,
+                    tts_service=container.tts_service,
+                    ws_hub=container.ws_hub,
+                )
+                try:
+                    assert fresh_svc._active_single_dm_char_id == ""
+                    await fresh_svc.on_character_disabled("char_b")
+                    assert fresh_svc._active_single_dm_char_id == ""
+                    st = await container.db.get_config(QQ_BRIDGE_RUNTIME_STATE_KEY)
+                    assert st["active_single_dm_char_id"] == ""
+                finally:
+                    await fresh_svc.aclose()
+
+            _run_on_app_loop(client, _verify_on_disabled_after_restart())
+
+            # D. Outbound disabled-character guard skips _handle_ws_message_new & deliver_proactive with INFO logs!
+            _run_on_app_loop(
+                client,
+                container.db.execute_write("UPDATE characters SET enabled = 0 WHERE id = 'char_b'"),
+            )
+            sent_before_dis = len(bot.sent_messages)
+            caplog.clear()
+            with caplog.at_level("INFO"):
+                _run_on_app_loop(
+                    client,
+                    container.ws_hub.broadcast(
+                        "message.new",
+                        {
+                            "room_key": "phone:dm:char_b",
+                            "character_id": "char_b",
+                            "message_id": 9401,
+                            "message": {
+                                "id": 9401,
+                                "room_key": "phone:dm:char_b",
+                                "sender_type": "character",
+                                "sender_id": "char_b",
+                                "sender_name": "测试乙",
+                                "content": "已停用角色绝不该发到QQ",
+                                "metadata": {},
+                            },
+                        },
+                    ),
+                )
+                res_dis_mid = _run_on_app_loop(
+                    client,
+                    svc.deliver_proactive(
+                        record_id=201,
+                        character_id="char_b",
+                        character_name="测试乙",
+                        message_id=9402,
+                        content="已停用主动消息(有ID)",
+                        room_key="phone:dm:char_b",
+                    ),
+                )
+                res_dis_nomid = _run_on_app_loop(
+                    client,
+                    svc.deliver_proactive(
+                        record_id=202,
+                        character_id="char_b",
+                        character_name="测试乙",
+                        message_id=None,
+                        content="已停用主动消息(无ID)",
+                        room_key="phone:dm:char_b",
+                    ),
+                )
+                deadline = time.monotonic() + 2.0
+                while svc._outbound_delivery.get(9401) is not False and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert svc._outbound_delivery.get(9401) is False
+
+            assert res_dis_mid == {
+                "delivered": False,
+                "suppress_ntfy": False,
+                "error": "character_disabled",
+            }
+            assert res_dis_nomid == {
+                "delivered": False,
+                "suppress_ntfy": False,
+                "error": "character_disabled",
+            }
+            assert len(bot.sent_messages) == sent_before_dis
+            assert any("character char_b is disabled" in r.getMessage() for r in caplog.records)
+            bot.stop()
+    finally:
+        client.__exit__(None, None, None)
+
+
+# ===========================================================================
+# 10. 1B: Single-bot shared private window forced prefix vs single-char / dedicated DM group
+# ===========================================================================
+
+
+def test_single_bot_shared_private_prefix_enforcement_and_single_char_respect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _settings, _stub_llm = _make_app_client(tmp_path, monkeypatch)
+    try:
+        container = client.app.state.container
+        svc: QqBridgeService = container.qq_bridge_service
+        headers = _login_admin(client)
+        token = client.post("/api/qq-bridge/token/rotate", headers=headers).json()["access_token"]
+
+        # Seed a third character char_c bound to a dedicated 2-person DM group 90003
+        now = utc_now_iso()
+
+        async def _seed_char_c() -> None:
+            await container.db.execute_write(
+                """
+                INSERT INTO characters (
+                  id, name, aliases_json, avatar_url, short_bio, persona_text,
+                  default_routine_json, tts_provider, tts_voice_id, tts_config_json,
+                  sort_order, enabled, created_at, updated_at
+                )
+                VALUES ('char_c', '测试丙', '[]', NULL, '测试简介', '测试人设', '{}', 'fish_audio', NULL, '{}', 3, 1, ?, ?)
+                """,
+                (now, now),
+            )
+            await container.db.execute_write(
+                """
+                INSERT OR REPLACE INTO character_states (
+                  character_id, room_id, activity_text, mood_updated_at,
+                  sleep_state, updated_at
+                )
+                VALUES ('char_c', 'home_kitchen', '看书', ?, 'awake', ?)
+                """,
+                (now, now),
+            )
+
+        _run_on_app_loop(client, _seed_char_c())
+
+        client.put(
+            "/api/qq-bridge/config",
+            headers=headers,
+            json={
+                "enabled": True,
+                "mode": "single_bot",
+                "owner_qq_ids": ["10001"],
+                "single_bot_qq": "20001",
+                "single_default_char_id": "char_a",
+                "single_dm_group_map": {"char_c": "90003"},
+                "prefix_in_dm": False,
+            },
+        )
+
+        with client.websocket_connect(
+            QQ_WS_ENDPOINT_PATH,
+            headers={"Authorization": f"Bearer {token}", "X-Self-ID": "20001"},
+        ) as ws:
+            bot = MockOneBotWsClient(ws, bot_qq="20001")
+            bot.wait_for_action("get_login_info")
+
+            # A. 2 unbound shared chars (char_a default + char_b) with prefix_in_dm=False:
+            #    BOTH char_a and char_b MUST carry 【角色名】, while dedicated-group char_c respects prefix_in_dm=False!
+            _run_on_app_loop(
+                client,
+                svc.deliver_proactive(
+                    record_id=301,
+                    character_id="char_a",
+                    character_name="测试甲",
+                    message_id=9501,
+                    content="默认角色在多角色共享窗也带前缀",
+                    room_key="phone:dm:char_a",
+                ),
+            )
+            _run_on_app_loop(
+                client,
+                svc.deliver_proactive(
+                    record_id=302,
+                    character_id="char_c",
+                    character_name="测试丙",
+                    message_id=9502,
+                    content="专属小群不强制带前缀",
+                    room_key="phone:dm:char_c",
+                ),
+            )
+            sent_a = bot.wait_for_sent_count(2)
+            assert _extract_first_text(sent_a[0]) == "【测试甲】默认角色在多角色共享窗也带前缀"
+            assert sent_a[1]["params"]["group_id"] == 90003
+            assert _extract_first_text(sent_a[1]) == "专属小群不强制带前缀"
+            # Dedicated 2-person DM group message MUST NOT hijack shared private window focus!
+            assert svc._active_single_dm_char_id == "char_a"
+            char_c_grp_qq_id = sent_a[1]["message_id"]
+
+            # Quoting a char bound to single_dm_group_map in the shared private window does NOT hijack private route
+            before_qc = len(bot.sent_messages)
+            bot.send_event(
+                {
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 20001,
+                    "user_id": 10001,
+                    "message_id": 95010,
+                    "message": [
+                        {"type": "reply", "data": {"id": char_c_grp_qq_id}},
+                        {"type": "text", "data": {"text": "在私聊窗误引专属小群角色"}},
+                    ],
+                }
+            )
+            bot.wait_for_sent_count(before_qc + 1)
+            assert svc._active_single_dm_char_id == "char_a"
+            dm_c_msgs = _run_on_app_loop(
+                client,
+                container.timeline_service.list_messages(room_key="phone:dm:char_c"),
+            )
+            assert dm_c_msgs == []
+
+            # B. Disable char_b -> only 1 unbound char (char_a) remains in shared private window!
+            #    Now char_a respects prefix_in_dm=False (no prefix), and prefix_in_dm=True (with prefix)!
+            _run_on_app_loop(
+                client,
+                container.db.execute_write("UPDATE characters SET enabled = 0 WHERE id = 'char_b'"),
+            )
+            before_single = len(bot.sent_messages)
+            _run_on_app_loop(
+                client,
+                svc.deliver_proactive(
+                    record_id=303,
+                    character_id="char_a",
+                    character_name="测试甲",
+                    message_id=9503,
+                    content="仅剩1位共享角色时不带前缀",
+                    room_key="phone:dm:char_a",
+                ),
+            )
+            sent_b = bot.wait_for_sent_count(before_single + 1)
+            assert _extract_first_text(sent_b[before_single]) == "仅剩1位共享角色时不带前缀"
+
+            client.put("/api/qq-bridge/config", headers=headers, json={"prefix_in_dm": True})
+            before_pref_on = len(bot.sent_messages)
+            _run_on_app_loop(
+                client,
+                svc.deliver_proactive(
+                    record_id=304,
+                    character_id="char_a",
+                    character_name="测试甲",
+                    message_id=9504,
+                    content="开启prefix_in_dm后单角色也带前缀",
+                    room_key="phone:dm:char_a",
+                ),
+            )
+            _run_on_app_loop(
+                client,
+                svc.deliver_proactive(
+                    record_id=305,
+                    character_id="char_c",
+                    character_name="测试丙",
+                    message_id=9505,
+                    content="开启prefix_in_dm后专属小群也带前缀",
+                    room_key="phone:dm:char_c",
+                ),
+            )
+            sent_c = bot.wait_for_sent_count(before_pref_on + 2)
+            assert _extract_first_text(sent_c[before_pref_on]) == "【测试甲】开启prefix_in_dm后单角色也带前缀"
+            assert _extract_first_text(sent_c[before_pref_on + 1]) == "【测试丙】开启prefix_in_dm后专属小群也带前缀"
             bot.stop()
     finally:
         client.__exit__(None, None, None)

@@ -1035,7 +1035,11 @@ _SOLO_FRAGMENT_FALLBACK_ACTS: frozenset[str] = frozenset(
 )
 
 
-async def _load_character_identity_index(db_or_conn: Any) -> dict[str, Any]:
+async def _load_character_identity_index(
+    db_or_conn: Any,
+    *,
+    enabled_only: bool = False,
+) -> dict[str, Any]:
     """Load character identity index (id, name, unique aliases) for companion normalization & peer matching.
 
     Rules:
@@ -1044,11 +1048,15 @@ async def _load_character_identity_index(db_or_conn: Any) -> dict[str, Any]:
     - ``alias`` (from ``characters.aliases_json``) maps to ``id`` only when unique across all characters
       and not colliding with another character's ``id`` or ``name`` (or ``"user"``).
     - Colliding names/aliases are recorded in ``ambiguous_tokens`` and excluded from unique lookup.
+    - Pass ``enabled_only=True`` during active planning/revision so disabled/archived residents' names
+      or aliases are never matched into other residents' newly planned companion schedules.
     """
-    rows = await _conn_fetchall(
-        db_or_conn,
-        "SELECT id, name, aliases_json FROM characters ORDER BY sort_order ASC, id ASC",
+    sql = (
+        "SELECT id, name, aliases_json FROM characters WHERE enabled = 1 ORDER BY sort_order ASC, id ASC"
+        if enabled_only
+        else "SELECT id, name, aliases_json FROM characters ORDER BY sort_order ASC, id ASC"
     )
+    rows = await _conn_fetchall(db_or_conn, sql)
     by_id: dict[str, dict[str, Any]] = {}
     id_lower_to_id: dict[str, str] = {}
     name_owners: dict[str, set[str]] = {}
@@ -5784,6 +5792,19 @@ class ScheduleService:
 
         target_dt = datetime.combine(date.fromisoformat(target_date), local_dt.timetz())
         char_row = await self._get_character(character_id)
+        if not bool(char_row.get("enabled", 1)):
+            char_name = str(char_row.get("name") or character_id)
+            logger.info(
+                "generate_daily_schedule rejected disabled character: character_id=%s date=%s",
+                character_id,
+                target_date,
+            )
+            raise AppError(
+                "ERR_CHARACTER_DISABLED",
+                f"「{char_name}」当前已停用封存，请先在角色页重新启用后再生成日程",
+                status_code=409,
+                detail={"character_id": character_id},
+            )
         world_meta = await load_active_world_meta(self.db)
         world_name = str(world_meta.get("name") or "潮汐小镇")
         valid_rooms = await self._load_valid_rooms()
@@ -7018,7 +7039,25 @@ class ScheduleService:
         woke_up_triggered = False
 
         async with self.db.write_transaction() as conn:
-            identity_index = await _load_character_identity_index(conn)
+            tx_char = await _conn_fetchone(
+                conn,
+                "SELECT name, enabled FROM characters WHERE id = ?",
+                (character_id,),
+            )
+            if tx_char is None or not bool(tx_char["enabled"]):
+                tx_name = str(tx_char["name"]) if (tx_char is not None and tx_char["name"]) else str(char_row.get("name") or character_id)
+                logger.info(
+                    "generate_daily_schedule aborted in tx (character_disabled): character_id=%s date=%s",
+                    character_id,
+                    target_date,
+                )
+                raise AppError(
+                    "ERR_CHARACTER_DISABLED",
+                    f"「{tx_name}」当前已停用封存，请先在角色页重新启用后再生成日程",
+                    status_code=409,
+                    detail={"character_id": character_id},
+                )
+            identity_index = await _load_character_identity_index(conn, enabled_only=True)
             for h in range(24):
                 existing_segs = existing_by_hour.get(h)
                 if h in locked_hours:
@@ -7994,6 +8033,25 @@ class ScheduleService:
     ) -> dict[str, Any]:
         """Run the 4-gate interactive schedule revision pipeline with minute-level sub-slots and safety fences."""
         normalized_channel = str(channel).strip().lower() if isinstance(channel, str) and channel.strip() else None
+        pre_char_row = await self.db.fetchone(
+            "SELECT id, enabled FROM characters WHERE id = ?",
+            (character_id,),
+        )
+        if pre_char_row is not None and not bool(pre_char_row["enabled"]):
+            logger.info(
+                "schedule_revisor skipped (character_disabled): character_id=%s channel=%s",
+                character_id,
+                normalized_channel,
+            )
+            return {
+                "revised": False,
+                "skipped_reason": "character_disabled",
+                "applied": [],
+                "skipped": [],
+                "moved": None,
+                "daily_outfit": None,
+                "trace_id": None,
+            }
         explicit_room_id = (
             str(current_room_id).strip()
             if isinstance(current_room_id, str) and current_room_id.strip()
@@ -8859,6 +8917,26 @@ class ScheduleService:
         guard_dt = local_dt
 
         async with self.db.write_transaction() as conn:
+            tx_char = await _conn_fetchone(
+                conn,
+                "SELECT enabled FROM characters WHERE id = ?",
+                (character_id,),
+            )
+            if tx_char is None or not bool(tx_char["enabled"]):
+                logger.info(
+                    "schedule_revisor dropped patch in tx (character_disabled): character_id=%s trace_id=%s",
+                    character_id,
+                    trace_id,
+                )
+                return {
+                    "revised": False,
+                    "skipped_reason": "character_disabled",
+                    "applied": [],
+                    "skipped": [],
+                    "moved": None,
+                    "daily_outfit": None,
+                    "trace_id": trace_id,
+                }
             # Fence 1: Trigger-message recall / newer-revision guard (or legacy epoch check when trigger_message_id omitted)
             state_row = await _conn_fetchone(
                 conn,
@@ -9025,7 +9103,7 @@ class ScheduleService:
 
             written_slot_reasons: dict[int, str] = {}
             written_date_hours: set[tuple[str, int]] = set()
-            identity_index = await _load_character_identity_index(conn)
+            identity_index = await _load_character_identity_index(conn, enabled_only=True)
             peer_detach_specs: list[dict[str, Any]] = []
 
             for rev in raw_revisions:
@@ -11497,27 +11575,41 @@ class ScheduleService:
                 )
 
                 if local_date == today_str and h == local_dt.hour:
-                    active_slot = await get_active_slot_for_time(
-                        conn, character_id, local_date, local_dt.hour, local_dt.minute
+                    tx_char = await _conn_fetchone(
+                        conn,
+                        "SELECT enabled FROM characters WHERE id = ?",
+                        (character_id,),
                     )
-                    if active_slot is not None:
-                        sync_diff = await sync_character_state_from_slot(
-                            conn,
+                    if tx_char is not None and not bool(tx_char["enabled"]):
+                        logger.info(
+                            "split_hour skipped live state sync for disabled character: "
+                            "character_id=%s date=%s hour=%d",
                             character_id,
-                            active_slot,
-                            now_iso=now_iso,
-                            defer_room_move=walk_enabled,
+                            local_date,
+                            h,
                         )
-                        moved_event = self._build_moved_event(
-                            character_id=character_id,
-                            character_name=char_name,
-                            diff=sync_diff,
-                            valid_rooms=valid_rooms,
-                            activity_text=str(active_slot["activity"] or ""),
-                            reason=rev_reason,
+                    else:
+                        active_slot = await get_active_slot_for_time(
+                            conn, character_id, local_date, local_dt.hour, local_dt.minute
                         )
-                        if sync_diff["woke_up"]:
-                            woke_up_triggered = True
+                        if active_slot is not None:
+                            sync_diff = await sync_character_state_from_slot(
+                                conn,
+                                character_id,
+                                active_slot,
+                                now_iso=now_iso,
+                                defer_room_move=walk_enabled,
+                            )
+                            moved_event = self._build_moved_event(
+                                character_id=character_id,
+                                character_name=char_name,
+                                diff=sync_diff,
+                                valid_rooms=valid_rooms,
+                                activity_text=str(active_slot["activity"] or ""),
+                                reason=rev_reason,
+                            )
+                            if sync_diff["woke_up"]:
+                                woke_up_triggered = True
 
         if sync_diff is not None and not sync_diff.get("deferred_walk") and sync_diff.get("room_changed"):
             direct_commit_arrived_at = time.time()
@@ -11688,23 +11780,37 @@ class ScheduleService:
                 )
 
                 if local_date == today_str and h == local_dt.hour:
-                    sync_diff = await sync_character_state_from_slot(
+                    tx_char = await _conn_fetchone(
                         conn,
-                        character_id,
-                        merged_seg,
-                        now_iso=now_iso,
-                        defer_room_move=walk_enabled,
+                        "SELECT enabled FROM characters WHERE id = ?",
+                        (character_id,),
                     )
-                    moved_event = self._build_moved_event(
-                        character_id=character_id,
-                        character_name=char_name,
-                        diff=sync_diff,
-                        valid_rooms=valid_rooms,
-                        activity_text=str(merged_seg["activity"] or ""),
-                        reason="手动合并为整点时段",
-                    )
-                    if sync_diff["woke_up"]:
-                        woke_up_triggered = True
+                    if tx_char is not None and not bool(tx_char["enabled"]):
+                        logger.info(
+                            "merge_hour skipped live state sync for disabled character: "
+                            "character_id=%s date=%s hour=%d",
+                            character_id,
+                            local_date,
+                            h,
+                        )
+                    else:
+                        sync_diff = await sync_character_state_from_slot(
+                            conn,
+                            character_id,
+                            merged_seg,
+                            now_iso=now_iso,
+                            defer_room_move=walk_enabled,
+                        )
+                        moved_event = self._build_moved_event(
+                            character_id=character_id,
+                            character_name=char_name,
+                            diff=sync_diff,
+                            valid_rooms=valid_rooms,
+                            activity_text=str(merged_seg["activity"] or ""),
+                            reason="手动合并为整点时段",
+                        )
+                        if sync_diff["woke_up"]:
+                            woke_up_triggered = True
             else:
                 logger.info(
                     "merge_hour no-op (already full hour): char=%s date=%s hour=%d",
@@ -12078,30 +12184,45 @@ class ScheduleService:
                 and slot_hour == current_hour
                 and slot_sm <= current_minute < (slot_sm + slot_dm)
             ):
-                sync_diff = await sync_character_state_from_slot(
+                tx_char = await _conn_fetchone(
                     conn,
-                    character_id,
-                    {
-                        "hour": slot_hour,
-                        "room_id": new_room_id,
-                        "activity": new_activity,
-                        "detail_note": new_detail,
-                        "status": new_status,
-                        "execution_receipt": new_receipt,
-                    },
-                    now_iso=now_iso,
-                    defer_room_move=walk_enabled,
+                    "SELECT enabled FROM characters WHERE id = ?",
+                    (character_id,),
                 )
-                moved_event = self._build_moved_event(
-                    character_id=character_id,
-                    character_name=char_name,
-                    diff=sync_diff,
-                    valid_rooms=valid_rooms,
-                    activity_text=new_activity,
-                    reason=reason,
-                )
-                if sync_diff["woke_up"]:
-                    woke_up_triggered = True
+                if tx_char is not None and not bool(tx_char["enabled"]):
+                    logger.info(
+                        "patch_slot skipped live state sync for disabled character: "
+                        "character_id=%s slot_id=%d date=%s hour=%d",
+                        character_id,
+                        slot_id,
+                        existing["local_date"],
+                        slot_hour,
+                    )
+                else:
+                    sync_diff = await sync_character_state_from_slot(
+                        conn,
+                        character_id,
+                        {
+                            "hour": slot_hour,
+                            "room_id": new_room_id,
+                            "activity": new_activity,
+                            "detail_note": new_detail,
+                            "status": new_status,
+                            "execution_receipt": new_receipt,
+                        },
+                        now_iso=now_iso,
+                        defer_room_move=walk_enabled,
+                    )
+                    moved_event = self._build_moved_event(
+                        character_id=character_id,
+                        character_name=char_name,
+                        diff=sync_diff,
+                        valid_rooms=valid_rooms,
+                        activity_text=new_activity,
+                        reason=reason,
+                    )
+                    if sync_diff["woke_up"]:
+                        woke_up_triggered = True
 
         if sync_diff is not None and not sync_diff.get("deferred_walk") and sync_diff.get("room_changed"):
             direct_commit_arrived_at = time.time()
@@ -12778,7 +12899,7 @@ class ScheduleService:
                 )
                 return _skip("already_in_target_room", target_rid=target_room_id)
 
-            identity_index = await _load_character_identity_index(conn)
+            identity_index = await _load_character_identity_index(conn, enabled_only=True)
 
             # Inspect all existing sub-slots in the current hour:
             # - Allow overriding the currently active sub-slot covering current_bucket (even if locked_by_user=1)
@@ -13289,7 +13410,7 @@ class ScheduleService:
                     cur_active is not None and str(cur_active["room_id"] or "").strip() == new_rid
                 )
                 if not already_active_target:
-                    identity_index = await _load_character_identity_index(conn)
+                    identity_index = await _load_character_identity_index(conn, enabled_only=True)
                     norm_comps = _normalize_companion_tokens(
                         promised_comps,
                         identity_index,

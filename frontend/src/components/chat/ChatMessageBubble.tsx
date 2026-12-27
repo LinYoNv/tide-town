@@ -153,6 +153,7 @@ export interface ChatMessageBubbleProps {
   audioPlaySignal?: number;
   sending: boolean;
   busyMsgId: number | null;
+  readOnlyArchived?: boolean;
   rowRef?: (el: HTMLDivElement | null) => void;
   onRegisterRow?: (msgId: number, el: HTMLDivElement | null) => void;
   onOpenLightbox: (payload: ChatMessageLightboxPayload) => void;
@@ -326,6 +327,7 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     msg, senderName, senderAvatarChar, onMentionSender, typingLabel,
     isThoughtOpen, onToggleThought, generatingMode, isHighlighted,
     isBookmarked, bookmarkBusy = false, audioPlaySignal = 0, sending, busyMsgId,
+    readOnlyArchived = false,
     rowRef, onRegisterRow, onOpenLightbox, onAudioAssetReady, onAudioEnded,
     onGenerateImage, onReply, onToggleBookmark, onInspectPrompt, onRegenerate,
     onRecall, onJumpToMessage, tvEnabled = false, isInTvRoom, watchingTvShareMessageId, onWatchTvShare,
@@ -458,6 +460,7 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
     (action: MessageMenuActionId) => {
       switch (action) {
         case 'reply':
+          if (readOnlyArchived) return;
           onReply(msg);
           break;
         case 'copy':
@@ -467,17 +470,19 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
           onToggleBookmark?.(msg);
           break;
         case 'regenerate':
+          if (readOnlyArchived) return;
           onRegenerate(msg);
           break;
         case 'inspect_prompt':
           onInspectPrompt(msg.trace_id);
           break;
         case 'recall':
+          if (readOnlyArchived) return;
           onRecall(msg);
           break;
       }
     },
-    [handleCopy, msg, onInspectPrompt, onRecall, onRegenerate, onReply, onToggleBookmark],
+    [handleCopy, msg, onInspectPrompt, onRecall, onRegenerate, onReply, onToggleBookmark, readOnlyArchived],
   );
 
   const handleBubbleContextMenu = useCallback(
@@ -600,6 +605,7 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
             canBookmark: Boolean(onToggleBookmark),
             sending,
             busyMsgId,
+            readOnlyArchived,
           })
         : [],
     [
@@ -613,6 +619,7 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
       onToggleBookmark,
       sending,
       busyMsgId,
+      readOnlyArchived,
     ],
   );
 
@@ -1109,51 +1116,55 @@ function ChatMessageBubbleImpl(props: ChatMessageBubbleProps) {
       )}
 
       {/* Direct media strip for persisted character messages: AudioBubble + image generation controls */}
-      {isPersistedCharacterMsg && (
+      {isPersistedCharacterMsg && (!readOnlyArchived || !isVoiceOnly || Boolean(mixedVoiceTranscript)) && (
         <div className="mt-1.5 flex flex-col items-start gap-1.5 max-w-[88%] sm:max-w-[78%] min-w-0">
-          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 max-w-full min-w-0">
-            {!isVoiceOnly && <div className="min-w-0 max-w-full">{audioBubbleNode}</div>}
+          {(!isVoiceOnly || !readOnlyArchived) && (
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 max-w-full min-w-0">
+              {!isVoiceOnly && <div className="min-w-0 max-w-full">{audioBubbleNode}</div>}
 
-            <div
-              role="group"
-              aria-label="为本条回复生成图片"
-              className="inline-flex items-center shrink-0 rounded-full border border-[#E7DAC9] bg-[#FFFDFA] shadow-[0_1px_2px_rgba(44,37,32,0.03)] overflow-hidden divide-x divide-[#EAE0D3]"
-            >
-              <button
-                type="button"
-                data-testid={`chat-msg-gen-image-${msg.id}`}
-                disabled={isImageGenDisabled}
-                onClick={() => onGenerateImage(msg, 'auto')}
-                title={generatingMeta?.loadingText ?? '智能识别频道与正文内容，自动生成自拍或场景画'}
-                className={`inline-flex items-center gap-1 min-h-[30px] px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-[#726052] hover:bg-[#FCEEE8] hover:text-[#B35B3D] disabled:opacity-55 disabled:cursor-not-allowed transition-colors cursor-pointer ${FOCUS_RING_INSET}`}
-              >
-                {activeGeneratingMode ? (
-                  <Loader2 className="w-3 h-3 motion-safe:animate-spin text-[#C86D4E] shrink-0" aria-hidden="true" />
-                ) : (
-                  <Palette className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
-                )}
-                <span>{activeGeneratingMode ? '生成中…' : '生成图片'}</span>
-              </button>
-              {GEN_MODE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.mode}
-                  type="button"
-                  data-testid={opt.testId}
-                  disabled={isImageGenDisabled}
-                  onClick={() => onGenerateImage(msg, opt.mode)}
-                  title={opt.title}
-                  aria-label={opt.aria}
-                  className={`${GEN_MODE_BTN} ${
-                    activeGeneratingMode === opt.mode
-                      ? 'bg-[#FCEEE8] text-[#B35B3D]'
-                      : 'text-[#847263] hover:bg-[#FCEEE8] hover:text-[#B35B3D]'
-                  }`}
+              {!readOnlyArchived && (
+                <div
+                  role="group"
+                  aria-label="为本条回复生成图片"
+                  className="inline-flex items-center shrink-0 rounded-full border border-[#E7DAC9] bg-[#FFFDFA] shadow-[0_1px_2px_rgba(44,37,32,0.03)] overflow-hidden divide-x divide-[#EAE0D3]"
                 >
-                  {opt.label}
-                </button>
-              ))}
+                  <button
+                    type="button"
+                    data-testid={`chat-msg-gen-image-${msg.id}`}
+                    disabled={isImageGenDisabled}
+                    onClick={() => onGenerateImage(msg, 'auto')}
+                    title={generatingMeta?.loadingText ?? '智能识别频道与正文内容，自动生成自拍或场景画'}
+                    className={`inline-flex items-center gap-1 min-h-[30px] px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-[#726052] hover:bg-[#FCEEE8] hover:text-[#B35B3D] disabled:opacity-55 disabled:cursor-not-allowed transition-colors cursor-pointer ${FOCUS_RING_INSET}`}
+                  >
+                    {activeGeneratingMode ? (
+                      <Loader2 className="w-3 h-3 motion-safe:animate-spin text-[#C86D4E] shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Palette className="w-3 h-3 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                    )}
+                    <span>{activeGeneratingMode ? '生成中…' : '生成图片'}</span>
+                  </button>
+                  {GEN_MODE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      data-testid={opt.testId}
+                      disabled={isImageGenDisabled}
+                      onClick={() => onGenerateImage(msg, opt.mode)}
+                      title={opt.title}
+                      aria-label={opt.aria}
+                      className={`${GEN_MODE_BTN} ${
+                        activeGeneratingMode === opt.mode
+                          ? 'bg-[#FCEEE8] text-[#B35B3D]'
+                          : 'text-[#847263] hover:bg-[#FCEEE8] hover:text-[#B35B3D]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-          </div>
+          )}
 
           {!isVoiceOnly && mixedVoiceTranscript && (
             <div className="max-w-full min-w-0">

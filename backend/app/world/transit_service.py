@@ -1061,7 +1061,7 @@ class CharacterTransitService:
         world_epoch = self._world_epoch
 
         char_row = await self.db.fetchone(
-            "SELECT c.id, c.name, cs.room_id AS db_room_id "
+            "SELECT c.id, c.name, c.enabled, cs.room_id AS db_room_id "
             "FROM characters c LEFT JOIN character_states cs ON cs.character_id = c.id WHERE c.id = ?",
             (character_id,),
         )
@@ -1070,6 +1070,14 @@ class CharacterTransitService:
         if (sup := self._check_request_superseded(character_id, req_gen, world_epoch)) is not None:
             logger.info("start_walk discarded (%s, pre_geo): char=%s to=%s", sup["reason"], character_id, to_room_id)
             return sup
+        if char_row is not None and not bool(char_row["enabled"]):
+            logger.info(
+                "start_walk aborted (character_disabled, initial): char=%s to=%s source=%s",
+                character_id,
+                to_room_id,
+                str(source or "schedule").strip() or "schedule",
+            )
+            return None
 
         from_geo, to_geo = await self._load_room_geo(from_room_id), await self._load_room_geo(to_room_id)
         if self._stopping:
@@ -1220,7 +1228,11 @@ class CharacterTransitService:
                     }
             elif existing_active and existing is not None and existing.to_geo["room_id"] == to_room_id:
                 # T47: While existing is still in dressing phase (not yet left origin),
-                # verify authoritative DB room_id BEFORE mutating existing or cancelling existing.task!
+                # verify authoritative DB room_id AND enabled flag BEFORE mutating existing or cancelling existing.task!
+                enabled_row = await self.db.fetchone(
+                    "SELECT enabled FROM characters WHERE id = ?",
+                    (character_id,),
+                )
                 if existing.phase == "dressing" and not existing.dress_applied:
                     cur_state_row = await self.db.fetchone(
                         "SELECT room_id FROM character_states WHERE character_id = ?",
@@ -1238,6 +1250,14 @@ class CharacterTransitService:
                         return sup
                     if self._active.get(character_id) is not existing:
                         return _superseded_payload(character_id, "stale_request")
+                    if enabled_row is None or not bool(enabled_row["enabled"]):
+                        logger.info(
+                            "start_walk aborted (character_disabled, same_dest): char=%s to=%s source=%s",
+                            character_id,
+                            to_room_id,
+                            clean_source,
+                        )
+                        return None
                     if cur_state_row is not None:
                         if not cur_db_room_id:
                             logger.info(
@@ -1268,11 +1288,21 @@ class CharacterTransitService:
                             return _superseded_payload(character_id, "origin_room_changed")
                     now = _utc_now()
                 else:
-                    # Final sync gate after wrow await (T35/T36) before any mutation on existing
+                    # Final sync gate after DB awaits (T35/T36) before any mutation on existing
                     if self._stopping:
                         return None
                     if (sup := self._check_request_superseded(character_id, req_gen, world_epoch)) is not None:
                         return sup
+                    if self._active.get(character_id) is not existing:
+                        return _superseded_payload(character_id, "stale_request")
+                    if enabled_row is None or not bool(enabled_row["enabled"]):
+                        logger.info(
+                            "start_walk aborted (character_disabled, same_dest): char=%s to=%s source=%s",
+                            character_id,
+                            to_room_id,
+                            clean_source,
+                        )
+                        return None
                 existing.target_activity, existing.target_sleep_state, existing.target_activity_basis = str(target_activity or ""), norm_sleep, norm_basis
                 if on_arrived is not None and on_arrived not in existing.callbacks:
                     existing.callbacks.append(on_arrived)
@@ -1543,9 +1573,13 @@ class CharacterTransitService:
                                     route_from_geo["floor_id"],
                                 )
 
-                # Async read #last: Always fetch current authoritative DB room_id (even on mid-walk reroutes to catch NULL/unplaced).
+                # Async read #last: Keep exact character_states query contract and verify character enabled status.
                 cur_state_row = await self.db.fetchone(
                     "SELECT room_id FROM character_states WHERE character_id = ?",
+                    (character_id,),
+                )
+                enabled_row = await self.db.fetchone(
+                    "SELECT enabled FROM characters WHERE id = ?",
                     (character_id,),
                 )
                 cur_db_room_id = (
@@ -1569,6 +1603,14 @@ class CharacterTransitService:
                         clean_source,
                     )
                     return sup
+                if enabled_row is None or not bool(enabled_row["enabled"]):
+                    logger.info(
+                        "start_walk aborted (character_disabled, final_gate): char=%s to=%s source=%s",
+                        character_id,
+                        to_room_id,
+                        clean_source,
+                    )
+                    return None
 
                 # T38 / T59: Universal actual DB position check (including room_id IS NULL on both normal & mid-walk reroute!).
                 if cur_state_row is not None and not cur_db_room_id:
@@ -1804,9 +1846,20 @@ class CharacterTransitService:
                 )
                 return None
             wrow = await self.db.fetchone(
-                "SELECT value_json FROM system_config WHERE key = 'active_world_id'"
+                "SELECT (SELECT value_json FROM system_config WHERE key = 'active_world_id') AS active_world_raw, "
+                "(SELECT enabled FROM characters WHERE id = ?) AS c_enabled",
+                (character_id,),
             )
-            active_wid = _parse_active_world_id(wrow["value_json"] if wrow is not None else None)
+            if wrow is None or wrow["c_enabled"] is None or not bool(wrow["c_enabled"]):
+                if self._active.get(character_id) is cur:
+                    self._active.pop(character_id, None)
+                logger.info(
+                    "Dressing phase aborted (character_disabled): char=%s walk_id=%s",
+                    character_id,
+                    expected_walk_id,
+                )
+                return None
+            active_wid = _parse_active_world_id(wrow["active_world_raw"])
             if cur.world_id and cur.world_id != active_wid:
                 if self._active.get(character_id) is cur:
                     self._active.pop(character_id, None)
@@ -2008,7 +2061,7 @@ class CharacterTransitService:
             committed = False
             try:
                 pre_chk = await self.db.fetchone(
-                    "SELECT (SELECT 1 FROM characters WHERE id=?) AS c, "
+                    "SELECT (SELECT enabled FROM characters WHERE id=?) AS c_enabled, "
                     "(SELECT p.world_id FROM rooms r JOIN town_places p ON p.id = r.place_id WHERE r.id=?) AS room_world_id, "
                     "(SELECT value_json FROM system_config WHERE key='active_world_id') AS active_world_raw",
                     (character_id, to_room_id),
@@ -2019,8 +2072,15 @@ class CharacterTransitService:
                     if (pre_chk is not None and pre_chk["room_world_id"] is not None)
                     else ""
                 )
-                if pre_chk is None or pre_chk["c"] is None or not pre_room_wid:
+                if pre_chk is None or pre_chk["c_enabled"] is None or not pre_room_wid:
                     logger.warning("Transit arrival skipped DB write (entity removed): char=%s room=%s", character_id, to_room_id)
+                elif not bool(pre_chk["c_enabled"]):
+                    logger.info(
+                        "Transit arrival skipped DB write (character_disabled): char=%s room=%s walk_id=%s",
+                        character_id,
+                        to_room_id,
+                        cur.walk_id,
+                    )
                 elif pre_room_wid != pre_active_wid or self._world_switching > 0 or self._world_epoch != cur.world_epoch:
                     logger.warning(
                         "Transit arrival skipped DB write (world mismatch: room_world=%s active_world=%s): char=%s room=%s walk_id=%s",
@@ -2055,7 +2115,7 @@ class CharacterTransitService:
                     else:
                         async with self.db.write_transaction() as conn:
                             async with conn.execute(
-                                "SELECT (SELECT 1 FROM characters WHERE id=?) AS c, "
+                                "SELECT (SELECT enabled FROM characters WHERE id=?) AS c_enabled, "
                                 "(SELECT p.world_id FROM rooms r JOIN town_places p ON p.id = r.place_id WHERE r.id=?) AS room_world_id, "
                                 "(SELECT value_json FROM system_config WHERE key='active_world_id') AS active_world_raw",
                                 (character_id, to_room_id),
@@ -2067,8 +2127,15 @@ class CharacterTransitService:
                                 if (chk is not None and chk["room_world_id"] is not None)
                                 else ""
                             )
-                            if chk is None or chk["c"] is None or not room_wid:
+                            if chk is None or chk["c_enabled"] is None or not room_wid:
                                 logger.warning("Transit arrival skipped DB write (entity removed): char=%s room=%s", character_id, to_room_id)
+                            elif not bool(chk["c_enabled"]):
+                                logger.info(
+                                    "Transit arrival skipped DB write in tx (character_disabled): char=%s room=%s walk_id=%s",
+                                    character_id,
+                                    to_room_id,
+                                    cur.walk_id,
+                                )
                             elif room_wid != active_wid or self._world_switching > 0 or self._world_epoch != cur.world_epoch:
                                 logger.warning(
                                     "Transit arrival skipped DB write (world mismatch in tx: room_world=%s active_world=%s): char=%s room=%s walk_id=%s",

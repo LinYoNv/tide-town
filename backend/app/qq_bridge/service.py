@@ -20,6 +20,9 @@ from app.config import AppError, Settings
 from app.db.crypto import SecretManager
 from app.db.database import Database, utc_now_iso
 from app.qq_bridge.config import (
+    QQ_BRIDGE_RUNTIME_STATE_KEY,
+    InboundRoute,
+    OutboundTarget,
     load_qq_bridge_config,
     resolve_inbound_route,
     resolve_outbound_target,
@@ -190,6 +193,9 @@ class QqBridgeService:
         self._inflight_wait_timeout_s = max(0.1, float(inflight_wait_timeout_s))
 
         self._active_single_dm_char_id: str = ""
+        self._runtime_state_loaded: bool = False
+        self._persisted_active_single_dm_char_id: str | None = None
+        self._runtime_state_lock: asyncio.Lock = asyncio.Lock()
         self._last_owner_qq: str | None = None
         self._closed: bool = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -243,6 +249,7 @@ class QqBridgeService:
         }
 
     async def get_config_response(self) -> dict[str, Any]:
+        await self._ensure_runtime_state_loaded()
         cfg = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=False)
         return {
             "config": cfg,
@@ -251,6 +258,7 @@ class QqBridgeService:
         }
 
     async def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        await self._ensure_runtime_state_loaded()
         before_cfg = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=True)
         before_pt = before_cfg.get("_access_token_plaintext")
 
@@ -287,6 +295,7 @@ class QqBridgeService:
         return rotated
 
     async def get_status_response(self) -> dict[str, Any]:
+        await self._ensure_runtime_state_loaded()
         cfg = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=False)
         return {
             "enabled": bool(cfg["enabled"]),
@@ -498,6 +507,291 @@ class QqBridgeService:
         if row is not None and row["name"]:
             return str(row["name"]).strip()
         return cid
+
+    async def _is_character_enabled(self, character_id: str) -> bool:
+        cid = str(character_id or "").strip()
+        if not cid:
+            return False
+        row = await self.db.fetchone("SELECT enabled FROM characters WHERE id = ?", (cid,))
+        return row is not None and bool(row["enabled"])
+
+    def _count_shared_private_chars(
+        self,
+        cfg: dict[str, Any],
+        enabled_chars: list[dict[str, Any]],
+    ) -> int:
+        """Count enabled characters not bound to a dedicated 2-person DM group in single_bot mode."""
+        mode = str(cfg.get("mode") or "single_bot").strip().lower()
+        if mode != "single_bot":
+            return 0
+        dm_map = cfg.get("single_dm_group_map") or {}
+        bound_cids = {
+            str(cid).strip()
+            for cid, gid in dm_map.items()
+            if str(cid).strip() and str(gid or "").strip()
+        }
+        return sum(1 for ch in enabled_chars if ch["id"] not in bound_cids)
+
+    async def _ensure_runtime_state_loaded(self) -> None:
+        """Lazily restore persisted single_bot private DM focus on first access or restart."""
+        if self._runtime_state_loaded or self._active_single_dm_char_id:
+            self._runtime_state_loaded = True
+            return
+        async with self._runtime_state_lock:
+            if self._runtime_state_loaded or self._active_single_dm_char_id:
+                self._runtime_state_loaded = True
+                return
+            try:
+                raw = await self.db.get_config(QQ_BRIDGE_RUNTIME_STATE_KEY, None)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed loading %s from system_config: %s",
+                    QQ_BRIDGE_RUNTIME_STATE_KEY,
+                    exc,
+                )
+                self._runtime_state_loaded = True
+                return
+            if isinstance(raw, dict):
+                loaded_cid = str(raw.get("active_single_dm_char_id") or "").strip()
+                self._persisted_active_single_dm_char_id = loaded_cid
+                if loaded_cid and not self._active_single_dm_char_id:
+                    self._active_single_dm_char_id = loaded_cid
+                    logger.info(
+                        "QQ single_bot restored active_single_dm_char_id=%s from %s",
+                        loaded_cid,
+                        QQ_BRIDGE_RUNTIME_STATE_KEY,
+                    )
+            self._runtime_state_loaded = True
+
+    async def _set_active_single_dm_char_id(
+        self,
+        char_id: str,
+        *,
+        reason: str,
+        require_enabled: bool = False,
+    ) -> bool:
+        """Update and persist single_bot active private DM focus in independent system_config key."""
+        clean_cid = str(char_id or "").strip()
+        async with self._runtime_state_lock:
+            if require_enabled and clean_cid and not await self._is_character_enabled(clean_cid):
+                logger.info(
+                    "QQ single_bot skipped auto-follow focus for disabled character %s (reason=%s)",
+                    clean_cid,
+                    reason,
+                )
+                return False
+            prev_cid = self._active_single_dm_char_id
+            self._active_single_dm_char_id = clean_cid
+            self._runtime_state_loaded = True
+            should_persist = self._persisted_active_single_dm_char_id != clean_cid
+            if should_persist:
+                try:
+                    await self.db.set_config(
+                        QQ_BRIDGE_RUNTIME_STATE_KEY,
+                        {
+                            "active_single_dm_char_id": clean_cid,
+                            "updated_at": utc_now_iso(),
+                        },
+                    )
+                    self._persisted_active_single_dm_char_id = clean_cid
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed persisting %s (active_single_dm_char_id=%s reason=%s): %s",
+                        QQ_BRIDGE_RUNTIME_STATE_KEY,
+                        clean_cid or "-",
+                        reason,
+                        exc,
+                    )
+        if prev_cid != clean_cid:
+            logger.info(
+                "QQ single_bot active_single_dm_char_id changed: %s -> %s (reason=%s)",
+                prev_cid or "-",
+                clean_cid or "-",
+                reason,
+            )
+        return True
+
+    async def _maybe_follow_single_dm_focus(
+        self,
+        *,
+        cfg: dict[str, Any],
+        target: OutboundTarget,
+        room_key: str,
+        character_id: str,
+        reason: str,
+    ) -> None:
+        """Auto-follow single_bot shared private DM focus to the character who just spoke."""
+        mode = str(cfg.get("mode") or "single_bot").strip().lower()
+        cid = str(character_id or "").strip()
+        if (
+            mode != "single_bot"
+            or target.target_type != "private"
+            or not cid
+            or room_key != f"phone:dm:{cid}"
+        ):
+            return
+        await self._set_active_single_dm_char_id(cid, reason=reason, require_enabled=True)
+
+    async def on_character_disabled(self, char_id: str) -> None:
+        """Clear single_bot active focus and cancel pending voice fallbacks when a character is disabled."""
+        cid = str(char_id or "").strip()
+        if not cid:
+            return
+
+        cancelled_voice_mids: list[int] = []
+        for mid, pending in list(self._pending_voice_only.items()):
+            if pending.character_id == cid:
+                self._pop_pending_voice_only(mid)
+                cancelled_voice_mids.append(mid)
+        if cancelled_voice_mids:
+            logger.info(
+                "QQ bridge cancelled %d pending voice_only fallback(s) for disabled character %s (mids=%s)",
+                len(cancelled_voice_mids),
+                cid,
+                cancelled_voice_mids,
+            )
+
+        await self._ensure_runtime_state_loaded()
+        cleared = False
+        async with self._runtime_state_lock:
+            if self._active_single_dm_char_id == cid:
+                self._active_single_dm_char_id = ""
+                self._runtime_state_loaded = True
+                cleared = True
+                try:
+                    await self.db.set_config(
+                        QQ_BRIDGE_RUNTIME_STATE_KEY,
+                        {
+                            "active_single_dm_char_id": "",
+                            "updated_at": utc_now_iso(),
+                        },
+                    )
+                    self._persisted_active_single_dm_char_id = ""
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed persisting cleared %s after disabling character %s: %s",
+                        QQ_BRIDGE_RUNTIME_STATE_KEY,
+                        cid,
+                        exc,
+                    )
+        if cleared:
+            logger.info(
+                "QQ single_bot cleared active_single_dm_char_id=%s because character was disabled",
+                cid,
+            )
+
+    def _is_authorized_single_bot_private_event(
+        self,
+        cfg: dict[str, Any],
+        *,
+        bot_qq: str,
+        user_id: str,
+    ) -> bool:
+        if not user_id or user_id == bot_qq:
+            return False
+        owner_qq_set = {str(q).strip() for q in (cfg.get("owner_qq_ids") or []) if str(q).strip()}
+        if user_id not in owner_qq_set:
+            return False
+        configured_bot = str(cfg.get("single_bot_qq") or "").strip()
+        if configured_bot and configured_bot != bot_qq:
+            return False
+        return True
+
+    async def _resolve_single_dm_quoted_character(
+        self,
+        *,
+        bot_qq: str,
+        reply_qq_msg_id: str,
+    ) -> tuple[str | None, int | None]:
+        """Resolve (quoted_char_id, timeline_msg_id) for a single_bot private quote reply."""
+        reply_id = str(reply_qq_msg_id or "").strip()
+        if not reply_id:
+            return None, None
+
+        timeline_msg_id = self.id_bridge.get_timeline_id(
+            bot_qq,
+            reply_id,
+            fallback_any_bot=False,
+        )
+        quoted_char_id: str | None = None
+
+        if timeline_msg_id is not None:
+            try:
+                row = await self.db.fetchone(
+                    "SELECT room_key, sender_type, sender_id FROM timeline_messages WHERE id = ?",
+                    (int(timeline_msg_id),),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed querying timeline_messages for quoted msg_id=%d: %s",
+                    int(timeline_msg_id),
+                    exc,
+                )
+                row = None
+            if row is not None:
+                rk = str(row["room_key"] or "").strip()
+                if not rk.startswith("phone:dm:"):
+                    logger.info(
+                        "QQ single_bot private quote-reply ignored non-DM timeline msg_id=%d "
+                        "(room_key=%r reply_qq_msg_id=%s)",
+                        int(timeline_msg_id),
+                        rk,
+                        reply_id,
+                    )
+                    return None, None
+                dm_cid = rk.removeprefix("phone:dm:").strip()
+                if dm_cid:
+                    quoted_char_id = dm_cid
+                if not quoted_char_id:
+                    sender_type = str(row["sender_type"] or "").strip().lower()
+                    sender_id = str(row["sender_id"] or "").strip()
+                    if sender_type == "character" and sender_id:
+                        quoted_char_id = sender_id
+                return quoted_char_id, timeline_msg_id
+
+        quoted_char_id = self.id_bridge.get_character_id(
+            bot_qq,
+            reply_id,
+            fallback_any_bot=False,
+        )
+        if not quoted_char_id:
+            return None, None
+
+        return quoted_char_id, timeline_msg_id
+
+    async def _maybe_reply_disabled_quoted_character(
+        self,
+        *,
+        bot_qq: str,
+        user_id: str,
+        qq_msg_id: str | None,
+        quoted_char_id: str,
+        reply_qq_msg_id: str,
+    ) -> bool:
+        """If quoted_char_id refers to an existing disabled character, reply politely and block misrouting."""
+        row = await self.db.fetchone(
+            "SELECT name, enabled FROM characters WHERE id = ?",
+            (quoted_char_id,),
+        )
+        if row is None or bool(row["enabled"]):
+            return False
+        disabled_name = str(row["name"] or quoted_char_id).strip()
+        logger.info(
+            "QQ single_bot private quote-reply blocked: quoted character %s (%s) is disabled "
+            "(user=%s reply_qq_msg_id=%s)",
+            quoted_char_id,
+            disabled_name,
+            user_id,
+            reply_qq_msg_id,
+        )
+        await self._safe_send_qq_text(
+            bot_qq,
+            "private",
+            user_id,
+            f"（提示：{disabled_name}当前已停用封存，暂无法回复消息；可发送「/列表」查看启用中的居民，或在角色页重新启用）",
+            reply_qq_msg_id=qq_msg_id,
+        )
+        return True
 
     async def _load_message_tv_share(self, message_id: int) -> dict[str, Any] | None:
         try:
@@ -796,7 +1090,7 @@ class QqBridgeService:
         elif action == "switch":
             target, ambiguous = self._resolve_single_bot_switch_target(arg, enabled_chars)
             if target is not None:
-                self._active_single_dm_char_id = target["id"]
+                await self._set_active_single_dm_char_id(target["id"], reason="slash_switch")
                 reply_text = f"已切换当前私聊对象为：{target['name']}（后续私聊消息将直接发给{target['name']}）"
                 logger.info(
                     "QQ single_bot active private DM character switched to %s (%s) by owner=%s",
@@ -967,6 +1261,7 @@ class QqBridgeService:
         user_bound: bool,
         deferred_notices: list[dict[str, Any]],
         saw_character_reply: bool,
+        target_char_id: str | None = None,
     ) -> None:
         """Consume turn events until completion, bind user message ID if needed, and unsubscribe cleanly."""
         bound = user_bound
@@ -983,7 +1278,7 @@ class QqBridgeService:
                 if evt_type == "user_saved" and not bound and qq_msg_id:
                     mid = evt.get("message_id")
                     if mid is not None:
-                        self.id_bridge.bind(bot_qq, qq_msg_id, int(mid))
+                        self.id_bridge.bind(bot_qq, qq_msg_id, int(mid), char_id=target_char_id)
                         bound = True
                 elif evt_type == "defer_asleep":
                     notices.append(evt)
@@ -1056,9 +1351,11 @@ class QqBridgeService:
         if raw_message is None or raw_message == "":
             raw_message = payload.get("raw_message")
 
+        await self._ensure_runtime_state_loaded()
         enabled_chars = await self._load_enabled_characters()
         enabled_char_ids = [c["id"] for c in enabled_chars]
         char_name_by_id = {c["id"]: c["name"] for c in enabled_chars}
+        mode = str(cfg.get("mode") or "single_bot").strip().lower()
 
         route = resolve_inbound_route(
             cfg,
@@ -1070,9 +1367,34 @@ class QqBridgeService:
             active_single_dm_char_id=self._active_single_dm_char_id or None,
         )
         if route is None:
+            if (
+                not enabled_char_ids
+                and mode == "single_bot"
+                and message_type == "private"
+                and self._is_authorized_single_bot_private_event(
+                    cfg,
+                    bot_qq=bot_qq_s,
+                    user_id=user_id,
+                )
+            ):
+                parsed_disabled = parse_onebot_message(raw_message, self_id=bot_qq_s)
+                if (
+                    parsed_disabled.reply_qq_msg_id
+                    and not self._is_duplicate_inbound_private_msg(bot_qq_s, qq_msg_id)
+                ):
+                    quoted_cid, _ = await self._resolve_single_dm_quoted_character(
+                        bot_qq=bot_qq_s,
+                        reply_qq_msg_id=parsed_disabled.reply_qq_msg_id,
+                    )
+                    if quoted_cid:
+                        await self._maybe_reply_disabled_quoted_character(
+                            bot_qq=bot_qq_s,
+                            user_id=user_id,
+                            qq_msg_id=qq_msg_id,
+                            quoted_char_id=quoted_cid,
+                            reply_qq_msg_id=parsed_disabled.reply_qq_msg_id,
+                        )
             return
-
-        mode = str(cfg.get("mode") or "single_bot").strip().lower()
 
         # Multi-bot shared group primary receiver check (strict: empty online_bots blocks too!)
         if mode == "multi_bot" and message_type == "group":
@@ -1168,6 +1490,66 @@ class QqBridgeService:
                 )
                 return
 
+        # Single-bot private quote-reply precise routing (highest priority for shared private window)
+        quote_override_char_id: str | None = None
+        single_private_reply_to_id: int | None = None
+        resolved_single_private_quote = False
+        if mode == "single_bot" and message_type == "private" and parsed.reply_qq_msg_id:
+            resolved_single_private_quote = True
+            quoted_char_id, single_private_reply_to_id = (
+                await self._resolve_single_dm_quoted_character(
+                    bot_qq=bot_qq_s,
+                    reply_qq_msg_id=parsed.reply_qq_msg_id,
+                )
+            )
+            if quoted_char_id:
+                if quoted_char_id not in char_name_by_id:
+                    if await self._maybe_reply_disabled_quoted_character(
+                        bot_qq=bot_qq_s,
+                        user_id=user_id,
+                        qq_msg_id=qq_msg_id,
+                        quoted_char_id=quoted_char_id,
+                        reply_qq_msg_id=parsed.reply_qq_msg_id,
+                    ):
+                        return
+                    logger.info(
+                        "QQ single_bot private quote-reply target char=%s not found in characters table; "
+                        "keeping default route (reply_qq_msg_id=%s)",
+                        quoted_char_id,
+                        parsed.reply_qq_msg_id,
+                    )
+                    if quoted_char_id != route.target_char_id:
+                        single_private_reply_to_id = None
+                else:
+                    dm_map = cfg.get("single_dm_group_map") or {}
+                    bound_gid = str(dm_map.get(quoted_char_id) or "").strip()
+                    if not bound_gid:
+                        route = InboundRoute(
+                            room_key=f"phone:dm:{quoted_char_id}",
+                            channel="phone",
+                            visible_char_ids=[quoted_char_id],
+                            kind="dm",
+                            target_char_id=quoted_char_id,
+                        )
+                        quote_override_char_id = quoted_char_id
+                        logger.info(
+                            "QQ single_bot private quote-reply routed to phone:dm:%s "
+                            "(reply_qq_msg_id=%s timeline_msg_id=%s)",
+                            quoted_char_id,
+                            parsed.reply_qq_msg_id,
+                            single_private_reply_to_id,
+                        )
+                    else:
+                        logger.info(
+                            "QQ single_bot private quote-reply skipped route override: char=%s is bound to "
+                            "dedicated DM group=%s (reply_qq_msg_id=%s)",
+                            quoted_char_id,
+                            bound_gid,
+                            parsed.reply_qq_msg_id,
+                        )
+                        if quoted_char_id != route.target_char_id:
+                            single_private_reply_to_id = None
+
         # Group @-mention filter (applies only to shared phone:group, NOT 2-person DM groups)
         if route.kind == "group" and bool(cfg.get("require_at_in_group", False)):
             bot_candidates: set[str] = set(self.hub.online_bot_qqs) | {bot_qq_s}
@@ -1206,6 +1588,9 @@ class QqBridgeService:
             logger.warning("QQ inbound dropped: turn_orchestrator is not wired")
             return
 
+        if quote_override_char_id:
+            await self._set_active_single_dm_char_id(quote_override_char_id, reason="quote_reply")
+
         reply_target_type: Literal["private", "group"] = (
             "group" if message_type == "group" else "private"
         )
@@ -1231,11 +1616,14 @@ class QqBridgeService:
         # Quote reply restoration via MessageIdBridge (group allows cross-bot lookup for multi_bot)
         reply_to_message_id: int | None = None
         if parsed.reply_qq_msg_id:
-            reply_to_message_id = self.id_bridge.get_timeline_id(
-                bot_qq_s,
-                parsed.reply_qq_msg_id,
-                fallback_any_bot=(message_type == "group"),
-            )
+            if resolved_single_private_quote:
+                reply_to_message_id = single_private_reply_to_id
+            else:
+                reply_to_message_id = self.id_bridge.get_timeline_id(
+                    bot_qq_s,
+                    parsed.reply_qq_msg_id,
+                    fallback_any_bot=(message_type == "group"),
+                )
 
         self._last_owner_qq = user_id
 
@@ -1305,7 +1693,12 @@ class QqBridgeService:
                 if evt_type == "user_saved" and qq_msg_id:
                     mid = evt.get("message_id")
                     if mid is not None:
-                        self.id_bridge.bind(bot_qq_s, qq_msg_id, int(mid))
+                        self.id_bridge.bind(
+                            bot_qq_s,
+                            qq_msg_id,
+                            int(mid),
+                            char_id=(route.target_char_id if route.room_key.startswith("phone:dm:") else None),
+                        )
                         user_bound = True
                 elif evt_type == "defer_asleep":
                     deferred_notices.append(evt)
@@ -1345,6 +1738,7 @@ class QqBridgeService:
                     user_bound=user_bound,
                     deferred_notices=deferred_notices,
                     saw_character_reply=saw_character_reply,
+                    target_char_id=(route.target_char_id if route.room_key.startswith("phone:dm:") else None),
                 ),
                 name=f"qq-turn-watch-{getattr(run, 'run_id', 'run')}",
             )
@@ -1381,12 +1775,24 @@ class QqBridgeService:
             if not cfg.get("enabled"):
                 return False
 
+            enabled_chars = await self._load_enabled_characters()
+            enabled_ids = {c["id"] for c in enabled_chars}
+            if pending.character_id not in enabled_ids:
+                logger.info(
+                    "QQ voice_only fallback skipped: character %s is disabled (msg_id=%d reason=%s)",
+                    pending.character_id,
+                    mid,
+                    reason,
+                )
+                return False
+
             target = resolve_outbound_target(
                 cfg,
                 room_key=pending.room_key,
                 character_id=pending.character_id,
                 online_bot_qqs=self.hub.online_bot_qqs,
                 primary_owner_qq=self._preferred_owner_qq(cfg),
+                shared_private_char_count=self._count_shared_private_chars(cfg, enabled_chars),
             )
             if target is None:
                 logger.debug(
@@ -1424,8 +1830,20 @@ class QqBridgeService:
             self._mark_voice_fallback_sent(mid)
             delivered = True
             if qq_msg_id:
-                self.id_bridge.bind(target.bot_qq, qq_msg_id, mid)
+                self.id_bridge.bind(
+                    target.bot_qq,
+                    qq_msg_id,
+                    mid,
+                    char_id=(pending.character_id if pending.room_key.startswith("phone:dm:") else None),
+                )
             self._stats["outbound_messages"] += 1
+            await self._maybe_follow_single_dm_focus(
+                cfg=cfg,
+                target=target,
+                room_key=pending.room_key,
+                character_id=pending.character_id,
+                reason="outbound_voice_fallback",
+            )
             logger.info(
                 "QQ voice_only message fell back to text (msg_id=%d char=%s reason=%s)",
                 mid,
@@ -1619,9 +2037,21 @@ class QqBridgeService:
                 self._finish_outbound_delivery(mid, fut, False)
                 return
 
+            enabled_chars = await self._load_enabled_characters()
+            enabled_by_id = {c["id"]: c for c in enabled_chars}
+            if char_id not in enabled_by_id:
+                logger.info(
+                    "QQ outbound message.new skipped: character %s is disabled (msg_id=%d room_key=%s)",
+                    char_id,
+                    mid,
+                    room_key,
+                )
+                self._finish_outbound_delivery(mid, fut, False)
+                return
+
             char_name = str(msg.get("sender_name") or payload.get("character_name") or "").strip()
             if not char_name:
-                char_name = await self._load_character_name(char_id)
+                char_name = enabled_by_id[char_id]["name"]
 
             content = str(msg.get("content") if "content" in msg else (payload.get("content") or ""))
             metadata = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
@@ -1647,6 +2077,7 @@ class QqBridgeService:
                 character_id=char_id,
                 online_bot_qqs=self.hub.online_bot_qqs,
                 primary_owner_qq=self._preferred_owner_qq(cfg),
+                shared_private_char_count=self._count_shared_private_chars(cfg, enabled_chars),
             )
             if target is None:
                 self._finish_outbound_delivery(mid, fut, False)
@@ -1670,8 +2101,20 @@ class QqBridgeService:
                 build_text_segments(formatted),
             )
             if qq_msg_id:
-                self.id_bridge.bind(target.bot_qq, qq_msg_id, mid)
+                self.id_bridge.bind(
+                    target.bot_qq,
+                    qq_msg_id,
+                    mid,
+                    char_id=(char_id if room_key.startswith("phone:dm:") else None),
+                )
             self._stats["outbound_messages"] += 1
+            await self._maybe_follow_single_dm_focus(
+                cfg=cfg,
+                target=target,
+                room_key=room_key,
+                character_id=char_id,
+                reason="outbound_message_new",
+            )
             self._finish_outbound_delivery(mid, fut, True)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -1711,6 +2154,18 @@ class QqBridgeService:
         if not _is_allowed_phone_room(target_room_key):
             return {"delivered": False, "suppress_ntfy": False, "error": "non_phone_room"}
 
+        enabled_chars = await self._load_enabled_characters()
+        enabled_by_id = {c["id"]: c for c in enabled_chars}
+        if not char_id or char_id not in enabled_by_id:
+            logger.info(
+                "QQ outbound deliver_proactive skipped: character %s is disabled (record_id=%d msg_id=%s)",
+                char_id or "-",
+                record_id,
+                message_id,
+            )
+            return {"delivered": False, "suppress_ntfy": False, "error": "character_disabled"}
+
+        shared_private_char_count = self._count_shared_private_chars(cfg, enabled_chars)
         suppress_cfg = bool(cfg.get("suppress_ntfy_on_delivered", True))
 
         if message_id is not None:
@@ -1749,6 +2204,7 @@ class QqBridgeService:
                     character_id=char_id,
                     online_bot_qqs=self.hub.online_bot_qqs,
                     primary_owner_qq=self._preferred_owner_qq(cfg),
+                    shared_private_char_count=shared_private_char_count,
                 )
                 if target is None:
                     self._finish_outbound_delivery(mid, fut, False)
@@ -1759,7 +2215,7 @@ class QqBridgeService:
                     }
 
                 tv_share = await self._load_message_tv_share(mid) if intent == "tv_share" else None
-                char_label = str(character_name or "").strip() or await self._load_character_name(char_id)
+                char_label = str(character_name or "").strip() or enabled_by_id[char_id]["name"]
                 formatted = format_character_text(
                     content,
                     character_name=char_label,
@@ -1777,8 +2233,20 @@ class QqBridgeService:
                     build_text_segments(formatted),
                 )
                 if qq_msg_id:
-                    self.id_bridge.bind(target.bot_qq, qq_msg_id, mid)
+                    self.id_bridge.bind(
+                        target.bot_qq,
+                        qq_msg_id,
+                        mid,
+                        char_id=(char_id if target_room_key.startswith("phone:dm:") else None),
+                    )
                 self._stats["outbound_messages"] += 1
+                await self._maybe_follow_single_dm_focus(
+                    cfg=cfg,
+                    target=target,
+                    room_key=target_room_key,
+                    character_id=char_id,
+                    reason="outbound_proactive",
+                )
                 self._finish_outbound_delivery(mid, fut, True)
                 return {
                     "delivered": True,
@@ -1811,10 +2279,11 @@ class QqBridgeService:
             character_id=char_id,
             online_bot_qqs=self.hub.online_bot_qqs,
             primary_owner_qq=self._preferred_owner_qq(cfg),
+            shared_private_char_count=shared_private_char_count,
         )
         if target is None:
             return {"delivered": False, "suppress_ntfy": False, "error": "no_online_bot_target"}
-        char_label = str(character_name or "").strip() or await self._load_character_name(char_id)
+        char_label = str(character_name or "").strip() or enabled_by_id[char_id]["name"]
         formatted = format_character_text(
             content,
             character_name=char_label,
@@ -1823,13 +2292,22 @@ class QqBridgeService:
         if not formatted:
             return {"delivered": False, "suppress_ntfy": False, "error": "empty_content"}
         try:
-            await self.hub.send_message(
+            qq_msg_id = await self.hub.send_message(
                 target.bot_qq,
                 target.target_type,
                 target.target_id,
                 build_text_segments(formatted),
             )
+            if qq_msg_id and char_id and target_room_key.startswith("phone:dm:"):
+                self.id_bridge.bind_character(target.bot_qq, qq_msg_id, char_id)
             self._stats["outbound_messages"] += 1
+            await self._maybe_follow_single_dm_focus(
+                cfg=cfg,
+                target=target,
+                room_key=target_room_key,
+                character_id=char_id,
+                reason="outbound_proactive_no_mid",
+            )
             return {
                 "delivered": True,
                 "suppress_ntfy": suppress_cfg,
@@ -1870,12 +2348,24 @@ class QqBridgeService:
                 payload.get("character_id")
                 or (room_key.removeprefix("phone:dm:") if room_key.startswith("phone:dm:") else "")
             ).strip()
+            enabled_chars = await self._load_enabled_characters()
+            enabled_ids = {c["id"] for c in enabled_chars}
+            if char_id and char_id not in enabled_ids:
+                logger.info(
+                    "QQ outbound image_ready skipped: character %s is disabled (msg_id=%d asset_id=%s)",
+                    char_id,
+                    message_id,
+                    asset_id,
+                )
+                return
+
             target = resolve_outbound_target(
                 cfg,
                 room_key=room_key,
                 character_id=char_id,
                 online_bot_qqs=self.hub.online_bot_qqs,
                 primary_owner_qq=self._preferred_owner_qq(cfg),
+                shared_private_char_count=self._count_shared_private_chars(cfg, enabled_chars),
             )
             if target is None:
                 return
@@ -1900,8 +2390,25 @@ class QqBridgeService:
             )
             self._mark_media_sent(self._sent_image_keys, dedupe_key)
             self._stats["outbound_images"] += 1
-            if qq_msg_id and linked_qq_id is None:
-                self.id_bridge.bind(target.bot_qq, qq_msg_id, message_id)
+            dm_char_id = (char_id or None) if room_key.startswith("phone:dm:") else None
+            if qq_msg_id:
+                if linked_qq_id is None:
+                    self.id_bridge.bind(
+                        target.bot_qq,
+                        qq_msg_id,
+                        message_id,
+                        char_id=dm_char_id,
+                    )
+                elif dm_char_id:
+                    self.id_bridge.bind_character(target.bot_qq, qq_msg_id, dm_char_id)
+            if linked_qq_id is None and char_id:
+                await self._maybe_follow_single_dm_focus(
+                    cfg=cfg,
+                    target=target,
+                    room_key=room_key,
+                    character_id=char_id,
+                    reason="outbound_image_only",
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "QQ outbound image_ready send failed (msg_id=%d asset_id=%s): %s",
@@ -1993,12 +2500,24 @@ class QqBridgeService:
                 or (pending_voice.character_id if pending_voice is not None else "")
                 or (room_key.removeprefix("phone:dm:") if room_key.startswith("phone:dm:") else "")
             ).strip()
+            enabled_chars = await self._load_enabled_characters()
+            enabled_ids = {c["id"] for c in enabled_chars}
+            if char_id and char_id not in enabled_ids:
+                logger.info(
+                    "QQ outbound audio_ready skipped: character %s is disabled (msg_id=%d audio_asset_id=%s)",
+                    char_id,
+                    message_id,
+                    audio_asset_id,
+                )
+                return
+
             target = resolve_outbound_target(
                 cfg,
                 room_key=room_key,
                 character_id=char_id,
                 online_bot_qqs=self.hub.online_bot_qqs,
                 primary_owner_qq=self._preferred_owner_qq(cfg),
+                shared_private_char_count=self._count_shared_private_chars(cfg, enabled_chars),
             )
             if target is None:
                 return
@@ -2023,8 +2542,25 @@ class QqBridgeService:
             voice_delivered = True
             self._mark_media_sent(self._sent_audio_keys, dedupe_key)
             self._stats["outbound_voices"] += 1
-            if qq_msg_id and self.id_bridge.get_qq_id(message_id, bot_qq=target.bot_qq) is None:
-                self.id_bridge.bind(target.bot_qq, qq_msg_id, message_id)
+            dm_char_id = (char_id or None) if room_key.startswith("phone:dm:") else None
+            if qq_msg_id:
+                if self.id_bridge.get_qq_id(message_id, bot_qq=target.bot_qq) is None:
+                    self.id_bridge.bind(
+                        target.bot_qq,
+                        qq_msg_id,
+                        message_id,
+                        char_id=dm_char_id,
+                    )
+                elif dm_char_id:
+                    self.id_bridge.bind_character(target.bot_qq, qq_msg_id, dm_char_id)
+            if pending_voice is not None:
+                await self._maybe_follow_single_dm_focus(
+                    cfg=cfg,
+                    target=target,
+                    room_key=room_key,
+                    character_id=char_id,
+                    reason="outbound_voice_only",
+                )
         except asyncio.CancelledError:
             # Protect voice_only messages against silent loss if audio task is cancelled before shutdown
             if pending_voice is not None and not voice_delivered and not self._closed:

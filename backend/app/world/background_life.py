@@ -2519,10 +2519,27 @@ class BackgroundLifeScheduler:
             return getattr(obj, name, default)
 
         try:
-            # (a) Enabled character check
+            # (a) Enabled character check (snapshot + live DB verification against concurrent disable)
             if not cid or cid not in enabled_char_ids:
                 logger.debug(
                     "Skipping due user promise id=%s: character_id=%r not in enabled list",
+                    pid,
+                    cid,
+                )
+                return {
+                    "promise_id": pid,
+                    "character_id": cid,
+                    "status": "pending",
+                    "action": "skipped",
+                    "reason": "character_disabled",
+                }
+            live_char_row = await self.db.fetchone(
+                "SELECT enabled FROM characters WHERE id = ?",
+                (cid,),
+            )
+            if live_char_row is None or not bool(live_char_row["enabled"]):
+                logger.info(
+                    "Skipping due user promise id=%s: character_id=%r disabled in DB",
                     pid,
                     cid,
                 )
@@ -5755,6 +5772,20 @@ class BackgroundLifeScheduler:
             sync_diff: dict[str, Any] | None = None
 
             async with self.db.write_transaction() as conn:
+                # Defense-in-depth: skip character disabled concurrently after initial enabled=1 query
+                live_char = await _conn_fetchone(
+                    conn,
+                    "SELECT enabled FROM characters WHERE id = ?",
+                    (char_id,),
+                )
+                if live_char is None or not bool(live_char["enabled"]):
+                    logger.info(
+                        "%s skipped character disabled concurrently: character_id=%s",
+                        move_reason,
+                        char_id,
+                    )
+                    continue
+
                 # 1. Mark today's already-elapsed planned/in_progress sub-slots as completed
                 #    (never fabricate execution_receipt; three-part anti-hallucination stays intact).
                 past_cur = await conn.execute(
@@ -6422,8 +6453,10 @@ class BackgroundLifeScheduler:
                         exp.get("trigger_local_time") or exp.get("trigger_at_utc"),
                     )
                 due_now = await list_due_user_promises(self.db, now_utc=ref_utc)
+                enabled_char_ids_now = {str(c["id"]) for c in characters}
                 has_unclaimed_due = any(
-                    str(p.get("id") or "").strip() not in self._active_promise_ids
+                    str(p.get("character_id") or "").strip() in enabled_char_ids_now
+                    and str(p.get("id") or "").strip() not in self._active_promise_ids
                     and str(p.get("character_id") or "").strip() not in self._active_promise_chars
                     for p in due_now
                     if str(p.get("id") or "").strip()
@@ -8282,6 +8315,94 @@ class BackgroundLifeScheduler:
                     exc,
                     exc_info=True,
                 )
+
+    def on_character_disabled(self, character_id: str) -> None:
+        """Immediately purge in-memory queues, retries, buffered arrivals, and active encounter tasks for a disabled character."""
+        cid = str(character_id or "").strip()
+        if not cid:
+            return
+
+        removed_arrival = self._pending_schedule_arrivals.pop(cid, None) is not None
+        self._transit_deferred_promise_chars.discard(cid)
+        self._transit_deferred_promise_meta.pop(cid, None)
+        self._pending_promise_recheck_chars.discard(cid)
+        self._pending_promise_recheck_meta.pop(cid, None)
+
+        retry_keys = [key for key in self._wakeup_retry_counts if key[0] == cid]
+        for key in retry_keys:
+            self._wakeup_retry_counts.pop(key, None)
+
+        inflight_keys = [key for key in self._wakeup_inflight if key[0] == cid]
+        for key in inflight_keys:
+            self._wakeup_inflight.discard(key)
+
+        cur_task = asyncio.current_task()
+        cancelled_wakeup_tasks = 0
+        task_prefix = f"wakeup-catchup:{cid}:"
+        for task in list(self._wakeup_tasks):
+            if task is cur_task or task.done():
+                continue
+            try:
+                tname = task.get_name()
+            except Exception:  # noqa: BLE001
+                tname = ""
+            if tname.startswith(task_prefix):
+                task.cancel()
+                cancelled_wakeup_tasks += 1
+
+        # Clean up any attached encounter_service (direct attribute or via turn_orchestrator)
+        seen_enc_ids: set[int] = set()
+        cancelled_encounters = 0
+        for enc_svc in (
+            getattr(self, "encounter_service", None),
+            getattr(self.turn_orchestrator, "encounter_service", None)
+            if self.turn_orchestrator is not None
+            else None,
+        ):
+            if enc_svc is None or id(enc_svc) in seen_enc_ids:
+                continue
+            seen_enc_ids.add(id(enc_svc))
+            cancel_fn = getattr(enc_svc, "cancel_for_character", None)
+            if callable(cancel_fn):
+                try:
+                    if _accepts_kwarg(cancel_fn, "reason"):
+                        cancelled_encounters += int(cancel_fn(cid, reason="character_disabled") or 0)
+                    else:
+                        cancelled_encounters += int(cancel_fn(cid) or 0)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "encounter_service.cancel_for_character failed in background_life.on_character_disabled "
+                        "(char=%s): %r",
+                        cid,
+                        exc,
+                    )
+
+        if self.turn_orchestrator is not None:
+            cancel_orch_enc = getattr(self.turn_orchestrator, "cancel_character_encounters", None)
+            if callable(cancel_orch_enc):
+                try:
+                    if _accepts_kwarg(cancel_orch_enc, "reason"):
+                        cancelled_encounters += int(cancel_orch_enc(cid, reason="character_disabled") or 0)
+                    else:
+                        cancelled_encounters += int(cancel_orch_enc(cid) or 0)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "turn_orchestrator.cancel_character_encounters failed in background_life.on_character_disabled "
+                        "(char=%s): %r",
+                        cid,
+                        exc,
+                    )
+
+        logger.info(
+            "BackgroundLifeScheduler purged in-memory state for disabled character_id=%s "
+            "(arrival_removed=%s wakeup_retries=%d wakeup_inflight=%d wakeup_tasks=%d encounters=%d)",
+            cid,
+            removed_arrival,
+            len(retry_keys),
+            len(inflight_keys),
+            cancelled_wakeup_tasks,
+            cancelled_encounters,
+        )
 
     async def stop(self) -> None:
         """Gracefully stop scheduler loops and any in-flight wakeup/promise tasks."""

@@ -44,6 +44,8 @@ import {
   Volume2,
   Image as ImageIcon,
   ImagePlus,
+  PauseCircle,
+  PlayCircle,
   Send,
   Tv,
 } from 'lucide-react';
@@ -95,6 +97,12 @@ import {
   savePendingSendDraft,
   type PendingSendDraft,
 } from '../lib/chatDrafts';
+import {
+  CHARACTER_ARCHIVE_COPY,
+  formatArchivedDmBannerText,
+  formatToggleEnabledToast,
+  isArchivedPhoneDm,
+} from '../lib/characterArchive';
 import { buildHighlightedSnippetParts } from '../lib/chatSearchHighlight';
 import {
   parseDirectedSceneSsePayload,
@@ -1613,6 +1621,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const isGroup = mode === 'phone' && target === 'group';
   const dmChar = mode === 'phone' && !isGroup && target ? charMap.get(target) : undefined;
+  const isArchivedDm = isArchivedPhoneDm(mode, dmChar, isGroup);
   const roomMeta = mode === 'in_person' ? findRoomMeta(places, roomId) : null;
 
   const roomKey =
@@ -1878,13 +1887,16 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   );
 
   // Same-room phone guard (M1-10c): respects dressing physical location in from_room_id
+  // Archived phone DMs bypass same-room guard so users see the read-only archive state instead.
   const blockedSameRoom = useMemo(() => {
-    if (mode !== 'phone') return false;
+    if (mode !== 'phone' || isArchivedDm) return false;
     if (isGroup) {
       return enabledChars.length > 0 && enabledChars.every((c) => isCharSameRoomAsUserNow(c));
     }
     return Boolean(dmChar && isCharSameRoomAsUserNow(dmChar));
-  }, [mode, isGroup, enabledChars, dmChar, isCharSameRoomAsUserNow]);
+  }, [mode, isArchivedDm, isGroup, enabledChars, dmChar, isCharSameRoomAsUserNow]);
+
+  const isInputBlocked = blockedSameRoom || isArchivedDm;
 
   const guardTargetRoomId = isGroup
     ? userRoomId
@@ -2009,7 +2021,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [tvPanelOpen, setTvPanelOpen] = useState(false);
   const [watchingTvShareMessageId, setWatchingTvShareMessageId] = useState<number | null>(null);
   const [movingToTransitRoomId, setMovingToTransitRoomId] = useState<string | null>(null);
+  const [reenablingDmCharId, setReenablingDmCharId] = useState<string | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(readIsMobileViewport);
+  const isReenablingDm = Boolean(dmChar && reenablingDmCharId === dmChar.id);
 
   const tvConfig = tvConfigResp?.config ?? null;
   const tvWorldMatches =
@@ -5331,6 +5345,13 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const handleToggleOutfitPopover = (charId: string) => {
     setHeaderMoreOpen(false);
+    if (isArchivedDm || charMap.get(charId)?.enabled === false) {
+      pushToast({
+        type: 'info',
+        message: '该角色当前已停用封存，私聊页为只读模式；可在角色页查看衣橱或重新启用',
+      });
+      return;
+    }
     if (activePopoverCharId === charId) {
       setActivePopoverCharId(null);
       return;
@@ -5342,6 +5363,13 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const handleOpenOutfitPopover = (charId: string) => {
     setHeaderMoreOpen(false);
+    if (isArchivedDm || charMap.get(charId)?.enabled === false) {
+      pushToast({
+        type: 'info',
+        message: '该角色当前已停用封存，私聊页为只读模式；可在角色页查看衣橱或重新启用',
+      });
+      return;
+    }
     setActivePopoverCharId(charId);
     const hasCached = Object.prototype.hasOwnProperty.call(wardrobeItemsByChar, charId);
     void loadWardrobeForChar(charId, hasCached);
@@ -5349,6 +5377,13 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const handleToggleOutfitLock = async (char: Character) => {
     if (lockingCharId) return;
+    if (isArchivedDm || !char.enabled) {
+      pushToast({
+        type: 'info',
+        message: '该角色当前已停用封存，重新启用后即可调整今日穿搭',
+      });
+      return;
+    }
     const current = getEffectiveOutfit(char);
     const nextLocked = !Boolean(current?.locked_by_user);
     setLockingCharId(char.id);
@@ -5375,6 +5410,13 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const handleQuickWearItem = async (char: Character, item: WardrobeItem) => {
     if (wearingItemId) return;
+    if (isArchivedDm || !char.enabled) {
+      pushToast({
+        type: 'info',
+        message: '该角色当前已停用封存，重新启用后即可更换穿搭',
+      });
+      return;
+    }
     setWearingItemId(item.id);
     try {
       const res = await wardrobeApi.wearOutfit({
@@ -5706,6 +5748,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const handleUploadFiles = useCallback(
     async (files: FileList | File[]) => {
+      if (isArchivedDm) return;
       const fileList = Array.from(files);
       if (fileList.length === 0) return;
 
@@ -5760,11 +5803,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         }
       }
     },
-    [pushToast],
+    [isArchivedDm, pushToast],
   );
 
   const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
-    if (blockedSameRoom) return;
+    if (isInputBlocked) return;
     if (!e.dataTransfer?.types?.includes('Files')) return;
     e.preventDefault();
     dragDepthRef.current += 1;
@@ -5772,7 +5815,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   };
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
-    if (blockedSameRoom) return;
+    if (isInputBlocked) return;
     if (!e.dataTransfer?.types?.includes('Files')) return;
     e.preventDefault();
   };
@@ -5790,7 +5833,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     e.preventDefault();
     dragDepthRef.current = 0;
     setIsDragging(false);
-    if (blockedSameRoom) return;
+    if (isInputBlocked) return;
     if (e.dataTransfer?.files?.length) {
       const dropped = Array.from(e.dataTransfer.files);
       const dropGen = roomUploadGenRef.current;
@@ -6228,6 +6271,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const handleStartReply = useCallback(
     (msg: TimelineMessage) => {
+      if (isArchivedDm) {
+        pushToast({ type: 'info', message: '该角色当前已停用封存，重新启用后即可引用回复' });
+        return;
+      }
       if (msg.id <= 0 || msg._streaming || msg.sender_type === 'system_event') return;
       const isUser = msg.sender_type === 'user';
       const senderName = isUser
@@ -6250,7 +6297,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         composerInputRef.current?.focus();
       });
     },
-    [systemConfig?.user_persona?.name],
+    [isArchivedDm, pushToast, systemConfig?.user_persona?.name],
   );
 
   const handleCancelReply = useCallback(() => {
@@ -6609,10 +6656,38 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   };
 
   const allowInterruptSend =
-    !blockedSameRoom &&
+    !isInputBlocked &&
     busyMsgId === null &&
     (isGroup ||
       (mode === 'in_person' && (presentChars.length >= 2 || visibleCharIds.length >= 2)));
+
+  useEffect(() => {
+    if (!isArchivedDm) return;
+    setReplyTarget(null);
+    setRecallConfirmTarget(null);
+    setActivePopoverCharId(null);
+    setIsDragging(false);
+    dragDepthRef.current = 0;
+  }, [isArchivedDm]);
+
+  const handleReenableDmChar = useCallback(async () => {
+    if (!dmChar || dmChar.enabled || reenablingDmCharId) return;
+    const targetId = dmChar.id;
+    const targetName = dmChar.name;
+    setReenablingDmCharId(targetId);
+    try {
+      await api.setCharacterEnabled(targetId, true);
+      await refreshWorld({ immediate: true });
+      pushToast({
+        type: 'success',
+        message: formatToggleEnabledToast(targetName, true),
+      });
+    } catch (err) {
+      pushApiError(err, '重新启用角色失败');
+    } finally {
+      setReenablingDmCharId((cur) => (cur === targetId ? null : cur));
+    }
+  }, [dmChar, reenablingDmCharId, refreshWorld, pushToast, pushApiError]);
 
   const handleWakeInPerson = useCallback(async () => {
     if (modeRef.current !== 'in_person') return;
@@ -6783,7 +6858,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const handleSendText = useCallback(
     (rawContent: string): boolean => {
-      if (blockedSameRoom || uploadingCount > 0 || activeSendInFlightSessionRef.current !== null) {
+      if (isInputBlocked || uploadingCount > 0 || activeSendInFlightSessionRef.current !== null) {
         return false;
       }
       if (sending && !allowInterruptSend) return false;
@@ -7134,7 +7209,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
-      blockedSameRoom,
+      isInputBlocked,
       sending,
       allowInterruptSend,
       uploadingCount,
@@ -7156,6 +7231,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const handleGenerateMessageImage = useCallback(
     async (msg: TimelineMessage, requestedMode: GenerateImageRequestMode = 'auto') => {
+      if (isArchivedDm) {
+        pushToast({ type: 'info', message: '该角色当前已停用封存，重新启用后即可生成图片' });
+        return;
+      }
       if (msg.id <= 0 || msg._streaming || msg.sender_type === 'system_event') return;
       if (generatingImageIdsRef.current.has(msg.id)) return;
 
@@ -7189,11 +7268,18 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         pushImageGenErrorOnce(msgId, { code, message });
       }
     },
-    [appendAttachmentToMessage, clearGeneratingImage, pushImageGenErrorOnce],
+    [appendAttachmentToMessage, clearGeneratingImage, isArchivedDm, pushImageGenErrorOnce, pushToast],
   );
 
   const executeRecall = useCallback(
     async (msg: TimelineMessage) => {
+      if (isArchivedDm) {
+        pushToast({
+          type: 'info',
+          message: '该角色当前已停用封存，历史聊天记录处于只读保护，暂不可撤回',
+        });
+        return;
+      }
       if (msg.id <= 0 || busyMsgId !== null) return;
       setBusyMsgId(msg.id);
       try {
@@ -7223,15 +7309,32 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         setBusyMsgId(null);
       }
     },
-    [applyRecalledIdsToRoomState, busyMsgId, isGroup, mode, pushApiError, pushToast, roomKey, target],
+    [
+      applyRecalledIdsToRoomState,
+      busyMsgId,
+      isArchivedDm,
+      isGroup,
+      mode,
+      pushApiError,
+      pushToast,
+      roomKey,
+      target,
+    ],
   );
 
   const handleRequestRecall = useCallback(
     (msg: TimelineMessage) => {
+      if (isArchivedDm) {
+        pushToast({
+          type: 'info',
+          message: '该角色当前已停用封存，历史聊天记录处于只读保护，暂不可撤回',
+        });
+        return;
+      }
       if (msg.id <= 0 || busyMsgId !== null || sending) return;
       setRecallConfirmTarget(msg);
     },
-    [busyMsgId, sending],
+    [busyMsgId, isArchivedDm, pushToast, sending],
   );
 
   const handleMentionSender = useCallback((name: string) => {
@@ -7241,6 +7344,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
   const handleRegenerate = useCallback(
     async (msg: TimelineMessage) => {
+      if (isArchivedDm) {
+        pushToast({ type: 'info', message: '该角色当前已停用封存，重新启用后即可重新生成回复' });
+        return;
+      }
       if (msg.id <= 0 || sending || busyMsgId !== null) return;
       clearRoomStreamTracking();
       clearGeneratingImage(msg.id);
@@ -7324,6 +7431,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
+      isArchivedDm,
       sending,
       busyMsgId,
       roomKey,
@@ -7497,7 +7605,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       onDrop={handleDrop}
     >
       {/* Crisp Drag-and-Drop Overlay (pointer-events-none + drag-counter prevents child flicker) */}
-      {isDragging && !blockedSameRoom && (
+      {isDragging && !isInputBlocked && (
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-2 z-40 rounded-2xl border-2 border-dashed border-[#C86D4E] bg-[#FFFDFA]/90 backdrop-blur-xs flex flex-col items-center justify-center gap-2 text-[#B35B3D] shadow-lg"
@@ -7532,40 +7640,54 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             </button>
 
             {mode === 'phone' && !isGroup && dmChar && (
-              <button
-                type="button"
-                data-testid={`chat-header-char-pill-${dmChar.id}`}
-                data-outfit-popover-trigger="true"
-                aria-expanded={activePopoverCharId === dmChar.id}
-                aria-haspopup="dialog"
-                aria-label={`查看 ${dmChar.name} 今日穿搭（${dmOutfitLabel}${dmOutfitLocked ? '，已锁定' : ''}）`}
-                onClick={() => handleToggleOutfitPopover(dmChar.id)}
-                title={`${dmChar.name}今日穿搭：${dmOutfitLabel}${dmOutfitLocked ? '（已锁定）' : ''} — 点击查看/换装`}
-                className={`relative shrink-0 cursor-pointer rounded-full transition-shadow ${FOCUS_RING} ${
-                  activePopoverCharId === dmChar.id
-                    ? 'ring-2 ring-[#C86D4E] ring-offset-1 ring-offset-[#FFFDFA]'
-                    : ''
-                }`}
-              >
-                <StorybookAvatar
-                  char={dmChar}
-                  size={34}
-                  moodWhisper={dmChar.mood_whisper}
-                  showMoodDot={false}
-                />
-                <span
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full border flex items-center justify-center shadow-2xs transition-colors ${
+              isArchivedDm ? (
+                <div
+                  data-testid={`chat-header-char-pill-${dmChar.id}`}
+                  aria-label={`${dmChar.name}（已停用封存）`}
+                  className="relative shrink-0 rounded-full opacity-85 grayscale-[20%]"
+                >
+                  <StorybookAvatar
+                    char={dmChar}
+                    size={34}
+                    showMoodDot={false}
+                  />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid={`chat-header-char-pill-${dmChar.id}`}
+                  data-outfit-popover-trigger="true"
+                  aria-expanded={activePopoverCharId === dmChar.id}
+                  aria-haspopup="dialog"
+                  aria-label={`查看 ${dmChar.name} 今日穿搭（${dmOutfitLabel}${dmOutfitLocked ? '，已锁定' : ''}）`}
+                  onClick={() => handleToggleOutfitPopover(dmChar.id)}
+                  title={`${dmChar.name}今日穿搭：${dmOutfitLabel}${dmOutfitLocked ? '（已锁定）' : ''} — 点击查看/换装`}
+                  className={`relative shrink-0 cursor-pointer rounded-full transition-shadow ${FOCUS_RING} ${
                     activePopoverCharId === dmChar.id
-                      ? 'bg-[#C86D4E] border-[#C86D4E] text-white'
-                      : dmOutfitLocked
-                        ? 'bg-[#EEF2F7] border-[#BFD0E2] text-[#3F5872]'
-                        : 'bg-[#FFFDFA] border-[#E8D5C5] text-[#B35B3D]'
+                      ? 'ring-2 ring-[#C86D4E] ring-offset-1 ring-offset-[#FFFDFA]'
+                      : ''
                   }`}
                 >
-                  <Shirt className="w-2.5 h-2.5" />
-                </span>
-              </button>
+                  <StorybookAvatar
+                    char={dmChar}
+                    size={34}
+                    moodWhisper={dmChar.mood_whisper}
+                    showMoodDot={false}
+                  />
+                  <span
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full border flex items-center justify-center shadow-2xs transition-colors ${
+                      activePopoverCharId === dmChar.id
+                        ? 'bg-[#C86D4E] border-[#C86D4E] text-white'
+                        : dmOutfitLocked
+                          ? 'bg-[#EEF2F7] border-[#BFD0E2] text-[#3F5872]'
+                          : 'bg-[#FFFDFA] border-[#E8D5C5] text-[#B35B3D]'
+                    }`}
+                  >
+                    <Shirt className="w-2.5 h-2.5" />
+                  </span>
+                </button>
+              )
             )}
 
             <div className="min-w-0 flex-1">
@@ -7602,6 +7724,22 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               </div>
 
               {mode === 'phone' && !isGroup && dmChar && (() => {
+                if (!dmChar.enabled) {
+                  return (
+                    <div
+                      data-testid="chat-header-presence"
+                      className="flex items-center gap-1.5 mt-0.5 text-[11px] text-[#6E6259] min-w-0"
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0 bg-[#9C8F84]"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">
+                        {CHARACTER_ARCHIVE_COPY.archivedDmPresenceLabel}
+                      </span>
+                    </div>
+                  );
+                }
                 const dmSleep = getSleepBadgeMeta(dmChar.sleep_state);
                 const dmLoc = `${dmChar.place_name || worldName}${dmChar.room_name ? ` · ${dmChar.room_name}` : ''}`;
                 const dmMood = dmChar.mood_whisper?.trim() || '';
@@ -7927,28 +8065,44 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                       type="button"
                       role="menuitem"
                       data-testid="chat-more-dm-outfit"
+                      disabled={isArchivedDm}
                       onClick={() => {
+                        if (isArchivedDm) return;
                         setHeaderMoreOpen(false);
                         handleOpenOutfitPopover(dmChar.id);
                       }}
-                      className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left hover:bg-[#FAF5EC] transition-colors cursor-pointer ${FOCUS_RING}`}
+                      className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors ${FOCUS_RING} ${
+                        isArchivedDm
+                          ? 'opacity-55 cursor-not-allowed'
+                          : 'hover:bg-[#FAF5EC] cursor-pointer'
+                      }`}
                     >
                       <div className="flex items-start gap-2.5 min-w-0">
                         <Shirt
-                          className="w-4 h-4 shrink-0 mt-0.5 text-[#C86D4E]"
+                          className={`w-4 h-4 shrink-0 mt-0.5 ${
+                            isArchivedDm ? 'text-[#8C7F74]' : 'text-[#C86D4E]'
+                          }`}
                           aria-hidden="true"
                         />
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 text-xs font-semibold text-[#2C2520]">
                             <span>查看今日穿搭</span>
-                            {dmOutfitLocked && (
-                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 leading-none rounded-full bg-[#EEF2F7] border border-[#D3DFEC] text-[10px] font-medium text-[#3F5872]">
-                                <Lock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                                <span>已锁定</span>
+                            {isArchivedDm ? (
+                              <span className="inline-flex items-center px-1.5 py-0.5 leading-none rounded-full bg-[#EFEAE2] border border-[#DDD4C7] text-[10px] font-medium text-[#594F46]">
+                                只读封存
                               </span>
+                            ) : (
+                              dmOutfitLocked && (
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 leading-none rounded-full bg-[#EEF2F7] border border-[#D3DFEC] text-[10px] font-medium text-[#3F5872]">
+                                  <Lock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                  <span>已锁定</span>
+                                </span>
+                              )
                             )}
                           </div>
-                          <div className="text-[11px] text-[#8C7F74] truncate">{dmOutfitLabel}</div>
+                          <div className="text-[11px] text-[#6E6259] truncate">
+                            {isArchivedDm ? '已停用封存，重新启用后可快捷换装' : dmOutfitLabel}
+                          </div>
                         </div>
                       </div>
                     </button>
@@ -8289,6 +8443,44 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         )}
 
         <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+      {/* Archived Phone DM Read-Only Banner */}
+      {isArchivedDm && dmChar && (
+        <div
+          data-testid="phone-archived-dm-banner"
+          role="status"
+          className="shrink-0 px-3 sm:px-5 py-2.5 bg-[#F5F1EA] border-b border-[#E2D9CB] flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-3 gap-y-2 text-xs text-[#594F46]"
+        >
+          <div className="flex items-start sm:items-center gap-2 min-w-[180px] flex-1">
+            <PauseCircle
+              className="w-4 h-4 text-[#7A6E63] shrink-0 mt-0.5 sm:mt-0"
+              aria-hidden="true"
+            />
+            <span className="min-w-0 break-words leading-relaxed">
+              {formatArchivedDmBannerText(dmChar.name)}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="phone-archived-banner-reenable-btn"
+            disabled={isReenablingDm}
+            aria-busy={isReenablingDm || undefined}
+            onClick={() => void handleReenableDmChar()}
+            className={`inline-flex items-center justify-center gap-1.5 min-h-8 px-3 py-1 rounded-xl bg-[#B35B3D] hover:bg-[#9E4B30] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 ml-auto cursor-pointer motion-safe:transition-colors ${FOCUS_RING}`}
+          >
+            {isReenablingDm ? (
+              <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+            ) : (
+              <PlayCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span>
+              {isReenablingDm
+                ? CHARACTER_ARCHIVE_COPY.enablingLabel
+                : CHARACTER_ARCHIVE_COPY.enableActionLabel}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* 3A Auto-Gift Added Undo Micro-Banner */}
       {giftUndoBanners.length > 0 && (
         <div className="shrink-0">
@@ -9193,9 +9385,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                   </div>
                   <p className="text-sm font-medium text-[#2C2520]">还没有手机消息</p>
                   <p className="text-xs text-[#8C7F74] leading-relaxed">
-                    {blockedSameRoom
-                      ? '她就在你身边，点下方按钮直接去房间面对面聊吧。'
-                      : '由你发出第一句话开启今天的对话，也可以直接发送图片。'}
+                    {isArchivedDm
+                      ? CHARACTER_ARCHIVE_COPY.archivedDmEmptyHint
+                      : blockedSameRoom
+                        ? '她就在你身边，点下方按钮直接去房间面对面聊吧。'
+                        : '由你发出第一句话开启今天的对话，也可以直接发送图片。'}
                   </p>
                 </div>
               )}
@@ -9290,7 +9484,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                     senderName={senderName}
                     senderAvatarChar={senderChar ?? null}
                     onMentionSender={
-                      !isUser && senderChar && !blockedSameRoom ? handleMentionSender : undefined
+                      !isUser && senderChar && !isInputBlocked ? handleMentionSender : undefined
                     }
                     typingLabel={bubbleTypingLabel}
                     isThoughtOpen={isThoughtOpen}
@@ -9302,6 +9496,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                     audioPlaySignal={audioPlaySignalByMsgId[msg.id] ?? 0}
                     sending={sending}
                     busyMsgId={busyMsgId}
+                    readOnlyArchived={isArchivedDm}
                     onRegisterRow={handleRegisterRow}
                     onOpenLightbox={setLightbox}
                     onAudioAssetReady={handleAudioAssetReady}
@@ -9638,10 +9833,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       </div>
 
       {/* Inline Upload / Stream Error & Recoverable Unsent Draft Alert */}
-      {(uploadError || streamError || recoverableDraft) && (
+      {(uploadError || streamError || (recoverableDraft && !isArchivedDm)) && (
         <div className="shrink-0 px-3 sm:px-6 pb-2">
           <div className="max-w-3xl mx-auto space-y-2">
-            {recoverableDraft && (
+            {recoverableDraft && !isArchivedDm && (
               <div
                 data-testid="chat-recoverable-draft-banner"
                 role="status"
@@ -9732,39 +9927,83 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         </div>
       )}
 
-      {/* Composer OR Same-Room Phone Guard */}
+      {/* Composer OR Archived Read-Only Bar OR Same-Room Phone Guard */}
       <footer
         className="shrink-0 bg-white border-t border-[#E8E0D5] px-3 sm:px-6 pt-3"
         style={{ paddingBottom: 'max(0.75rem, var(--sab))' }}
       >
         <div className="max-w-3xl mx-auto w-full">
-          <ChatComposer
-            key={roomKey}
-            roomKey={roomKey}
-            mode={mode}
-            isGroup={isGroup}
-            dmCharName={dmChar?.name}
-            dmCharRoomName={dmChar?.room_name}
-            mentionCandidates={composerMentionCandidates}
-            blockedSameRoom={blockedSameRoom}
-            guardTargetRoomId={guardTargetRoomId}
-            onGotoGuardRoom={handleGotoGuardRoom}
-            replyTarget={replyTarget}
-            onCancelReply={handleCancelReply}
-            pendingAttachments={pendingAttachments}
-            onRemovePendingAttachment={handleRemovePendingAttachment}
-            onPreviewAttachment={setLightbox}
-            uploadingCount={uploadingCount}
-            sending={sending}
-            allowInterruptSend={allowInterruptSend}
-            submittingSend={submittingSend}
-            onUploadFiles={handleUploadFiles}
-            onSendText={handleSendText}
-            onStop={handleStopGeneration}
-            fileInputRef={fileInputRef}
-            textareaRef={composerInputRef}
-            composerHandleRef={composerHandleRef}
-          />
+          {isArchivedDm && dmChar ? (
+            <div
+              data-testid="phone-archived-dm-footer"
+              className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 sm:p-4 rounded-2xl bg-[#F6F2EB] border border-[#E2D9CB]"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <PauseCircle
+                  className="w-4 h-4 text-[#7A6E63] shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <div className="text-xs sm:text-sm text-[#2C2520] min-w-0">
+                  <div className="font-semibold text-[#3D352E]">
+                    {CHARACTER_ARCHIVE_COPY.archivedDmFooterTitle}
+                  </div>
+                  <p className="text-xs text-[#61564D] mt-0.5 leading-relaxed">
+                    {CHARACTER_ARCHIVE_COPY.archivedDmFooterSubtitle}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="phone-archived-footer-reenable-btn"
+                disabled={isReenablingDm}
+                aria-busy={isReenablingDm || undefined}
+                onClick={() => void handleReenableDmChar()}
+                className={`inline-flex items-center justify-center gap-1.5 min-h-9 px-4 py-2 rounded-xl bg-[#B35B3D] hover:bg-[#9E4B30] disabled:opacity-60 text-white text-xs font-semibold shrink-0 whitespace-nowrap cursor-pointer motion-safe:transition-colors ${FOCUS_RING}`}
+              >
+                {isReenablingDm ? (
+                  <Loader2
+                    className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <PlayCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {isReenablingDm
+                    ? CHARACTER_ARCHIVE_COPY.enablingLabel
+                    : CHARACTER_ARCHIVE_COPY.enableActionLabel}
+                </span>
+              </button>
+            </div>
+          ) : (
+            <ChatComposer
+              key={roomKey}
+              roomKey={roomKey}
+              mode={mode}
+              isGroup={isGroup}
+              dmCharName={dmChar?.name}
+              dmCharRoomName={dmChar?.room_name}
+              mentionCandidates={composerMentionCandidates}
+              blockedSameRoom={blockedSameRoom}
+              guardTargetRoomId={guardTargetRoomId}
+              onGotoGuardRoom={handleGotoGuardRoom}
+              replyTarget={replyTarget}
+              onCancelReply={handleCancelReply}
+              pendingAttachments={pendingAttachments}
+              onRemovePendingAttachment={handleRemovePendingAttachment}
+              onPreviewAttachment={setLightbox}
+              uploadingCount={uploadingCount}
+              sending={sending}
+              allowInterruptSend={allowInterruptSend}
+              submittingSend={submittingSend}
+              onUploadFiles={handleUploadFiles}
+              onSendText={handleSendText}
+              onStop={handleStopGeneration}
+              fileInputRef={fileInputRef}
+              textareaRef={composerInputRef}
+              composerHandleRef={composerHandleRef}
+            />
+          )}
         </div>
       </footer>
         </div>

@@ -8,6 +8,7 @@ const DEFAULT_WEB_DOWNLOAD_PATH = '/api/app/web/download';
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const BUNDLE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,64}$/;
 const ENTRY_SCRIPT_RE = /^index-[A-Za-z0-9_-]{1,64}\.js$/;
+const SAFE_APP_VERSION_RE = /^[\x20-\x7e]{1,64}$/;
 
 export interface AndroidReleaseInfo {
   platform: string;
@@ -24,6 +25,7 @@ export interface AndroidReleaseInfo {
 
 export interface WebBundleReleaseInfo {
   platform: string;
+  app_version?: string;
   bundle_id: string;
   entry_script: string;
   file_name: string;
@@ -248,7 +250,7 @@ function normalizeReleaseInfo(raw: unknown): AndroidReleaseInfo | null {
   };
 }
 
-function normalizeWebBundleInfo(raw: unknown): WebBundleReleaseInfo | null {
+export function normalizeWebBundleInfo(raw: unknown): WebBundleReleaseInfo | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
   const platform = asStr(o.platform) ?? 'web';
@@ -266,8 +268,11 @@ function normalizeWebBundleInfo(raw: unknown): WebBundleReleaseInfo | null {
     console.warn('[AppUpdater] Ignored malformed web bundle release payload');
     return null;
   }
+  const rawAppVersion = asStr(o.app_version);
+  const appVersion = rawAppVersion && SAFE_APP_VERSION_RE.test(rawAppVersion) ? rawAppVersion : undefined;
   return {
     platform: 'web',
+    ...(appVersion ? { app_version: appVersion } : {}),
     bundle_id: bundleId,
     entry_script: entryScript,
     file_name: asStr(o.file_name) ?? `tide-town-${bundleId}.zip`,

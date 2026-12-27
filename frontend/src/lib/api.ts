@@ -3575,6 +3575,20 @@ export async function updateCharacter(
   return normalizeCharacter((raw.character ?? raw) as Record<string, unknown>);
 }
 
+export async function setCharacterEnabled(
+  charId: string,
+  enabled: boolean,
+): Promise<Character> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/api/characters/${encodeURIComponent(charId)}/enabled`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    },
+  );
+  return normalizeCharacter((raw.character ?? raw) as Record<string, unknown>);
+}
+
 // --- API Functions ---
 
 export const api = {
@@ -4085,6 +4099,7 @@ export const api = {
 
   createCharacter,
   updateCharacter,
+  setCharacterEnabled,
 
   deleteCharacter: (id: string) =>
     apiRequest<void>(`/api/characters/${encodeURIComponent(id)}`, { method: 'DELETE' }),

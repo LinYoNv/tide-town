@@ -45,6 +45,7 @@ export interface BuildMessageMenuInput {
   canBookmark?: boolean;
   sending?: boolean;
   busyMsgId?: number | null;
+  readOnlyArchived?: boolean;
 }
 
 export interface ContextMenuPoint {
@@ -119,10 +120,13 @@ export function buildMessageMenuGroups(input: BuildMessageMenuInput): MessageMen
   const bookmarked = Boolean(input.bookmarked);
   const bookmarkBusy = Boolean(input.bookmarkBusy);
   const canBookmark = input.canBookmark ?? true;
+  const readOnlyArchived = Boolean(input.readOnlyArchived);
   const mutationBusy = Boolean(input.sending) || (input.busyMsgId !== undefined && input.busyMsgId !== null);
 
-  const commonItems: MessageMenuItemSpec[] = [
-    {
+  const commonItems: MessageMenuItemSpec[] = [];
+
+  if (!readOnlyArchived) {
+    commonItems.push({
       id: 'reply',
       group: 'common',
       label: '引用',
@@ -130,18 +134,19 @@ export function buildMessageMenuGroups(input: BuildMessageMenuInput): MessageMen
       title: '引用这条消息',
       disabled: false,
       tone: 'default',
-    },
-    {
-      id: 'copy',
-      group: 'common',
-      label: copied ? '已复制' : '复制',
-      testId: 'msg-copy',
-      title: '复制消息正文',
-      disabled: false,
-      active: copied,
-      tone: 'default',
-    },
-  ];
+    });
+  }
+
+  commonItems.push({
+    id: 'copy',
+    group: 'common',
+    label: copied ? '已复制' : '复制',
+    testId: 'msg-copy',
+    title: '复制消息正文',
+    disabled: false,
+    active: copied,
+    tone: 'default',
+  });
 
   if (canBookmark) {
     commonItems.push({
@@ -167,47 +172,51 @@ export function buildMessageMenuGroups(input: BuildMessageMenuInput): MessageMen
   ];
 
   if (!isUser) {
+    const characterItems: MessageMenuItemSpec[] = [];
+    if (!readOnlyArchived) {
+      characterItems.push({
+        id: 'regenerate',
+        group: 'character',
+        label: '重说',
+        testId: 'msg-regenerate',
+        title: '重新生成这条回复',
+        disabled: mutationBusy,
+        tone: 'default',
+      });
+    }
+    characterItems.push({
+      id: 'inspect_prompt',
+      group: 'character',
+      label: '提示词',
+      testId: 'msg-inspect-prompt',
+      title: '查看本条回复的完整提示词与原始抓包',
+      disabled: false,
+      tone: 'default',
+    });
     groups.push({
       id: 'character',
       label: GROUP_LABELS.character,
+      items: characterItems,
+    });
+  }
+
+  if (!readOnlyArchived) {
+    groups.push({
+      id: 'danger',
+      label: GROUP_LABELS.danger,
       items: [
         {
-          id: 'regenerate',
-          group: 'character',
-          label: '重说',
-          testId: 'msg-regenerate',
-          title: '重新生成这条回复',
+          id: 'recall',
+          group: 'danger',
+          label: '撤回',
+          testId: 'msg-recall',
+          title: '撤回这条消息',
           disabled: mutationBusy,
-          tone: 'default',
-        },
-        {
-          id: 'inspect_prompt',
-          group: 'character',
-          label: '提示词',
-          testId: 'msg-inspect-prompt',
-          title: '查看本条回复的完整提示词与原始抓包',
-          disabled: false,
-          tone: 'default',
+          tone: 'danger',
         },
       ],
     });
   }
-
-  groups.push({
-    id: 'danger',
-    label: GROUP_LABELS.danger,
-    items: [
-      {
-        id: 'recall',
-        group: 'danger',
-        label: '撤回',
-        testId: 'msg-recall',
-        title: '撤回这条消息',
-        disabled: mutationBusy,
-        tone: 'danger',
-      },
-    ],
-  });
 
   return groups;
 }

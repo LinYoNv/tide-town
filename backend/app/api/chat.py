@@ -2795,6 +2795,53 @@ async def send_chat_message(
     )
 
 
+async def _assert_message_not_archived_disabled(
+    db: Database,
+    target_msg: dict[str, Any],
+    *,
+    action_label: str,
+) -> None:
+    """Reject mutations (recall / generate-image) targeting a disabled character's DM or authored message."""
+    room_key = str(target_msg.get("room_key") or "").strip()
+    sender_type = str(target_msg.get("sender_type") or "").strip()
+    sender_id = str(target_msg.get("sender_id") or "").strip()
+
+    check_cids: list[str] = []
+    if room_key.startswith("phone:dm:"):
+        dm_cid = room_key[len("phone:dm:") :].strip()
+        if dm_cid:
+            check_cids.append(dm_cid)
+    if sender_type == "character" and sender_id and sender_id not in check_cids:
+        check_cids.append(sender_id)
+
+    if not check_cids:
+        return
+
+    placeholders = ",".join("?" for _ in check_cids)
+    rows = await db.fetchall(
+        f"SELECT id, name, enabled FROM characters WHERE id IN ({placeholders})",
+        check_cids,
+    )
+    row_by_id = {str(r["id"]): r for r in rows}
+    for cid in check_cids:
+        row = row_by_id.get(cid)
+        if row is not None and not bool(row["enabled"]):
+            char_name = str(row["name"] or cid)
+            logger.info(
+                "Blocked %s on archived disabled character message: message_id=%s room_key=%s character_id=%s",
+                action_label,
+                target_msg.get("id"),
+                room_key,
+                cid,
+            )
+            raise AppError(
+                "ERR_CHARACTER_DISABLED",
+                f"「{char_name}」当前已停用封存，请先在角色页重新启用后再{action_label}",
+                status_code=409,
+                detail={"character_id": cid},
+            )
+
+
 @router.post("/chat/messages/{message_id}/recall")
 async def recall_chat_message(
     message_id: int,
@@ -2804,6 +2851,9 @@ async def recall_chat_message(
 ) -> dict[str, Any]:
     container = get_container(request)
     timeline = _get_timeline_service(request)
+    target = await timeline.get_message(message_id)
+    if target is not None:
+        await _assert_message_not_archived_disabled(container.db, target, action_label="撤回消息")
     recall_pair = body.recall_pair if body is not None else True
     result = await timeline.recall_message(message_id, recall_pair=recall_pair)
     if result.get("recalled_ids") and container.ws_hub is not None:
@@ -2951,6 +3001,9 @@ async def generate_chat_message_image(
             status_code=400,
         )
     timeline = _get_timeline_service(request)
+    target = await timeline.get_message(message_id)
+    if target is not None:
+        await _assert_message_not_archived_disabled(container.db, target, action_label="生成图片")
     mode = body.mode if body is not None else "auto"
     companion_char_ids = (
         await _resolve_same_room_companion_ids(container.db, message_id)

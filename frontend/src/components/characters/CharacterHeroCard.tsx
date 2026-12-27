@@ -6,16 +6,20 @@ import {
   DoorOpen,
   Download,
   Edit3,
+  History,
   Image as ImageIcon,
   Loader2,
   MapPin,
   MessageCircle,
   MoreHorizontal,
   Package,
+  PauseCircle,
+  PlayCircle,
   Trash2,
 } from 'lucide-react';
 import { StorybookAvatar } from '../StorybookAvatar';
 import { buildApiUrl } from '../../lib/api';
+import { CHARACTER_ARCHIVE_COPY } from '../../lib/characterArchive';
 import type { Character } from '../../lib/types';
 
 export interface CharacterHeroPreviewPayload {
@@ -28,6 +32,7 @@ export interface CharacterHeroCardProps {
   character: Character;
   onOpenRefDrawer: () => void;
   onEdit: () => void;
+  onToggleEnabled?: () => void | Promise<void>;
   onExport: () => void | Promise<void>;
   onExportPack?: () => void | Promise<void>;
   onDelete: () => void | Promise<void>;
@@ -35,6 +40,7 @@ export interface CharacterHeroCardProps {
   onOpenBondBook?: () => void;
   activeSection?: 'wardrobe' | 'persona' | 'schedule';
   onPreviewImage?: (payload: CharacterHeroPreviewPayload) => void;
+  togglingEnabled?: boolean;
   exporting?: boolean;
   exportingPack?: boolean;
   deleting?: boolean;
@@ -53,6 +59,7 @@ export function CharacterHeroCard({
   character,
   onOpenRefDrawer,
   onEdit,
+  onToggleEnabled,
   onExport,
   onExportPack,
   onDelete,
@@ -60,6 +67,7 @@ export function CharacterHeroCard({
   onOpenBondBook,
   activeSection,
   onPreviewImage,
+  togglingEnabled = false,
   exporting = false,
   exportingPack = false,
   deleting = false,
@@ -207,8 +215,10 @@ export function CharacterHeroCard({
   return (
     <section
       data-testid={`character-card-${character.id}`}
-      className={`bg-[#FFFDFA] border border-[#E8E0D5] rounded-3xl p-3.5 sm:p-5 shadow-[0_2px_16px_rgba(44,37,32,0.045)] ${
-        character.enabled ? '' : 'opacity-85'
+      className={`border rounded-3xl p-3.5 sm:p-5 shadow-[0_2px_16px_rgba(44,37,32,0.045)] ${
+        character.enabled
+          ? 'bg-[#FFFDFA] border-[#E8E0D5]'
+          : 'bg-[#FAF8F4] border-[#DFD7CA]'
       }`}
     >
       <div className="grid grid-cols-[92px_minmax(0,1fr)] sm:grid-cols-[116px_minmax(0,1fr)] gap-x-3.5 sm:gap-x-5 gap-y-3 items-start">
@@ -230,7 +240,9 @@ export function CharacterHeroCard({
                   alt={`${character.name} 角色立绘`}
                   decoding="async"
                   onError={() => setImgFailed(true)}
-                  className="w-full h-full object-cover object-top motion-safe:group-hover:scale-[1.03] motion-safe:transition-transform motion-safe:duration-200"
+                  className={`w-full h-full object-cover object-top motion-safe:group-hover:scale-[1.03] motion-safe:transition-transform motion-safe:duration-200 ${
+                    character.enabled ? '' : 'grayscale-[25%] opacity-90'
+                  }`}
                 />
               </button>
             ) : (
@@ -255,8 +267,8 @@ export function CharacterHeroCard({
         {/* Right Column Top: Identity, Status Indicators, Compact Actions, Bio, Location & Activity */}
         <div className="min-w-0 space-y-2">
           {/* Header Row */}
-          <div className="flex items-start justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 flex-1 pt-0.5">
+          <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1.5">
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-[84px] flex-1 pt-0.5">
               <h2 className="text-[15px] sm:text-lg font-bold text-[#2C2520] leading-snug break-words [text-wrap:balance]">
                 {character.name}
               </h2>
@@ -270,7 +282,7 @@ export function CharacterHeroCard({
                 </span>
               )}
 
-              {isAsleep && showRefImage && (
+              {character.enabled && isAsleep && showRefImage && (
                 <span
                   title="熟睡中"
                   className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#233348] text-[#FFD982] text-[10px] font-bold leading-none shrink-0"
@@ -279,7 +291,7 @@ export function CharacterHeroCard({
                 </span>
               )}
 
-              {isDrowsy && (
+              {character.enabled && isDrowsy && (
                 <span
                   title="有些犯困"
                   className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-[#EEF1F7] border border-[#D5DDE9] text-[#4A5D7A] text-[10px] font-medium leading-none shrink-0"
@@ -288,7 +300,7 @@ export function CharacterHeroCard({
                 </span>
               )}
 
-              {moodWhisper && (
+              {character.enabled && moodWhisper && (
                 <button
                   type="button"
                   data-testid="character-mood-toggle-btn"
@@ -308,20 +320,66 @@ export function CharacterHeroCard({
               )}
 
               {!character.enabled && (
-                <span className="px-1.5 py-0.5 rounded-md bg-[#EFE9DF] text-[#7D7066] text-[10px] font-medium leading-tight shrink-0">
-                  已停用
+                <span
+                  data-testid="character-archived-badge"
+                  className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-[#EAE4DA] border border-[#DBD2C4] text-[#594F46] text-[10px] font-semibold leading-tight shrink-0"
+                >
+                  {CHARACTER_ARCHIVE_COPY.archivedBadge}
                 </span>
               )}
             </div>
 
-            {/* Compact Top-Right Action Controls: Edit + Overflow Menu */}
-            <div className="flex items-center gap-1 shrink-0">
+            {/* Compact Top-Right Action Controls: Enable/Pause Toggle + Edit + Overflow Menu */}
+            <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+              {onToggleEnabled && (
+                <button
+                  type="button"
+                  data-testid="character-toggle-enabled-btn"
+                  disabled={togglingEnabled || deleting}
+                  aria-busy={togglingEnabled || undefined}
+                  aria-label={
+                    character.enabled
+                      ? `${CHARACTER_ARCHIVE_COPY.disableActionLabel}「${character.name}」`
+                      : `${CHARACTER_ARCHIVE_COPY.enableActionLabel}「${character.name}」`
+                  }
+                  onClick={() => void onToggleEnabled()}
+                  className={`inline-flex items-center justify-center gap-1.5 min-h-8 sm:min-h-9 px-2.5 sm:px-3 rounded-xl border text-xs font-semibold whitespace-nowrap disabled:opacity-55 cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS} ${
+                    character.enabled
+                      ? 'bg-[#F5EFE6] hover:bg-[#ECE3D4] border-[#DDD1BE] hover:border-[#C7B59C] text-[#55483D] hover:text-[#332A22]'
+                      : 'bg-[#B35B3D] hover:bg-[#9E4B30] border-[#A04E32] text-white shadow-2xs'
+                  }`}
+                >
+                  {togglingEnabled ? (
+                    <Loader2
+                      className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0"
+                      aria-hidden="true"
+                    />
+                  ) : character.enabled ? (
+                    <PauseCircle
+                      className="w-3.5 h-3.5 text-[#846A54] shrink-0"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <PlayCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>
+                    {togglingEnabled
+                      ? character.enabled
+                        ? CHARACTER_ARCHIVE_COPY.disablingLabel
+                        : CHARACTER_ARCHIVE_COPY.enablingLabel
+                      : character.enabled
+                        ? CHARACTER_ARCHIVE_COPY.disableActionLabel
+                        : CHARACTER_ARCHIVE_COPY.enableActionLabel}
+                  </span>
+                </button>
+              )}
+
               <button
                 type="button"
                 data-testid="character-edit-btn"
                 onClick={onEdit}
                 aria-label={`编辑「${character.name}」人设与资料`}
-                className={`inline-flex items-center justify-center gap-1 min-w-8 min-h-8 px-2 sm:px-2.5 rounded-xl bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#E8E0D5] hover:border-[#E2BFA9] text-xs font-medium text-[#534A43] hover:text-[#B35B3D] cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+                className={`inline-flex items-center justify-center gap-1 min-w-8 min-h-8 sm:min-h-9 px-2 sm:px-2.5 rounded-xl bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#E8E0D5] hover:border-[#E2BFA9] text-xs font-medium text-[#534A43] hover:text-[#B35B3D] cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS}`}
               >
                 <Edit3 className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
                 <span className="hidden sm:inline">编辑</span>
@@ -345,7 +403,7 @@ export function CharacterHeroCard({
                     setMoreMenuOpen(willOpen);
                   }}
                   onKeyDown={handleMoreBtnKeyDown}
-                  className={`inline-flex items-center justify-center min-w-8 min-h-8 p-1.5 rounded-xl border cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS} ${
+                  className={`inline-flex items-center justify-center min-w-8 min-h-8 sm:min-h-9 p-1.5 rounded-xl border cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS} ${
                     moreMenuOpen
                       ? 'bg-[#FCEEE8] border-[#E2BFA9] text-[#B35B3D]'
                       : 'bg-[#FAF7F2] hover:bg-[#F3ECE1] border-[#E8E0D5] text-[#6E6259] hover:text-[#2C2520]'
@@ -441,8 +499,23 @@ export function CharacterHeroCard({
             </div>
           </div>
 
+          {/* Archived Notice Banner */}
+          {!character.enabled && (
+            <div
+              data-testid="character-archived-notice"
+              role="status"
+              className="flex items-start gap-2 rounded-2xl bg-[#F3EFE8] border border-[#E1D8CA] px-3 py-2 text-xs text-[#594F46] leading-relaxed break-words"
+            >
+              <PauseCircle
+                className="w-3.5 h-3.5 text-[#7A6E63] shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1">{CHARACTER_ARCHIVE_COPY.heroArchivedNotice}</span>
+            </div>
+          )}
+
           {/* Expanded Full Mood Whisper Bubble (Mobile & Desktop friendly) */}
-          {moodWhisper && moodOpen && (
+          {character.enabled && moodWhisper && moodOpen && (
             <div
               id={moodBubbleId}
               data-testid="character-mood-bubble"
@@ -465,7 +538,7 @@ export function CharacterHeroCard({
 
           {/* Location Link Pill + Live Activity (Single Compact Row) */}
           <div className="flex items-center gap-1.5 text-[11px] min-w-0">
-            {character.room_id ? (
+            {character.enabled && character.room_id ? (
               <Link
                 to={`/room/${encodeURIComponent(character.room_id)}`}
                 data-testid="character-location-link"
@@ -480,16 +553,16 @@ export function CharacterHeroCard({
             ) : (
               <span
                 title={locationLabel}
-                className={`inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded-full bg-[#F4EFE6] border border-[#E6DDD0] text-[#7D7066] shrink-0 min-w-0 ${
-                  activityText ? 'max-w-[62%] sm:max-w-[55%]' : 'max-w-full'
+                className={`inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded-full bg-[#F4EFE6] border border-[#E6DDD0] text-[#6E6259] shrink-0 min-w-0 ${
+                  character.enabled && activityText ? 'max-w-[62%] sm:max-w-[55%]' : 'max-w-full'
                 }`}
               >
-                <MapPin className="w-3 h-3 text-[#9C8F84] shrink-0" aria-hidden="true" />
+                <MapPin className="w-3 h-3 text-[#8C7F74] shrink-0" aria-hidden="true" />
                 <span className="truncate">{locationLabel}</span>
               </span>
             )}
 
-            {activityText && (
+            {character.enabled && activityText && (
               <span
                 title={activityText}
                 className="text-[#7D7066] truncate min-w-0 flex-1"
@@ -505,13 +578,25 @@ export function CharacterHeroCard({
           <Link
             to={`/phone/${encodeURIComponent(character.id)}`}
             data-testid="character-quick-message-link"
-            className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-9 px-3 sm:px-3.5 py-1.5 rounded-full bg-[#FCEEE8] hover:bg-[#F7DFD3] border border-[#EBC5B3] text-xs font-semibold text-[#B35B3D] whitespace-nowrap motion-safe:transition-colors ${FOCUS_RING_CLS}`}
+            className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-9 px-3 sm:px-3.5 py-1.5 rounded-full border text-xs font-semibold whitespace-nowrap motion-safe:transition-colors ${FOCUS_RING_CLS} ${
+              character.enabled
+                ? 'bg-[#FCEEE8] hover:bg-[#F7DFD3] border-[#EBC5B3] text-[#9E4B30]'
+                : 'bg-[#F3EFE8] hover:bg-[#EAE3D8] border-[#DDD3C4] text-[#534A43]'
+            }`}
           >
-            <MessageCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>发消息</span>
+            {character.enabled ? (
+              <MessageCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <History className="w-3.5 h-3.5 text-[#7A6E63] shrink-0" aria-hidden="true" />
+            )}
+            <span>
+              {character.enabled
+                ? CHARACTER_ARCHIVE_COPY.heroActiveMessageLabel
+                : CHARACTER_ARCHIVE_COPY.heroArchivedMessageLabel}
+            </span>
           </Link>
 
-          {character.room_id && (
+          {character.enabled && character.room_id && (
             <Link
               to={`/room/${encodeURIComponent(character.room_id)}`}
               data-testid="character-quick-room-link"

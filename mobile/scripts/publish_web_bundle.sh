@@ -11,6 +11,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOBILE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 VERSION_PROPS="$MOBILE_DIR/android/version.properties"
+CONFIG_PY="$REPO_DIR/backend/app/config.py"
+CHANGELOG_MD="$REPO_DIR/CHANGELOG.md"
 ENV_FILE="${RP_TOWN_ENV_FILE:-/etc/rp-town/rp-town.env}"
 
 read_env_file_key() {
@@ -80,7 +82,9 @@ DEFAULT_KEEP="2"
 DIST_DIR="$DEFAULT_DIST"
 RELEASES_DIR="$DEFAULT_RELEASES_DIR"
 MIN_NATIVE_CODE=""
+APP_VERSION=""
 CHANGELOG=""
+CHANGELOG_EXPLICIT=0
 KEEP="$DEFAULT_KEEP"
 
 usage() {
@@ -90,8 +94,9 @@ Usage: $0 [options]
 Options:
   --dist <dir>               Built frontend dist directory (default: $DEFAULT_DIST)
   --releases-dir <dir>       Target releases directory (default: $DEFAULT_RELEASES_DIR)
+  --app-version <ver>        App semantic version written to web-latest.json (default: APP_VERSION from backend/app/config.py)
   --min-native-code <n>      Minimum Android native versionCode (default: VERSION_CODE from mobile/android/version.properties)
-  --changelog <text>         Release changelog text (default: empty)
+  --changelog <text>         Release changelog text (default: auto-extracted summary from CHANGELOG.md)
   --keep <n>                 Number of newest web bundle .zip files to retain (default: $DEFAULT_KEEP, >= 1)
   -h, --help                 Show this help message
 EOF
@@ -133,13 +138,24 @@ while [[ $# -gt 0 ]]; do
             MIN_NATIVE_CODE="${1#*=}"
             shift
             ;;
+        --app-version)
+            require_value "$@"
+            APP_VERSION="$2"
+            shift 2
+            ;;
+        --app-version=*)
+            APP_VERSION="${1#*=}"
+            shift
+            ;;
         --changelog)
             require_value "$@"
             CHANGELOG="$2"
+            CHANGELOG_EXPLICIT=1
             shift 2
             ;;
         --changelog=*)
             CHANGELOG="${1#*=}"
+            CHANGELOG_EXPLICIT=1
             shift
             ;;
         --keep)
@@ -217,6 +233,204 @@ MIN_NATIVE_CODE="${MIN_NATIVE_CODE%$'\r'}"
 if [[ ! "$MIN_NATIVE_CODE" =~ ^[1-9][0-9]*$ ]]; then
     echo "[ERROR] --min-native-code must be a positive integer (>= 1), got: $MIN_NATIVE_CODE" >&2
     exit 1
+fi
+
+if [[ -z "$APP_VERSION" ]]; then
+    if [[ ! -f "$CONFIG_PY" ]]; then
+        echo "[ERROR] --app-version omitted and config.py not found: $CONFIG_PY" >&2
+        exit 1
+    fi
+    APP_VERSION="$(python3 - "$CONFIG_PY" <<'PYEOF'
+import re
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    for line in fh:
+        m = re.match(r"""^\s*APP_VERSION\s*(?::\s*str\s*)?=\s*["']([^"'\r\n]+)["']""", line)
+        if m:
+            ver = m.group(1).strip()
+            if ver:
+                print(ver)
+                sys.exit(0)
+
+print("[ERROR] Failed to parse APP_VERSION from backend/app/config.py", file=sys.stderr)
+sys.exit(1)
+PYEOF
+)"
+fi
+
+APP_VERSION="${APP_VERSION%$'\r'}"
+APP_VERSION="$(python3 - "$APP_VERSION" <<'PYEOF'
+import re
+import sys
+
+raw = sys.argv[1]
+ver = raw.strip().lstrip("vV").strip()
+if not ver or not re.fullmatch(r"[\x20-\x7e]{1,64}", ver):
+    print(f"[ERROR] Invalid --app-version (must be 1..64 printable ASCII chars): {raw!r}", file=sys.stderr)
+    sys.exit(1)
+print(ver)
+PYEOF
+)"
+
+if (( CHANGELOG_EXPLICIT == 0 )) || [[ -z "${CHANGELOG//[[:space:]]/}" ]]; then
+    CHANGELOG="$(python3 - "$CHANGELOG_MD" "$APP_VERSION" <<'PYEOF'
+import re
+import sys
+
+changelog_path = sys.argv[1]
+target_version = sys.argv[2].strip().lstrip("vV")
+MAX_CHARS = 580
+
+
+def fallback() -> str:
+    return f"v{target_version} 界面热更新"
+
+
+try:
+    with open(changelog_path, "r", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+except OSError as exc:
+    print(
+        f"[WARN] Could not read {changelog_path} ({exc}); using fallback changelog summary",
+        file=sys.stderr,
+    )
+    print(fallback())
+    sys.exit(0)
+
+section_re = re.compile(r"^##\s+\[([^\]]+)\](?:\s*-\s*(\d{4}-\d{2}-\d{2}))?")
+sections: list[tuple[str, str, list[str]]] = []
+cur_ver = ""
+cur_date = ""
+cur_lines: list[str] | None = None
+
+for line in lines:
+    m = section_re.match(line.strip())
+    if m:
+        if cur_lines is not None:
+            sections.append((cur_ver, cur_date, cur_lines))
+        ver_label = m.group(1).strip()
+        if ver_label.lower() == "unreleased":
+            cur_lines = None
+            cur_ver = ""
+            cur_date = ""
+        else:
+            cur_ver = ver_label.lstrip("vV")
+            cur_date = (m.group(2) or "").strip()
+            cur_lines = []
+    elif cur_lines is not None:
+        if line.strip() == "---":
+            sections.append((cur_ver, cur_date, cur_lines))
+            cur_lines = None
+            cur_ver = ""
+            cur_date = ""
+        else:
+            cur_lines.append(line)
+
+if cur_lines is not None:
+    sections.append((cur_ver, cur_date, cur_lines))
+
+chosen = next((sec for sec in sections if sec[0] == target_version), None)
+if chosen is None:
+    print(
+        f"[WARN] Release section [{target_version}] not found in {changelog_path}; using fallback changelog summary",
+        file=sys.stderr,
+    )
+    print(fallback())
+    sys.exit(0)
+
+sec_ver, sec_date, sec_lines = chosen
+header = f"v{sec_ver}（{sec_date}）" if sec_date else f"v{sec_ver}"
+
+
+def simplify_group(raw_title: str) -> str:
+    t = raw_title.strip()
+    low = t.lower()
+    if low.startswith("added") or "新增" in t:
+        return "新增"
+    if low.startswith("changed") or "演进" in t or "优化" in t:
+        return "优化"
+    if low.startswith("fixed") or "修复" in t:
+        return "修复"
+    return re.sub(r"[`*]", "", t).strip() or "更新"
+
+
+def clean_text(text: str) -> str:
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.rstrip("：:；;。.")
+
+
+groups: list[tuple[str, list[str]]] = []
+current_items: list[str] | None = None
+
+for line in sec_lines:
+    if line.startswith("### "):
+        current_items = []
+        groups.append((simplify_group(line[4:]), current_items))
+        continue
+    m_bullet = re.match(r"^[-*]\s+(.+)$", line)
+    if m_bullet:
+        body = m_bullet.group(1).strip()
+        m_bold = re.match(r"^\*\*(.+?)\*\*", body)
+        if m_bold:
+            title = clean_text(m_bold.group(1))
+        else:
+            clause = re.split(r"[：:。]", body, maxsplit=1)[0]
+            title = clean_text(clause)[:48]
+        if title:
+            if current_items is None:
+                current_items = []
+                groups.append(("更新", current_items))
+            current_items.append(title)
+
+full_lines: list[str] = [header]
+for label, items in groups:
+    if not items:
+        continue
+    full_lines.append(f"【{label}】")
+    for item in items:
+        full_lines.append(f"· {item}")
+
+if len(full_lines) == 1:
+    print(fallback())
+    sys.exit(0)
+
+full_text = "\n".join(full_lines)
+if len(full_text) <= MAX_CHARS:
+    print(full_text)
+    sys.exit(0)
+
+footer = "· 更多细节见完整 CHANGELOG.md"
+budget = MAX_CHARS - len(footer) - 1
+packed: list[str] = [header]
+truncated = False
+
+for label, items in groups:
+    if not items:
+        continue
+    group_hdr = f"【{label}】"
+    first_bullet = f"· {items[0]}"
+    if len("\n".join(packed + [group_hdr, first_bullet])) > budget:
+        truncated = True
+        break
+    packed.append(group_hdr)
+    for item in items:
+        bullet = f"· {item}"
+        if len("\n".join(packed + [bullet])) > budget:
+            truncated = True
+            break
+        packed.append(bullet)
+    if truncated:
+        break
+
+if truncated:
+    packed.append(footer)
+
+print("\n".join(packed) if len(packed) > 1 else fallback())
+PYEOF
+)"
 fi
 
 UTC_DATE="$(date -u +"%Y%m%d")"
@@ -387,6 +601,7 @@ chmod 600 "$TARGET_ZIP"
 
 python3 - \
     "$TMP_JSON" \
+    "$APP_VERSION" \
     "$BUNDLE_ID" \
     "$ENTRY_SCRIPT" \
     "$FILE_NAME" \
@@ -401,14 +616,15 @@ import sys
 out_path = sys.argv[1]
 payload = {
     "platform": "web",
-    "bundle_id": sys.argv[2],
-    "entry_script": sys.argv[3],
-    "file_name": sys.argv[4],
-    "size_bytes": int(sys.argv[5]),
-    "sha256": sys.argv[6],
-    "min_native_version_code": int(sys.argv[7]),
-    "built_at": sys.argv[8],
-    "changelog": sys.argv[9],
+    "app_version": sys.argv[2],
+    "bundle_id": sys.argv[3],
+    "entry_script": sys.argv[4],
+    "file_name": sys.argv[5],
+    "size_bytes": int(sys.argv[6]),
+    "sha256": sys.argv[7],
+    "min_native_version_code": int(sys.argv[8]),
+    "built_at": sys.argv[9],
+    "changelog": sys.argv[10],
 }
 
 with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
@@ -451,5 +667,5 @@ for _, name, path in to_prune:
         print(f"[WARN] Failed to prune old web bundle {name}: {exc}", file=sys.stderr)
 PYEOF
 
-echo "[OK] Published $TARGET_ZIP ($SIZE_BYTES bytes, entry=$ENTRY_SCRIPT) -> $LATEST_JSON" >&2
+echo "[OK] Published $TARGET_ZIP (v$APP_VERSION, $SIZE_BYTES bytes, entry=$ENTRY_SCRIPT) -> $LATEST_JSON" >&2
 cat "$LATEST_JSON"

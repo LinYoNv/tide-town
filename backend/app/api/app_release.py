@@ -31,7 +31,7 @@ else:
         JSONResponse = Any
 
 from app.auth.deps import get_container, require_auth
-from app.config import AppError, Settings
+from app.config import APP_VERSION, AppError, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -103,10 +103,12 @@ class WebBundleRelease:
     changelog: str
     file_path: Path
     stat_result: os.stat_result
+    app_version: str = ""
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "platform": self.platform,
+            "app_version": self.app_version or APP_VERSION,
             "bundle_id": self.bundle_id,
             "entry_script": self.entry_script,
             "file_name": self.file_name,
@@ -432,6 +434,19 @@ def load_web_bundle_release(settings: Settings) -> WebBundleRelease | None:
         logger.warning("Invalid Web bundle release changelog type=%s", type(changelog).__name__)
         return None
 
+    raw_app_version = data.get("app_version")
+    if raw_app_version is None:
+        app_version = ""
+    elif (
+        not isinstance(raw_app_version, str)
+        or not raw_app_version.strip()
+        or not _SAFE_VERSION_NAME_RE.fullmatch(raw_app_version)
+    ):
+        logger.warning("Invalid Web bundle release app_version=%r", raw_app_version)
+        return None
+    else:
+        app_version = raw_app_version.strip()
+
     artifact = _resolve_verified_artifact(
         settings.releases_dir,
         releases_root,
@@ -455,6 +470,7 @@ def load_web_bundle_release(settings: Settings) -> WebBundleRelease | None:
         changelog=changelog,
         file_path=resolved_zip,
         stat_result=zip_stat,
+        app_version=app_version,
     )
 
 

@@ -10,12 +10,14 @@ import {
 } from 'react';
 import {
   Calendar,
+  CalendarClock,
   ChevronLeft,
   ChevronRight,
   Crosshair,
   GitCompareArrows,
   Loader2,
   MoreHorizontal,
+  PauseCircle,
   Play,
   RefreshCw,
   Sparkles,
@@ -42,6 +44,7 @@ import {
   shiftDateStr,
 } from '../schedule/scheduleHelpers';
 import { ApiError, api } from '../../lib/api';
+import { CHARACTER_ARCHIVE_COPY } from '../../lib/characterArchive';
 import type {
   BackgroundTickResult,
   Character,
@@ -757,7 +760,7 @@ export function CharacterSchedulePanel({
   };
 
   const handleGenerate = async (forceUnlocked: boolean) => {
-    if (!characterId || isBusyGenerating) return;
+    if (!characterId || !character.enabled || isBusyGenerating) return;
     const [targetCharId, targetDate, charName] = [characterId, selectedDate, character.name];
     setGenerating(true);
     try {
@@ -957,6 +960,13 @@ export function CharacterSchedulePanel({
 
   const handleInviteSlot = async (slot: ScheduleSlot, fromDrawer = false) => {
     if (!characterId || invitingSlotId !== null) return;
+    if (!character.enabled) {
+      pushToast({
+        type: 'info',
+        message: '该角色当前已停用封存，重新启用后即可发起日程约定',
+      });
+      return;
+    }
     const [targetCharId, targetDate, targetCharName] = [characterId, selectedDate, character.name];
     setInvitingSlotId(slot.id);
     if (fromDrawer) setModalFeedback(null);
@@ -1159,7 +1169,7 @@ export function CharacterSchedulePanel({
       icon: generating ? Loader2 : Sparkles,
       iconCls: `text-[#C86D4E] ${generating ? 'motion-safe:animate-spin' : ''}`,
       itemCls: 'text-[#2C2520] hover:bg-[#FCEEE8] hover:text-[#B35B3D]',
-      disabled: !characterId || isBusyGenerating,
+      disabled: !characterId || !character.enabled || isBusyGenerating,
       onClick: () => void handleGenerate(hasExistingSlots),
     },
     {
@@ -1374,8 +1384,13 @@ export function CharacterSchedulePanel({
       </div>
 
       {!character.enabled && (
-        <div className="px-3.5 py-2 rounded-2xl bg-[#F4EFE6] border border-[#E6DDD0] text-xs text-[#6E6259]">
-          该角色当前已停用，后台不会自动推进日程；你仍可查看或手动管理她的日程安排。
+        <div
+          data-testid="schedule-archived-notice"
+          role="status"
+          className="flex items-start gap-2 px-3.5 py-2.5 rounded-2xl bg-[#F3EFE8] border border-[#E1D8CA] text-xs text-[#594F46] leading-relaxed"
+        >
+          <PauseCircle className="w-4 h-4 text-[#7A6E63] shrink-0 mt-0.5" aria-hidden="true" />
+          <span className="min-w-0 flex-1">{CHARACTER_ARCHIVE_COPY.scheduleArchivedNotice}</span>
         </div>
       )}
 
@@ -1411,34 +1426,62 @@ export function CharacterSchedulePanel({
         </div>
 
         <div className="min-w-0">
-          <ScheduleTimelineView
-            characterId={character.id}
-            characterName={character.name}
-            characterRoomId={character.room_id}
-            selectedDate={selectedDate}
-            todayStr={todayStr}
-            isToday={isToday}
-            nowMinutes={nowMinutes}
-            slots={currentSlots}
-            revisionsByHour={revisionsByHour}
-            loading={loading && !currentSchedule}
-            generating={generating}
-            userRoomId={userRoomId}
-            userBadgeName={userBadgeName}
-            charNameMap={charNameMap}
-            resolveLocationLabel={resolveLocationLabel}
-            invitingSlotId={invitingSlotId}
-            inviteReadyBySlotId={activeInviteReadyBySlotId}
-            showPast={showPast}
-            onToggleShowPast={setShowPast}
-            onGenerateSchedule={() => handleGenerate(false)}
-            onInviteSlot={handleInviteSlot}
-            onManageSlot={(slot) => setModal({ kind: 'drawer', slotId: slot.id })}
-            onOpenRevisionDiff={(hour) => setModal({ kind: 'diff', hour })}
-            onDismissInviteBanner={handleDismissInviteBanner}
-            registerHourRef={registerHourRef}
-            registerSubSlotRef={registerSubSlotRef}
-          />
+          {!character.enabled && currentSlots.length === 0 && !(loading && !currentSchedule) ? (
+            <div
+              data-testid="schedule-empty-state"
+              className="bg-[#FAF8F4] border border-[#E2D9CB] rounded-3xl p-8 sm:p-10 text-center space-y-3.5 shadow-[0_4px_18px_rgba(44,37,32,0.03)]"
+            >
+              <div className="w-12 h-12 rounded-2xl bg-[#EFEAE2] border border-[#DDD4C7] text-[#7A6E63] mx-auto flex items-center justify-center">
+                <CalendarClock className="w-6 h-6" aria-hidden="true" />
+              </div>
+              <div className="space-y-1.5">
+                <h3 className="text-base font-bold text-[#2C2520]">
+                  {character.name}在 {selectedDate} 暂无日程记录
+                </h3>
+                <p className="text-xs text-[#594F46] max-w-md mx-auto leading-relaxed">
+                  {CHARACTER_ARCHIVE_COPY.scheduleArchivedNotice}
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="schedule-empty-generate-btn"
+                disabled
+                className={`min-h-10 inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-full bg-[#E8E1D6] border border-[#D8CFC1] text-[#6E6259] text-xs font-semibold opacity-75 cursor-not-allowed ${FOCUS_RING}`}
+              >
+                <PauseCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{CHARACTER_ARCHIVE_COPY.scheduleEmptyGenerateDisabledLabel}</span>
+              </button>
+            </div>
+          ) : (
+            <ScheduleTimelineView
+              characterId={character.id}
+              characterName={character.name}
+              characterRoomId={character.room_id}
+              selectedDate={selectedDate}
+              todayStr={todayStr}
+              isToday={isToday}
+              nowMinutes={nowMinutes}
+              slots={currentSlots}
+              revisionsByHour={revisionsByHour}
+              loading={loading && !currentSchedule}
+              generating={generating}
+              userRoomId={userRoomId}
+              userBadgeName={userBadgeName}
+              charNameMap={charNameMap}
+              resolveLocationLabel={resolveLocationLabel}
+              invitingSlotId={invitingSlotId}
+              inviteReadyBySlotId={activeInviteReadyBySlotId}
+              showPast={showPast}
+              onToggleShowPast={setShowPast}
+              onGenerateSchedule={() => handleGenerate(false)}
+              onInviteSlot={handleInviteSlot}
+              onManageSlot={(slot) => setModal({ kind: 'drawer', slotId: slot.id })}
+              onOpenRevisionDiff={(hour) => setModal({ kind: 'diff', hour })}
+              onDismissInviteBanner={handleDismissInviteBanner}
+              registerHourRef={registerHourRef}
+              registerSubSlotRef={registerSubSlotRef}
+            />
+          )}
         </div>
       </div>
 
@@ -1455,7 +1498,7 @@ export function CharacterSchedulePanel({
             : undefined
         }
         canInvite={
-          drawerSlot
+          character.enabled && drawerSlot
             ? isSlotFutureOrCurrent(drawerSlot, nowMinutes, isToday, selectedDate, todayStr)
             : false
         }

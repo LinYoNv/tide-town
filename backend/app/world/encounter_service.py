@@ -720,6 +720,67 @@ class RoomEncounterService:
             clean_new,
         )
 
+    def cancel_for_character(
+        self,
+        character_id: str,
+        *,
+        reason: str = "character_disabled",
+    ) -> int:
+        """Remove pending debounced encounter arrivals and cancel active orchestrator encounters for ``character_id``."""
+        cid = str(character_id or "").strip()
+        if not cid:
+            return 0
+
+        dropped_pending = 0
+        cancelled_timers = 0
+        for room_id in list(self._pending_by_room.keys()):
+            events = self._pending_by_room.get(room_id) or []
+            kept = [ev for ev in events if ev.character_id != cid]
+            removed = len(events) - len(kept)
+            if removed <= 0:
+                continue
+            dropped_pending += removed
+            if kept:
+                self._pending_by_room[room_id] = kept
+            else:
+                self._pending_by_room.pop(room_id, None)
+                timer = self._timer_tasks.pop(room_id, None)
+                if timer is not None and not timer.done():
+                    timer.cancel()
+                    cancelled_timers += 1
+
+        self._last_casual_triggered_at_by_char.pop(cid, None)
+        for key in [k for k in self._seen_arrival_keys if k[0] == cid]:
+            self._seen_arrival_keys.pop(key, None)
+
+        orch_cancelled = 0
+        orch = self.turn_orchestrator
+        if orch is not None:
+            cancel_char_fn = getattr(orch, "cancel_character_encounters", None)
+            if callable(cancel_char_fn):
+                try:
+                    orch_cancelled = int(cancel_char_fn(cid, reason=reason) or 0)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed cancelling orchestrator encounters for character_id=%s (reason=%s): %r",
+                        cid,
+                        reason,
+                        exc,
+                    )
+
+        total = dropped_pending + orch_cancelled
+        if total > 0 or cancelled_timers > 0:
+            logger.info(
+                "Cancelled room encounters for character_id=%s (reason=%s): "
+                "dropped_pending=%d cancelled_timers=%d orch_cancelled=%d",
+                cid,
+                reason,
+                dropped_pending,
+                cancelled_timers,
+                orch_cancelled,
+            )
+        return total
+
     async def on_room_arrival(self, event: Any) -> None:
         """0ms pre-filter and room-level 2.0s debounce queueing entry for any RoomArrivalEvent."""
         if self._stopping:

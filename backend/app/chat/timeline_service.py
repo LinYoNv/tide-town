@@ -1665,11 +1665,46 @@ class TimelineService:
                 ) as cur:
                     following = await cur.fetchall()
 
+                following_char_rows = []
                 for frow in following:
                     if frow["sender_type"] == "user":
                         break
                     if frow["sender_type"] == "character":
-                        to_recall_rows.append(frow)
+                        following_char_rows.append(frow)
+
+                disabled_cids: set[str] = set()
+                if following_char_rows:
+                    f_cids = sorted(
+                        {
+                            str(r["sender_id"]).strip()
+                            for r in following_char_rows
+                            if r["sender_id"]
+                        }
+                    )
+                    if f_cids:
+                        ph = ",".join("?" for _ in f_cids)
+                        async with conn.execute(
+                            f"SELECT id, enabled FROM characters WHERE id IN ({ph})",
+                            tuple(f_cids),
+                        ) as ccur:
+                            crows = await ccur.fetchall()
+                        disabled_cids = {
+                            str(cr["id"]) for cr in crows if not bool(cr["enabled"])
+                        }
+
+                for frow in following_char_rows:
+                    fcid = str(frow["sender_id"] or "").strip()
+                    if fcid and fcid in disabled_cids:
+                        logger.info(
+                            "Preserved archived character reply during recall_pair: "
+                            "user_message_id=%s skipped_reply_id=%s character_id=%s room_key=%s",
+                            message_id,
+                            frow["id"],
+                            fcid,
+                            target["room_key"],
+                        )
+                        continue
+                    to_recall_rows.append(frow)
 
             recalled_ids: list[int] = []
             affected_chars: set[str] = set()
@@ -1692,6 +1727,16 @@ class TimelineService:
                     f"UPDATE generated_images SET message_id = NULL WHERE message_id IN ({placeholders})",
                     tuple(recalled_ids),
                 )
+
+            if affected_chars:
+                sorted_affected = sorted(affected_chars)
+                ph_a = ",".join("?" for _ in sorted_affected)
+                async with conn.execute(
+                    f"SELECT id FROM characters WHERE id IN ({ph_a}) AND enabled = 0",
+                    tuple(sorted_affected),
+                ) as dcur:
+                    disabled_affected = {str(dr["id"]) for dr in await dcur.fetchall()}
+                affected_chars.difference_update(disabled_affected)
 
             for cid in sorted(affected_chars):
                 await conn.execute(

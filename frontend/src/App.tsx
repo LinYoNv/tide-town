@@ -10,6 +10,7 @@ import {
 import { Layout } from './components/Layout';
 import { LoginGate } from './components/LoginGate';
 import { normalizeCharacterTransit } from './lib/api';
+import { parseCharacterEnabledChangedEvent } from './lib/characterArchive';
 import {
   isNativeCapacitor,
   registerDeepLinkListener,
@@ -306,6 +307,17 @@ function AppShell() {
             });
           }
           void refreshWorld();
+          break;
+        }
+        case 'character.enabled_changed': {
+          const parsed = parseCharacterEnabledChangedEvent(msg);
+          if (parsed && !parsed.enabled) {
+            clearCharacterTransit(parsed.characterId);
+            if (useAppStore.getState().movedNotice?.character_id === parsed.characterId) {
+              setMovedNotice(null);
+            }
+          }
+          void refreshWorld({ immediate: true });
           break;
         }
         case 'schedule.updated':

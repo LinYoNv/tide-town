@@ -9,10 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-> **主干持续演进（`v1.1.0` 之后）** —— 引入全局专用决策模型体系（SystemOne / Jev 与 Gemini Decisions）、OneBot v11 QQ 手机桥接、用户委托小剧场与实景房间旁观（DB v16）、按需 15 分钟精细排班与同居合餐协调、60 秒准点约定履约闭环、切场景前穿衣规整判定以及客厅刷视频分享 / `<move>` 极速赴约 / 到场偶遇等一系列活人感与稳定性升级。
+---
+
+## [1.2.0] - 2026-12-27
+
+> **正式版重磅更新（v1.2.0）** —— 引入全局专用决策模型体系（SystemOne / Jev 与 Gemini Decisions）、OneBot v11 QQ 手机桥接、用户委托小剧场与实景房间旁观（DB v16）、角色一键停用封存、按需 15 分钟精细排班与同居合餐协调、60 秒准点约定履约闭环、切场景前穿衣规整判定、客厅刷视频分享 / `<move>` 极速赴约 / 到场偶遇，并全面打通小版本号与 2 秒 Web OTA 更新日志展示链路。
 
 ### Added（新增能力）
 
+- **角色一键停用封存（休眠/唤醒）**：
+  - 角色管理页支持一键停用与重新启用角色；停用后立即中止该角色的全部后台自主活动、在途步行/穿衣准备、定向互动与待履约约定并实时同步前端状态；
+  - 停用期间原样封存全部记忆、向量、聊天记录、日记与衣橱数据零删除，手机页支持折叠只读回顾旧聊天，并可随时一键唤醒恢复小镇生活。
 - **切场景/出门前穿衣规整判定与穿衣准备期**：
   - 角色切换场景或出门前自动评估当前穿搭是否处于未着衣、衣衫不整或穿睡衣外出状态；若需整理或换装，角色在准备阶段仍位于原房间完成整理或换上应季外出服（同步广播 `outfit.updated`）后再动身，极速邀约会压缩穿衣准备及步行耗时，决策兜底采用有限超时 fail-open，关闭步行或将对应穿衣耗时设为 `0` 时按配置策略执行；
   - 前端地图与顶栏实时展示角色穿衣准备状态，实时提示词同步感知当前整理/换装过程；
@@ -48,12 +55,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed（演进与优化）
 
+- **QQ 单小号桥接路由与标名优化**：
+  - 单小号共享私聊窗自动跟随最近发消息的角色并持久化当前焦点，同时支持长按引用历史消息精准路由给原发信角色，引用已停用角色时礼貌提示不串人；
+  - 多角色共用私聊窗时，全员（含默认角色与主动视频分享）强制标注 `【角色名】` 前缀，避免共享会话混淆。
 - **日程、穿搭与记忆后台健壮性提升**：
   - 放宽单角色日程生成与主动草稿超时（150s / 30s），回填真实子时段与分段统计至 `llm_call_traces`；为每日自由穿搭推导可读名称，并约束日常排班不过度穿着礼服；
   - 新生成的每日日记自动执行向量化嵌入（10s 本地超时），并提供非破坏性缺失向量补算能力（`backfill_missing_embeddings`）；
   - `TvDiscoverService` 分享文案起草支持从 `utility_default` 平滑回落至 `backstage`；同轮拌嘴接力按 `char_id` 去重延迟后处理决策钩子，并将后处理决策超时提升至 `6s`。
 - **决策客户端与人设质检安全加固**：
   - 加固 `decision_client.py` 与 `persona_judge.py` 对部分显式拒答、超长整数 JSON 与截断 JSON 的线性词法容错及写锁防争用，确保全部新增日志与错误码严格脱敏。
+- **版本号与 2 秒 Web OTA 更新日志全链路同步**：
+  - 统一同步前后端与文档版本号至 `v1.2.0`，`publish_web_bundle.sh` 与 `/api/app/web/latest` 自动携带 `app_version` 并默认从 `CHANGELOG.md` 提取简洁更新摘要；
+  - 设置页「应用版本与在线更新」卡片准确区分当前界面热更新版本与原生 APK 壳版本，已最新且热更新运行中时直接展示当前版本改动，旧原生安装包信息收纳折叠不再喧宾夺主。
 
 ### Fixed（问题修复与加固）
 
@@ -182,6 +195,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 零硬编码私有域名、私有 IP 或第三方中转地址：前端地址与快捷预设通过 `frontend/.env.local` 或 App 内动态配置，Android 明文主机白名单通过 `mobile/android/local.properties`（`rp.cleartextHosts`）构建期校验注入；
   - 配套 Ubuntu 一键幂等部署脚本（`deploy.sh --dry-run` / `deploy.sh`）、Caddy 托管块无损合并、私有 `deny-all` `ntfy` 模板与 SQLite 在线备份/恢复脚本。
 
-[Unreleased]: https://github.com/LinYoNv/tide-town/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/LinYoNv/tide-town/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/LinYoNv/tide-town/releases/tag/v1.2.0
 [1.1.0]: https://github.com/LinYoNv/tide-town/releases/tag/v1.1.0
 [1.0.0]: https://github.com/LinYoNv/tide-town/releases/tag/v1.0.0

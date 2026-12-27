@@ -1,7 +1,7 @@
 """Dedicated regression test suite for multi-turn AIR relay (pure decision models) & safe disable-thinking.
 
 Covers:
-1. Version & default relay config contract (`APP_VERSION == "1.1.0"`, pure decision timeout/constants, old-DB safe defaults)
+1. Version & default relay config contract (`APP_VERSION == "1.2.0"`, pure decision timeout/constants, old-DB safe defaults)
 2. 2-resident banter (`A -> B -> A`), per-speaker cap=2, strict no consecutive `A -> A`,
    independent multi-bubble persistence/draft isolation, and `air_allow_banter=False` 0ms stop
 3. 3+ resident multi-turn relay (`A -> B -> C` & `A -> B -> C -> A` under `air_max_bot_chain=3`)
@@ -659,8 +659,8 @@ async def _close_relay_env(env: dict[str, Any]) -> None:
 
 @pytest.mark.asyncio
 async def test_v1_0_0_version_and_default_relay_config_contract(tmp_path: Path) -> None:
-    """Verify APP_VERSION == '1.1.0', pure decision relay defaults, clamping, and old-DB missing-row fallback."""
-    assert APP_VERSION == "1.1.0"
+    """Verify APP_VERSION == '1.2.0', pure decision relay defaults, clamping, and old-DB missing-row fallback."""
+    assert APP_VERSION == "1.2.0"
     assert DEFAULT_MAX_BOT_CHAIN == 2
     assert MAX_BOT_CHAIN_HARD_LIMIT == 4
     assert DEFAULT_ALLOW_BANTER is True

@@ -399,6 +399,23 @@ async def generate_schedules(
     local_now = await _resolve_request_local_now(request)
 
     if body.character_id:
+        container = get_container(request)
+        char_row = await container.db.fetchone(
+            "SELECT id, name, enabled FROM characters WHERE id = ?",
+            (body.character_id,),
+        )
+        if char_row is not None and not bool(char_row["enabled"]):
+            logger.info(
+                "POST /api/schedules/generate rejected disabled character: character_id=%s date=%s",
+                body.character_id,
+                target_date,
+            )
+            raise AppError(
+                "ERR_CHARACTER_DISABLED",
+                f"「{char_row['name']}」当前已停用封存，请先在角色页重新启用后再生成日程",
+                status_code=409,
+                detail={"character_id": body.character_id},
+            )
         return await svc.generate_daily_schedule(
             body.character_id,
             local_date=target_date,
@@ -638,10 +655,23 @@ async def invite_character_schedule(
     char_id = body.character_id.strip()
     if not char_id:
         raise AppError("ERR_INVALID_CHARACTER", "character_id 不能为空", status_code=400)
-    char_row = await db.fetchone("SELECT id, name FROM characters WHERE id = ?", (char_id,))
+    char_row = await db.fetchone("SELECT id, name, enabled FROM characters WHERE id = ?", (char_id,))
     if char_row is None:
         raise AppError("ERR_CHARACTER_NOT_FOUND", f"角色不存在：{char_id}", status_code=404)
     char_name = str(char_row["name"])
+    if not bool(char_row["enabled"]):
+        logger.info(
+            "invite_character_schedule rejected disabled character: character_id=%s date=%s hour=%d",
+            char_id,
+            body.date,
+            body.hour,
+        )
+        raise AppError(
+            "ERR_CHARACTER_DISABLED",
+            f"「{char_name}」当前已停用封存，请先在角色页重新启用后再邀约",
+            status_code=409,
+            detail={"character_id": char_id},
+        )
 
     tz_name = str(await db.get_config("system_timezone", container.settings.system_timezone) or "Asia/Shanghai")
     local_now = get_local_now(tz_name)

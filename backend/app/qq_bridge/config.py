@@ -16,6 +16,7 @@ from app.db.database import Database
 logger = logging.getLogger(__name__)
 
 QQ_BRIDGE_CONFIG_KEY = "qq_bridge_config"
+QQ_BRIDGE_RUNTIME_STATE_KEY = "qq_bridge_runtime_state"
 ERR_INVALID_QQ_BRIDGE_CONFIG = "ERR_INVALID_QQ_BRIDGE_CONFIG"
 VALID_MODES = frozenset({"single_bot", "multi_bot"})
 
@@ -709,6 +710,7 @@ def resolve_outbound_target(
     character_id: str,
     online_bot_qqs: list[str],
     primary_owner_qq: str | None = None,
+    shared_private_char_count: int | None = None,
 ) -> OutboundTarget | None:
     """Resolve which online QQ bot and chat target should deliver a character's phone message."""
     rk = str(room_key or "").strip()
@@ -770,9 +772,16 @@ def resolve_outbound_target(
                     dm_cid,
                 )
                 return None
-            default_cid = str(cfg.get("single_default_char_id") or "").strip()
-            speaker_cid = cid or dm_cid
-            add_prefix = bool(cfg.get("prefix_in_dm", False)) or (default_cid != speaker_cid)
+            if shared_private_char_count is not None:
+                add_prefix = (
+                    True
+                    if shared_private_char_count >= 2
+                    else bool(cfg.get("prefix_in_dm", False))
+                )
+            else:
+                default_cid = str(cfg.get("single_default_char_id") or "").strip()
+                speaker_cid = cid or dm_cid
+                add_prefix = bool(cfg.get("prefix_in_dm", False)) or (default_cid != speaker_cid)
             return OutboundTarget(
                 bot_qq=bot_qq,
                 target_type="private",

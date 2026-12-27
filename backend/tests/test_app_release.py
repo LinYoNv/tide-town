@@ -38,7 +38,7 @@ from app.auth.deps import (
     require_auth,
 )
 from app.auth.service import AuthService
-from app.config import AppError, Settings
+from app.config import APP_VERSION, AppError, Settings
 from app.db.crypto import SecretManager
 from app.db.database import Database
 from app.db.migrations import run_migrations
@@ -418,6 +418,7 @@ def test_load_web_bundle_release_valid_payload_headers_and_coexistence(tmp_path:
         "available": True,
         "latest": {
             "platform": "web",
+            "app_version": APP_VERSION,
             "bundle_id": "web-20261208-9b41d260",
             "entry_script": "index-D7z_5iRx.js",
             "file_name": "tide-town-web-20261208-9b41d260.zip",
@@ -555,6 +556,13 @@ def test_load_web_bundle_release_rejects_symlink_escaping_releases_dir(
         ("invalid_built_at", {"built_at": "not-an-iso-timestamp"}),
         ("empty_built_at", {"built_at": "   "}),
         ("non_string_changelog", {"changelog": ["list", "not", "str"]}),
+        ("empty_app_version", {"app_version": ""}),
+        ("blank_app_version", {"app_version": "   "}),
+        ("crlf_app_version", {"app_version": "1.2.0\r\nX-Injected: 1"}),
+        ("nul_app_version", {"app_version": "1.2.0\x00"}),
+        ("too_long_app_version", {"app_version": "1" * 65}),
+        ("int_app_version", {"app_version": 120}),
+        ("list_app_version", {"app_version": ["1.2.0"]}),
     ],
 )
 def test_load_web_bundle_release_degrades_safely_on_invalid_metadata_fields(
@@ -568,6 +576,34 @@ def test_load_web_bundle_release_degrades_safely_on_invalid_metadata_fields(
     with caplog.at_level(logging.WARNING, logger="app.api.app_release"):
         assert load_web_bundle_release(settings) is None
     assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+
+def test_load_web_bundle_release_app_version_explicit_and_legacy_fallback(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 1) Explicit valid app_version is preserved verbatim in to_public_dict()
+    settings_explicit = Settings(data_dir=tmp_path / "web-explicit-ver")
+    _publish_fixture_web_bundle(
+        settings_explicit,
+        overrides={"app_version": "1.2.3-rc1"},
+    )
+    with caplog.at_level(logging.WARNING, logger="app.api.app_release"):
+        rel_explicit = load_web_bundle_release(settings_explicit)
+    assert rel_explicit is not None
+    assert not caplog.records
+    assert rel_explicit.app_version == "1.2.3-rc1"
+    assert rel_explicit.to_public_dict()["app_version"] == "1.2.3-rc1"
+
+    # 2) Legacy web-latest.json omitting app_version loads without warning and falls back to APP_VERSION
+    settings_legacy = Settings(data_dir=tmp_path / "web-legacy-no-ver")
+    _publish_fixture_web_bundle(settings_legacy)
+    with caplog.at_level(logging.WARNING, logger="app.api.app_release"):
+        rel_legacy = load_web_bundle_release(settings_legacy)
+    assert rel_legacy is not None
+    assert not caplog.records
+    assert rel_legacy.app_version == ""
+    assert rel_legacy.to_public_dict()["app_version"] == APP_VERSION
 
 
 def test_load_web_bundle_release_degrades_safely_on_corrupt_json_and_missing_zip(
@@ -1171,6 +1207,7 @@ def test_fastapi_web_bundle_ota_positive_and_negative_flows(
             "available": True,
             "latest": {
                 "platform": "web",
+                "app_version": APP_VERSION,
                 "bundle_id": "web-20261208-9b41d260",
                 "entry_script": "index-D7z_5iRx.js",
                 "file_name": "tide-town-web-20261208-9b41d260.zip",

@@ -59,6 +59,7 @@ import {
   PlugZap,
 } from 'lucide-react';
 import { api, buildApiUrl } from '../lib/api';
+import { APP_WEB_VERSION, formatAppVersion } from '../lib/appVersion';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
 import type {
   AirFollowupMode,
@@ -7030,7 +7031,7 @@ export function ProvidersSettingsPage() {
                   {storageStatus && (
                     <>
                       <span className="px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#E8E0D5] text-[11px] font-mono font-semibold text-[#5A4F47]">
-                        v{storageStatus.app_version || '1.1.0'}
+                        {formatAppVersion(storageStatus.app_version, APP_WEB_VERSION)}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded-full border text-[11px] font-medium ${

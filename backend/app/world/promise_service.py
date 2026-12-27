@@ -237,6 +237,7 @@ __all__ = [
     "list_pending_user_promises",
     "update_user_promise_status",
     "expire_stale_user_promises",
+    "cancel_pending_user_promises_for_character",
 ]
 
 # Per-Database serialization lock for standalone CRUD helpers.
@@ -3193,3 +3194,52 @@ async def expire_stale_user_promises(
                 )
 
             return expired
+
+
+async def cancel_pending_user_promises_for_character(
+    db: Database,
+    character_id: str,
+    *,
+    reason: str = "character_disabled",
+    now_utc: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Atomically cancel all ``pending`` promises for ``character_id`` (``_DB_LOCKS -> write_transaction``).
+
+    Marks matching pending records as ``status="cancelled_by_user"`` with a sanitized
+    ``last_error`` code (default ``"character_disabled"``) while leaving all other
+    characters' promises and non-pending historical records untouched.
+    """
+    char_id = str(character_id or "").strip()
+    if not char_id:
+        logger.debug("Skipping cancel_pending_user_promises_for_character: empty character_id")
+        return []
+
+    error_code = sanitize_promise_error_code(reason, fallback="character_disabled")
+    now_dt = _ensure_utc(now_utc)
+    now_iso = _format_utc_iso(now_dt)
+
+    async with _get_db_lock(db):
+        async with db.write_transaction() as conn:
+            items = await read_user_promises_in_conn(conn)
+            cancelled: list[dict[str, Any]] = []
+
+            for item in items:
+                if str(item.get("character_id") or "") != char_id:
+                    continue
+                if item.get("status") != "pending":
+                    continue
+                item["status"] = "cancelled_by_user"
+                item["last_error"] = error_code
+                item["updated_at"] = now_iso
+                cancelled.append(dict(item))
+
+            if cancelled:
+                await _write_promises_conn(conn, items, now_iso=now_iso)
+                logger.info(
+                    "Cancelled %d pending user promise(s) for character_id=%s (reason=%s)",
+                    len(cancelled),
+                    char_id,
+                    error_code,
+                )
+
+            return cancelled

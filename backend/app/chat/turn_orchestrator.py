@@ -916,6 +916,7 @@ class _ActiveTurn:
 class _ActiveEncounterEntry:
     task: asyncio.Task[Any]
     cancel_event: asyncio.Event
+    character_id: str = ""
     cancel_reason: str | None = None
     commit_started: bool = False
 
@@ -1069,6 +1070,46 @@ class TurnOrchestrator:
             return 0
         room_key = raw if ":" in raw else f"room:{raw}"
         return self._cancel_room_encounters(room_key, reason=reason)
+
+    def cancel_character_encounters(
+        self,
+        character_id: str,
+        *,
+        reason: str = "character_disabled",
+    ) -> int:
+        """Immediately cancel any pending/active room encounter turns belonging to ``character_id``."""
+        cid = str(character_id or "").strip()
+        if not cid:
+            return 0
+        cur_task = asyncio.current_task()
+        cancelled_entries = 0
+        cancelled_tasks = 0
+        for room_key in list(self._encounter_tasks.keys()):
+            bucket = self._encounter_tasks.get(room_key)
+            if not bucket:
+                continue
+            matching = [e for e in list(bucket) if e.character_id == cid]
+            if not matching:
+                continue
+            for entry in matching:
+                bucket.discard(entry)
+                entry.cancel_reason = reason
+                entry.cancel_event.set()
+                cancelled_entries += 1
+                if not entry.commit_started and not entry.task.done() and entry.task is not cur_task:
+                    entry.task.cancel()
+                    cancelled_tasks += 1
+            if not bucket:
+                self._encounter_tasks.pop(room_key, None)
+        if cancelled_entries:
+            logger.info(
+                "Cancelled %d active room encounter(s) (task_cancelled=%d) for character_id=%s (reason=%s)",
+                cancelled_entries,
+                cancelled_tasks,
+                cid,
+                reason,
+            )
+        return cancelled_entries
 
     def _notify_encounter_user_room_message(self, room_id: str | None) -> None:
         """Notify RoomEncounterService that the user spoke in `room_id` (resets idle breaker)."""
@@ -5006,12 +5047,17 @@ class TurnOrchestrator:
         placeholders = ",".join("?" for _ in visible_char_ids)
         state_rows = await self.db.fetchall(
             f"""
-            SELECT character_id, room_id
-            FROM character_states
-            WHERE character_id IN ({placeholders})
+            SELECT c.id AS character_id, c.enabled, cs.room_id
+            FROM characters c
+            LEFT JOIN character_states cs ON cs.character_id = c.id
+            WHERE c.id IN ({placeholders})
             """,
             visible_char_ids,
         )
+        disabled_ids = {str(row["character_id"]) for row in state_rows if not bool(row["enabled"])}
+        active_char_ids = [cid for cid in visible_char_ids if cid not in disabled_ids]
+        if not active_char_ids:
+            return
         room_by_char = {row["character_id"]: row["room_id"] for row in state_rows}
         get_transit = (
             getattr(self.transit_service, "get_transit", None)
@@ -5028,7 +5074,7 @@ class TurnOrchestrator:
                     return False
             return True
 
-        all_in_user_room = all(_is_stationary_in_user_room(cid) for cid in visible_char_ids)
+        all_in_user_room = all(_is_stationary_in_user_room(cid) for cid in active_char_ids)
         if not all_in_user_room:
             return
 
@@ -5047,7 +5093,7 @@ class TurnOrchestrator:
         place_id = room_meta["place_id"] if room_meta else None
         location_str = f"{place_name} · {room_name}" if place_name else room_name
 
-        if len(visible_char_ids) == 1:
+        if len(active_char_ids) == 1:
             msg = f"她就在你身边（{location_str}），请直接面对面聊"
         else:
             msg = f"大家都在同一房间（{location_str}），请直接面对面聊"
@@ -5055,7 +5101,7 @@ class TurnOrchestrator:
         logger.info(
             "Blocked phone message due to same-room guard: user_room_id=%s visible_char_ids=%s",
             user_room_id,
-            visible_char_ids,
+            active_char_ids,
         )
         raise AppError(
             "ERR_CHARACTER_IN_SAME_ROOM",
@@ -5066,7 +5112,7 @@ class TurnOrchestrator:
                 "room_name": room_name,
                 "place_id": place_id,
                 "place_name": place_name,
-                "character_ids": list(visible_char_ids),
+                "character_ids": list(active_char_ids),
             },
         )
 
@@ -5133,6 +5179,87 @@ class TurnOrchestrator:
     # Public decoupled entrypoints: start_send_turn / start_regenerate
     # + backwards-compatible async-iterator wrappers send_turn / regenerate_message
     # ------------------------------------------------------------------
+
+    async def _validate_phone_enabled_targets(
+        self,
+        *,
+        room_key: str,
+        visible_char_ids: list[str],
+        action_label: str = "发送消息",
+    ) -> list[str]:
+        """Enforce enabled status for phone DM (409 ERR_CHARACTER_DISABLED) and phone group (filter / 409)."""
+        clean_room_key = str(room_key or "").strip()
+        clean_ids = _dedupe_str_ids(list(visible_char_ids))
+        query_ids = list(clean_ids)
+        dm_char_id: str | None = None
+        if clean_room_key.startswith("phone:dm:"):
+            dm_char_id = clean_room_key[len("phone:dm:") :].strip() or None
+            if dm_char_id and dm_char_id not in query_ids:
+                query_ids.append(dm_char_id)
+
+        if not query_ids:
+            return clean_ids
+
+        placeholders = ",".join("?" for _ in query_ids)
+        rows = await self.db.fetchall(
+            f"SELECT id, name, enabled FROM characters WHERE id IN ({placeholders})",
+            query_ids,
+        )
+        row_by_id = {str(r["id"]): r for r in rows}
+
+        if clean_room_key.startswith("phone:dm:"):
+            check_order = [dm_char_id] if dm_char_id else []
+            check_order.extend(cid for cid in clean_ids if cid != dm_char_id)
+            for cid in check_order:
+                if not cid:
+                    continue
+                row = row_by_id.get(cid)
+                if row is not None and not bool(row["enabled"]):
+                    char_name = str(row["name"] or cid)
+                    logger.info(
+                        "Blocked phone DM to disabled character: room_key=%s character_id=%s",
+                        clean_room_key,
+                        cid,
+                    )
+                    raise AppError(
+                        "ERR_CHARACTER_DISABLED",
+                        f"「{char_name}」当前已停用封存，请先在角色页重新启用后再{action_label}",
+                        status_code=409,
+                        detail={"character_id": cid},
+                    )
+            return clean_ids
+
+        # phone:group (or other multi-character phone channel): filter out disabled characters with INFO log
+        enabled_ids: list[str] = []
+        disabled_ids: list[str] = []
+        for cid in clean_ids:
+            row = row_by_id.get(cid)
+            if row is not None and not bool(row["enabled"]):
+                disabled_ids.append(cid)
+                continue
+            enabled_ids.append(cid)
+
+        if disabled_ids:
+            logger.info(
+                "Filtered %d disabled character(s) from phone group turn: room_key=%s excluded=%s remaining=%s",
+                len(disabled_ids),
+                clean_room_key,
+                disabled_ids,
+                enabled_ids,
+            )
+
+        if not enabled_ids:
+            logger.info(
+                "Blocked phone group turn (no enabled characters): room_key=%s requested=%s",
+                clean_room_key,
+                clean_ids,
+            )
+            raise AppError(
+                "ERR_NO_ENABLED_CHARACTER",
+                "当前没有启用中的居民，无法发送群聊消息",
+                status_code=409,
+            )
+        return enabled_ids
 
     async def start_send_turn(
         self,
@@ -5210,6 +5337,11 @@ class TurnOrchestrator:
                 room_id=clean_room_id or room_id,
                 room_key=room_key,
                 requested_char_ids=visible_char_ids,
+            )
+        elif channel == "phone":
+            visible_char_ids = await self._validate_phone_enabled_targets(
+                room_key=room_key,
+                visible_char_ids=visible_char_ids,
             )
 
         if not visible_char_ids:
@@ -6208,22 +6340,67 @@ class TurnOrchestrator:
         room_id = target_msg["room_id"]
         visible_char_ids = list(target_msg["visible_char_ids"])
 
-        await self.assert_phone_allowed(channel, visible_char_ids)
-
+        # Pre-check enabled status BEFORE recalling any archived character's historical messages!
         target_char_ids: list[str] = []
         recalled_ids: list[int] = []
         last_recalled_at: str | None = None
 
         if target_msg["sender_type"] == "character":
+            sender_cid = str(target_msg["sender_id"] or "").strip()
+            sender_row = await self.db.fetchone(
+                "SELECT id, name, enabled FROM characters WHERE id = ?",
+                (sender_cid,),
+            )
+            if sender_row is not None and not bool(sender_row["enabled"]):
+                char_name = str(sender_row["name"] or sender_cid)
+                logger.info(
+                    "Blocked regenerate for disabled character: message_id=%s room_key=%s character_id=%s",
+                    message_id,
+                    room_key,
+                    sender_cid,
+                )
+                raise AppError(
+                    "ERR_CHARACTER_DISABLED",
+                    f"「{char_name}」当前已停用封存，请先在角色页重新启用后再重新生成",
+                    status_code=409,
+                    detail={"character_id": sender_cid},
+                )
+            if channel == "phone":
+                visible_char_ids = await self._validate_phone_enabled_targets(
+                    room_key=room_key,
+                    visible_char_ids=visible_char_ids,
+                    action_label="重新生成",
+                )
+            elif visible_char_ids:
+                ph = ",".join("?" for _ in visible_char_ids)
+                vis_rows = await self.db.fetchall(
+                    f"SELECT id, enabled FROM characters WHERE id IN ({ph})",
+                    visible_char_ids,
+                )
+                disabled_vis = {str(r["id"]) for r in vis_rows if not bool(r["enabled"])}
+                if disabled_vis:
+                    filtered_vis = [cid for cid in visible_char_ids if cid not in disabled_vis]
+                    logger.info(
+                        "Filtered %d disabled character(s) from %s regenerate visibility: "
+                        "message_id=%s room_key=%s excluded=%s",
+                        len(disabled_vis),
+                        channel,
+                        message_id,
+                        room_key,
+                        sorted(disabled_vis),
+                    )
+                    visible_char_ids = filtered_vis or [sender_cid]
+            await self.assert_phone_allowed(channel, visible_char_ids)
+
             recall_res = await self.timeline_service.recall_message(
                 target_msg["id"],
                 recall_pair=False,
             )
             recalled_ids = recall_res["recalled_ids"]
             last_recalled_at = recall_res.get("recalled_at")
-            target_char_ids = [target_msg["sender_id"]]
+            target_char_ids = [sender_cid]
         elif target_msg["sender_type"] == "user":
-            # Recall only the character replies immediately following this user message.
+            # Inspect following character replies first (read-only) so disabled characters are never recalled/triggered.
             following = await self.db.fetchall(
                 """
                 SELECT id, sender_type, sender_id
@@ -6233,24 +6410,110 @@ class TurnOrchestrator:
                 """,
                 (room_key, int(target_msg["seq"])),
             )
+            following_char_rows: list[Any] = []
             for row in following:
                 if row["sender_type"] == "user":
                     break
                 if row["sender_type"] == "character":
-                    recall_res = await self.timeline_service.recall_message(
-                        int(row["id"]),
-                        recall_pair=False,
+                    following_char_rows.append(row)
+
+            candidate_cids = _dedupe_str_ids(
+                [
+                    *[str(r["sender_id"]) for r in following_char_rows if r["sender_id"]],
+                    *visible_char_ids,
+                ]
+            )
+            if str(room_key or "").startswith("phone:dm:"):
+                dm_cid = str(room_key)[len("phone:dm:") :].strip()
+                if dm_cid and dm_cid not in candidate_cids:
+                    candidate_cids.append(dm_cid)
+
+            char_rows_by_id: dict[str, Any] = {}
+            if candidate_cids:
+                ph = ",".join("?" for _ in candidate_cids)
+                crows = await self.db.fetchall(
+                    f"SELECT id, name, enabled FROM characters WHERE id IN ({ph})",
+                    candidate_cids,
+                )
+                char_rows_by_id = {str(r["id"]): r for r in crows}
+
+            if channel == "phone" and str(room_key or "").startswith("phone:dm:"):
+                dm_cid = str(room_key)[len("phone:dm:") :].strip()
+                dm_row = char_rows_by_id.get(dm_cid)
+                if dm_row is not None and not bool(dm_row["enabled"]):
+                    char_name = str(dm_row["name"] or dm_cid)
+                    logger.info(
+                        "Blocked regenerate on phone DM with disabled character: message_id=%s room_key=%s character_id=%s",
+                        message_id,
+                        room_key,
+                        dm_cid,
                     )
-                    recalled_ids.extend(recall_res["recalled_ids"])
-                    if recall_res.get("recalled_at"):
-                        last_recalled_at = recall_res.get("recalled_at")
-                    cid = row["sender_id"]
-                    if cid and cid not in target_char_ids:
-                        target_char_ids.append(cid)
+                    raise AppError(
+                        "ERR_CHARACTER_DISABLED",
+                        f"「{char_name}」当前已停用封存，请先在角色页重新启用后再重新生成",
+                        status_code=409,
+                        detail={"character_id": dm_cid},
+                    )
+
+            enabled_following_rows: list[Any] = []
+            skipped_disabled_reply_cids: list[str] = []
+            for row in following_char_rows:
+                cid = str(row["sender_id"] or "").strip()
+                crow = char_rows_by_id.get(cid)
+                if crow is not None and not bool(crow["enabled"]):
+                    skipped_disabled_reply_cids.append(cid)
+                    continue
+                enabled_following_rows.append(row)
+
+            if skipped_disabled_reply_cids:
+                logger.info(
+                    "Preserved archived character reply(s) during regenerate: message_id=%s room_key=%s disabled=%s",
+                    message_id,
+                    room_key,
+                    _dedupe_str_ids(skipped_disabled_reply_cids),
+                )
+
+            enabled_visible_ids = [
+                cid
+                for cid in visible_char_ids
+                if not (cid in char_rows_by_id and not bool(char_rows_by_id[cid]["enabled"]))
+            ]
+            planned_targets = _dedupe_str_ids(
+                [str(r["sender_id"]) for r in enabled_following_rows if r["sender_id"]]
+            )
+            if not planned_targets:
+                planned_targets = list(enabled_visible_ids)
+
+            if not planned_targets:
+                logger.info(
+                    "Blocked regenerate (no enabled target characters): message_id=%s room_key=%s",
+                    message_id,
+                    room_key,
+                )
+                raise AppError(
+                    "ERR_NO_ENABLED_CHARACTER",
+                    "当前没有启用中的居民，无法重新生成回复",
+                    status_code=409,
+                )
+
+            visible_char_ids = enabled_visible_ids or list(planned_targets)
+            await self.assert_phone_allowed(channel, visible_char_ids)
+
+            for row in enabled_following_rows:
+                recall_res = await self.timeline_service.recall_message(
+                    int(row["id"]),
+                    recall_pair=False,
+                )
+                recalled_ids.extend(recall_res["recalled_ids"])
+                if recall_res.get("recalled_at"):
+                    last_recalled_at = recall_res.get("recalled_at")
+                cid = row["sender_id"]
+                if cid and cid not in target_char_ids:
+                    target_char_ids.append(cid)
 
             if not target_char_ids:
                 await self.timeline_service.bump_input_epoch(visible_char_ids)
-                target_char_ids = list(visible_char_ids)
+                target_char_ids = list(planned_targets)
         else:
             raise AppError(
                 "ERR_CANNOT_REGENERATE",
@@ -6523,6 +6786,17 @@ class TurnOrchestrator:
 
             lock = self._get_room_lock(clean_room_key)
             async with lock:
+                locked_char = await self.db.fetchone(
+                    "SELECT enabled FROM characters WHERE id = ?",
+                    (clean_char_id,),
+                )
+                if locked_char is None or not bool(locked_char["enabled"]):
+                    logger.info(
+                        "Wakeup catchup skipped inside room lock: char=%s is disabled or missing (room_key=%s)",
+                        clean_char_id,
+                        clean_room_key,
+                    )
+                    return _result("skipped", "character_disabled")
                 locked_state = await self.db.fetchone(
                     "SELECT sleep_state FROM character_states WHERE character_id = ?",
                     (clean_char_id,),
@@ -7347,7 +7621,7 @@ class TurnOrchestrator:
             _execute_encounter(),
             name=f"room-encounter-turn-{room_key}-{char_id}",
         )
-        entry = _ActiveEncounterEntry(task=enc_task, cancel_event=cancel_event)
+        entry = _ActiveEncounterEntry(task=enc_task, cancel_event=cancel_event, character_id=char_id)
         entry_holder.append(entry)
         self._encounter_tasks.setdefault(room_key, set()).add(entry)
         try:
@@ -8282,7 +8556,7 @@ class TurnOrchestrator:
             return
 
         char_row = await self.db.fetchone(
-            "SELECT id, name, tts_voice_id FROM characters WHERE id = ?",
+            "SELECT id, name, enabled, tts_voice_id FROM characters WHERE id = ?",
             (char_id,),
         )
         if char_row is None:
@@ -8294,6 +8568,14 @@ class TurnOrchestrator:
                 "code": "ERR_CHARACTER_NOT_FOUND",
                 "message": f"角色不存在：{char_id}",
             }
+            return
+        if not bool(char_row["enabled"]):
+            logger.info(
+                "Skipped character turn (character_disabled): room_key=%s character_id=%s",
+                room_key,
+                char_id,
+            )
+            outcome["aborted"] = True
             return
 
         char_name = str(char_row["name"])

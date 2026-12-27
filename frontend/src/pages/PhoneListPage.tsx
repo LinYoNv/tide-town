@@ -16,6 +16,7 @@ import {
   ChevronRight,
   Loader2,
   MapPin,
+  PauseCircle,
   RefreshCw,
   Search,
   Smartphone,
@@ -25,6 +26,11 @@ import {
 } from 'lucide-react';
 import { StorybookAvatar } from '../components/StorybookAvatar';
 import { api } from '../lib/api';
+import {
+  CHARACTER_ARCHIVE_COPY,
+  formatPhoneArchivedSummary,
+  partitionCharactersByEnabled,
+} from '../lib/characterArchive';
 import { buildHighlightedSnippetParts } from '../lib/chatSearchHighlight';
 import {
   buildContactPreview,
@@ -341,7 +347,10 @@ export function PhoneListPage() {
     };
   }, [fetchPhoneSummaries]);
 
-  const enabledChars = useMemo(() => characters.filter((c) => c.enabled), [characters]);
+  const { active: enabledChars, archived: archivedChars } = useMemo(
+    () => partitionCharactersByEnabled(characters),
+    [characters],
+  );
   const charNameMap = useMemo(
     () => new Map(characters.map((c) => [c.id, c.name])),
     [characters],
@@ -877,12 +886,14 @@ export function PhoneListPage() {
               {enabledChars.length === 0 ? (
                 <div className="p-8 text-center space-y-3">
                   <p className="text-sm text-[#6E6259]">
-                    还没有角色，先去「角色管理」创建第一位居民吧。
+                    {archivedChars.length > 0
+                      ? '当前没有启用中的居民，可在下方「已停用封存」翻看历史聊天，或前往「角色管理」重新启用。'
+                      : '还没有角色，先去「角色管理」创建第一位居民吧。'}
                   </p>
                   <button
                     type="button"
                     onClick={() => navigate('/characters')}
-                    className={`px-4 py-2 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] text-white text-xs font-medium cursor-pointer transition-colors ${FOCUS_RING}`}
+                    className={`px-4 py-2 rounded-xl bg-[#B35B3D] hover:bg-[#9E4B30] text-white text-xs font-semibold cursor-pointer transition-colors ${FOCUS_RING}`}
                   >
                     前往角色管理
                   </button>
@@ -1119,6 +1130,91 @@ export function PhoneListPage() {
 
           {/* Standalone Group Chat Section (when no unread group messages) */}
           {groupPlacement === 'separate_section' && renderGroupSection()}
+
+          {/* Collapsible Archived Characters Entry (Read-Only History Browse) */}
+          {archivedChars.length > 0 && (
+            <details
+              data-testid="phone-archived-section"
+              className="group bg-[#FAF8F4] border border-[#E3DBD0] rounded-2xl overflow-hidden shadow-[0_1px_6px_rgba(44,37,32,0.03)]"
+            >
+              <summary
+                data-testid="phone-archived-summary"
+                className={`list-none [&::-webkit-details-marker]:hidden flex items-center gap-2 min-h-11 px-3.5 sm:px-4 py-2.5 text-xs font-semibold text-[#594F46] hover:bg-[#F3EFE8] cursor-pointer select-none motion-safe:transition-colors ${CARD_FOCUS_RING}`}
+              >
+                <ChevronRight
+                  className="w-4 h-4 text-[#7A6E63] shrink-0 motion-safe:transition-transform group-open:rotate-90"
+                  aria-hidden="true"
+                />
+                <PauseCircle className="w-3.5 h-3.5 text-[#7A6E63] shrink-0" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">
+                  {formatPhoneArchivedSummary(archivedChars.length)}
+                </span>
+              </summary>
+
+              <ul
+                aria-label="已停用封存居民的历史聊天"
+                className="divide-y divide-[#EDE6DC] border-t border-[#EAE2D6] bg-white"
+              >
+                {archivedChars.map((ch) => {
+                  const dmRoomKey = normalizePhoneRoomKey(`phone:dm:${ch.id}`);
+                  const summary = summariesByRoomKey[dmRoomKey];
+                  const lastTimeText = formatSummaryTime(
+                    summary?.has_message ? summary.created_at : null,
+                    tz,
+                  );
+                  const excerpt = summary?.has_message
+                    ? summary.sender_type === 'user'
+                      ? `你：${summary.excerpt || '[图片]'}`
+                      : summary.excerpt || '[图片]'
+                    : CHARACTER_ARCHIVE_COPY.phoneArchivedSubtext;
+
+                  return (
+                    <li key={ch.id} className="hover:bg-[#FAF7F2]/80 transition-colors">
+                      <Link
+                        to={`/phone/${encodeURIComponent(ch.id)}`}
+                        data-testid={`phone-archived-item-${ch.id}`}
+                        aria-label={`翻看与 ${ch.name} 的历史聊天记录（已停用封存，只读）`}
+                        className={`px-3.5 py-3 sm:px-4 sm:py-3.5 flex items-center gap-3 text-left ${CARD_FOCUS_RING}`}
+                      >
+                        <div className="shrink-0 opacity-80 grayscale-[20%]">
+                          <StorybookAvatar char={ch} size={40} showMoodDot={false} />
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2 min-w-0">
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                              <span className="font-semibold text-sm text-[#4A413A] truncate">
+                                {ch.name}
+                              </span>
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-[#EAE4DA] text-[#594F46] text-[10px] font-medium leading-none shrink-0">
+                                {CHARACTER_ARCHIVE_COPY.archivedCompactBadge}
+                              </span>
+                            </div>
+                            {lastTimeText && (
+                              <time
+                                dateTime={summary?.created_at ?? undefined}
+                                className="text-[11px] leading-none text-[#6E6259] tabular-nums whitespace-nowrap shrink-0"
+                              >
+                                {lastTimeText}
+                              </time>
+                            )}
+                          </div>
+                          <p className="mt-1 text-xs text-[#6E6259] leading-snug truncate">
+                            {excerpt}
+                          </p>
+                        </div>
+
+                        <ChevronRight
+                          className="w-4 h-4 text-[#B9AEA1] shrink-0"
+                          aria-hidden="true"
+                        />
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            </details>
+          )}
         </div>
       )}
     </div>

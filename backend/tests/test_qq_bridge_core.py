@@ -20,6 +20,7 @@ from app.qq_bridge import (
     ERR_QQ_API_TIMEOUT,
     ERR_QQ_BOT_OFFLINE,
     QQ_BRIDGE_CONFIG_KEY,
+    QQ_BRIDGE_RUNTIME_STATE_KEY,
     VALID_MODES,
     InboundRoute,
     MessageIdBridge,
@@ -603,6 +604,55 @@ def test_resolve_outbound_target_single_and_multi_bot() -> None:
     ) == OutboundTarget(bot_qq="20055", target_type="private", target_id="10001", add_name_prefix=True)
     assert select_primary_group_receiver(zero_pin_single, ["20055", "20056"]) == "20055"
 
+    # 1B: shared_private_char_count >= 2 forces prefix even for single_default_char_id with prefix_in_dm=False
+    assert QQ_BRIDGE_RUNTIME_STATE_KEY == "qq_bridge_runtime_state"
+    assert resolve_outbound_target(
+        single_cfg,
+        room_key="phone:dm:char_b",
+        character_id="char_b",
+        online_bot_qqs=["20001"],
+        shared_private_char_count=2,
+    ) == OutboundTarget(bot_qq="20001", target_type="private", target_id="10001", add_name_prefix=True)
+    assert resolve_outbound_target(
+        single_cfg,
+        room_key="phone:dm:char_c",
+        character_id="char_c",
+        online_bot_qqs=["20001"],
+        shared_private_char_count=3,
+    ) == OutboundTarget(bot_qq="20001", target_type="private", target_id="10001", add_name_prefix=True)
+
+    # 1B: shared_private_char_count == 1 respects prefix_in_dm (False -> no prefix, True -> prefix)
+    assert resolve_outbound_target(
+        single_cfg,
+        room_key="phone:dm:char_c",
+        character_id="char_c",
+        online_bot_qqs=["20001"],
+        shared_private_char_count=1,
+    ) == OutboundTarget(bot_qq="20001", target_type="private", target_id="10001", add_name_prefix=False)
+    assert resolve_outbound_target(
+        {**single_cfg, "prefix_in_dm": True},
+        room_key="phone:dm:char_b",
+        character_id="char_b",
+        online_bot_qqs=["20001"],
+        shared_private_char_count=1,
+    ) == OutboundTarget(bot_qq="20001", target_type="private", target_id="10001", add_name_prefix=True)
+
+    # 1B: Dedicated 2-person DM group still respects prefix_in_dm even when >=2 other chars share private window
+    assert resolve_outbound_target(
+        single_cfg,
+        room_key="phone:dm:char_a",
+        character_id="char_a",
+        online_bot_qqs=["20001"],
+        shared_private_char_count=3,
+    ) == OutboundTarget(bot_qq="20001", target_type="group", target_id="90002", add_name_prefix=False)
+    assert resolve_outbound_target(
+        {**single_cfg, "prefix_in_dm": True},
+        room_key="phone:dm:char_a",
+        character_id="char_a",
+        online_bot_qqs=["20001"],
+        shared_private_char_count=3,
+    ) == OutboundTarget(bot_qq="20001", target_type="group", target_id="90002", add_name_prefix=True)
+
     # Multi-bot mode
     multi_cfg = {
         **DEFAULT_QQ_BRIDGE_CONFIG,
@@ -860,6 +910,33 @@ def test_message_id_bridge_fallback_any_bot() -> None:
     bridge.bind("20002", "qq_priority", 702)
     assert bridge.get_timeline_id("20001", "qq_priority", fallback_any_bot=True) == 701
     assert bridge.get_timeline_id("20002", "qq_priority", fallback_any_bot=True) == 702
+
+
+def test_message_id_bridge_character_lru_mapping() -> None:
+    bridge = MessageIdBridge(max_entries=2)
+    bridge.bind("20001", "qq_1", 101, char_id="char_a")
+    bridge.bind_character("20001", "qq_no_mid", "char_b")
+
+    assert bridge.get_character_id("20001", "qq_1") == "char_a"
+    assert bridge.get_character_id("20001", "qq_no_mid") == "char_b"
+    assert bridge.get_timeline_id("20001", "qq_no_mid") is None
+    assert bridge.get_character_id("20002", "qq_no_mid") is None
+    assert bridge.get_character_id("20002", "qq_no_mid", fallback_any_bot=True) == "char_b"
+
+    # Touch qq_1 to make qq_no_mid the LRU entry, then insert a third mapping -> evicts qq_no_mid
+    assert bridge.get_character_id("20001", "qq_1") == "char_a"
+    bridge.bind_character("20001", "qq_3", "char_c")
+    assert bridge.get_character_id("20001", "qq_no_mid") is None
+    assert bridge.get_character_id("20001", "qq_1") == "char_a"
+    assert bridge.get_character_id("20001", "qq_3") == "char_c"
+
+    # Empty args are safely ignored, and clear() empties character mappings too
+    bridge.bind_character("", "qq_x", "char_a")
+    bridge.bind_character("20001", "", "char_a")
+    bridge.bind_character("20001", "qq_x", "")
+    assert bridge.get_character_id("20001", "qq_x") is None
+    bridge.clear()
+    assert bridge.get_character_id("20001", "qq_1") is None
 
 
 @pytest.mark.asyncio
