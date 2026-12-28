@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -470,6 +471,15 @@ def _get_char_toggle_lock(db: Any, char_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         per_db[char_id] = lock
     return lock
+
+
+def _qq_bridge_routing_mutation_guard(container: Any) -> contextlib.AbstractContextManager[None]:
+    """Duck-typed QQ bridge routing fence bracketing character enabled/disabled DB writes."""
+    qq_svc = getattr(container, "qq_bridge_service", None)
+    guard_fn = getattr(qq_svc, "routing_mutation_guard", None) if qq_svc is not None else None
+    if callable(guard_fn):
+        return guard_fn()
+    return contextlib.nullcontext()
 
 
 async def _apply_character_enabled_transition(
@@ -2826,116 +2836,122 @@ async def update_character(
             await container.transit_service.cancel_walk(char_id)
 
         now = utc_now_iso()
-        async with container.db.write_transaction() as conn:
-            tx_existing = await _tx_fetchone(
-                conn,
-                "SELECT enabled FROM characters WHERE id = ?",
-                (char_id,),
-            )
-            if tx_existing is None:
-                raise AppError("ERR_CHARACTER_NOT_FOUND", f"角色不存在：{char_id}", status_code=404)
-            was_enabled = bool(tx_existing["enabled"])
-            new_enabled = (
-                (1 if body.enabled else 0)
-                if ("enabled" in fields_set and body.enabled is not None)
-                else int(tx_existing["enabled"])
-            )
-            await conn.execute(
-                """
-                UPDATE characters
-                SET name = ?, aliases_json = ?, avatar_url = ?, appearance_tags = ?, short_bio = ?,
-                    persona_text = ?, default_routine_json = ?, tts_provider = ?,
-                    tts_voice_id = ?, tts_config_json = ?, sort_order = ?,
-                    enabled = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    new_name,
-                    new_aliases_json,
-                    new_avatar,
-                    new_appearance_tags,
-                    new_bio,
-                    new_persona,
-                    new_routine_json,
-                    new_tts_provider,
-                    new_tts_voice_id,
-                    new_tts_config_json,
-                    new_sort_order,
-                    new_enabled,
-                    now,
-                    char_id,
-                ),
-            )
-
-            if "room_id" in fields_set or "activity_text" in fields_set:
-                async with conn.execute(
-                    "SELECT room_id, activity_text FROM character_states WHERE character_id = ?",
-                    (char_id,),
-                ) as cur:
-                    st = await cur.fetchone()
-
-                if st is None:
-                    await conn.execute(
-                        """
-                        INSERT INTO character_states (
-                          character_id, room_id, activity_text, activity_basis,
-                          mood_updated_at, updated_at
-                        )
-                        VALUES (?, ?, ?, 'planned', ?, ?)
-                        """,
-                        (
-                            char_id,
-                            body.room_id if "room_id" in fields_set else None,
-                            body.activity_text if ("activity_text" in fields_set and body.activity_text is not None) else "",
-                            now,
-                            now,
-                        ),
-                    )
-                else:
-                    next_room = body.room_id if "room_id" in fields_set else st["room_id"]
-                    next_act = (
-                        body.activity_text
-                        if ("activity_text" in fields_set and body.activity_text is not None)
-                        else st["activity_text"]
-                    )
-                    await conn.execute(
-                        """
-                        UPDATE character_states
-                        SET room_id = ?, activity_text = ?, updated_at = ?
-                        WHERE character_id = ?
-                        """,
-                        (next_room, next_act, now, char_id),
-                    )
-
-            if "default_routine" in fields_set or "room_id" in fields_set:
-                active_wid = await get_active_world_id(conn)
-                async with conn.execute(
-                    "SELECT room_id FROM character_states WHERE character_id = ?",
-                    (char_id,),
-                ) as cur:
-                    cur_st = await cur.fetchone()
-                effective_room = cur_st["room_id"] if cur_st is not None else None
-                try:
-                    effective_routine = json.loads(new_routine_json or "{}")
-                    if not isinstance(effective_routine, dict):
-                        effective_routine = {}
-                except (TypeError, ValueError):
-                    effective_routine = {}
-                await _upsert_character_world_profile_tx(
+        routing_guard = (
+            _qq_bridge_routing_mutation_guard(container)
+            if ("enabled" in fields_set and body.enabled is not None)
+            else contextlib.nullcontext()
+        )
+        with routing_guard:
+            async with container.db.write_transaction() as conn:
+                tx_existing = await _tx_fetchone(
                     conn,
-                    char_id=char_id,
-                    world_id=active_wid,
-                    room_id=effective_room,
-                    routine=effective_routine,
-                    now=now,
+                    "SELECT enabled FROM characters WHERE id = ?",
+                    (char_id,),
+                )
+                if tx_existing is None:
+                    raise AppError("ERR_CHARACTER_NOT_FOUND", f"角色不存在：{char_id}", status_code=404)
+                was_enabled = bool(tx_existing["enabled"])
+                new_enabled = (
+                    (1 if body.enabled else 0)
+                    if ("enabled" in fields_set and body.enabled is not None)
+                    else int(tx_existing["enabled"])
+                )
+                await conn.execute(
+                    """
+                    UPDATE characters
+                    SET name = ?, aliases_json = ?, avatar_url = ?, appearance_tags = ?, short_bio = ?,
+                        persona_text = ?, default_routine_json = ?, tts_provider = ?,
+                        tts_voice_id = ?, tts_config_json = ?, sort_order = ?,
+                        enabled = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_name,
+                        new_aliases_json,
+                        new_avatar,
+                        new_appearance_tags,
+                        new_bio,
+                        new_persona,
+                        new_routine_json,
+                        new_tts_provider,
+                        new_tts_voice_id,
+                        new_tts_config_json,
+                        new_sort_order,
+                        new_enabled,
+                        now,
+                        char_id,
+                    ),
                 )
 
-        await _apply_character_enabled_transition(
-            container,
-            char_id,
-            was_enabled=was_enabled,
-            new_enabled=bool(new_enabled),
-        )
+                if "room_id" in fields_set or "activity_text" in fields_set:
+                    async with conn.execute(
+                        "SELECT room_id, activity_text FROM character_states WHERE character_id = ?",
+                        (char_id,),
+                    ) as cur:
+                        st = await cur.fetchone()
+
+                    if st is None:
+                        await conn.execute(
+                            """
+                            INSERT INTO character_states (
+                              character_id, room_id, activity_text, activity_basis,
+                              mood_updated_at, updated_at
+                            )
+                            VALUES (?, ?, ?, 'planned', ?, ?)
+                            """,
+                            (
+                                char_id,
+                                body.room_id if "room_id" in fields_set else None,
+                                body.activity_text if ("activity_text" in fields_set and body.activity_text is not None) else "",
+                                now,
+                                now,
+                            ),
+                        )
+                    else:
+                        next_room = body.room_id if "room_id" in fields_set else st["room_id"]
+                        next_act = (
+                            body.activity_text
+                            if ("activity_text" in fields_set and body.activity_text is not None)
+                            else st["activity_text"]
+                        )
+                        await conn.execute(
+                            """
+                            UPDATE character_states
+                            SET room_id = ?, activity_text = ?, updated_at = ?
+                            WHERE character_id = ?
+                            """,
+                            (next_room, next_act, now, char_id),
+                        )
+
+                if "default_routine" in fields_set or "room_id" in fields_set:
+                    active_wid = await get_active_world_id(conn)
+                    async with conn.execute(
+                        "SELECT room_id FROM character_states WHERE character_id = ?",
+                        (char_id,),
+                    ) as cur:
+                        cur_st = await cur.fetchone()
+                    effective_room = cur_st["room_id"] if cur_st is not None else None
+                    try:
+                        effective_routine = json.loads(new_routine_json or "{}")
+                        if not isinstance(effective_routine, dict):
+                            effective_routine = {}
+                    except (TypeError, ValueError):
+                        effective_routine = {}
+                    await _upsert_character_world_profile_tx(
+                        conn,
+                        char_id=char_id,
+                        world_id=active_wid,
+                        room_id=effective_room,
+                        routine=effective_routine,
+                        now=now,
+                    )
+
+            await _apply_character_enabled_transition(
+                container,
+                char_id,
+                was_enabled=was_enabled,
+                new_enabled=bool(new_enabled),
+            )
 
     user_room_id = await container.db.get_config("user_room_id")
     updated = await _fetch_character_with_state(
@@ -2958,26 +2974,27 @@ async def set_character_enabled(
 
     async with _get_char_toggle_lock(container.db, char_id):
         now = utc_now_iso()
-        async with container.db.write_transaction() as conn:
-            existing = await _tx_fetchone(
-                conn,
-                "SELECT id, enabled FROM characters WHERE id = ?",
-                (char_id,),
-            )
-            if existing is None:
-                raise AppError("ERR_CHARACTER_NOT_FOUND", f"角色不存在：{char_id}", status_code=404)
-            was_enabled = bool(existing["enabled"])
-            await conn.execute(
-                "UPDATE characters SET enabled = ?, updated_at = ? WHERE id = ?",
-                (1 if new_enabled else 0, now, char_id),
-            )
+        with _qq_bridge_routing_mutation_guard(container):
+            async with container.db.write_transaction() as conn:
+                existing = await _tx_fetchone(
+                    conn,
+                    "SELECT id, enabled FROM characters WHERE id = ?",
+                    (char_id,),
+                )
+                if existing is None:
+                    raise AppError("ERR_CHARACTER_NOT_FOUND", f"角色不存在：{char_id}", status_code=404)
+                was_enabled = bool(existing["enabled"])
+                await conn.execute(
+                    "UPDATE characters SET enabled = ?, updated_at = ? WHERE id = ?",
+                    (1 if new_enabled else 0, now, char_id),
+                )
 
-        await _apply_character_enabled_transition(
-            container,
-            char_id,
-            was_enabled=was_enabled,
-            new_enabled=new_enabled,
-        )
+            await _apply_character_enabled_transition(
+                container,
+                char_id,
+                was_enabled=was_enabled,
+                new_enabled=new_enabled,
+            )
 
     user_room_id = await container.db.get_config("user_room_id")
     updated = await _fetch_character_with_state(
@@ -3267,31 +3284,50 @@ async def delete_character(
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
     container = get_container(request)
-    existing = await container.db.fetchone("SELECT id FROM characters WHERE id = ?", (char_id,))
-    if existing is None:
-        raise AppError("ERR_CHARACTER_NOT_FOUND", f"角色不存在：{char_id}", status_code=404)
+    async with _get_char_toggle_lock(container.db, char_id):
+        existing = await container.db.fetchone("SELECT id FROM characters WHERE id = ?", (char_id,))
+        if existing is None:
+            raise AppError("ERR_CHARACTER_NOT_FOUND", f"角色不存在：{char_id}", status_code=404)
 
-    if container.transit_service is not None:
-        await container.transit_service.cancel_walk(char_id)
-    await _cancel_directed_scenes_for_character(container, char_id, reason="角色已删除")
-    async with container.db.write_transaction() as conn:
-        try:
-            await conn.execute(
-                """
-                DELETE FROM timeline_messages
-                WHERE room_key IN (
-                  SELECT 'phone:peer:' || scene_id
-                  FROM directed_scenes
-                  WHERE initiator_id = ? OR target_id = ?
-                )
-                """,
-                (char_id, char_id),
-            )
-        except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc).lower():
-                logger.debug("directed_scenes table unavailable during delete_character(%s): %s", char_id, exc)
-            else:
-                raise
-        await conn.execute("DELETE FROM characters WHERE id = ?", (char_id,))
+        with _qq_bridge_routing_mutation_guard(container):
+            if container.transit_service is not None:
+                await container.transit_service.cancel_walk(char_id)
+            await _cancel_directed_scenes_for_character(container, char_id, reason="角色已删除")
+            async with container.db.write_transaction() as conn:
+                try:
+                    await conn.execute(
+                        """
+                        DELETE FROM timeline_messages
+                        WHERE room_key IN (
+                          SELECT 'phone:peer:' || scene_id
+                          FROM directed_scenes
+                          WHERE initiator_id = ? OR target_id = ?
+                        )
+                        """,
+                        (char_id, char_id),
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "no such table" in str(exc).lower():
+                        logger.debug(
+                            "directed_scenes table unavailable during delete_character(%s): %s",
+                            char_id,
+                            exc,
+                        )
+                    else:
+                        raise
+                await conn.execute("DELETE FROM characters WHERE id = ?", (char_id,))
+            qq_svc = getattr(container, "qq_bridge_service", None)
+            on_disabled = getattr(qq_svc, "on_character_disabled", None) if qq_svc is not None else None
+            if callable(on_disabled):
+                try:
+                    res = on_disabled(char_id)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed QQ bridge cleanup during delete_character(%s): %r",
+                        char_id,
+                        exc,
+                    )
     await gc_unreferenced_character_assets(container.db, container.settings)
     return {"deleted": True, "id": char_id}

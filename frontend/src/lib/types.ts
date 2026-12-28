@@ -140,6 +140,7 @@ export interface SystemConfig {
   vision_recent_turns: number;
   phone_debounce_enabled: boolean;
   phone_debounce_ms: number;
+  phone_casual_mode?: boolean;
   aether_filter_english_cot: boolean;
   sleep_gate_enabled?: boolean;
   multi_char_reply_mode?: MultiCharReplyMode;
@@ -571,6 +572,9 @@ export interface TimelineMessageMetadata {
   voice_target_sec?: number | null;
   voice_source?: string | null;
   tv_share?: TvShareMetadata | null;
+  burst_group_id?: string;
+  burst_index?: number;
+  burst_total?: number;
   [key: string]: unknown;
 }
 

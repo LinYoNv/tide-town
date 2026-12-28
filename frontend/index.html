@@ -2,8 +2,33 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <meta name="color-scheme" content="light dark" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>潮汐小镇 · Tide Town</title>
+    <script>
+      (function () {
+        try {
+          var t = window.localStorage.getItem('rp_town_last_world_theme');
+          var bg = {
+            cyber_neon: ['#0b1120', '#e8f1ff'],
+            starry_academy: ['#12152b', '#f2ecdd'],
+            gothic_crimson: ['#151014', '#f5ece8'],
+            ink_wash: ['#f3f5f0', '#1e2b2a'],
+          };
+          if (t === 'warm_paper' || Object.prototype.hasOwnProperty.call(bg, t)) {
+            var d = t === 'cyber_neon' || t === 'starry_academy' || t === 'gothic_crimson';
+            var r = document.documentElement;
+            r.dataset.worldTheme = t;
+            r.dataset.themeMode = d ? 'dark' : 'light';
+            r.style.colorScheme = d ? 'dark' : 'light';
+            if (Object.prototype.hasOwnProperty.call(bg, t)) {
+              r.style.backgroundColor = bg[t][0];
+              r.style.color = bg[t][1];
+            }
+          }
+        } catch (_) {}
+      })();
+    </script>
   </head>
   <body class="bg-[#FAF7F2] text-[#2C2520] antialiased">
     <div id="root"></div>

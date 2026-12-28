@@ -40,7 +40,7 @@ from app.prompt.templates import (
 )
 from app.world import wardrobe_store
 from app.world.map_service import get_active_world_id
-from app.world.rest_gate import is_sleep_gate_enabled
+from app.world.rest_gate import is_sleep_gate_enabled, parse_bool_config
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,14 @@ _STATIC_MOVE_TOOL_SPEC: str = (
     "- 标签不会展示给用户，正常写出自然回复并在最末尾附标签即可；不需要立刻移动时不要输出。"
 )
 MOVE_TOOL_STATIC_SPEC: str = _STATIC_MOVE_TOOL_SPEC
+
+# Dynamic-tail only: NEVER place in static_prefix (preserves KV-Cache across phone / in_person turns).
+PHONE_CASUAL_MODE_DIRECTIVE: str = (
+    "【手机/QQ真人打字模式】此刻你在用手机打字发消息，只发真人会在聊天框里打出来的话：\n"
+    "- 暂停角色卡中要求附带的（动作）、*动作*、【心理】等舞台描写与旁白（仅在当面相处时恢复）。\n"
+    "- 保持你原本的性格、语气和称呼，像熟人发微信/QQ一样自然口语化：允许极短句（几个字到一两句）、允许自然省略句末句号，不要每轮都写成小作文，也不要习惯性在句尾硬加礼貌反问（如“你呢？/要不要…？/忙完没？”）。\n"
+    "- 多气泡连发：若自然有 2~3 个念头或追问，可用 ||| 分隔拆成最多 3 条短消息依次发出（如“我刚回屋|||快递到了”）；一句话能自然说完直接发 1 条即可，不要为了拆而硬拆，纯语音 <voice> 回复里绝不要使用 |||。"
+)
 
 
 def format_voice_directive(
@@ -740,6 +748,11 @@ class PromptComposer:
         history_max_turns = int(await self.db.get_config("history_max_turns", 24))
         history_max_chars = int(await self.db.get_config("history_max_chars", 18000))
         vision_recent_turns = int(await self.db.get_config("vision_recent_turns", 3))
+        phone_casual_mode_cfg = parse_bool_config(
+            await self.db.get_config("phone_casual_mode", True),
+            default=True,
+        )
+        phone_casual_active = bool(phone_casual_mode_cfg) if channel == "phone" else False
 
         # Resolve character room & user room metadata strictly within active world
         char_room_id = state_row["room_id"] if state_row is not None else None
@@ -959,6 +972,8 @@ class PromptComposer:
         extra_meta = extra_manifest_meta or {}
         formatted_voice_directive = _resolve_voice_directive(voice_directive)
         voice_directive_injected = False
+        phone_casual_directive = PHONE_CASUAL_MODE_DIRECTIVE if phone_casual_active else ""
+        phone_casual_directive_injected = False
 
         # Batch-load voice metadata & audio durations once if history is non-empty (0 extra queries otherwise)
         voice_meta_by_msg_id: dict[str, dict[str, Any]] = {}
@@ -1110,6 +1125,7 @@ class PromptComposer:
                         ),
                         raw_hist_rows=raw_hist_rows,
                         current_user_message=current_user_message,
+                        phone_casual_mode=phone_casual_mode_cfg,
                     )
                     if on_demand_tl:
                         on_demand_timeline_text = on_demand_tl
@@ -1185,24 +1201,33 @@ class PromptComposer:
                         user_name=user_name,
                         char_name=char_name,
                     )
-                    if slot_key == "live_state" and formatted_voice_directive:
-                        # Reserve budget for dynamic voice_directive so long live_state never truncates it.
+                    if slot_key == "live_state" and (phone_casual_directive or formatted_voice_directive):
+                        reserved_parts: list[str] = []
+                        if phone_casual_directive:
+                            reserved_parts.append(phone_casual_directive)
+                        if formatted_voice_directive:
+                            reserved_parts.append(formatted_voice_directive)
+                        reserved_suffix = "\n".join(reserved_parts)
+                        # Reserve budget for dynamic directives (phone casual mode + voice) so long live_state never truncates them.
                         if max_chars is not None and max_chars > 0:
-                            reserved = len(formatted_voice_directive) + 1
+                            reserved = len(reserved_suffix) + 1
                             base_budget = int(max_chars) - reserved
                             if base_budget > 0:
                                 truncated_base, truncated = _truncate_text(raw_body, base_budget)
                             else:
                                 truncated_base, truncated = "", bool(raw_body)
                             truncated_body = (
-                                f"{truncated_base}\n{formatted_voice_directive}"
+                                f"{truncated_base}\n{reserved_suffix}"
                                 if truncated_base
-                                else formatted_voice_directive
+                                else reserved_suffix
                             )
                         else:
-                            truncated_body = f"{raw_body}\n{formatted_voice_directive}"
+                            truncated_body = f"{raw_body}\n{reserved_suffix}"
                             truncated = False
-                        voice_directive_injected = True
+                        if phone_casual_directive:
+                            phone_casual_directive_injected = True
+                        if formatted_voice_directive:
+                            voice_directive_injected = True
                     else:
                         truncated_body, truncated = _truncate_text(raw_body, max_chars)
                     if truncated:
@@ -1297,7 +1322,12 @@ class PromptComposer:
         static_blocks.append(VOICE_TOOL_STATIC_SPEC)
         static_blocks.append(_STATIC_MOVE_TOOL_SPEC)
 
-        # Fallback if live_state slot was disabled in prompt_slots while a dynamic voice directive is active.
+        # Fallback if live_state slot was disabled in prompt_slots while dynamic directives are active.
+        if phone_casual_directive and not phone_casual_directive_injected:
+            fallback_phone_casual_block = flatten_dynamic_block("system_note", phone_casual_directive)
+            if fallback_phone_casual_block:
+                dynamic_blocks.append(fallback_phone_casual_block)
+
         if formatted_voice_directive and not voice_directive_injected:
             fallback_voice_block = flatten_dynamic_block("system_note", formatted_voice_directive)
             if fallback_voice_block:
@@ -1329,6 +1359,7 @@ class PromptComposer:
             "dropped_items": dropped_items,
             "vision": vision_stats,
             "voice_directive": formatted_voice_directive or None,
+            "phone_casual_mode": phone_casual_active,
         }
 
         return ComposedPrompt(
@@ -1942,6 +1973,7 @@ class PromptComposer:
         memory_route_layer: str | None = None,
         raw_hist_rows: list[dict[str, Any]] | None = None,
         current_user_message: dict[str, Any] | None = None,
+        phone_casual_mode: bool | None = None,
     ) -> tuple[str, str]:
         resolved_now_utc = effective_now_utc or now_utc or datetime.now(timezone.utc)
         current_dt = resolved_now_utc.astimezone(local_tz)
@@ -2133,6 +2165,30 @@ class PromptComposer:
                             )
                             lines.append(f"你此刻正在{dress_action}，准备前往{to_label}。")
         else:
+            if phone_casual_mode is None:
+                resolved_phone_casual = parse_bool_config(
+                    await self.db.get_config("phone_casual_mode", True),
+                    default=True,
+                )
+            else:
+                resolved_phone_casual = bool(phone_casual_mode)
+            phone_casual_active = (channel == "phone") and resolved_phone_casual
+            phone_cross_room_suffix = (
+                "（勿描写跨房间直接肢体接触）。"
+                if phone_casual_active
+                else "（请保持自然的文字回复与你这头环境的描写，勿描写跨房间直接肢体接触）。"
+            )
+            phone_walking_suffix = (
+                "（勿描写跨房间直接肢体接触）。"
+                if phone_casual_active
+                else "（请保持自然的文字回复与步行途中的状态，勿描写跨房间直接肢体接触）。"
+            )
+            phone_same_room_suffix = (
+                "。"
+                if phone_casual_active
+                else "（请保持自然的文字回复与你这头环境的描写）。"
+            )
+
             u_place = user_loc["place_name"] if user_loc else world_name
             u_room = user_loc["room_name"] if user_loc else "另一处房间"
 
@@ -2182,14 +2238,14 @@ class PromptComposer:
                         lines.append(
                             f"你此刻仍在{from_label}，{dress_action}，收拾好后就会前往{to_label}。"
                             f"{user_name}此刻也正在同一房间，你们通过手机发消息联系"
-                            "（请保持自然的文字回复与你这头环境的描写）。"
+                            f"{phone_same_room_suffix}"
                         )
                     else:
                         lines.append(
                             f"你此刻仍在{from_label}，{dress_action}，收拾好后就会前往{to_label}。"
                             f"{user_name}位于「{u_place} · {u_room}」，"
                             "你们不在同一个房间，正在通过手机发消息联系"
-                            "（请保持自然的文字回复与你这头环境的描写，勿描写跨房间直接肢体接触）。"
+                            f"{phone_cross_room_suffix}"
                         )
                 else:
                     is_phone_in_transit = True
@@ -2197,7 +2253,7 @@ class PromptComposer:
                         f"你正从{from_label}步行前往{to_label}途中（马上就到），"
                         f"{user_name}位于「{u_place} · {u_room}」，"
                         "你们不在同一个房间，正在通过手机发消息联系"
-                        "（请保持自然的文字回复与步行途中的状态，勿描写跨房间直接肢体接触）。"
+                        f"{phone_walking_suffix}"
                     )
             else:
                 c_place = char_loc["place_name"] if char_loc else world_name
@@ -2205,7 +2261,7 @@ class PromptComposer:
                 lines.append(
                     f"此刻你位于「{c_place} · {c_room}」，{user_name}位于「{u_place} · {u_room}」，"
                     "你们不在同一个房间，正在通过手机发消息联系"
-                    "（请保持自然的文字回复与你这头环境的描写，勿描写跨房间直接肢体接触）。"
+                    f"{phone_cross_room_suffix}"
                 )
 
             if not is_phone_in_transit:

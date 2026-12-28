@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -11,7 +12,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Coroutine, Literal
+from typing import Any, Coroutine, Iterator, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -55,6 +56,9 @@ ERR_QQ_BRIDGE_DISABLED = "ERR_QQ_BRIDGE_DISABLED"
 
 DEFAULT_VOICE_ONLY_FALLBACK_TIMEOUT_S = 45.0
 OUTBOUND_INFLIGHT_WAIT_TIMEOUT_S = 20.0
+OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS = 3
+OUTBOUND_TARGET_REBIND_MAX_HOPS = 2
+OUTBOUND_TARGET_RESOLVE_MAX_ROUNDS = 5
 INBOUND_DEDUPE_TTL_S = 60.0
 INBOUND_CROSS_BOT_FP_TTL_S = 5.0
 INBOUND_DEDUPE_MAX = 2000
@@ -80,6 +84,15 @@ class _PendingVoiceOnly:
     voice_text: str
     created_at: float
     timeout_task: asyncio.Task[None] | None = None
+
+
+@dataclass(slots=True)
+class _QueuedOutboundMessage:
+    payload: dict[str, Any]
+    message_id: int
+    delivery_future: asyncio.Future[bool]
+    initial_target: OutboundTarget
+    rebind_hops: int = 0
 
 
 def _is_allowed_phone_room(room_key: Any) -> bool:
@@ -131,6 +144,41 @@ def _parse_aliases_json(raw: Any) -> list[str]:
         if isinstance(parsed, list):
             return [str(v).strip() for v in parsed if str(v or "").strip()]
     return []
+
+
+def _parse_burst_index(raw_value: Any) -> int | None:
+    """Safely parse burst_index metadata into a non-negative int, ignoring booleans and invalid inputs."""
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    if isinstance(raw_value, int):
+        return raw_value if raw_value >= 0 else None
+    if isinstance(raw_value, str):
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = int(cleaned)
+        except ValueError:
+            return None
+        return parsed if parsed >= 0 else None
+    return None
+
+
+async def _await_shielded(task: asyncio.Task[Any]) -> Any:
+    """Await a task shielded from repeated CancelledError until completion, then propagate cancel/result."""
+    cancelled_exc: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled_exc = exc
+    if cancelled_exc is not None:
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("Shielded QQ bridge task failed while caller was cancelled: %r", exc)
+        raise cancelled_exc
+    return task.result()
 
 
 def _compute_group_content_hash(parsed: ParsedInboundMessage, raw_message: Any) -> str:
@@ -196,6 +244,7 @@ class QqBridgeService:
         self._runtime_state_loaded: bool = False
         self._persisted_active_single_dm_char_id: str | None = None
         self._runtime_state_lock: asyncio.Lock = asyncio.Lock()
+        self._config_write_lock: asyncio.Lock = asyncio.Lock()
         self._last_owner_qq: str | None = None
         self._closed: bool = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -214,6 +263,17 @@ class QqBridgeService:
         self._pending_voice_only: dict[int, _PendingVoiceOnly] = {}
         self._voice_fallback_sent: OrderedDict[int, float] = OrderedDict()
         self._voice_fallback_inflight: dict[int, asyncio.Future[bool]] = {}
+
+        # Per-target FIFO outbound locks, enqueue ordering chain, per-target queues, and Scheme 2A burst state
+        self._outbound_target_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+        self._last_outbound_burst_by_target: dict[tuple[str, str, str], tuple[str, str]] = {}
+        self._enqueue_order_tail: asyncio.Future[None] | None = None
+        self._outbound_target_queues: dict[tuple[str, str, str], asyncio.Queue[_QueuedOutboundMessage]] = {}
+        self._outbound_target_workers: dict[tuple[str, str, str], asyncio.Task[None]] = {}
+        self._routing_revision: int = 0
+        self._routing_mutations_inflight: int = 0
+        self._routing_idle_event: asyncio.Event = asyncio.Event()
+        self._routing_idle_event.set()
 
         self._stats: dict[str, Any] = {
             "inbound_messages": 0,
@@ -259,27 +319,91 @@ class QqBridgeService:
 
     async def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         await self._ensure_runtime_state_loaded()
-        before_cfg = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=True)
-        before_pt = before_cfg.get("_access_token_plaintext")
-
-        saved = await save_qq_bridge_config(self.db, self.secrets, updates)
-
-        after_cfg = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=True)
-        after_pt = after_cfg.get("_access_token_plaintext")
-        if not after_cfg.get("enabled"):
-            closed = await self.hub.close_all(code=4403, reason="bridge_disabled")
-            if closed > 0:
-                logger.info(
-                    "Closed %d active OneBot session(s) after QQ bridge was disabled",
-                    closed,
+        security_sensitive = bool(
+            ("enabled" in updates and not bool(updates.get("enabled")))
+            or ("access_token" in updates)
+            or ("clear_access_token" in updates)
+        )
+        async with self._config_write_lock:
+            async def _apply_and_enforce() -> dict[str, Any]:
+                before_cfg = await load_qq_bridge_config(
+                    self.db,
+                    self.secrets,
+                    include_decrypted_token=True,
                 )
-        elif before_pt != after_pt:
-            closed = await self.hub.close_all(code=4403, reason="token_updated")
-            if closed > 0:
-                logger.info(
-                    "Closed %d active OneBot session(s) after access token change",
-                    closed,
-                )
+                before_pt = before_cfg.get("_access_token_plaintext")
+
+                self._begin_routing_mutation()
+                reconciled = False
+                try:
+                    saved = await save_qq_bridge_config(self.db, self.secrets, updates)
+                    after_cfg = await load_qq_bridge_config(
+                        self.db,
+                        self.secrets,
+                        include_decrypted_token=True,
+                    )
+                    after_pt = after_cfg.get("_access_token_plaintext")
+                    if not after_cfg.get("enabled"):
+                        closed = await self.hub.close_all(code=4403, reason="bridge_disabled")
+                        if closed > 0:
+                            logger.info(
+                                "Closed %d active OneBot session(s) after QQ bridge was disabled",
+                                closed,
+                            )
+                    elif before_pt != after_pt:
+                        closed = await self.hub.close_all(code=4403, reason="token_updated")
+                        if closed > 0:
+                            logger.info(
+                                "Closed %d active OneBot session(s) after access token change",
+                                closed,
+                            )
+                    reconciled = True
+                    return saved
+                except AppError as exc:
+                    if exc.status_code == 400:
+                        # Pure input validation rejected before any DB mutation.
+                        raise
+                    if security_sensitive and not reconciled:
+                        try:
+                            closed = await self.hub.close_all(
+                                code=4403,
+                                reason="security_config_reconcile_failed",
+                            )
+                            if closed > 0:
+                                logger.warning(
+                                    "Fail-closed %d active OneBot session(s) after security-sensitive config error: %s",
+                                    closed,
+                                    exc,
+                                )
+                        except Exception as close_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Failed fail-closed OneBot close_all during update_config error: %s",
+                                close_exc,
+                            )
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    if security_sensitive and not reconciled:
+                        try:
+                            closed = await self.hub.close_all(
+                                code=4403,
+                                reason="security_config_reconcile_failed",
+                            )
+                            if closed > 0:
+                                logger.warning(
+                                    "Fail-closed %d active OneBot session(s) after post-write config error: %s",
+                                    closed,
+                                    exc,
+                                )
+                        except Exception as close_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Failed fail-closed OneBot close_all during update_config failure: %s",
+                                close_exc,
+                            )
+                    raise
+                finally:
+                    self._end_routing_mutation()
+
+            saved = await _await_shielded(asyncio.create_task(_apply_and_enforce()))
 
         return {
             "config": saved,
@@ -288,11 +412,43 @@ class QqBridgeService:
         }
 
     async def rotate_token(self) -> dict[str, Any]:
-        rotated = await rotate_qq_bridge_token(self.db, self.secrets)
-        closed = await self.hub.close_all(code=4403, reason="token_rotated")
-        if closed > 0:
-            logger.info("Closed %d active OneBot session(s) after access token rotation", closed)
-        return rotated
+        async with self._config_write_lock:
+            async def _rotate_and_revoke() -> dict[str, Any]:
+                self._begin_routing_mutation()
+                revoked = False
+                try:
+                    rotated = await rotate_qq_bridge_token(self.db, self.secrets)
+                    closed = await self.hub.close_all(code=4403, reason="token_rotated")
+                    revoked = True
+                    if closed > 0:
+                        logger.info(
+                            "Closed %d active OneBot session(s) after access token rotation",
+                            closed,
+                        )
+                    return rotated
+                except Exception as exc:  # noqa: BLE001
+                    if not revoked:
+                        try:
+                            closed = await self.hub.close_all(
+                                code=4403,
+                                reason="token_rotate_reconcile_failed",
+                            )
+                            if closed > 0:
+                                logger.warning(
+                                    "Fail-closed %d active OneBot session(s) after token rotation error: %s",
+                                    closed,
+                                    exc,
+                                )
+                        except Exception as close_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Failed fail-closed OneBot close_all during rotate_token failure: %s",
+                                close_exc,
+                            )
+                    raise
+                finally:
+                    self._end_routing_mutation()
+
+            return await _await_shielded(asyncio.create_task(_rotate_and_revoke()))
 
     async def get_status_response(self) -> dict[str, Any]:
         await self._ensure_runtime_state_loaded()
@@ -365,12 +521,17 @@ class QqBridgeService:
     ) -> dict[str, Any]:
         chosen_bot = await self.resolve_query_bot_qq(bot_qq)
         text = str(message or "").strip() or "【潮汐小镇】QQ 手机桥接测试消息：连接正常！"
-        qq_msg_id = await self.hub.send_message(
-            chosen_bot,
-            target_type,
-            target_id,
-            build_text_segments(text),
-        )
+        target_key = self._normalize_target_key(chosen_bot, target_type, target_id)
+        async with self._get_outbound_target_lock(chosen_bot, target_type, target_id):
+            try:
+                qq_msg_id = await self.hub.send_message(
+                    chosen_bot,
+                    target_type,
+                    target_id,
+                    build_text_segments(text),
+                )
+            finally:
+                self._last_outbound_burst_by_target.pop(target_key, None)
         return {
             "ok": True,
             "bot_qq": chosen_bot,
@@ -440,6 +601,7 @@ class QqBridgeService:
     async def aclose(self) -> None:
         """Gracefully cancel tracked background tasks, timers, and close all OneBot WS sessions."""
         self._closed = True
+        self._routing_idle_event.set()
 
         # Cancel all pending voice-only fallback timers
         pending_voices = list(self._pending_voice_only.values())
@@ -456,11 +618,31 @@ class QqBridgeService:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._bg_tasks.clear()
 
+        # Drain any residual per-target FIFO queues and resolve enqueue tail before unblocking futures
+        if self._enqueue_order_tail is not None and not self._enqueue_order_tail.done():
+            self._enqueue_order_tail.set_result(None)
+        self._enqueue_order_tail = None
+        for q in list(self._outbound_target_queues.values()):
+            while True:
+                try:
+                    leftover = q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if not leftover.delivery_future.done():
+                    self._finish_outbound_delivery(leftover.message_id, leftover.delivery_future, False)
+        self._outbound_target_queues.clear()
+        self._outbound_target_workers.clear()
+
         # Unblock any waiting outbound deduplication futures
         for mid, val in list(self._outbound_delivery.items()):
             if isinstance(val, asyncio.Future) and not val.done():
                 val.set_result(False)
                 self._outbound_delivery[mid] = False
+
+        self._last_outbound_burst_by_target.clear()
+        for key in list(self._outbound_target_locks.keys()):
+            if not self._outbound_target_locks[key].locked():
+                self._outbound_target_locks.pop(key, None)
 
         await self.hub.close_all(code=1001, reason="server_shutdown")
         logger.info("QqBridgeService closed cleanly")
@@ -633,52 +815,64 @@ class QqBridgeService:
         await self._set_active_single_dm_char_id(cid, reason=reason, require_enabled=True)
 
     async def on_character_disabled(self, char_id: str) -> None:
-        """Clear single_bot active focus and cancel pending voice fallbacks when a character is disabled."""
+        """Clear single_bot active focus, burst prefix state, and pending voice fallbacks when a character is disabled."""
         cid = str(char_id or "").strip()
         if not cid:
             return
 
-        cancelled_voice_mids: list[int] = []
-        for mid, pending in list(self._pending_voice_only.items()):
-            if pending.character_id == cid:
-                self._pop_pending_voice_only(mid)
-                cancelled_voice_mids.append(mid)
-        if cancelled_voice_mids:
-            logger.info(
-                "QQ bridge cancelled %d pending voice_only fallback(s) for disabled character %s (mids=%s)",
-                len(cancelled_voice_mids),
-                cid,
-                cancelled_voice_mids,
-            )
+        self._begin_routing_mutation()
+        try:
+            cleared_burst_keys = [
+                target_key
+                for target_key, (last_cid, _last_burst_gid) in list(self._last_outbound_burst_by_target.items())
+                if last_cid == cid
+            ]
+            for target_key in cleared_burst_keys:
+                self._last_outbound_burst_by_target.pop(target_key, None)
 
-        await self._ensure_runtime_state_loaded()
-        cleared = False
-        async with self._runtime_state_lock:
-            if self._active_single_dm_char_id == cid:
-                self._active_single_dm_char_id = ""
-                self._runtime_state_loaded = True
-                cleared = True
-                try:
-                    await self.db.set_config(
-                        QQ_BRIDGE_RUNTIME_STATE_KEY,
-                        {
-                            "active_single_dm_char_id": "",
-                            "updated_at": utc_now_iso(),
-                        },
-                    )
-                    self._persisted_active_single_dm_char_id = ""
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Failed persisting cleared %s after disabling character %s: %s",
-                        QQ_BRIDGE_RUNTIME_STATE_KEY,
-                        cid,
-                        exc,
-                    )
-        if cleared:
-            logger.info(
-                "QQ single_bot cleared active_single_dm_char_id=%s because character was disabled",
-                cid,
-            )
+            cancelled_voice_mids: list[int] = []
+            for mid, pending in list(self._pending_voice_only.items()):
+                if pending.character_id == cid:
+                    self._pop_pending_voice_only(mid)
+                    cancelled_voice_mids.append(mid)
+            if cancelled_voice_mids:
+                logger.info(
+                    "QQ bridge cancelled %d pending voice_only fallback(s) for disabled character %s (mids=%s)",
+                    len(cancelled_voice_mids),
+                    cid,
+                    cancelled_voice_mids,
+                )
+
+            await self._ensure_runtime_state_loaded()
+            cleared = False
+            async with self._runtime_state_lock:
+                if self._active_single_dm_char_id == cid:
+                    self._active_single_dm_char_id = ""
+                    self._runtime_state_loaded = True
+                    cleared = True
+                    try:
+                        await self.db.set_config(
+                            QQ_BRIDGE_RUNTIME_STATE_KEY,
+                            {
+                                "active_single_dm_char_id": "",
+                                "updated_at": utc_now_iso(),
+                            },
+                        )
+                        self._persisted_active_single_dm_char_id = ""
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed persisting cleared %s after disabling character %s: %s",
+                            QQ_BRIDGE_RUNTIME_STATE_KEY,
+                            cid,
+                            exc,
+                        )
+            if cleared:
+                logger.info(
+                    "QQ single_bot cleared active_single_dm_char_id=%s because character was disabled",
+                    cid,
+                )
+        finally:
+            self._end_routing_mutation()
 
     def _is_authorized_single_bot_private_event(
         self,
@@ -980,6 +1174,235 @@ class QqBridgeService:
         while len(self._voice_fallback_sent) > VOICE_FALLBACK_DEDUPE_MAX:
             self._voice_fallback_sent.popitem(last=False)
 
+    @staticmethod
+    def _normalize_target_key(
+        bot_qq: str,
+        target_type: str,
+        target_id: str,
+    ) -> tuple[str, str, str]:
+        return (
+            str(bot_qq or "").strip(),
+            str(target_type or "").strip().lower(),
+            str(target_id or "").strip(),
+        )
+
+    def _get_outbound_target_lock(
+        self,
+        bot_qq: str,
+        target_type: str,
+        target_id: str,
+    ) -> asyncio.Lock:
+        key = self._normalize_target_key(bot_qq, target_type, target_id)
+        lock = self._outbound_target_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._outbound_target_locks[key] = lock
+        return lock
+
+    def _should_add_outbound_prefix(
+        self,
+        *,
+        target_key: tuple[str, str, str],
+        default_add_prefix: bool,
+        character_id: str,
+        burst_group_id: str,
+        burst_index: int | None,
+    ) -> bool:
+        """Scheme 2A: omit repeated 【character_name】 prefix only on consecutive bubbles of the same burst."""
+        if not default_add_prefix:
+            return False
+        if not burst_group_id or burst_index is None or burst_index <= 0:
+            return True
+        if self._last_outbound_burst_by_target.get(target_key) == (character_id, burst_group_id):
+            return False
+        return True
+
+    def _begin_routing_mutation(self) -> None:
+        self._routing_revision += 1
+        self._routing_mutations_inflight += 1
+        self._routing_idle_event.clear()
+
+    def _end_routing_mutation(self) -> None:
+        self._routing_mutations_inflight = max(0, self._routing_mutations_inflight - 1)
+        self._routing_revision += 1
+        if self._routing_mutations_inflight == 0:
+            self._routing_idle_event.set()
+
+    @contextlib.contextmanager
+    def routing_mutation_guard(self) -> Iterator[None]:
+        """Public reentrant routing-fence context manager bracketing external DB mutations (e.g. character enabled)."""
+        self._begin_routing_mutation()
+        try:
+            yield
+        finally:
+            self._end_routing_mutation()
+
+    def _is_routing_revision_stable(self, expected_rev: int) -> bool:
+        return (
+            not self._closed
+            and self._routing_revision == expected_rev
+            and self._routing_mutations_inflight == 0
+        )
+
+    async def _resolve_live_outbound_target(
+        self,
+        *,
+        room_key: str,
+        character_id: str,
+        require_character_id: bool = True,
+        require_send_images: bool = False,
+        require_send_voice: bool = False,
+    ) -> tuple[
+        bool,
+        str | None,
+        dict[str, Any] | None,
+        OutboundTarget | None,
+        dict[str, dict[str, Any]],
+        int,
+    ]:
+        """Re-validate live bridge/character state and re-resolve outbound target under seqlock revision guard."""
+        for _round in range(OUTBOUND_TARGET_RESOLVE_MAX_ROUNDS):
+            if self._closed:
+                return False, "qq_bridge_closed", None, None, {}, self._routing_revision
+            if self._routing_mutations_inflight > 0:
+                try:
+                    await asyncio.wait_for(
+                        self._routing_idle_event.wait(),
+                        timeout=max(5.0, self._inflight_wait_timeout_s),
+                    )
+                except asyncio.TimeoutError:
+                    return False, "routing_revision_unstable", None, None, {}, self._routing_revision
+                if self._closed:
+                    return False, "qq_bridge_closed", None, None, {}, self._routing_revision
+
+            rev_start = self._routing_revision
+            cfg_live = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=False)
+            if not cfg_live.get("enabled"):
+                if not self._is_routing_revision_stable(rev_start):
+                    continue
+                return False, "qq_bridge_disabled", cfg_live, None, {}, rev_start
+            if require_send_images and not bool(cfg_live.get("send_images", True)):
+                if not self._is_routing_revision_stable(rev_start):
+                    continue
+                return False, "send_images_disabled", cfg_live, None, {}, rev_start
+            if require_send_voice and not bool(cfg_live.get("send_voice", True)):
+                if not self._is_routing_revision_stable(rev_start):
+                    continue
+                return False, "send_voice_disabled", cfg_live, None, {}, rev_start
+
+            enabled_chars = await self._load_enabled_characters()
+            enabled_by_id = {c["id"]: c for c in enabled_chars}
+            cid = str(character_id or "").strip()
+            if cid:
+                if cid not in enabled_by_id:
+                    if not self._is_routing_revision_stable(rev_start):
+                        continue
+                    return False, "character_disabled", cfg_live, None, enabled_by_id, rev_start
+            elif require_character_id:
+                return False, "character_disabled", cfg_live, None, enabled_by_id, rev_start
+
+            live_target = resolve_outbound_target(
+                cfg_live,
+                room_key=room_key,
+                character_id=cid,
+                online_bot_qqs=self.hub.online_bot_qqs,
+                primary_owner_qq=self._preferred_owner_qq(cfg_live),
+                shared_private_char_count=self._count_shared_private_chars(cfg_live, enabled_chars),
+            )
+            if not self._is_routing_revision_stable(rev_start):
+                continue
+            if live_target is None:
+                return False, "no_online_bot_target", cfg_live, None, enabled_by_id, rev_start
+
+            return True, None, cfg_live, live_target, enabled_by_id, rev_start
+
+        return False, "routing_revision_unstable", None, None, {}, self._routing_revision
+
+    def _enqueue_target_message(
+        self,
+        target_key: tuple[str, str, str],
+        item: _QueuedOutboundMessage,
+    ) -> bool:
+        """Append an outbound message to its target FIFO queue and lazily start a single consumer."""
+        if self._closed:
+            return False
+        q = self._outbound_target_queues.get(target_key)
+        if q is None:
+            q = asyncio.Queue()
+            self._outbound_target_queues[target_key] = q
+        q.put_nowait(item)
+        worker = self._outbound_target_workers.get(target_key)
+        if worker is None or worker.done():
+            new_worker = self._spawn_task(
+                self._run_outbound_target_worker(target_key, q),
+                name=f"qq-target-fifo-{target_key[0]}-{target_key[1]}-{target_key[2]}",
+            )
+            if new_worker is None:
+                while not q.empty():
+                    try:
+                        dropped = q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if not dropped.delivery_future.done():
+                        self._finish_outbound_delivery(dropped.message_id, dropped.delivery_future, False)
+                if self._outbound_target_queues.get(target_key) is q:
+                    self._outbound_target_queues.pop(target_key, None)
+                return False
+            self._outbound_target_workers[target_key] = new_worker
+        return True
+
+    async def _run_outbound_target_worker(
+        self,
+        target_key: tuple[str, str, str],
+        q: asyncio.Queue[_QueuedOutboundMessage],
+    ) -> None:
+        """Strictly serialize outbound message.new items for one target_key and exit cleanly when drained."""
+        current_task = asyncio.current_task()
+        try:
+            while not self._closed:
+                try:
+                    item = q.get_nowait()
+                except asyncio.QueueEmpty:
+                    if self._outbound_target_queues.get(target_key) is q:
+                        self._outbound_target_queues.pop(target_key, None)
+                    if self._outbound_target_workers.get(target_key) is current_task:
+                        self._outbound_target_workers.pop(target_key, None)
+                    return
+
+                try:
+                    await self._handle_ws_message_new(
+                        item.payload,
+                        message_id=item.message_id,
+                        delivery_future=item.delivery_future,
+                        initial_target=item.initial_target,
+                        queued_item=item,
+                    )
+                except asyncio.CancelledError:
+                    if not item.delivery_future.done():
+                        self._finish_outbound_delivery(item.message_id, item.delivery_future, False)
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "QQ target FIFO worker failed (target=%s msg_id=%d): %s",
+                        target_key,
+                        item.message_id,
+                        exc,
+                    )
+                    if not item.delivery_future.done():
+                        self._finish_outbound_delivery(item.message_id, item.delivery_future, False)
+        finally:
+            while True:
+                try:
+                    leftover = q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if not leftover.delivery_future.done():
+                    self._finish_outbound_delivery(leftover.message_id, leftover.delivery_future, False)
+            if self._outbound_target_queues.get(target_key) is q and q.empty():
+                self._outbound_target_queues.pop(target_key, None)
+            if self._outbound_target_workers.get(target_key) is current_task:
+                self._outbound_target_workers.pop(target_key, None)
+
     async def _safe_send_qq_text(
         self,
         bot_qq: str,
@@ -992,13 +1415,18 @@ class QqBridgeService:
         clean_text = str(text or "")
         if not clean_text or not target_id:
             return None
+        target_key = self._normalize_target_key(bot_qq, target_type, target_id)
         try:
-            return await self.hub.send_message(
-                bot_qq,
-                target_type,
-                target_id,
-                build_text_segments(clean_text, reply_qq_msg_id=reply_qq_msg_id),
-            )
+            async with self._get_outbound_target_lock(bot_qq, target_type, target_id):
+                try:
+                    return await self.hub.send_message(
+                        bot_qq,
+                        target_type,
+                        target_id,
+                        build_text_segments(clean_text, reply_qq_msg_id=reply_qq_msg_id),
+                    )
+                finally:
+                    self._last_outbound_burst_by_target.pop(target_key, None)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "QQ bridge failed sending helper text (bot=%s target=%s:%s): %s",
@@ -1802,21 +2230,118 @@ class QqBridgeService:
                 )
                 return False
 
-            formatted = format_character_text(
-                pending.voice_text,
-                character_name=pending.character_name,
-                add_prefix=target.add_name_prefix,
-            )
-            if not formatted:
+            if not str(pending.voice_text or "").strip():
                 return False
 
+            current_target = target
+            live_cfg = cfg
+            final_target = target
             try:
-                qq_msg_id = await self.hub.send_message(
-                    target.bot_qq,
-                    target.target_type,
-                    target.target_id,
-                    build_text_segments(formatted),
-                )
+                for attempt in range(OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS):
+                    target_key = self._normalize_target_key(
+                        current_target.bot_qq,
+                        current_target.target_type,
+                        current_target.target_id,
+                    )
+                    next_target: OutboundTarget | None = None
+                    async with self._get_outbound_target_lock(
+                        current_target.bot_qq,
+                        current_target.target_type,
+                        current_target.target_id,
+                    ):
+                        (
+                            allowed,
+                            block_reason,
+                            checked_cfg,
+                            live_target,
+                            _live_enabled_by_id,
+                            resolved_rev,
+                        ) = await self._resolve_live_outbound_target(
+                            room_key=pending.room_key,
+                            character_id=pending.character_id,
+                        )
+                        if not allowed or live_target is None:
+                            logger.info(
+                                "QQ voice_only fallback aborted after lock recheck: "
+                                "reason=%s msg_id=%d char=%s fallback_reason=%s",
+                                block_reason,
+                                mid,
+                                pending.character_id,
+                                reason,
+                            )
+                            return False
+                        live_target_key = self._normalize_target_key(
+                            live_target.bot_qq,
+                            live_target.target_type,
+                            live_target.target_id,
+                        )
+                        if live_target_key != target_key or not self._is_routing_revision_stable(resolved_rev):
+                            next_target = live_target
+                        else:
+                            if checked_cfg is not None:
+                                live_cfg = checked_cfg
+                            final_target = live_target
+                            formatted = format_character_text(
+                                pending.voice_text,
+                                character_name=pending.character_name,
+                                add_prefix=live_target.add_name_prefix,
+                            )
+                            if not formatted:
+                                return False
+                            if not self._is_routing_revision_stable(resolved_rev):
+                                next_target = live_target
+                            else:
+                                try:
+                                    qq_msg_id = await self.hub.send_message(
+                                        live_target.bot_qq,
+                                        live_target.target_type,
+                                        live_target.target_id,
+                                        build_text_segments(formatted),
+                                    )
+                                except BaseException:
+                                    self._last_outbound_burst_by_target.pop(live_target_key, None)
+                                    raise
+                                self._last_outbound_burst_by_target[live_target_key] = (
+                                    pending.character_id,
+                                    "",
+                                )
+                                self._mark_voice_fallback_sent(mid)
+                                delivered = True
+                                if qq_msg_id:
+                                    self.id_bridge.bind(
+                                        live_target.bot_qq,
+                                        qq_msg_id,
+                                        mid,
+                                        char_id=(
+                                            pending.character_id
+                                            if pending.room_key.startswith("phone:dm:")
+                                            else None
+                                        ),
+                                    )
+                                self._stats["outbound_messages"] += 1
+                                break
+
+                    if next_target is not None:
+                        logger.info(
+                            "QQ voice_only fallback target changed while queued; rebinding lock "
+                            "(msg_id=%d char=%s %s -> %s:%s:%s)",
+                            mid,
+                            pending.character_id,
+                            target_key,
+                            next_target.bot_qq,
+                            next_target.target_type,
+                            next_target.target_id,
+                        )
+                        current_target = next_target
+                        if attempt == OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS - 1:
+                            logger.warning(
+                                "QQ voice_only fallback aborted: target changed repeatedly (msg_id=%d char=%s)",
+                                mid,
+                                pending.character_id,
+                            )
+                            return False
+                    else:
+                        break
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "QQ voice_only text fallback failed (msg_id=%d reason=%s): %s",
@@ -1827,19 +2352,12 @@ class QqBridgeService:
                 self._record_error(f"voice_fallback: {exc}")
                 return False
 
-            self._mark_voice_fallback_sent(mid)
-            delivered = True
-            if qq_msg_id:
-                self.id_bridge.bind(
-                    target.bot_qq,
-                    qq_msg_id,
-                    mid,
-                    char_id=(pending.character_id if pending.room_key.startswith("phone:dm:") else None),
-                )
-            self._stats["outbound_messages"] += 1
+            if not delivered:
+                return False
+
             await self._maybe_follow_single_dm_focus(
-                cfg=cfg,
-                target=target,
+                cfg=live_cfg,
+                target=final_target,
                 room_key=pending.room_key,
                 character_id=pending.character_id,
                 reason="outbound_voice_fallback",
@@ -1934,24 +2452,38 @@ class QqBridgeService:
                 logger.debug("QQ outbound message.new deduplicated (message_id=%d)", message_id)
                 return
 
+            # Decouple strict arrival-order enqueueing (pure local DB/config resolution, ~0.2ms, zero network I/O)
+            # from actual OneBot network sending inside per-target FIFO queues so slow sends never cause timeout
+            # overtaking and distinct targets (e.g. group vs DM, or multi_bot per-character bots) stay concurrent!
+            enqueue_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            prev_enqueue = self._enqueue_order_tail
+            if prev_enqueue is not None and prev_enqueue.done():
+                prev_enqueue = None
+            self._enqueue_order_tail = enqueue_done
+
+            def _cleanup_enqueue_tail(
+                _done_fut: asyncio.Future[None],
+                cur_fut: asyncio.Future[None] = enqueue_done,
+            ) -> None:
+                if self._enqueue_order_tail is cur_fut:
+                    self._enqueue_order_tail = None
+
+            enqueue_done.add_done_callback(_cleanup_enqueue_tail)
+
             task = self._spawn_task(
-                self._handle_ws_message_new(
+                self._enqueue_ws_message_new(
                     dict(payload),
                     message_id=message_id,
                     delivery_future=fut,
+                    prev_enqueue_future=prev_enqueue,
+                    enqueue_done_future=enqueue_done,
                 ),
-                name=f"qq-ws-msg-{message_id}",
+                name=f"qq-ws-enqueue-{message_id}",
             )
             if task is None:
+                if not enqueue_done.done():
+                    enqueue_done.set_result(None)
                 self._finish_outbound_delivery(message_id, fut, False)
-            else:
-                task.add_done_callback(
-                    lambda _t: (
-                        self._finish_outbound_delivery(message_id, fut, False)
-                        if not fut.done()
-                        else None
-                    )
-                )
             return
 
         if event_type == "message.image_ready":
@@ -1986,12 +2518,133 @@ class QqBridgeService:
                 name=f"qq-ws-audio-fail-{payload.get('message_id')}",
             )
 
+    async def _enqueue_ws_message_new(
+        self,
+        payload: dict[str, Any],
+        *,
+        message_id: int,
+        delivery_future: asyncio.Future[bool],
+        prev_enqueue_future: asyncio.Future[None] | None,
+        enqueue_done_future: asyncio.Future[None],
+    ) -> None:
+        """Resolve outbound target in strict arrival order (no network I/O) and enqueue onto its target FIFO."""
+        enqueued = False
+        msg = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+        room_key = str(payload.get("room_key") or msg.get("room_key") or "").strip()
+        try:
+            if prev_enqueue_future is not None and not prev_enqueue_future.done():
+                await asyncio.shield(prev_enqueue_future)
+
+            if self._closed or not _is_allowed_phone_room(room_key):
+                self._finish_outbound_delivery(message_id, delivery_future, False)
+                return
+
+            sender_type = str(
+                msg.get("sender_type") or payload.get("sender_type") or ""
+            ).strip().lower()
+            if sender_type != "character":
+                self._finish_outbound_delivery(message_id, delivery_future, False)
+                return
+
+            cfg = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=False)
+            if not cfg.get("enabled"):
+                self._finish_outbound_delivery(message_id, delivery_future, False)
+                return
+
+            char_id = str(
+                payload.get("character_id")
+                or msg.get("sender_id")
+                or (room_key.removeprefix("phone:dm:") if room_key.startswith("phone:dm:") else "")
+            ).strip()
+            if not char_id:
+                self._finish_outbound_delivery(message_id, delivery_future, False)
+                return
+
+            enabled_chars = await self._load_enabled_characters()
+            enabled_by_id = {c["id"]: c for c in enabled_chars}
+            if char_id not in enabled_by_id:
+                logger.info(
+                    "QQ outbound message.new skipped: character %s is disabled (msg_id=%d room_key=%s)",
+                    char_id,
+                    message_id,
+                    room_key,
+                )
+                self._finish_outbound_delivery(message_id, delivery_future, False)
+                return
+
+            char_name = str(msg.get("sender_name") or payload.get("character_name") or "").strip()
+            if not char_name:
+                char_name = enabled_by_id[char_id]["name"]
+
+            content = str(msg.get("content") if "content" in msg else (payload.get("content") or ""))
+            raw_metadata = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else payload.get("metadata")
+            metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+            voice_only = bool(metadata.get("voice_only", False))
+            voice_text = str(metadata.get("voice_text") or content or "").strip()
+
+            if voice_only and bool(cfg.get("send_voice", True)) and voice_text:
+                self._register_pending_voice_only(
+                    message_id=message_id,
+                    room_key=room_key,
+                    character_id=char_id,
+                    character_name=char_name,
+                    voice_text=voice_text,
+                )
+                self._finish_outbound_delivery(message_id, delivery_future, True)
+                return
+
+            target = resolve_outbound_target(
+                cfg,
+                room_key=room_key,
+                character_id=char_id,
+                online_bot_qqs=self.hub.online_bot_qqs,
+                primary_owner_qq=self._preferred_owner_qq(cfg),
+                shared_private_char_count=self._count_shared_private_chars(cfg, enabled_chars),
+            )
+            if target is None:
+                self._finish_outbound_delivery(message_id, delivery_future, False)
+                return
+
+            target_key = self._normalize_target_key(
+                target.bot_qq,
+                target.target_type,
+                target.target_id,
+            )
+            enqueued = self._enqueue_target_message(
+                target_key,
+                _QueuedOutboundMessage(
+                    payload=payload,
+                    message_id=message_id,
+                    delivery_future=delivery_future,
+                    initial_target=target,
+                ),
+            )
+            if not enqueued:
+                self._finish_outbound_delivery(message_id, delivery_future, False)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "QQ outbound message.new enqueue failed (msg_id=%d room_key=%s): %s",
+                message_id,
+                room_key,
+                exc,
+            )
+            self._record_error(f"outbound_enqueue: {exc}")
+            if not enqueued and not delivery_future.done():
+                self._finish_outbound_delivery(message_id, delivery_future, False)
+        finally:
+            if not enqueue_done_future.done():
+                enqueue_done_future.set_result(None)
+            if not enqueued and not delivery_future.done():
+                self._finish_outbound_delivery(message_id, delivery_future, False)
+
     async def _handle_ws_message_new(
         self,
         payload: dict[str, Any],
         *,
         message_id: int | None = None,
         delivery_future: asyncio.Future[bool] | None = None,
+        initial_target: OutboundTarget | None = None,
+        queued_item: _QueuedOutboundMessage | None = None,
     ) -> None:
         msg = payload.get("message") if isinstance(payload.get("message"), dict) else {}
         room_key = str(payload.get("room_key") or msg.get("room_key") or "").strip()
@@ -2011,8 +2664,9 @@ class QqBridgeService:
             if not is_leader or fut is None:
                 return
 
+        migrated_to_queue = False
         try:
-            if not _is_allowed_phone_room(room_key):
+            if self._closed or not _is_allowed_phone_room(room_key):
                 self._finish_outbound_delivery(mid, fut, False)
                 return
 
@@ -2020,11 +2674,6 @@ class QqBridgeService:
                 msg.get("sender_type") or payload.get("sender_type") or ""
             ).strip().lower()
             if sender_type != "character":
-                self._finish_outbound_delivery(mid, fut, False)
-                return
-
-            cfg = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=False)
-            if not cfg.get("enabled"):
                 self._finish_outbound_delivery(mid, fut, False)
                 return
 
@@ -2037,84 +2686,238 @@ class QqBridgeService:
                 self._finish_outbound_delivery(mid, fut, False)
                 return
 
-            enabled_chars = await self._load_enabled_characters()
-            enabled_by_id = {c["id"]: c for c in enabled_chars}
-            if char_id not in enabled_by_id:
-                logger.info(
-                    "QQ outbound message.new skipped: character %s is disabled (msg_id=%d room_key=%s)",
-                    char_id,
-                    mid,
-                    room_key,
-                )
-                self._finish_outbound_delivery(mid, fut, False)
-                return
-
-            char_name = str(msg.get("sender_name") or payload.get("character_name") or "").strip()
-            if not char_name:
-                char_name = enabled_by_id[char_id]["name"]
-
             content = str(msg.get("content") if "content" in msg else (payload.get("content") or ""))
-            metadata = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
+            raw_metadata = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else payload.get("metadata")
+            metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
             tv_share = metadata.get("tv_share") if isinstance(metadata.get("tv_share"), dict) else None
             voice_only = bool(metadata.get("voice_only", False))
             voice_text = str(metadata.get("voice_text") or content or "").strip()
+            burst_group_id = str(metadata.get("burst_group_id") or "").strip()
+            burst_index = _parse_burst_index(metadata.get("burst_index"))
+            char_name = str(msg.get("sender_name") or payload.get("character_name") or "").strip()
 
-            # Voice-only message: defer text until TTS succeeds (voice) or fails/times out (text fallback)
-            if voice_only and bool(cfg.get("send_voice", True)) and voice_text:
-                self._register_pending_voice_only(
-                    message_id=mid,
+            cfg: dict[str, Any] | None = None
+            target = initial_target
+            if target is None:
+                cfg = await load_qq_bridge_config(self.db, self.secrets, include_decrypted_token=False)
+                if not cfg.get("enabled"):
+                    self._finish_outbound_delivery(mid, fut, False)
+                    return
+
+                enabled_chars = await self._load_enabled_characters()
+                enabled_by_id = {c["id"]: c for c in enabled_chars}
+                if char_id not in enabled_by_id:
+                    logger.info(
+                        "QQ outbound message.new skipped: character %s is disabled (msg_id=%d room_key=%s)",
+                        char_id,
+                        mid,
+                        room_key,
+                    )
+                    self._finish_outbound_delivery(mid, fut, False)
+                    return
+
+                if not char_name:
+                    char_name = enabled_by_id[char_id]["name"]
+
+                # Voice-only message: defer text until TTS succeeds (voice) or fails/times out (text fallback)
+                if voice_only and bool(cfg.get("send_voice", True)) and voice_text:
+                    self._register_pending_voice_only(
+                        message_id=mid,
+                        room_key=room_key,
+                        character_id=char_id,
+                        character_name=char_name,
+                        voice_text=voice_text,
+                    )
+                    self._finish_outbound_delivery(mid, fut, True)
+                    return
+
+                target = resolve_outbound_target(
+                    cfg,
                     room_key=room_key,
                     character_id=char_id,
-                    character_name=char_name,
-                    voice_text=voice_text,
+                    online_bot_qqs=self.hub.online_bot_qqs,
+                    primary_owner_qq=self._preferred_owner_qq(cfg),
+                    shared_private_char_count=self._count_shared_private_chars(cfg, enabled_chars),
                 )
-                self._finish_outbound_delivery(mid, fut, True)
-                return
-
-            target = resolve_outbound_target(
-                cfg,
-                room_key=room_key,
-                character_id=char_id,
-                online_bot_qqs=self.hub.online_bot_qqs,
-                primary_owner_qq=self._preferred_owner_qq(cfg),
-                shared_private_char_count=self._count_shared_private_chars(cfg, enabled_chars),
-            )
-            if target is None:
-                self._finish_outbound_delivery(mid, fut, False)
-                return
+                if target is None:
+                    self._finish_outbound_delivery(mid, fut, False)
+                    return
 
             body_text = voice_text if (voice_only and not content.strip()) else content
-            formatted = format_character_text(
-                body_text,
-                character_name=char_name,
-                add_prefix=target.add_name_prefix,
-                tv_share=tv_share,
-            )
-            if not formatted:
+            current_target = target
+            live_cfg = cfg
+            final_target = target
+            delivered_ok = False
+            for attempt in range(OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS):
+                target_key = self._normalize_target_key(
+                    current_target.bot_qq,
+                    current_target.target_type,
+                    current_target.target_id,
+                )
+                next_target: OutboundTarget | None = None
+                migrate_target: OutboundTarget | None = None
+                async with self._get_outbound_target_lock(
+                    current_target.bot_qq,
+                    current_target.target_type,
+                    current_target.target_id,
+                ):
+                    (
+                        allowed,
+                        block_reason,
+                        checked_cfg,
+                        live_target,
+                        live_enabled_by_id,
+                        resolved_rev,
+                    ) = await self._resolve_live_outbound_target(
+                        room_key=room_key,
+                        character_id=char_id,
+                    )
+                    if not allowed or live_target is None:
+                        logger.info(
+                            "QQ outbound message.new aborted after lock recheck: "
+                            "reason=%s char=%s msg_id=%d room_key=%s",
+                            block_reason,
+                            char_id,
+                            mid,
+                            room_key,
+                        )
+                        break
+
+                    live_target_key = self._normalize_target_key(
+                        live_target.bot_qq,
+                        live_target.target_type,
+                        live_target.target_id,
+                    )
+                    if live_target_key != target_key:
+                        if queued_item is not None:
+                            migrate_target = live_target
+                        else:
+                            next_target = live_target
+                    elif not self._is_routing_revision_stable(resolved_rev):
+                        next_target = live_target
+                    else:
+                        if checked_cfg is not None:
+                            live_cfg = checked_cfg
+                        final_target = live_target
+                        effective_char_name = char_name or live_enabled_by_id[char_id]["name"]
+                        effective_add_prefix = self._should_add_outbound_prefix(
+                            target_key=live_target_key,
+                            default_add_prefix=live_target.add_name_prefix,
+                            character_id=char_id,
+                            burst_group_id=burst_group_id,
+                            burst_index=burst_index,
+                        )
+                        formatted = format_character_text(
+                            body_text,
+                            character_name=effective_char_name,
+                            add_prefix=effective_add_prefix,
+                            tv_share=tv_share,
+                        )
+                        if not formatted:
+                            break
+                        if not self._is_routing_revision_stable(resolved_rev):
+                            next_target = live_target
+                        else:
+                            try:
+                                qq_msg_id = await self.hub.send_message(
+                                    live_target.bot_qq,
+                                    live_target.target_type,
+                                    live_target.target_id,
+                                    build_text_segments(formatted),
+                                )
+                            except BaseException:
+                                self._last_outbound_burst_by_target.pop(live_target_key, None)
+                                raise
+                            self._last_outbound_burst_by_target[live_target_key] = (
+                                char_id,
+                                burst_group_id,
+                            )
+                            if qq_msg_id:
+                                self.id_bridge.bind(
+                                    live_target.bot_qq,
+                                    qq_msg_id,
+                                    mid,
+                                    char_id=(char_id if room_key.startswith("phone:dm:") else None),
+                                )
+                            self._stats["outbound_messages"] += 1
+                            delivered_ok = True
+                            break
+
+                if migrate_target is not None and queued_item is not None:
+                    if queued_item.rebind_hops >= OUTBOUND_TARGET_REBIND_MAX_HOPS:
+                        logger.warning(
+                            "QQ outbound message.new aborted: exceeded FIFO target migration hops "
+                            "(msg_id=%d char=%s hops=%d %s -> %s:%s:%s)",
+                            mid,
+                            char_id,
+                            queued_item.rebind_hops,
+                            target_key,
+                            migrate_target.bot_qq,
+                            migrate_target.target_type,
+                            migrate_target.target_id,
+                        )
+                        break
+                    dest_key = self._normalize_target_key(
+                        migrate_target.bot_qq,
+                        migrate_target.target_type,
+                        migrate_target.target_id,
+                    )
+                    logger.info(
+                        "QQ outbound message.new target migrated; enqueuing at destination FIFO tail "
+                        "(msg_id=%d char=%s hop=%d %s -> %s)",
+                        mid,
+                        char_id,
+                        queued_item.rebind_hops + 1,
+                        target_key,
+                        dest_key,
+                    )
+                    migrated_to_queue = self._enqueue_target_message(
+                        dest_key,
+                        _QueuedOutboundMessage(
+                            payload=payload,
+                            message_id=mid,
+                            delivery_future=fut,
+                            initial_target=migrate_target,
+                            rebind_hops=queued_item.rebind_hops + 1,
+                        ),
+                    )
+                    if migrated_to_queue:
+                        return
+                    break
+
+                if next_target is not None:
+                    logger.info(
+                        "QQ outbound message.new target changed while queued; rebinding lock "
+                        "(msg_id=%d char=%s %s -> %s:%s:%s)",
+                        mid,
+                        char_id,
+                        target_key,
+                        next_target.bot_qq,
+                        next_target.target_type,
+                        next_target.target_id,
+                    )
+                    current_target = next_target
+                    if attempt == OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS - 1:
+                        logger.warning(
+                            "QQ outbound message.new aborted: target changed repeatedly (msg_id=%d char=%s)",
+                            mid,
+                            char_id,
+                        )
+                else:
+                    break
+
+            if not delivered_ok:
                 self._finish_outbound_delivery(mid, fut, False)
                 return
 
-            qq_msg_id = await self.hub.send_message(
-                target.bot_qq,
-                target.target_type,
-                target.target_id,
-                build_text_segments(formatted),
-            )
-            if qq_msg_id:
-                self.id_bridge.bind(
-                    target.bot_qq,
-                    qq_msg_id,
-                    mid,
-                    char_id=(char_id if room_key.startswith("phone:dm:") else None),
+            if live_cfg is not None:
+                await self._maybe_follow_single_dm_focus(
+                    cfg=live_cfg,
+                    target=final_target,
+                    room_key=room_key,
+                    character_id=char_id,
+                    reason="outbound_message_new",
                 )
-            self._stats["outbound_messages"] += 1
-            await self._maybe_follow_single_dm_focus(
-                cfg=cfg,
-                target=target,
-                room_key=room_key,
-                character_id=char_id,
-                reason="outbound_message_new",
-            )
             self._finish_outbound_delivery(mid, fut, True)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -2127,7 +2930,7 @@ class QqBridgeService:
             self._finish_outbound_delivery(mid, fut, False)
         finally:
             # Guarantee CancelledError (BaseException) NEVER leaves a pending Future deadlocking waiters!
-            if not fut.done():
+            if not migrated_to_queue and not fut.done():
                 self._finish_outbound_delivery(mid, fut, False)
 
     async def deliver_proactive(
@@ -2216,33 +3019,137 @@ class QqBridgeService:
 
                 tv_share = await self._load_message_tv_share(mid) if intent == "tv_share" else None
                 char_label = str(character_name or "").strip() or enabled_by_id[char_id]["name"]
-                formatted = format_character_text(
+                if not format_character_text(
                     content,
                     character_name=char_label,
-                    add_prefix=target.add_name_prefix,
+                    add_prefix=False,
                     tv_share=tv_share,
-                )
-                if not formatted:
+                ):
                     self._finish_outbound_delivery(mid, fut, False)
                     return {"delivered": False, "suppress_ntfy": False, "error": "empty_content"}
 
-                qq_msg_id = await self.hub.send_message(
-                    target.bot_qq,
-                    target.target_type,
-                    target.target_id,
-                    build_text_segments(formatted),
-                )
-                if qq_msg_id:
-                    self.id_bridge.bind(
-                        target.bot_qq,
-                        qq_msg_id,
-                        mid,
-                        char_id=(char_id if target_room_key.startswith("phone:dm:") else None),
+                current_target = target
+                live_cfg = cfg
+                final_target = target
+                block_reason: str | None = None
+                sent_ok = False
+                for attempt in range(OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS):
+                    target_key = self._normalize_target_key(
+                        current_target.bot_qq,
+                        current_target.target_type,
+                        current_target.target_id,
                     )
-                self._stats["outbound_messages"] += 1
+                    next_target: OutboundTarget | None = None
+                    async with self._get_outbound_target_lock(
+                        current_target.bot_qq,
+                        current_target.target_type,
+                        current_target.target_id,
+                    ):
+                        (
+                            allowed,
+                            block_reason,
+                            checked_cfg,
+                            live_target,
+                            _live_enabled_by_id,
+                            resolved_rev,
+                        ) = await self._resolve_live_outbound_target(
+                            room_key=target_room_key,
+                            character_id=char_id,
+                        )
+                        if not allowed or live_target is None:
+                            logger.info(
+                                "QQ outbound deliver_proactive aborted after lock recheck: "
+                                "reason=%s record_id=%d msg_id=%d char=%s",
+                                block_reason,
+                                record_id,
+                                mid,
+                                char_id,
+                            )
+                            break
+                        live_target_key = self._normalize_target_key(
+                            live_target.bot_qq,
+                            live_target.target_type,
+                            live_target.target_id,
+                        )
+                        if live_target_key != target_key or not self._is_routing_revision_stable(resolved_rev):
+                            next_target = live_target
+                        else:
+                            if checked_cfg is not None:
+                                live_cfg = checked_cfg
+                            final_target = live_target
+                            formatted = format_character_text(
+                                content,
+                                character_name=char_label,
+                                add_prefix=live_target.add_name_prefix,
+                                tv_share=tv_share,
+                            )
+                            if not formatted:
+                                block_reason = "empty_content"
+                                break
+                            if not self._is_routing_revision_stable(resolved_rev):
+                                next_target = live_target
+                            else:
+                                try:
+                                    qq_msg_id = await self.hub.send_message(
+                                        live_target.bot_qq,
+                                        live_target.target_type,
+                                        live_target.target_id,
+                                        build_text_segments(formatted),
+                                    )
+                                except BaseException:
+                                    self._last_outbound_burst_by_target.pop(live_target_key, None)
+                                    raise
+                                self._last_outbound_burst_by_target[live_target_key] = (char_id, "")
+                                if qq_msg_id:
+                                    self.id_bridge.bind(
+                                        live_target.bot_qq,
+                                        qq_msg_id,
+                                        mid,
+                                        char_id=(
+                                            char_id
+                                            if target_room_key.startswith("phone:dm:")
+                                            else None
+                                        ),
+                                    )
+                                self._stats["outbound_messages"] += 1
+                                sent_ok = True
+                                break
+
+                    if next_target is not None:
+                        logger.info(
+                            "QQ outbound deliver_proactive target changed while queued; rebinding lock "
+                            "(record_id=%d msg_id=%d char=%s %s -> %s:%s:%s)",
+                            record_id,
+                            mid,
+                            char_id,
+                            target_key,
+                            next_target.bot_qq,
+                            next_target.target_type,
+                            next_target.target_id,
+                        )
+                        current_target = next_target
+                        if attempt == OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS - 1:
+                            block_reason = "target_rebind_exhausted"
+                            logger.warning(
+                                "QQ outbound deliver_proactive aborted: target changed repeatedly "
+                                "(record_id=%d msg_id=%d char=%s)",
+                                record_id,
+                                mid,
+                                char_id,
+                            )
+                    else:
+                        break
+
+                if not sent_ok:
+                    self._finish_outbound_delivery(mid, fut, False)
+                    return {
+                        "delivered": False,
+                        "suppress_ntfy": False,
+                        "error": block_reason or "delivery_aborted",
+                    }
                 await self._maybe_follow_single_dm_focus(
-                    cfg=cfg,
-                    target=target,
+                    cfg=live_cfg,
+                    target=final_target,
                     room_key=target_room_key,
                     character_id=char_id,
                     reason="outbound_proactive",
@@ -2250,7 +3157,7 @@ class QqBridgeService:
                 self._finish_outbound_delivery(mid, fut, True)
                 return {
                     "delivered": True,
-                    "suppress_ntfy": suppress_cfg,
+                    "suppress_ntfy": bool(live_cfg.get("suppress_ntfy_on_delivered", True)),
                     "error": None,
                 }
             except Exception as exc:  # noqa: BLE001
@@ -2284,33 +3191,128 @@ class QqBridgeService:
         if target is None:
             return {"delivered": False, "suppress_ntfy": False, "error": "no_online_bot_target"}
         char_label = str(character_name or "").strip() or enabled_by_id[char_id]["name"]
-        formatted = format_character_text(
+        if not format_character_text(
             content,
             character_name=char_label,
-            add_prefix=target.add_name_prefix,
-        )
-        if not formatted:
+            add_prefix=False,
+        ):
             return {"delivered": False, "suppress_ntfy": False, "error": "empty_content"}
+        current_target = target
+        live_cfg = cfg
+        final_target = target
+        block_reason_nomid: str | None = None
+        sent_ok_nomid = False
         try:
-            qq_msg_id = await self.hub.send_message(
-                target.bot_qq,
-                target.target_type,
-                target.target_id,
-                build_text_segments(formatted),
-            )
-            if qq_msg_id and char_id and target_room_key.startswith("phone:dm:"):
-                self.id_bridge.bind_character(target.bot_qq, qq_msg_id, char_id)
-            self._stats["outbound_messages"] += 1
+            for attempt in range(OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS):
+                target_key = self._normalize_target_key(
+                    current_target.bot_qq,
+                    current_target.target_type,
+                    current_target.target_id,
+                )
+                next_target: OutboundTarget | None = None
+                async with self._get_outbound_target_lock(
+                    current_target.bot_qq,
+                    current_target.target_type,
+                    current_target.target_id,
+                ):
+                    (
+                        allowed,
+                        block_reason_nomid,
+                        checked_cfg,
+                        live_target,
+                        _live_enabled_by_id,
+                        resolved_rev,
+                    ) = await self._resolve_live_outbound_target(
+                        room_key=target_room_key,
+                        character_id=char_id,
+                    )
+                    if not allowed or live_target is None:
+                        logger.info(
+                            "QQ outbound deliver_proactive(no_mid) aborted after lock recheck: "
+                            "reason=%s record_id=%d char=%s",
+                            block_reason_nomid,
+                            record_id,
+                            char_id,
+                        )
+                        break
+                    live_target_key = self._normalize_target_key(
+                        live_target.bot_qq,
+                        live_target.target_type,
+                        live_target.target_id,
+                    )
+                    if live_target_key != target_key or not self._is_routing_revision_stable(resolved_rev):
+                        next_target = live_target
+                    else:
+                        if checked_cfg is not None:
+                            live_cfg = checked_cfg
+                        final_target = live_target
+                        formatted = format_character_text(
+                            content,
+                            character_name=char_label,
+                            add_prefix=live_target.add_name_prefix,
+                        )
+                        if not formatted:
+                            block_reason_nomid = "empty_content"
+                            break
+                        if not self._is_routing_revision_stable(resolved_rev):
+                            next_target = live_target
+                        else:
+                            try:
+                                qq_msg_id = await self.hub.send_message(
+                                    live_target.bot_qq,
+                                    live_target.target_type,
+                                    live_target.target_id,
+                                    build_text_segments(formatted),
+                                )
+                            except BaseException:
+                                self._last_outbound_burst_by_target.pop(live_target_key, None)
+                                raise
+                            self._last_outbound_burst_by_target[live_target_key] = (char_id, "")
+                            if qq_msg_id and char_id and target_room_key.startswith("phone:dm:"):
+                                self.id_bridge.bind_character(live_target.bot_qq, qq_msg_id, char_id)
+                            self._stats["outbound_messages"] += 1
+                            sent_ok_nomid = True
+                            break
+
+                if next_target is not None:
+                    logger.info(
+                        "QQ outbound deliver_proactive(no_mid) target changed while queued; rebinding lock "
+                        "(record_id=%d char=%s %s -> %s:%s:%s)",
+                        record_id,
+                        char_id,
+                        target_key,
+                        next_target.bot_qq,
+                        next_target.target_type,
+                        next_target.target_id,
+                    )
+                    current_target = next_target
+                    if attempt == OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS - 1:
+                        block_reason_nomid = "target_rebind_exhausted"
+                        logger.warning(
+                            "QQ outbound deliver_proactive(no_mid) aborted: target changed repeatedly "
+                            "(record_id=%d char=%s)",
+                            record_id,
+                            char_id,
+                        )
+                else:
+                    break
+
+            if not sent_ok_nomid:
+                return {
+                    "delivered": False,
+                    "suppress_ntfy": False,
+                    "error": block_reason_nomid or "delivery_aborted",
+                }
             await self._maybe_follow_single_dm_focus(
-                cfg=cfg,
-                target=target,
+                cfg=live_cfg,
+                target=final_target,
                 room_key=target_room_key,
                 character_id=char_id,
                 reason="outbound_proactive_no_mid",
             )
             return {
                 "delivered": True,
-                "suppress_ntfy": suppress_cfg,
+                "suppress_ntfy": bool(live_cfg.get("suppress_ntfy_on_delivered", True)),
                 "error": None,
             }
         except Exception as exc:  # noqa: BLE001
@@ -2380,31 +3382,116 @@ class QqBridgeService:
             if not img_b64:
                 return
 
-            linked_qq_id = self.id_bridge.get_qq_id(message_id, bot_qq=target.bot_qq)
-            segments = build_image_segments(img_b64, reply_qq_msg_id=linked_qq_id)
-            qq_msg_id = await self.hub.send_message(
-                target.bot_qq,
-                target.target_type,
-                target.target_id,
-                segments,
-            )
-            self._mark_media_sent(self._sent_image_keys, dedupe_key)
-            self._stats["outbound_images"] += 1
             dm_char_id = (char_id or None) if room_key.startswith("phone:dm:") else None
-            if qq_msg_id:
-                if linked_qq_id is None:
-                    self.id_bridge.bind(
-                        target.bot_qq,
-                        qq_msg_id,
-                        message_id,
-                        char_id=dm_char_id,
+            current_target = target
+            live_cfg = cfg
+            final_target = target
+            linked_qq_id: str | None = None
+            image_delivered = False
+            for attempt in range(OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS):
+                target_key = self._normalize_target_key(
+                    current_target.bot_qq,
+                    current_target.target_type,
+                    current_target.target_id,
+                )
+                next_target: OutboundTarget | None = None
+                async with self._get_outbound_target_lock(
+                    current_target.bot_qq,
+                    current_target.target_type,
+                    current_target.target_id,
+                ):
+                    (
+                        allowed,
+                        block_reason,
+                        checked_cfg,
+                        live_target,
+                        _live_enabled_by_id,
+                        resolved_rev,
+                    ) = await self._resolve_live_outbound_target(
+                        room_key=room_key,
+                        character_id=char_id,
+                        require_character_id=False,
+                        require_send_images=True,
                     )
-                elif dm_char_id:
-                    self.id_bridge.bind_character(target.bot_qq, qq_msg_id, dm_char_id)
+                    if not allowed or live_target is None:
+                        logger.info(
+                            "QQ outbound image_ready aborted after lock recheck: "
+                            "reason=%s char=%s msg_id=%d asset_id=%s",
+                            block_reason,
+                            char_id or "-",
+                            message_id,
+                            asset_id,
+                        )
+                        break
+                    live_target_key = self._normalize_target_key(
+                        live_target.bot_qq,
+                        live_target.target_type,
+                        live_target.target_id,
+                    )
+                    if live_target_key != target_key or not self._is_routing_revision_stable(resolved_rev):
+                        next_target = live_target
+                    else:
+                        if checked_cfg is not None:
+                            live_cfg = checked_cfg
+                        final_target = live_target
+                        linked_qq_id = self.id_bridge.get_qq_id(message_id, bot_qq=live_target.bot_qq)
+                        segments = build_image_segments(img_b64, reply_qq_msg_id=linked_qq_id)
+                        if not self._is_routing_revision_stable(resolved_rev):
+                            next_target = live_target
+                        else:
+                            try:
+                                qq_msg_id = await self.hub.send_message(
+                                    live_target.bot_qq,
+                                    live_target.target_type,
+                                    live_target.target_id,
+                                    segments,
+                                )
+                            except BaseException:
+                                self._last_outbound_burst_by_target.pop(live_target_key, None)
+                                raise
+                            self._last_outbound_burst_by_target.pop(live_target_key, None)
+                            self._mark_media_sent(self._sent_image_keys, dedupe_key)
+                            self._stats["outbound_images"] += 1
+                            image_delivered = True
+                            if qq_msg_id:
+                                if linked_qq_id is None:
+                                    self.id_bridge.bind(
+                                        live_target.bot_qq,
+                                        qq_msg_id,
+                                        message_id,
+                                        char_id=dm_char_id,
+                                    )
+                                elif dm_char_id:
+                                    self.id_bridge.bind_character(live_target.bot_qq, qq_msg_id, dm_char_id)
+                            break
+
+                if next_target is not None:
+                    logger.info(
+                        "QQ outbound image_ready target changed while queued; rebinding lock "
+                        "(msg_id=%d asset_id=%s %s -> %s:%s:%s)",
+                        message_id,
+                        asset_id,
+                        target_key,
+                        next_target.bot_qq,
+                        next_target.target_type,
+                        next_target.target_id,
+                    )
+                    current_target = next_target
+                    if attempt == OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS - 1:
+                        logger.warning(
+                            "QQ outbound image_ready aborted: target changed repeatedly (msg_id=%d asset_id=%s)",
+                            message_id,
+                            asset_id,
+                        )
+                else:
+                    break
+
+            if not image_delivered:
+                return
             if linked_qq_id is None and char_id:
                 await self._maybe_follow_single_dm_focus(
-                    cfg=cfg,
-                    target=target,
+                    cfg=live_cfg,
+                    target=final_target,
                     room_key=room_key,
                     character_id=char_id,
                     reason="outbound_image_only",
@@ -2533,30 +3620,120 @@ class QqBridgeService:
                 return
 
             segments = build_record_segments(audio_b64)
-            qq_msg_id = await self.hub.send_message(
-                target.bot_qq,
-                target.target_type,
-                target.target_id,
-                segments,
-            )
-            voice_delivered = True
-            self._mark_media_sent(self._sent_audio_keys, dedupe_key)
-            self._stats["outbound_voices"] += 1
             dm_char_id = (char_id or None) if room_key.startswith("phone:dm:") else None
-            if qq_msg_id:
-                if self.id_bridge.get_qq_id(message_id, bot_qq=target.bot_qq) is None:
-                    self.id_bridge.bind(
-                        target.bot_qq,
-                        qq_msg_id,
-                        message_id,
-                        char_id=dm_char_id,
+            current_target = target
+            live_cfg = cfg
+            final_target = target
+            audio_block_reason: str | None = None
+            for attempt in range(OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS):
+                target_key = self._normalize_target_key(
+                    current_target.bot_qq,
+                    current_target.target_type,
+                    current_target.target_id,
+                )
+                next_target: OutboundTarget | None = None
+                async with self._get_outbound_target_lock(
+                    current_target.bot_qq,
+                    current_target.target_type,
+                    current_target.target_id,
+                ):
+                    (
+                        allowed,
+                        audio_block_reason,
+                        checked_cfg,
+                        live_target,
+                        _live_enabled_by_id,
+                        resolved_rev,
+                    ) = await self._resolve_live_outbound_target(
+                        room_key=room_key,
+                        character_id=char_id,
+                        require_character_id=False,
+                        require_send_voice=True,
                     )
-                elif dm_char_id:
-                    self.id_bridge.bind_character(target.bot_qq, qq_msg_id, dm_char_id)
+                    if not allowed or live_target is None:
+                        logger.info(
+                            "QQ outbound audio_ready aborted after lock recheck: "
+                            "reason=%s char=%s msg_id=%d audio_asset_id=%s",
+                            audio_block_reason,
+                            char_id or "-",
+                            message_id,
+                            audio_asset_id,
+                        )
+                        break
+                    live_target_key = self._normalize_target_key(
+                        live_target.bot_qq,
+                        live_target.target_type,
+                        live_target.target_id,
+                    )
+                    if live_target_key != target_key or not self._is_routing_revision_stable(resolved_rev):
+                        next_target = live_target
+                    else:
+                        if checked_cfg is not None:
+                            live_cfg = checked_cfg
+                        final_target = live_target
+                        if not self._is_routing_revision_stable(resolved_rev):
+                            next_target = live_target
+                        else:
+                            try:
+                                qq_msg_id = await self.hub.send_message(
+                                    live_target.bot_qq,
+                                    live_target.target_type,
+                                    live_target.target_id,
+                                    segments,
+                                )
+                            except BaseException:
+                                self._last_outbound_burst_by_target.pop(live_target_key, None)
+                                raise
+                            voice_delivered = True
+                            self._last_outbound_burst_by_target.pop(live_target_key, None)
+                            self._mark_media_sent(self._sent_audio_keys, dedupe_key)
+                            self._stats["outbound_voices"] += 1
+                            if qq_msg_id:
+                                if self.id_bridge.get_qq_id(message_id, bot_qq=live_target.bot_qq) is None:
+                                    self.id_bridge.bind(
+                                        live_target.bot_qq,
+                                        qq_msg_id,
+                                        message_id,
+                                        char_id=dm_char_id,
+                                    )
+                                elif dm_char_id:
+                                    self.id_bridge.bind_character(live_target.bot_qq, qq_msg_id, dm_char_id)
+                            break
+
+                if next_target is not None:
+                    logger.info(
+                        "QQ outbound audio_ready target changed while queued; rebinding lock "
+                        "(msg_id=%d audio_asset_id=%s %s -> %s:%s:%s)",
+                        message_id,
+                        audio_asset_id,
+                        target_key,
+                        next_target.bot_qq,
+                        next_target.target_type,
+                        next_target.target_id,
+                    )
+                    current_target = next_target
+                    if attempt == OUTBOUND_TARGET_REBIND_MAX_ATTEMPTS - 1:
+                        audio_block_reason = "target_rebind_exhausted"
+                        logger.warning(
+                            "QQ outbound audio_ready aborted: target changed repeatedly "
+                            "(msg_id=%d audio_asset_id=%s)",
+                            message_id,
+                            audio_asset_id,
+                        )
+                else:
+                    break
+
+            if not voice_delivered:
+                if audio_block_reason == "send_voice_disabled" and pending_voice is not None:
+                    await self._send_voice_only_fallback_text(
+                        pending_voice,
+                        reason="send_voice_disabled",
+                    )
+                return
             if pending_voice is not None:
                 await self._maybe_follow_single_dm_focus(
-                    cfg=cfg,
-                    target=target,
+                    cfg=live_cfg,
+                    target=final_target,
                     room_key=room_key,
                     character_id=char_id,
                     reason="outbound_voice_only",

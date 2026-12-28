@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -23,6 +24,12 @@ from app.chat.air_coordinator import (
     is_silent_reply,
     normalize_allow_banter,
     normalize_followup_mode,
+)
+from app.chat.burst_tag import (
+    BURST_SEPARATOR,
+    StreamingBurstSplitter,
+    compute_burst_delay_seconds,
+    split_burst_bubbles,
 )
 from app.chat.move_tag import StreamingMoveTagSplitter, parse_move_tags
 from app.chat.post_turn_decision import (
@@ -76,6 +83,10 @@ _COMPLETE_CLOSING_RE = re.compile(
     r"^(?:晚安|早安|午安|再见|拜拜|睡了|先睡了|我去睡了|好梦|安安|晚安安|早呀|晚安呀|晚安啦|晚安咯)"
     r"[呀啦呢哦~～!！。.\s❤️❤]*$"
 )
+
+DEFAULT_PHONE_DEBOUNCE_MS: int = 2200
+PHONE_DEBOUNCE_MAX_TOTAL_MS: int = 6500
+_VOICE_TAG_LOCATE_RE = re.compile(r"<voice(?:\s|>|/)", re.IGNORECASE)
 
 _SUSPENSE_OPENERS: tuple[str, ...] = (
     "跟你说个事",
@@ -135,18 +146,25 @@ def _has_future_schedule_time_cue(user_text: str, reply_text: str = "") -> bool:
 _FOLLOWUP_STYLE_HINTS: dict[str, str] = {
     "banter": (
         "刚才同伴顺着话头调侃或逗了你，像真人群聊一样自然简短地回 1~2 句接梗/回嘴即可，"
-        "别长篇大论；若觉得无需插话再回复 [SILENT]。"
+        "别长篇大论；不要复述或改写前一位刚说过的梗或内容，直接给新的反应/吐槽/补充；"
+        "自然说完即可，不必句尾硬加礼貌反问；若觉得无需插话再回复 [SILENT]。"
     ),
     "add_on": (
         "刚才同伴的话很有意思，顺势自然地简短插 1~2 句（吐槽、起哄或补充都行），"
-        "别抢长篇；若觉得无需插话再回复 [SILENT]。"
+        "别抢长篇；不要复述或改写前一位刚说过的梗或内容，直接给新的反应/吐槽/补充；"
+        "自然说完即可，不必句尾硬加礼貌反问；若觉得无需插话再回复 [SILENT]。"
     ),
     "answer": (
         "刚才同伴提到了你或把话头抛给了你，自然简短地回应 1~2 句即可；"
-        "若觉得无需插话再回复 [SILENT]。"
+        "不要复述或改写前一位刚说过的梗或内容，直接给新的反应/吐槽/补充；"
+        "自然说完即可，不必句尾硬加礼貌反问；若觉得无需插话再回复 [SILENT]。"
     ),
 }
 _FOLLOWUP_SILENT_HINT = _FOLLOWUP_STYLE_HINTS["answer"]
+_SERIAL_NEXT_SPEAKER_DEDUP_HINT = (
+    "刚才已有同伴先开口回应了，不要复述或改写前一位刚说过的梗或内容，"
+    "直接给新的反应、吐槽或补充；自然说完即可，不必句尾硬加礼貌反问。"
+)
 
 
 def _get_followup_hint(style: str | None) -> str:
@@ -591,6 +609,67 @@ def strip_echoed_system_prefix(text: str) -> tuple[str, str | None]:
     return current, "".join(stripped_parts)
 
 
+def _is_immediate_phone_closing(text: str) -> bool:
+    """Return True for complete closing greetings that must always bypass phone debounce."""
+    stripped = (text or "").strip()
+    return bool(stripped and _COMPLETE_CLOSING_RE.fullmatch(stripped))
+
+
+def _parse_bool_config(raw: Any, default: bool = True) -> bool:
+    """Safely parse boolean config values stored as bool, int, or string."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in ("true", "1", "yes", "on"):
+            return True
+        if cleaned in ("false", "0", "no", "off", ""):
+            return False
+        return default
+    return bool(raw)
+
+
+def _extract_burst_group_id(msg: dict[str, Any]) -> str:
+    """Extract non-empty ``burst_group_id`` from a message dict (supporting ``metadata`` or ``metadata_json``)."""
+    meta = msg.get("metadata")
+    if not isinstance(meta, dict):
+        raw_meta = msg.get("metadata_json")
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                parsed = json.loads(raw_meta)
+                meta = parsed if isinstance(parsed, dict) else None
+            except (TypeError, ValueError):
+                meta = None
+    if not isinstance(meta, dict):
+        return ""
+    return str(meta.get("burst_group_id") or "").strip()
+
+
+def _resolve_voice_bubble_index(
+    raw_text_after_move: str,
+    burst_bubbles: list[str],
+    *,
+    has_extracted_voice: bool,
+) -> int:
+    """Map an extracted ``<voice>`` tag to the single burst bubble index it belongs to (default: last bubble)."""
+    if not burst_bubbles:
+        return 0
+    last_idx = len(burst_bubbles) - 1
+    if not has_extracted_voice or not raw_text_after_move:
+        return last_idx
+    match = _VOICE_TAG_LOCATE_RE.search(raw_text_after_move)
+    if match is None:
+        return last_idx
+    prefix = raw_text_after_move[: match.start()]
+    segs = prefix.split(BURST_SEPARATOR)
+    completed_before = sum(1 for seg in segs[:-1] if seg.strip())
+    return min(last_idx, completed_before)
+
+
 def is_suspense_opener(text: str) -> bool:
     """0ms heuristic identifying unfinished/suspenseful phone openers eligible for short debounce.
 
@@ -902,6 +981,17 @@ class _RoomGenerationRun:
     finished: bool = False
     stopped: bool = False
     superseded: bool = False
+    replacement_persisted: bool = False
+
+
+async def _await_shielded(task: asyncio.Task[Any]) -> Any:
+    """Await a critical task to completion even if the caller receives repeated CancelledError."""
+    while not task.done():
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
 
 
 @dataclass
@@ -949,6 +1039,7 @@ class TurnOrchestrator:
         encounter_service: Any = None,
         decision_client: Any = None,
         directed_scene_service: Any = None,
+        burst_delay_fn: Callable[[str], float] | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -971,6 +1062,9 @@ class TurnOrchestrator:
         self.encounter_service = encounter_service
         self.decision_client = decision_client
         self.directed_scene_service = directed_scene_service
+        self._burst_delay_fn: Callable[[str], float] = (
+            burst_delay_fn if burst_delay_fn is not None else compute_burst_delay_seconds
+        )
 
         self._room_turns: dict[str, _ActiveTurn] = {}
         self._room_turn_counter: dict[str, int] = {}
@@ -979,7 +1073,9 @@ class TurnOrchestrator:
         self._room_ingress_tail: dict[str, asyncio.Event] = {}
         self._room_sleep_decision_cancels: dict[str, set[asyncio.Event]] = {}
         self._room_pending_superseded_merge: set[str] = set()
+        self._phone_debounce_chain_started_at: dict[str, float] = {}
         self._room_locks: dict[str, asyncio.Lock] = {}
+        self._room_regenerate_admission_locks: dict[str, asyncio.Lock] = {}
         self._room_runs: dict[str, list[_RoomGenerationRun]] = {}
         self._encounter_tasks: dict[str, set[_ActiveEncounterEntry]] = {}
         self._background_runs: set[asyncio.Task[Any]] = set()
@@ -1491,6 +1587,10 @@ class TurnOrchestrator:
                     ws_start_payload["fallback_from_provider_name"] = str(evt["fallback_from_provider_name"])
                 if evt.get("fallback_to_provider_name"):
                     ws_start_payload["fallback_to_provider_name"] = str(evt["fallback_to_provider_name"])
+                if evt.get("burst_group_id"):
+                    ws_start_payload["burst_group_id"] = str(evt["burst_group_id"])
+                    ws_start_payload["burst_index"] = int(evt.get("burst_index", 0))
+                    ws_start_payload["burst_total"] = int(evt.get("burst_total", 1))
                 await self._broadcast_ws("chat.character_start", ws_start_payload)
         elif evt_type == "thought_delta":
             cid = str(evt.get("character_id") or "")
@@ -1585,6 +1685,10 @@ class TurnOrchestrator:
                 ws_done_payload["fallback_from_model"] = str(evt["fallback_from_model"])
             if evt.get("fallback_to_model"):
                 ws_done_payload["fallback_to_model"] = str(evt["fallback_to_model"])
+            if evt.get("burst_group_id"):
+                ws_done_payload["burst_group_id"] = str(evt["burst_group_id"])
+                ws_done_payload["burst_index"] = int(evt.get("burst_index", 0))
+                ws_done_payload["burst_total"] = int(evt.get("burst_total", 1))
             await self._broadcast_ws("chat.character_done", ws_done_payload)
             if not silent and broadcast_msg is not None:
                 await self._broadcast_ws(
@@ -1621,6 +1725,20 @@ class TurnOrchestrator:
                     "message": str(evt.get("message") or "模型回复失败"),
                     "detail": evt.get("detail"),
                     "trace_id": evt.get("trace_id"),
+                },
+            )
+        elif evt_type == "restored":
+            raw_msgs = evt.get("messages") or []
+            enriched_msgs = [
+                self._enrich_message_for_broadcast(m) for m in raw_msgs
+            ]
+            await self._broadcast_ws(
+                "message.restored",
+                {
+                    "run_id": run.run_id,
+                    "room_key": run.room_key,
+                    "message_ids": list(evt.get("message_ids") or []),
+                    "messages": enriched_msgs,
                 },
             )
         elif evt_type == "done":
@@ -2231,16 +2349,18 @@ class TurnOrchestrator:
 
         async def _hook_voice_tts(timeout_s: float) -> None:
             assert voice_plan is not None
+            raw_voice_msg_id = voice_plan.get("message_id")
+            voice_msg_id = int(raw_voice_msg_id) if raw_voice_msg_id is not None else reply_message_id
             voice_text = str(voice_plan.get("voice_text") or "").strip()
             target_sec = voice_plan.get("target_sec")
             max_chars = voice_plan.get("max_chars")
             voice_source = str(voice_plan.get("source") or "llm_proactive")
-            if not voice_text:
+            if not voice_text or voice_msg_id is None:
                 logger.warning(
-                    "Skipped async voice TTS: empty voice_text (char=%s room_key=%s msg_id=%s source=%s)",
+                    "Skipped async voice TTS: empty voice_text or missing msg_id (char=%s room_key=%s msg_id=%s source=%s)",
                     char_id,
                     room_key,
-                    reply_message_id,
+                    voice_msg_id,
                     voice_source,
                 )
                 return
@@ -2248,12 +2368,12 @@ class TurnOrchestrator:
             # Recall-race fence before flashing message.audio_generating
             msg_row = await self.db.fetchone(
                 "SELECT recalled_at FROM timeline_messages WHERE id = ?",
-                (int(reply_message_id),),
+                (int(voice_msg_id),),
             )
             if msg_row is None or msg_row["recalled_at"] is not None:
                 logger.info(
                     "Skipped async voice TTS: message_id=%s recalled/missing (char=%s room_key=%s)",
-                    reply_message_id,
+                    voice_msg_id,
                     char_id,
                     room_key,
                 )
@@ -2263,7 +2383,7 @@ class TurnOrchestrator:
                 "message.audio_generating",
                 {
                     "room_key": room_key,
-                    "message_id": reply_message_id,
+                    "message_id": voice_msg_id,
                     "character_id": char_id,
                     "target_sec": target_sec,
                     "source": voice_source,
@@ -2271,7 +2391,7 @@ class TurnOrchestrator:
             )
 
             synth_kwargs: dict[str, Any] = {
-                "message_id": reply_message_id,
+                "message_id": voice_msg_id,
                 "character_id": char_id,
                 "text": voice_text,
             }
@@ -2294,7 +2414,7 @@ class TurnOrchestrator:
                     timeout_s,
                     char_id,
                     room_key,
-                    reply_message_id,
+                    voice_msg_id,
                     voice_source,
                     target_sec,
                 )
@@ -2302,7 +2422,7 @@ class TurnOrchestrator:
                     "message.audio_failed",
                     {
                         "room_key": room_key,
-                        "message_id": reply_message_id,
+                        "message_id": voice_msg_id,
                         "character_id": char_id,
                         "error": err_msg,
                     },
@@ -2314,7 +2434,7 @@ class TurnOrchestrator:
                         "Skipped async voice TTS after recall race: char=%s room_key=%s msg_id=%s source=%s",
                         char_id,
                         room_key,
-                        reply_message_id,
+                        voice_msg_id,
                         voice_source,
                     )
                     return
@@ -2323,7 +2443,7 @@ class TurnOrchestrator:
                     "Async voice TTS synthesis failed: char=%s room_key=%s msg_id=%s source=%s target_sec=%s err_type=%s",
                     char_id,
                     room_key,
-                    reply_message_id,
+                    voice_msg_id,
                     voice_source,
                     target_sec,
                     type(exc).__name__,
@@ -2332,7 +2452,7 @@ class TurnOrchestrator:
                     "message.audio_failed",
                     {
                         "room_key": room_key,
-                        "message_id": reply_message_id,
+                        "message_id": voice_msg_id,
                         "character_id": char_id,
                         "error": err_msg,
                     },
@@ -2346,7 +2466,7 @@ class TurnOrchestrator:
                     "Async voice TTS returned empty asset_id: char=%s room_key=%s msg_id=%s source=%s res=%r",
                     char_id,
                     room_key,
-                    reply_message_id,
+                    voice_msg_id,
                     voice_source,
                     synth_res,
                 )
@@ -2354,7 +2474,7 @@ class TurnOrchestrator:
                     "message.audio_failed",
                     {
                         "room_key": room_key,
-                        "message_id": reply_message_id,
+                        "message_id": voice_msg_id,
                         "character_id": char_id,
                         "error": err_msg,
                     },
@@ -2365,7 +2485,7 @@ class TurnOrchestrator:
                 "message.audio_ready",
                 {
                     "room_key": room_key,
-                    "message_id": reply_message_id,
+                    "message_id": voice_msg_id,
                     "character_id": char_id,
                     "audio_asset_id": asset_id,
                     "audio_url": synth_res.get("audio_url") or f"/api/audio/{asset_id}",
@@ -4076,6 +4196,13 @@ class TurnOrchestrator:
             self._room_locks[room_key] = lock
         return lock
 
+    def _get_room_regenerate_admission_lock(self, room_key: str) -> asyncio.Lock:
+        lock = self._room_regenerate_admission_locks.get(room_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._room_regenerate_admission_locks[room_key] = lock
+        return lock
+
     def _cancel_room_turn(
         self,
         room_key: str,
@@ -5599,6 +5726,7 @@ class TurnOrchestrator:
                 return run, queue
 
             if not speaker_targets:
+                self._phone_debounce_chain_started_at.pop(room_key, None)
                 queue.put_nowait({"type": "done", "room_key": room_key})
                 run.finished = True
                 await self._broadcast_ws(
@@ -5615,8 +5743,31 @@ class TurnOrchestrator:
                 run.done_event.set()
                 return run, queue
 
-            phone_debounce_enabled = bool(await self.db.get_config("phone_debounce_enabled", True))
-            phone_debounce_ms = int(await self.db.get_config("phone_debounce_ms", 1800))
+            phone_debounce_enabled = _parse_bool_config(
+                await self.db.get_config("phone_debounce_enabled", True),
+                default=True,
+            )
+            raw_phone_debounce_ms = await self.db.get_config(
+                "phone_debounce_ms",
+                DEFAULT_PHONE_DEBOUNCE_MS,
+            )
+            try:
+                phone_debounce_ms = (
+                    int(raw_phone_debounce_ms)
+                    if raw_phone_debounce_ms is not None
+                    else DEFAULT_PHONE_DEBOUNCE_MS
+                )
+            except (TypeError, ValueError):
+                phone_debounce_ms = DEFAULT_PHONE_DEBOUNCE_MS
+            should_phone_debounce = bool(
+                channel == "phone"
+                and phone_debounce_enabled
+                and not attachments
+                and phone_debounce_ms > 0
+                and not _is_immediate_phone_closing(content)
+            )
+            if should_phone_debounce:
+                self._phone_debounce_chain_started_at.setdefault(room_key, time.monotonic())
 
             had_superseded_ingress = room_key in self._room_pending_superseded_merge
             self._room_pending_superseded_merge.discard(room_key)
@@ -5652,6 +5803,7 @@ class TurnOrchestrator:
 
                 if current_turn.cancel_event.is_set():
                     if run.cancel_reason == "stopped_by_user":
+                        self._phone_debounce_chain_started_at.pop(room_key, None)
                         await self._emit_run_event(
                             run,
                             {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"},
@@ -5678,46 +5830,68 @@ class TurnOrchestrator:
                         )
                     return
 
-                # Only hold short debounce window for suspenseful text-only openers on phone.
-                if (
-                    channel == "phone"
-                    and phone_debounce_enabled
-                    and not attachments
-                    and is_suspense_opener(content)
-                    and phone_debounce_ms > 0
-                ):
-                    try:
-                        await asyncio.wait_for(
-                            current_turn.cancel_event.wait(),
-                            timeout=phone_debounce_ms / 1000.0,
+                # Hold debounce window for ordinary text-only phone messages (complete closings bypass with 0ms),
+                # bounded by anti-starvation cap PHONE_DEBOUNCE_MAX_TOTAL_MS per burst chain.
+                if should_phone_debounce:
+                    chain_started_at = self._phone_debounce_chain_started_at.setdefault(
+                        room_key,
+                        time.monotonic(),
+                    )
+                    max_total_ms = max(0, int(PHONE_DEBOUNCE_MAX_TOTAL_MS))
+                    elapsed_ms = max(0.0, (time.monotonic() - chain_started_at) * 1000.0)
+                    remaining_cap_ms = max(0.0, float(max_total_ms) - elapsed_ms)
+                    effective_wait_ms = min(float(phone_debounce_ms), remaining_cap_ms)
+                    if effective_wait_ms <= 0.0:
+                        logger.info(
+                            "Phone debounce anti-starvation cap reached: room_key=%s turn_id=%d "
+                            "elapsed_ms=%.0f cap_ms=%d",
+                            room_key,
+                            current_turn.turn_id,
+                            elapsed_ms,
+                            max_total_ms,
                         )
-                        if run.cancel_reason == "stopped_by_user":
-                            await self._emit_run_event(
-                                run,
-                                {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"},
+                    else:
+                        try:
+                            await asyncio.wait_for(
+                                current_turn.cancel_event.wait(),
+                                timeout=effective_wait_ms / 1000.0,
                             )
-                            await self._emit_run_event(
-                                run,
-                                {"type": "done", "room_key": room_key, "stopped": True},
-                            )
-                        else:
-                            logger.info(
-                                "Phone suspense opener debounced/merged: room_key=%s turn_id=%d",
-                                room_key,
-                                current_turn.turn_id,
-                            )
-                            await self._emit_run_event(
-                                run,
-                                {"type": "superseded", "reason": "debounced_merged"},
-                            )
-                        return
-                    except asyncio.TimeoutError:
-                        pass
+                            if run.cancel_reason == "stopped_by_user":
+                                self._phone_debounce_chain_started_at.pop(room_key, None)
+                                await self._emit_run_event(
+                                    run,
+                                    {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"},
+                                )
+                                await self._emit_run_event(
+                                    run,
+                                    {"type": "done", "room_key": room_key, "stopped": True},
+                                )
+                            else:
+                                logger.info(
+                                    "Phone message debounced/merged: room_key=%s turn_id=%d",
+                                    room_key,
+                                    current_turn.turn_id,
+                                )
+                                await self._emit_run_event(
+                                    run,
+                                    {"type": "superseded", "reason": "debounced_merged"},
+                                )
+                            return
+                        except asyncio.TimeoutError:
+                            if remaining_cap_ms <= float(phone_debounce_ms):
+                                logger.info(
+                                    "Phone debounce anti-starvation cap reached after wait: "
+                                    "room_key=%s turn_id=%d cap_ms=%d",
+                                    room_key,
+                                    current_turn.turn_id,
+                                    max_total_ms,
+                                )
 
                 lock = self._get_room_lock(room_key)
                 async with lock:
                     if run.cancel_event.is_set():
                         if run.cancel_reason == "stopped_by_user":
+                            self._phone_debounce_chain_started_at.pop(room_key, None)
                             await self._emit_run_event(
                                 run,
                                 {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"},
@@ -5738,6 +5912,9 @@ class TurnOrchestrator:
                                 {"type": "superseded", "reason": "interrupted_by_new_message"},
                             )
                         return
+
+                    # Reply dispatch has started: reset debounce chain timer for this room.
+                    self._phone_debounce_chain_started_at.pop(room_key, None)
 
                     scene_service = getattr(self, "directed_scene_service", None)
                     if scene_service is not None and content.strip() and not attachments:
@@ -6319,13 +6496,366 @@ class TurnOrchestrator:
             "revealed_message_ids": revealed_ids,
         }
 
+    async def _drain_room_runs_for_regenerate(self, room_key: str) -> None:
+        """Cancel and await any active turn/run in `room_key` before inspecting or recalling burst siblings."""
+        self._cancel_room_encounters(room_key, reason="stopped_by_user")
+        prev_turn = self._room_turns.get(room_key)
+        active_runs = [r for r in list(self._room_runs.get(room_key, [])) if not r.finished]
+        if prev_turn is None and not active_runs:
+            return
+
+        if prev_turn is not None:
+            turn_reason = (
+                "superseded_by_regenerate"
+                if (prev_turn.run is not None and prev_turn.run.kind == "regenerate")
+                else "stopped_by_user"
+            )
+            self._cancel_room_turn(room_key, reason=turn_reason)
+
+        for r in active_runs:
+            if r.cancel_reason is None:
+                r.cancel_reason = (
+                    "superseded_by_regenerate" if r.kind == "regenerate" else "stopped_by_user"
+                )
+            if r.kind != "regenerate":
+                r.stopped = True
+            r.cancel_event.set()
+
+        logger.info(
+            "Draining %d active run(s) before regenerate recall in room_key=%s",
+            len(active_runs),
+            room_key,
+        )
+
+        wait_tasks: list[asyncio.Task[Any]] = [
+            asyncio.create_task(r.done_event.wait()) for r in active_runs
+        ]
+        if prev_turn is not None and all(prev_turn.run is not r for r in active_runs):
+            wait_tasks.append(asyncio.create_task(prev_turn.done_event.wait()))
+
+        if wait_tasks:
+            try:
+                _done, pending = await asyncio.wait(wait_tasks, timeout=2.0)
+                for wt in pending:
+                    wt.cancel()
+            finally:
+                for wt in wait_tasks:
+                    if not wt.done():
+                        wt.cancel()
+
+        stuck_tasks = [
+            r.task for r in active_runs if r.task is not None and not r.task.done()
+        ]
+        if stuck_tasks:
+            for t in stuck_tasks:
+                t.cancel()
+            await asyncio.gather(*stuck_tasks, return_exceptions=True)
+
+    async def _atomic_recall_messages_for_regenerate(
+        self,
+        *,
+        room_key: str,
+        message_ids: list[int],
+    ) -> dict[str, Any]:
+        """Atomically soft-recall all target messages for regenerate in ONE SQLite write transaction."""
+        deduped_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for raw_id in message_ids:
+            mid = int(raw_id)
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                deduped_ids.append(mid)
+        if not deduped_ids:
+            return {
+                "recalled_ids": [],
+                "affected_character_ids": [],
+                "image_links": [],
+                "recalled_at": None,
+                "earliest_seq": None,
+            }
+
+        now = utc_now_iso()
+        recalled_ids: list[int] = []
+        affected_chars: set[str] = set()
+        image_links: list[tuple[str, int]] = []
+        earliest_seq: int | None = None
+
+        async with self.db.write_transaction() as conn:
+            ph = ",".join("?" for _ in deduped_ids)
+            async with conn.execute(
+                f"""
+                SELECT id, seq, sender_type, sender_id, visible_char_ids_json
+                FROM timeline_messages
+                WHERE room_key = ? AND id IN ({ph}) AND recalled_at IS NULL
+                ORDER BY seq ASC
+                """,
+                (room_key, *deduped_ids),
+            ) as cur:
+                rows = await cur.fetchall()
+
+            if not rows:
+                return {
+                    "recalled_ids": [],
+                    "affected_character_ids": [],
+                    "image_links": [],
+                    "recalled_at": None,
+                    "earliest_seq": None,
+                }
+
+            recalled_ids = [int(r["id"]) for r in rows]
+            earliest_seq = min(int(r["seq"]) for r in rows)
+            for r in rows:
+                try:
+                    vis_list = json.loads(r["visible_char_ids_json"] or "[]")
+                except (TypeError, ValueError):
+                    vis_list = []
+                for cid in vis_list:
+                    if cid:
+                        affected_chars.add(str(cid))
+                if r["sender_type"] == "character" and r["sender_id"]:
+                    affected_chars.add(str(r["sender_id"]))
+
+            rec_ph = ",".join("?" for _ in recalled_ids)
+            try:
+                async with conn.execute(
+                    f"SELECT id, message_id FROM generated_images WHERE message_id IN ({rec_ph})",
+                    tuple(recalled_ids),
+                ) as icur:
+                    img_rows = await icur.fetchall()
+                image_links = [
+                    (str(ir["id"]), int(ir["message_id"]))
+                    for ir in img_rows
+                    if ir["message_id"] is not None
+                ]
+                await conn.execute(
+                    f"UPDATE generated_images SET message_id = NULL WHERE message_id IN ({rec_ph})",
+                    tuple(recalled_ids),
+                )
+            except Exception:  # noqa: BLE001
+                image_links = []
+
+            await conn.execute(
+                f"""
+                UPDATE timeline_messages
+                SET recalled_at = ?
+                WHERE room_key = ? AND id IN ({rec_ph}) AND recalled_at IS NULL
+                """,
+                (now, room_key, *recalled_ids),
+            )
+
+            if affected_chars:
+                sorted_affected = sorted(affected_chars)
+                ph_a = ",".join("?" for _ in sorted_affected)
+                async with conn.execute(
+                    f"SELECT id FROM characters WHERE id IN ({ph_a}) AND enabled = 0",
+                    tuple(sorted_affected),
+                ) as dcur:
+                    disabled_affected = {str(dr["id"]) for dr in await dcur.fetchall()}
+                affected_chars.difference_update(disabled_affected)
+
+            for cid in sorted(affected_chars):
+                await conn.execute(
+                    """
+                    UPDATE character_states
+                    SET input_epoch = input_epoch + 1, updated_at = ?
+                    WHERE character_id = ?
+                    """,
+                    (now, cid),
+                )
+
+        logger.info(
+            "Atomically recalled %d timeline message(s) for regenerate: room_key=%s ids=%s affected=%s",
+            len(recalled_ids),
+            room_key,
+            recalled_ids,
+            sorted(affected_chars),
+        )
+        return {
+            "recalled_ids": recalled_ids,
+            "affected_character_ids": sorted(affected_chars),
+            "image_links": image_links,
+            "recalled_at": now,
+            "earliest_seq": earliest_seq,
+        }
+
+    async def _run_atomic_recall_shielded(
+        self,
+        *,
+        room_key: str,
+        message_ids: list[int],
+    ) -> tuple[dict[str, Any], bool]:
+        """Run atomic regenerate recall inside a shielded task so COMMIT-boundary cancellation
+        still surfaces the committed ``recalled_ids`` for guaranteed compensation."""
+        recall_task = asyncio.create_task(
+            self._atomic_recall_messages_for_regenerate(
+                room_key=room_key,
+                message_ids=message_ids,
+            )
+        )
+        cancelled_during_recall = False
+        while not recall_task.done():
+            try:
+                await asyncio.shield(recall_task)
+            except asyncio.CancelledError:
+                cancelled_during_recall = True
+                continue
+        return recall_task.result(), cancelled_during_recall
+
+    async def _restore_recalled_messages_for_run(
+        self,
+        *,
+        run: _RoomGenerationRun | None,
+        room_key: str,
+        message_ids: list[int],
+        affected_char_ids: list[str],
+        image_links: list[tuple[str, int]],
+        guard_run: _RoomGenerationRun | None = None,
+    ) -> list[dict[str, Any]]:
+        """Atomically restore recalled messages in DB when regeneration ends with 0 persisted replies."""
+        effective_guard = guard_run if guard_run is not None else run
+        if effective_guard is not None and effective_guard.replacement_persisted:
+            return []
+        deduped_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for raw_id in message_ids:
+            mid = int(raw_id)
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                deduped_ids.append(mid)
+        if not deduped_ids:
+            return []
+
+        actual_ids: list[int] = []
+        try:
+            async with self.db.write_transaction() as conn:
+                if effective_guard is not None and effective_guard.replacement_persisted:
+                    logger.info(
+                        "Skipped regenerate restore inside write_transaction (replacement already persisted): "
+                        "room_key=%s run_id=%s",
+                        room_key,
+                        effective_guard.run_id,
+                    )
+                    return []
+                ph = ",".join("?" for _ in deduped_ids)
+                async with conn.execute(
+                    f"""
+                    SELECT id
+                    FROM timeline_messages
+                    WHERE room_key = ? AND id IN ({ph}) AND recalled_at IS NOT NULL
+                    ORDER BY seq ASC
+                    """,
+                    (room_key, *deduped_ids),
+                ) as cur:
+                    rows = await cur.fetchall()
+                actual_ids = [int(r["id"]) for r in rows]
+                if not actual_ids:
+                    return []
+
+                actual_ph = ",".join("?" for _ in actual_ids)
+                await conn.execute(
+                    f"""
+                    UPDATE timeline_messages
+                    SET recalled_at = NULL
+                    WHERE room_key = ? AND id IN ({actual_ph}) AND recalled_at IS NOT NULL
+                    """,
+                    (room_key, *actual_ids),
+                )
+
+                actual_id_set = set(actual_ids)
+                if image_links:
+                    for img_id, linked_mid in image_links:
+                        if linked_mid not in actual_id_set:
+                            continue
+                        try:
+                            await conn.execute(
+                                """
+                                UPDATE generated_images
+                                SET message_id = ?
+                                WHERE id = ? AND message_id IS NULL
+                                """,
+                                (linked_mid, img_id),
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                clean_cids = _dedupe_str_ids(list(affected_char_ids))
+                if clean_cids:
+                    ep_ph = ",".join("?" for _ in clean_cids)
+                    async with conn.execute(
+                        f"SELECT id FROM characters WHERE id IN ({ep_ph}) AND enabled = 1",
+                        tuple(clean_cids),
+                    ) as ccur:
+                        enabled_cids = [str(r["id"]) for r in await ccur.fetchall()]
+                    if enabled_cids:
+                        now_iso = utc_now_iso()
+                        for cid in enabled_cids:
+                            await conn.execute(
+                                """
+                                UPDATE character_states
+                                SET input_epoch = input_epoch + 1, updated_at = ?
+                                WHERE character_id = ?
+                                """,
+                                (now_iso, cid),
+                            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Failed restoring recalled messages after aborted regenerate: room_key=%s ids=%s err_type=%s",
+                room_key,
+                deduped_ids,
+                type(exc).__name__,
+            )
+            return []
+
+        restored_msgs: list[dict[str, Any]] = []
+        for mid in actual_ids:
+            msg = await self.timeline_service.get_message(mid)
+            if msg is not None and msg.get("recalled_at") is None:
+                restored_msgs.append(msg)
+        restored_msgs.sort(key=lambda m: int(m.get("seq", 0)))
+        if not restored_msgs:
+            return []
+
+        restored_ids = [int(m["id"]) for m in restored_msgs]
+        run_id_str = run.run_id if run is not None else None
+        logger.info(
+            "Restored %d recalled message(s) after regenerate ended with 0 persisted replies: "
+            "room_key=%s run_id=%s restored_ids=%s",
+            len(restored_ids),
+            room_key,
+            run_id_str,
+            restored_ids,
+        )
+        if run is not None:
+            await self._emit_run_event(
+                run,
+                {
+                    "type": "restored",
+                    "run_id": run.run_id,
+                    "room_key": room_key,
+                    "message_ids": restored_ids,
+                    "messages": restored_msgs,
+                },
+            )
+        else:
+            enriched_msgs = [self._enrich_message_for_broadcast(m) for m in restored_msgs]
+            await self._broadcast_ws(
+                "message.restored",
+                {
+                    "run_id": None,
+                    "room_key": room_key,
+                    "message_ids": restored_ids,
+                    "messages": enriched_msgs,
+                },
+            )
+        return restored_msgs
+
     async def start_regenerate(
         self,
         message_id: int,
         *,
         extra_dynamic: dict[str, str] | None = None,
     ) -> tuple[_RoomGenerationRun, asyncio.Queue[dict[str, Any] | None]]:
-        """Recall the previous AI reply and launch a decoupled background regeneration run."""
+        """Recall the previous AI reply atomically and launch a decoupled background regeneration run."""
         target_msg = await self.timeline_service.get_message(message_id)
         if target_msg is None:
             raise AppError(
@@ -6338,183 +6868,7 @@ class TurnOrchestrator:
         channel = target_msg["channel"]
         room_key = target_msg["room_key"]
         room_id = target_msg["room_id"]
-        visible_char_ids = list(target_msg["visible_char_ids"])
-
-        # Pre-check enabled status BEFORE recalling any archived character's historical messages!
-        target_char_ids: list[str] = []
-        recalled_ids: list[int] = []
-        last_recalled_at: str | None = None
-
-        if target_msg["sender_type"] == "character":
-            sender_cid = str(target_msg["sender_id"] or "").strip()
-            sender_row = await self.db.fetchone(
-                "SELECT id, name, enabled FROM characters WHERE id = ?",
-                (sender_cid,),
-            )
-            if sender_row is not None and not bool(sender_row["enabled"]):
-                char_name = str(sender_row["name"] or sender_cid)
-                logger.info(
-                    "Blocked regenerate for disabled character: message_id=%s room_key=%s character_id=%s",
-                    message_id,
-                    room_key,
-                    sender_cid,
-                )
-                raise AppError(
-                    "ERR_CHARACTER_DISABLED",
-                    f"「{char_name}」当前已停用封存，请先在角色页重新启用后再重新生成",
-                    status_code=409,
-                    detail={"character_id": sender_cid},
-                )
-            if channel == "phone":
-                visible_char_ids = await self._validate_phone_enabled_targets(
-                    room_key=room_key,
-                    visible_char_ids=visible_char_ids,
-                    action_label="重新生成",
-                )
-            elif visible_char_ids:
-                ph = ",".join("?" for _ in visible_char_ids)
-                vis_rows = await self.db.fetchall(
-                    f"SELECT id, enabled FROM characters WHERE id IN ({ph})",
-                    visible_char_ids,
-                )
-                disabled_vis = {str(r["id"]) for r in vis_rows if not bool(r["enabled"])}
-                if disabled_vis:
-                    filtered_vis = [cid for cid in visible_char_ids if cid not in disabled_vis]
-                    logger.info(
-                        "Filtered %d disabled character(s) from %s regenerate visibility: "
-                        "message_id=%s room_key=%s excluded=%s",
-                        len(disabled_vis),
-                        channel,
-                        message_id,
-                        room_key,
-                        sorted(disabled_vis),
-                    )
-                    visible_char_ids = filtered_vis or [sender_cid]
-            await self.assert_phone_allowed(channel, visible_char_ids)
-
-            recall_res = await self.timeline_service.recall_message(
-                target_msg["id"],
-                recall_pair=False,
-            )
-            recalled_ids = recall_res["recalled_ids"]
-            last_recalled_at = recall_res.get("recalled_at")
-            target_char_ids = [sender_cid]
-        elif target_msg["sender_type"] == "user":
-            # Inspect following character replies first (read-only) so disabled characters are never recalled/triggered.
-            following = await self.db.fetchall(
-                """
-                SELECT id, sender_type, sender_id
-                FROM timeline_messages
-                WHERE room_key = ? AND seq > ? AND recalled_at IS NULL
-                ORDER BY seq ASC
-                """,
-                (room_key, int(target_msg["seq"])),
-            )
-            following_char_rows: list[Any] = []
-            for row in following:
-                if row["sender_type"] == "user":
-                    break
-                if row["sender_type"] == "character":
-                    following_char_rows.append(row)
-
-            candidate_cids = _dedupe_str_ids(
-                [
-                    *[str(r["sender_id"]) for r in following_char_rows if r["sender_id"]],
-                    *visible_char_ids,
-                ]
-            )
-            if str(room_key or "").startswith("phone:dm:"):
-                dm_cid = str(room_key)[len("phone:dm:") :].strip()
-                if dm_cid and dm_cid not in candidate_cids:
-                    candidate_cids.append(dm_cid)
-
-            char_rows_by_id: dict[str, Any] = {}
-            if candidate_cids:
-                ph = ",".join("?" for _ in candidate_cids)
-                crows = await self.db.fetchall(
-                    f"SELECT id, name, enabled FROM characters WHERE id IN ({ph})",
-                    candidate_cids,
-                )
-                char_rows_by_id = {str(r["id"]): r for r in crows}
-
-            if channel == "phone" and str(room_key or "").startswith("phone:dm:"):
-                dm_cid = str(room_key)[len("phone:dm:") :].strip()
-                dm_row = char_rows_by_id.get(dm_cid)
-                if dm_row is not None and not bool(dm_row["enabled"]):
-                    char_name = str(dm_row["name"] or dm_cid)
-                    logger.info(
-                        "Blocked regenerate on phone DM with disabled character: message_id=%s room_key=%s character_id=%s",
-                        message_id,
-                        room_key,
-                        dm_cid,
-                    )
-                    raise AppError(
-                        "ERR_CHARACTER_DISABLED",
-                        f"「{char_name}」当前已停用封存，请先在角色页重新启用后再重新生成",
-                        status_code=409,
-                        detail={"character_id": dm_cid},
-                    )
-
-            enabled_following_rows: list[Any] = []
-            skipped_disabled_reply_cids: list[str] = []
-            for row in following_char_rows:
-                cid = str(row["sender_id"] or "").strip()
-                crow = char_rows_by_id.get(cid)
-                if crow is not None and not bool(crow["enabled"]):
-                    skipped_disabled_reply_cids.append(cid)
-                    continue
-                enabled_following_rows.append(row)
-
-            if skipped_disabled_reply_cids:
-                logger.info(
-                    "Preserved archived character reply(s) during regenerate: message_id=%s room_key=%s disabled=%s",
-                    message_id,
-                    room_key,
-                    _dedupe_str_ids(skipped_disabled_reply_cids),
-                )
-
-            enabled_visible_ids = [
-                cid
-                for cid in visible_char_ids
-                if not (cid in char_rows_by_id and not bool(char_rows_by_id[cid]["enabled"]))
-            ]
-            planned_targets = _dedupe_str_ids(
-                [str(r["sender_id"]) for r in enabled_following_rows if r["sender_id"]]
-            )
-            if not planned_targets:
-                planned_targets = list(enabled_visible_ids)
-
-            if not planned_targets:
-                logger.info(
-                    "Blocked regenerate (no enabled target characters): message_id=%s room_key=%s",
-                    message_id,
-                    room_key,
-                )
-                raise AppError(
-                    "ERR_NO_ENABLED_CHARACTER",
-                    "当前没有启用中的居民，无法重新生成回复",
-                    status_code=409,
-                )
-
-            visible_char_ids = enabled_visible_ids or list(planned_targets)
-            await self.assert_phone_allowed(channel, visible_char_ids)
-
-            for row in enabled_following_rows:
-                recall_res = await self.timeline_service.recall_message(
-                    int(row["id"]),
-                    recall_pair=False,
-                )
-                recalled_ids.extend(recall_res["recalled_ids"])
-                if recall_res.get("recalled_at"):
-                    last_recalled_at = recall_res.get("recalled_at")
-                cid = row["sender_id"]
-                if cid and cid not in target_char_ids:
-                    target_char_ids.append(cid)
-
-            if not target_char_ids:
-                await self.timeline_service.bump_input_epoch(visible_char_ids)
-                target_char_ids = list(planned_targets)
-        else:
+        if target_msg["sender_type"] not in ("character", "user"):
             raise AppError(
                 "ERR_CANNOT_REGENERATE",
                 "不支持对该类型消息重说",
@@ -6522,146 +6876,687 @@ class TurnOrchestrator:
                 detail={"sender_type": target_msg["sender_type"]},
             )
 
-        if recalled_ids:
-            await self._broadcast_ws(
-                "message.recalled",
-                {
-                    "room_key": room_key,
-                    "recalled_ids": list(recalled_ids),
-                    "recalled_at": last_recalled_at or utc_now_iso(),
-                },
+        # Quick read-only enabled pre-check BEFORE draining any active room run so invalid/disabled
+        # regenerate clicks never disrupt an unrelated live turn.
+        if target_msg["sender_type"] == "character":
+            pre_sender_cid = str(target_msg["sender_id"] or "").strip()
+            pre_sender_row = await self.db.fetchone(
+                "SELECT id, name, enabled FROM characters WHERE id = ?",
+                (pre_sender_cid,),
             )
+            if pre_sender_row is not None and not bool(pre_sender_row["enabled"]):
+                char_name = str(pre_sender_row["name"] or pre_sender_cid)
+                logger.info(
+                    "Blocked regenerate for disabled character: message_id=%s room_key=%s character_id=%s",
+                    message_id,
+                    room_key,
+                    pre_sender_cid,
+                )
+                raise AppError(
+                    "ERR_CHARACTER_DISABLED",
+                    f"「{char_name}」当前已停用封存，请先在角色页重新启用后再重新生成",
+                    status_code=409,
+                    detail={"character_id": pre_sender_cid},
+                )
+        elif channel == "phone" and str(room_key or "").startswith("phone:dm:"):
+            pre_dm_cid = str(room_key)[len("phone:dm:") :].strip()
+            if pre_dm_cid:
+                pre_dm_row = await self.db.fetchone(
+                    "SELECT id, name, enabled FROM characters WHERE id = ?",
+                    (pre_dm_cid,),
+                )
+                if pre_dm_row is not None and not bool(pre_dm_row["enabled"]):
+                    char_name = str(pre_dm_row["name"] or pre_dm_cid)
+                    logger.info(
+                        "Blocked regenerate on phone DM with disabled character: message_id=%s room_key=%s character_id=%s",
+                        message_id,
+                        room_key,
+                        pre_dm_cid,
+                    )
+                    raise AppError(
+                        "ERR_CHARACTER_DISABLED",
+                        f"「{char_name}」当前已停用封存，请先在角色页重新启用后再重新生成",
+                        status_code=409,
+                        detail={"character_id": pre_dm_cid},
+                    )
 
-        # Actively cancel any in-flight memory batch summarization for affected characters (recall-race fence)
-        if self.memory_summarizer is not None:
-            cancel_fn = getattr(self.memory_summarizer, "cancel_pending_for_character", None)
-            if callable(cancel_fn):
-                for cid in _dedupe_str_ids([*target_char_ids, *visible_char_ids]):
+        # Serialize regenerate admission per room_key so concurrent start_regenerate calls
+        # strictly drain -> recall -> register -> launch in order without racing on room_lock.
+        admission_lock = self._get_room_regenerate_admission_lock(room_key)
+        async with admission_lock:
+            # Stop and drain any active turn/run in this room BEFORE querying burst siblings and recalling.
+            # If an overlapping regenerate run A had not persisted a replacement yet, draining causes A
+            # to atomically restore its recalled siblings before exiting so this run B cleanly inherits them.
+            await self._drain_room_runs_for_regenerate(room_key)
+
+            lock = self._get_room_lock(room_key)
+            target_char_ids: list[str] = []
+            visible_char_ids: list[str] = []
+            recalled_ids: list[int] = []
+            recalled_affected_chars: set[str] = set()
+            recalled_image_links: list[tuple[str, int]] = []
+            last_recalled_at: str | None = None
+            regen_trigger_msg_id: int | None = None
+            regen_user_content = ""
+            created_run: _RoomGenerationRun | None = None
+            registered_current_turn: _ActiveTurn | None = None
+            bg_launched = False
+
+            try:
+                async with lock:
+                    fresh_target = await self.timeline_service.get_message(message_id)
+                    if fresh_target is None or fresh_target.get("recalled_at") is not None:
+                        raise AppError(
+                            "ERR_MESSAGE_NOT_FOUND",
+                            f"消息不存在或已撤回：{message_id}",
+                            status_code=404,
+                            detail={"message_id": message_id},
+                        )
+                    target_msg = fresh_target
+                    channel = target_msg["channel"]
+                    room_key = target_msg["room_key"]
+                    room_id = target_msg["room_id"]
+                    visible_char_ids = list(target_msg["visible_char_ids"])
+                    earliest_target_seq = int(target_msg["seq"])
+
+                    if target_msg["sender_type"] == "character":
+                        sender_cid = str(target_msg["sender_id"] or "").strip()
+                        sender_row = await self.db.fetchone(
+                            "SELECT id, name, enabled FROM characters WHERE id = ?",
+                            (sender_cid,),
+                        )
+                        if sender_row is not None and not bool(sender_row["enabled"]):
+                            char_name = str(sender_row["name"] or sender_cid)
+                            logger.info(
+                                "Blocked regenerate for disabled character: message_id=%s room_key=%s character_id=%s",
+                                message_id,
+                                room_key,
+                                sender_cid,
+                            )
+                            raise AppError(
+                                "ERR_CHARACTER_DISABLED",
+                                f"「{char_name}」当前已停用封存，请先在角色页重新启用后再重新生成",
+                                status_code=409,
+                                detail={"character_id": sender_cid},
+                            )
+                        if channel == "phone":
+                            visible_char_ids = await self._validate_phone_enabled_targets(
+                                room_key=room_key,
+                                visible_char_ids=visible_char_ids,
+                                action_label="重新生成",
+                            )
+                        elif visible_char_ids:
+                            ph = ",".join("?" for _ in visible_char_ids)
+                            vis_rows = await self.db.fetchall(
+                                f"SELECT id, enabled FROM characters WHERE id IN ({ph})",
+                                visible_char_ids,
+                            )
+                            disabled_vis = {str(r["id"]) for r in vis_rows if not bool(r["enabled"])}
+                            if disabled_vis:
+                                filtered_vis = [cid for cid in visible_char_ids if cid not in disabled_vis]
+                                logger.info(
+                                    "Filtered %d disabled character(s) from %s regenerate visibility: "
+                                    "message_id=%s room_key=%s excluded=%s",
+                                    len(disabled_vis),
+                                    channel,
+                                    message_id,
+                                    room_key,
+                                    sorted(disabled_vis),
+                                )
+                                visible_char_ids = filtered_vis or [sender_cid]
+                        await self.assert_phone_allowed(channel, visible_char_ids)
+
+                        burst_group_id = _extract_burst_group_id(target_msg)
+                        ids_to_recall: list[int] = [int(target_msg["id"])]
+                        if burst_group_id:
+                            sibling_rows = await self.db.fetchall(
+                                """
+                                SELECT id, seq
+                                FROM timeline_messages
+                                WHERE room_key = ?
+                                  AND sender_type = 'character'
+                                  AND sender_id = ?
+                                  AND recalled_at IS NULL
+                                  AND json_extract(metadata_json, '$.burst_group_id') = ?
+                                ORDER BY seq ASC
+                                """,
+                                (room_key, sender_cid, burst_group_id),
+                            )
+                            if sibling_rows:
+                                ids_to_recall = [int(r["id"]) for r in sibling_rows]
+                                earliest_target_seq = min(
+                                    earliest_target_seq,
+                                    *(int(r["seq"]) for r in sibling_rows),
+                                )
+                                if int(target_msg["id"]) not in ids_to_recall:
+                                    ids_to_recall.append(int(target_msg["id"]))
+                                logger.info(
+                                    "Regenerate expanding recall to full burst group: room_key=%s char=%s "
+                                    "target_msg_id=%s burst_group_id=%s sibling_ids=%s",
+                                    room_key,
+                                    sender_cid,
+                                    target_msg["id"],
+                                    burst_group_id,
+                                    ids_to_recall,
+                                )
+
+                        recall_res, cancelled_during_recall = await self._run_atomic_recall_shielded(
+                            room_key=room_key,
+                            message_ids=ids_to_recall,
+                        )
+                        recalled_ids = list(recall_res["recalled_ids"])
+                        recalled_affected_chars.update(recall_res["affected_character_ids"])
+                        recalled_image_links = list(recall_res["image_links"])
+                        last_recalled_at = recall_res["recalled_at"]
+                        if recall_res["earliest_seq"] is not None:
+                            earliest_target_seq = min(earliest_target_seq, int(recall_res["earliest_seq"]))
+                        target_char_ids = [sender_cid]
+                        if cancelled_during_recall:
+                            raise asyncio.CancelledError
+                    elif target_msg["sender_type"] == "user":
+                        # Inspect following character replies first (read-only) so disabled characters are never recalled/triggered.
+                        following = await self.db.fetchall(
+                            """
+                            SELECT id, sender_type, sender_id
+                            FROM timeline_messages
+                            WHERE room_key = ? AND seq > ? AND recalled_at IS NULL
+                            ORDER BY seq ASC
+                            """,
+                            (room_key, int(target_msg["seq"])),
+                        )
+                        following_char_rows: list[Any] = []
+                        for row in following:
+                            if row["sender_type"] == "user":
+                                break
+                            if row["sender_type"] == "character":
+                                following_char_rows.append(row)
+
+                        candidate_cids = _dedupe_str_ids(
+                            [
+                                *[str(r["sender_id"]) for r in following_char_rows if r["sender_id"]],
+                                *visible_char_ids,
+                            ]
+                        )
+                        if str(room_key or "").startswith("phone:dm:"):
+                            dm_cid = str(room_key)[len("phone:dm:") :].strip()
+                            if dm_cid and dm_cid not in candidate_cids:
+                                candidate_cids.append(dm_cid)
+
+                        char_rows_by_id: dict[str, Any] = {}
+                        if candidate_cids:
+                            ph = ",".join("?" for _ in candidate_cids)
+                            crows = await self.db.fetchall(
+                                f"SELECT id, name, enabled FROM characters WHERE id IN ({ph})",
+                                candidate_cids,
+                            )
+                            char_rows_by_id = {str(r["id"]): r for r in crows}
+
+                        if channel == "phone" and str(room_key or "").startswith("phone:dm:"):
+                            dm_cid = str(room_key)[len("phone:dm:") :].strip()
+                            dm_row = char_rows_by_id.get(dm_cid)
+                            if dm_row is not None and not bool(dm_row["enabled"]):
+                                char_name = str(dm_row["name"] or dm_cid)
+                                logger.info(
+                                    "Blocked regenerate on phone DM with disabled character: message_id=%s room_key=%s character_id=%s",
+                                    message_id,
+                                    room_key,
+                                    dm_cid,
+                                )
+                                raise AppError(
+                                    "ERR_CHARACTER_DISABLED",
+                                    f"「{char_name}」当前已停用封存，请先在角色页重新启用后再重新生成",
+                                    status_code=409,
+                                    detail={"character_id": dm_cid},
+                                )
+
+                        enabled_following_rows: list[Any] = []
+                        skipped_disabled_reply_cids: list[str] = []
+                        for row in following_char_rows:
+                            cid = str(row["sender_id"] or "").strip()
+                            crow = char_rows_by_id.get(cid)
+                            if crow is not None and not bool(crow["enabled"]):
+                                skipped_disabled_reply_cids.append(cid)
+                                continue
+                            enabled_following_rows.append(row)
+
+                        if skipped_disabled_reply_cids:
+                            logger.info(
+                                "Preserved archived character reply(s) during regenerate: message_id=%s room_key=%s disabled=%s",
+                                message_id,
+                                room_key,
+                                _dedupe_str_ids(skipped_disabled_reply_cids),
+                            )
+
+                        enabled_visible_ids = [
+                            cid
+                            for cid in visible_char_ids
+                            if not (cid in char_rows_by_id and not bool(char_rows_by_id[cid]["enabled"]))
+                        ]
+                        planned_targets = _dedupe_str_ids(
+                            [str(r["sender_id"]) for r in enabled_following_rows if r["sender_id"]]
+                        )
+                        if not planned_targets:
+                            planned_targets = list(enabled_visible_ids)
+
+                        if not planned_targets:
+                            logger.info(
+                                "Blocked regenerate (no enabled target characters): message_id=%s room_key=%s",
+                                message_id,
+                                room_key,
+                            )
+                            raise AppError(
+                                "ERR_NO_ENABLED_CHARACTER",
+                                "当前没有启用中的居民，无法重新生成回复",
+                                status_code=409,
+                            )
+
+                        visible_char_ids = enabled_visible_ids or list(planned_targets)
+                        await self.assert_phone_allowed(channel, visible_char_ids)
+
+                        planned_following_ids = [int(r["id"]) for r in enabled_following_rows]
+                        if planned_following_ids:
+                            recall_res, cancelled_during_recall = await self._run_atomic_recall_shielded(
+                                room_key=room_key,
+                                message_ids=planned_following_ids,
+                            )
+                            recalled_ids = list(recall_res["recalled_ids"])
+                            recalled_affected_chars.update(recall_res["affected_character_ids"])
+                            recalled_image_links = list(recall_res["image_links"])
+                            last_recalled_at = recall_res["recalled_at"]
+                            for row in enabled_following_rows:
+                                cid = row["sender_id"]
+                                if cid and cid not in target_char_ids:
+                                    target_char_ids.append(cid)
+                            if cancelled_during_recall:
+                                raise asyncio.CancelledError
+
+                        if not target_char_ids:
+                            await self.timeline_service.bump_input_epoch(visible_char_ids)
+                            target_char_ids = list(planned_targets)
+                    else:
+                        raise AppError(
+                            "ERR_CANNOT_REGENERATE",
+                            "不支持对该类型消息重说",
+                            status_code=400,
+                            detail={"sender_type": target_msg["sender_type"]},
+                        )
+
+                    if recalled_ids:
+                        await self._broadcast_ws(
+                            "message.recalled",
+                            {
+                                "room_key": room_key,
+                                "recalled_ids": list(recalled_ids),
+                                "recalled_at": last_recalled_at or utc_now_iso(),
+                            },
+                        )
+
+                    # Actively cancel any in-flight memory batch summarization for affected characters (recall-race fence)
+                    if self.memory_summarizer is not None:
+                        cancel_fn = getattr(self.memory_summarizer, "cancel_pending_for_character", None)
+                        if callable(cancel_fn):
+                            for cid in _dedupe_str_ids([*target_char_ids, *visible_char_ids]):
+                                try:
+                                    cancel_fn(cid)
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Failed cancelling pending summarization for %s err_type=%s",
+                                        cid,
+                                        type(exc).__name__,
+                                    )
+
+                    if target_msg["sender_type"] == "user":
+                        regen_trigger_msg_id = int(target_msg["id"])
+                        regen_user_content = str(target_msg.get("content") or "")
+                    else:
+                        prev_user_row = await self.db.fetchone(
+                            """
+                            SELECT id, content FROM timeline_messages
+                            WHERE room_key = ?
+                              AND sender_type = 'user'
+                              AND recalled_at IS NULL
+                              AND seq < ?
+                              AND EXISTS (
+                                SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
+                                WHERE value = ?
+                              )
+                            ORDER BY seq DESC
+                            LIMIT 1
+                            """,
+                            (room_key, earliest_target_seq, str(target_msg["sender_id"])),
+                        )
+                        if prev_user_row is not None:
+                            regen_trigger_msg_id = int(prev_user_row["id"])
+                            regen_user_content = str(prev_user_row["content"] or "")
+                        else:
+                            logger.info(
+                                "Regenerate found no preceding non-recalled user message: room_key=%s target_msg_id=%s",
+                                room_key,
+                                message_id,
+                            )
+
+                    run = _RoomGenerationRun(
+                        run_id=f"run_{uuid.uuid4().hex[:12]}",
+                        room_key=room_key,
+                        channel=channel,
+                        kind="regenerate",
+                    )
+                    created_run = run
+                    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+                    run.subscribers.add(queue)
+                    queue.put_nowait(
+                        {
+                            "type": "regenerating",
+                            "run_id": run.run_id,
+                            "recalled_ids": list(recalled_ids),
+                        }
+                    )
+
+                    self._room_runs.setdefault(room_key, []).append(run)
+                    _prev_turn, current_turn = self._register_room_turn(
+                        room_key,
+                        run,
+                        cancel_reason="superseded_by_regenerate",
+                    )
+                    registered_current_turn = current_turn
+
+                restore_affected_chars = _dedupe_str_ids(
+                    [*sorted(recalled_affected_chars), *target_char_ids, *visible_char_ids]
+                )
+                bg_started = False
+
+                async def _bg() -> None:
+                    nonlocal bg_started
+                    bg_started = True
+                    restored_already = False
+                    restore_task: asyncio.Task[list[dict[str, Any]]] | None = None
+
+                    async def _maybe_restore() -> None:
+                        nonlocal restored_already, restore_task
+                        if restored_already:
+                            if restore_task is not None and not restore_task.done():
+                                await _await_shielded(restore_task)
+                            return
+                        is_interrupted_by_new_msg = (
+                            run.cancel_event.is_set()
+                            and run.cancel_reason not in (None, "stopped_by_user", "superseded_by_regenerate")
+                        )
+                        should_restore = bool(
+                            recalled_ids
+                            and not run.replacement_persisted
+                            and not is_interrupted_by_new_msg
+                        )
+                        if not should_restore:
+                            return
+                        restored_already = True
+                        restore_task = asyncio.create_task(
+                            self._restore_recalled_messages_for_run(
+                                run=run,
+                                room_key=room_key,
+                                message_ids=recalled_ids,
+                                affected_char_ids=restore_affected_chars,
+                                image_links=recalled_image_links,
+                                guard_run=run,
+                            )
+                        )
+                        await _await_shielded(restore_task)
+
                     try:
-                        cancel_fn(cid)
+                        if _prev_turn is not None:
+                            await _prev_turn.done_event.wait()
+
+                        async with lock:
+                            if run.cancel_event.is_set():
+                                if run.cancel_reason in (None, "stopped_by_user"):
+                                    run.stopped = True
+                                    await self._emit_run_event(
+                                        run,
+                                        {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"},
+                                    )
+                                    await _maybe_restore()
+                                    await self._emit_run_event(
+                                        run,
+                                        {"type": "done", "room_key": room_key, "stopped": True},
+                                    )
+                                else:
+                                    await _maybe_restore()
+                                    await self._emit_run_event(
+                                        run,
+                                        {
+                                            "type": "superseded",
+                                            "reason": run.cancel_reason or "interrupted_by_new_message",
+                                        },
+                                    )
+                                return
+
+                            resp_gen = self._run_character_responses(
+                                channel=channel,
+                                room_key=room_key,
+                                room_id=room_id,
+                                visible_char_ids=visible_char_ids,
+                                target_char_ids=target_char_ids,
+                                extra_dynamic=extra_dynamic,
+                                cancel_event=run.cancel_event,
+                                cancel_reason_getter=lambda: run.cancel_reason,
+                                use_air_coordinator=False,
+                                user_content=regen_user_content,
+                                allow_auto_image=False,
+                                trigger_message_id=regen_trigger_msg_id,
+                                allow_immediate_move=(regen_trigger_msg_id is not None),
+                                run_state=run,
+                            )
+                            try:
+                                async for event in resp_gen:
+                                    evt_t = event.get("type")
+                                    if (
+                                        evt_t == "character_done"
+                                        and not event.get("silent")
+                                        and event.get("message_id") is not None
+                                    ):
+                                        run.replacement_persisted = True
+                                    elif evt_t == "stopped":
+                                        run.stopped = True
+                                    elif evt_t == "done":
+                                        if event.get("stopped"):
+                                            run.stopped = True
+                                        await _maybe_restore()
+                                    await self._emit_run_event(run, event)
+                            finally:
+                                # Explicitly close resp_gen and wait for any parallel workers' shielded
+                                # append_message calls to settle before evaluating _maybe_restore().
+                                close_task = asyncio.create_task(resp_gen.aclose())
+                                try:
+                                    await _await_shielded(close_task)
+                                except BaseException as close_exc:  # noqa: BLE001
+                                    logger.debug(
+                                        "Ignoring error closing regenerate response generator: "
+                                        "room_key=%s run_id=%s err_type=%s",
+                                        room_key,
+                                        run.run_id,
+                                        type(close_exc).__name__,
+                                    )
+                    except asyncio.CancelledError:
+                        logger.info(
+                            "Background regenerate task cancelled: room_key=%s run_id=%s",
+                            room_key,
+                            run.run_id,
+                        )
+                        run.stopped = True
+                    except AppError as exc:
+                        await self._emit_run_event(
+                            run,
+                            {
+                                "type": "error",
+                                "code": exc.code,
+                                "message": exc.message,
+                                "detail": exc.detail,
+                            },
+                        )
                     except Exception as exc:
-                        logger.warning(
-                            "Failed cancelling pending summarization for %s err_type=%s",
-                            cid,
+                        logger.error(
+                            "Unhandled error in background regenerate: room_key=%s run_id=%s err_type=%s",
+                            room_key,
+                            run.run_id,
                             type(exc).__name__,
                         )
-
-        regen_trigger_msg_id: int | None = None
-        regen_user_content = ""
-        if target_msg["sender_type"] == "user":
-            regen_trigger_msg_id = int(target_msg["id"])
-            regen_user_content = str(target_msg.get("content") or "")
-        else:
-            prev_user_row = await self.db.fetchone(
-                """
-                SELECT id, content FROM timeline_messages
-                WHERE room_key = ?
-                  AND sender_type = 'user'
-                  AND recalled_at IS NULL
-                  AND seq < ?
-                  AND EXISTS (
-                    SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
-                    WHERE value = ?
-                  )
-                ORDER BY seq DESC
-                LIMIT 1
-                """,
-                (room_key, int(target_msg["seq"]), str(target_msg["sender_id"])),
-            )
-            if prev_user_row is not None:
-                regen_trigger_msg_id = int(prev_user_row["id"])
-                regen_user_content = str(prev_user_row["content"] or "")
-            else:
-                logger.info(
-                    "Regenerate found no preceding non-recalled user message: room_key=%s target_msg_id=%s",
-                    room_key,
-                    message_id,
-                )
-
-        run = _RoomGenerationRun(
-            run_id=f"run_{uuid.uuid4().hex[:12]}",
-            room_key=room_key,
-            channel=channel,
-            kind="regenerate",
-        )
-        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        run.subscribers.add(queue)
-        queue.put_nowait({"type": "regenerating", "recalled_ids": recalled_ids})
-
-        self._room_runs.setdefault(room_key, []).append(run)
-
-        async def _bg() -> None:
-            try:
-                lock = self._get_room_lock(room_key)
-                async with lock:
-                    if run.cancel_event.is_set():
                         await self._emit_run_event(
                             run,
-                            {"type": "stopped", "room_key": room_key, "reason": "stopped_by_user"},
+                            {
+                                "type": "error",
+                                "code": "ERR_CHAT_REGEN_FAILED",
+                                "message": f"重新生成失败：{exc}",
+                            },
                         )
-                        await self._emit_run_event(
-                            run,
-                            {"type": "done", "room_key": room_key, "stopped": True},
+                    finally:
+                        try:
+                            await _maybe_restore()
+                        except BaseException as restore_exc:  # noqa: BLE001
+                            logger.error(
+                                "Unexpected error during regenerate restore cleanup: "
+                                "room_key=%s run_id=%s err_type=%s",
+                                room_key,
+                                run.run_id,
+                                type(restore_exc).__name__,
+                            )
+                        finally:
+                            self._finish_room_turn(room_key, current_turn)
+                            finalize_task = asyncio.create_task(self._finalize_run(run))
+                            try:
+                                await _await_shielded(finalize_task)
+                            except BaseException as fin_exc:  # noqa: BLE001
+                                logger.error(
+                                    "Unexpected error finalizing regenerate run: "
+                                    "room_key=%s run_id=%s err_type=%s",
+                                    room_key,
+                                    run.run_id,
+                                    type(fin_exc).__name__,
+                                )
+                                run.finished = True
+                                for q in list(run.subscribers):
+                                    q.put_nowait(None)
+                                run.done_event.set()
+
+                def _on_regen_task_done(done_task: asyncio.Task[Any]) -> None:
+                    self._background_runs.discard(done_task)
+                    if not bg_started and done_task.cancelled():
+                        logger.info(
+                            "Regenerate task cancelled before start; cleaning up turn/run and scheduling restore: "
+                            "room_key=%s run_id=%s recalled_ids=%s",
+                            room_key,
+                            run.run_id,
+                            recalled_ids,
                         )
-                        return
+                        run.stopped = True
+                        self._finish_room_turn(room_key, current_turn)
 
-                    async for event in self._run_character_responses(
-                        channel=channel,
-                        room_key=room_key,
-                        room_id=room_id,
-                        visible_char_ids=visible_char_ids,
-                        target_char_ids=target_char_ids,
-                        extra_dynamic=extra_dynamic,
-                        cancel_event=run.cancel_event,
-                        cancel_reason_getter=lambda: run.cancel_reason,
-                        use_air_coordinator=False,
-                        user_content=regen_user_content,
-                        allow_auto_image=False,
-                        trigger_message_id=regen_trigger_msg_id,
-                        allow_immediate_move=(regen_trigger_msg_id is not None),
-                        run_state=run,
-                    ):
-                        await self._emit_run_event(run, event)
-            except asyncio.CancelledError:
-                logger.info(
-                    "Background regenerate task cancelled: room_key=%s run_id=%s",
-                    room_key,
-                    run.run_id,
-                )
-                run.stopped = True
-            except AppError as exc:
-                await self._emit_run_event(
-                    run,
-                    {
-                        "type": "error",
-                        "code": exc.code,
-                        "message": exc.message,
-                        "detail": exc.detail,
-                    },
-                )
-            except Exception as exc:
-                logger.error(
-                    "Unhandled error in background regenerate: room_key=%s run_id=%s err_type=%s",
-                    room_key,
-                    run.run_id,
-                    type(exc).__name__,
-                )
-                await self._emit_run_event(
-                    run,
-                    {
-                        "type": "error",
-                        "code": "ERR_CHAT_REGEN_FAILED",
-                        "message": f"重新生成失败：{exc}",
-                    },
-                )
-            finally:
-                await self._finalize_run(run)
+                        is_interrupted_by_new_msg = (
+                            run.cancel_event.is_set()
+                            and run.cancel_reason not in (None, "stopped_by_user", "superseded_by_regenerate")
+                        )
+                        need_restore = bool(
+                            recalled_ids
+                            and not run.replacement_persisted
+                            and not is_interrupted_by_new_msg
+                        )
+                        if need_restore:
+                            try:
+                                loop = asyncio.get_running_loop()
+                            except RuntimeError:
+                                loop = done_task.get_loop()
 
-        task = asyncio.create_task(_bg())
-        run.task = task
-        self._background_runs.add(task)
-        task.add_done_callback(self._background_runs.discard)
-        return run, queue
+                            async def _prestart_restore_and_finalize() -> None:
+                                try:
+                                    restore_t = asyncio.create_task(
+                                        self._restore_recalled_messages_for_run(
+                                            run=run,
+                                            room_key=room_key,
+                                            message_ids=recalled_ids,
+                                            affected_char_ids=restore_affected_chars,
+                                            image_links=recalled_image_links,
+                                            guard_run=run,
+                                        )
+                                    )
+                                    await _await_shielded(restore_t)
+                                except BaseException as pre_exc:  # noqa: BLE001
+                                    logger.error(
+                                        "Pre-start regenerate restore failed: room_key=%s run_id=%s err_type=%s",
+                                        room_key,
+                                        run.run_id,
+                                        type(pre_exc).__name__,
+                                    )
+                                finally:
+                                    fin_t = asyncio.create_task(self._finalize_run(run))
+                                    try:
+                                        await _await_shielded(fin_t)
+                                    except BaseException:  # noqa: BLE001
+                                        room_runs = self._room_runs.get(room_key)
+                                        if room_runs is not None and run in room_runs:
+                                            room_runs.remove(run)
+                                            if not room_runs:
+                                                self._room_runs.pop(room_key, None)
+                                        run.finished = True
+                                        for q in list(run.subscribers):
+                                            q.put_nowait(None)
+                                        run.done_event.set()
+
+                            cleanup_task = loop.create_task(_prestart_restore_and_finalize())
+                            run.task = cleanup_task
+                            self._background_runs.add(cleanup_task)
+                            cleanup_task.add_done_callback(self._background_runs.discard)
+                        else:
+                            room_runs = self._room_runs.get(room_key)
+                            if room_runs is not None and run in room_runs:
+                                room_runs.remove(run)
+                                if not room_runs:
+                                    self._room_runs.pop(room_key, None)
+                            run.finished = True
+                            for q in list(run.subscribers):
+                                q.put_nowait(None)
+                            run.done_event.set()
+
+                task = asyncio.create_task(_bg())
+                run.task = task
+                self._background_runs.add(task)
+                task.add_done_callback(_on_regen_task_done)
+                bg_launched = True
+                return run, queue
+            except BaseException:
+                if not bg_launched and recalled_ids:
+                    if registered_current_turn is not None:
+                        self._finish_room_turn(room_key, registered_current_turn)
+                    if created_run is not None:
+                        room_runs = self._room_runs.get(room_key)
+                        if room_runs is not None and created_run in room_runs:
+                            room_runs.remove(created_run)
+                            if not room_runs:
+                                self._room_runs.pop(room_key, None)
+                        created_run.finished = True
+                        for q in list(created_run.subscribers):
+                            q.put_nowait(None)
+                        created_run.done_event.set()
+                    comp_affected = _dedupe_str_ids(
+                        [*sorted(recalled_affected_chars), *target_char_ids, *visible_char_ids]
+                    )
+                    comp_task = asyncio.create_task(
+                        self._restore_recalled_messages_for_run(
+                            run=None,
+                            room_key=room_key,
+                            message_ids=recalled_ids,
+                            affected_char_ids=comp_affected,
+                            image_links=recalled_image_links,
+                        )
+                    )
+                    try:
+                        await _await_shielded(comp_task)
+                    except BaseException as comp_exc:  # noqa: BLE001
+                        logger.error(
+                            "Failed compensating atomic recall after start_regenerate setup failure: "
+                            "room_key=%s ids=%s err_type=%s",
+                            room_key,
+                            recalled_ids,
+                            type(comp_exc).__name__,
+                        )
+                raise
 
     async def regenerate_message(
         self,
@@ -7663,6 +8558,7 @@ class TurnOrchestrator:
         tv_tag: dict[str, str] | None = None,
         allow_immediate_move: bool = False,
         defer_post_turn_decision: bool = False,
+        run_state: _RoomGenerationRun | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Launch all target characters concurrently and interleave their stream events via a shared queue."""
         event_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -7677,25 +8573,27 @@ class TurnOrchestrator:
                 if (speaker_idx == 0 and first_speaker_ephemeral_images)
                 else None
             )
+            single_gen = self._execute_single_character_turn(
+                char_id=cid,
+                channel=channel,
+                room_key=room_key,
+                room_id=room_id,
+                visible_char_ids=visible_char_ids,
+                extra_dynamic=extra_dynamic,
+                cancel_event=cancel_event,
+                cancel_reason_getter=cancel_reason_getter,
+                is_followup=False,
+                outcome=outcome,
+                trigger_message_id=trigger_message_id,
+                merged_from_superseded=merged_from_superseded,
+                ephemeral_images=speaker_images,
+                tv_tag=tv_tag,
+                allow_immediate_move=bool(allow_immediate_move and trigger_message_id is not None),
+                defer_post_turn_decision=defer_post_turn_decision,
+                run_state=run_state,
+            )
             try:
-                async for evt in self._execute_single_character_turn(
-                    char_id=cid,
-                    channel=channel,
-                    room_key=room_key,
-                    room_id=room_id,
-                    visible_char_ids=visible_char_ids,
-                    extra_dynamic=extra_dynamic,
-                    cancel_event=cancel_event,
-                    cancel_reason_getter=cancel_reason_getter,
-                    is_followup=False,
-                    outcome=outcome,
-                    trigger_message_id=trigger_message_id,
-                    merged_from_superseded=merged_from_superseded,
-                    ephemeral_images=speaker_images,
-                    tv_tag=tv_tag,
-                    allow_immediate_move=bool(allow_immediate_move and trigger_message_id is not None),
-                    defer_post_turn_decision=defer_post_turn_decision,
-                ):
+                async for evt in single_gen:
                     await event_queue.put(("event", evt))
             except asyncio.CancelledError:
                 outcome["aborted"] = True
@@ -7719,6 +8617,8 @@ class TurnOrchestrator:
                     )
                 )
             finally:
+                with contextlib.suppress(BaseException):
+                    await single_gen.aclose()
                 await event_queue.put(("worker_done", cid))
 
         tasks = [asyncio.create_task(_worker(cid, idx)) for idx, cid in enumerate(targets)]
@@ -7880,7 +8780,7 @@ class TurnOrchestrator:
                 outcomes: list[dict[str, Any]] = []
                 if _tracked_outcome_lists is not None:
                     _tracked_outcome_lists.append(outcomes)
-                async for evt in self._execute_parallel_character_turns(
+                parallel_gen = self._execute_parallel_character_turns(
                     targets=targets,
                     channel=channel,
                     room_key=room_key,
@@ -7896,8 +8796,13 @@ class TurnOrchestrator:
                     tv_tag=turn_tv_tag,
                     allow_immediate_move=effective_allow_move,
                     defer_post_turn_decision=True,
-                ):
-                    yield evt
+                    run_state=run_state,
+                )
+                try:
+                    async for evt in parallel_gen:
+                        yield evt
+                finally:
+                    await parallel_gen.aclose()
                 if cancel_event is not None and cancel_event.is_set():
                     self._flush_aborted_turn_deferred_hooks(outcomes)
                     if cancel_reason_getter and cancel_reason_getter() == "stopped_by_user":
@@ -7925,13 +8830,22 @@ class TurnOrchestrator:
                     if (speaker_idx == 0 and turn_ephemeral_images)
                     else None
                 )
+                speaker_extra_dynamic = extra_dynamic
+                if speaker_idx >= 1:
+                    speaker_extra_dynamic = dict(extra_dynamic or {})
+                    prev_peer = speaker_extra_dynamic.get("current_state_peer", "")
+                    speaker_extra_dynamic["current_state_peer"] = (
+                        f"{prev_peer}\n{_SERIAL_NEXT_SPEAKER_DEDUP_HINT}"
+                        if prev_peer.strip()
+                        else _SERIAL_NEXT_SPEAKER_DEDUP_HINT
+                    )
                 async for evt in self._execute_single_character_turn(
                     char_id=char_id,
                     channel=channel,
                     room_key=room_key,
                     room_id=room_id,
                     visible_char_ids=deduped_visible,
-                    extra_dynamic=extra_dynamic,
+                    extra_dynamic=speaker_extra_dynamic,
                     cancel_event=cancel_event,
                     cancel_reason_getter=cancel_reason_getter,
                     is_followup=False,
@@ -7942,6 +8856,7 @@ class TurnOrchestrator:
                     tv_tag=turn_tv_tag,
                     allow_immediate_move=effective_allow_move,
                     defer_post_turn_decision=True,
+                    run_state=run_state,
                 ):
                     yield evt
                 if outcome.get("aborted"):
@@ -8026,7 +8941,7 @@ class TurnOrchestrator:
             _tracked_outcome_lists.append(initial_outcomes)
         if len(decision.targets) >= 2 and reply_mode == "parallel":
             # Concurrent upstream dispatch: each character builds its isolated prompt & streams simultaneously.
-            async for evt in self._execute_parallel_character_turns(
+            parallel_gen = self._execute_parallel_character_turns(
                 targets=list(decision.targets),
                 channel=channel,
                 room_key=room_key,
@@ -8042,8 +8957,13 @@ class TurnOrchestrator:
                 tv_tag=turn_tv_tag,
                 allow_immediate_move=effective_allow_move,
                 defer_post_turn_decision=True,
-            ):
-                yield evt
+                run_state=run_state,
+            )
+            try:
+                async for evt in parallel_gen:
+                    yield evt
+            finally:
+                await parallel_gen.aclose()
             if cancel_event is not None and cancel_event.is_set():
                 self._flush_aborted_turn_deferred_hooks(initial_outcomes)
                 if cancel_reason_getter and cancel_reason_getter() == "stopped_by_user":
@@ -8062,13 +8982,22 @@ class TurnOrchestrator:
                     if (speaker_idx == 0 and turn_ephemeral_images)
                     else None
                 )
+                speaker_extra_dynamic = extra_dynamic
+                if speaker_idx >= 1:
+                    speaker_extra_dynamic = dict(extra_dynamic or {})
+                    prev_peer = speaker_extra_dynamic.get("current_state_peer", "")
+                    speaker_extra_dynamic["current_state_peer"] = (
+                        f"{prev_peer}\n{_SERIAL_NEXT_SPEAKER_DEDUP_HINT}"
+                        if prev_peer.strip()
+                        else _SERIAL_NEXT_SPEAKER_DEDUP_HINT
+                    )
                 async for evt in self._execute_single_character_turn(
                     char_id=char_id,
                     channel=channel,
                     room_key=room_key,
                     room_id=room_id,
                     visible_char_ids=deduped_visible,
-                    extra_dynamic=extra_dynamic,
+                    extra_dynamic=speaker_extra_dynamic,
                     cancel_event=cancel_event,
                     cancel_reason_getter=cancel_reason_getter,
                     is_followup=False,
@@ -8079,6 +9008,7 @@ class TurnOrchestrator:
                     tv_tag=turn_tv_tag,
                     allow_immediate_move=effective_allow_move,
                     defer_post_turn_decision=True,
+                    run_state=run_state,
                 ):
                     yield evt
                 if outcome.get("aborted"):
@@ -8310,6 +9240,7 @@ class TurnOrchestrator:
                             tv_tag=turn_tv_tag,
                             allow_immediate_move=effective_allow_move,
                             defer_post_turn_decision=True,
+                            run_state=run_state,
                         ):
                             yield evt
 
@@ -8447,6 +9378,7 @@ class TurnOrchestrator:
                         tv_tag=turn_tv_tag,
                         allow_immediate_move=effective_allow_move,
                         defer_post_turn_decision=True,
+                        run_state=run_state,
                     ):
                         yield evt
 
@@ -8521,6 +9453,7 @@ class TurnOrchestrator:
         pre_commit_check: Callable[[], Any] | None = None,
         on_commit_start: Callable[[], None] | None = None,
         defer_post_turn_decision: bool = False,
+        run_state: _RoomGenerationRun | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream, persist, and schedule post-turn hooks for a single character turn."""
         draft_id = f"draft_{uuid.uuid4().hex[:10]}"
@@ -8729,6 +9662,27 @@ class TurnOrchestrator:
             }
             return
 
+        # Single source of truth for phone_casual_mode within the turn: prefer PromptComposer's manifest
+        # so prompt directives and burst splitting can never diverge across mid-turn config updates.
+        manifest_casual = (
+            composed.manifest.get("phone_casual_mode")
+            if isinstance(composed.manifest, dict) and "phone_casual_mode" in composed.manifest
+            else None
+        )
+        if manifest_casual is not None:
+            phone_casual_active = _parse_bool_config(manifest_casual, default=True)
+        else:
+            phone_casual_active = _parse_bool_config(
+                await self.db.get_config("phone_casual_mode", True),
+                default=True,
+            )
+        burst_enabled = bool(
+            channel == "phone"
+            and phone_casual_active
+            and not is_proactive
+            and not is_tv_companion
+        )
+
         content_parts: list[str] = []
         thought_parts: list[str] = []
         raw_reasoning_parts: list[str] = []
@@ -8736,6 +9690,7 @@ class TurnOrchestrator:
         silent_buffering = True
         move_splitter = StreamingMoveTagSplitter()
         voice_splitter = StreamingVoiceTagSplitter()
+        burst_splitter = StreamingBurstSplitter() if burst_enabled else None
         final_content_override: str | None = None
         final_thought_override: str | None = None
         final_raw_reasoning_override: str | None = None
@@ -8793,7 +9748,14 @@ class TurnOrchestrator:
                     if delta:
                         content_parts.append(delta)
                         move_safe_delta = move_splitter.feed(delta)
-                        visible_delta = voice_splitter.feed(move_safe_delta) if move_safe_delta else ""
+                        voice_safe_delta = (
+                            voice_splitter.feed(move_safe_delta) if move_safe_delta else ""
+                        )
+                        visible_delta = (
+                            burst_splitter.feed(voice_safe_delta)
+                            if (burst_splitter is not None and voice_safe_delta)
+                            else voice_safe_delta
+                        )
                         if visible_delta:
                             if silent_buffering:
                                 silent_buffer.append(visible_delta)
@@ -8827,6 +9789,8 @@ class TurnOrchestrator:
                     silent_buffering = True
                     move_splitter = StreamingMoveTagSplitter()
                     voice_splitter = StreamingVoiceTagSplitter()
+                    if burst_splitter is not None:
+                        burst_splitter.reset()
                     final_content_override = None
                     final_thought_override = None
                     final_raw_reasoning_override = None
@@ -9003,7 +9967,7 @@ class TurnOrchestrator:
             or None
         )
 
-        # Finalize <move> -> <voice> tag splitters (re-parse if final_content_override replaced streamed deltas)
+        # Finalize <move> -> <voice> -> burst splitters (re-parse if final_content_override replaced streamed deltas)
         if final_content_override is not None and final_content_override != raw_streamed_content:
             move_result = parse_move_tags(raw_full_content)
             voice_result = parse_voice_tags(move_result.display_text)
@@ -9016,14 +9980,24 @@ class TurnOrchestrator:
                 else ""
             )
             voice_result = voice_splitter.finish()
-            trailing_visible = f"{extra_from_move}{voice_splitter.trailing_visible}"
+            trailing_before_burst = f"{extra_from_move}{voice_splitter.trailing_visible}"
+            if burst_splitter is not None:
+                extra_from_burst = (
+                    burst_splitter.feed(trailing_before_burst)
+                    if trailing_before_burst
+                    else ""
+                )
+                burst_stream_result = burst_splitter.finalize()
+                trailing_visible = f"{extra_from_burst}{burst_stream_result.trailing_first_bubble}"
+            else:
+                trailing_visible = trailing_before_burst
 
         reply_is_silent = bool(
             allow_silent
             and (is_silent_reply(raw_full_content) or is_silent_reply(move_result.display_text))
         )
 
-        # Flush any buffered prefix or literal trailing '<' if final reply is NOT [SILENT]
+        # Flush any buffered prefix or literal trailing '<'/'|' if final reply is NOT [SILENT]
         if not reply_is_silent:
             if silent_buffering:
                 if trailing_visible:
@@ -9134,21 +10108,27 @@ class TurnOrchestrator:
                     if explicit_req.target_seconds is not None
                     else None
                 )
-                voice_plan = {
-                    "voice_text": display_content,
-                    "target_sec": resolved_target,
-                    "max_chars": tts_cfg["llm_voice_max_chars"],
-                    "source": "user_requested_fallback",
-                    "voice_only": False,
-                }
-                logger.info(
-                    "L3 explicit voice fallback triggered (LLM omitted <voice>): "
-                    "char=%s room_key=%s target_sec=%s matched=%r",
-                    char_id,
-                    room_key,
-                    resolved_target,
-                    explicit_req.matched_phrase,
+                fallback_voice_text = (
+                    "\n".join(split_burst_bubbles(display_content))
+                    if (burst_enabled and BURST_SEPARATOR in display_content)
+                    else display_content
                 )
+                if fallback_voice_text.strip():
+                    voice_plan = {
+                        "voice_text": fallback_voice_text,
+                        "target_sec": resolved_target,
+                        "max_chars": tts_cfg["llm_voice_max_chars"],
+                        "source": "user_requested_fallback",
+                        "voice_only": False,
+                    }
+                    logger.info(
+                        "L3 explicit voice fallback triggered (LLM omitted <voice>): "
+                        "char=%s room_key=%s target_sec=%s matched=%r",
+                        char_id,
+                        room_key,
+                        resolved_target,
+                        explicit_req.matched_phrase,
+                    )
         elif extracted_voice is not None and extracted_voice.text.strip():
             if voice_feature_active and char_has_voice and not in_cooldown and not voice_prohibited:
                 voice_plan = {
@@ -9173,6 +10153,14 @@ class TurnOrchestrator:
                 if not voice_only and spoken_clean and spoken_clean not in display_content:
                     display_content = f"{display_content}\n{spoken_clean}".strip()
                 voice_only = False
+
+        burst_bubbles: list[str] = []
+        if burst_enabled and not voice_only and BURST_SEPARATOR in display_content:
+            burst_bubbles = split_burst_bubbles(display_content)
+            if not burst_bubbles:
+                display_content = ""
+            elif len(burst_bubbles) == 1:
+                display_content = burst_bubbles[0]
 
         if display_content == "":
             logger.warning(
@@ -9232,318 +10220,608 @@ class TurnOrchestrator:
             yield _build_cancel_event()
             return
 
-        append_kwargs: dict[str, Any] = {
-            "channel": channel,
-            "room_key": room_key,
-            "room_id": room_id,
-            "sender_type": "character",
-            "sender_id": char_id,
-            "visible_char_ids": visible_char_ids,
-            "content": display_content,
-            "thought_content": full_thought,
-            "raw_reasoning": full_raw_reasoning,
-            "is_proactive": is_proactive,
-            "trace_id": trace_id,
-        }
-        if message_metadata is not None and _accepts_kwarg(self.timeline_service.append_message, "metadata"):
-            append_kwargs["metadata"] = dict(message_metadata)
+        supports_metadata = _accepts_kwarg(self.timeline_service.append_message, "metadata")
+        base_meta: dict[str, Any] = dict(message_metadata) if isinstance(message_metadata, dict) else {}
+        is_multi_burst = bool(burst_enabled and not voice_only and len(burst_bubbles) >= 2)
+
         if callable(on_commit_start):
             on_commit_start()
 
-        def _record_saved_outcome(msg_dict: dict[str, Any]) -> None:
-            outcome["content"] = msg_dict["content"]
-            outcome["saved_msg"] = msg_dict
+        def _update_outcome_from_saved(
+            saved_msgs_list: list[dict[str, Any]],
+            sent_bubbles_list: list[str],
+            *,
+            active_draft_id: str,
+            burst_group_id: str | None = None,
+        ) -> None:
+            if not saved_msgs_list:
+                return
+            outcome["draft_id"] = active_draft_id
+            outcome["content"] = "\n".join(sent_bubbles_list)
+            outcome["saved_msg"] = saved_msgs_list[-1]
+            outcome["saved_msgs"] = list(saved_msgs_list)
             outcome["trace_id"] = trace_id
             outcome["fallback_used"] = fallback_used
             outcome["fallback_from_model"] = fallback_from_model
             outcome["fallback_to_model"] = fallback_to_model
+            if burst_group_id:
+                outcome["burst_group_id"] = burst_group_id
 
-        append_task = asyncio.create_task(self.timeline_service.append_message(**append_kwargs))
-        try:
-            saved_msg = await asyncio.shield(append_task)
-        except asyncio.CancelledError:
-            saved_msg = await append_task
-            _record_saved_outcome(saved_msg)
-            raise
+        async def _persist_single_bubble(
+            bubble_text: str,
+            *,
+            bubble_thought: str | None,
+            bubble_raw_reasoning: str | None,
+            bubble_meta: dict[str, Any] | None,
+            saved_msgs_list: list[dict[str, Any]],
+            sent_bubbles_list: list[str],
+            active_draft_id: str,
+            burst_group_id: str | None = None,
+        ) -> dict[str, Any]:
+            append_kwargs: dict[str, Any] = {
+                "channel": channel,
+                "room_key": room_key,
+                "room_id": room_id,
+                "sender_type": "character",
+                "sender_id": char_id,
+                "visible_char_ids": visible_char_ids,
+                "content": bubble_text,
+                "thought_content": bubble_thought,
+                "raw_reasoning": bubble_raw_reasoning,
+                "is_proactive": is_proactive,
+                "trace_id": trace_id,
+            }
+            if bubble_meta and supports_metadata:
+                append_kwargs["metadata"] = dict(bubble_meta)
+            append_task = asyncio.create_task(self.timeline_service.append_message(**append_kwargs))
+            try:
+                persisted = await asyncio.shield(append_task)
+            except asyncio.CancelledError:
+                persisted = await _await_shielded(append_task)
+                if run_state is not None:
+                    run_state.replacement_persisted = True
+                saved_msgs_list.append(persisted)
+                sent_bubbles_list.append(str(persisted["content"]))
+                _update_outcome_from_saved(
+                    saved_msgs_list,
+                    sent_bubbles_list,
+                    active_draft_id=active_draft_id,
+                    burst_group_id=burst_group_id,
+                )
+                raise
+            if run_state is not None:
+                run_state.replacement_persisted = True
+            saved_msgs_list.append(persisted)
+            sent_bubbles_list.append(str(persisted["content"]))
+            _update_outcome_from_saved(
+                saved_msgs_list,
+                sent_bubbles_list,
+                active_draft_id=active_draft_id,
+                burst_group_id=burst_group_id,
+            )
+            return persisted
 
-        _record_saved_outcome(saved_msg)
-        if tv_tag is not None:
-            await self._persist_tv_message_tag(int(saved_msg["id"]), tv_tag)
-        if voice_plan is not None:
+        async def _attach_voice_meta_to_msg(msg_dict: dict[str, Any]) -> None:
+            assert voice_plan is not None
             voice_meta: dict[str, Any] = {
                 "voice_text": voice_plan["voice_text"],
                 "voice_target_sec": voice_plan["target_sec"],
                 "voice_source": voice_plan["source"],
                 "voice_only": bool(voice_plan["voice_only"]),
             }
-            await self._save_voice_message_meta(int(saved_msg["id"]), voice_meta)
-            existing_meta = saved_msg.get("metadata")
+            await self._save_voice_message_meta(int(msg_dict["id"]), voice_meta)
+            existing_meta = msg_dict.get("metadata")
             if isinstance(existing_meta, dict):
-                saved_msg["metadata"] = {**voice_meta, **existing_meta}
+                msg_dict["metadata"] = {**voice_meta, **existing_meta}
             else:
-                saved_msg["metadata"] = voice_meta
+                msg_dict["metadata"] = voice_meta
             # Transient live-push hint (not persisted in DB) so UI renders recording state on frame 1.
-            saved_msg["audio_generating"] = True
-            saved_msg["audio_target_sec"] = voice_plan["target_sec"]
+            msg_dict["audio_generating"] = True
+            msg_dict["audio_target_sec"] = voice_plan["target_sec"]
 
-        await self.timeline_service.update_read_cursor(
-            char_id,
-            room_key,
-            int(saved_msg["seq"]),
-            spoke=True,
-        )
-        await self.timeline_service.update_read_cursor(
-            char_id,
-            "global",
-            int(saved_msg["seq"]),
-            spoke=True,
-        )
-        if channel == "phone" or room_key.startswith("phone:"):
-            await self._clear_wakeup_pending(
+        def _build_character_done_evt(
+            did: str,
+            msg_dict: dict[str, Any],
+            *,
+            burst_group_id: str | None = None,
+            burst_index: int | None = None,
+            burst_total: int | None = None,
+        ) -> dict[str, Any]:
+            evt_payload: dict[str, Any] = {
+                "type": "character_done",
+                "draft_id": did,
+                "character_id": char_id,
+                "message_id": msg_dict["id"],
+                "seq": msg_dict["seq"],
+                "content": msg_dict["content"],
+                "thought_content": msg_dict["thought_content"],
+                "message": msg_dict,
+                "trace_id": trace_id,
+                "fallback_used": fallback_used,
+            }
+            if fallback_from_model:
+                evt_payload["fallback_from_model"] = fallback_from_model
+            if fallback_to_model:
+                evt_payload["fallback_to_model"] = fallback_to_model
+            if is_followup:
+                evt_payload["is_followup"] = True
+                if followup_style:
+                    evt_payload["followup_style"] = followup_style
+            if burst_group_id:
+                evt_payload["burst_group_id"] = burst_group_id
+                evt_payload["burst_index"] = int(burst_index or 0)
+                evt_payload["burst_total"] = int(burst_total or 1)
+            return evt_payload
+
+        async def _finalize_persisted_turn(
+            saved_msgs_list: list[dict[str, Any]],
+            sent_bubbles_list: list[str],
+            *,
+            voice_target_msg_id: int | None,
+            interrupted_mid_burst: bool,
+        ) -> None:
+            if not saved_msgs_list:
+                return
+            last_saved_msg = saved_msgs_list[-1]
+            combined_sent_text = "\n".join(sent_bubbles_list)
+
+            await self.timeline_service.update_read_cursor(
                 char_id,
                 room_key,
-                up_to_seq=int(saved_msg["seq"]),
+                int(last_saved_msg["seq"]),
+                spoke=True,
             )
-
-        # 0-second immediate move dispatch (Scheme 2A) ONLY on explicitly authorized user-initiated turns
-        immediate_move_applied = False
-        if move_result.move is not None:
-            can_execute_move = bool(
-                allow_immediate_move
-                and not is_tv_companion
-                and not is_proactive
-                and trigger_message_id is not None
-                and latest_user_msg_id is not None
+            await self.timeline_service.update_read_cursor(
+                char_id,
+                "global",
+                int(last_saved_msg["seq"]),
+                spoke=True,
             )
-            if not can_execute_move:
-                logger.info(
-                    "Ignored <move> tag on unauthorized turn: char=%s room_key=%s target=%r "
-                    "allow_immediate_move=%s is_tv_companion=%s is_proactive=%s "
-                    "trigger_message_id=%s latest_user_msg_id=%s",
+            if channel == "phone" or room_key.startswith("phone:"):
+                await self._clear_wakeup_pending(
                     char_id,
                     room_key,
-                    move_result.move.target_room,
-                    allow_immediate_move,
-                    is_tv_companion,
-                    is_proactive,
-                    trigger_message_id,
-                    latest_user_msg_id,
+                    up_to_seq=int(last_saved_msg["seq"]),
                 )
-            elif self.schedule_service is not None:
-                apply_move_fn = getattr(self.schedule_service, "apply_immediate_chat_move", None)
-                if callable(apply_move_fn):
-                    clean_reply_text = str(saved_msg.get("content") or "")
-                    if clean_reply_text.strip():
+
+            # 0-second immediate move dispatch (Scheme 2A) ONLY once per turn on authorized user-initiated turns
+            immediate_move_applied = False
+            if move_result.move is not None and not interrupted_mid_burst:
+                can_execute_move = bool(
+                    allow_immediate_move
+                    and not is_tv_companion
+                    and not is_proactive
+                    and trigger_message_id is not None
+                    and latest_user_msg_id is not None
+                )
+                if not can_execute_move:
+                    logger.info(
+                        "Ignored <move> tag on unauthorized turn: char=%s room_key=%s target=%r "
+                        "allow_immediate_move=%s is_tv_companion=%s is_proactive=%s "
+                        "trigger_message_id=%s latest_user_msg_id=%s",
+                        char_id,
+                        room_key,
+                        move_result.move.target_room,
+                        allow_immediate_move,
+                        is_tv_companion,
+                        is_proactive,
+                        trigger_message_id,
+                        latest_user_msg_id,
+                    )
+                elif self.schedule_service is not None:
+                    apply_move_fn = getattr(self.schedule_service, "apply_immediate_chat_move", None)
+                    if callable(apply_move_fn):
+                        if combined_sent_text.strip():
+                            try:
+                                from app.world.wardrobe_neatness import (
+                                    apply_chat_reply_outfit_signal,
+                                )
+
+                                signal_trigger_msg_id = (
+                                    int(latest_user_msg_id)
+                                    if latest_user_msg_id is not None
+                                    else int(last_saved_msg["id"])
+                                )
+                                outfit_signal_res = await apply_chat_reply_outfit_signal(
+                                    self.db,
+                                    char_id,
+                                    combined_sent_text,
+                                    trigger_message_id=signal_trigger_msg_id,
+                                    ws_hub=self.ws_hub,
+                                )
+                                if outfit_signal_res is not None:
+                                    logger.info(
+                                        "Applied 0ms chat reply outfit signal before immediate <move>: "
+                                        "char=%s reply_msg=%s signal=%s",
+                                        char_id,
+                                        last_saved_msg["id"],
+                                        outfit_signal_res.get("signal")
+                                        if isinstance(outfit_signal_res, dict)
+                                        else None,
+                                    )
+                            except Exception as sig_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "apply_chat_reply_outfit_signal failed before immediate <move> "
+                                    "(non-blocking): char=%s reply_msg=%s err_type=%s",
+                                    char_id,
+                                    last_saved_msg["id"],
+                                    type(sig_exc).__name__,
+                                )
                         try:
-                            from app.world.wardrobe_neatness import (
-                                apply_chat_reply_outfit_signal,
+                            raw_user_room = await self.db.get_config("user_room_id", None)
+                            current_user_room_id = (
+                                str(raw_user_room).strip()
+                                if isinstance(raw_user_room, str) and raw_user_room.strip()
+                                else None
+                            )
+                            move_res = await apply_move_fn(
+                                character_id=char_id,
+                                raw_target_room=move_result.move.target_room,
+                                user_room_id=current_user_room_id,
+                                channel=channel,
+                                trigger_message_id=latest_user_msg_id,
+                                reply_message_id=int(last_saved_msg["id"]),
+                                user_text=latest_user_text,
+                                reply_text=combined_sent_text,
+                                ws_hub=self.ws_hub,
+                                transit_service=self.transit_service,
+                            )
+                            outcome["immediate_move"] = move_res
+                            if isinstance(move_res, dict) and bool(move_res.get("moved")):
+                                immediate_move_applied = True
+                                logger.info(
+                                    "Immediate <move> tag applied (0s start): char=%s raw_target=%r target=%s "
+                                    "from=%s channel=%s reply_msg=%s walking=%s",
+                                    char_id,
+                                    move_result.move.target_room,
+                                    move_res.get("target_room_id"),
+                                    move_res.get("from_room_id"),
+                                    channel,
+                                    last_saved_msg["id"],
+                                    move_res.get("transit") is not None,
+                                )
+                            else:
+                                logger.info(
+                                    "Immediate <move> tag skipped: char=%s raw_target=%r reason=%s",
+                                    char_id,
+                                    move_result.move.target_room,
+                                    move_res.get("skipped_reason") if isinstance(move_res, dict) else None,
+                                )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "apply_immediate_chat_move failed for char=%s reply_msg=%s err_type=%s",
+                                char_id,
+                                last_saved_msg["id"],
+                                type(exc).__name__,
                             )
 
-                            signal_trigger_msg_id = (
-                                int(latest_user_msg_id)
-                                if latest_user_msg_id is not None
-                                else int(saved_msg["id"])
-                            )
-                            outfit_signal_res = await apply_chat_reply_outfit_signal(
-                                self.db,
-                                char_id,
-                                clean_reply_text,
-                                trigger_message_id=signal_trigger_msg_id,
-                                ws_hub=self.ws_hub,
-                            )
-                            if outfit_signal_res is not None:
-                                logger.info(
-                                    "Applied 0ms chat reply outfit signal before immediate <move>: "
-                                    "char=%s reply_msg=%s signal=%s",
-                                    char_id,
-                                    saved_msg["id"],
-                                    outfit_signal_res.get("signal")
-                                    if isinstance(outfit_signal_res, dict)
-                                    else None,
-                                )
-                        except Exception as sig_exc:  # noqa: BLE001
-                            logger.warning(
-                                "apply_chat_reply_outfit_signal failed before immediate <move> "
-                                "(non-blocking): char=%s reply_msg=%s err_type=%s",
-                                char_id,
-                                saved_msg["id"],
-                                type(sig_exc).__name__,
-                            )
+            # Async post-turn hooks: reinforce + M2 mood/schedule + M3 curate/summarize + M4 voice TTS (strictly ONCE per turn).
+            epoch_row = await self.db.fetchone(
+                "SELECT input_epoch FROM character_states WHERE character_id = ?",
+                (char_id,),
+            )
+            expected_epoch = int(epoch_row["input_epoch"]) if epoch_row is not None else 0
+
+            if latest_user_msg_id is None and not latest_user_text:
+                logger.info(
+                    "Post-turn hooks proceeding without triggering user message: char=%s room_key=%s",
+                    char_id,
+                    room_key,
+                )
+
+            effective_voice_plan: dict[str, Any] | None = None
+            if voice_plan is not None:
+                if voice_target_msg_id is not None:
+                    effective_voice_plan = {**voice_plan, "message_id": int(voice_target_msg_id)}
+                else:
+                    logger.info(
+                        "Skipped voice TTS for unsent interrupted burst bubble: char=%s room_key=%s",
+                        char_id,
+                        room_key,
+                    )
+
+            post_turn_reply_content = combined_sent_text
+            if effective_voice_plan is not None and not effective_voice_plan.get("voice_only"):
+                spoken_summary = clean_voice_transcript(str(effective_voice_plan.get("voice_text") or ""))
+                if spoken_summary and spoken_summary not in post_turn_reply_content:
+                    post_turn_reply_content = f"{post_turn_reply_content}\n{spoken_summary}".strip()
+
+            effective_skip_revisor = bool(skip_schedule_revisor)
+            if immediate_move_applied and not effective_skip_revisor:
+                keep_for_future = _has_future_schedule_time_cue(latest_user_text, post_turn_reply_content)
+                keep_for_promise_change_reason = ""
+                if not keep_for_future:
                     try:
-                        raw_user_room = await self.db.get_config("user_room_id", None)
-                        current_user_room_id = (
-                            str(raw_user_room).strip()
-                            if isinstance(raw_user_room, str) and raw_user_room.strip()
-                            else None
+                        from app.world.promise_service import (
+                            has_user_promise_cancel_cue,
+                            has_user_promise_reschedule_cue,
+                            list_pending_user_promises,
                         )
-                        move_res = await apply_move_fn(
-                            character_id=char_id,
-                            raw_target_room=move_result.move.target_room,
-                            user_room_id=current_user_room_id,
-                            channel=channel,
-                            trigger_message_id=latest_user_msg_id,
-                            reply_message_id=int(saved_msg["id"]),
-                            user_text=latest_user_text,
-                            reply_text=str(saved_msg["content"] or ""),
-                            ws_hub=self.ws_hub,
-                            transit_service=self.transit_service,
+
+                        clean_reply_for_cue = clean_reply_for_schedule(post_turn_reply_content)
+                        is_cancel_cue = has_user_promise_cancel_cue(latest_user_text)
+                        is_reschedule_cue = has_user_promise_reschedule_cue(
+                            latest_user_text,
+                            clean_reply_for_cue,
                         )
-                        outcome["immediate_move"] = move_res
-                        if isinstance(move_res, dict) and bool(move_res.get("moved")):
-                            immediate_move_applied = True
-                            logger.info(
-                                "Immediate <move> tag applied (0s start): char=%s raw_target=%r target=%s "
-                                "from=%s channel=%s reply_msg=%s walking=%s",
-                                char_id,
-                                move_result.move.target_room,
-                                move_res.get("target_room_id"),
-                                move_res.get("from_room_id"),
-                                channel,
-                                saved_msg["id"],
-                                move_res.get("transit") is not None,
+                        if is_cancel_cue or is_reschedule_cue:
+                            pending_for_char = await list_pending_user_promises(
+                                self.db,
+                                character_id=char_id,
                             )
-                        else:
-                            logger.info(
-                                "Immediate <move> tag skipped: char=%s raw_target=%r reason=%s",
-                                char_id,
-                                move_result.move.target_room,
-                                move_res.get("skipped_reason") if isinstance(move_res, dict) else None,
-                            )
+                            if pending_for_char:
+                                keep_for_promise_change_reason = (
+                                    "user_promise_cancel" if is_cancel_cue else "user_promise_reschedule"
+                                )
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            "apply_immediate_chat_move failed for char=%s reply_msg=%s err_type=%s",
+                        logger.debug(
+                            "Skipped pending user promise cue check after immediate <move> (char=%s): %s",
                             char_id,
-                            saved_msg["id"],
                             type(exc).__name__,
                         )
 
-        # Async post-turn hooks: reinforce injected memories + M2 mood/schedule + M3 curate/summarize + M4 voice TTS.
-        # Record `outcome["post_turn_spec"]` and enqueue non-blocking immediate hooks BEFORE yielding `character_done`
-        # so an abrupt SSE disconnect / GeneratorExit immediately after `character_done` can never drop them.
-        epoch_row = await self.db.fetchone(
-            "SELECT input_epoch FROM character_states WHERE character_id = ?",
-            (char_id,),
-        )
-        expected_epoch = int(epoch_row["input_epoch"]) if epoch_row is not None else 0
-
-        if latest_user_msg_id is None and not latest_user_text:
-            logger.info(
-                "Post-turn hooks proceeding without triggering user message: char=%s room_key=%s",
-                char_id,
-                room_key,
-            )
-
-        post_turn_reply_content = str(saved_msg["content"] or "")
-        if voice_plan is not None and not voice_plan.get("voice_only"):
-            spoken_summary = clean_voice_transcript(str(voice_plan.get("voice_text") or ""))
-            if spoken_summary and spoken_summary not in post_turn_reply_content:
-                post_turn_reply_content = f"{post_turn_reply_content}\n{spoken_summary}".strip()
-
-        effective_skip_revisor = bool(skip_schedule_revisor)
-        if immediate_move_applied and not effective_skip_revisor:
-            keep_for_future = _has_future_schedule_time_cue(latest_user_text, post_turn_reply_content)
-            keep_for_promise_change_reason = ""
-            if not keep_for_future:
-                try:
-                    from app.world.promise_service import (
-                        has_user_promise_cancel_cue,
-                        has_user_promise_reschedule_cue,
-                        list_pending_user_promises,
-                    )
-
-                    clean_reply_for_cue = clean_reply_for_schedule(post_turn_reply_content)
-                    is_cancel_cue = has_user_promise_cancel_cue(latest_user_text)
-                    is_reschedule_cue = has_user_promise_reschedule_cue(
-                        latest_user_text,
-                        clean_reply_for_cue,
-                    )
-                    if is_cancel_cue or is_reschedule_cue:
-                        pending_for_char = await list_pending_user_promises(
-                            self.db,
-                            character_id=char_id,
-                        )
-                        if pending_for_char:
-                            keep_for_promise_change_reason = (
-                                "user_promise_cancel" if is_cancel_cue else "user_promise_reschedule"
-                            )
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug(
-                        "Skipped pending user promise cue check after immediate <move> (char=%s): %s",
+                if not keep_for_future and not keep_for_promise_change_reason:
+                    effective_skip_revisor = True
+                    logger.info(
+                        "Skipping redundant post-turn schedule_revisor after immediate <move> tag: "
+                        "char=%s room_key=%s target=%s reply_msg=%s",
                         char_id,
-                        type(exc).__name__,
+                        room_key,
+                        move_result.move.target_room if move_result.move else None,
+                        last_saved_msg["id"],
+                    )
+                else:
+                    logger.info(
+                        "Keeping post-turn schedule_revisor alongside immediate <move> tag due to %s: "
+                        "char=%s room_key=%s reply_msg=%s",
+                        keep_for_promise_change_reason or "future_time_cue",
+                        char_id,
+                        room_key,
+                        last_saved_msg["id"],
                     )
 
-            if not keep_for_future and not keep_for_promise_change_reason:
-                effective_skip_revisor = True
-                logger.info(
-                    "Skipping redundant post-turn schedule_revisor after immediate <move> tag: "
-                    "char=%s room_key=%s target=%s reply_msg=%s",
-                    char_id,
-                    room_key,
-                    move_result.move.target_room if move_result.move else None,
-                    saved_msg["id"],
+            outcome["expected_epoch"] = expected_epoch
+            outcome["trigger_message_id"] = latest_user_msg_id
+            outcome["user_text"] = latest_user_text
+            outcome["user_attachments"] = latest_user_attachments
+            post_turn_spec: dict[str, Any] = {
+                "char_id": char_id,
+                "room_key": room_key,
+                "user_text": latest_user_text,
+                "trigger_message_id": latest_user_msg_id,
+                "reply_message_id": int(last_saved_msg["id"]),
+                "expected_epoch": expected_epoch,
+                "manifest": composed.manifest,
+                "is_followup": is_followup,
+                "channel": channel,
+                "reply_content": post_turn_reply_content,
+                "voice_plan": effective_voice_plan,
+                "skip_schedule_revisor": effective_skip_revisor,
+            }
+            if defer_post_turn_decision:
+                # Start latency-sensitive non-decision hooks (voice TTS, reinforce, batch summarizer) immediately,
+                # while deferring decision-gated hooks (mood, schedule_revisor, curate) to the room-level bundle.
+                outcome["post_turn_spec"] = post_turn_spec
+                self._schedule_post_turn(
+                    **post_turn_spec,
+                    include_immediate_hooks=True,
+                    include_decision_hooks=False,
                 )
             else:
-                logger.info(
-                    "Keeping post-turn schedule_revisor alongside immediate <move> tag due to %s: "
-                    "char=%s room_key=%s reply_msg=%s",
-                    keep_for_promise_change_reason or "future_time_cue",
-                    char_id,
-                    room_key,
-                    saved_msg["id"],
-                )
+                self._schedule_post_turn(**post_turn_spec)
 
-        outcome["expected_epoch"] = expected_epoch
-        outcome["trigger_message_id"] = latest_user_msg_id
-        outcome["user_text"] = latest_user_text
-        outcome["user_attachments"] = latest_user_attachments
-        post_turn_spec: dict[str, Any] = {
-            "char_id": char_id,
-            "room_key": room_key,
-            "user_text": latest_user_text,
-            "trigger_message_id": latest_user_msg_id,
-            "reply_message_id": int(saved_msg["id"]),
-            "expected_epoch": expected_epoch,
-            "manifest": composed.manifest,
-            "is_followup": is_followup,
-            "channel": channel,
-            "reply_content": post_turn_reply_content,
-            "voice_plan": voice_plan,
-            "skip_schedule_revisor": effective_skip_revisor,
-        }
-        if defer_post_turn_decision:
-            # Start latency-sensitive non-decision hooks (voice TTS, reinforce, batch summarizer) immediately,
-            # while deferring decision-gated hooks (mood, schedule_revisor, curate) to the room-level bundle.
-            outcome["post_turn_spec"] = post_turn_spec
-            self._schedule_post_turn(
-                **post_turn_spec,
-                include_immediate_hooks=True,
-                include_decision_hooks=False,
+        if not is_multi_burst:
+            saved_msgs: list[dict[str, Any]] = []
+            sent_bubbles: list[str] = []
+            saved_msg = await _persist_single_bubble(
+                display_content,
+                bubble_thought=full_thought,
+                bubble_raw_reasoning=full_raw_reasoning,
+                bubble_meta=base_meta or None,
+                saved_msgs_list=saved_msgs,
+                sent_bubbles_list=sent_bubbles,
+                active_draft_id=draft_id,
             )
-        else:
-            self._schedule_post_turn(**post_turn_spec)
+            if tv_tag is not None:
+                await self._persist_tv_message_tag(int(saved_msg["id"]), tv_tag)
+            voice_target_msg_id: int | None = None
+            if voice_plan is not None:
+                await _attach_voice_meta_to_msg(saved_msg)
+                voice_target_msg_id = int(saved_msg["id"])
 
-        done_evt = {
-            "type": "character_done",
-            "draft_id": draft_id,
-            "character_id": char_id,
-            "message_id": saved_msg["id"],
-            "seq": saved_msg["seq"],
-            "content": saved_msg["content"],
-            "thought_content": saved_msg["thought_content"],
-            "message": saved_msg,
-            "trace_id": trace_id,
-            "fallback_used": fallback_used,
+            await _finalize_persisted_turn(
+                saved_msgs,
+                sent_bubbles,
+                voice_target_msg_id=voice_target_msg_id,
+                interrupted_mid_burst=False,
+            )
+            yield _build_character_done_evt(draft_id, saved_msg)
+            return
+
+        # Phone multi-bubble burst path (2..3 bubbles with natural typing pauses and interrupt safety).
+        burst_group_id = f"burst_{uuid.uuid4().hex[:12]}"
+        burst_total = len(burst_bubbles)
+        voice_bubble_idx: int | None = (
+            _resolve_voice_bubble_index(
+                move_result.display_text,
+                burst_bubbles,
+                has_extracted_voice=(extracted_voice is not None),
+            )
+            if voice_plan is not None
+            else None
+        )
+        saved_msgs = []
+        sent_bubbles = []
+        voice_target_msg_id = None
+        interrupted_mid_burst = False
+
+        # Bubble #1 (index=0): persist immediately and close initial draft_id with 0ms extra wait.
+        bubble_0_meta = {
+            **base_meta,
+            "burst_group_id": burst_group_id,
+            "burst_index": 0,
+            "burst_total": burst_total,
         }
-        if fallback_from_model:
-            done_evt["fallback_from_model"] = fallback_from_model
-        if fallback_to_model:
-            done_evt["fallback_to_model"] = fallback_to_model
-        if is_followup:
-            done_evt["is_followup"] = True
-            if followup_style:
-                done_evt["followup_style"] = followup_style
-        yield done_evt
+        saved_0 = await _persist_single_bubble(
+            burst_bubbles[0],
+            bubble_thought=full_thought,
+            bubble_raw_reasoning=full_raw_reasoning,
+            bubble_meta=bubble_0_meta,
+            saved_msgs_list=saved_msgs,
+            sent_bubbles_list=sent_bubbles,
+            active_draft_id=draft_id,
+            burst_group_id=burst_group_id,
+        )
+        if tv_tag is not None:
+            await self._persist_tv_message_tag(int(saved_0["id"]), tv_tag)
+        if voice_plan is not None and voice_bubble_idx == 0:
+            await _attach_voice_meta_to_msg(saved_0)
+            voice_target_msg_id = int(saved_0["id"])
+
+        yield _build_character_done_evt(
+            draft_id,
+            saved_0,
+            burst_group_id=burst_group_id,
+            burst_index=0,
+            burst_total=burst_total,
+        )
+
+        # Bubbles #2..#N (index=1..N-1): emit typing indicator -> cancellable delay -> delta -> persist -> done.
+        for idx in range(1, burst_total):
+            bubble_text = burst_bubbles[idx]
+            if cancel_event is not None and cancel_event.is_set():
+                interrupted_mid_burst = True
+                logger.info(
+                    "Phone burst interrupted before bubble #%d: room_key=%s char=%s "
+                    "burst_group_id=%s sent_count=%d reason=%s",
+                    idx,
+                    room_key,
+                    char_id,
+                    burst_group_id,
+                    len(saved_msgs),
+                    cancel_reason_getter() if cancel_reason_getter else "interrupted",
+                )
+                break
+
+            sub_draft_id = f"draft_{uuid.uuid4().hex[:10]}"
+            sub_start_evt: dict[str, Any] = {
+                "type": "character_start",
+                "draft_id": sub_draft_id,
+                "character_id": char_id,
+                "character_name": char_name,
+                "burst_group_id": burst_group_id,
+                "burst_index": idx,
+                "burst_total": burst_total,
+            }
+            if is_followup:
+                sub_start_evt["is_followup"] = True
+                if followup_style:
+                    sub_start_evt["followup_style"] = followup_style
+            yield sub_start_evt
+
+            try:
+                delay_s = max(0.0, float(self._burst_delay_fn(bubble_text)))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "burst_delay_fn failed (%s); falling back to default delay",
+                    type(exc).__name__,
+                )
+                delay_s = compute_burst_delay_seconds(bubble_text)
+
+            if delay_s > 0.0:
+                if cancel_event is not None:
+                    try:
+                        await asyncio.wait_for(cancel_event.wait(), timeout=delay_s)
+                        interrupted_mid_burst = True
+                        logger.info(
+                            "Phone burst interrupted during typing delay: room_key=%s char=%s "
+                            "burst_group_id=%s cancelled_index=%d sent_count=%d reason=%s",
+                            room_key,
+                            char_id,
+                            burst_group_id,
+                            idx,
+                            len(saved_msgs),
+                            cancel_reason_getter() if cancel_reason_getter else "interrupted",
+                        )
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(delay_s)
+
+            if cancel_event is not None and cancel_event.is_set():
+                interrupted_mid_burst = True
+                logger.info(
+                    "Phone burst interrupted right after typing delay: room_key=%s char=%s "
+                    "burst_group_id=%s cancelled_index=%d sent_count=%d reason=%s",
+                    room_key,
+                    char_id,
+                    burst_group_id,
+                    idx,
+                    len(saved_msgs),
+                    cancel_reason_getter() if cancel_reason_getter else "interrupted",
+                )
+                break
+
+            yield {
+                "type": "content_delta",
+                "draft_id": sub_draft_id,
+                "character_id": char_id,
+                "delta": bubble_text,
+            }
+
+            if cancel_event is not None and cancel_event.is_set():
+                interrupted_mid_burst = True
+                logger.info(
+                    "Phone burst interrupted after content_delta before persist: room_key=%s char=%s "
+                    "burst_group_id=%s cancelled_index=%d sent_count=%d reason=%s",
+                    room_key,
+                    char_id,
+                    burst_group_id,
+                    idx,
+                    len(saved_msgs),
+                    cancel_reason_getter() if cancel_reason_getter else "interrupted",
+                )
+                break
+
+            sub_meta = {
+                **base_meta,
+                "burst_group_id": burst_group_id,
+                "burst_index": idx,
+                "burst_total": burst_total,
+            }
+            saved_sub = await _persist_single_bubble(
+                bubble_text,
+                bubble_thought=None,
+                bubble_raw_reasoning=None,
+                bubble_meta=sub_meta,
+                saved_msgs_list=saved_msgs,
+                sent_bubbles_list=sent_bubbles,
+                active_draft_id=sub_draft_id,
+                burst_group_id=burst_group_id,
+            )
+            if voice_plan is not None and voice_bubble_idx == idx:
+                await _attach_voice_meta_to_msg(saved_sub)
+                voice_target_msg_id = int(saved_sub["id"])
+
+            yield _build_character_done_evt(
+                sub_draft_id,
+                saved_sub,
+                burst_group_id=burst_group_id,
+                burst_index=idx,
+                burst_total=burst_total,
+            )
+
+        await _finalize_persisted_turn(
+            saved_msgs,
+            sent_bubbles,
+            voice_target_msg_id=voice_target_msg_id,
+            interrupted_mid_burst=interrupted_mid_burst,
+        )
+        if interrupted_mid_burst:
+            outcome["aborted"] = True
+            yield _build_cancel_event()
+            return
 
     async def _stream_llm_for_character(
         self,

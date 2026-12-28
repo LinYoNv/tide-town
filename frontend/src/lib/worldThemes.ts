@@ -78,14 +78,42 @@ export function getWorldThemeMeta(value: unknown): WorldThemeMeta {
   return WORLD_THEME_MAP[resolveWorldThemeKey(value)];
 }
 
+export type ThemeSurfaceMode = 'dark' | 'light';
+
+export const WORLD_THEME_STORAGE_KEY = 'rp_town_last_world_theme';
+
+export function resolveThemeSurfaceMode(themeKey: unknown): ThemeSurfaceMode {
+  return getWorldThemeMeta(themeKey).isDark ? 'dark' : 'light';
+}
+
+function syncCachedWorldTheme(themeKey: WorldThemeKey | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const storage = window.localStorage;
+    if (!storage) return;
+    if (themeKey) {
+      storage.setItem(WORLD_THEME_STORAGE_KEY, themeKey);
+    } else {
+      storage.removeItem(WORLD_THEME_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage failures (private browsing / disabled storage / restricted webviews).
+  }
+}
+
 export function applyWorldThemeToDocument(
   world: Pick<WorldSummary, 'name' | 'theme_key'> | null | undefined,
 ): void {
   if (typeof document === 'undefined') return;
   const themeKey = resolveWorldThemeKey(world?.theme_key);
+  const surfaceMode = resolveThemeSurfaceMode(themeKey);
   document.documentElement.dataset.worldTheme = themeKey;
-  const meta = WORLD_THEME_MAP[themeKey];
-  document.documentElement.style.colorScheme = meta.isDark ? 'dark' : 'light';
+  document.documentElement.dataset.themeMode = surfaceMode;
+  document.documentElement.style.colorScheme = surfaceMode;
+  // Clear pre-hydration inline canvas overrides so world-themes.css tokens drive runtime switching cleanly.
+  document.documentElement.style.backgroundColor = '';
+  document.documentElement.style.color = '';
+  syncCachedWorldTheme(world ? themeKey : null);
   const worldName = world?.name?.trim();
   document.title = worldName ? `${worldName} · Tide Town` : '潮汐小镇 · Tide Town';
 }

@@ -82,6 +82,7 @@ import {
   isCharacterTransitExpired,
   normalizeChatAttachment,
   normalizeCurrentOutfit,
+  normalizeMessage,
   normalizeMessageReplyTo,
   normalizeTvShareMetadata,
   wakeInPersonRoom,
@@ -468,6 +469,7 @@ function revokeAttachmentBlobUrl(att: ChatAttachment | null | undefined): void {
 
 interface ActiveSseSession {
   roomKey: string;
+  runId?: string;
   controller: AbortController;
   detached: boolean;
   serverAccepted: boolean;
@@ -477,9 +479,14 @@ interface ActiveSseSession {
   expectingFollowup?: boolean;
   sendAttemptId?: string;
   sendRawContent?: string;
-  regenerateOriginalMsg?: TimelineMessage;
+  regenerateTargetMsg?: TimelineMessage;
+  regenerateOriginalMsgs?: TimelineMessage[];
+  regenerateSnapshotById?: Map<number, TimelineMessage>;
   replacementSaved?: boolean;
+  restoredByServer?: boolean;
+  restoreToastShown?: boolean;
   needsDirectedSceneSync?: boolean;
+  needsSupersededSync?: boolean;
 }
 
 interface PendingAudioPatch {
@@ -510,6 +517,30 @@ function parseOptionalMetadata(raw: unknown): TimelineMessageMetadata | null {
   const out: TimelineMessageMetadata = { ...obj };
   if ('tv_share' in obj) {
     out.tv_share = normalizeTvShareMetadata(obj.tv_share);
+  }
+  if ('burst_group_id' in obj) {
+    const rawGroupId = typeof obj.burst_group_id === 'string' ? obj.burst_group_id.trim() : '';
+    if (rawGroupId) {
+      out.burst_group_id = rawGroupId;
+    } else {
+      delete out.burst_group_id;
+    }
+  }
+  if ('burst_index' in obj) {
+    const idx = readOptionalFiniteNumber(obj.burst_index);
+    if (idx !== null && Number.isInteger(idx) && idx >= 0) {
+      out.burst_index = idx;
+    } else {
+      delete out.burst_index;
+    }
+  }
+  if ('burst_total' in obj) {
+    const total = readOptionalFiniteNumber(obj.burst_total);
+    if (total !== null && Number.isInteger(total) && total >= 1) {
+      out.burst_total = total;
+    } else {
+      delete out.burst_total;
+    }
   }
   return out;
 }
@@ -630,17 +661,346 @@ function mergeTimelineById(
   return inflight.length > 0 ? [...sorted, ...inflight] : sorted;
 }
 
-function restoreMessageInTimeline(
-  prev: TimelineMessage[],
+export function collectBurstSiblingMessages(
+  messages: ReadonlyArray<TimelineMessage>,
   target: TimelineMessage,
 ): TimelineMessage[] {
-  if (prev.some((m) => m.id === target.id)) return prev;
-  const persisted = [...prev.filter((m) => m.id > 0), { ...target, _streaming: false, _pending: false }]
-    .toSorted((a, b) => {
-      const seqDiff = (a.seq || 0) - (b.seq || 0);
-      return seqDiff !== 0 ? seqDiff : a.id - b.id;
-    });
-  const inflight = prev.filter((m) => m.id < 0);
+  const groupId =
+    target.sender_type === 'character' && typeof target.metadata?.burst_group_id === 'string'
+      ? target.metadata.burst_group_id.trim()
+      : '';
+  if (!groupId) {
+    return [target];
+  }
+  const byId = new Map<number, TimelineMessage>();
+  for (const m of messages) {
+    if (
+      m.id > 0 &&
+      !m.recalled_at &&
+      m.sender_type === 'character' &&
+      m.sender_id === target.sender_id &&
+      m.room_key === target.room_key &&
+      typeof m.metadata?.burst_group_id === 'string' &&
+      m.metadata.burst_group_id.trim() === groupId
+    ) {
+      byId.set(m.id, m);
+    }
+  }
+  if (target.id > 0 && !byId.has(target.id)) {
+    byId.set(target.id, target);
+  }
+  return Array.from(byId.values()).toSorted((a, b) => {
+    const seqDiff = (a.seq || 0) - (b.seq || 0);
+    return seqDiff !== 0 ? seqDiff : a.id - b.id;
+  });
+}
+
+function lookupTimelineMessageById(
+  id: number,
+  sources: ReadonlyArray<
+    ReadonlyMap<number, TimelineMessage> | ReadonlyArray<TimelineMessage> | undefined
+  >,
+): TimelineMessage | undefined {
+  for (const src of sources) {
+    if (!src) continue;
+    if (Array.isArray(src)) {
+      const hit = src.find((m) => m.id === id);
+      if (hit) return hit;
+    } else {
+      const hit = (src as ReadonlyMap<number, TimelineMessage>).get(id);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Restrict WS `message.recalled` capture strictly to the active regenerate target
+ * itself or siblings sharing the same character, room, and non-empty `burst_group_id`.
+ * Prevents unrelated recalls from another client/device in the same room from leaking
+ * into the regenerate rollback snapshot and resurfacing on failure.
+ */
+export function filterRegenerateRelatedRecalledIds(
+  recalledIds: Iterable<number>,
+  target: TimelineMessage | undefined,
+  ...sources: ReadonlyArray<
+    ReadonlyMap<number, TimelineMessage> | ReadonlyArray<TimelineMessage> | undefined
+  >
+): Set<number> {
+  const allowed = new Set<number>();
+  if (!target || target.id <= 0) return allowed;
+
+  const targetGroupId =
+    target.sender_type === 'character' && typeof target.metadata?.burst_group_id === 'string'
+      ? target.metadata.burst_group_id.trim()
+      : '';
+
+  for (const rawId of recalledIds) {
+    if (!Number.isInteger(rawId) || rawId <= 0) continue;
+    if (rawId === target.id) {
+      allowed.add(rawId);
+      continue;
+    }
+    if (!targetGroupId) continue;
+    const cand = lookupTimelineMessageById(rawId, sources);
+    if (
+      cand &&
+      cand.sender_type === 'character' &&
+      cand.sender_id === target.sender_id &&
+      cand.room_key === target.room_key &&
+      typeof cand.metadata?.burst_group_id === 'string' &&
+      cand.metadata.burst_group_id.trim() === targetGroupId
+    ) {
+      allowed.add(rawId);
+    }
+  }
+
+  return allowed;
+}
+
+export function mergeRegenerateOriginalMessages(
+  existing: ReadonlyArray<TimelineMessage> | undefined,
+  recalledIds: Iterable<number>,
+  ...sources: ReadonlyArray<ReadonlyMap<number, TimelineMessage> | ReadonlyArray<TimelineMessage> | undefined>
+): TimelineMessage[] {
+  const byId = new Map<number, TimelineMessage>();
+  if (existing) {
+    for (const m of existing) {
+      if (m.id > 0) byId.set(m.id, m);
+    }
+  }
+  const wanted = new Set<number>();
+  for (const rawId of recalledIds) {
+    if (Number.isInteger(rawId) && rawId > 0 && !byId.has(rawId)) {
+      wanted.add(rawId);
+    }
+  }
+  if (wanted.size > 0) {
+    for (const src of sources) {
+      if (!src || wanted.size === 0) continue;
+      if (Array.isArray(src)) {
+        for (const m of src) {
+          if (wanted.has(m.id)) {
+            byId.set(m.id, m);
+            wanted.delete(m.id);
+          }
+        }
+      } else {
+        for (const id of Array.from(wanted)) {
+          const hit = (src as ReadonlyMap<number, TimelineMessage>).get(id);
+          if (hit) {
+            byId.set(id, hit);
+            wanted.delete(id);
+          }
+        }
+      }
+    }
+  }
+  return Array.from(byId.values()).toSorted((a, b) => {
+    const seqDiff = (a.seq || 0) - (b.seq || 0);
+    return seqDiff !== 0 ? seqDiff : a.id - b.id;
+  });
+}
+
+export interface ParsedRestoredMessagesEvent {
+  roomKey: string | undefined;
+  runId: string | null;
+  messageIds: Set<number>;
+  messages: TimelineMessage[];
+}
+
+export interface RegenerateRestoredSessionLike {
+  runId?: string | null;
+  regenerateTargetMsg?: Pick<TimelineMessage, 'id'> | null;
+  regenerateOriginalMsgs?: ReadonlyArray<Pick<TimelineMessage, 'id'>> | null;
+}
+
+/**
+ * Determine whether an incoming `restored` / `message.restored` event belongs to
+ * the currently active regenerate session and should consume its rollback snapshot.
+ * Unrelated restores in the same room still merge into the timeline, but MUST NEVER
+ * clear or mark `restoredByServer` on another active regenerate session.
+ */
+export function shouldConsumeRestoredForActiveRegenerate(
+  restoredIds: Iterable<number>,
+  restoredRunId: string | null | undefined,
+  session: RegenerateRestoredSessionLike | null | undefined,
+): boolean {
+  if (!session) return false;
+
+  const targetIds = new Set<number>();
+  if (session.regenerateTargetMsg && session.regenerateTargetMsg.id > 0) {
+    targetIds.add(session.regenerateTargetMsg.id);
+  }
+  if (session.regenerateOriginalMsgs) {
+    for (const msg of session.regenerateOriginalMsgs) {
+      if (msg.id > 0) targetIds.add(msg.id);
+    }
+  }
+  if (targetIds.size === 0) return false;
+
+  const normalizedRestoredRunId =
+    typeof restoredRunId === 'string' && restoredRunId.trim() ? restoredRunId.trim() : null;
+  const normalizedSessionRunId =
+    typeof session.runId === 'string' && session.runId.trim() ? session.runId.trim() : null;
+
+  if (normalizedRestoredRunId && normalizedSessionRunId) {
+    return normalizedRestoredRunId === normalizedSessionRunId;
+  }
+
+  for (const rawId of restoredIds) {
+    if (Number.isInteger(rawId) && rawId > 0 && targetIds.has(rawId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function parseRestoredMessagesFromEvent(
+  raw: Record<string, unknown>,
+  activeRoomKey?: string,
+): ParsedRestoredMessagesEvent | null {
+  const inner = unwrapWsPayload(raw);
+  const evtRoomKey = readTrimmedString(raw.room_key ?? inner.room_key);
+  if (activeRoomKey && evtRoomKey && evtRoomKey !== activeRoomKey) {
+    return null;
+  }
+  const evtRunId = readTrimmedString(raw.run_id ?? inner.run_id) ?? null;
+
+  const messageIds = new Set<number>();
+  const rawIds = raw.message_ids ?? inner.message_ids;
+  if (Array.isArray(rawIds)) {
+    for (const item of rawIds) {
+      const parsedId = parsePositiveInt(item);
+      if (parsedId) messageIds.add(parsedId);
+    }
+  }
+
+  const rawMsgs = raw.messages ?? inner.messages;
+  const byId = new Map<number, TimelineMessage>();
+  if (Array.isArray(rawMsgs)) {
+    for (const item of rawMsgs) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const normalized = normalizeMessage(item as Record<string, unknown>);
+      if (normalized.id <= 0 || normalized.recalled_at) continue;
+      if (activeRoomKey && normalized.room_key && normalized.room_key !== activeRoomKey) {
+        continue;
+      }
+      byId.set(normalized.id, {
+        ...normalized,
+        _streaming: false,
+        _pending: false,
+        _draft_id: undefined,
+      });
+      messageIds.add(normalized.id);
+    }
+  }
+
+  if (Array.isArray(rawMsgs) && rawMsgs.length > 0 && byId.size === 0) {
+    return null;
+  }
+
+  if (byId.size === 0 && messageIds.size === 0) {
+    return null;
+  }
+
+  const messages = Array.from(byId.values()).toSorted((a, b) => {
+    const seqDiff = (a.seq || 0) - (b.seq || 0);
+    return seqDiff !== 0 ? seqDiff : a.id - b.id;
+  });
+  return { roomKey: evtRoomKey, runId: evtRunId, messageIds, messages };
+}
+
+export function restoreMessagesInTimeline(
+  prev: TimelineMessage[],
+  targets: ReadonlyArray<TimelineMessage>,
+  opts?: { overwriteExisting?: boolean },
+): TimelineMessage[] {
+  if (targets.length === 0) return prev;
+  const overwriteExisting = Boolean(opts?.overwriteExisting);
+  const restoredById = new Map<number, TimelineMessage>();
+  for (const t of targets) {
+    if (t.id > 0 && !t.recalled_at) {
+      restoredById.set(t.id, {
+        ...t,
+        _streaming: false,
+        _pending: false,
+        _draft_id: undefined,
+      });
+    }
+  }
+  if (restoredById.size === 0) return prev;
+
+  let changed = false;
+  const seenIds = new Set<number>();
+  const persisted: TimelineMessage[] = [];
+  const inflight: TimelineMessage[] = [];
+
+  for (const m of prev) {
+    if (m.id < 0) {
+      inflight.push(m);
+      continue;
+    }
+    seenIds.add(m.id);
+    let nextMsg = m;
+    const authoritative = restoredById.get(m.id);
+    if (authoritative && overwriteExisting) {
+      nextMsg = {
+        ...m,
+        ...authoritative,
+        bookmarked: authoritative.bookmarked ?? m.bookmarked,
+        audio_asset_id: authoritative.audio_asset_id ?? m.audio_asset_id ?? null,
+        audio_duration_ms: authoritative.audio_duration_ms ?? m.audio_duration_ms ?? null,
+        audio_used_default_voice:
+          authoritative.audio_used_default_voice ?? m.audio_used_default_voice,
+        metadata:
+          m.metadata && authoritative.metadata
+            ? { ...m.metadata, ...authoritative.metadata }
+            : (authoritative.metadata ?? m.metadata ?? null),
+        _streaming: false,
+        _pending: false,
+        _draft_id: undefined,
+      };
+      changed = true;
+    } else {
+      const replyTargetId = m.reply_to_message_id ?? m.reply_to?.id ?? null;
+      const restoredQuoted = replyTargetId !== null ? restoredById.get(replyTargetId) : undefined;
+      if (restoredQuoted && m.reply_to?.recalled) {
+        const attachmentCount = restoredQuoted.attachments?.length ?? 0;
+        nextMsg = {
+          ...m,
+          reply_to: {
+            ...m.reply_to,
+            id: restoredQuoted.id,
+            seq: restoredQuoted.seq || m.reply_to.seq,
+            sender_type: restoredQuoted.sender_type || m.reply_to.sender_type,
+            sender_id: restoredQuoted.sender_id || m.reply_to.sender_id,
+            excerpt: makeReplyExcerpt(restoredQuoted.content),
+            has_attachments: attachmentCount > 0,
+            attachment_count: attachmentCount,
+            recalled: false,
+            created_at: restoredQuoted.created_at || m.reply_to.created_at,
+          },
+        };
+        changed = true;
+      }
+    }
+    persisted.push(nextMsg);
+  }
+
+  for (const [id, msg] of restoredById.entries()) {
+    if (!seenIds.has(id)) {
+      persisted.push(msg);
+      changed = true;
+    }
+  }
+
+  if (!changed) return prev;
+
+  persisted.sort((a, b) => {
+    const seqDiff = (a.seq || 0) - (b.seq || 0);
+    return seqDiff !== 0 ? seqDiff : a.id - b.id;
+  });
   return inflight.length > 0 ? [...persisted, ...inflight] : persisted;
 }
 
@@ -4357,6 +4717,124 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     setHighlightedMessageId((prev) => (prev !== null && recalledIds.has(prev) ? null : prev));
   }, []);
 
+  const captureRegenerateOriginals = useCallback(
+    (
+      session: ActiveSseSession,
+      recalledIds: Iterable<number>,
+      opts?: { trustedSse?: boolean },
+    ) => {
+      if (session.replacementSaved) return;
+      const effectiveIds = opts?.trustedSse
+        ? recalledIds
+        : filterRegenerateRelatedRecalledIds(
+            recalledIds,
+            session.regenerateTargetMsg,
+            session.regenerateSnapshotById,
+            messagesRef.current,
+          );
+      const merged = mergeRegenerateOriginalMessages(
+        session.regenerateOriginalMsgs,
+        effectiveIds,
+        session.regenerateSnapshotById,
+        messagesRef.current,
+      );
+      if (merged.length > 0) {
+        session.regenerateOriginalMsgs = merged;
+      }
+    },
+    [],
+  );
+
+  const restoreRegenerateOriginalsIfNeeded = useCallback(
+    (session: ActiveSseSession, opts?: { toastMessage?: string }): boolean => {
+      const originals =
+        !session.replacementSaved &&
+        session.regenerateOriginalMsgs &&
+        session.regenerateOriginalMsgs.length > 0
+          ? session.regenerateOriginalMsgs
+          : null;
+      if (!originals) {
+        if (opts?.toastMessage && session.restoredByServer && !session.restoreToastShown) {
+          session.restoreToastShown = true;
+          pushToast({ type: 'info', message: opts.toastMessage });
+        }
+        return false;
+      }
+      session.regenerateOriginalMsgs = undefined;
+      session.regenerateSnapshotById = undefined;
+      for (const orig of originals) {
+        if (orig.id > 0) {
+          persistedCharMsgIdsRef.current.add(orig.id);
+        }
+      }
+      setMessages((prev) => restoreMessagesInTimeline(prev, originals));
+      if (opts?.toastMessage && !session.restoreToastShown) {
+        session.restoreToastShown = true;
+        pushToast({ type: 'info', message: opts.toastMessage });
+      }
+      return true;
+    },
+    [pushToast],
+  );
+
+  const applyRestoredMessagesToRoomState = useCallback(
+    (
+      raw: Record<string, unknown>,
+      opts?: { session?: ActiveSseSession | null },
+    ): boolean => {
+      const parsed = parseRestoredMessagesFromEvent(raw, activeRoomKeyRef.current);
+      if (!parsed) return false;
+      const { messages: restoredMsgs, messageIds } = parsed;
+      const bookmarkedSet = bookmarkedIdsSetRef.current;
+      const normalizedRestored = restoredMsgs.map((m) =>
+        bookmarkedSet.has(m.id) && m.bookmarked === undefined
+          ? { ...m, bookmarked: true }
+          : m,
+      );
+
+      if (normalizedRestored.length > 0) {
+        for (const m of normalizedRestored) {
+          if (m.id > 0) {
+            persistedCharMsgIdsRef.current.add(m.id);
+          }
+        }
+        setMessages((prev) =>
+          restoreMessagesInTimeline(prev, normalizedRestored, { overwriteExisting: true }),
+        );
+      }
+
+      const targetSession = opts?.session ?? activeSseSessionRef.current;
+      const shouldConsumeSession =
+        targetSession &&
+        targetSession.roomKey === activeRoomKeyRef.current &&
+        shouldConsumeRestoredForActiveRegenerate(messageIds, parsed.runId, targetSession);
+      if (shouldConsumeSession) {
+        if (normalizedRestored.length > 0) {
+          targetSession.restoredByServer = true;
+          targetSession.regenerateOriginalMsgs = undefined;
+          targetSession.regenerateSnapshotById = undefined;
+        } else if (messageIds.size > 0 && targetSession.regenerateOriginalMsgs?.length) {
+          const fallbackMsgs = targetSession.regenerateOriginalMsgs.filter((m) =>
+            messageIds.has(m.id),
+          );
+          if (fallbackMsgs.length > 0) {
+            targetSession.restoredByServer = true;
+            targetSession.regenerateOriginalMsgs = undefined;
+            targetSession.regenerateSnapshotById = undefined;
+            for (const m of fallbackMsgs) {
+              if (m.id > 0) {
+                persistedCharMsgIdsRef.current.add(m.id);
+              }
+            }
+            setMessages((prev) => restoreMessagesInTimeline(prev, fallbackMsgs));
+          }
+        }
+      }
+      return normalizedRestored.length > 0 || messageIds.size > 0;
+    },
+    [],
+  );
+
   // Real-time WebSocket sync for message recalls (removes recalled rows & degrades quote blocks in-place)
   useEffect(() => {
     return townWs.subscribeTypes(['message.recalled'], (evt) => {
@@ -4371,10 +4849,27 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         if (parsedId) recalledSet.add(parsedId);
       }
       if (recalledSet.size > 0) {
+        const activeSession = activeSseSessionRef.current;
+        if (
+          activeSession &&
+          activeSession.roomKey === activeRoomKeyRef.current &&
+          !activeSession.replacementSaved &&
+          activeSession.regenerateTargetMsg &&
+          (activeSession.regenerateSnapshotById || activeSession.regenerateOriginalMsgs)
+        ) {
+          captureRegenerateOriginals(activeSession, recalledSet, { trustedSse: false });
+        }
         applyRecalledIdsToRoomState(recalledSet);
       }
     });
-  }, [applyRecalledIdsToRoomState]);
+  }, [applyRecalledIdsToRoomState, captureRegenerateOriginals]);
+
+  // Real-time WebSocket sync for authoritative DB restores (e.g. regenerate failure/stop rollback)
+  useEffect(() => {
+    return townWs.subscribeTypes(['message.restored'], (evt) => {
+      applyRestoredMessagesToRoomState(evt);
+    });
+  }, [applyRestoredMessagesToRoomState]);
 
   // Real-time WebSocket sync for per-message scene/selfie image generation
   useEffect(() => {
@@ -6379,7 +6874,6 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
 
     return (evt: SseEvent) => {
       session.serverAccepted = true;
-      releaseSendInFlight(session);
       if (evt.type === 'user_saved') {
         session.userSaved = true;
         if (session.sendAttemptId) {
@@ -6387,6 +6881,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           clearPendingSendDraft(session.roomKey, session.sendAttemptId);
           notifyPendingSendUpdated(session.roomKey);
         }
+      }
+      if (session.userSaved) {
+        releaseSendInFlight(session);
       }
       if (session.detached || activeRoomKeyRef.current !== session.roomKey) {
         // Page navigated away before the first SSE frame arrived: once user_saved is
@@ -6399,7 +6896,32 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       }
 
       const d = evt.data;
+      const evtRunId = readTrimmedString(d.run_id);
+      if (evtRunId && !session.runId) {
+        session.runId = evtRunId;
+      }
       switch (evt.type) {
+        case 'regenerating':
+        case 'recalled': {
+          const rawIds = d.recalled_ids;
+          if (Array.isArray(rawIds) && rawIds.length > 0) {
+            const recalledSet = new Set<number>();
+            for (const rawId of rawIds) {
+              const parsedId = parsePositiveInt(rawId);
+              if (parsedId) recalledSet.add(parsedId);
+            }
+            if (recalledSet.size > 0) {
+              captureRegenerateOriginals(session, recalledSet, { trustedSse: true });
+              applyRecalledIdsToRoomState(recalledSet);
+            }
+          }
+          break;
+        }
+        case 'restored':
+        case 'message.restored': {
+          applyRestoredMessagesToRoomState(d, { session });
+          break;
+        }
         case 'user_saved': {
           session.userSaved = true;
           const savedMsg = d.message as Record<string, unknown> | undefined;
@@ -6518,6 +7040,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           const persistedId = applyCharacterDone(d, cid, silent, { draftId });
           if (persistedId && persistedId > 0) {
             session.replacementSaved = true;
+            session.regenerateOriginalMsgs = undefined;
+            session.regenerateSnapshotById = undefined;
           }
           if (session.expectingFollowup && !streamDraftsRef.current.hasActiveDrafts()) {
             session.expectingFollowup = false;
@@ -6549,17 +7073,16 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         case 'stopped': {
           session.streamEndedNormally = true;
           applyStreamDone({ stopped: true });
-          if (session.regenerateOriginalMsg && !session.replacementSaved) {
-            const orig = session.regenerateOriginalMsg;
-            session.regenerateOriginalMsg = undefined;
-            setMessages((prev) => restoreMessageInTimeline(prev, orig));
-            pushToast({ type: 'info', message: '已停止重新生成，已为你恢复原消息显示' });
-          }
+          restoreRegenerateOriginalsIfNeeded(session, {
+            toastMessage: '已停止重新生成，已为你恢复原消息显示',
+          });
           break;
         }
         case 'superseded': {
           session.streamEndedNormally = true;
+          session.needsSupersededSync = true;
           applyStreamDone({ superseded: true });
+          restoreRegenerateOriginalsIfNeeded(session);
           break;
         }
         case 'defer_asleep': {
@@ -6623,6 +7146,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
           const stopped = Boolean(d.stopped);
           const superseded = Boolean(d.superseded);
           const directedSceneId = readTrimmedString(d.directed_scene_id);
+          if (superseded) {
+            session.needsSupersededSync = true;
+          }
           applyStreamDone({ stopped, superseded });
           if (directedSceneId && !stopped && !superseded) {
             session.needsDirectedSceneSync = false;
@@ -6641,11 +7167,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               forceWithoutSeq: hasUnseqCharReply,
             });
           }
-          if (stopped && session.regenerateOriginalMsg && !session.replacementSaved) {
-            const orig = session.regenerateOriginalMsg;
-            session.regenerateOriginalMsg = undefined;
-            setMessages((prev) => restoreMessageInTimeline(prev, orig));
-            pushToast({ type: 'info', message: '已停止重新生成，已为你恢复原消息显示' });
+          if (stopped) {
+            restoreRegenerateOriginalsIfNeeded(session, {
+              toastMessage: '已停止重新生成，已为你恢复原消息显示',
+            });
+          } else if (superseded) {
+            restoreRegenerateOriginalsIfNeeded(session);
           }
           break;
         }
@@ -6658,7 +7185,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const allowInterruptSend =
     !isInputBlocked &&
     busyMsgId === null &&
-    (isGroup ||
+    (mode === 'phone' ||
       (mode === 'in_person' && (presentChars.length >= 2 || visibleCharIds.length >= 2)));
 
   useEffect(() => {
@@ -6822,12 +7349,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     setSubmittingSend(false);
 
     const session = activeSseSessionRef.current;
-    const origToRestore =
-      session?.regenerateOriginalMsg && !session.replacementSaved
-        ? session.regenerateOriginalMsg
+    const sessionToRestore =
+      session && !session.replacementSaved && session.regenerateOriginalMsgs?.length
+        ? session
         : null;
     if (session) {
-      session.regenerateOriginalMsg = undefined;
       session.userStopped = true;
       session.detached = true;
       activeSseSessionRef.current = null;
@@ -6840,9 +7366,10 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     applyStreamDone({ stopped: true, clearSending: true, keepStopping: true });
     setBusyMsgId(null);
 
-    if (origToRestore) {
-      setMessages((prev) => restoreMessageInTimeline(prev, origToRestore));
-      pushToast({ type: 'info', message: '已停止重新生成，已为你恢复原消息显示' });
+    if (sessionToRestore) {
+      restoreRegenerateOriginalsIfNeeded(sessionToRestore, {
+        toastMessage: '已停止重新生成，已为你恢复原消息显示',
+      });
     }
 
     try {
@@ -6854,7 +7381,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         stoppingRef.current = false;
       }
     }
-  }, [applyStreamDone, pushApiError, pushToast]);
+  }, [applyStreamDone, pushApiError, restoreRegenerateOriginalsIfNeeded]);
 
   const handleSendText = useCallback(
     (rawContent: string): boolean => {
@@ -7194,11 +7721,13 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               hadDiscardedStreamingDraft,
               needsDirectedSceneSync: Boolean(session.needsDirectedSceneSync),
             });
+            const needsSupersededSync = Boolean(session.needsSupersededSync);
             applyStreamDone({ clearSending: true });
-            if (syncDecision.shouldSync) {
+            if (syncDecision.shouldSync || needsSupersededSync) {
               session.needsDirectedSceneSync = false;
+              session.needsSupersededSync = false;
               void syncLatestRoomStateSilent(session.roomKey, {
-                bypassThrottle: syncDecision.bypassThrottle,
+                bypassThrottle: syncDecision.bypassThrottle || needsSupersededSync,
               });
             }
           }
@@ -7350,16 +7879,40 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       }
       if (msg.id <= 0 || sending || busyMsgId !== null) return;
       clearRoomStreamTracking();
-      clearGeneratingImage(msg.id);
       stoppingRef.current = false;
       setStreamError(null);
       setBusyMsgId(msg.id);
+
+      const preRegenMessages = messagesRef.current;
+      const snapshotById = new Map<number, TimelineMessage>();
+      for (const existing of preRegenMessages) {
+        if (existing.id > 0) {
+          snapshotById.set(existing.id, existing);
+        }
+      }
+      snapshotById.set(msg.id, msg);
+
+      const initialOriginals =
+        msg.sender_type === 'character'
+          ? collectBurstSiblingMessages(preRegenMessages, msg)
+          : [];
+      const initialRemoveIds = new Set(initialOriginals.map((m) => m.id));
+      if (initialRemoveIds.size > 0) {
+        for (const id of initialRemoveIds) {
+          clearGeneratingImage(id);
+        }
+      } else {
+        clearGeneratingImage(msg.id);
+      }
+
       setAirStatus(
         formatTypingStatus([msg.sender_id], charMapRef.current, modeRef.current) ??
           createSelectingAirTypingStatus(modeRef.current),
       );
       setSending(true);
-      setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+      if (initialRemoveIds.size > 0) {
+        setMessages((prev) => prev.filter((m) => !initialRemoveIds.has(m.id)));
+      }
 
       const controller = new AbortController();
       const session: ActiveSseSession = {
@@ -7369,7 +7922,9 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         serverAccepted: false,
         userStopped: false,
         userSaved: true,
-        regenerateOriginalMsg: msg,
+        regenerateTargetMsg: msg,
+        regenerateOriginalMsgs: initialOriginals,
+        regenerateSnapshotById: snapshotById,
         replacementSaved: false,
       };
       activeSseSessionRef.current = session;
@@ -7385,11 +7940,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         if (session.detached || session.userStopped || activeRoomKeyRef.current !== session.roomKey) {
           return;
         }
-        if (session.regenerateOriginalMsg && !session.replacementSaved) {
-          const orig = session.regenerateOriginalMsg;
-          session.regenerateOriginalMsg = undefined;
-          setMessages((prev) => restoreMessageInTimeline(prev, orig));
-        }
+        restoreRegenerateOriginalsIfNeeded(session);
         const code = err instanceof ApiError ? err.code : 'REGEN_FAILED';
         const message =
           err instanceof ApiError
@@ -7413,16 +7964,14 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             streamEndedNormally: Boolean(session.streamEndedNormally),
             needsDirectedSceneSync: Boolean(session.needsDirectedSceneSync),
           });
-          if (session.regenerateOriginalMsg && !session.replacementSaved) {
-            const orig = session.regenerateOriginalMsg;
-            session.regenerateOriginalMsg = undefined;
-            setMessages((prev) => restoreMessageInTimeline(prev, orig));
-          }
+          restoreRegenerateOriginalsIfNeeded(session);
+          const needsSupersededSync = Boolean(session.needsSupersededSync);
           applyStreamDone({ clearSending: true });
-          if (syncDecision.shouldSync) {
+          if (syncDecision.shouldSync || needsSupersededSync) {
             session.needsDirectedSceneSync = false;
+            session.needsSupersededSync = false;
             void syncLatestRoomStateSilent(session.roomKey, {
-              bypassThrottle: syncDecision.bypassThrottle,
+              bypassThrottle: syncDecision.bypassThrottle || needsSupersededSync,
             });
           }
           setBusyMsgId(null);
@@ -7437,6 +7986,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       roomKey,
       clearRoomStreamTracking,
       clearGeneratingImage,
+      restoreRegenerateOriginalsIfNeeded,
       applyStreamDone,
       syncLatestRoomStateSilent,
       pushToast,

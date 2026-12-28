@@ -62,6 +62,7 @@ PUBLIC_CONFIG_KEYS: tuple[str, ...] = (
     "vision_recent_turns",
     "phone_debounce_enabled",
     "phone_debounce_ms",
+    "phone_casual_mode",
     "aether_filter_english_cot",
     "trace_max_rows",
     "trace_max_bytes",
@@ -107,6 +108,7 @@ _INT_LIMITS: dict[str, tuple[int, int]] = {
 _BOOL_KEYS = frozenset(
     {
         "phone_debounce_enabled",
+        "phone_casual_mode",
         "aether_filter_english_cot",
         "sleep_gate_enabled",
         "air_allow_banter",
@@ -518,6 +520,7 @@ async def _load_public_config(db: Database) -> dict[str, Any]:
     if "town_world_prompt" not in stored and world_prompt:
         config["town_world_prompt"] = world_prompt
     config["user_persona"] = _serialize_user_persona(config.get("user_persona"))
+    config["phone_casual_mode"] = parse_bool_config(config.get("phone_casual_mode"), default=True)
     config["sleep_gate_enabled"] = parse_bool_config(config.get("sleep_gate_enabled"), default=False)
     return config
 

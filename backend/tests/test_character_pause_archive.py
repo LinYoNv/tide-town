@@ -1511,6 +1511,8 @@ def test_p2_2_in_person_regenerate_filters_disabled_and_disable_stops_inflight_d
             gated_llm = _GatedStreamLLM()
             container.llm_client = gated_llm
             container.turn_orchestrator.llm_client = gated_llm
+            # Disable phone debounce here so the DM stream begins immediately for mid-stream disable testing.
+            await container.db.set_config("phone_debounce_enabled", False)
 
             run, _queue = await container.turn_orchestrator.start_send_turn(
                 channel="phone",

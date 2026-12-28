@@ -80,7 +80,7 @@ const SEARCH_THRESHOLD = 4;
 const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
 const ICON_BUTTON = `inline-flex items-center justify-center shrink-0 min-h-[36px] min-w-[36px] pointer-coarse:min-h-11 pointer-coarse:min-w-11 rounded-lg border border-transparent disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`;
-const TOOLBAR_BUTTON = `inline-flex items-center gap-1 min-h-[32px] pointer-coarse:min-h-11 px-2.5 rounded-lg border text-[11px] font-medium disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`;
+const TOOLBAR_BUTTON = `inline-flex items-center justify-center gap-1 min-h-[34px] sm:min-h-[32px] pointer-coarse:min-h-11 px-2.5 rounded-lg border text-[11px] font-medium whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`;
 
 const CAPABILITY_TAG_CLASS: Record<ModelCapability, string> = {
   chat: 'bg-[#F2ECE3] text-[#5C5048]',
@@ -397,14 +397,14 @@ export function ProviderModelList({
           </div>
         )}
 
-        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+        <div className="w-full sm:w-auto sm:ml-auto flex flex-wrap items-center gap-2">
           <button
             type="button"
             data-testid={testIds.probe}
             disabled={probing}
             aria-busy={probing || undefined}
             onClick={() => void handleProbe()}
-            className={`${TOOLBAR_BUTTON} bg-[#ECF4EE] hover:bg-[#DFEDE3] border-[#C9E0CF] text-[#2F543E]`}
+            className={`${TOOLBAR_BUTTON} flex-1 sm:flex-none bg-[#ECF4EE] hover:bg-[#DFEDE3] border-[#C9E0CF] text-[#2F543E]`}
           >
             {probing ? (
               <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
@@ -418,7 +418,7 @@ export function ProviderModelList({
             aria-expanded={addOpen}
             aria-controls={addFormId}
             onClick={() => (addOpen ? setAddOpen(false) : openAddForm())}
-            className={`${TOOLBAR_BUTTON} bg-white hover:bg-[#FCEEE8] border-[#E5DBC9] text-[#9C4A2F]`}
+            className={`${TOOLBAR_BUTTON} flex-1 sm:flex-none bg-white hover:bg-[#FCEEE8] border-[#E5DBC9] text-[#9C4A2F]`}
           >
             <Plus className="w-3.5 h-3.5" aria-hidden="true" />
             <span>自定义模型</span>

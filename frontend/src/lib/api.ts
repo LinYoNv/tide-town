@@ -926,6 +926,30 @@ function normalizeMessageMetadata(raw: unknown): TimelineMessageMetadata | null 
   if ('tv_share' in obj) {
     out.tv_share = normalizeTvShareMetadata(obj.tv_share);
   }
+  if ('burst_group_id' in obj) {
+    const groupId = asOptionalNullableString(obj.burst_group_id);
+    if (groupId) {
+      out.burst_group_id = groupId;
+    } else {
+      delete out.burst_group_id;
+    }
+  }
+  if ('burst_index' in obj) {
+    const burstIndex = asOptionalNumber(obj.burst_index);
+    if (burstIndex !== undefined && Number.isInteger(burstIndex) && burstIndex >= 0) {
+      out.burst_index = burstIndex;
+    } else {
+      delete out.burst_index;
+    }
+  }
+  if ('burst_total' in obj) {
+    const burstTotal = asOptionalNumber(obj.burst_total);
+    if (burstTotal !== undefined && Number.isInteger(burstTotal) && burstTotal >= 1) {
+      out.burst_total = burstTotal;
+    } else {
+      delete out.burst_total;
+    }
+  }
   return out;
 }
 
@@ -1679,11 +1703,30 @@ function normalizeUserPersona(raw: unknown): UserPersona {
   };
 }
 
+export const DEFAULT_PHONE_DEBOUNCE_MS = 2200;
+
+function parseBooleanWithDefault(val: unknown, fallback: boolean): boolean {
+  if (val === undefined || val === null) return fallback;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') {
+    const normalized = val.trim().toLowerCase();
+    if (!normalized) return fallback;
+    if (normalized === 'false' || normalized === '0' || normalized === 'off' || normalized === 'no') {
+      return false;
+    }
+    if (normalized === 'true' || normalized === '1' || normalized === 'on' || normalized === 'yes') {
+      return true;
+    }
+  }
+  return Boolean(val);
+}
+
 declare module './types' {
   interface SystemConfig { worldbook_max_chars?: number }
 }
 
-function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfig {
+export function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfig {
   const cfg = (raw.config ?? raw) as Record<string, unknown>;
   const multiCharReplyMode: MultiCharReplyMode =
     cfg.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial';
@@ -1698,6 +1741,7 @@ function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfig {
     !Array.isArray(cfg.holiday_overrides)
       ? (cfg.holiday_overrides as Record<string, HolidayOverrideValue>)
       : {};
+  const rawPhoneDebounceMs = asOptionalNumber(cfg.phone_debounce_ms);
   return {
     system_timezone: String(cfg.system_timezone ?? 'Asia/Shanghai'),
     user_persona: normalizeUserPersona(cfg.user_persona),
@@ -1707,9 +1751,11 @@ function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfig {
     history_max_chars: Number(cfg.history_max_chars ?? 12000),
     worldbook_max_chars: Number(cfg.worldbook_max_chars ?? 2500),
     vision_recent_turns: Number(cfg.vision_recent_turns ?? 3),
-    phone_debounce_enabled: Boolean(cfg.phone_debounce_enabled ?? true),
-    phone_debounce_ms: Number(cfg.phone_debounce_ms ?? 2000),
-    aether_filter_english_cot: Boolean(cfg.aether_filter_english_cot ?? true),
+    phone_debounce_enabled: parseBooleanWithDefault(cfg.phone_debounce_enabled, true),
+    phone_debounce_ms:
+      rawPhoneDebounceMs !== undefined ? rawPhoneDebounceMs : DEFAULT_PHONE_DEBOUNCE_MS,
+    phone_casual_mode: parseBooleanWithDefault(cfg.phone_casual_mode, true),
+    aether_filter_english_cot: parseBooleanWithDefault(cfg.aether_filter_english_cot, true),
     sleep_gate_enabled:
       cfg.sleep_gate_enabled === undefined ? undefined : Boolean(cfg.sleep_gate_enabled),
     multi_char_reply_mode: multiCharReplyMode,

@@ -58,7 +58,7 @@ import {
   Check,
   PlugZap,
 } from 'lucide-react';
-import { api, buildApiUrl } from '../lib/api';
+import { api, buildApiUrl, DEFAULT_PHONE_DEBOUNCE_MS } from '../lib/api';
 import { APP_WEB_VERSION, formatAppVersion } from '../lib/appVersion';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
 import type {
@@ -2390,6 +2390,8 @@ export function ProvidersSettingsPage() {
   };
 
   // --- TAB 2: PROFILE & SCENES ---
+  const phoneCasualToggleId = useId();
+  const phoneCasualDescId = useId();
   const sleepGateToggleId = useId();
   const sleepGateDescId = useId();
   const maxBotChainLabelId = useId();
@@ -2425,7 +2427,8 @@ export function ProvidersSettingsPage() {
   const [userRefLightboxOpen, setUserRefLightboxOpen] = useState(false);
   const [filterEnglishCot, setFilterEnglishCot] = useState(true);
   const [phoneDebounceEnabled, setPhoneDebounceEnabled] = useState(true);
-  const [phoneDebounceMs, setPhoneDebounceMs] = useState(2000);
+  const [phoneDebounceMs, setPhoneDebounceMs] = useState(DEFAULT_PHONE_DEBOUNCE_MS);
+  const [phoneCasualMode, setPhoneCasualMode] = useState(true);
   const [historyMaxChars, setHistoryMaxChars] = useState(12000);
   const [worldbookMaxChars, setWorldbookMaxChars] = useState(2500);
   const [sleepGateEnabled, setSleepGateEnabled] = useState(false);
@@ -2469,6 +2472,7 @@ export function ProvidersSettingsPage() {
     filterEnglishCot,
     phoneDebounceEnabled,
     phoneDebounceMs,
+    phoneCasualMode,
     historyMaxChars,
     worldbookMaxChars,
     sleepGateEnabled,
@@ -2484,6 +2488,7 @@ export function ProvidersSettingsPage() {
     filterEnglishCot,
     phoneDebounceEnabled,
     phoneDebounceMs,
+    phoneCasualMode,
     historyMaxChars,
     worldbookMaxChars,
     sleepGateEnabled,
@@ -2738,7 +2743,8 @@ export function ProvidersSettingsPage() {
         curDraft.userAppearanceTags !== (prevProfileCfg.user_persona?.appearance_tags ?? '') ||
         curDraft.filterEnglishCot !== Boolean(prevProfileCfg.aether_filter_english_cot) ||
         curDraft.phoneDebounceEnabled !== Boolean(prevProfileCfg.phone_debounce_enabled) ||
-        curDraft.phoneDebounceMs !== Number(prevProfileCfg.phone_debounce_ms ?? 2000) ||
+        curDraft.phoneDebounceMs !== Number(prevProfileCfg.phone_debounce_ms ?? DEFAULT_PHONE_DEBOUNCE_MS) ||
+        curDraft.phoneCasualMode !== (prevProfileCfg.phone_casual_mode ?? true) ||
         curDraft.historyMaxChars !== Number(prevProfileCfg.history_max_chars ?? 12000) ||
         curDraft.worldbookMaxChars !== Number(prevProfileCfg.worldbook_max_chars ?? 2500) ||
         curDraft.sleepGateEnabled !== Boolean(prevProfileCfg.sleep_gate_enabled) ||
@@ -2755,7 +2761,8 @@ export function ProvidersSettingsPage() {
       setUserAppearanceTags(systemConfig.user_persona?.appearance_tags ?? '');
       setFilterEnglishCot(Boolean(systemConfig.aether_filter_english_cot));
       setPhoneDebounceEnabled(Boolean(systemConfig.phone_debounce_enabled));
-      setPhoneDebounceMs(Number(systemConfig.phone_debounce_ms ?? 2000));
+      setPhoneDebounceMs(Number(systemConfig.phone_debounce_ms ?? DEFAULT_PHONE_DEBOUNCE_MS));
+      setPhoneCasualMode(systemConfig.phone_casual_mode ?? true);
       setHistoryMaxChars(Number(systemConfig.history_max_chars ?? 12000));
       setWorldbookMaxChars(Number(systemConfig.worldbook_max_chars ?? 2500));
       setSleepGateEnabled(Boolean(systemConfig.sleep_gate_enabled));
@@ -2892,6 +2899,30 @@ export function ProvidersSettingsPage() {
       airFollowupMode !== persistedRelay.air_followup_mode
     );
   }, [systemConfig, multiCharReplyMode, airMaxBotChain, airAllowBanter, airFollowupMode]);
+
+  const profilePrefsDirty = useMemo(() => {
+    if (!systemConfig) return false;
+    return (
+      filterEnglishCot !== Boolean(systemConfig.aether_filter_english_cot) ||
+      phoneDebounceEnabled !== Boolean(systemConfig.phone_debounce_enabled) ||
+      phoneDebounceMs !== Number(systemConfig.phone_debounce_ms ?? DEFAULT_PHONE_DEBOUNCE_MS) ||
+      phoneCasualMode !== (systemConfig.phone_casual_mode ?? true) ||
+      historyMaxChars !== Number(systemConfig.history_max_chars ?? 12000) ||
+      worldbookMaxChars !== Number(systemConfig.worldbook_max_chars ?? 2500) ||
+      sleepGateEnabled !== Boolean(systemConfig.sleep_gate_enabled) ||
+      multiCharPrefsDirty
+    );
+  }, [
+    systemConfig,
+    filterEnglishCot,
+    phoneDebounceEnabled,
+    phoneDebounceMs,
+    phoneCasualMode,
+    historyMaxChars,
+    worldbookMaxChars,
+    sleepGateEnabled,
+    multiCharPrefsDirty,
+  ]);
 
   const patchStoreUserPersonaRef = useCallback(
     (
@@ -3095,7 +3126,11 @@ export function ProvidersSettingsPage() {
         },
         aether_filter_english_cot: filterEnglishCot,
         phone_debounce_enabled: phoneDebounceEnabled,
-        phone_debounce_ms: Math.max(200, Math.min(10000, Number(phoneDebounceMs) || 2000)),
+        phone_debounce_ms: Math.max(
+          200,
+          Math.min(10000, Number(phoneDebounceMs) || DEFAULT_PHONE_DEBOUNCE_MS),
+        ),
+        phone_casual_mode: phoneCasualMode,
         history_max_chars: Math.max(500, Math.min(100000, Number(historyMaxChars) || 12000)),
         worldbook_max_chars: Math.max(500, Math.min(100000, Number(worldbookMaxChars) || 2500)),
         sleep_gate_enabled: sleepGateEnabled,
@@ -3116,6 +3151,7 @@ export function ProvidersSettingsPage() {
             aether_filter_english_cot: updatedCfg.aether_filter_english_cot,
             phone_debounce_enabled: updatedCfg.phone_debounce_enabled,
             phone_debounce_ms: updatedCfg.phone_debounce_ms,
+            phone_casual_mode: updatedCfg.phone_casual_mode ?? phoneCasualMode,
             history_max_chars: updatedCfg.history_max_chars,
             worldbook_max_chars: updatedCfg.worldbook_max_chars,
             sleep_gate_enabled: updatedCfg.sleep_gate_enabled,
@@ -3135,7 +3171,8 @@ export function ProvidersSettingsPage() {
       setUserRefImageUrl(nextCfg.user_persona?.ref_image_url ?? null);
       setFilterEnglishCot(Boolean(nextCfg.aether_filter_english_cot));
       setPhoneDebounceEnabled(Boolean(nextCfg.phone_debounce_enabled));
-      setPhoneDebounceMs(Number(nextCfg.phone_debounce_ms ?? 2000));
+      setPhoneDebounceMs(Number(nextCfg.phone_debounce_ms ?? DEFAULT_PHONE_DEBOUNCE_MS));
+      setPhoneCasualMode(nextCfg.phone_casual_mode ?? true);
       setHistoryMaxChars(Number(nextCfg.history_max_chars ?? 12000));
       setWorldbookMaxChars(Number(nextCfg.worldbook_max_chars ?? 2500));
       setSleepGateEnabled(Boolean(nextCfg.sleep_gate_enabled));
@@ -5804,11 +5841,20 @@ export function ProvidersSettingsPage() {
 
             {/* Dialogue & Sleep Preferences */}
             <section className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-4 shadow-[0_2px_14px_rgba(44,37,32,0.04)]">
-              <div className="pb-3 border-b border-[#F2ECE3]">
+              <div className="pb-3 border-b border-[#F2ECE3] flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-[#2C2520] flex items-center gap-2">
                   <Globe2 className="w-4 h-4 text-[#5E836D]" aria-hidden="true" />
                   <span>对话与作息偏好</span>
                 </h2>
+                {profilePrefsDirty && (
+                  <span
+                    role="status"
+                    data-testid="profile-prefs-dirty-badge"
+                    className="px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#E8BFA9] text-[10px] font-medium text-[#B35B3D]"
+                  >
+                    有未保存变更
+                  </span>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
@@ -5850,16 +5896,18 @@ export function ProvidersSettingsPage() {
                     />
                     <div className="text-xs">
                       <div className="font-semibold text-[#2C2520]">手机连发消息防抖</div>
-                      <p className="text-[#6E6259] mt-0.5">
-                        短时间内连续发送多条手机消息时合并思考，避免碎片化刷屏回复
+                      <p className="text-[#6E6259] mt-0.5 leading-relaxed">
+                        常规手机/QQ 连发短句在窗口内自动攒句合并思考，Web/APK/QQ 通用，「晚安/早安/拜拜」等结束语仍即时回复
                       </p>
                     </div>
                   </label>
                   {phoneDebounceEnabled && (
-                    <div className="pl-7 flex items-center gap-2 text-xs text-[#6E6259]">
+                    <div className="pl-7 flex flex-wrap items-center gap-2 text-xs text-[#6E6259]">
                       <span>防抖窗口：</span>
                       <input
                         type="number"
+                        aria-label="手机连发防抖窗口（毫秒）"
+                        data-testid="input-phone-debounce-ms"
                         min={200}
                         max={10000}
                         step={200}
@@ -5867,9 +5915,70 @@ export function ProvidersSettingsPage() {
                         onChange={(e) => setPhoneDebounceMs(Number(e.target.value) || 0)}
                         className="w-24 px-2 py-1 rounded-lg bg-white border border-[#E8E0D5] font-mono text-xs text-[#2C2520] focus:border-[#5E836D] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#4D6E5A]"
                       />
-                      <span>ms</span>
+                      <span>ms（默认 {DEFAULT_PHONE_DEBOUNCE_MS}ms）</span>
                     </div>
                   )}
+                </div>
+
+                {/* Phone Casual Real-Person Typing Mode Toggle */}
+                <div className="sm:col-span-2 p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-xl bg-[#EEF5F0] border border-[#CFE3D6] text-[#355A44] flex items-center justify-center shrink-0 mt-0.5">
+                      <Smartphone className="w-4 h-4" aria-hidden="true" />
+                    </div>
+                    <div className="text-xs min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label
+                          htmlFor={phoneCasualToggleId}
+                          className="font-semibold text-[#2C2520] cursor-pointer"
+                        >
+                          手机真人打字模式（phone_casual_mode）
+                        </label>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                            phoneCasualMode
+                              ? 'bg-[#EEF5F0] border-[#CFE3D6] text-[#355A44]'
+                              : 'bg-white border-[#E4DACB] text-[#7C7066]'
+                          }`}
+                        >
+                          {phoneCasualMode ? '已开启' : '已关闭'}
+                        </span>
+                      </div>
+                      <div
+                        id={phoneCasualDescId}
+                        className="text-[#6E6259] mt-1 space-y-1 leading-relaxed break-words"
+                      >
+                        <p>
+                          <span className="font-medium text-[#534A43]">开启后：</span>
+                          手机与 QQ 聊天自动暂停角色卡里的括号动作/心理描写，按真人节奏拆成 1~3 条短气泡连发。
+                        </p>
+                        <p>
+                          <span className="font-medium text-[#534A43]">关闭后：</span>
+                          恢复传统手机 RP 风格（保留括号动作与环境描写）；当面聊始终不受影响。
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 pl-10 sm:pl-0">
+                    <input
+                      id={phoneCasualToggleId}
+                      type="checkbox"
+                      role="switch"
+                      aria-checked={phoneCasualMode}
+                      aria-describedby={phoneCasualDescId}
+                      data-testid="pref-phone-casual-mode"
+                      checked={phoneCasualMode}
+                      onChange={(e) => setPhoneCasualMode(e.target.checked)}
+                      className="w-4 h-4 accent-[#5E836D] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                    />
+                    <span
+                      aria-hidden="true"
+                      onClick={() => setPhoneCasualMode((prev) => !prev)}
+                      className="text-xs font-medium text-[#2C2520] cursor-pointer select-none"
+                    >
+                      {phoneCasualMode ? '已启用' : '未启用'}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Real-Schedule Sleep Gate Toggle */}
