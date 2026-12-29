@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Check,
@@ -19,6 +19,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { DisclosureSection } from './ui/DisclosureSection';
+import { MossImageSettingsSection } from './MossImageSettingsSection';
 import {
   DEFAULT_IMAGE_GEN_CONFIG as API_DEFAULT_IMAGE_GEN_CONFIG,
   DEFAULT_IMAGE_GEN_PROXY_URL,
@@ -31,7 +32,22 @@ import {
   type ImageGenConfig,
   type ImageGenConfigUpdatePayload,
   type ImageGenQuotaResponse,
+  type MossImageBackendConfig,
+  type MossLoraCatalogItem,
+  type MossLoraCatalogResponse,
+  type MossLoraSelection,
+  type MossPostConfig,
 } from '../lib/imageGenApi';
+import {
+  MOSS_MAX_LORA_MIX,
+  MOSS_MAX_NEGATIVE_PROMPT_LENGTH,
+  MOSS_POST_FIELDS,
+  evaluateMossSamplingState,
+  getMossLoraDefaultStrength,
+  isValidMossLoraStrength,
+  parseMossSize,
+  validateMossCustomSize,
+} from '../lib/mossImageHelpers';
 import type { Character } from '../lib/types';
 import { useAppStore } from '../stores/appStore';
 
@@ -39,6 +55,12 @@ const DEFAULT_IMAGE_GEN_CONFIG: ImageGenConfig = {
   ...API_DEFAULT_IMAGE_GEN_CONFIG,
   nai_native: { ...API_DEFAULT_IMAGE_GEN_CONFIG.nai_native, proxy_url: '' },
   gpt_image: { ...API_DEFAULT_IMAGE_GEN_CONFIG.gpt_image, proxy_url: '' },
+  moss_image: {
+    ...API_DEFAULT_IMAGE_GEN_CONFIG.moss_image,
+    post: {},
+    loras: [],
+    proxy_url: '',
+  },
 };
 
 const MAX_ARTIST_SLOTS = 30;
@@ -62,16 +84,23 @@ const pillCls = (active: boolean, compact = false) =>
       : 'border-[#DDD3C5] bg-white text-[#5A4F47] hover:border-[#D9A791] hover:bg-[#FDF5F0]'
   }`;
 
-const BACKENDS: Array<{ id: ImageGenBackend; label: string; desc: string }> = [
+export const BACKENDS: Array<{ id: ImageGenBackend; label: string; desc: string }> = [
   { id: 'sta1n', label: 'sta1n 直连', desc: '免代理中文档位' },
   { id: 'nai_native', label: '官方 / 中转 NAI', desc: '原生 / 兼容协议' },
   { id: 'gpt_image', label: 'GPT Image', desc: 'OpenAI 图像接口' },
+  { id: 'moss_image', label: 'MOSS Image', desc: '星桥自部署 · LoRA' },
 ];
 
-type SecretDraft = Record<'sta1nToken' | 'naiKey' | 'naiBackupKey' | 'gptKey', string> &
-  Record<'clearSta1nToken' | 'clearNaiKey' | 'clearNaiBackupKey' | 'clearGptKey', boolean>;
+export type SecretDraft = Record<
+  'sta1nToken' | 'naiKey' | 'naiBackupKey' | 'gptKey' | 'mossKey',
+  string
+> &
+  Record<
+    'clearSta1nToken' | 'clearNaiKey' | 'clearNaiBackupKey' | 'clearGptKey' | 'clearMossKey',
+    boolean
+  >;
 
-const EMPTY_SECRETS: SecretDraft = {
+export const EMPTY_SECRETS: SecretDraft = {
   sta1nToken: '',
   clearSta1nToken: false,
   naiKey: '',
@@ -80,6 +109,8 @@ const EMPTY_SECRETS: SecretDraft = {
   clearNaiBackupKey: false,
   gptKey: '',
   clearGptKey: false,
+  mossKey: '',
+  clearMossKey: false,
 };
 
 const toNum = (raw: string, fallback: number, round = false) => {
@@ -94,12 +125,469 @@ function getBackendMeta(id: ImageGenBackend) {
   return BACKENDS.find((b) => b.id === id) ?? BACKENDS[0];
 }
 
-function isBackendConfigured(cfg: ImageGenConfig, secrets: SecretDraft, id: ImageGenBackend): boolean {
+export function isBackendConfigured(
+  cfg: ImageGenConfig,
+  secrets: SecretDraft,
+  id: ImageGenBackend,
+): boolean {
   if (id === 'sta1n') {
     return cfg.sta1n.has_token && !secrets.clearSta1nToken && Boolean(cfg.sta1n.base_url.trim());
   }
   if (id === 'nai_native') return cfg.nai_native.has_api_key && !secrets.clearNaiKey;
+  if (id === 'moss_image') return cfg.moss_image.has_api_key && !secrets.clearMossKey;
   return cfg.gpt_image.has_api_key && !secrets.clearGptKey;
+}
+
+const TRUSTED_STARBRIDGE_HTTPS_ORIGINS = new Set<string>([
+  'https://api.starbridge.zone:443',
+  'https://aiapi.starbridge.zone:443',
+  'https://ai-api.starbridge.zone:443',
+]);
+
+export function normalizeHttpOriginKey(rawUrl: string): string | null {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol !== 'http:' && protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host) return null;
+    const port = parsed.port || (protocol === 'https:' ? '443' : '80');
+    return `${protocol}//${host}:${port}`;
+  } catch {
+    return null;
+  }
+}
+
+export function isSameOrTrustedMossOrigin(savedUrl: string, targetUrl: string): boolean {
+  const savedOrigin = normalizeHttpOriginKey(savedUrl);
+  const targetOrigin = normalizeHttpOriginKey(targetUrl);
+  if (!savedOrigin || !targetOrigin) return false;
+  if (savedOrigin === targetOrigin) return true;
+  return (
+    TRUSTED_STARBRIDGE_HTTPS_ORIGINS.has(savedOrigin) &&
+    TRUSTED_STARBRIDGE_HTTPS_ORIGINS.has(targetOrigin)
+  );
+}
+
+export function isMossCrossOriginKeyRequired(params: {
+  savedBaseUrl: string;
+  draftBaseUrl: string;
+  hasApiKey: boolean;
+  apiKeyDraft: string;
+  clearApiKey: boolean;
+}): boolean {
+  if (!params.hasApiKey) return false;
+  if (params.clearApiKey || params.apiKeyDraft.trim().length > 0) return false;
+  const trimmedSaved = params.savedBaseUrl.trim();
+  const trimmedDraft = params.draftBaseUrl.trim();
+  if (!trimmedSaved || !trimmedDraft) return false;
+  return !isSameOrTrustedMossOrigin(trimmedSaved, trimmedDraft);
+}
+
+export function shouldInvalidateMossCatalogOnPatch(
+  current: MossImageBackendConfig,
+  patch: Partial<MossImageBackendConfig>,
+): boolean {
+  if (patch.base_url !== undefined && patch.base_url !== current.base_url) return true;
+  if (patch.model !== undefined && patch.model !== current.model) return true;
+  if (patch.group !== undefined && patch.group !== current.group) return true;
+  return false;
+}
+
+export interface ReconcileMossLorasResult {
+  loras: MossLoraSelection[];
+  autoRemappedCount: number;
+  unresolvedSlots: number[];
+  canCommitCatalogVersion: boolean;
+}
+
+export function reconcileMossLorasWithCatalog(
+  selected: MossLoraSelection[],
+  catalog: MossLoraCatalogResponse,
+): ReconcileMossLorasResult {
+  if (!catalog || !catalog.ok) {
+    return {
+      loras: selected,
+      autoRemappedCount: 0,
+      unresolvedSlots: selected.map((sel) => sel.slot),
+      canCommitCatalogVersion: false,
+    };
+  }
+  if (selected.length === 0) {
+    return {
+      loras: [],
+      autoRemappedCount: 0,
+      unresolvedSlots: [],
+      canCommitCatalogVersion: true,
+    };
+  }
+
+  const bySlot = new Map<number, MossLoraCatalogItem>();
+  const availableByName = new Map<string, MossLoraCatalogItem[]>();
+  for (const item of catalog.items) {
+    if (!bySlot.has(item.slot)) {
+      bySlot.set(item.slot, item);
+    }
+    const trimmedName = item.name.trim();
+    if (item.available && trimmedName) {
+      const bucket = availableByName.get(trimmedName);
+      if (bucket) {
+        bucket.push(item);
+      } else {
+        availableByName.set(trimmedName, [item]);
+      }
+    }
+  }
+
+  const withCatalogMeta = (sel: MossLoraSelection, item: MossLoraCatalogItem): MossLoraSelection => ({
+    ...sel,
+    slot: item.slot,
+    name: item.name,
+    kind: item.kind,
+    scope: item.scope,
+    edit_format: item.edit_format ?? null,
+    max_references: item.max_references ?? null,
+  });
+
+  const resolved: Array<MossLoraSelection | null> = new Array(selected.length).fill(null);
+  const tentativeRemaps = new Map<number, MossLoraCatalogItem>();
+  const fixedSlots = new Set<number>();
+  const unresolvedIndices = new Set<number>();
+
+  for (let i = 0; i < selected.length; i += 1) {
+    const sel = selected[i];
+    const selName = (sel.name ?? '').trim();
+    const selKind = (sel.kind ?? '').trim().toLowerCase();
+    const kindMatches = (item: MossLoraCatalogItem) =>
+      !selKind || item.kind.trim().toLowerCase() === selKind;
+
+    const slotItem = bySlot.get(sel.slot);
+    if (selName) {
+      if (slotItem && slotItem.available && slotItem.name.trim() === selName && kindMatches(slotItem)) {
+        resolved[i] = withCatalogMeta(sel, slotItem);
+        fixedSlots.add(sel.slot);
+        continue;
+      }
+      const candidates = (availableByName.get(selName) ?? []).filter(kindMatches);
+      if (candidates.length === 1) {
+        tentativeRemaps.set(i, candidates[0]);
+        continue;
+      }
+      resolved[i] = sel;
+      fixedSlots.add(sel.slot);
+      unresolvedIndices.add(i);
+    } else {
+      if (slotItem && slotItem.available && kindMatches(slotItem)) {
+        resolved[i] = withCatalogMeta(sel, slotItem);
+        fixedSlots.add(sel.slot);
+      } else {
+        resolved[i] = sel;
+        fixedSlots.add(sel.slot);
+        unresolvedIndices.add(i);
+      }
+    }
+  }
+
+  // Iteratively demote any tentative remap whose target slot collides with a fixed slot
+  // or another tentative remap, so slot swaps (e.g. 1<->2) succeed while collisions stay safe.
+  let changed = true;
+  while (changed && tentativeRemaps.size > 0) {
+    changed = false;
+    const targetCounts = new Map<number, number>();
+    for (const candidate of tentativeRemaps.values()) {
+      targetCounts.set(candidate.slot, (targetCounts.get(candidate.slot) ?? 0) + 1);
+    }
+    for (const [idx, candidate] of Array.from(tentativeRemaps.entries())) {
+      if (fixedSlots.has(candidate.slot) || (targetCounts.get(candidate.slot) ?? 0) > 1) {
+        tentativeRemaps.delete(idx);
+        resolved[idx] = selected[idx];
+        fixedSlots.add(selected[idx].slot);
+        unresolvedIndices.add(idx);
+        changed = true;
+      }
+    }
+  }
+
+  let autoRemappedCount = 0;
+  for (const [idx, candidate] of tentativeRemaps.entries()) {
+    resolved[idx] = withCatalogMeta(selected[idx], candidate);
+    autoRemappedCount += 1;
+  }
+
+  const unresolvedSlots: number[] = [];
+  for (let i = 0; i < selected.length; i += 1) {
+    if (unresolvedIndices.has(i)) {
+      unresolvedSlots.push(selected[i].slot);
+    }
+  }
+
+  return {
+    loras: resolved.map((entry, idx) => entry ?? selected[idx]),
+    autoRemappedCount,
+    unresolvedSlots,
+    canCommitCatalogVersion: unresolvedSlots.length === 0,
+  };
+}
+
+export function acceptDriftedMossLora(
+  mossCfg: MossImageBackendConfig,
+  slot: number,
+  item: MossLoraCatalogItem,
+  catalog: MossLoraCatalogResponse | null,
+): MossImageBackendConfig {
+  const replacement: MossLoraSelection = {
+    slot: item.slot,
+    strength: getMossLoraDefaultStrength(item),
+    name: item.name,
+    kind: item.kind,
+    scope: item.scope,
+    edit_format: item.edit_format ?? null,
+    max_references: item.max_references ?? null,
+  };
+  let found = false;
+  const updatedLoras = mossCfg.loras.map((sel) => {
+    if (sel.slot !== slot) return sel;
+    found = true;
+    return replacement;
+  });
+  if (!found) return mossCfg;
+
+  if (catalog?.ok) {
+    const check = reconcileMossLorasWithCatalog(updatedLoras, catalog);
+    return {
+      ...mossCfg,
+      loras: check.loras,
+      lora_catalog_version:
+        check.canCommitCatalogVersion && catalog.catalog_version
+          ? catalog.catalog_version
+          : mossCfg.lora_catalog_version,
+    };
+  }
+  return {
+    ...mossCfg,
+    loras: updatedLoras,
+  };
+}
+
+export function applyMossLorasPatchWithCatalogSync(
+  mossCfg: MossImageBackendConfig,
+  nextLoras: MossLoraSelection[],
+  catalog: MossLoraCatalogResponse | null,
+): MossImageBackendConfig {
+  if (catalog?.ok) {
+    const check = reconcileMossLorasWithCatalog(nextLoras, catalog);
+    return {
+      ...mossCfg,
+      loras: check.loras,
+      lora_catalog_version:
+        check.canCommitCatalogVersion && catalog.catalog_version
+          ? catalog.catalog_version
+          : mossCfg.lora_catalog_version,
+    };
+  }
+  return {
+    ...mossCfg,
+    loras: nextLoras,
+  };
+}
+
+function cleanMossPostForPayload(post: MossPostConfig | null | undefined): MossPostConfig {
+  const cleaned: MossPostConfig = {};
+  if (!post || typeof post !== 'object') return cleaned;
+  for (const field of MOSS_POST_FIELDS) {
+    const val = post[field.key];
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      cleaned[field.key] = Math.min(1, Math.round(val * 10000) / 10000);
+    }
+  }
+  return cleaned;
+}
+
+export interface ValidateMossSaveOptions {
+  catalog?: MossLoraCatalogResponse | null;
+  customSizeError?: string | null;
+  crossOriginNeedsKey?: boolean;
+}
+
+export function validateMossConfigBeforeSave(
+  mossCfg: MossImageBackendConfig,
+  opts?: ValidateMossSaveOptions,
+): string | null {
+  if (opts?.crossOriginNeedsKey) {
+    return 'MOSS Image 接口已切换到新站点，请先填写新站点的 API Key 或勾选清除旧密钥后再保存';
+  }
+
+  if (opts?.customSizeError) {
+    return `MOSS Image 自定义尺寸不合法：${opts.customSizeError}`;
+  }
+
+  const parsedSize = parseMossSize(mossCfg.size);
+  if (!parsedSize) {
+    return 'MOSS Image 输出尺寸格式无效，请使用 16 倍数宽高格式（如 768x1024）';
+  }
+  const sizeCheck = validateMossCustomSize(parsedSize.width, parsedSize.height);
+  if (!sizeCheck.valid) {
+    return `MOSS Image 自定义尺寸不合法：${sizeCheck.error ?? '请检查 16 对齐与像素范围'}`;
+  }
+
+  const sampling = evaluateMossSamplingState(mossCfg, { isEdit: false });
+  if (sampling.overBudget) {
+    const hint = sampling.suggestedTier
+      ? `，请一键切到 ${sampling.suggestedTier} 档或调低步数 / CFG`
+      : '，请降低步数 / CFG 或改用一阶采样器';
+    return `MOSS Image 算力超限（当前 W=${sampling.work} > ${sampling.tier} 档上限 ${sampling.budget}）${hint}`;
+  }
+
+  if (mossCfg.negative_prompt.length > MOSS_MAX_NEGATIVE_PROMPT_LENGTH) {
+    return `MOSS Image 自定义负面提示词不能超过 ${MOSS_MAX_NEGATIVE_PROMPT_LENGTH} 字符`;
+  }
+
+  if (mossCfg.loras.length > MOSS_MAX_LORA_MIX) {
+    return `MOSS Image LoRA 最多同时混用 ${MOSS_MAX_LORA_MIX} 项`;
+  }
+
+  let editCount = 0;
+  for (const lora of mossCfg.loras) {
+    if (lora.kind === 'edit') editCount += 1;
+    if (!isValidMossLoraStrength(lora.strength, lora.kind)) {
+      return lora.kind === 'edit'
+        ? `MOSS Image 人物一致性编辑 LoRA #${lora.slot} 权重须大于 0 且不超过 2`
+        : `MOSS Image LoRA #${lora.slot} 权重须在 -2 至 2 之间且不能为 0`;
+    }
+  }
+  if (editCount > 1) {
+    return 'MOSS Image 人物一致性编辑 LoRA 每次最多选择 1 个';
+  }
+
+  if (opts?.catalog?.ok) {
+    const reconciled = reconcileMossLorasWithCatalog(mossCfg.loras, opts.catalog);
+    if (reconciled.unresolvedSlots.length > 0) {
+      return `存在已变更或不可用的 LoRA 槽位（${reconciled.unresolvedSlots.map((s) => `#${s}`).join('、')}），请先确认替换或移除后再保存`;
+    }
+    if (reconciled.autoRemappedCount > 0) {
+      return `存在 ${reconciled.autoRemappedCount} 项尚未同步新槽号的 MOSS LoRA，请先刷新或确认 LoRA 目录后再保存`;
+    }
+  }
+
+  return null;
+}
+
+export function buildImageGenUpdatePayload(
+  draft: ImageGenConfig,
+  secrets: SecretDraft,
+): ImageGenConfigUpdatePayload {
+  return {
+    enabled: draft.enabled,
+    active_backend: draft.active_backend,
+    cache_max_mb: draft.cache_max_mb,
+    request_timeout: draft.request_timeout,
+    sta1n: {
+      base_url: draft.sta1n.base_url.trim(),
+      model: draft.sta1n.model.trim(),
+      size_tier: draft.sta1n.size_tier,
+      bypass_system_proxy: draft.sta1n.bypass_system_proxy,
+      ...(secrets.clearSta1nToken
+        ? { clear_token: true }
+        : secrets.sta1nToken.trim()
+          ? { token: secrets.sta1nToken.trim() }
+          : {}),
+    },
+    nai_native: {
+      base_url: draft.nai_native.base_url.trim(),
+      model: draft.nai_native.model.trim(),
+      protocol_mode: draft.nai_native.protocol_mode,
+      proxy_url: draft.nai_native.proxy_url.trim(),
+      enable_fallback: draft.nai_native.enable_fallback,
+      backup_base_url: draft.nai_native.backup_base_url.trim(),
+      enable_char_reference: draft.nai_native.enable_char_reference,
+      enable_user_char_reference: draft.nai_native.enable_user_char_reference,
+      char_reference_strength: draft.nai_native.char_reference_strength,
+      char_reference_fidelity: draft.nai_native.char_reference_fidelity,
+      ...(secrets.clearNaiKey
+        ? { clear_api_key: true }
+        : secrets.naiKey.trim()
+          ? { api_key: secrets.naiKey.trim() }
+          : {}),
+      ...(secrets.clearNaiBackupKey
+        ? { clear_backup_api_key: true }
+        : secrets.naiBackupKey.trim()
+          ? { backup_api_key: secrets.naiBackupKey.trim() }
+          : {}),
+    },
+    gpt_image: {
+      base_url: draft.gpt_image.base_url.trim(),
+      model: draft.gpt_image.model.trim(),
+      api_mode: draft.gpt_image.api_mode,
+      size: draft.gpt_image.size,
+      quality: draft.gpt_image.quality,
+      output_format: draft.gpt_image.output_format,
+      background: draft.gpt_image.background,
+      proxy_url: draft.gpt_image.proxy_url.trim(),
+      ...(secrets.clearGptKey
+        ? { clear_api_key: true }
+        : secrets.gptKey.trim()
+          ? { api_key: secrets.gptKey.trim() }
+          : {}),
+    },
+    moss_image: {
+      base_url: draft.moss_image.base_url.trim(),
+      model: draft.moss_image.model.trim(),
+      group: draft.moss_image.group.trim(),
+      size: draft.moss_image.size.trim(),
+      quality: draft.moss_image.quality,
+      quality_preset: draft.moss_image.quality_preset,
+      negative_preset: draft.moss_image.negative_preset,
+      negative_prompt: draft.moss_image.negative_prompt,
+      seed: draft.moss_image.seed,
+      steps: draft.moss_image.steps,
+      cfg: draft.moss_image.cfg,
+      shift: draft.moss_image.shift,
+      sampler: draft.moss_image.sampler.trim(),
+      scheduler: draft.moss_image.scheduler.trim(),
+      detail_amount: draft.moss_image.detail_amount,
+      post: cleanMossPostForPayload(draft.moss_image.post),
+      edit_strength: draft.moss_image.edit_strength,
+      auto_high_on_edit: draft.moss_image.auto_high_on_edit,
+      enable_char_reference: draft.moss_image.enable_char_reference,
+      enable_user_char_reference: draft.moss_image.enable_user_char_reference,
+      loras: draft.moss_image.loras.map((item) => ({
+        slot: item.slot,
+        strength: item.strength,
+        name: item.name ?? '',
+        kind: item.kind ?? 'standard',
+        scope: item.scope ?? 'public',
+        edit_format: item.edit_format ?? '',
+        max_references: item.max_references ?? null,
+      })),
+      lora_catalog_version: draft.moss_image.lora_catalog_version.trim(),
+      proxy_url: draft.moss_image.proxy_url.trim(),
+      ...(secrets.clearMossKey
+        ? { clear_api_key: true }
+        : secrets.mossKey.trim()
+          ? { api_key: secrets.mossKey.trim() }
+          : {}),
+    },
+    artist_preset: draft.artist_preset,
+    custom_artist: draft.custom_artist,
+    enable_artist_slots: draft.enable_artist_slots,
+    artist_slots: draft.artist_slots.map((slot) => ({
+      id: slot.id,
+      name: slot.name.trim(),
+      model: slot.model.trim(),
+      artists: slot.artists,
+    })),
+    active_artist_slot: draft.active_artist_slot,
+    negative_prompt: draft.negative_prompt,
+    resolution: draft.resolution,
+    steps: draft.steps,
+    scale: draft.scale,
+    cfg_rescale: draft.cfg_rescale,
+    sampler: draft.sampler,
+    noise_schedule: draft.noise_schedule,
+    seed: draft.seed,
+  };
 }
 
 function createNextSlotId(slots: ArtistSlot[]): string {
@@ -281,6 +769,9 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
   const [savedActiveBackend, setSavedActiveBackend] = useState<ImageGenBackend>(
     DEFAULT_IMAGE_GEN_CONFIG.active_backend,
   );
+  const [savedMossBaseUrl, setSavedMossBaseUrl] = useState<string>(
+    DEFAULT_IMAGE_GEN_CONFIG.moss_image.base_url,
+  );
   const [editingBackend, setEditingBackend] = useState<ImageGenBackend>(
     DEFAULT_IMAGE_GEN_CONFIG.active_backend,
   );
@@ -292,14 +783,29 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
   const [artistSlotsOpen, setArtistSlotsOpen] = useState(false);
   const [quotaLoading, setQuotaLoading] = useState(false);
   const [quotaResult, setQuotaResult] = useState<ImageGenQuotaResponse | null>(null);
+  const [mossCatalog, setMossCatalog] = useState<MossLoraCatalogResponse | null>(null);
+  const [mossLorasLoading, setMossLorasLoading] = useState(false);
+  const [mossLorasError, setMossLorasError] = useState<string | null>(null);
+  const [mossCustomSizeError, setMossCustomSizeError] = useState<string | null>(null);
+  const mossFetchSeqRef = useRef(0);
+
+  const invalidateMossCatalog = useCallback(() => {
+    mossFetchSeqRef.current += 1;
+    setMossCatalog(null);
+    setMossLorasError(null);
+    setMossLorasLoading(false);
+  }, []);
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
+    invalidateMossCatalog();
+    setMossCustomSizeError(null);
     try {
       const cfg = await imageGenApi.getConfig();
       setDraft(cfg);
       setSavedActiveBackend(cfg.active_backend);
+      setSavedMossBaseUrl(cfg.moss_image.base_url);
       setEditingBackend(cfg.active_backend);
       setSecrets(EMPTY_SECRETS);
     } catch (err) {
@@ -308,7 +814,7 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
     } finally {
       setLoading(false);
     }
-  }, [pushApiError]);
+  }, [invalidateMossCatalog, pushApiError]);
 
   useEffect(() => {
     void loadConfig();
@@ -320,6 +826,43 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
     setDraft((p) => ({ ...p, nai_native: { ...p.nai_native, ...u } }));
   const patchGpt = (u: Partial<ImageGenConfig['gpt_image']>) =>
     setDraft((p) => ({ ...p, gpt_image: { ...p.gpt_image, ...u } }));
+  const patchMoss = (u: Partial<ImageGenConfig['moss_image']>) => {
+    const invalidates = shouldInvalidateMossCatalogOnPatch(draft.moss_image, u);
+    if (invalidates) {
+      invalidateMossCatalog();
+    }
+    const activeCatalog = invalidates ? null : mossCatalog;
+    setDraft((p) => {
+      const merged: MossImageBackendConfig = { ...p.moss_image, ...u };
+      const nextMoss =
+        u.loras !== undefined
+          ? applyMossLorasPatchWithCatalogSync(merged, u.loras, activeCatalog)
+          : merged;
+      return { ...p, moss_image: nextMoss };
+    });
+  };
+
+  const handleAcceptDriftedLora = useCallback(
+    (slot: number, item: MossLoraCatalogItem) => {
+      setDraft((prev) => ({
+        ...prev,
+        moss_image: acceptDriftedMossLora(prev.moss_image, slot, item, mossCatalog),
+      }));
+      pushToast({
+        type: 'info',
+        message: `已确认将槽位 #${slot} 替换为「${item.name}」`,
+      });
+    },
+    [mossCatalog, pushToast],
+  );
+
+  const mossCrossOriginNeedsKey = isMossCrossOriginKeyRequired({
+    savedBaseUrl: savedMossBaseUrl,
+    draftBaseUrl: draft.moss_image.base_url,
+    hasApiKey: draft.moss_image.has_api_key,
+    apiKeyDraft: secrets.mossKey,
+    clearApiKey: secrets.clearMossKey,
+  });
 
   const handleAddSlot = () => {
     setDraft((prev) => {
@@ -380,82 +923,20 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
   };
 
   const buildPayload = useCallback(
-    (): ImageGenConfigUpdatePayload => ({
-      enabled: draft.enabled,
-      active_backend: draft.active_backend,
-      cache_max_mb: draft.cache_max_mb,
-      request_timeout: draft.request_timeout,
-      sta1n: {
-        base_url: draft.sta1n.base_url.trim(),
-        model: draft.sta1n.model.trim(),
-        size_tier: draft.sta1n.size_tier,
-        bypass_system_proxy: draft.sta1n.bypass_system_proxy,
-        ...(secrets.clearSta1nToken
-          ? { clear_token: true }
-          : secrets.sta1nToken.trim()
-            ? { token: secrets.sta1nToken.trim() }
-            : {}),
-      },
-      nai_native: {
-        base_url: draft.nai_native.base_url.trim(),
-        model: draft.nai_native.model.trim(),
-        protocol_mode: draft.nai_native.protocol_mode,
-        proxy_url: draft.nai_native.proxy_url.trim(),
-        enable_fallback: draft.nai_native.enable_fallback,
-        backup_base_url: draft.nai_native.backup_base_url.trim(),
-        enable_char_reference: draft.nai_native.enable_char_reference,
-        enable_user_char_reference: draft.nai_native.enable_user_char_reference,
-        char_reference_strength: draft.nai_native.char_reference_strength,
-        char_reference_fidelity: draft.nai_native.char_reference_fidelity,
-        ...(secrets.clearNaiKey
-          ? { clear_api_key: true }
-          : secrets.naiKey.trim()
-            ? { api_key: secrets.naiKey.trim() }
-            : {}),
-        ...(secrets.clearNaiBackupKey
-          ? { clear_backup_api_key: true }
-          : secrets.naiBackupKey.trim()
-            ? { backup_api_key: secrets.naiBackupKey.trim() }
-            : {}),
-      },
-      gpt_image: {
-        base_url: draft.gpt_image.base_url.trim(),
-        model: draft.gpt_image.model.trim(),
-        api_mode: draft.gpt_image.api_mode,
-        size: draft.gpt_image.size,
-        quality: draft.gpt_image.quality,
-        output_format: draft.gpt_image.output_format,
-        background: draft.gpt_image.background,
-        proxy_url: draft.gpt_image.proxy_url.trim(),
-        ...(secrets.clearGptKey
-          ? { clear_api_key: true }
-          : secrets.gptKey.trim()
-            ? { api_key: secrets.gptKey.trim() }
-            : {}),
-      },
-      artist_preset: draft.artist_preset,
-      custom_artist: draft.custom_artist,
-      enable_artist_slots: draft.enable_artist_slots,
-      artist_slots: draft.artist_slots.map((slot) => ({
-        id: slot.id,
-        name: slot.name.trim(),
-        model: slot.model.trim(),
-        artists: slot.artists,
-      })),
-      active_artist_slot: draft.active_artist_slot,
-      negative_prompt: draft.negative_prompt,
-      resolution: draft.resolution,
-      steps: draft.steps,
-      scale: draft.scale,
-      cfg_rescale: draft.cfg_rescale,
-      sampler: draft.sampler,
-      noise_schedule: draft.noise_schedule,
-      seed: draft.seed,
-    }),
+    (): ImageGenConfigUpdatePayload => buildImageGenUpdatePayload(draft, secrets),
     [draft, secrets],
   );
 
   const handleSave = async () => {
+    const mossErr = validateMossConfigBeforeSave(draft.moss_image, {
+      catalog: mossCatalog,
+      customSizeError: mossCustomSizeError,
+      crossOriginNeedsKey: mossCrossOriginNeedsKey,
+    });
+    if (mossErr) {
+      pushToast({ type: 'error', message: mossErr });
+      return;
+    }
     if (draft.enable_artist_slots) {
       if (draft.artist_slots.length === 0) {
         setArtistSlotsOpen(true);
@@ -474,12 +955,118 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
       const updated = await imageGenApi.updateConfig(buildPayload());
       setDraft(updated);
       setSavedActiveBackend(updated.active_backend);
+      setSavedMossBaseUrl(updated.moss_image.base_url);
       setSecrets(EMPTY_SECRETS);
       pushToast({ type: 'success', message: '生图引擎配置已保存' });
     } catch (err) {
       pushApiError(err, '保存生图配置失败');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleFetchMossLoras = async (): Promise<MossLoraCatalogResponse> => {
+    const trimmedKey = secrets.mossKey.trim();
+    const crossOriginMissingKey =
+      draft.moss_image.has_api_key &&
+      !trimmedKey &&
+      !isSameOrTrustedMossOrigin(savedMossBaseUrl, draft.moss_image.base_url);
+    if (crossOriginMissingKey) {
+      const msg = '目标接口地址与已保存密钥的站点不同，请先填写新站点的 API Key 再拉取 LoRA 目录';
+      setMossLorasError(msg);
+      pushToast({ type: 'error', message: msg });
+      return {
+        ok: false,
+        model: draft.moss_image.model.trim() || 'moss-image',
+        group: draft.moss_image.group.trim(),
+        catalog_version: '',
+        max_mix: MOSS_MAX_LORA_MIX,
+        total: 0,
+        public_count: 0,
+        hidden_count: 0,
+        edit_count: 0,
+        items: [],
+        message: msg,
+      };
+    }
+
+    const seq = ++mossFetchSeqRef.current;
+    setMossLorasLoading(true);
+    setMossLorasError(null);
+    try {
+      const res = await imageGenApi.fetchMossLoras({
+        base_url: draft.moss_image.base_url.trim() || undefined,
+        model: draft.moss_image.model.trim() || undefined,
+        group: draft.moss_image.group.trim(),
+        proxy_url: draft.moss_image.proxy_url.trim(),
+        ...(trimmedKey ? { api_key: trimmedKey } : {}),
+      });
+      if (seq !== mossFetchSeqRef.current) {
+        return res;
+      }
+      if (res.ok) {
+        setMossCatalog(res);
+        const reconciledPreview = reconcileMossLorasWithCatalog(draft.moss_image.loras, res);
+        setDraft((prev) => {
+          const reconciled = reconcileMossLorasWithCatalog(prev.moss_image.loras, res);
+          return {
+            ...prev,
+            moss_image: {
+              ...prev.moss_image,
+              loras: reconciled.loras,
+              lora_catalog_version:
+                reconciled.canCommitCatalogVersion && res.catalog_version
+                  ? res.catalog_version
+                  : prev.moss_image.lora_catalog_version,
+            },
+          };
+        });
+        if (reconciledPreview.unresolvedSlots.length > 0) {
+          pushToast({
+            type: 'info',
+            message: `已拉取 MOSS LoRA 目录共 ${res.total} 项（公共 ${res.public_count} · 隐藏扩展 ${res.hidden_count} · 人物一致性 ${res.edit_count}）；注意：有 ${reconciledPreview.unresolvedSlots.length} 项已选 LoRA 槽位（${reconciledPreview.unresolvedSlots.map((s) => `#${s}`).join('、')}）已变更或不可用，请确认替换或移除后再保存`,
+          });
+        } else if (reconciledPreview.autoRemappedCount > 0) {
+          pushToast({
+            type: 'success',
+            message: `已拉取 MOSS LoRA 目录共 ${res.total} 项（公共 ${res.public_count} · 隐藏扩展 ${res.hidden_count} · 人物一致性 ${res.edit_count}），已按名称自动迁移 ${reconciledPreview.autoRemappedCount} 项重排槽位`,
+          });
+        } else {
+          pushToast({
+            type: 'success',
+            message: `已拉取 MOSS LoRA 目录共 ${res.total} 项（公共 ${res.public_count} · 隐藏扩展 ${res.hidden_count} · 人物一致性 ${res.edit_count}）`,
+          });
+        }
+      } else {
+        const msg = res.message || '拉取 MOSS LoRA 目录失败';
+        setMossLorasError(msg);
+        pushToast({ type: 'error', message: msg });
+      }
+      return res;
+    } catch (err) {
+      if (seq !== mossFetchSeqRef.current) {
+        return {
+          ok: false,
+          model: draft.moss_image.model.trim() || 'moss-image',
+          group: draft.moss_image.group.trim(),
+          catalog_version: '',
+          max_mix: MOSS_MAX_LORA_MIX,
+          total: 0,
+          public_count: 0,
+          hidden_count: 0,
+          edit_count: 0,
+          items: [],
+          message: '',
+        };
+      }
+      const msg = err instanceof Error ? err.message : '拉取 MOSS LoRA 目录失败';
+      setMossLorasError(msg);
+      pushApiError(err, '拉取 MOSS LoRA 目录失败');
+      throw err;
+    } finally {
+      if (seq === mossFetchSeqRef.current) {
+        setMossLorasLoading(false);
+      }
     }
   };
 
@@ -552,7 +1139,9 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
   const activeSlotObj =
     draft.artist_slots.find((s) => s.id === draft.active_artist_slot) ?? draft.artist_slots[0];
 
-  const isNaiContext = draft.active_backend !== 'gpt_image' || editingBackend !== 'gpt_image';
+  const isMossContext = draft.active_backend === 'moss_image' || editingBackend === 'moss_image';
+  const isGptOnlyContext =
+    draft.active_backend === 'gpt_image' && editingBackend === 'gpt_image';
   const artistPresetLabel =
     draft.artist_preset === 'custom'
       ? '自定义画师串'
@@ -605,7 +1194,7 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
               ① 引擎总控与渠道选择
             </h2>
             <p className="mt-0.5 text-xs text-[#7D7066]">
-              三套渠道密钥与参数独立保存，切换查看配置不会更改默认渠道
+              四套渠道密钥与参数独立保存，切换查看配置不会更改默认渠道
             </p>
           </div>
           <label className="inline-flex items-center gap-2 rounded-full border border-[#E8E0D5] bg-[#FAF7F2] px-3 py-1.5 text-xs font-medium text-[#2C2520] cursor-pointer select-none shrink-0">
@@ -1162,6 +1751,37 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
               </DisclosureSection>
             </div>
           )}
+
+          {editingBackend === 'moss_image' && (
+            <MossImageSettingsSection
+              config={draft.moss_image}
+              onChange={patchMoss}
+              apiKeyDraft={secrets.mossKey}
+              onApiKeyDraftChange={(v) => {
+                if (v !== secrets.mossKey) invalidateMossCatalog();
+                setSecrets((s) => ({ ...s, mossKey: v }));
+              }}
+              clearApiKey={secrets.clearMossKey}
+              onClearApiKeyChange={(v) => {
+                if (v !== secrets.clearMossKey) invalidateMossCatalog();
+                setSecrets((s) => ({ ...s, clearMossKey: v }));
+              }}
+              onFetchLoras={handleFetchMossLoras}
+              catalog={mossCatalog}
+              fetchingLoras={mossLorasLoading}
+              loraError={mossLorasError}
+              onCustomSizeErrorChange={setMossCustomSizeError}
+              onAcceptDriftedLora={handleAcceptDriftedLora}
+              crossOriginNeedsKey={mossCrossOriginNeedsKey}
+              quickBaseUrls={presets.moss_relay_urls.map((r) => ({
+                id: r.id,
+                label: r.label,
+                url: r.base_url,
+              }))}
+              models={presets.moss_models}
+              sizes={presets.moss_sizes}
+            />
+          )}
         </div>
       </section>
 
@@ -1194,7 +1814,14 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
             title="NAI 画风槽位与画师串预设"
             summary={artistDisclosureSummary}
             badge={
-              !isNaiContext ? (
+              isMossContext ? (
+                <span
+                  data-testid="imggen-artist-moss-hint-badge"
+                  className="rounded-full border border-[#E2D9CE] bg-[#F3EFE9] px-2 py-0.5 text-[10px] font-medium text-[#7D7066]"
+                >
+                  当前为 MOSS Image（MOSS 参数请在上方渠道卡片配置）
+                </span>
+              ) : isGptOnlyContext ? (
                 <span className="rounded-full border border-[#E2D9CE] bg-[#F3EFE9] px-2 py-0.5 text-[10px] font-medium text-[#7D7066]">
                   当前为 GPT Image
                 </span>
@@ -1416,6 +2043,20 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
             icon={<Sliders className="w-4 h-4" />}
             title="高级采样参数与负面提示词"
             summary={samplingDisclosureSummary}
+            badge={
+              isMossContext ? (
+                <span
+                  data-testid="imggen-sampling-moss-hint-badge"
+                  className="rounded-full border border-[#E2D9CE] bg-[#F3EFE9] px-2 py-0.5 text-[10px] font-medium text-[#7D7066]"
+                >
+                  当前为 MOSS Image（MOSS 参数请在上方渠道卡片配置）
+                </span>
+              ) : isGptOnlyContext ? (
+                <span className="rounded-full border border-[#E2D9CE] bg-[#F3EFE9] px-2 py-0.5 text-[10px] font-medium text-[#7D7066]">
+                  当前为 GPT Image
+                </span>
+              ) : undefined
+            }
           >
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
@@ -1507,8 +2148,9 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-md">
               <NumField
                 label="请求超时 (秒)"
+                testId="imggen-request-timeout"
                 min={10}
-                max={600}
+                max={900}
                 round
                 value={draft.request_timeout}
                 onChange={(request_timeout) => setDraft((p) => ({ ...p, request_timeout }))}

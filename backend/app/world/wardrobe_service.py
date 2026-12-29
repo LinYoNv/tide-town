@@ -15,9 +15,12 @@ from app.chat.timeline_service import detect_image_magic
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.image_gen.types import (
+    DEFAULT_MOSS_SIZE,
     DEFAULT_NEGATIVE_PROMPT,
     IMAGE_GEN_BACKENDS,
+    MOSS_MAX_NEGATIVE_CHARS,
     ReferenceImageSpec,
+    is_moss_4k_size,
     normalize_prompt,
 )
 from app.world.character_assets import resolve_character_asset
@@ -218,6 +221,7 @@ _BACKEND_UNCONFIGURED_MSG: dict[str, str] = {
     "gpt_image": "GPT Image 渠道尚未配置 API Key，请先在「模型与设置 → 生图引擎」配置后再试",
     "nai_native": "官方 / 中转 NAI 渠道尚未配置 API Key，请先在「模型与设置 → 生图引擎」配置后再试",
     "sta1n": "sta1n 渠道尚未配置 Token，请先在「模型与设置 → 生图引擎」配置后再试",
+    "moss_image": "MOSS Image 渠道尚未配置 API Key，请先在「模型与设置 → 生图引擎」配置后再试",
 }
 _SAFE_GEN_ASSET_ID_RE = re.compile(r"^gen_[A-Za-z0-9_-]{8,48}$")
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
@@ -270,7 +274,7 @@ def _validate_backend_override(backend_override: str | None) -> str | None:
     if cleaned not in IMAGE_GEN_BACKENDS:
         raise AppError(
             "ERR_IMAGE_GEN_UNSUPPORTED_BACKEND",
-            f"不支持的生图渠道：{cleaned}（可选：nai_native / sta1n / gpt_image）",
+            f"不支持的生图渠道：{cleaned}（可选：nai_native / sta1n / gpt_image / moss_image）",
             status_code=400,
             detail={"allowed": list(IMAGE_GEN_BACKENDS)},
         )
@@ -325,6 +329,22 @@ async def _resolve_and_check_backend(
                     status_code=400,
                     detail={"backend": effective},
                 )
+        if effective == "moss_image":
+            moss_cfg = raw_cfg.get("moss_image") or {}
+            if not moss_cfg.get("api_key_enc"):
+                raise AppError(
+                    "ERR_IMAGE_GEN_NOT_CONFIGURED",
+                    _BACKEND_UNCONFIGURED_MSG["moss_image"],
+                    status_code=400,
+                    detail={"backend": effective},
+                )
+            if not str(moss_cfg.get("base_url") or "").strip():
+                raise AppError(
+                    "ERR_IMAGE_GEN_NOT_CONFIGURED",
+                    "请先在生图设置中填写 MOSS Image 接口地址 (Base URL)",
+                    status_code=400,
+                    detail={"backend": effective},
+                )
     return effective, raw_cfg
 
 
@@ -341,6 +361,47 @@ def _merge_negative_prompt(base_negative: str | None, extra_negative: str) -> st
             seen.add(low)
             tokens.append(tok)
     return ", ".join(tokens)
+
+
+def _merge_negative_prompt_for_backend(
+    effective_backend: str,
+    raw_cfg: dict[str, Any] | None,
+    extra_negative: str,
+) -> str:
+    """Merge backend-appropriate negative prompt without leaking NAI defaults into MOSS Image."""
+    if effective_backend == "moss_image":
+        moss_cfg = (
+            raw_cfg.get("moss_image")
+            if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("moss_image"), dict)
+            else {}
+        )
+        base_moss_neg = str(moss_cfg.get("negative_prompt") or "").strip()
+        combined = f"{base_moss_neg}, {extra_negative}" if base_moss_neg else extra_negative
+        seen: set[str] = set()
+        tokens: list[str] = []
+        current_len = 0
+        for part in combined.replace("，", ",").split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            low = tok.lower()
+            if low in seen:
+                continue
+            addition = f", {tok}" if tokens else tok
+            if current_len + len(addition) > MOSS_MAX_NEGATIVE_CHARS:
+                logger.info(
+                    "Bounded MOSS wardrobe negative_prompt to <=%d chars (skipped %r)",
+                    MOSS_MAX_NEGATIVE_CHARS,
+                    tok,
+                )
+                break
+            seen.add(low)
+            tokens.append(tok)
+            current_len += len(addition)
+        return ", ".join(tokens)
+
+    base_neg = str(raw_cfg.get("negative_prompt") or "") if isinstance(raw_cfg, dict) else None
+    return _merge_negative_prompt(base_neg, extra_negative)
 
 
 def _weather_to_english_mood(weather_text: str) -> str:
@@ -491,6 +552,11 @@ def _build_tryon_prompts(
     char_row: Any,
     garment_tags: str,
     base_negative: str | None,
+    *,
+    effective_backend: str = "nai_native",
+    raw_cfg: dict[str, Any] | None = None,
+    has_char_ref: bool = False,
+    has_costume_ref: bool = False,
 ) -> tuple[str, str]:
     """Compose clean white-background full-body standing try-on positive & negative prompts."""
     row_keys = set(char_row.keys()) if (char_row is not None and hasattr(char_row, "keys")) else set()
@@ -506,6 +572,46 @@ def _build_tryon_prompts(
         stripped_appearance_clothing=stripped_clothing,
     )
 
+    extra_neg_parts = [_CHARACTER_TRYON_NEGATIVE_EXTRA]
+    if default_cloth_neg:
+        extra_neg_parts.extend(default_cloth_neg)
+
+    if effective_backend == "moss_image":
+        subject_desc = "a young man" if subject_tag == "1boy" else "a young woman"
+        if has_char_ref and has_costume_ref:
+            clauses = [
+                "Full-body standing studio portrait of the character from image 1 wearing the exact outfit from image 2",
+            ]
+            if garment_tags:
+                clauses.append(f"outfit details: {garment_tags}")
+            if clean_body_tags:
+                clauses.append(f"keeping the character's exact face, hair, and permanent traits ({clean_body_tags})")
+        elif has_char_ref:
+            clauses = [
+                "Full-body standing studio portrait of the character from the reference image",
+            ]
+            if clean_body_tags:
+                clauses.append(f"keeping the character's exact face, hair, and permanent traits ({clean_body_tags})")
+            if garment_tags:
+                clauses.append(f"wearing {garment_tags}")
+        else:
+            clauses = [f"Full-body standing studio portrait of {subject_desc}"]
+            if clean_body_tags:
+                clauses.append(f"permanent physical traits: {clean_body_tags}")
+            if garment_tags:
+                clauses.append(f"wearing {garment_tags}")
+        clauses.append(
+            "facing the viewer with arms naturally at sides and a calm neutral expression, "
+            "clean plain white studio background, soft even studio lighting, single view, no props, no text, no watermark"
+        )
+        prompt_text = ", ".join(clauses)
+        negative_prompt = _merge_negative_prompt_for_backend(
+            "moss_image",
+            raw_cfg,
+            ", ".join(extra_neg_parts),
+        )
+        return prompt_text, negative_prompt
+
     parts: list[str] = [_CHARACTER_TRYON_PREFIX_TEMPLATE.format(subject=subject_tag)]
     if clean_body_tags:
         parts.append(clean_body_tags)
@@ -513,9 +619,6 @@ def _build_tryon_prompts(
         parts.append(garment_tags)
     prompt_text = normalize_prompt(", ".join(parts))
 
-    extra_neg_parts = [_CHARACTER_TRYON_NEGATIVE_EXTRA]
-    if default_cloth_neg:
-        extra_neg_parts.extend(default_cloth_neg)
     negative_prompt = _merge_negative_prompt(base_negative, ", ".join(extra_neg_parts))
     return prompt_text, negative_prompt
 
@@ -528,6 +631,57 @@ def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
     return kwarg_name in sig.parameters or any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
+
+
+def _inspect_moss_ref_policy(raw_cfg: dict[str, Any] | None) -> tuple[bool, dict[str, Any] | None]:
+    """Inspect ``raw_cfg["moss_image"]`` to determine ``(enable_char_ref, single_ref_edit_lora)``.
+
+    Returns:
+        - ``enable_char_ref``: ``False`` when ``moss_image.enable_char_reference`` is disabled.
+        - ``single_ref_edit_lora``: Active ``kind == "edit"`` LoRA requiring a single reference
+          image (``max_references == 1`` or ``edit_format == "ai-toolkit"``), or ``None``.
+          Always ``None`` at 4K output sizes (``> 2048x2048``) because ``MossImageProvider``
+          automatically strips all edit LoRAs at 4K.
+    """
+    moss_cfg = (
+        raw_cfg.get("moss_image")
+        if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("moss_image"), dict)
+        else {}
+    )
+    enable_char_ref = bool(moss_cfg.get("enable_char_reference", True))
+    size_str = str(moss_cfg.get("size") or DEFAULT_MOSS_SIZE).strip() or DEFAULT_MOSS_SIZE
+    is_4k = is_moss_4k_size(size_str)
+
+    single_ref_edit_lora: dict[str, Any] | None = None
+    raw_loras = moss_cfg.get("loras")
+    if isinstance(raw_loras, list):
+        for item in raw_loras:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "standard").strip().lower()
+            if kind != "edit":
+                continue
+            if is_4k:
+                logger.info(
+                    "MOSS size=%s is 4K (>2048x2048); edit LoRA #%s will be filtered by provider so "
+                    "multi-reference wardrobe tryon remains available",
+                    size_str,
+                    item.get("slot"),
+                )
+                break
+            edit_fmt = str(item.get("edit_format") or "").strip().lower()
+            raw_max_refs = item.get("max_references")
+            max_refs: int | None = None
+            if raw_max_refs is not None and not isinstance(raw_max_refs, bool):
+                try:
+                    max_refs = int(raw_max_refs)
+                except (TypeError, ValueError):
+                    max_refs = None
+            if edit_fmt == "ai-toolkit" or max_refs == 1:
+                single_ref_edit_lora = item
+            # MossImageProvider activates at most the first configured edit LoRA.
+            break
+    return enable_char_ref, single_ref_edit_lora
 
 
 def _is_effective_nai_v5(effective_backend: str, raw_cfg: dict[str, Any] | None) -> bool:
@@ -1106,19 +1260,38 @@ class WardrobeService:
         base_neg = str(raw_cfg.get("negative_prompt") or "") if isinstance(raw_cfg, dict) else None
 
         if clean_style == "item_display":
-            if effective_backend == "gpt_image":
+            if effective_backend == "moss_image":
+                prompt_text = (
+                    f"Product photography of neatly laid-out clothing only ({garment_tags}), "
+                    "flat lay outfit display on a clean warm off-white studio background, "
+                    "soft natural even lighting, high fabric detail, centered composition, "
+                    "no model, no mannequin, no people, no humans, no text, no watermark"
+                )
+            elif effective_backend == "gpt_image":
                 prompt_text = (
                     f"{_ITEM_DISPLAY_PREFIX}, {garment_tags}, "
                     "product photography of neatly laid-out clothing only, no model, no mannequin"
                 )
             else:
                 prompt_text = normalize_prompt(f"{_ITEM_DISPLAY_PREFIX}, {garment_tags}")
-            negative_prompt = _merge_negative_prompt(base_neg, _ITEM_DISPLAY_NEGATIVE_EXTRA)
+            negative_prompt = _merge_negative_prompt_for_backend(
+                effective_backend,
+                raw_cfg,
+                _ITEM_DISPLAY_NEGATIVE_EXTRA,
+            )
         else:
             char_row = await self.db.fetchone("SELECT * FROM characters WHERE id = ?", (char_id,))
             row_keys = set(char_row.keys()) if (char_row is not None and hasattr(char_row, "keys")) else set()
             ref_aid = str(char_row["ref_image_asset_id"] or "").strip() if "ref_image_asset_id" in row_keys else ""
-            if ref_aid:
+            moss_char_ref_enabled = True
+            if effective_backend == "moss_image":
+                moss_char_ref_enabled, _ = _inspect_moss_ref_policy(raw_cfg)
+            if effective_backend == "moss_image" and not moss_char_ref_enabled:
+                logger.info(
+                    "MOSS enable_char_reference=False for char=%s; using text-only item character_tryon prompt",
+                    char_id,
+                )
+            elif ref_aid:
                 resolved_ref = resolve_character_asset(self.settings, ref_aid)
                 if resolved_ref is not None:
                     try:
@@ -1137,7 +1310,26 @@ class WardrobeService:
                         ]
                     except OSError as exc:
                         logger.warning("Failed reading character reference %s for tryon: %s", ref_aid, exc)
-            prompt_text, negative_prompt = _build_tryon_prompts(char_row, garment_tags, base_neg)
+                else:
+                    logger.warning(
+                        "Character %s ref_image_asset_id=%s missing on disk; degrading wardrobe tryon to text-to-image",
+                        char_id,
+                        ref_aid,
+                    )
+            elif effective_backend == "moss_image":
+                logger.info(
+                    "Character %s has no ref_image_asset_id; gracefully degrading MOSS item character_tryon to text-to-image",
+                    char_id,
+                )
+            prompt_text, negative_prompt = _build_tryon_prompts(
+                char_row,
+                garment_tags,
+                base_neg,
+                effective_backend=effective_backend,
+                raw_cfg=raw_cfg,
+                has_char_ref=bool(reference_images),
+                has_costume_ref=False,
+            )
 
         gen_kwargs: dict[str, Any] = {
             "backend_override": clean_backend,
@@ -1249,31 +1441,41 @@ class WardrobeService:
                 detail={"category": eff_category},
             )
 
-        # Require character main reference image BEFORE spending any vision/image-gen tokens
-        row_keys = set(char_row.keys()) if hasattr(char_row, "keys") else set()
-        ref_aid = str(char_row["ref_image_asset_id"] or "").strip() if "ref_image_asset_id" in row_keys else ""
-        resolved_char_ref = resolve_character_asset(self.settings, ref_aid) if ref_aid else None
-        if resolved_char_ref is None:
-            raise AppError(
-                "ERR_CHARACTER_REF_REQUIRED",
-                "请先在角色页上传或生成角色主立绘参考图",
-                status_code=400,
-                detail={"character_id": char_id},
-            )
-        try:
-            char_ref_bytes = resolved_char_ref[0].read_bytes()
-            char_ref_mime = resolved_char_ref[1]
-        except OSError as exc:
-            logger.error("Failed reading character reference %s for tryon: %s", ref_aid, exc)
-            raise AppError(
-                "ERR_IMAGE_READ_FAILED",
-                "读取角色主立绘参考图失败，请重新上传角色参考图后再试",
-                status_code=500,
-            ) from exc
-
         clean_backend = _validate_backend_override(backend_override)
         img_svc = image_gen_service or self.image_gen_service
         effective_backend, raw_cfg = await _resolve_and_check_backend(img_svc, clean_backend)
+
+        # Require character main reference image BEFORE spending any vision/image-gen tokens
+        # (MOSS Image gracefully degrades to pure text-to-image when character ref is absent)
+        row_keys = set(char_row.keys()) if hasattr(char_row, "keys") else set()
+        ref_aid = str(char_row["ref_image_asset_id"] or "").strip() if "ref_image_asset_id" in row_keys else ""
+        resolved_char_ref = resolve_character_asset(self.settings, ref_aid) if ref_aid else None
+        char_ref_bytes: bytes | None = None
+        char_ref_mime = "image/png"
+        if resolved_char_ref is None:
+            if effective_backend == "moss_image":
+                logger.info(
+                    "Character %s has no ref_image_asset_id; gracefully degrading MOSS character_tryon to pure text-to-image",
+                    char_id,
+                )
+            else:
+                raise AppError(
+                    "ERR_CHARACTER_REF_REQUIRED",
+                    "请先在角色页上传或生成角色主立绘参考图",
+                    status_code=400,
+                    detail={"character_id": char_id},
+                )
+        else:
+            try:
+                char_ref_bytes = resolved_char_ref[0].read_bytes()
+                char_ref_mime = resolved_char_ref[1]
+            except OSError as exc:
+                logger.error("Failed reading character reference %s for tryon: %s", ref_aid, exc)
+                raise AppError(
+                    "ERR_IMAGE_READ_FAILED",
+                    "读取角色主立绘参考图失败，请重新上传角色参考图后再试",
+                    status_code=500,
+                ) from exc
 
         # Resolve optional uploaded garment reference image bytes
         clean_source_asset_id = (
@@ -1442,17 +1644,71 @@ class WardrobeService:
             visual_tags=eff_vtags,
             character_id=char_id,
         )
-        base_neg = str(raw_cfg.get("negative_prompt") or "") if isinstance(raw_cfg, dict) else None
-        prompt_text, negative_prompt = _build_tryon_prompts(char_row, garment_tags, base_neg)
+        # Build model-aware ReferenceImageSpec list strictly aligned with what will actually be uploaded:
+        # - MOSS with enable_char_reference=False -> text-only tryon (0 refs, no image 1/2 wording)
+        # - MOSS with single-ref edit LoRA (max_references==1 or edit_format=="ai-toolkit") ->
+        #   primary character ref only (1 ref, outfit described in text, no "image 2" wording)
+        # - NAI V5 or MOSS (multi-ref allowed) + char ref + uploaded garment image -> [character, costume]
+        # - Character ref only -> [character]
+        # - MOSS without character ref -> graceful text-to-image fallback
+        moss_enable_char_ref = True
+        moss_single_ref_edit_lora: dict[str, Any] | None = None
+        if effective_backend == "moss_image":
+            moss_enable_char_ref, moss_single_ref_edit_lora = _inspect_moss_ref_policy(raw_cfg)
 
-        # Build model-aware ReferenceImageSpec list:
-        # - NAI V5 + uploaded garment image -> [character(0.88), costume(0.55)] (auto-degrades on 400/422)
-        # - Otherwise (no uploaded image or V4.5/other backends) -> [character(0.80, fidelity=0.58)]
-        use_v5_costume_pair = bool(source_bytes is not None and _is_effective_nai_v5(effective_backend, raw_cfg))
-        if use_v5_costume_pair and source_bytes is not None:
+        effective_char_ref_bytes = char_ref_bytes
+        if effective_backend == "moss_image" and not moss_enable_char_ref:
+            logger.info(
+                "MOSS enable_char_reference=False for char=%s; using text-only tryon prompt without reference images",
+                char_id,
+            )
+            effective_char_ref_bytes = None
+
+        allow_moss_costume_ref = (
+            effective_backend == "moss_image"
+            and moss_enable_char_ref
+            and moss_single_ref_edit_lora is None
+        )
+        if (
+            effective_backend == "moss_image"
+            and effective_char_ref_bytes is not None
+            and source_bytes is not None
+            and moss_single_ref_edit_lora is not None
+        ):
+            logger.info(
+                "MOSS single-reference edit LoRA #%s (edit_format=%r, max_references=%r) active for char=%s; "
+                "sending primary character reference only and describing outfit in text",
+                moss_single_ref_edit_lora.get("slot"),
+                moss_single_ref_edit_lora.get("edit_format"),
+                moss_single_ref_edit_lora.get("max_references"),
+                char_id,
+            )
+
+        use_costume_pair = bool(
+            effective_char_ref_bytes is not None
+            and source_bytes is not None
+            and (_is_effective_nai_v5(effective_backend, raw_cfg) or allow_moss_costume_ref)
+        )
+        base_neg = str(raw_cfg.get("negative_prompt") or "") if isinstance(raw_cfg, dict) else None
+        prompt_text, negative_prompt = _build_tryon_prompts(
+            char_row,
+            garment_tags,
+            base_neg,
+            effective_backend=effective_backend,
+            raw_cfg=raw_cfg,
+            has_char_ref=effective_char_ref_bytes is not None,
+            has_costume_ref=use_costume_pair,
+        )
+
+        reference_specs: list[ReferenceImageSpec]
+        reference_images: list[tuple[bytes, str]] | None
+        if effective_char_ref_bytes is None:
+            reference_specs = []
+            reference_images = None
+        elif use_costume_pair and source_bytes is not None:
             reference_specs = [
                 ReferenceImageSpec(
-                    image_bytes=char_ref_bytes,
+                    image_bytes=effective_char_ref_bytes,
                     role="character",
                     strength=0.88,
                     fidelity=0.58,
@@ -1468,11 +1724,11 @@ class WardrobeService:
                     mime=source_mime,
                 ),
             ]
-            reference_images = [(char_ref_bytes, char_ref_mime), (source_bytes, source_mime)]
+            reference_images = [(effective_char_ref_bytes, char_ref_mime), (source_bytes, source_mime)]
         else:
             reference_specs = [
                 ReferenceImageSpec(
-                    image_bytes=char_ref_bytes,
+                    image_bytes=effective_char_ref_bytes,
                     role="character",
                     strength=0.80,
                     fidelity=0.58,
@@ -1480,7 +1736,7 @@ class WardrobeService:
                     mime=char_ref_mime,
                 )
             ]
-            reference_images = [(char_ref_bytes, char_ref_mime)]
+            reference_images = [(effective_char_ref_bytes, char_ref_mime)]
 
         gen_kwargs: dict[str, Any] = {
             "backend_override": clean_backend,
@@ -1490,7 +1746,7 @@ class WardrobeService:
             "reference_images": reference_images,
             "allow_when_disabled": True,
         }
-        if _accepts_kwarg(img_svc.generate_image, "reference_specs"):
+        if reference_specs and _accepts_kwarg(img_svc.generate_image, "reference_specs"):
             gen_kwargs["reference_specs"] = reference_specs
 
         gen_res = await img_svc.generate_image(prompt_text, **gen_kwargs)
@@ -1516,7 +1772,7 @@ class WardrobeService:
         new_url = str(saved.get("url") or build_wardrobe_asset_url(new_asset_id, new_etag) or "")
         ref_meta = _extract_tryon_ref_meta(
             gen_res,
-            used_costume_reference=use_v5_costume_pair,
+            used_costume_reference=use_costume_pair,
             requested_specs=reference_specs,
         )
 
@@ -1587,11 +1843,30 @@ class WardrobeService:
         ref_aid = str(char_row["ref_image_asset_id"] or "").strip() if "ref_image_asset_id" in row_keys else ""
 
         reference_images: list[tuple[bytes, str]] | None = None
-        if ref_aid:
+        reference_specs: list[ReferenceImageSpec] | None = None
+        moss_preview_char_ref_enabled = True
+        if effective_backend == "moss_image":
+            moss_preview_char_ref_enabled, _ = _inspect_moss_ref_policy(_raw_cfg)
+        if effective_backend == "moss_image" and not moss_preview_char_ref_enabled:
+            logger.info(
+                "MOSS enable_char_reference=False for char=%s; generating daily_outfit preview without reference image",
+                char_id,
+            )
+        elif ref_aid:
             resolved_ref = resolve_character_asset(self.settings, ref_aid)
             if resolved_ref is not None:
                 try:
-                    reference_images = [(resolved_ref[0].read_bytes(), resolved_ref[1])]
+                    ref_bytes = resolved_ref[0].read_bytes()
+                    ref_mime = resolved_ref[1]
+                    reference_images = [(ref_bytes, ref_mime)]
+                    reference_specs = [
+                        ReferenceImageSpec(
+                            image_bytes=ref_bytes,
+                            role="character",
+                            source_tag="character_default",
+                            mime=ref_mime,
+                        )
+                    ]
                 except OSError as exc:
                     logger.warning("Failed reading character reference %s for daily_outfit preview: %s", ref_aid, exc)
             else:
@@ -1607,24 +1882,48 @@ class WardrobeService:
         )
         weather_mood = _weather_to_english_mood(weather_text)
 
-        parts = [
-            "1girl, solo, standing, full body portrait, daily outfit lookbook, clean bright lifestyle backdrop, looking at viewer, gentle smile",
-        ]
-        if appearance_tags:
-            parts.append(appearance_tags)
-        if garment_tags:
-            parts.append(garment_tags)
-        parts.append(weather_mood)
-        prompt_text = normalize_prompt(", ".join(parts))
+        if effective_backend == "moss_image":
+            persona_text = str(char_row["persona_text"] or "") if "persona_text" in row_keys else ""
+            subject_tag = _infer_character_subject_tag(persona_text, appearance_tags)
+            subject_desc = "a young man" if subject_tag == "1boy" else "a young woman"
+            clean_body_tags, _ = _strip_clothing_from_appearance_tags(appearance_tags)
+            lead = (
+                "Full-body standing daily outfit lookbook portrait of the character from the reference image"
+                if reference_images
+                else f"Full-body standing daily outfit lookbook portrait of {subject_desc}"
+            )
+            clauses = [lead]
+            if clean_body_tags:
+                clauses.append(f"keeping permanent physical traits ({clean_body_tags})")
+            if garment_tags:
+                clauses.append(f"wearing {garment_tags}")
+            clauses.append(
+                f"looking at the viewer with a gentle natural smile, clean bright lifestyle backdrop, "
+                f"{weather_mood}, no text, no watermark"
+            )
+            prompt_text = ", ".join(clauses)
+        else:
+            parts = [
+                "1girl, solo, standing, full body portrait, daily outfit lookbook, clean bright lifestyle backdrop, looking at viewer, gentle smile",
+            ]
+            if appearance_tags:
+                parts.append(appearance_tags)
+            if garment_tags:
+                parts.append(garment_tags)
+            parts.append(weather_mood)
+            prompt_text = normalize_prompt(", ".join(parts))
 
-        gen_res = await img_svc.generate_image(
-            prompt_text,
-            backend_override=clean_backend,
-            character_id=char_id,
-            kind="daily_outfit",
-            reference_images=reference_images,
-            allow_when_disabled=True,
-        )
+        preview_kwargs: dict[str, Any] = {
+            "backend_override": clean_backend,
+            "character_id": char_id,
+            "kind": "daily_outfit",
+            "reference_images": reference_images,
+            "allow_when_disabled": True,
+        }
+        if reference_specs and _accepts_kwarg(img_svc.generate_image, "reference_specs"):
+            preview_kwargs["reference_specs"] = reference_specs
+
+        gen_res = await img_svc.generate_image(prompt_text, **preview_kwargs)
         generated_image_id, backend_used, prompt_used, inline_bytes, inline_mime = _extract_gen_result(
             gen_res,
             fallback_prompt=prompt_text,

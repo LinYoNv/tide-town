@@ -247,9 +247,16 @@ test('buildExternalAgentPromptTemplate has zero private addresses and includes s
 test('isImageGenConfigReady and downloadBlobFile behave safely in Node environment', () => {
   assert.equal(isImageGenConfigReady(null), false);
   assert.equal(isImageGenConfigReady({ enabled: false, configured_backends: { nai_native: true } }), false);
-  assert.equal(isImageGenConfigReady({ enabled: true, configured_backends: { nai_native: false, sta1n: false, gpt_image: false } }), false);
+  assert.equal(isImageGenConfigReady({ enabled: false, active_backend: 'moss_image', configured_backends: { moss_image: true } }), false);
+  assert.equal(isImageGenConfigReady({ enabled: true, configured_backends: { nai_native: false, sta1n: false, gpt_image: false, moss_image: false } }), false);
   assert.equal(isImageGenConfigReady({ enabled: true, active_backend: 'nai_native', configured_backends: { nai_native: true } }), true);
   assert.equal(isImageGenConfigReady({ enabled: true, sta1n: { base_url: 'https://img.example.com', has_token: true } }), true);
+  assert.equal(isImageGenConfigReady({ enabled: true, active_backend: 'moss_image', configured_backends: { moss_image: true } }), true);
+  assert.equal(isImageGenConfigReady({ enabled: true, active_backend: 'nai_native', configured_backends: { nai_native: false, sta1n: false, gpt_image: false, moss_image: true } }), true);
+  assert.equal(isImageGenConfigReady({ enabled: true, active_backend: 'moss_image', moss_image: { has_api_key: true } }), true);
+  assert.equal(isImageGenConfigReady({ enabled: true, moss_image: { has_api_key: true } }), true);
+  assert.equal(isImageGenConfigReady({ enabled: true, active_backend: 'moss_image', moss_image: { has_api_key: false } }), false);
+  assert.equal(isImageGenConfigReady({ enabled: true, active_backend: 'moss_image', configured_backends: { moss_image: false }, moss_image: { has_api_key: true } }), false);
 
   // Must safely no-op outside browser DOM
   assert.doesNotThrow(() => {

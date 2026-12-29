@@ -19,7 +19,7 @@ import { StorybookAvatar } from '../StorybookAvatar';
 import { buildApiUrl } from '../../lib/api';
 import type { Character } from '../../lib/types';
 
-export type RefGenBackend = 'nai_native' | 'gpt_image';
+export type RefGenBackend = 'nai_native' | 'gpt_image' | 'moss_image';
 
 export interface CharacterRefPreviewPayload {
   src: string;
@@ -40,6 +40,7 @@ export interface CharacterRefDrawerProps {
   onChangeRefGenBackend: (backend: RefGenBackend) => void;
   naiConfigured?: boolean | null;
   gptConfigured?: boolean | null;
+  mossConfigured?: boolean | null;
   isAvatarSynced?: boolean;
   statusFeedback?: CharacterRefStatusFeedback | null;
   uploading?: boolean;
@@ -80,7 +81,7 @@ function deriveRefSyncedAsAvatar(ch: Character): boolean {
 
 /**
  * Native modal <dialog className="tide-sheet-dialog"> drawer centralizing all
- * character reference portrait operations (preview, upload, NAI/GPT generation,
+ * character reference portrait operations (preview, upload, NAI/MOSS/GPT generation,
  * avatar sync, removal, appearance-tag quick entry, and gallery link).
  */
 export function CharacterRefDrawer({
@@ -91,6 +92,7 @@ export function CharacterRefDrawer({
   onChangeRefGenBackend,
   naiConfigured = null,
   gptConfigured = null,
+  mossConfigured = null,
   isAvatarSynced,
   statusFeedback = null,
   uploading = false,
@@ -201,6 +203,12 @@ export function CharacterRefDrawer({
       testId: 'character-ref-backend-nai',
       label: 'NAI',
       configured: naiConfigured,
+    },
+    {
+      key: 'moss_image' as const,
+      testId: 'character-ref-backend-moss',
+      label: 'MOSS Image',
+      configured: mossConfigured,
     },
     {
       key: 'gpt_image' as const,
@@ -360,14 +368,14 @@ export function CharacterRefDrawer({
             </p>
           </div>
 
-          {/* Unified NAI / GPT Image Backend Switcher + AI Generate */}
+          {/* Unified NAI / MOSS Image / GPT Image Backend Switcher + AI Generate */}
           <div className="rounded-2xl bg-[#FAF7F2] border border-[#EAE1D3] p-3 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11px] font-semibold text-[#6E6259]">AI 生图渠道</span>
               <div
                 role="group"
                 aria-label="角色参考图生图渠道"
-                className="inline-grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[#F1EAE0] border border-[#E5DACB]"
+                className="inline-flex flex-wrap items-center gap-1 p-0.5 rounded-xl bg-[#F1EAE0] border border-[#E5DACB]"
               >
                 {backendOptions.map((option) => {
                   const active = refGenBackend === option.key;
@@ -385,7 +393,7 @@ export function CharacterRefDrawer({
                             : option.label
                       }
                       onClick={() => onChangeRefGenBackend(option.key)}
-                      className={`inline-flex items-center justify-center gap-1 min-h-7 px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS} ${
+                      className={`inline-flex items-center justify-center gap-1 min-h-7 px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap cursor-pointer motion-safe:transition-colors ${FOCUS_RING_CLS} ${
                         active
                           ? 'bg-[#FFFDFA] text-[#B35B3D] border border-[#E2BFA9] shadow-2xs'
                           : 'text-[#6E6259] hover:text-[#2C2520] border border-transparent'

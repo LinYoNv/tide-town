@@ -1089,10 +1089,12 @@ export function isImageGenConfigReady(
           nai_native?: boolean;
           sta1n?: boolean;
           gpt_image?: boolean;
+          moss_image?: boolean;
         };
         sta1n?: { base_url?: string; has_token?: boolean };
         nai_native?: { has_api_key?: boolean };
         gpt_image?: { has_api_key?: boolean };
+        moss_image?: { has_api_key?: boolean };
       }
     | null
     | undefined,
@@ -1102,8 +1104,10 @@ export function isImageGenConfigReady(
   const sta1nReady = configured?.sta1n ?? Boolean(config.sta1n?.has_token && config.sta1n?.base_url?.trim());
   const naiReady = configured?.nai_native ?? Boolean(config.nai_native?.has_api_key);
   const gptReady = configured?.gpt_image ?? Boolean(config.gpt_image?.has_api_key);
-  if (config.active_backend === 'sta1n') return sta1nReady || naiReady || gptReady;
-  if (config.active_backend === 'nai_native') return naiReady || sta1nReady || gptReady;
-  if (config.active_backend === 'gpt_image') return gptReady || naiReady || sta1nReady;
-  return sta1nReady || naiReady || gptReady;
+  const mossReady = configured?.moss_image ?? Boolean(config.moss_image?.has_api_key);
+  if (config.active_backend === 'sta1n') return sta1nReady || naiReady || gptReady || mossReady;
+  if (config.active_backend === 'nai_native') return naiReady || sta1nReady || gptReady || mossReady;
+  if (config.active_backend === 'gpt_image') return gptReady || naiReady || sta1nReady || mossReady;
+  if (config.active_backend === 'moss_image') return mossReady || naiReady || sta1nReady || gptReady;
+  return sta1nReady || naiReady || gptReady || mossReady;
 }

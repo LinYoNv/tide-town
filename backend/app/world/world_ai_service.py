@@ -1,7 +1,7 @@
 """AI world planner and serial batch map-asset generation queue.
 
 Responsibilities:
-- Build map-safe generation overrides across ``nai_native`` / ``sta1n`` / ``gpt_image``:
+- Build map-safe generation overrides across ``nai_native`` / ``sta1n`` / ``gpt_image`` / ``moss_image``:
   strictly landscape aspect ratios, explicit ``artist_tags`` override suppressing
   character ``artist_slots`` / portrait tags, and deduplicated map negative prompts.
 - ``ai_plan_world``: generate a validated ``tide-town-world-pack`` (``schema_version: 1``)
@@ -34,7 +34,7 @@ from typing import Any
 
 from app.config import AppError
 from app.db.database import utc_now_iso
-from app.image_gen.types import IMAGE_GEN_BACKENDS
+from app.image_gen.types import IMAGE_GEN_BACKENDS, MOSS_MAX_NEGATIVE_CHARS
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +230,12 @@ def _split_top_level_tags(raw: str) -> list[str]:
     return tokens
 
 
-def _merge_negative_prompts(base_neg: str, extra_neg: str) -> str:
+def _merge_negative_prompts(
+    base_neg: str,
+    extra_neg: str,
+    *,
+    max_chars: int = _MAX_NEGATIVE_PROMPT_CHARS,
+) -> str:
     """Deduplicate and merge map base negative prompt with optional world negative prompt."""
     merged: list[str] = []
     seen: set[str] = set()
@@ -242,8 +247,10 @@ def _merge_negative_prompts(base_neg: str, extra_neg: str) -> str:
             seen.add(norm_key)
             merged.append(tok)
     result = ", ".join(merged)
-    if len(result) > _MAX_NEGATIVE_PROMPT_CHARS:
-        result = result[:_MAX_NEGATIVE_PROMPT_CHARS].rstrip(" ,")
+    if len(result) > max_chars:
+        prefix = result[:max_chars]
+        last_comma = prefix.rfind(",")
+        result = (prefix[:last_comma] if last_comma > 0 else prefix).rstrip(" ,")
     return result
 
 
@@ -256,10 +263,12 @@ def build_map_generation_overrides(
 ) -> dict[str, Any]:
     """Build landscape, character-slot-free ``ImageGenService`` overrides for map assets.
 
-    - ``town_bg`` / ``town_bg_night`` / ``place_floorplan`` -> NAI ``1344x768``,
+    - ``town_bg`` / ``town_bg_night`` / ``place_floorplan`` -> NAI/MOSS ``1344x768`` (16-aligned, <=2K),
       ``sta1n`` ``size_tier="横图"``, ``gpt_image`` ``size="1536x1024"``.
-    - ``room_bg`` / ``place_cover`` -> NAI ``1216x832``,
+    - ``room_bg`` / ``place_cover`` -> NAI/MOSS ``1216x832`` (16-aligned, <=2K),
       ``sta1n`` ``size_tier="横图"``, ``gpt_image`` ``size="1536x1024"``.
+    - For ``moss_image`` (and generic overrides), sets ``moss_image={"size": ..., "enable_char_reference": False}``
+      and ``moss_disable_edit_loras=True`` to guarantee zero character references or edit LoRAs on map assets.
     - Always sets explicit ``artist_tags`` (empty string when ``world_visual_style`` is blank)
       and ``enable_artist_slots=False`` to completely prevent portrait artist-slot leakage.
     - Deduplicates ``DEFAULT_MAP_NEGATIVE_PROMPT`` with ``world_negative_prompt``.
@@ -279,8 +288,13 @@ def build_map_generation_overrides(
     clean_extra_neg = (
         (world_negative_prompt or "").strip() if isinstance(world_negative_prompt, str) else ""
     )
-    merged_negative = _merge_negative_prompts(DEFAULT_MAP_NEGATIVE_PROMPT, clean_extra_neg)
     clean_backend = (backend or "").strip().lower() if isinstance(backend, str) else ""
+    neg_limit = MOSS_MAX_NEGATIVE_CHARS if clean_backend == "moss_image" else _MAX_NEGATIVE_PROMPT_CHARS
+    merged_negative = _merge_negative_prompts(
+        DEFAULT_MAP_NEGATIVE_PROMPT,
+        clean_extra_neg,
+        max_chars=neg_limit,
+    )
 
     overrides: dict[str, Any] = {
         "width": width,
@@ -299,6 +313,14 @@ def build_map_generation_overrides(
         overrides["backend"] = "gpt_image"
         overrides["size"] = "1536x1024"
         overrides["gpt_image"] = {"size": "1536x1024"}
+    elif clean_backend == "moss_image":
+        overrides["backend"] = "moss_image"
+        overrides["size"] = f"{width}x{height}"
+        overrides["moss_image"] = {
+            "size": f"{width}x{height}",
+            "enable_char_reference": False,
+        }
+        overrides["moss_disable_edit_loras"] = True
     elif clean_backend == "nai_native":
         overrides["backend"] = "nai_native"
     else:
@@ -306,17 +328,23 @@ def build_map_generation_overrides(
         overrides["size"] = "1536x1024"
         overrides["sta1n"] = {"size_tier": "横图"}
         overrides["gpt_image"] = {"size": "1536x1024"}
+        overrides["moss_image"] = {
+            "size": f"{width}x{height}",
+            "enable_char_reference": False,
+        }
+        overrides["moss_disable_edit_loras"] = True
 
     return overrides
 
 
 def augment_prompt_for_backend(prompt: str, backend: str, role: str = "") -> str:
-    """Adapt positive prompt for target image backend (notably ``gpt_image`` which ignores negative_prompt)."""
+    """Adapt positive prompt for target image backend (``gpt_image`` ignores negative_prompt;
+    ``moss_image`` default ``medium`` tier runs at ``cfg=1`` where negative_prompt is inactive)."""
     cleaned = (prompt or "").strip()
     if not cleaned:
         return ""
     clean_backend = (backend or "").strip().lower()
-    if clean_backend != "gpt_image":
+    if clean_backend not in ("gpt_image", "moss_image"):
         return cleaned
 
     if "no people, no characters, no text, no watermark, no ui overlay" in cleaned.lower():

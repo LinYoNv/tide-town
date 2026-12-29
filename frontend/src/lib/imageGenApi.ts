@@ -1,7 +1,56 @@
 import { apiRequest, buildApiUrl, extractCharReferenceFields } from './api';
+import {
+  DEFAULT_MOSS_BASE_URL,
+  DEFAULT_MOSS_IMAGE_CONFIG,
+  DEFAULT_MOSS_MODEL,
+  DEFAULT_MOSS_SIZE,
+  MOSS_DEFAULT_MODELS,
+  MOSS_MAX_LORA_MIX,
+  MOSS_POST_FIELDS,
+  MOSS_QUICK_BASE_URLS,
+  MOSS_SAMPLERS,
+  MOSS_SCHEDULERS,
+  MOSS_SIZE_PRESETS,
+  normalizeMossQuality,
+  type MossDetailLevel,
+  type MossGroupPreset,
+  type MossImageBackendConfig,
+  type MossLoraCatalogItem,
+  type MossLoraCatalogResponse,
+  type MossLoraCategory,
+  type MossLoraSelection,
+  type MossNegativePreset,
+  type MossPostConfig,
+  type MossPostFieldKey,
+  type MossQuality,
+  type MossQualityPreset,
+  type MossQuickBaseUrl,
+  type MossSamplerOption,
+  type MossSamplingState,
+  type MossSchedulerOption,
+} from './mossImageHelpers';
 import type { CharReferenceStatusFields } from './types';
 
-export type ImageGenBackend = 'sta1n' | 'nai_native' | 'gpt_image';
+export type {
+  MossDetailLevel,
+  MossGroupPreset,
+  MossImageBackendConfig,
+  MossLoraCatalogItem,
+  MossLoraCatalogResponse,
+  MossLoraCategory,
+  MossLoraSelection,
+  MossNegativePreset,
+  MossPostConfig,
+  MossPostFieldKey,
+  MossQuality,
+  MossQualityPreset,
+  MossQuickBaseUrl,
+  MossSamplerOption,
+  MossSamplingState,
+  MossSchedulerOption,
+};
+
+export type ImageGenBackend = 'sta1n' | 'nai_native' | 'gpt_image' | 'moss_image';
 export type ImageGenKind =
   | 'chat_selfie'
   | 'chat_scene'
@@ -49,6 +98,14 @@ export interface ImageGenPresets {
   gpt_image_formats: string[];
   gpt_image_backgrounds: string[];
   nai_relay_urls: NaiRelayPreset[];
+  moss_models: string[];
+  moss_sizes: string[];
+  moss_qualities: string[];
+  moss_samplers: string[];
+  moss_schedulers: string[];
+  moss_quality_presets: string[];
+  moss_negative_presets: string[];
+  moss_relay_urls: NaiRelayPreset[];
 }
 
 export interface Sta1nBackendConfig {
@@ -83,6 +140,7 @@ export interface ConfiguredImageGenBackends {
   nai_native: boolean;
   sta1n: boolean;
   gpt_image: boolean;
+  moss_image?: boolean;
 }
 
 export interface GptImageBackendConfig {
@@ -106,6 +164,7 @@ export interface ImageGenConfig {
   sta1n: Sta1nBackendConfig;
   nai_native: NaiNativeBackendConfig;
   gpt_image: GptImageBackendConfig;
+  moss_image: MossImageBackendConfig;
   configured_backends?: ConfiguredImageGenBackends;
   artist_preset: string;
   custom_artist: string;
@@ -164,6 +223,42 @@ export interface GptImageConfigPatch {
   proxy_url?: string;
 }
 
+export interface MossImageConfigPatch {
+  base_url?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  model?: string;
+  group?: string;
+  size?: string;
+  quality?: MossQuality | string;
+  quality_preset?: MossQualityPreset | string;
+  negative_preset?: MossNegativePreset | string;
+  negative_prompt?: string;
+  seed?: number;
+  steps?: number | null;
+  cfg?: number | null;
+  shift?: number | null;
+  sampler?: string;
+  scheduler?: string;
+  detail_amount?: number | null;
+  post?: MossPostConfig;
+  edit_strength?: number | null;
+  auto_high_on_edit?: boolean;
+  enable_char_reference?: boolean;
+  enable_user_char_reference?: boolean;
+  loras?: MossLoraSelection[];
+  lora_catalog_version?: string;
+  proxy_url?: string;
+}
+
+export interface MossLoraFetchRequest {
+  base_url?: string;
+  api_key?: string;
+  model?: string;
+  group?: string;
+  proxy_url?: string;
+}
+
 export interface ImageGenConfigUpdatePayload {
   enabled?: boolean;
   active_backend?: ImageGenBackend;
@@ -172,6 +267,7 @@ export interface ImageGenConfigUpdatePayload {
   sta1n?: Sta1nConfigPatch;
   nai_native?: NaiNativeConfigPatch;
   gpt_image?: GptImageConfigPatch;
+  moss_image?: MossImageConfigPatch;
   artist_preset?: string;
   custom_artist?: string;
   enable_artist_slots?: boolean;
@@ -346,6 +442,12 @@ export const FALLBACK_NAI_RELAY_PRESETS: NaiRelayPreset[] = [
   { id: 'official', label: '官方 NAI', base_url: 'https://image.novelai.net' },
 ];
 
+export const FALLBACK_MOSS_RELAY_PRESETS: NaiRelayPreset[] = MOSS_QUICK_BASE_URLS.map((item) => ({
+  id: item.id,
+  label: item.label,
+  base_url: item.url,
+}));
+
 export const FALLBACK_IMAGE_GEN_PRESETS: ImageGenPresets = {
   artists: FALLBACK_ARTIST_PRESETS,
   default_artist_slots: FALLBACK_DEFAULT_ARTIST_SLOTS,
@@ -398,6 +500,14 @@ export const FALLBACK_IMAGE_GEN_PRESETS: ImageGenPresets = {
   gpt_image_formats: ['png', 'webp', 'jpeg'],
   gpt_image_backgrounds: ['auto', 'opaque', 'transparent'],
   nai_relay_urls: FALLBACK_NAI_RELAY_PRESETS,
+  moss_models: [...MOSS_DEFAULT_MODELS],
+  moss_sizes: [...MOSS_SIZE_PRESETS],
+  moss_qualities: ['medium', 'high', 'max'],
+  moss_samplers: MOSS_SAMPLERS.map((s) => s.value),
+  moss_schedulers: MOSS_SCHEDULERS.map((s) => s.value),
+  moss_quality_presets: ['none', 'default'],
+  moss_negative_presets: ['none', 'default', 'clean'],
+  moss_relay_urls: FALLBACK_MOSS_RELAY_PRESETS,
 };
 
 export const DEFAULT_IMAGE_GEN_CONFIG: ImageGenConfig = {
@@ -441,10 +551,16 @@ export const DEFAULT_IMAGE_GEN_CONFIG: ImageGenConfig = {
     background: 'auto',
     proxy_url: '',
   },
+  moss_image: {
+    ...DEFAULT_MOSS_IMAGE_CONFIG,
+    post: {},
+    loras: [],
+  },
   configured_backends: {
     nai_native: false,
     sta1n: false,
     gpt_image: false,
+    moss_image: false,
   },
   artist_preset: 'kr_fresh',
   custom_artist: '',
@@ -528,9 +644,16 @@ function asNumber(val: unknown, fallback: number): number {
 }
 
 function asNullableNumber(val: unknown): number | null {
-  if (val === null || val === undefined || val === '') return null;
+  if (val === null || val === undefined || typeof val === 'boolean') return null;
+  if (typeof val === 'string' && val.trim() === '') return null;
   const parsed = Number(val);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function asNullablePositiveInt(val: unknown): number | null {
+  const parsed = asNullableNumber(val);
+  if (parsed === null || !Number.isInteger(parsed) || parsed < 1) return null;
+  return parsed;
 }
 
 function asStringArray(val: unknown, fallback: string[]): string[] {
@@ -542,10 +665,76 @@ function asStringArray(val: unknown, fallback: string[]): string[] {
 }
 
 function normalizeBackend(val: unknown): ImageGenBackend {
-  if (val === 'sta1n' || val === 'nai_native' || val === 'gpt_image') {
+  if (val === 'sta1n' || val === 'nai_native' || val === 'gpt_image' || val === 'moss_image') {
     return val;
   }
   return 'sta1n';
+}
+
+function normalizeMossQualityPreset(val: unknown): MossQualityPreset {
+  return typeof val === 'string' && val.trim().toLowerCase() === 'default' ? 'default' : 'none';
+}
+
+function normalizeMossNegativePreset(val: unknown): MossNegativePreset {
+  const cleaned = typeof val === 'string' ? val.trim().toLowerCase() : '';
+  if (cleaned === 'default' || cleaned === 'clean') return cleaned;
+  return 'none';
+}
+
+function normalizeMossPost(raw: unknown): MossPostConfig {
+  const rec = asRecord(raw);
+  const cleaned: MossPostConfig = {};
+  for (const field of MOSS_POST_FIELDS) {
+    const val = asNullableNumber(rec[field.key]);
+    if (val !== null && val > 0) {
+      cleaned[field.key] = Math.min(1, Math.round(val * 10000) / 10000);
+    }
+  }
+  return cleaned;
+}
+
+function normalizeMossLoras(raw: unknown): MossLoraSelection[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MossLoraSelection[] = [];
+  const seenSlots = new Set<number>();
+
+  for (const entry of raw) {
+    if (out.length >= MOSS_MAX_LORA_MIX) break;
+    const rec = asRecord(entry);
+    const slot = asNullablePositiveInt(rec.slot);
+    if (slot === null || seenSlots.has(slot)) continue;
+    seenSlots.add(slot);
+
+    const rawKind = asString(rec.kind, 'standard').trim().toLowerCase() || 'standard';
+    const isEdit = rawKind === 'edit';
+    const defaultStrength = isEdit ? 1 : 0.6;
+    const parsedStrength = asNullableNumber(rec.strength);
+    let strength: number;
+    if (parsedStrength === null || parsedStrength === 0) {
+      strength = defaultStrength;
+    } else if (isEdit && parsedStrength < 0) {
+      strength = defaultStrength;
+    } else {
+      strength = Math.max(-2, Math.min(2, Math.round(parsedStrength * 10000) / 10000));
+    }
+
+    const name = asString(rec.name).trim();
+    const scope = asString(rec.scope, 'public').trim().toLowerCase() || 'public';
+    const rawEditFormat = asString(rec.edit_format).trim();
+    const maxReferences = asNullablePositiveInt(rec.max_references);
+
+    out.push({
+      slot,
+      strength,
+      ...(name ? { name } : {}),
+      kind: rawKind,
+      scope,
+      edit_format: rawEditFormat || null,
+      max_references: maxReferences,
+    });
+  }
+
+  return out;
 }
 
 function normalizeArtistPresets(raw: unknown): ArtistPreset[] {
@@ -590,8 +779,11 @@ function normalizeArtistSlots(
   return out.length > 0 ? out : fallback.map((s) => ({ ...s }));
 }
 
-function normalizeRelayPresets(raw: unknown): NaiRelayPreset[] {
-  if (!Array.isArray(raw)) return FALLBACK_NAI_RELAY_PRESETS;
+function normalizeRelayPresets(
+  raw: unknown,
+  fallback: NaiRelayPreset[] = FALLBACK_NAI_RELAY_PRESETS,
+): NaiRelayPreset[] {
+  if (!Array.isArray(raw)) return fallback;
   const out: NaiRelayPreset[] = [];
   for (let i = 0; i < raw.length; i += 1) {
     const rec = asRecord(raw[i]);
@@ -607,7 +799,7 @@ function normalizeRelayPresets(raw: unknown): NaiRelayPreset[] {
       });
     }
   }
-  return out.length > 0 ? out : FALLBACK_NAI_RELAY_PRESETS;
+  return out.length > 0 ? out : fallback;
 }
 
 function normalizePresets(rawInput: unknown): ImageGenPresets {
@@ -659,6 +851,30 @@ function normalizePresets(rawInput: unknown): ImageGenPresets {
     ),
     nai_relay_urls: normalizeRelayPresets(
       raw.nai_relay_urls ?? raw.relay_urls ?? raw.nai_relays ?? raw.nai_presets,
+      FALLBACK_NAI_RELAY_PRESETS,
+    ),
+    moss_models: asStringArray(raw.moss_models, FALLBACK_IMAGE_GEN_PRESETS.moss_models),
+    moss_sizes: asStringArray(
+      raw.moss_sizes ?? raw.moss_size_presets,
+      FALLBACK_IMAGE_GEN_PRESETS.moss_sizes,
+    ),
+    moss_qualities: asStringArray(raw.moss_qualities, FALLBACK_IMAGE_GEN_PRESETS.moss_qualities),
+    moss_samplers: asStringArray(raw.moss_samplers, FALLBACK_IMAGE_GEN_PRESETS.moss_samplers),
+    moss_schedulers: asStringArray(
+      raw.moss_schedulers,
+      FALLBACK_IMAGE_GEN_PRESETS.moss_schedulers,
+    ),
+    moss_quality_presets: asStringArray(
+      raw.moss_quality_presets,
+      FALLBACK_IMAGE_GEN_PRESETS.moss_quality_presets,
+    ),
+    moss_negative_presets: asStringArray(
+      raw.moss_negative_presets,
+      FALLBACK_IMAGE_GEN_PRESETS.moss_negative_presets,
+    ),
+    moss_relay_urls: normalizeRelayPresets(
+      raw.moss_relay_urls ?? raw.moss_quick_base_urls ?? raw.moss_base_urls,
+      FALLBACK_MOSS_RELAY_PRESETS,
     ),
   };
 }
@@ -669,6 +885,7 @@ export function normalizeImageGenConfig(rawInput: unknown): ImageGenConfig {
   const sta1nRaw = asRecord(cfg.sta1n);
   const naiRaw = asRecord(cfg.nai_native);
   const gptRaw = asRecord(cfg.gpt_image);
+  const mossRaw = asRecord(cfg.moss_image);
   const cacheObj = asRecord(cfg.cache ?? outer.cache ?? cfg.cache_stats ?? outer.cache_stats);
   const presets = normalizePresets(cfg.presets ?? outer.presets);
   const artist_slots = normalizeArtistSlots(cfg.artist_slots, presets.default_artist_slots);
@@ -681,6 +898,7 @@ export function normalizeImageGenConfig(rawInput: unknown): ImageGenConfig {
   const hasSta1nToken = Boolean(sta1nRaw.has_token);
   const hasNaiKey = Boolean(naiRaw.has_api_key ?? naiRaw.has_key);
   const hasGptKey = Boolean(gptRaw.has_api_key ?? gptRaw.has_key);
+  const hasMossKey = Boolean(mossRaw.has_api_key ?? mossRaw.has_key);
   const configuredRaw = asRecord(cfg.configured_backends);
   const configured_backends: ConfiguredImageGenBackends = {
     nai_native:
@@ -690,7 +908,17 @@ export function normalizeImageGenConfig(rawInput: unknown): ImageGenConfig {
         ? Boolean(configuredRaw.sta1n)
         : hasSta1nToken && Boolean(sta1nBaseUrl.trim()),
     gpt_image: configuredRaw.gpt_image !== undefined ? Boolean(configuredRaw.gpt_image) : hasGptKey,
+    moss_image:
+      configuredRaw.moss_image !== undefined ? Boolean(configuredRaw.moss_image) : hasMossKey,
   };
+
+  const rawMossSeed = asNumber(mossRaw.seed, -1);
+  const mossSeed = rawMossSeed < 0 ? -1 : Math.trunc(rawMossSeed);
+  const rawMossSteps = asNullableNumber(mossRaw.steps);
+  const mossSteps = rawMossSteps !== null && rawMossSteps > 0 ? Math.trunc(rawMossSteps) : null;
+  const rawMossDetail = asNullableNumber(mossRaw.detail_amount);
+  const mossDetail =
+    rawMossDetail === null || Math.abs(rawMossDetail) < 1e-6 ? null : rawMossDetail;
 
   return {
     enabled: Boolean(cfg.enabled),
@@ -743,6 +971,40 @@ export function normalizeImageGenConfig(rawInput: unknown): ImageGenConfig {
       output_format: asString(gptRaw.output_format, 'png'),
       background: asString(gptRaw.background, 'auto'),
       proxy_url: asString(gptRaw.proxy_url, ''),
+    },
+    moss_image: {
+      base_url: asString(mossRaw.base_url, DEFAULT_MOSS_BASE_URL).trim() || DEFAULT_MOSS_BASE_URL,
+      has_api_key: hasMossKey,
+      api_key_hint: asNullableString(
+        mossRaw.api_key_hint ?? mossRaw.key_hint ?? mossRaw.api_key_masked,
+      ),
+      model: asString(mossRaw.model, DEFAULT_MOSS_MODEL).trim() || DEFAULT_MOSS_MODEL,
+      group: asString(mossRaw.group, ''),
+      size: asString(mossRaw.size, DEFAULT_MOSS_SIZE).trim() || DEFAULT_MOSS_SIZE,
+      quality: normalizeMossQuality(asString(mossRaw.quality, 'medium')),
+      quality_preset: normalizeMossQualityPreset(mossRaw.quality_preset),
+      negative_preset: normalizeMossNegativePreset(mossRaw.negative_preset),
+      negative_prompt: asString(mossRaw.negative_prompt, ''),
+      seed: mossSeed,
+      steps: mossSteps,
+      cfg: asNullableNumber(mossRaw.cfg),
+      shift: asNullableNumber(mossRaw.shift),
+      sampler: asString(mossRaw.sampler, '').trim(),
+      scheduler: asString(mossRaw.scheduler, '').trim(),
+      detail_amount: mossDetail,
+      post: normalizeMossPost(mossRaw.post),
+      edit_strength: asNullableNumber(mossRaw.edit_strength),
+      auto_high_on_edit:
+        mossRaw.auto_high_on_edit === undefined ? true : Boolean(mossRaw.auto_high_on_edit),
+      enable_char_reference:
+        mossRaw.enable_char_reference === undefined ? true : Boolean(mossRaw.enable_char_reference),
+      enable_user_char_reference:
+        mossRaw.enable_user_char_reference === undefined
+          ? false
+          : Boolean(mossRaw.enable_user_char_reference),
+      loras: normalizeMossLoras(mossRaw.loras),
+      lora_catalog_version: asString(mossRaw.lora_catalog_version, '').trim(),
+      proxy_url: asString(mossRaw.proxy_url, ''),
     },
     configured_backends,
     artist_preset: asString(cfg.artist_preset, 'kr_fresh') || 'kr_fresh',
@@ -829,6 +1091,68 @@ export function normalizeImageGenQuotaResponse(rawInput: unknown): ImageGenQuota
   };
 }
 
+export function normalizeMossLoraCatalogResponse(rawInput: unknown): MossLoraCatalogResponse {
+  const raw = asRecord(rawInput);
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const items: MossLoraCatalogItem[] = [];
+  const seenSlots = new Set<number>();
+
+  for (const entry of rawItems) {
+    const rec = asRecord(entry);
+    const slot = asNullablePositiveInt(rec.slot);
+    if (slot === null || seenSlots.has(slot)) continue;
+    seenSlots.add(slot);
+
+    const kind = asString(rec.kind, 'standard').trim().toLowerCase() || 'standard';
+    const scope = asString(rec.scope, 'public').trim().toLowerCase() || 'public';
+    const rawDefaultStrength = asNullableNumber(rec.default_strength);
+    const defaultStrength =
+      rawDefaultStrength !== null && rawDefaultStrength !== 0
+        ? rawDefaultStrength
+        : kind === 'edit'
+          ? 1
+          : 0.6;
+    const rawEditFormat = asString(rec.edit_format).trim();
+    const incompatible = Array.isArray(rec.incompatible)
+      ? rec.incompatible
+          .map((item) => (typeof item === 'string' ? item.trim() : ''))
+          .filter((item) => item.length > 0)
+      : [];
+
+    items.push({
+      slot,
+      name: asString(rec.name).trim(),
+      available: rec.available === undefined ? true : Boolean(rec.available),
+      default_strength: defaultStrength,
+      scope,
+      kind,
+      edit_format: rawEditFormat || null,
+      min_references: asNullablePositiveInt(rec.min_references),
+      max_references: asNullablePositiveInt(rec.max_references),
+      incompatible,
+    });
+  }
+
+  const computedPublic = items.filter((item) => item.scope !== 'hidden').length;
+  const computedHidden = items.filter((item) => item.scope === 'hidden').length;
+  const computedEdit = items.filter((item) => item.kind === 'edit').length;
+  const rawMaxMix = asNullablePositiveInt(raw.max_mix);
+
+  return {
+    ok: raw.ok === undefined ? items.length > 0 : Boolean(raw.ok),
+    model: asString(raw.model, DEFAULT_MOSS_MODEL).trim() || DEFAULT_MOSS_MODEL,
+    group: asString(raw.group, '').trim(),
+    catalog_version: asString(raw.catalog_version, '').trim(),
+    max_mix: rawMaxMix ?? MOSS_MAX_LORA_MIX,
+    total: asNumber(raw.total, items.length),
+    public_count: raw.public_count !== undefined ? asNumber(raw.public_count, computedPublic) : computedPublic,
+    hidden_count: raw.hidden_count !== undefined ? asNumber(raw.hidden_count, computedHidden) : computedHidden,
+    edit_count: raw.edit_count !== undefined ? asNumber(raw.edit_count, computedEdit) : computedEdit,
+    items,
+    message: asString(raw.message ?? raw.error, ''),
+  };
+}
+
 export function normalizeImageGenHistoryItem(rawInput: unknown): ImageGenHistoryItem {
   const raw = asRecord(rawInput);
   const assetId = asString(raw.asset_id ?? raw.id);
@@ -902,6 +1226,16 @@ export async function querySta1nQuota(
     body: JSON.stringify(payload ?? {}),
   });
   return normalizeImageGenQuotaResponse(raw);
+}
+
+export async function fetchMossLoras(
+  payload?: MossLoraFetchRequest,
+): Promise<MossLoraCatalogResponse> {
+  const raw = await apiRequest<unknown>('/api/image-gen/moss/loras', {
+    method: 'POST',
+    body: JSON.stringify(payload ?? {}),
+  });
+  return normalizeMossLoraCatalogResponse(raw);
 }
 
 export async function getImageGenHistory(
@@ -1025,6 +1359,7 @@ export const imageGenApi = {
   updateConfig: updateImageGenConfig,
   testGenerate: testImageGen,
   queryQuota: querySta1nQuota,
+  fetchMossLoras,
   getHistory: getImageGenHistory,
   setAssetPinned: setImageGenAssetPinned,
   deleteAsset: deleteImageGenAsset,

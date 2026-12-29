@@ -300,8 +300,10 @@ export interface WardrobePendingGiftClaimResult {
 
 export type WardrobeRefImageStyle = 'item_display' | 'character_tryon';
 
+export type WardrobeBackendOverride = 'nai_native' | 'sta1n' | 'gpt_image' | 'moss_image';
+
 export interface GenerateWardrobeItemRefImagePayload {
-  backend_override?: 'nai_native' | 'sta1n' | 'gpt_image' | null;
+  backend_override?: WardrobeBackendOverride | null;
   style?: WardrobeRefImageStyle;
 }
 
@@ -322,7 +324,7 @@ export interface GenerateWardrobeTryonPayload {
   visual_tags?: string;
   category?: WardrobeCategory | string | null;
   auto_recognize?: boolean;
-  backend_override?: 'nai_native' | 'sta1n' | 'gpt_image' | null;
+  backend_override?: WardrobeBackendOverride | null;
 }
 
 export interface WardrobeTryonRecognized {
@@ -363,7 +365,7 @@ export interface GenerateWardrobeTryonResponse {
 
 export interface GenerateDailyOutfitPreviewPayload {
   character_id: string;
-  backend_override?: 'nai_native' | 'sta1n' | 'gpt_image' | null;
+  backend_override?: WardrobeBackendOverride | null;
   date?: string;
 }
 

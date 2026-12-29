@@ -60,6 +60,8 @@ from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.image_gen.types import (
     DEFAULT_NEGATIVE_PROMPT,
     MAX_DIRECTOR_REFERENCE_IMAGES,
+    MOSS_MAX_NEGATIVE_CHARS,
+    MOSS_MAX_REFERENCES,
     NAI_CHAR_REF_DEFAULT_FIDELITY,
     NAI_CHAR_REF_DEFAULT_STRENGTH,
     ImageGenRequest,
@@ -1686,7 +1688,7 @@ def _build_image_system_prompt(
             "并严禁省略人物或引入 `no humans` / 水彩绘本/俯视平面图等破坏角色画风的词。"
         )
 
-    # Natural-language English prompt for gpt_image
+    # Natural-language English prompt for gpt_image / moss_image
     if clean_visual_style:
         genre_part = f", genre: {clean_genre}" if clean_genre else ""
         gpt_world_setting = (
@@ -2218,7 +2220,7 @@ def _sanitize_generated_prompt(
     if backend_type in ("sta1n", "nai_native"):
         return _sanitize_nai_tags(text, mode=mode, framing_mode=framing_mode)
 
-    # gpt_image: clean natural-language paragraph
+    # gpt_image / moss_image: clean natural-language paragraph
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -5702,6 +5704,7 @@ def _build_primary_reference_plan(
     raw_cfg: dict[str, Any],
     effective_mode: str,
     framing_mode: str,
+    backend_type: str = "nai_native",
 ) -> _PrimaryReferencePlan:
     """Resolve Case A (try-on single-image replacement) vs Case B (default portrait + outfit-change guard).
 
@@ -5712,7 +5715,8 @@ def _build_primary_reference_plan(
     - Case B: falls back to character's default portrait (``role="character"``, ``source_tag="character_default"``);
       when wearing an explicit non-default outfit, softens V4.5 ``fidelity = min(cfg_fidelity, 0.60)``, softens
       solo ``strength = min(cfg_strength, 0.82)``, and appends non-overlapping default-outfit exclusion tags to
-      ``negative_prompt``.
+      ``negative_prompt`` (using ``moss_image.negative_prompt`` capped at 800 chars for ``moss_image`` without
+      mixing in NAI ``DEFAULT_NEGATIVE_PROMPT``).
     """
     is_two_person = effective_mode == "scene" and framing_mode == "two_person"
     cfg_strength, cfg_fidelity = _resolve_nai_char_ref_defaults(raw_cfg)
@@ -5798,13 +5802,43 @@ def _build_primary_reference_plan(
     if has_explicit_outfit:
         excluded_tags = _extract_default_outfit_negative_tags(primary_char, primary_outfit)
         if excluded_tags:
-            raw_base_neg = raw_cfg.get("negative_prompt")
-            base_neg = raw_base_neg if isinstance(raw_base_neg, str) else DEFAULT_NEGATIVE_PROMPT
-            merged_negative = _append_negative_prompt_tags(base_neg, excluded_tags)
+            if backend_type == "moss_image":
+                moss_cfg = raw_cfg.get("moss_image") if isinstance(raw_cfg.get("moss_image"), dict) else {}
+                raw_moss_neg = moss_cfg.get("negative_prompt")
+                base_neg = raw_moss_neg.strip() if isinstance(raw_moss_neg, str) else ""
+                if len(base_neg) > MOSS_MAX_NEGATIVE_CHARS:
+                    logger.warning(
+                        "Truncating oversized moss_image.negative_prompt (%d -> <=%d chars) "
+                        "before Case B outfit exclusion (char=%s)",
+                        len(base_neg),
+                        MOSS_MAX_NEGATIVE_CHARS,
+                        char_id,
+                    )
+                    prefix = base_neg[:MOSS_MAX_NEGATIVE_CHARS]
+                    last_comma = max(prefix.rfind(","), prefix.rfind("，"))
+                    base_neg = (prefix[:last_comma] if last_comma > 0 else prefix).rstrip(" ,，").strip()
+                merged_negative = _append_negative_prompt_tags(
+                    base_neg,
+                    excluded_tags,
+                    max_chars=MOSS_MAX_NEGATIVE_CHARS,
+                )
+            elif backend_type in ("sta1n", "nai_native"):
+                raw_base_neg = raw_cfg.get("negative_prompt")
+                base_neg = raw_base_neg if isinstance(raw_base_neg, str) else DEFAULT_NEGATIVE_PROMPT
+                merged_negative = _append_negative_prompt_tags(base_neg, excluded_tags)
+            else:
+                logger.debug(
+                    "Skipping Case B default-outfit negative_prompt merge for backend=%s "
+                    "(char=%s excluded_tags=%s)",
+                    backend_type,
+                    char_id,
+                    excluded_tags,
+                )
             logger.info(
-                "Case B outfit-change fallback active (char=%s mode=%s framing=%s has_default_ref=%s "
-                "excluded_default_outfit_tags=%s)",
+                "Case B outfit-change fallback active (char=%s backend=%s mode=%s framing=%s "
+                "has_default_ref=%s excluded_default_outfit_tags=%s)",
                 char_id,
+                backend_type,
                 effective_mode,
                 framing_mode,
                 bool(default_refs),
@@ -5812,8 +5846,10 @@ def _build_primary_reference_plan(
             )
         elif default_refs:
             logger.info(
-                "Case B outfit-change fallback active (char=%s mode=%s framing=%s strength=%s fidelity=%s)",
+                "Case B outfit-change fallback active (char=%s backend=%s mode=%s framing=%s "
+                "strength=%s fidelity=%s)",
                 char_id,
+                backend_type,
                 effective_mode,
                 framing_mode,
                 specs[0].strength if specs else None,
@@ -5960,12 +5996,15 @@ async def _apply_user_reference_gate(
     1. ``effective_mode == "scene"``
     2. ``composed.framing_mode == "two_person"``
     3. ``composed.includes_protagonist is True``
-    4. Active backend is ``nai_native`` with ``enable_char_reference=True``,
-       ``enable_user_char_reference=True``, and a 4.5+/5 model supporting ``director_reference_*``
+    4. Active backend supports multi-reference character consistency:
+       - ``nai_native`` with ``enable_char_reference=True``, ``enable_user_char_reference=True``,
+         and a 4.5+/5 model supporting ``director_reference_*``; OR
+       - ``moss_image`` with ``enable_char_reference=True`` and ``enable_user_char_reference=True``.
     5. ``user_persona.ref_image_asset_id`` is non-empty and loads valid image bytes.
 
     Preserves strict order ``[primary_char_ref, user_ref]`` (or ``[user_ref]`` if primary has none),
-    bounded by ``MAX_DIRECTOR_REFERENCE_IMAGES``, and logs every skipped/gated branch clearly.
+    bounded by ``MAX_DIRECTOR_REFERENCE_IMAGES`` / ``MOSS_MAX_REFERENCES``, and logs every
+    skipped/gated branch clearly.
     """
     refs = list(primary_ref_images)
     if not (
@@ -5989,15 +6028,63 @@ async def _apply_user_reference_gate(
         return refs, False
 
     has_appearance_tags = bool(user_persona.get("appearance_tags"))
-    nai_cfg = raw_cfg.get("nai_native") if isinstance(raw_cfg.get("nai_native"), dict) else {}
-    enable_char_ref = bool(nai_cfg.get("enable_char_reference", True))
-    enable_user_char_ref = bool(nai_cfg.get("enable_user_char_reference", False))
-    effective_nai_model = _resolve_effective_nai_model(raw_cfg)
+
+    if backend_type == "moss_image":
+        moss_cfg = raw_cfg.get("moss_image") if isinstance(raw_cfg.get("moss_image"), dict) else {}
+        enable_char_ref = bool(moss_cfg.get("enable_char_reference", True))
+        enable_user_char_ref = bool(moss_cfg.get("enable_user_char_reference", False))
+
+        if not enable_char_ref:
+            logger.info(
+                "Skipping protagonist pixel reference image (message_id=%s asset_id=%s): "
+                "moss_image.enable_char_reference=False; relying on appearance_tags/persona only "
+                "(has_appearance_tags=%s)",
+                message_id,
+                user_asset_id,
+                has_appearance_tags,
+            )
+            return refs, False
+
+        if not enable_user_char_ref:
+            logger.info(
+                "Skipping protagonist pixel reference image (message_id=%s asset_id=%s): "
+                "moss_image.enable_user_char_reference=False; injected appearance_tags/persona text only "
+                "(has_appearance_tags=%s)",
+                message_id,
+                user_asset_id,
+                has_appearance_tags,
+            )
+            return refs, False
+
+        if len(refs) >= MOSS_MAX_REFERENCES:
+            logger.warning(
+                "Skipping protagonist pixel reference image (message_id=%s asset_id=%s): "
+                "reference_images already reached MOSS_MAX_REFERENCES=%d",
+                message_id,
+                user_asset_id,
+                MOSS_MAX_REFERENCES,
+            )
+            return refs, False
+
+        user_ref = _load_user_reference_image(settings, user_persona)
+        if user_ref is None:
+            return refs, False
+
+        refs.append(user_ref)
+        logger.info(
+            "Appended protagonist pixel reference image to MOSS edit reference_images "
+            "(message_id=%s asset_id=%s total_refs=%d primary_has_ref=%s)",
+            message_id,
+            user_asset_id,
+            len(refs),
+            len(primary_ref_images) > 0,
+        )
+        return refs, True
 
     if backend_type != "nai_native":
         logger.info(
             "Skipping protagonist pixel reference image (message_id=%s asset_id=%s): "
-            "active_backend=%s does not support director_reference; relying on appearance_tags/persona only "
+            "active_backend=%s does not support reference images; relying on appearance_tags/persona only "
             "(has_appearance_tags=%s)",
             message_id,
             user_asset_id,
@@ -6005,6 +6092,11 @@ async def _apply_user_reference_gate(
             has_appearance_tags,
         )
         return refs, False
+
+    nai_cfg = raw_cfg.get("nai_native") if isinstance(raw_cfg.get("nai_native"), dict) else {}
+    enable_char_ref = bool(nai_cfg.get("enable_char_reference", True))
+    enable_user_char_ref = bool(nai_cfg.get("enable_user_char_reference", False))
+    effective_nai_model = _resolve_effective_nai_model(raw_cfg)
 
     if not enable_char_ref:
         logger.info(
@@ -6067,6 +6159,30 @@ async def _apply_user_reference_gate(
     return refs, True
 
 
+def _is_user_reference_allowed_in_config(raw_cfg: dict[str, Any], backend_type: str) -> tuple[bool, str]:
+    """Return ``(allowed, reason)`` for whether ``raw_cfg`` currently permits protagonist pixel reference."""
+    if backend_type == "moss_image":
+        moss_cfg = raw_cfg.get("moss_image") if isinstance(raw_cfg.get("moss_image"), dict) else {}
+        if not bool(moss_cfg.get("enable_char_reference", True)):
+            return False, "moss_image.enable_char_reference=False"
+        if not bool(moss_cfg.get("enable_user_char_reference", False)):
+            return False, "moss_image.enable_user_char_reference=False"
+        return True, "ok"
+
+    if backend_type == "nai_native":
+        nai_cfg = raw_cfg.get("nai_native") if isinstance(raw_cfg.get("nai_native"), dict) else {}
+        if not bool(nai_cfg.get("enable_char_reference", True)):
+            return False, "nai_native.enable_char_reference=False"
+        if not bool(nai_cfg.get("enable_user_char_reference", False)):
+            return False, "nai_native.enable_user_char_reference=False"
+        effective_model = _resolve_effective_nai_model(raw_cfg)
+        if not supports_nai_char_reference(effective_model):
+            return False, f"nai_native.model={effective_model} unsupported"
+        return True, "ok"
+
+    return False, f"backend={backend_type} unsupported"
+
+
 def _build_image_gen_request(
     *,
     prompt: str,
@@ -6074,14 +6190,15 @@ def _build_image_gen_request(
     reference_images: list[tuple[bytes, str]],
     reference_specs: list[ReferenceImageSpec] | None = None,
     negative_prompt: str = "",
+    backend_override: str | None = None,
     framing_mode: str | None = None,
     char_captions: list[dict[str, Any]] | None = None,
     char_reference_strength_override: float | None = None,
     includes_protagonist: bool = False,
     user_reference_included: bool = False,
 ) -> ImageGenRequest:
-    """Construct ``ImageGenRequest`` with optional scene framing, typed ``reference_specs``,
-    customized ``negative_prompt``, NAI ``char_captions``, and strength override."""
+    """Construct ``ImageGenRequest`` with optional scene framing, pinned ``backend_override``,
+    typed ``reference_specs``, customized ``negative_prompt``, NAI ``char_captions``, and strength override."""
     extra: dict[str, Any] = {}
     if framing_mode in _SCENE_FRAMING_MODE_SET:
         extra["scene_framing_mode"] = framing_mode
@@ -6095,6 +6212,8 @@ def _build_image_gen_request(
     req_field_names = {f.name for f in dataclass_fields(ImageGenRequest)}
     if "negative_prompt" in req_field_names and isinstance(negative_prompt, str) and negative_prompt.strip():
         req_kwargs["negative_prompt"] = negative_prompt
+    if "backend_override" in req_field_names and isinstance(backend_override, str) and backend_override.strip():
+        req_kwargs["backend_override"] = backend_override.strip()
     if "reference_specs" in req_field_names and reference_specs:
         req_kwargs["reference_specs"] = list(reference_specs)
     if "char_captions" in req_field_names and char_captions:
@@ -6620,6 +6739,7 @@ async def generate_image_for_message(
             raw_cfg=raw_cfg,
             effective_mode=effective_mode,
             framing_mode=effective_framing_mode,
+            backend_type=backend_type,
         )
         ref_images, user_ref_appended = await _apply_user_reference_gate(
             db,
@@ -6645,6 +6765,41 @@ async def generate_image_for_message(
                 )
             )
 
+        # Re-check latest reference permission immediately before dispatch so concurrent
+        # config toggles during async prompt composition can never leak protagonist photos.
+        if user_ref_appended and callable(getattr(image_gen_service, "get_raw_config", None)):
+            latest_cfg: dict[str, Any] | None = None
+            try:
+                latest_res = image_gen_service.get_raw_config()
+                latest_resolved = await latest_res if inspect.isawaitable(latest_res) else latest_res
+                if isinstance(latest_resolved, dict):
+                    latest_cfg = latest_resolved
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed refreshing image_gen config before dispatch (message_id=%s backend=%s): %s; "
+                    "fail-closed stripping protagonist reference image",
+                    message_id,
+                    backend_type,
+                    type(exc).__name__,
+                )
+            if latest_cfg is None:
+                ref_specs = [spec for spec in ref_specs if spec.source_tag != "user_persona"]
+                ref_images = list(primary_ref_plan.reference_images)
+                user_ref_appended = False
+            else:
+                still_allowed, revoke_reason = _is_user_reference_allowed_in_config(latest_cfg, backend_type)
+                if not still_allowed:
+                    logger.warning(
+                        "Revoked protagonist pixel reference image before dispatch "
+                        "(message_id=%s backend=%s reason=%s)",
+                        message_id,
+                        backend_type,
+                        revoke_reason,
+                    )
+                    ref_specs = [spec for spec in ref_specs if spec.source_tag != "user_persona"]
+                    ref_images = list(primary_ref_plan.reference_images)
+                    user_ref_appended = False
+
         scene_framing_mode = composed.framing_mode if effective_mode == "scene" else None
         effective_includes_protagonist = bool(
             effective_mode == "scene" and composed.includes_protagonist
@@ -6656,6 +6811,7 @@ async def generate_image_for_message(
             reference_images=ref_images,
             reference_specs=ref_specs or None,
             negative_prompt=custom_negative_prompt,
+            backend_override=backend_type,
             framing_mode=scene_framing_mode,
             char_captions=composed.char_captions,
             char_reference_strength_override=composed.char_reference_strength_override,
@@ -6672,6 +6828,8 @@ async def generate_image_for_message(
             "pinned": False,
         }
         gen_fn = image_gen_service.generate_image
+        if _supports_kwarg(gen_fn, "backend_override"):
+            gen_call_kwargs["backend_override"] = backend_type
         if ref_specs and _supports_kwarg(gen_fn, "reference_specs"):
             gen_call_kwargs["reference_specs"] = ref_specs
         if custom_negative_prompt and _supports_kwarg(gen_fn, "negative_prompt"):

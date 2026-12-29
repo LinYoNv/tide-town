@@ -27,6 +27,7 @@ class ImageGenConfigUpdateRequest(BaseModel):
     sta1n: dict[str, Any] | None = None
     nai_native: dict[str, Any] | None = None
     gpt_image: dict[str, Any] | None = None
+    moss_image: dict[str, Any] | None = None
     nai_params: dict[str, Any] | None = None
     enable_artist_slots: Any = None
     artist_slots: Any = None
@@ -76,6 +77,7 @@ class ImageGenTestRequest(BaseModel):
     sta1n: dict[str, Any] | None = None
     nai_native: dict[str, Any] | None = None
     gpt_image: dict[str, Any] | None = None
+    moss_image: dict[str, Any] | None = None
 
 
 class ImageGenAssetUpdateRequest(BaseModel):
@@ -92,6 +94,18 @@ class ImageGenQuotaRequest(BaseModel):
     bypass_system_proxy: bool | None = None
     request_timeout: int | None = None
     sta1n: dict[str, Any] | None = None
+    overrides: dict[str, Any] | None = None
+
+
+class MossLorasFetchRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    group: str | None = None
+    proxy_url: str | None = None
+    moss_image: dict[str, Any] | None = None
     overrides: dict[str, Any] | None = None
 
 
@@ -166,6 +180,7 @@ async def test_generate_image(
         "sta1n",
         "nai_native",
         "gpt_image",
+        "moss_image",
     ):
         if key in raw_fields and raw_fields[key] is not None:
             merged_overrides[key] = raw_fields[key]
@@ -197,6 +212,22 @@ async def query_sta1n_quota(
             if key in dumped and dumped[key] is not None:
                 overrides[key] = dumped[key]
     return await _get_image_gen_service(request).fetch_sta1n_quota(overrides=overrides or None)
+
+
+@router.post("/moss/loras")
+async def fetch_moss_loras(
+    request: Request,
+    body: MossLorasFetchRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    if body is not None:
+        dumped = body.model_dump(exclude_unset=True)
+        if isinstance(dumped.get("overrides"), dict):
+            overrides.update(dumped["overrides"])
+        for key in ("base_url", "api_key", "model", "group", "proxy_url", "moss_image"):
+            if key in dumped and dumped[key] is not None:
+                overrides[key] = dumped[key]
+    return await _get_image_gen_service(request).fetch_moss_loras(overrides=overrides or None)
 
 
 # ---------------------------------------------------------------------------

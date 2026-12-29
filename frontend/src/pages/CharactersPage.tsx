@@ -68,6 +68,49 @@ type ConfirmDialogState =
   | { kind: 'delete-ref'; character: Character }
   | { kind: 'leave-dirty'; scope: 'edit' | 'create'; actionLabel: string; onConfirm: () => void };
 
+type ConfiguredBackendsState = ConfiguredImageGenBackends & {
+  moss_image?: boolean;
+};
+
+type ImageGenConfigCompat = {
+  active_backend?: string;
+  configured_backends?: {
+    nai_native?: boolean;
+    sta1n?: boolean;
+    gpt_image?: boolean;
+    moss_image?: boolean;
+  };
+  moss_image?: { has_api_key?: boolean };
+};
+
+function pickDefaultRefGenBackend(
+  configured: { nai_native: boolean; moss_image?: boolean; gpt_image: boolean },
+  activeBackend?: string | null,
+): RefGenBackend {
+  if (activeBackend === 'nai_native' && configured.nai_native) return 'nai_native';
+  if (activeBackend === 'moss_image' && configured.moss_image) return 'moss_image';
+  if (activeBackend === 'gpt_image' && configured.gpt_image) return 'gpt_image';
+  if (configured.nai_native) return 'nai_native';
+  if (configured.moss_image) return 'moss_image';
+  if (configured.gpt_image) return 'gpt_image';
+  return 'nai_native';
+}
+
+function formatRefBackendLabel(
+  backendUsed: string | null | undefined,
+  fallback: RefGenBackend,
+): string {
+  const key =
+    backendUsed === 'gpt_image' ||
+    backendUsed === 'nai_native' ||
+    backendUsed === 'moss_image'
+      ? backendUsed
+      : fallback;
+  if (key === 'gpt_image') return 'GPT Image';
+  if (key === 'moss_image') return 'MOSS Image';
+  return 'NAI';
+}
+
 const FOCUS_RING_CLS =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
 const TAB_FOCUS_RING_CLS =
@@ -982,7 +1025,7 @@ export function CharactersPage() {
 
   // Single shared image-gen backend state (shared across CharacterRefDrawer & embedded WardrobePage)
   const [configuredBackends, setConfiguredBackends] =
-    useState<ConfiguredImageGenBackends | null>(null);
+    useState<ConfiguredBackendsState | null>(null);
   const [refGenBackend, setRefGenBackend] = useState<RefGenBackend>('nai_native');
   const [uploadingRefCharId, setUploadingRefCharId] = useState<string | null>(null);
   const [generatingRefCharId, setGeneratingRefCharId] = useState<string | null>(null);
@@ -1046,18 +1089,19 @@ export function CharactersPage() {
       .getConfig()
       .then((cfg) => {
         if (cancelled) return;
-        const configured: ConfiguredImageGenBackends = cfg.configured_backends ?? {
-          nai_native: Boolean(cfg.nai_native?.has_api_key),
-          sta1n: Boolean(cfg.sta1n?.has_token),
-          gpt_image: Boolean(cfg.gpt_image?.has_api_key),
+        const cfgCompat = cfg as ImageGenConfigCompat;
+        const configured: ConfiguredImageGenBackends & { moss_image: boolean } = {
+          nai_native:
+            cfgCompat.configured_backends?.nai_native ?? Boolean(cfg.nai_native?.has_api_key),
+          sta1n: cfgCompat.configured_backends?.sta1n ?? Boolean(cfg.sta1n?.has_token),
+          gpt_image:
+            cfgCompat.configured_backends?.gpt_image ?? Boolean(cfg.gpt_image?.has_api_key),
+          moss_image:
+            cfgCompat.configured_backends?.moss_image ?? Boolean(cfgCompat.moss_image?.has_api_key),
         };
         setConfiguredBackends(configured);
         if (!userPickedBackendRef.current) {
-          if (configured.nai_native) {
-            setRefGenBackend('nai_native');
-          } else if (configured.gpt_image) {
-            setRefGenBackend('gpt_image');
-          }
+          setRefGenBackend(pickDefaultRefGenBackend(configured, cfgCompat.active_backend));
         }
       })
       .catch(() => {
@@ -1588,14 +1632,7 @@ export function CharactersPage() {
         set_as_avatar: !ch.avatar_url,
       });
       await refreshWorld();
-      const usedLabel =
-        res.backend_used === 'gpt_image'
-          ? 'GPT Image'
-          : res.backend_used === 'nai_native'
-            ? 'NAI'
-            : backend === 'gpt_image'
-              ? 'GPT Image'
-              : 'NAI';
+      const usedLabel = formatRefBackendLabel(res.backend_used, backend);
       const msg = `已为「${ch.name}」生成角色参考图（${usedLabel}）`;
       setRefDrawerFeedback({ kind: 'success', text: msg });
       pushToast({ type: 'success', message: msg });
@@ -2205,6 +2242,7 @@ export function CharactersPage() {
         onChangeRefGenBackend={handleSelectRefBackend}
         naiConfigured={configuredBackends ? configuredBackends.nai_native : null}
         gptConfigured={configuredBackends ? configuredBackends.gpt_image : null}
+        mossConfigured={configuredBackends?.moss_image ?? null}
         statusFeedback={refDrawerFeedback}
         uploading={isSelectedUploadingRef}
         generating={isSelectedGeneratingRef}

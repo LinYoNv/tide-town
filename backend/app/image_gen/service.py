@@ -23,9 +23,23 @@ from urllib.parse import urlsplit
 from app.chat.timeline_service import detect_image_magic
 from app.config import AppError, Settings
 from app.db.crypto import SecretManager, mask_secret_tail
-from app.db.database import Database, utc_now_iso
+try:
+    from app.db.database import Database, get_world_switch_generation, utc_now_iso
+except ImportError:  # pragma: no cover - defensive fallback
+    from app.db.database import Database, utc_now_iso
+
+    def get_world_switch_generation(db: Any) -> int:
+        getter = getattr(db, "get_world_switch_generation", None)
+        if callable(getter):
+            try:
+                return int(getter())
+            except Exception:  # noqa: BLE001
+                return 0
+        return 0
+from app.image_gen import moss_image as _moss_image_mod
 from app.image_gen.base import ImageGenError, ImageGenProvider
 from app.image_gen.gpt_image import GptImageProvider
+from app.image_gen.moss_image import MossImageProvider
 from app.image_gen.nai_native import NaiNativeProvider, clear_v5_caption_capability_cache
 from app.image_gen.sta1n import Sta1nProvider
 from app.image_gen.types import (
@@ -34,6 +48,10 @@ from app.image_gen.types import (
     DEFAULT_ARTIST_PRESET_SLOT_IDS,
     DEFAULT_ARTIST_PRESETS,
     DEFAULT_GPT_IMAGE_BASE_URL,
+    DEFAULT_MOSS_BASE_URL,
+    DEFAULT_MOSS_MODEL,
+    DEFAULT_MOSS_QUALITY,
+    DEFAULT_MOSS_SIZE,
     DEFAULT_NAI_BASE_URL,
     DEFAULT_NEGATIVE_PROMPT,
     GPT_IMAGE_API_MODES,
@@ -43,6 +61,25 @@ from app.image_gen.types import (
     GPT_IMAGE_QUALITIES,
     GPT_IMAGE_SIZES,
     IMAGE_GEN_BACKENDS,
+    MOSS_CFG_MAX,
+    MOSS_CFG_MIN,
+    MOSS_DETAIL_MAX,
+    MOSS_DETAIL_MIN,
+    MOSS_EDIT_STRENGTH_MAX,
+    MOSS_MAX_NEGATIVE_CHARS,
+    MOSS_MAX_SEED,
+    MOSS_MODELS,
+    MOSS_NEGATIVE_PRESETS,
+    MOSS_QUALITIES,
+    MOSS_QUALITY_PRESETS,
+    MOSS_QUICK_BASE_URLS,
+    MOSS_SAMPLERS,
+    MOSS_SCHEDULERS,
+    MOSS_SHIFT_MAX,
+    MOSS_SHIFT_MIN,
+    MOSS_SIZE_PRESETS,
+    MOSS_STEPS_MAX,
+    MOSS_STEPS_MIN,
     NAI_CHAR_REF_DEFAULT_FIDELITY,
     NAI_CHAR_REF_DEFAULT_STRENGTH,
     NAI_CHAR_REF_FIDELITY_MAX,
@@ -60,11 +97,15 @@ from app.image_gen.types import (
     ImageGenRequest,
     ReferenceImageSpec,
     build_default_artist_slots,
+    evaluate_moss_sampling_budget,
     extract_image_dimensions,
     normalize_artist_slots,
+    normalize_moss_loras,
+    normalize_moss_post,
     normalize_prompt,
     resolve_artist_tags,
     resolve_default_sta1n_base_url,
+    validate_moss_size,
 )
 from app.tts.fish_audio import normalize_proxy_url, redact_proxy_url
 
@@ -76,7 +117,7 @@ DEFAULT_IMAGE_GEN_PROXY_URL = ""
 CACHE_MAX_MB_MIN = 64
 CACHE_MAX_MB_MAX = 4096
 REQUEST_TIMEOUT_MIN = 15
-REQUEST_TIMEOUT_MAX = 300
+REQUEST_TIMEOUT_MAX = 900
 NAI_STEPS_MIN = 1
 NAI_STEPS_MAX = 50
 NAI_SCALE_MIN = 0.0
@@ -85,6 +126,24 @@ NAI_CFG_RESCALE_MIN = 0.0
 NAI_CFG_RESCALE_MAX = 1.0
 NAI_SEED_MIN = -1
 NAI_SEED_MAX = 2**32 - 1
+MOSS_GROUP_MAX_LEN = 80
+MOSS_CATALOG_VERSION_MAX_LEN = 128
+
+_MOSS_NULLABLE_NUMERIC_KEYS: tuple[str, ...] = (
+    "steps",
+    "cfg",
+    "shift",
+    "detail_amount",
+    "edit_strength",
+)
+
+_TRUSTED_STARBRIDGE_HTTPS_ORIGINS: frozenset[tuple[str, str, int]] = frozenset(
+    {
+        ("https", "api.starbridge.zone", 443),
+        ("https", "aiapi.starbridge.zone", 443),
+        ("https", "ai-api.starbridge.zone", 443),
+    }
+)
 
 _SAFE_ASSET_ID_RE = re.compile(r"^gen_[A-Za-z0-9_-]{8,48}$")
 _RESOLUTION_RE = re.compile(r"^(\d{2,4})[xX](\d{2,4})$")
@@ -280,6 +339,32 @@ def default_image_gen_config() -> dict[str, Any]:
             "background": "auto",
             "proxy_url": DEFAULT_IMAGE_GEN_PROXY_URL,
         },
+        "moss_image": {
+            "base_url": DEFAULT_MOSS_BASE_URL,
+            "api_key_enc": "",
+            "model": DEFAULT_MOSS_MODEL,
+            "group": "",
+            "size": DEFAULT_MOSS_SIZE,
+            "quality": DEFAULT_MOSS_QUALITY,
+            "quality_preset": "none",
+            "negative_preset": "none",
+            "negative_prompt": "",
+            "seed": -1,
+            "steps": None,
+            "cfg": None,
+            "shift": None,
+            "sampler": "",
+            "scheduler": "",
+            "detail_amount": None,
+            "post": {},
+            "edit_strength": None,
+            "auto_high_on_edit": True,
+            "enable_char_reference": True,
+            "enable_user_char_reference": False,
+            "loras": [],
+            "lora_catalog_version": "",
+            "proxy_url": DEFAULT_IMAGE_GEN_PROXY_URL,
+        },
         "enable_artist_slots": True,
         "artist_slots": build_default_artist_slots(),
         "active_artist_slot": "1",
@@ -458,6 +543,159 @@ def _validate_artist_preset(value: Any) -> str:
     return cleaned
 
 
+def _normalize_http_origin(url: str) -> tuple[str, str, int] | None:
+    """Normalize an HTTP(S) URL to ``(scheme, hostname, port)`` or ``None`` if invalid."""
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    resolved_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, parsed.hostname.lower().rstrip("."), resolved_port)
+
+
+def _is_same_or_trusted_moss_origin(saved_url: str, target_url: str) -> bool:
+    """Return True iff ``target_url`` shares the same origin as ``saved_url`` or both belong to
+    the official Starbridge HTTPS route aliases (allowing safe reuse of a saved MOSS API key)."""
+    saved_origin = _normalize_http_origin(saved_url)
+    target_origin = _normalize_http_origin(target_url)
+    if saved_origin is None or target_origin is None:
+        return False
+    if saved_origin == target_origin:
+        return True
+    return (
+        saved_origin in _TRUSTED_STARBRIDGE_HTTPS_ORIGINS
+        and target_origin in _TRUSTED_STARBRIDGE_HTTPS_ORIGINS
+    )
+
+
+def _validate_moss_group(value: Any) -> str:
+    if not isinstance(value, str):
+        raise AppError("ERR_IMAGE_GEN_INVALID_CONFIG", "MOSS 分组 group 必须为字符串", status_code=400)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise AppError(
+            "ERR_IMAGE_GEN_INVALID_CONFIG",
+            "MOSS 分组 group 不能包含换行符或控制字符",
+            status_code=400,
+        )
+    cleaned = value.strip()
+    if len(cleaned) > MOSS_GROUP_MAX_LEN:
+        raise AppError(
+            "ERR_IMAGE_GEN_INVALID_CONFIG",
+            f"MOSS 分组 group 长度不能超过 {MOSS_GROUP_MAX_LEN} 字符",
+            status_code=400,
+        )
+    return cleaned
+
+
+def _validate_moss_catalog_version(value: Any) -> str:
+    if not isinstance(value, str):
+        raise AppError(
+            "ERR_IMAGE_GEN_INVALID_CONFIG",
+            "MOSS LoRA 目录版本 lora_catalog_version 必须为字符串",
+            status_code=400,
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise AppError(
+            "ERR_IMAGE_GEN_INVALID_CONFIG",
+            "MOSS LoRA 目录版本不能包含换行符或控制字符",
+            status_code=400,
+        )
+    cleaned = value.strip()
+    if len(cleaned) > MOSS_CATALOG_VERSION_MAX_LEN:
+        raise AppError(
+            "ERR_IMAGE_GEN_INVALID_CONFIG",
+            f"MOSS LoRA 目录版本长度不能超过 {MOSS_CATALOG_VERSION_MAX_LEN} 字符",
+            status_code=400,
+        )
+    return cleaned
+
+
+def _validate_optional_moss_int(value: Any, *, lo: int, hi: int, label: str) -> int | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return _validate_int_range(value, lo=lo, hi=hi, label=label)
+
+
+def _validate_optional_moss_float(
+    value: Any,
+    *,
+    lo: float,
+    hi: float,
+    label: str,
+    exclusive_min: bool = False,
+) -> float | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool):
+        raise AppError("ERR_IMAGE_GEN_INVALID_CONFIG", f"{label} 必须为数值", status_code=400)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise AppError("ERR_IMAGE_GEN_INVALID_CONFIG", f"{label} 必须为数值", status_code=400) from exc
+    too_low = (parsed <= lo) if exclusive_min else (parsed < lo)
+    if not math.isfinite(parsed) or too_low or parsed > hi:
+        bound_desc = f"({lo:g}, {hi:g}]" if exclusive_min else f"[{lo:g}, {hi:g}]"
+        raise AppError(
+            "ERR_IMAGE_GEN_INVALID_CONFIG",
+            f"{label} 必须在 {bound_desc} 范围内",
+            status_code=400,
+        )
+    return round(parsed, 4)
+
+
+def _coerce_stored_optional_int(value: Any, *, lo: int, hi: int, label: str) -> int | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool):
+        logger.warning("Invalid stored %s=%r (bool); falling back to None", label, value)
+        return None
+    try:
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError("non-integer float")
+        parsed = int(value)
+    except (TypeError, ValueError):
+        logger.warning("Invalid stored %s=%r; falling back to None", label, value)
+        return None
+    if not (lo <= parsed <= hi):
+        logger.warning("Out-of-range stored %s=%r; falling back to None", label, value)
+        return None
+    return parsed
+
+
+def _coerce_stored_optional_float(
+    value: Any,
+    *,
+    lo: float,
+    hi: float,
+    label: str,
+    exclusive_min: bool = False,
+) -> float | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool):
+        logger.warning("Invalid stored %s=%r (bool); falling back to None", label, value)
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        logger.warning("Invalid stored %s=%r; falling back to None", label, value)
+        return None
+    too_low = (parsed <= lo) if exclusive_min else (parsed < lo)
+    if not math.isfinite(parsed) or too_low or parsed > hi:
+        logger.warning("Out-of-range stored %s=%r; falling back to None", label, value)
+        return None
+    return round(parsed, 4)
+
+
 def _find_active_artist_slot(
     slots: list[dict[str, str]],
     active_id: str,
@@ -488,12 +726,16 @@ def _normalize_stored_config(stored: dict[str, Any] | None) -> dict[str, Any]:
         if top_key in stored and stored[top_key] is not None:
             merged[top_key] = stored[top_key]
 
-    for section in ("sta1n", "nai_native", "gpt_image"):
+    for section in ("sta1n", "nai_native", "gpt_image", "moss_image"):
         raw_sec = stored.get(section)
         if isinstance(raw_sec, dict):
             target_sec = merged[section]
             for key in list(target_sec.keys()):
-                if key in raw_sec and raw_sec[key] is not None:
+                if key not in raw_sec:
+                    continue
+                if section == "moss_image" and key in _MOSS_NULLABLE_NUMERIC_KEYS:
+                    target_sec[key] = raw_sec[key]
+                elif raw_sec[key] is not None:
                     target_sec[key] = raw_sec[key]
 
     if not str(merged["sta1n"].get("base_url") or "").strip():
@@ -540,7 +782,152 @@ def _normalize_stored_config(stored: dict[str, Any] | None) -> dict[str, Any]:
     except (TypeError, ValueError):
         merged["nai_native"]["char_reference_fidelity"] = NAI_CHAR_REF_DEFAULT_FIDELITY
 
-    for section in ("nai_native", "gpt_image"):
+    moss_sec = merged["moss_image"]
+    moss_sec["base_url"] = (
+        str(moss_sec.get("base_url") or "").strip().rstrip("/") or DEFAULT_MOSS_BASE_URL
+    )
+    moss_sec["api_key_enc"] = str(moss_sec.get("api_key_enc") or "")
+    moss_sec["model"] = str(moss_sec.get("model") or "").strip() or DEFAULT_MOSS_MODEL
+    raw_moss_group = moss_sec.get("group")
+    if isinstance(raw_moss_group, str) and not any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in raw_moss_group
+    ):
+        moss_sec["group"] = raw_moss_group.strip()[:MOSS_GROUP_MAX_LEN]
+    else:
+        if raw_moss_group not in (None, ""):
+            logger.warning("Invalid stored image_gen_config.moss_image.group; falling back to empty")
+        moss_sec["group"] = ""
+    try:
+        norm_moss_size, _, _ = validate_moss_size(str(moss_sec.get("size") or DEFAULT_MOSS_SIZE))
+        moss_sec["size"] = norm_moss_size
+    except ValueError:
+        logger.warning(
+            "Invalid stored image_gen_config.moss_image.size=%r; falling back to %s",
+            moss_sec.get("size"),
+            DEFAULT_MOSS_SIZE,
+        )
+        moss_sec["size"] = DEFAULT_MOSS_SIZE
+    moss_quality = str(moss_sec.get("quality") or DEFAULT_MOSS_QUALITY).strip().lower()
+    if moss_quality == "auto":
+        moss_quality = DEFAULT_MOSS_QUALITY
+    if moss_quality not in MOSS_QUALITIES:
+        logger.warning(
+            "Invalid stored image_gen_config.moss_image.quality=%r; falling back to %s",
+            moss_sec.get("quality"),
+            DEFAULT_MOSS_QUALITY,
+        )
+        moss_quality = DEFAULT_MOSS_QUALITY
+    moss_sec["quality"] = moss_quality
+    moss_qp = str(moss_sec.get("quality_preset") or "none").strip().lower()
+    if moss_qp not in MOSS_QUALITY_PRESETS:
+        logger.warning(
+            "Invalid stored image_gen_config.moss_image.quality_preset=%r; falling back to 'none'",
+            moss_sec.get("quality_preset"),
+        )
+        moss_qp = "none"
+    moss_sec["quality_preset"] = moss_qp
+    moss_np = str(moss_sec.get("negative_preset") or "none").strip().lower()
+    if moss_np not in MOSS_NEGATIVE_PRESETS:
+        logger.warning(
+            "Invalid stored image_gen_config.moss_image.negative_preset=%r; falling back to 'none'",
+            moss_sec.get("negative_preset"),
+        )
+        moss_np = "none"
+    moss_sec["negative_preset"] = moss_np
+    raw_moss_neg = moss_sec.get("negative_prompt")
+    if isinstance(raw_moss_neg, str):
+        moss_sec["negative_prompt"] = raw_moss_neg
+    else:
+        if raw_moss_neg is not None:
+            logger.warning("Invalid stored image_gen_config.moss_image.negative_prompt; falling back to empty")
+        moss_sec["negative_prompt"] = ""
+    raw_moss_seed = moss_sec.get("seed", -1)
+    if isinstance(raw_moss_seed, bool):
+        logger.warning("Invalid stored image_gen_config.moss_image.seed (bool); falling back to -1")
+        moss_sec["seed"] = -1
+    else:
+        try:
+            parsed_moss_seed = int(raw_moss_seed)
+            if -1 <= parsed_moss_seed <= MOSS_MAX_SEED:
+                moss_sec["seed"] = parsed_moss_seed
+            else:
+                logger.warning(
+                    "Out-of-range stored image_gen_config.moss_image.seed=%r; falling back to -1",
+                    raw_moss_seed,
+                )
+                moss_sec["seed"] = -1
+        except (TypeError, ValueError):
+            logger.warning("Invalid stored image_gen_config.moss_image.seed=%r; falling back to -1", raw_moss_seed)
+            moss_sec["seed"] = -1
+    moss_sec["steps"] = _coerce_stored_optional_int(
+        moss_sec.get("steps"),
+        lo=MOSS_STEPS_MIN,
+        hi=MOSS_STEPS_MAX,
+        label="moss_image.steps",
+    )
+    moss_sec["cfg"] = _coerce_stored_optional_float(
+        moss_sec.get("cfg"),
+        lo=MOSS_CFG_MIN,
+        hi=MOSS_CFG_MAX,
+        label="moss_image.cfg",
+    )
+    moss_sec["shift"] = _coerce_stored_optional_float(
+        moss_sec.get("shift"),
+        lo=MOSS_SHIFT_MIN,
+        hi=MOSS_SHIFT_MAX,
+        label="moss_image.shift",
+    )
+    moss_sampler = str(moss_sec.get("sampler") or "").strip()
+    if moss_sampler and moss_sampler not in MOSS_SAMPLERS:
+        logger.warning(
+            "Invalid stored image_gen_config.moss_image.sampler=%r; falling back to empty",
+            moss_sampler,
+        )
+        moss_sampler = ""
+    moss_sec["sampler"] = moss_sampler
+    moss_scheduler = str(moss_sec.get("scheduler") or "").strip()
+    if moss_scheduler and moss_scheduler not in MOSS_SCHEDULERS:
+        logger.warning(
+            "Invalid stored image_gen_config.moss_image.scheduler=%r; falling back to empty",
+            moss_scheduler,
+        )
+        moss_scheduler = ""
+    moss_sec["scheduler"] = moss_scheduler
+    moss_sec["detail_amount"] = _coerce_stored_optional_float(
+        moss_sec.get("detail_amount"),
+        lo=MOSS_DETAIL_MIN,
+        hi=MOSS_DETAIL_MAX,
+        label="moss_image.detail_amount",
+    )
+    try:
+        moss_sec["post"] = normalize_moss_post(moss_sec.get("post"))
+    except ValueError as exc:
+        logger.warning("Invalid stored image_gen_config.moss_image.post (%s); falling back to {}", exc)
+        moss_sec["post"] = {}
+    moss_sec["edit_strength"] = _coerce_stored_optional_float(
+        moss_sec.get("edit_strength"),
+        lo=0.0,
+        hi=MOSS_EDIT_STRENGTH_MAX,
+        label="moss_image.edit_strength",
+        exclusive_min=True,
+    )
+    moss_sec["auto_high_on_edit"] = bool(moss_sec.get("auto_high_on_edit", True))
+    moss_sec["enable_char_reference"] = bool(moss_sec.get("enable_char_reference", True))
+    moss_sec["enable_user_char_reference"] = bool(moss_sec.get("enable_user_char_reference", False))
+    try:
+        moss_sec["loras"] = normalize_moss_loras(moss_sec.get("loras"), strict_single_edit=False)
+    except ValueError as exc:
+        logger.warning("Invalid stored image_gen_config.moss_image.loras (%s); falling back to []", exc)
+        moss_sec["loras"] = []
+    raw_catalog_ver = moss_sec.get("lora_catalog_version")
+    if isinstance(raw_catalog_ver, str) and not any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in raw_catalog_ver
+    ):
+        moss_sec["lora_catalog_version"] = raw_catalog_ver.strip()[:MOSS_CATALOG_VERSION_MAX_LEN]
+    else:
+        moss_sec["lora_catalog_version"] = ""
+
+    for section in ("nai_native", "gpt_image", "moss_image"):
         raw_proxy = merged[section].get("proxy_url")
         if raw_proxy is None:
             merged[section]["proxy_url"] = ""
@@ -719,7 +1106,7 @@ class ImageGenService:
         return self._secrets
 
     # ------------------------------------------------------------------
-    # Configuration persistence (AES-256-GCM encrypted, 3 independent channels)
+    # Configuration persistence (AES-256-GCM encrypted, 4 independent channels)
     # ------------------------------------------------------------------
 
     def _decrypt_optional(self, ciphertext: str | None, *, label: str) -> str:
@@ -766,6 +1153,15 @@ class ImageGenService:
             }
             for item in NAI_QUICK_BASE_URLS
         ]
+        moss_relay_urls = [
+            {
+                "id": str(item["id"]),
+                "label": str(item["label"]),
+                "base_url": str(item["url"]),
+                "url": str(item["url"]),
+            }
+            for item in MOSS_QUICK_BASE_URLS
+        ]
         return {
             "backends": list(IMAGE_GEN_BACKENDS),
             "artists": artists,
@@ -790,6 +1186,14 @@ class ImageGenService:
             "gpt_image_formats": list(GPT_IMAGE_OUTPUT_FORMATS),
             "gpt_image_output_formats": list(GPT_IMAGE_OUTPUT_FORMATS),
             "gpt_image_backgrounds": list(GPT_IMAGE_BACKGROUNDS),
+            "moss_models": list(MOSS_MODELS),
+            "moss_sizes": list(MOSS_SIZE_PRESETS),
+            "moss_qualities": list(MOSS_QUALITIES),
+            "moss_samplers": list(MOSS_SAMPLERS),
+            "moss_schedulers": list(MOSS_SCHEDULERS),
+            "moss_quality_presets": list(MOSS_QUALITY_PRESETS),
+            "moss_negative_presets": list(MOSS_NEGATIVE_PRESETS),
+            "moss_relay_urls": moss_relay_urls,
             "default_proxy_url": DEFAULT_IMAGE_GEN_PROXY_URL,
         }
 
@@ -801,6 +1205,7 @@ class ImageGenService:
         sta1n_raw = cfg["sta1n"]
         nai_raw = cfg["nai_native"]
         gpt_raw = cfg["gpt_image"]
+        moss_raw = cfg["moss_image"]
 
         has_sta1n_token, sta1n_token_hint = self._mask_encrypted_secret(
             sta1n_raw.get("token_enc"), label="sta1n.token_enc"
@@ -813,6 +1218,9 @@ class ImageGenService:
         )
         has_gpt_key, gpt_key_hint = self._mask_encrypted_secret(
             gpt_raw.get("api_key_enc"), label="gpt_image.api_key_enc"
+        )
+        has_moss_key, moss_key_hint = self._mask_encrypted_secret(
+            moss_raw.get("api_key_enc"), label="moss_image.api_key_enc"
         )
 
         return {
@@ -856,10 +1264,38 @@ class ImageGenService:
                 "background": str(gpt_raw["background"]),
                 "proxy_url": str(gpt_raw["proxy_url"]),
             },
+            "moss_image": {
+                "base_url": str(moss_raw["base_url"]),
+                "has_api_key": has_moss_key,
+                "api_key_hint": moss_key_hint,
+                "model": str(moss_raw["model"]),
+                "group": str(moss_raw["group"]),
+                "size": str(moss_raw["size"]),
+                "quality": str(moss_raw["quality"]),
+                "quality_preset": str(moss_raw["quality_preset"]),
+                "negative_preset": str(moss_raw["negative_preset"]),
+                "negative_prompt": str(moss_raw["negative_prompt"]),
+                "seed": int(moss_raw["seed"]),
+                "steps": moss_raw["steps"],
+                "cfg": moss_raw["cfg"],
+                "shift": moss_raw["shift"],
+                "sampler": str(moss_raw["sampler"]),
+                "scheduler": str(moss_raw["scheduler"]),
+                "detail_amount": moss_raw["detail_amount"],
+                "post": dict(moss_raw["post"]),
+                "edit_strength": moss_raw["edit_strength"],
+                "auto_high_on_edit": bool(moss_raw["auto_high_on_edit"]),
+                "enable_char_reference": bool(moss_raw["enable_char_reference"]),
+                "enable_user_char_reference": bool(moss_raw["enable_user_char_reference"]),
+                "loras": [dict(item) for item in moss_raw["loras"]],
+                "lora_catalog_version": str(moss_raw["lora_catalog_version"]),
+                "proxy_url": str(moss_raw["proxy_url"]),
+            },
             "configured_backends": {
                 "nai_native": bool(has_nai_key),
                 "sta1n": bool(has_sta1n_token and str(sta1n_raw.get("base_url") or "").strip()),
                 "gpt_image": bool(has_gpt_key),
+                "moss_image": bool(has_moss_key),
             },
             "enable_artist_slots": bool(cfg["enable_artist_slots"]),
             "artist_slots": [dict(slot) for slot in cfg["artist_slots"]],
@@ -1004,6 +1440,231 @@ class ImageGenService:
         self._apply_secret_patch(
             target, patch, plain_key="api_key", enc_key="api_key_enc", clear_key="clear_api_key"
         )
+
+    def _apply_moss_image_patch(
+        self,
+        target: dict[str, Any],
+        patch: dict[str, Any],
+        *,
+        check_budget: bool = True,
+        saved_base_url: str | None = None,
+        top_level_clear_api_key: bool = False,
+    ) -> None:
+        prev_had_key = bool(str(target.get("api_key_enc") or "").strip())
+        prev_base_url = (
+            saved_base_url
+            if saved_base_url is not None
+            else str(target.get("base_url") or DEFAULT_MOSS_BASE_URL)
+        )
+        if "base_url" in patch and patch["base_url"] is not None:
+            target["base_url"] = _validate_http_url(
+                patch["base_url"], field_label="MOSS Image Base URL"
+            )
+        if "model" in patch and patch["model"] is not None:
+            target["model"] = _validate_model_name(patch["model"], label="MOSS Image 模型")
+        if "group" in patch and patch["group"] is not None:
+            target["group"] = _validate_moss_group(patch["group"])
+        if "size" in patch and patch["size"] is not None:
+            try:
+                norm_size, _, _ = validate_moss_size(patch["size"])
+            except ValueError as exc:
+                raise AppError("ERR_IMAGE_GEN_INVALID_CONFIG", str(exc), status_code=400) from exc
+            target["size"] = norm_size
+        if "quality" in patch and patch["quality"] is not None:
+            raw_quality = patch["quality"].strip().lower() if isinstance(patch["quality"], str) else patch["quality"]
+            target["quality"] = _validate_choice(
+                raw_quality, tuple(MOSS_QUALITIES), label="MOSS 质量档位"
+            )
+        if "quality_preset" in patch and patch["quality_preset"] is not None:
+            raw_qp = (
+                patch["quality_preset"].strip().lower()
+                if isinstance(patch["quality_preset"], str)
+                else patch["quality_preset"]
+            )
+            target["quality_preset"] = _validate_choice(
+                raw_qp, tuple(MOSS_QUALITY_PRESETS), label="MOSS 质量词预设"
+            )
+        if "negative_preset" in patch and patch["negative_preset"] is not None:
+            raw_np = (
+                patch["negative_preset"].strip().lower()
+                if isinstance(patch["negative_preset"], str)
+                else patch["negative_preset"]
+            )
+            target["negative_preset"] = _validate_choice(
+                raw_np, tuple(MOSS_NEGATIVE_PRESETS), label="MOSS 负面词预设"
+            )
+        if "negative_prompt" in patch and patch["negative_prompt"] is not None:
+            if not isinstance(patch["negative_prompt"], str):
+                raise AppError(
+                    "ERR_IMAGE_GEN_INVALID_CONFIG",
+                    "MOSS 负面提示词必须为字符串",
+                    status_code=400,
+                )
+            if len(patch["negative_prompt"]) > MOSS_MAX_NEGATIVE_CHARS:
+                raise AppError(
+                    "ERR_IMAGE_GEN_INVALID_CONFIG",
+                    f"MOSS 负面提示词长度不能超过 {MOSS_MAX_NEGATIVE_CHARS} 字符",
+                    status_code=400,
+                )
+            target["negative_prompt"] = patch["negative_prompt"]
+        if "seed" in patch and patch["seed"] is not None:
+            raw_seed = patch["seed"]
+            if isinstance(raw_seed, str) and not raw_seed.strip():
+                target["seed"] = -1
+            else:
+                target["seed"] = _validate_int_range(
+                    raw_seed, lo=-1, hi=MOSS_MAX_SEED, label="MOSS 随机种子 seed"
+                )
+        if "steps" in patch:
+            target["steps"] = _validate_optional_moss_int(
+                patch["steps"], lo=MOSS_STEPS_MIN, hi=MOSS_STEPS_MAX, label="MOSS 步数 steps"
+            )
+        if "cfg" in patch:
+            target["cfg"] = _validate_optional_moss_float(
+                patch["cfg"], lo=MOSS_CFG_MIN, hi=MOSS_CFG_MAX, label="MOSS CFG"
+            )
+        if "shift" in patch:
+            target["shift"] = _validate_optional_moss_float(
+                patch["shift"], lo=MOSS_SHIFT_MIN, hi=MOSS_SHIFT_MAX, label="MOSS shift"
+            )
+        if "sampler" in patch:
+            raw_sampler = patch["sampler"]
+            if raw_sampler is None:
+                target["sampler"] = ""
+            elif not isinstance(raw_sampler, str):
+                raise AppError(
+                    "ERR_IMAGE_GEN_INVALID_CONFIG",
+                    "MOSS 采样器 sampler 必须为字符串",
+                    status_code=400,
+                )
+            else:
+                cleaned_sampler = raw_sampler.strip()
+                if cleaned_sampler and cleaned_sampler not in MOSS_SAMPLERS:
+                    raise AppError(
+                        "ERR_IMAGE_GEN_INVALID_CONFIG",
+                        f"不支持的 MOSS 采样器：{raw_sampler}",
+                        status_code=400,
+                        detail={"allowed": list(MOSS_SAMPLERS)},
+                    )
+                target["sampler"] = cleaned_sampler
+        if "scheduler" in patch:
+            raw_scheduler = patch["scheduler"]
+            if raw_scheduler is None:
+                target["scheduler"] = ""
+            elif not isinstance(raw_scheduler, str):
+                raise AppError(
+                    "ERR_IMAGE_GEN_INVALID_CONFIG",
+                    "MOSS 调度器 scheduler 必须为字符串",
+                    status_code=400,
+                )
+            else:
+                cleaned_scheduler = raw_scheduler.strip()
+                if cleaned_scheduler and cleaned_scheduler not in MOSS_SCHEDULERS:
+                    raise AppError(
+                        "ERR_IMAGE_GEN_INVALID_CONFIG",
+                        f"不支持的 MOSS 调度器：{raw_scheduler}",
+                        status_code=400,
+                        detail={"allowed": list(MOSS_SCHEDULERS)},
+                    )
+                target["scheduler"] = cleaned_scheduler
+        if "detail_amount" in patch:
+            target["detail_amount"] = _validate_optional_moss_float(
+                patch["detail_amount"],
+                lo=MOSS_DETAIL_MIN,
+                hi=MOSS_DETAIL_MAX,
+                label="MOSS 细节增强 detail_amount",
+            )
+        if "post" in patch:
+            try:
+                target["post"] = normalize_moss_post(patch["post"])
+            except ValueError as exc:
+                raise AppError("ERR_IMAGE_GEN_INVALID_CONFIG", str(exc), status_code=400) from exc
+        if "edit_strength" in patch:
+            target["edit_strength"] = _validate_optional_moss_float(
+                patch["edit_strength"],
+                lo=0.0,
+                hi=MOSS_EDIT_STRENGTH_MAX,
+                label="MOSS 编辑强度 edit_strength",
+                exclusive_min=True,
+            )
+        for bool_key, bool_label in (
+            ("auto_high_on_edit", "MOSS 编辑自动升档 auto_high_on_edit"),
+            ("enable_char_reference", "MOSS 角色参考开关 enable_char_reference"),
+            ("enable_user_char_reference", "MOSS 主角参考图开关 enable_user_char_reference"),
+        ):
+            if bool_key in patch and patch[bool_key] is not None:
+                if not isinstance(patch[bool_key], bool):
+                    raise AppError(
+                        "ERR_IMAGE_GEN_INVALID_CONFIG",
+                        f"{bool_label} 必须为布尔值",
+                        status_code=400,
+                    )
+                target[bool_key] = patch[bool_key]
+        if "loras" in patch and patch["loras"] is not None:
+            try:
+                target["loras"] = normalize_moss_loras(patch["loras"], strict_single_edit=True)
+            except ValueError as exc:
+                raise AppError("ERR_IMAGE_GEN_INVALID_CONFIG", str(exc), status_code=400) from exc
+        if "lora_catalog_version" in patch and patch["lora_catalog_version"] is not None:
+            target["lora_catalog_version"] = _validate_moss_catalog_version(
+                patch["lora_catalog_version"]
+            )
+        if "proxy_url" in patch and patch["proxy_url"] is not None:
+            target["proxy_url"] = _validate_proxy_url(patch["proxy_url"])
+
+        self._apply_secret_patch(
+            target, patch, plain_key="api_key", enc_key="api_key_enc", clear_key="clear_api_key"
+        )
+
+        if saved_base_url is not None and prev_had_key:
+            next_base_url = str(target.get("base_url") or "")
+            provided_new_key = isinstance(patch.get("api_key"), str) and bool(patch["api_key"].strip())
+            cleared_key = bool(patch.get("clear_api_key", False)) or bool(top_level_clear_api_key)
+            if (
+                not provided_new_key
+                and not cleared_key
+                and not _is_same_or_trusted_moss_origin(prev_base_url, next_base_url)
+            ):
+                logger.warning(
+                    "Blocked cross-origin MOSS base_url update without new/cleared API key (%s -> %s)",
+                    _normalize_http_origin(prev_base_url),
+                    _normalize_http_origin(next_base_url),
+                )
+                raise AppError(
+                    "ERR_IMAGE_GEN_INVALID_CONFIG",
+                    "切换 MOSS 接口地址到新域名时，请重新填写对应的新 API Key 或先清除旧密钥",
+                    status_code=400,
+                    detail={"backend": "moss_image", "reason": "cross_origin_requires_new_api_key"},
+                )
+
+        if check_budget:
+            try:
+                budget_info = evaluate_moss_sampling_budget(
+                    quality=str(target["quality"]),
+                    steps=target["steps"],
+                    cfg=target["cfg"],
+                    sampler=str(target["sampler"]) or None,
+                    is_edit=False,
+                )
+            except ValueError as exc:
+                raise AppError("ERR_IMAGE_GEN_INVALID_CONFIG", str(exc), status_code=400) from exc
+            if budget_info["over_budget"]:
+                suggested = budget_info["suggested_tier"]
+                hint = (
+                    f"建议切换至 {suggested} 档位或降低步数/CFG"
+                    if suggested
+                    else "已超过最高 max 档预算上限（477），请降低步数、CFG 或改用一阶采样器"
+                )
+                raise AppError(
+                    "ERR_IMAGE_GEN_INVALID_CONFIG",
+                    (
+                        f"MOSS 采样算力超限：当前 {budget_info['tier']} 档算力 W={budget_info['work']} "
+                        f"超过上限 {budget_info['budget']}（steps={budget_info['steps']}, "
+                        f"cfg={budget_info['cfg']}, sampler={budget_info['sampler']}），{hint}"
+                    ),
+                    status_code=400,
+                    detail=budget_info,
+                )
 
     def _apply_artist_slots_patch(self, target: dict[str, Any], patch: dict[str, Any]) -> None:
         if "enable_artist_slots" in patch and patch["enable_artist_slots"] is not None:
@@ -1163,12 +1824,29 @@ class ImageGenService:
                 raise AppError("ERR_IMAGE_GEN_INVALID_CONFIG", "gpt_image 配置必须为 JSON 对象", status_code=400)
             self._apply_gpt_image_patch(next_cfg["gpt_image"], patch["gpt_image"])
 
+        if "moss_image" in patch and patch["moss_image"] is not None:
+            if not isinstance(patch["moss_image"], dict):
+                raise AppError("ERR_IMAGE_GEN_INVALID_CONFIG", "moss_image 配置必须为 JSON 对象", status_code=400)
+            top_level_clear_moss_key = (
+                bool(patch.get("clear_api_key", False))
+                and str(next_cfg["active_backend"]) == "moss_image"
+            )
+            self._apply_moss_image_patch(
+                next_cfg["moss_image"],
+                patch["moss_image"],
+                check_budget=True,
+                saved_base_url=str(current["moss_image"].get("base_url") or DEFAULT_MOSS_BASE_URL),
+                top_level_clear_api_key=top_level_clear_moss_key,
+            )
+
         if bool(patch.get("clear_api_key", False)):
             active = str(next_cfg["active_backend"])
             if active == "nai_native":
                 next_cfg["nai_native"]["api_key_enc"] = ""
             elif active == "gpt_image":
                 next_cfg["gpt_image"]["api_key_enc"] = ""
+            elif active == "moss_image":
+                next_cfg["moss_image"]["api_key_enc"] = ""
 
         for nested_nai_key in ("nai_params", "nai"):
             if nested_nai_key in patch and patch[nested_nai_key] is not None:
@@ -1181,7 +1859,7 @@ class ImageGenService:
                 self._apply_nai_shared_patch(next_cfg, patch[nested_nai_key])
         self._apply_nai_shared_patch(next_cfg, patch)
 
-        for section_name in ("sta1n", "nai_native", "gpt_image"):
+        for section_name in ("sta1n", "nai_native", "gpt_image", "moss_image"):
             sec = next_cfg[section_name]
             for forbidden in (
                 "token",
@@ -1213,6 +1891,9 @@ class ImageGenService:
         """Merge non-destructive per-call overrides without persisting anything to DB."""
         eff = copy.deepcopy(base_cfg)
         secret_overrides: dict[str, str] = {}
+        saved_moss_base_url = str(
+            (base_cfg.get("moss_image") or {}).get("base_url") or DEFAULT_MOSS_BASE_URL
+        )
         if not overrides:
             return eff, secret_overrides
         if not isinstance(overrides, dict):
@@ -1226,7 +1907,9 @@ class ImageGenService:
                 label="请求超时 request_timeout",
             )
 
-        self._apply_nai_shared_patch(eff, overrides)
+        target_backend = str(overrides.get("backend") or eff["active_backend"]).strip()
+        if target_backend != "moss_image":
+            self._apply_nai_shared_patch(eff, overrides)
 
         if isinstance(overrides.get("sta1n"), dict):
             sec = overrides["sta1n"]
@@ -1250,7 +1933,16 @@ class ImageGenService:
             if isinstance(sec.get("api_key"), str) and sec["api_key"].strip():
                 secret_overrides["gpt_api_key"] = sec["api_key"].strip()
 
-        target_backend = str(overrides.get("backend") or eff["active_backend"]).strip()
+        if isinstance(overrides.get("moss_image"), dict):
+            sec = overrides["moss_image"]
+            self._apply_moss_image_patch(
+                eff["moss_image"],
+                {k: v for k, v in sec.items() if k != "api_key"},
+                check_budget=False,
+            )
+            if isinstance(sec.get("api_key"), str) and sec["api_key"].strip():
+                secret_overrides["moss_api_key"] = sec["api_key"].strip()
+
         if target_backend in ("sta1n", "nai_native", "gpt_image"):
             flat_sec: dict[str, Any] = {}
             for key in (
@@ -1290,6 +1982,66 @@ class ImageGenService:
                     secret_overrides["gpt_api_key"] = overrides["api_key"].strip()
             if isinstance(overrides.get("backup_api_key"), str) and overrides["backup_api_key"].strip():
                 secret_overrides["nai_backup_api_key"] = overrides["backup_api_key"].strip()
+        elif target_backend == "moss_image":
+            flat_moss: dict[str, Any] = {}
+            for key in (
+                "base_url",
+                "model",
+                "group",
+                "size",
+                "quality",
+                "quality_preset",
+                "negative_preset",
+                "negative_prompt",
+                "seed",
+                "sampler",
+                "scheduler",
+                "post",
+                "auto_high_on_edit",
+                "enable_char_reference",
+                "enable_user_char_reference",
+                "loras",
+                "lora_catalog_version",
+                "proxy_url",
+            ):
+                if key in overrides and overrides[key] is not None:
+                    flat_moss[key] = overrides[key]
+            for nullable_key in _MOSS_NULLABLE_NUMERIC_KEYS:
+                if nullable_key in overrides:
+                    flat_moss[nullable_key] = overrides[nullable_key]
+            for alias_key, canonical_key in (
+                ("moss_group", "group"),
+                ("moss_quality_preset", "quality_preset"),
+                ("moss_negative_preset", "negative_preset"),
+                ("moss_loras", "loras"),
+                ("moss_catalog_version", "lora_catalog_version"),
+            ):
+                if (
+                    canonical_key not in flat_moss
+                    and alias_key in overrides
+                    and overrides[alias_key] is not None
+                ):
+                    flat_moss[canonical_key] = overrides[alias_key]
+            if flat_moss:
+                self._apply_moss_image_patch(eff["moss_image"], flat_moss, check_budget=False)
+            if isinstance(overrides.get("api_key"), str) and overrides["api_key"].strip():
+                secret_overrides["moss_api_key"] = overrides["api_key"].strip()
+
+        eff_moss = eff.get("moss_image")
+        if isinstance(eff_moss, dict):
+            eff_moss_base_url = str(eff_moss.get("base_url") or "")
+            if (
+                bool(str(eff_moss.get("api_key_enc") or "").strip())
+                and not secret_overrides.get("moss_api_key")
+                and not _is_same_or_trusted_moss_origin(saved_moss_base_url, eff_moss_base_url)
+            ):
+                logger.warning(
+                    "Blocked reusing saved MOSS API key across different origin (%s -> %s)",
+                    _normalize_http_origin(saved_moss_base_url),
+                    _normalize_http_origin(eff_moss_base_url),
+                )
+                eff_moss["api_key_enc"] = ""
+                eff_moss["_cross_origin_key_blocked"] = True
 
         return eff, secret_overrides
 
@@ -1367,6 +2119,31 @@ class ImageGenService:
                     "请先在生图设置中填写中转接口地址 (Base URL)",
                     code="ERR_IMAGE_GEN_NOT_CONFIGURED",
                     detail={"backend": "gpt_image"},
+                )
+            return target
+
+        if target == "moss_image":
+            sec = raw_cfg.get("moss_image") or {}
+            if bool(sec.get("_cross_origin_key_blocked")) and not overrides.get("moss_api_key"):
+                raise ImageGenConfigError(
+                    "目标接口地址与已保存密钥的站点不同，请填写新地址的 API Key 后再试",
+                    code="ERR_IMAGE_GEN_NOT_CONFIGURED",
+                    detail={"backend": "moss_image", "reason": "cross_origin_requires_new_api_key"},
+                )
+            api_key = overrides.get("moss_api_key") or self._decrypt_optional(
+                sec.get("api_key_enc"), label="moss_image.api_key_enc"
+            )
+            if not api_key:
+                raise ImageGenConfigError(
+                    "MOSS Image 渠道尚未配置 API Key，请先在「模型与设置 → 生图引擎」配置后再试",
+                    code="ERR_IMAGE_GEN_NOT_CONFIGURED",
+                    detail={"backend": "moss_image"},
+                )
+            if not str(sec.get("base_url") or "").strip():
+                raise ImageGenConfigError(
+                    "请先在生图设置中填写 MOSS Image 接口地址 (Base URL)",
+                    code="ERR_IMAGE_GEN_NOT_CONFIGURED",
+                    detail={"backend": "moss_image"},
                 )
             return target
 
@@ -1485,12 +2262,177 @@ class ImageGenService:
                 transport=effective_transport,
             )
 
+        if backend == "moss_image":
+            sec = eff["moss_image"]
+            if bool(sec.get("_cross_origin_key_blocked")) and not secret_overrides.get("moss_api_key"):
+                raise ImageGenConfigError(
+                    "目标接口地址与已保存密钥的站点不同，请填写新地址的 API Key 后再试",
+                    code="ERR_IMAGE_GEN_NOT_CONFIGURED",
+                    detail={"backend": "moss_image", "reason": "cross_origin_requires_new_api_key"},
+                )
+            api_key = secret_overrides.get("moss_api_key") or self._decrypt_optional(
+                sec.get("api_key_enc"), label="moss_image.api_key_enc"
+            )
+            if not api_key:
+                raise ImageGenConfigError(
+                    "MOSS Image 渠道尚未配置 API Key，请先在「模型与设置 → 生图引擎」配置后再试",
+                    code="ERR_IMAGE_GEN_NOT_CONFIGURED",
+                    detail={"backend": "moss_image"},
+                )
+            moss_base_url = str(sec.get("base_url") or "").strip()
+            if not moss_base_url:
+                raise ImageGenConfigError(
+                    "请先在生图设置中填写 MOSS Image 接口地址 (Base URL)",
+                    code="ERR_IMAGE_GEN_NOT_CONFIGURED",
+                    detail={"backend": "moss_image"},
+                )
+            return MossImageProvider(
+                base_url=moss_base_url,
+                api_key=api_key,
+                model=str(sec["model"]),
+                group=str(sec.get("group") or ""),
+                size=str(sec["size"]),
+                quality=str(sec["quality"]),
+                quality_preset=str(sec.get("quality_preset") or "none"),
+                negative_preset=str(sec.get("negative_preset") or "none"),
+                negative_prompt=str(sec.get("negative_prompt") or ""),
+                seed=int(sec.get("seed", -1)),
+                steps=sec.get("steps"),
+                cfg=sec.get("cfg"),
+                shift=sec.get("shift"),
+                sampler=str(sec.get("sampler") or ""),
+                scheduler=str(sec.get("scheduler") or ""),
+                detail_amount=sec.get("detail_amount"),
+                post=dict(sec.get("post") or {}),
+                edit_strength=sec.get("edit_strength"),
+                auto_high_on_edit=bool(sec.get("auto_high_on_edit", True)),
+                enable_char_reference=bool(sec.get("enable_char_reference", True)),
+                enable_user_char_reference=bool(sec.get("enable_user_char_reference", False)),
+                loras=[dict(item) for item in (sec.get("loras") or [])],
+                lora_catalog_version=str(sec.get("lora_catalog_version") or ""),
+                request_timeout=request_timeout,
+                proxy_url=str(sec.get("proxy_url") or ""),
+                transport=effective_transport,
+            )
+
         raise AppError(
             "ERR_IMAGE_GEN_UNSUPPORTED_BACKEND",
             f"不支持的生图渠道：{backend}",
             status_code=400,
             detail={"allowed": list(IMAGE_GEN_BACKENDS)},
         )
+
+    async def _recheck_ref_permissions_after_guard(
+        self,
+        *,
+        target_backend: str,
+        req: ImageGenRequest,
+        provider: ImageGenProvider,
+        merged_overrides: dict[str, Any],
+        params_snapshot: dict[str, Any],
+        pre_dispatch_guard: Callable[[], Any],
+    ) -> None:
+        """Re-read live reference permissions after ``pre_dispatch_guard`` and enforce strict
+        monotonic revocation (always intersecting with live DB permissions even when request
+        overrides were supplied) while preserving the world-switch incarnation barrier."""
+        _ = merged_overrides
+        gen_before = get_world_switch_generation(self.db)
+
+        try:
+            latest_cfg = await self.get_raw_config()
+            latest_sec = latest_cfg.get(target_backend) if isinstance(latest_cfg, dict) else None
+            if not isinstance(latest_sec, dict):
+                raise ValueError(f"missing {target_backend} section")
+            db_enable_char_ref = bool(latest_sec.get("enable_char_reference", True))
+            db_enable_user_ref = bool(latest_sec.get("enable_user_char_reference", False))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed re-reading %s reference permissions after pre_dispatch_guard (%s); "
+                "failing closed on user_persona reference",
+                target_backend,
+                type(exc).__name__,
+            )
+            db_enable_char_ref = True
+            db_enable_user_ref = False
+
+        prev_char_ref = bool(getattr(provider, "enable_char_reference", True))
+        prev_user_ref = bool(getattr(provider, "enable_user_char_reference", False))
+        live_enable_char_ref = prev_char_ref and db_enable_char_ref
+        live_enable_user_ref = prev_user_ref and db_enable_user_ref
+
+        if not live_enable_char_ref:
+            logger.warning(
+                "Revoking all reference images for %s after pre_dispatch_guard "
+                "(enable_char_reference disabled mid-flight)",
+                target_backend,
+            )
+            req.reference_specs = None
+            req.reference_images = []
+            req.user_reference_included = False
+            if hasattr(provider, "enable_char_reference"):
+                provider.enable_char_reference = False
+            if hasattr(provider, "enable_user_char_reference"):
+                provider.enable_user_char_reference = False
+            if "enable_char_reference" in params_snapshot:
+                params_snapshot["enable_char_reference"] = False
+            if "enable_user_char_reference" in params_snapshot:
+                params_snapshot["enable_user_char_reference"] = False
+        elif not live_enable_user_ref:
+            if hasattr(provider, "enable_user_char_reference"):
+                provider.enable_user_char_reference = False
+            if "enable_user_char_reference" in params_snapshot:
+                params_snapshot["enable_user_char_reference"] = False
+
+            stripped_user_ref = False
+            if req.reference_specs is not None:
+                kept_specs: list[ReferenceImageSpec] = []
+                for spec in req.reference_specs:
+                    if str(getattr(spec, "source_tag", "") or "").strip() == "user_persona":
+                        stripped_user_ref = True
+                        continue
+                    kept_specs.append(spec)
+                if stripped_user_ref:
+                    req.reference_specs = kept_specs if kept_specs else None
+                elif req.user_reference_included:
+                    if len(kept_specs) <= 1:
+                        req.reference_specs = None
+                    else:
+                        req.reference_specs = kept_specs[:-1]
+                    stripped_user_ref = True
+
+            if req.reference_images:
+                if req.reference_specs is not None:
+                    req.reference_images = [
+                        (spec.image_bytes, spec.mime or "image/png")
+                        for spec in req.reference_specs
+                    ]
+                elif stripped_user_ref and req.reference_specs is None:
+                    req.reference_images = []
+                elif req.user_reference_included:
+                    if len(req.reference_images) <= 1:
+                        req.reference_images = []
+                    else:
+                        req.reference_images = list(req.reference_images[:-1])
+                    stripped_user_ref = True
+
+            if req.user_reference_included or stripped_user_ref:
+                req.user_reference_included = False
+                logger.warning(
+                    "Revoked user_persona reference image for %s after pre_dispatch_guard "
+                    "(enable_user_char_reference disabled mid-flight; stripped=%s)",
+                    target_backend,
+                    stripped_user_ref,
+                )
+
+        if get_world_switch_generation(self.db) != gen_before:
+            logger.warning(
+                "World switch detected during post-guard reference permission refresh for %s; "
+                "re-running pre_dispatch_guard",
+                target_backend,
+            )
+            guard_res_2 = pre_dispatch_guard()
+            if inspect.isawaitable(guard_res_2):
+                await guard_res_2
 
     async def generate_image(
         self,
@@ -1543,27 +2485,67 @@ class ImageGenService:
             raise AppError("ERR_IMAGE_GEN_EMPTY_PROMPT", "生图提示词不能为空", status_code=400)
 
         merged_overrides = dict(overrides) if isinstance(overrides, dict) else {}
+        moss_override_sec = (
+            merged_overrides.get("moss_image")
+            if isinstance(merged_overrides.get("moss_image"), dict)
+            else {}
+        )
         if req_obj is not None:
-            if req_obj.model:
+            if req_obj.model and "model" not in moss_override_sec:
                 merged_overrides.setdefault("model", req_obj.model)
             if req_obj.artist_tags:
                 merged_overrides.setdefault("artist_tags", req_obj.artist_tags)
-            if req_obj.negative_prompt:
+            if req_obj.negative_prompt and "negative_prompt" not in moss_override_sec:
                 merged_overrides.setdefault("negative_prompt", req_obj.negative_prompt)
             if req_obj.size_tier:
                 merged_overrides.setdefault("size_tier", req_obj.size_tier)
-            if req_obj.size:
+            if req_obj.size and "size" not in moss_override_sec:
                 merged_overrides.setdefault("size", req_obj.size)
-            if req_obj.quality:
+            if req_obj.quality and "quality" not in moss_override_sec:
                 merged_overrides.setdefault("quality", req_obj.quality)
             if req_obj.output_format:
                 merged_overrides.setdefault("output_format", req_obj.output_format)
             if req_obj.background:
                 merged_overrides.setdefault("background", req_obj.background)
-            if req_obj.seed is not None and int(req_obj.seed) >= 0:
+            if req_obj.seed is not None and int(req_obj.seed) >= 0 and "seed" not in moss_override_sec:
                 merged_overrides.setdefault("seed", int(req_obj.seed))
             if (int(req_obj.width), int(req_obj.height)) != (832, 1216):
                 merged_overrides.setdefault("resolution", f"{int(req_obj.width)}x{int(req_obj.height)}")
+            if (
+                req_obj.moss_loras
+                and "loras" not in merged_overrides
+                and "moss_loras" not in merged_overrides
+                and "loras" not in moss_override_sec
+            ):
+                merged_overrides["loras"] = [dict(item) for item in req_obj.moss_loras]
+            if (
+                req_obj.moss_group
+                and "group" not in merged_overrides
+                and "moss_group" not in merged_overrides
+                and "group" not in moss_override_sec
+            ):
+                merged_overrides["group"] = req_obj.moss_group
+            if (
+                req_obj.moss_quality_preset
+                and "quality_preset" not in merged_overrides
+                and "moss_quality_preset" not in merged_overrides
+                and "quality_preset" not in moss_override_sec
+            ):
+                merged_overrides["quality_preset"] = req_obj.moss_quality_preset
+            if (
+                req_obj.moss_negative_preset
+                and "negative_preset" not in merged_overrides
+                and "moss_negative_preset" not in merged_overrides
+                and "negative_preset" not in moss_override_sec
+            ):
+                merged_overrides["negative_preset"] = req_obj.moss_negative_preset
+            if (
+                req_obj.moss_catalog_version
+                and "lora_catalog_version" not in merged_overrides
+                and "moss_catalog_version" not in merged_overrides
+                and "lora_catalog_version" not in moss_override_sec
+            ):
+                merged_overrides["lora_catalog_version"] = req_obj.moss_catalog_version
 
         explicit_backend = (
             (backend_override.strip() if isinstance(backend_override, str) and backend_override.strip() else None)
@@ -1836,6 +2818,103 @@ class ImageGenService:
                 "sampler": eff["sampler"],
                 "noise_schedule": eff["noise_schedule"],
             }
+        elif target_backend == "moss_image":
+            moss_sec = eff["moss_image"]
+            resolved_model = str(moss_sec["model"])
+            moss_size = str(moss_sec["size"])
+            moss_quality = str(moss_sec["quality"])
+            moss_group = str(moss_sec.get("group") or "")
+            moss_quality_preset = str(moss_sec.get("quality_preset") or "none")
+            moss_negative_preset = str(moss_sec.get("negative_preset") or "none")
+            moss_catalog_version = str(moss_sec.get("lora_catalog_version") or "")
+            moss_loras = [dict(item) for item in (moss_sec.get("loras") or [])]
+
+            raw_disable_edit_loras: Any = None
+            if (
+                "moss_disable_edit_loras" in merged_overrides
+                and merged_overrides["moss_disable_edit_loras"] is not None
+            ):
+                raw_disable_edit_loras = merged_overrides["moss_disable_edit_loras"]
+            elif (
+                "disable_edit_loras" in merged_overrides
+                and merged_overrides["disable_edit_loras"] is not None
+            ):
+                raw_disable_edit_loras = merged_overrides["disable_edit_loras"]
+            elif (
+                "moss_disable_edit_loras" in moss_override_sec
+                and moss_override_sec["moss_disable_edit_loras"] is not None
+            ):
+                raw_disable_edit_loras = moss_override_sec["moss_disable_edit_loras"]
+            elif (
+                "disable_edit_loras" in moss_override_sec
+                and moss_override_sec["disable_edit_loras"] is not None
+            ):
+                raw_disable_edit_loras = moss_override_sec["disable_edit_loras"]
+            elif req_obj is not None:
+                raw_disable_edit_loras = req_obj.moss_disable_edit_loras
+            resolved_moss_disable_edit_loras = bool(raw_disable_edit_loras)
+
+            resolved_moss_params: dict[str, Any] = {}
+            if moss_sec.get("steps") is not None:
+                resolved_moss_params["steps"] = moss_sec["steps"]
+            if moss_sec.get("cfg") is not None:
+                resolved_moss_params["cfg"] = moss_sec["cfg"]
+            if moss_sec.get("shift") is not None:
+                resolved_moss_params["shift"] = moss_sec["shift"]
+            if str(moss_sec.get("sampler") or "").strip():
+                resolved_moss_params["sampler"] = str(moss_sec["sampler"]).strip()
+            if str(moss_sec.get("scheduler") or "").strip():
+                resolved_moss_params["scheduler"] = str(moss_sec["scheduler"]).strip()
+            if moss_sec.get("detail_amount") is not None:
+                resolved_moss_params["detail_amount"] = moss_sec["detail_amount"]
+            if moss_sec.get("post"):
+                resolved_moss_params["post"] = dict(moss_sec["post"])
+            if moss_sec.get("edit_strength") is not None:
+                resolved_moss_params["edit_strength"] = moss_sec["edit_strength"]
+            if req_obj is not None and isinstance(req_obj.moss_params, dict) and req_obj.moss_params:
+                for pkey, pval in req_obj.moss_params.items():
+                    if pkey not in merged_overrides and pkey not in moss_override_sec:
+                        resolved_moss_params[pkey] = pval
+            if isinstance(merged_overrides.get("moss_params"), dict) and merged_overrides["moss_params"]:
+                resolved_moss_params.update(merged_overrides["moss_params"])
+
+            req = ImageGenRequest(
+                prompt=effective_prompt,
+                negative_prompt=str(moss_sec.get("negative_prompt") or ""),
+                artist_tags="",
+                model=resolved_model,
+                n=1,
+                size=moss_size,
+                quality=moss_quality,
+                seed=int(moss_sec.get("seed", -1)),
+                moss_loras=moss_loras,
+                moss_params=resolved_moss_params,
+                moss_group=moss_group,
+                moss_quality_preset=moss_quality_preset,
+                moss_negative_preset=moss_negative_preset,
+                moss_catalog_version=moss_catalog_version,
+                moss_disable_edit_loras=resolved_moss_disable_edit_loras,
+                extra=resolved_extra,
+                kind=resolved_kind,
+                backend_override=explicit_backend,
+                reference_images=resolved_ref_images,
+                reference_specs=resolved_ref_specs,
+                includes_protagonist=resolved_includes_protagonist,
+                user_reference_included=resolved_user_ref_included,
+            )
+            params_snapshot = {
+                "raw_prompt": effective_prompt,
+                "kind": resolved_kind,
+                "size": moss_size,
+                "quality": moss_quality,
+                "group": moss_group,
+                "quality_preset": moss_quality_preset,
+                "negative_preset": moss_negative_preset,
+                "loras_count": len(moss_loras),
+                "auto_high_on_edit": bool(moss_sec.get("auto_high_on_edit", True)),
+                "enable_char_reference": bool(moss_sec.get("enable_char_reference", True)),
+                "enable_user_char_reference": bool(moss_sec.get("enable_user_char_reference", False)),
+            }
         else:
             gpt_sec = eff["gpt_image"]
             resolved_model = str(gpt_sec["model"])
@@ -1873,20 +2952,36 @@ class ImageGenService:
                 guard_res = pre_dispatch_guard()
                 if inspect.isawaitable(guard_res):
                     await guard_res
+                if target_backend in ("moss_image", "nai_native") and (
+                    req.reference_specs or req.reference_images or req.user_reference_included
+                ):
+                    await self._recheck_ref_permissions_after_guard(
+                        target_backend=target_backend,
+                        req=req,
+                        provider=provider,
+                        merged_overrides=merged_overrides,
+                        params_snapshot=params_snapshot,
+                        pre_dispatch_guard=pre_dispatch_guard,
+                    )
             result = await provider.generate(req)
         except ImageGenError as exc:
+            mapped_status = (
+                502
+                if target_backend == "moss_image" and exc.status_code in (401, 403)
+                else exc.status_code
+            )
             logger.warning(
                 "Image generation failed (backend=%s, model=%s, code=%s, status=%s): %s",
                 target_backend,
                 resolved_model,
                 exc.code,
-                exc.status_code,
+                mapped_status,
                 exc.message,
             )
             raise AppError(
                 exc.code,
                 exc.message,
-                status_code=exc.status_code,
+                status_code=mapped_status,
                 detail=exc.detail,
             ) from exc
         finally:
@@ -1913,6 +3008,25 @@ class ImageGenService:
         for key in _CHAR_REF_META_KEYS:
             if key in result_meta:
                 params_snapshot[key] = result_meta[key]
+        if target_backend == "moss_image":
+            params_snapshot["moss_applied_loras"] = (
+                list(result_meta["applied_loras"])
+                if isinstance(result_meta.get("applied_loras"), list)
+                else []
+            )
+            for moss_meta_key in (
+                "moss_size",
+                "moss_quality",
+                "moss_requested_quality",
+                "moss_auto_upgraded_quality",
+                "moss_budget_work",
+                "moss_budget_limit",
+                "edit_lora_filtered",
+                "edit_lora_filter_reasons",
+                "moss_catalog_version",
+            ):
+                if moss_meta_key in result_meta:
+                    params_snapshot[moss_meta_key] = result_meta[moss_meta_key]
         params_snapshot.setdefault("char_reference_count", 0)
         params_snapshot.setdefault("user_reference_included", False)
         scene_framing_mode = req.extra.get("scene_framing_mode") if isinstance(req.extra, dict) else None
@@ -2137,6 +3251,65 @@ class ImageGenService:
             "enabled": quota.enabled,
             "message": str(quota.message or ""),
         }
+
+    async def fetch_moss_loras(
+        self,
+        *,
+        overrides: dict[str, Any] | None = None,
+        transport: Any = None,
+    ) -> dict[str, Any]:
+        """Fetch the free Starbridge MOSS LoRA catalog via ``GET /v1/loras?model=...``.
+
+        Supports unsaved ``overrides`` (``base_url``, ``api_key``, ``model``, ``group``,
+        ``proxy_url``, ``moss_image``) without persisting temporary credentials to DB.
+        """
+        base_cfg = await self.get_raw_config()
+        merged_overrides = dict(overrides) if isinstance(overrides, dict) else {}
+        merged_overrides["backend"] = "moss_image"
+        eff, secret_overrides = self._build_effective_config(base_cfg, merged_overrides)
+
+        sec = eff["moss_image"]
+        if bool(sec.get("_cross_origin_key_blocked")) and not secret_overrides.get("moss_api_key"):
+            raise ImageGenConfigError(
+                "目标接口地址与已保存密钥的站点不同，请填写新地址的 API Key 后再拉取目录",
+                code="ERR_IMAGE_GEN_NOT_CONFIGURED",
+                detail={"backend": "moss_image", "reason": "cross_origin_requires_new_api_key"},
+            )
+        api_key = secret_overrides.get("moss_api_key") or self._decrypt_optional(
+            sec.get("api_key_enc"), label="moss_image.api_key_enc"
+        )
+        if not api_key:
+            raise ImageGenConfigError(
+                "MOSS Image 渠道尚未配置 API Key，请先在「模型与设置 → 生图引擎」填写或保存密钥后再拉取 LoRA 目录",
+                code="ERR_IMAGE_GEN_NOT_CONFIGURED",
+                detail={"backend": "moss_image"},
+            )
+        base_url = str(sec.get("base_url") or "").strip()
+        if not base_url:
+            raise ImageGenConfigError(
+                "请先在生图设置中填写 MOSS Image 接口地址 (Base URL)",
+                code="ERR_IMAGE_GEN_NOT_CONFIGURED",
+                detail={"backend": "moss_image"},
+            )
+
+        effective_transport = transport if transport is not None else self._transport
+        try:
+            return await _moss_image_mod.fetch_moss_loras(
+                base_url=base_url,
+                api_key=api_key,
+                model=str(sec.get("model") or DEFAULT_MOSS_MODEL),
+                group=str(sec.get("group") or ""),
+                proxy_url=str(sec.get("proxy_url") or ""),
+                transport=effective_transport,
+            )
+        except ImageGenError as exc:
+            mapped_status = 502 if exc.status_code in (401, 403) else exc.status_code
+            raise AppError(
+                exc.code,
+                exc.message,
+                status_code=mapped_status,
+                detail=exc.detail,
+            ) from exc
 
     # ------------------------------------------------------------------
     # Safe asset path resolution, history, deletion & pinned-safe LRU eviction

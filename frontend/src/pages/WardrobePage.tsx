@@ -73,7 +73,47 @@ import {
 import { townWs } from '../lib/ws';
 import { useAppStore } from '../stores/appStore';
 
-export type WardrobeRefGenBackend = 'nai_native' | 'gpt_image';
+export type WardrobeRefGenBackend = 'nai_native' | 'gpt_image' | 'moss_image';
+
+type ConfiguredBackendsState = ConfiguredImageGenBackends & {
+  moss_image?: boolean;
+};
+
+type ImageGenConfigCompat = {
+  active_backend?: string;
+  configured_backends?: {
+    nai_native?: boolean;
+    sta1n?: boolean;
+    gpt_image?: boolean;
+    moss_image?: boolean;
+  };
+  moss_image?: { has_api_key?: boolean };
+};
+
+const WARDROBE_BACKEND_FULL_LABEL: Record<WardrobeRefGenBackend, string> = {
+  nai_native: 'NAI',
+  moss_image: 'MOSS Image',
+  gpt_image: 'GPT Image',
+};
+
+const WARDROBE_BACKEND_SHORT_LABEL: Record<WardrobeRefGenBackend, string> = {
+  nai_native: 'NAI',
+  moss_image: 'MOSS',
+  gpt_image: 'GPT',
+};
+
+function pickDefaultWardrobeRefBackend(
+  configured: { nai_native: boolean; moss_image?: boolean; gpt_image: boolean },
+  activeBackend?: string | null,
+): WardrobeRefGenBackend {
+  if (activeBackend === 'nai_native' && configured.nai_native) return 'nai_native';
+  if (activeBackend === 'moss_image' && configured.moss_image) return 'moss_image';
+  if (activeBackend === 'gpt_image' && configured.gpt_image) return 'gpt_image';
+  if (configured.nai_native) return 'nai_native';
+  if (configured.moss_image) return 'moss_image';
+  if (configured.gpt_image) return 'gpt_image';
+  return 'nai_native';
+}
 
 const FOCUS_RING_CLS =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
@@ -209,7 +249,7 @@ function formatTryonErrorMessage(err: unknown, charName?: string): string {
     ) {
       return (
         err.message ||
-        '尚未配置可用的生图引擎，请先前往「设置 → 绘像生图」填写 NAI 或 GPT Image 密钥。'
+        '尚未配置可用的生图引擎，请先前往「设置 → 绘像生图」填写 NAI、MOSS Image 或 GPT Image 密钥。'
       );
     }
     if (err.message) return err.message;
@@ -307,11 +347,11 @@ export interface WardrobePageProps {
   embedded?: boolean;
   selectedCharId?: string;
   /** Optional pre-fetched backend availability from parent (e.g. CharactersPage) to avoid duplicate GET /api/image-gen/config. */
-  configuredBackends?: ConfiguredImageGenBackends | null;
+  configuredBackends?: ConfiguredBackendsState | null;
   /** Optional controlled reference-image generation backend shared with parent (e.g. CharactersPage). */
-  refGenBackend?: 'nai_native' | 'gpt_image';
+  refGenBackend?: WardrobeRefGenBackend;
   /** Optional change handler invoked when user switches the reference-image generation backend. */
-  onRefGenBackendChange?: (backend: 'nai_native' | 'gpt_image') => void;
+  onRefGenBackendChange?: (backend: WardrobeRefGenBackend) => void;
 }
 
 export function WardrobePage({
@@ -400,10 +440,11 @@ export function WardrobePage({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingItemId, setDeletingItemId] = useState<string | null>(null);
 
-  // Reference image & daily outfit preview generation (NAI / GPT Image selector)
+  // Reference image & daily outfit preview generation (NAI / MOSS Image / GPT Image selector)
   const hasExternalConfiguredBackends = externalConfiguredBackends !== undefined;
   const [internalConfiguredBackends, setInternalConfiguredBackends] =
-    useState<ConfiguredImageGenBackends | null>(null);
+    useState<ConfiguredBackendsState | null>(null);
+  const [internalActiveBackend, setInternalActiveBackend] = useState<string | null>(null);
   const configuredBackends = hasExternalConfiguredBackends
     ? externalConfiguredBackends
     : internalConfiguredBackends;
@@ -433,12 +474,18 @@ export function WardrobePage({
       .getConfig()
       .then((cfg) => {
         if (cancelled) return;
-        const configured: ConfiguredImageGenBackends = cfg.configured_backends ?? {
-          nai_native: Boolean(cfg.nai_native?.has_api_key),
-          sta1n: Boolean(cfg.sta1n?.has_token),
-          gpt_image: Boolean(cfg.gpt_image?.has_api_key),
+        const cfgCompat = cfg as ImageGenConfigCompat;
+        const configured: ConfiguredImageGenBackends & { moss_image: boolean } = {
+          nai_native:
+            cfgCompat.configured_backends?.nai_native ?? Boolean(cfg.nai_native?.has_api_key),
+          sta1n: cfgCompat.configured_backends?.sta1n ?? Boolean(cfg.sta1n?.has_token),
+          gpt_image:
+            cfgCompat.configured_backends?.gpt_image ?? Boolean(cfg.gpt_image?.has_api_key),
+          moss_image:
+            cfgCompat.configured_backends?.moss_image ?? Boolean(cfgCompat.moss_image?.has_api_key),
         };
         setInternalConfiguredBackends(configured);
+        setInternalActiveBackend(cfgCompat.active_backend ?? null);
       })
       .catch(() => {
         // Graceful degradation: keep default 'nai_native' without blocking wardrobe usage
@@ -451,14 +498,10 @@ export function WardrobePage({
   // Sync default backend selection once configuredBackends becomes available (uncontrolled mode only)
   useEffect(() => {
     if (isRefBackendControlled || !configuredBackends || userPickedRefBackendRef.current) return;
-    if (configuredBackends.nai_native) {
-      setInternalRefGenBackend('nai_native');
-    } else if (configuredBackends.gpt_image) {
-      setInternalRefGenBackend('gpt_image');
-    } else {
-      setInternalRefGenBackend('nai_native');
-    }
-  }, [isRefBackendControlled, configuredBackends]);
+    setInternalRefGenBackend(
+      pickDefaultWardrobeRefBackend(configuredBackends, internalActiveBackend),
+    );
+  }, [isRefBackendControlled, configuredBackends, internalActiveBackend]);
 
   // Sync character selection with URL query param & available characters (standalone mode only)
   useEffect(() => {
@@ -1145,8 +1188,9 @@ export function WardrobePage({
     fallback: WardrobeRefGenBackend,
   ): string => {
     if (backendUsed === 'gpt_image') return 'GPT Image';
+    if (backendUsed === 'moss_image') return 'MOSS Image';
     if (backendUsed === 'nai_native') return 'NAI';
-    return fallback === 'gpt_image' ? 'GPT Image' : 'NAI';
+    return WARDROBE_BACKEND_FULL_LABEL[fallback];
   };
 
   const handleGenerateItemRefImage = async (
@@ -1447,7 +1491,8 @@ export function WardrobePage({
     [currentOutfit?.visual_tags],
   );
   const isLocked = Boolean(currentOutfit?.locked_by_user);
-  const refBackendShortLabel = refGenBackend === 'gpt_image' ? 'GPT' : 'NAI';
+  const refBackendShortLabel = WARDROBE_BACKEND_SHORT_LABEL[refGenBackend];
+  const refBackendFullLabel = WARDROBE_BACKEND_FULL_LABEL[refGenBackend];
   const isGeneratingDailyPreview = Boolean(
     selectedChar && generatingDailyPreviewCharId === selectedChar.id,
   );
@@ -1471,10 +1516,13 @@ export function WardrobePage({
         <div className="inline-flex flex-wrap items-center gap-1.5">
           {([
             ['nai_native', 'wardrobe-ref-backend-nai', 'NAI'],
+            ['moss_image', 'wardrobe-ref-backend-moss', 'MOSS Image'],
             ['gpt_image', 'wardrobe-ref-backend-gpt', 'GPT Image'],
           ] as const).map(([backendKey, testId, label]) => {
             const active = refGenBackend === backendKey;
-            const isConfigured = configuredBackends ? configuredBackends[backendKey] : null;
+            const isConfigured = configuredBackends
+              ? (configuredBackends[backendKey] ?? null)
+              : null;
             return (
               <button
                 key={backendKey}
@@ -1525,10 +1573,13 @@ export function WardrobePage({
       <Sparkles className="w-3 h-3 text-[#C86D4E] ml-1.5 mr-0.5 shrink-0" aria-hidden="true" />
       {([
         ['nai_native', 'wardrobe-ref-backend-nai', 'NAI', 'NAI'],
+        ['moss_image', 'wardrobe-ref-backend-moss', 'MOSS', 'MOSS Image'],
         ['gpt_image', 'wardrobe-ref-backend-gpt', 'GPT', 'GPT Image'],
       ] as const).map(([backendKey, testId, shortLabel, fullLabel]) => {
         const active = refGenBackend === backendKey;
-        const isConfigured = configuredBackends ? configuredBackends[backendKey] : null;
+        const isConfigured = configuredBackends
+          ? (configuredBackends[backendKey] ?? null)
+          : null;
         const statusText =
           isConfigured === null ? '' : isConfigured ? '（已配置）' : '（未配 Key）';
         return (
@@ -2771,7 +2822,7 @@ export function WardrobePage({
                         isAccessoryInForm
                           ? '配饰类暂不支持生成全身定妆照，可保存后点卡片生成单品参考图'
                           : hasModalTryonInput
-                            ? `使用 ${refGenBackend === 'gpt_image' ? 'GPT Image' : 'NAI'} 生成白底全身站姿定妆照`
+                            ? `使用 ${refBackendFullLabel} 生成白底全身站姿定妆照`
                             : '请先上传参考图，或填写服饰名称、中文描写、英文标签任意一项'
                       }
                       className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#C86D4E] hover:bg-[#B35B3D] disabled:opacity-45 text-white text-xs font-semibold shadow-xs motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
@@ -2803,6 +2854,26 @@ export function WardrobePage({
                             {generatingFormRefBackend === 'nai_native'
                               ? 'NAI 生成中…'
                               : 'NAI 生成参考图'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="wardrobe-form-gen-ref-moss"
+                          disabled={isFormImageBusy}
+                          aria-busy={generatingFormRefBackend === 'moss_image' || undefined}
+                          onClick={() => void handleGenerateFormItemRefImage('moss_image')}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#F5EEF8] hover:bg-[#EAE1F1] border border-[#E4D4EC] text-[#7A4C8F] text-xs font-semibold disabled:opacity-50 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                        >
+                          {generatingFormRefBackend === 'moss_image' ? (
+                            <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>
+                            {generatingFormRefBackend === 'moss_image'
+                              ? 'MOSS 生成中…'
+                              : 'MOSS Image 生成参考图'}
                           </span>
                         </button>
 
@@ -3451,7 +3522,7 @@ export function WardrobePage({
                               disabled={isGeneratingRefBusy}
                               aria-busy={isGeneratingRefBusy || undefined}
                               onClick={() => void handleGenerateItemRefImage(item)}
-                              title={`使用 ${refGenBackend === 'gpt_image' ? 'GPT Image' : 'NAI'} ${itemImgUrl ? '重新生成' : '生成'}「${item.name}」的${item.category === 'accessory' ? '单品参考图' : '白底全身定妆照'}`}
+                              title={`使用 ${refBackendFullLabel} ${itemImgUrl ? '重新生成' : '生成'}「${item.name}」的${item.category === 'accessory' ? '单品参考图' : '白底全身定妆照'}`}
                               className={`inline-flex items-center gap-1 px-2.5 py-1.5 min-h-8 rounded-xl bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#E5D7C6] hover:border-[#C86D4E] text-[11px] font-semibold text-[#534A43] hover:text-[#B35B3D] disabled:opacity-55 motion-safe:transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
                             >
                               {isGeneratingRefBusy ? (

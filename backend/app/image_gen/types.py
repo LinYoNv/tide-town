@@ -12,11 +12,12 @@ from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
-IMAGE_GEN_BACKENDS: tuple[str, ...] = ("sta1n", "nai_native", "gpt_image")
+IMAGE_GEN_BACKENDS: tuple[str, ...] = ("sta1n", "nai_native", "gpt_image", "moss_image")
 
 DEFAULT_STA1N_BASE_URL: str = os.getenv("RP_TOWN_STA1N_BASE_URL", "").strip().rstrip("/")
 DEFAULT_NAI_BASE_URL = "https://image.novelai.net"
 DEFAULT_GPT_IMAGE_BASE_URL = "https://api.openai.com"
+DEFAULT_MOSS_BASE_URL = "https://api.starbridge.zone"
 
 
 def resolve_default_sta1n_base_url() -> str:
@@ -211,6 +212,209 @@ GPT_IMAGE_API_MODES: tuple[str, ...] = (
     "images_api",
     "chat_completions",
 )
+
+# ---------------------------------------------------------------------------
+# Starbridge MOSS Image constants & limits (aligned with official docs & ImagePlayground)
+# ---------------------------------------------------------------------------
+
+DEFAULT_MOSS_MODEL = "moss-image"
+DEFAULT_MOSS_SIZE = "768x1024"
+DEFAULT_MOSS_QUALITY = "medium"
+
+MOSS_QUICK_BASE_URLS: tuple[dict[str, str], ...] = (
+    {"id": "starbridge_main", "label": "星桥主线路", "url": "https://aiapi.starbridge.zone"},
+    {"id": "starbridge_cdn", "label": "星桥国际 CDN", "url": "https://ai-api.starbridge.zone"},
+    {"id": "starbridge_default", "label": "星桥备用", "url": "https://api.starbridge.zone"},
+)
+
+MOSS_MODELS: tuple[str, ...] = ("moss-image",)
+
+MOSS_SIZE_PRESETS: tuple[str, ...] = (
+    "512x512",
+    "768x1024",
+    "1024x768",
+    "1024x1024",
+    "1024x1536",
+    "1536x1024",
+    "1920x1088",
+    "1088x1920",
+    "2048x2048",
+    "3840x2160",
+    "2160x3840",
+)
+
+MOSS_QUALITIES: tuple[str, ...] = ("medium", "high", "max")
+
+MOSS_TIER_DEFAULTS: dict[str, dict[str, Any]] = {
+    "medium": {
+        "steps": 8,
+        "cfg": 1.0,
+        "sampler": "euler",
+        "scheduler": "simple",
+        "shift": 5.0,
+        "budget": 12,
+    },
+    "high": {
+        "steps": 25,
+        "cfg": 2.5,
+        "sampler": "res_multistep",
+        "scheduler": "simple",
+        "shift": 5.0,
+        "budget": 50,
+    },
+    "max": {
+        "steps": 50,
+        "cfg": 3.0,
+        "sampler": "euler",
+        "scheduler": "simple",
+        "shift": 5.0,
+        "budget": 477,
+    },
+}
+
+MOSS_EDIT_DEFAULT_CFG: dict[str, float] = {
+    "medium": 1.0,
+    "high": 3.5,
+    "max": 4.0,
+}
+
+MOSS_SECOND_ORDER_SAMPLERS: tuple[str, ...] = (
+    "heun",
+    "dpm_2",
+    "dpm_2_ancestral",
+    "dpmpp_2s_ancestral",
+    "dpmpp_sde",
+    "dpmpp_sde_gpu",
+    "seeds_2",
+    "sa_solver",
+)
+
+MOSS_SDE_ANCESTRAL_SAMPLERS: tuple[str, ...] = (
+    "euler_ancestral",
+    "euler_ancestral_cfg_pp",
+    "res_multistep_ancestral",
+    "dpmpp_2m_sde",
+    "dpmpp_2m_sde_gpu",
+    "dpmpp_3m_sde",
+    "dpmpp_3m_sde_gpu",
+    "er_sde",
+    "dpm_2_ancestral",
+    "dpmpp_2s_ancestral",
+    "dpmpp_sde",
+    "dpmpp_sde_gpu",
+    "seeds_2",
+    "lcm",
+)
+
+# All 29 samplers supported by Starbridge MOSS Image (recommended samplers first).
+MOSS_SAMPLERS: tuple[str, ...] = (
+    "res_multistep",
+    "euler",
+    "dpmpp_2m",
+    "uni_pc",
+    "euler_ancestral",
+    "euler_cfg_pp",
+    "euler_ancestral_cfg_pp",
+    "res_multistep_ancestral",
+    "dpmpp_2m_sde",
+    "dpmpp_2m_sde_gpu",
+    "dpmpp_3m_sde",
+    "dpmpp_3m_sde_gpu",
+    "er_sde",
+    "deis",
+    "uni_pc_bh2",
+    "ipndm",
+    "ipndm_v",
+    "gradient_estimation",
+    "ddim",
+    "lcm",
+    "lms",
+    *MOSS_SECOND_ORDER_SAMPLERS,
+)
+
+MOSS_SCHEDULERS: tuple[str, ...] = (
+    "simple",
+    "beta57",
+    "karras",
+    "beta",
+    "sgm_uniform",
+    "bong_tangent",
+    "normal",
+    "exponential",
+    "linear_quadratic",
+    "ddim_uniform",
+    "kl_optimal",
+)
+
+MOSS_QUALITY_PRESETS: tuple[str, ...] = ("none", "default")
+
+MOSS_QUALITY_PRESET_TEXTS: dict[str, str] = {
+    "none": "",
+    "default": (
+        "大师级杰作，极致画质与精细细节，构图考究平衡，光影自然通透且层次分明，"
+        "丰富的表面材质与微纹理刻画，主体清晰锐利，色彩高级和谐，高完成度"
+    ),
+}
+
+MOSS_NEGATIVE_PRESETS: tuple[str, ...] = ("none", "default", "clean")
+
+MOSS_NEGATIVE_PRESET_TEXTS: dict[str, str] = {
+    "none": "",
+    "default": (
+        "worst quality, low quality, lowres, blurry, out of focus, jpeg artifacts, "
+        "bad anatomy, deformed hands, extra fingers, fused fingers, distorted face, "
+        "asymmetric eyes, bad proportions, plastic skin, waxy texture, oversaturated, "
+        "watermark, text, signature, logo, cropped, censored"
+    ),
+    "clean": (
+        "watermark, signature, logo, brand mark, text, subtitle, caption, UI overlay, "
+        "border, white frame, letterbox, timestamp, jpeg artifacts, compression noise, "
+        "blurry, cropped edge"
+    ),
+}
+
+MOSS_POST_KEYS: tuple[str, ...] = ("bloom", "lut", "natural_look", "grain", "lens")
+
+MOSS_SERVER_MANAGED_KEYS: frozenset[str] = frozenset(
+    {
+        "use_fa3",
+        "auto_resize_reference",
+        "guidance",
+        "layer",
+        "slg_scale",
+        "raw",
+        "second_steps",
+        "hires",
+        "vae",
+        "text_encoder",
+        "spectrum",
+        "style",
+    }
+)
+
+MOSS_MAX_MIX = 32
+MOSS_MAX_REFERENCES = 4
+MOSS_MAX_NEGATIVE_CHARS = 800
+MOSS_MAX_PROMPT_CHARS = 12_000
+MOSS_MAX_SEED = 9_007_199_254_740_991
+MOSS_MIN_SIDE = 256
+MOSS_MAX_SIDE = 4096
+MOSS_MIN_PIXELS = 262_144  # 512 * 512
+MOSS_2K_MAX_PIXELS = 4_194_304  # 2048 * 2048
+MOSS_MAX_PIXELS = 8_294_400  # 3840 * 2160
+MOSS_STEPS_MIN = 1
+MOSS_STEPS_MAX = 80
+MOSS_CFG_MIN = 1.0
+MOSS_CFG_MAX = 8.0
+MOSS_SHIFT_MIN = 0.1
+MOSS_SHIFT_MAX = 20.0
+MOSS_DETAIL_MIN = -2.0
+MOSS_DETAIL_MAX = 2.0
+MOSS_EDIT_STRENGTH_MAX = 2.0
+MOSS_LORA_STRENGTH_MIN = -2.0
+MOSS_LORA_STRENGTH_MAX = 2.0
+MOSS_REF_MAX_SINGLE_BYTES = 16 * 1024 * 1024
+MOSS_REF_MAX_TOTAL_BYTES = 32 * 1024 * 1024
 
 NAI_MIN_SIDE = 64
 NAI_MAX_SIDE = 1920
@@ -410,6 +614,13 @@ class ImageGenRequest:
     char_reference_strength_override: float | None = None
     includes_protagonist: bool = False
     user_reference_included: bool = False
+    moss_loras: list[dict[str, Any]] = field(default_factory=list)
+    moss_params: dict[str, Any] = field(default_factory=dict)
+    moss_group: str = ""
+    moss_quality_preset: str = ""
+    moss_negative_preset: str = ""
+    moss_catalog_version: str = ""
+    moss_disable_edit_loras: bool = False
 
 
 @dataclass(slots=True)
@@ -955,3 +1166,391 @@ def extract_image_dimensions(raw: bytes) -> tuple[int | None, int | None]:
             offset += seg_len
 
     return None, None
+
+
+# ---------------------------------------------------------------------------
+# Starbridge MOSS Image pure validation & computation helpers
+# ---------------------------------------------------------------------------
+
+_MOSS_TRAILING_SEP_RE = re.compile(r"[,，、;；\s]+$")
+_MOSS_COMMA_SPLIT_RE = re.compile(r"\s*[,，]\s*")
+
+
+def validate_moss_size(size: str) -> tuple[str, int, int]:
+    """Validate and normalize a MOSS ``WIDTHxHEIGHT`` size string.
+
+    - ``"auto"`` resolves to ``("768x1024", 768, 1024)``.
+    - Enforces 16-pixel alignment on both sides, each side in ``256..4096``,
+      and total pixel count in ``512*512..3840*2160`` (262,144..8,294,400).
+    """
+    if not isinstance(size, str):
+        raise ValueError("MOSS 尺寸必须为字符串（例如 768x1024 或 auto）")
+    cleaned = size.strip().lower()
+    if cleaned == "auto":
+        return DEFAULT_MOSS_SIZE, 768, 1024
+    if not cleaned:
+        raise ValueError("MOSS 尺寸不能为空（示例：768x1024）")
+
+    w, h = parse_resolution(cleaned)
+    if not (MOSS_MIN_SIDE <= w <= MOSS_MAX_SIDE and MOSS_MIN_SIDE <= h <= MOSS_MAX_SIDE):
+        raise ValueError(
+            f"MOSS 尺寸每边必须在 {MOSS_MIN_SIDE}–{MOSS_MAX_SIDE} 像素之间（收到 {w}x{h}）"
+        )
+    if w % 16 != 0 or h % 16 != 0:
+        raise ValueError(f"MOSS 尺寸宽和高必须为 16 的倍数（收到 {w}x{h}）")
+
+    pixels = w * h
+    if not (MOSS_MIN_PIXELS <= pixels <= MOSS_MAX_PIXELS):
+        raise ValueError(
+            f"MOSS 总像素必须在 512×512 ({MOSS_MIN_PIXELS}) 至 3840×2160 ({MOSS_MAX_PIXELS}) 之间"
+            f"（收到 {w}x{h}={pixels}）"
+        )
+    return f"{w}x{h}", w, h
+
+
+def is_moss_4k_size(size: str) -> bool:
+    """Return True iff ``size`` parses to a pixel count strictly above 2048×2048 (4K tier)."""
+    if not isinstance(size, str):
+        return False
+    cleaned = size.strip().lower()
+    if not cleaned or cleaned == "auto":
+        return False
+    try:
+        w, h = parse_resolution(cleaned)
+    except ValueError:
+        return False
+    return (w * h) > MOSS_2K_MAX_PIXELS
+
+
+def compute_moss_work(steps: int, cfg: float, sampler: str) -> int:
+    """Compute MOSS sampling work score ``W``.
+
+    Formula: ``(2 * steps - 1 if second_order else steps) * (2 if cfg > 1 else 1)``.
+    """
+    if isinstance(steps, bool):
+        raise ValueError("MOSS steps 必须为正整数")
+    try:
+        steps_int = int(steps)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"MOSS steps 必须为正整数（收到 {steps!r}）") from exc
+    if steps_int < 1:
+        raise ValueError(f"MOSS steps 必须为正整数（收到 {steps!r}）")
+
+    if isinstance(cfg, bool):
+        raise ValueError("MOSS cfg 必须为数值")
+    try:
+        cfg_val = float(cfg)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"MOSS cfg 必须为数值（收到 {cfg!r}）") from exc
+    if not math.isfinite(cfg_val):
+        raise ValueError(f"MOSS cfg 必须为有限数值（收到 {cfg!r}）")
+
+    sampler_clean = (sampler or "").strip().lower()
+    step_units = (2 * steps_int - 1) if sampler_clean in MOSS_SECOND_ORDER_SAMPLERS else steps_int
+    cfg_multiplier = 2 if cfg_val > 1.0 else 1
+    return step_units * cfg_multiplier
+
+
+def evaluate_moss_sampling_budget(
+    *,
+    quality: str,
+    steps: int | None = None,
+    cfg: float | None = None,
+    sampler: str | None = None,
+    is_edit: bool = False,
+) -> dict[str, Any]:
+    """Evaluate effective MOSS sampling parameters against the selected quality tier budget."""
+    raw_tier = (quality or "").strip().lower()
+    if not raw_tier or raw_tier == "auto":
+        tier = DEFAULT_MOSS_QUALITY
+    elif raw_tier in MOSS_QUALITIES:
+        tier = raw_tier
+    else:
+        raise ValueError(
+            f"不支持的 MOSS 质量档位：{quality!r}（仅支持 {', '.join(MOSS_QUALITIES)}）"
+        )
+
+    tier_defaults = MOSS_TIER_DEFAULTS[tier]
+    default_cfg = MOSS_EDIT_DEFAULT_CFG[tier] if is_edit else float(tier_defaults["cfg"])
+    eff_steps = int(steps) if steps is not None else int(tier_defaults["steps"])
+    eff_cfg = float(cfg) if cfg is not None else default_cfg
+    explicit_sampler = (sampler or "").strip()
+    eff_sampler = explicit_sampler if explicit_sampler else str(tier_defaults["sampler"])
+
+    work = compute_moss_work(eff_steps, eff_cfg, eff_sampler)
+    budget = int(tier_defaults["budget"])
+    over_budget = work > budget
+
+    suggested_tier: str | None = None
+    for candidate in MOSS_QUALITIES:
+        cand_defaults = MOSS_TIER_DEFAULTS[candidate]
+        cand_cfg_default = MOSS_EDIT_DEFAULT_CFG[candidate] if is_edit else float(cand_defaults["cfg"])
+        cand_steps = int(steps) if steps is not None else int(cand_defaults["steps"])
+        cand_cfg = float(cfg) if cfg is not None else cand_cfg_default
+        cand_sampler = explicit_sampler if explicit_sampler else str(cand_defaults["sampler"])
+        if compute_moss_work(cand_steps, cand_cfg, cand_sampler) <= int(cand_defaults["budget"]):
+            suggested_tier = candidate
+            break
+
+    return {
+        "tier": tier,
+        "steps": eff_steps,
+        "cfg": eff_cfg,
+        "sampler": eff_sampler,
+        "work": work,
+        "budget": budget,
+        "over_budget": over_budget,
+        "suggested_tier": suggested_tier,
+    }
+
+
+def normalize_moss_loras(
+    raw: Any,
+    *,
+    max_mix: int = MOSS_MAX_MIX,
+    strict_single_edit: bool = True,
+) -> list[dict[str, Any]]:
+    """Validate and normalize a MOSS LoRA selection list.
+
+    - Enforces unique positive integer ``slot >= 1`` and total count ``<= max_mix``.
+    - Enforces non-zero ``strength`` in ``[-2.0, 2.0]`` (default ``0.6`` if omitted).
+    - For ``kind == "edit"``, requires ``strength > 0``; when ``strict_single_edit=True``
+      also enforces at most one edit LoRA.
+    - Preserves local metadata fields (``name``, ``kind``, ``scope``, ``edit_format``,
+      ``max_references``) for UI display and runtime compatibility filtering.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("MOSS LoRA 列表必须为数组")
+    if max_mix < 1:
+        raise ValueError("max_mix 必须为正整数")
+    if len(raw) > max_mix:
+        raise ValueError(f"MOSS LoRA 最多混用 {max_mix} 项（当前 {len(raw)} 项）")
+
+    normalized: list[dict[str, Any]] = []
+    seen_slots: set[int] = set()
+    edit_count = 0
+
+    for pos, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {pos} 个 MOSS LoRA 项格式无效，必须为对象")
+
+        raw_slot = item.get("slot")
+        if isinstance(raw_slot, bool) or raw_slot is None:
+            raise ValueError(f"第 {pos} 个 MOSS LoRA 缺少有效的正整数槽位 slot")
+        try:
+            if isinstance(raw_slot, float) and not raw_slot.is_integer():
+                raise ValueError("non-integer slot")
+            slot = int(raw_slot)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"第 {pos} 个 MOSS LoRA 槽位 slot 必须为正整数") from exc
+        if slot < 1:
+            raise ValueError(f"第 {pos} 个 MOSS LoRA 槽位 slot 必须 >= 1（收到 {slot}）")
+        if slot in seen_slots:
+            raise ValueError(f"MOSS LoRA 槽位 #{slot} 重复")
+        seen_slots.add(slot)
+
+        raw_strength = item.get("strength", 0.6)
+        if raw_strength is None:
+            strength = 0.6
+        elif isinstance(raw_strength, bool):
+            raise ValueError(f"MOSS LoRA #{slot} 权重 strength 必须为数值")
+        else:
+            try:
+                strength = float(raw_strength)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"MOSS LoRA #{slot} 权重 strength 必须为数值") from exc
+        if (
+            not math.isfinite(strength)
+            or strength < MOSS_LORA_STRENGTH_MIN
+            or strength > MOSS_LORA_STRENGTH_MAX
+            or strength == 0.0
+        ):
+            raise ValueError(
+                f"MOSS LoRA #{slot} 权重必须在 {MOSS_LORA_STRENGTH_MIN:g} 到 {MOSS_LORA_STRENGTH_MAX:g} 之间且不能为 0"
+            )
+        strength = round(strength, 4)
+
+        raw_kind = item.get("kind")
+        kind = str(raw_kind or "standard").strip().lower() or "standard"
+        if kind == "edit":
+            if strength <= 0.0:
+                raise ValueError(f"人物一致性编辑 LoRA #{slot} 权重必须大于 0（收到 {strength}）")
+            edit_count += 1
+            if strict_single_edit and edit_count > 1:
+                raise ValueError("人物一致性编辑 LoRA 每次最多选择 1 个")
+
+        raw_name = item.get("name")
+        name = str(raw_name).strip() if isinstance(raw_name, str) else ""
+
+        raw_scope = item.get("scope")
+        scope = str(raw_scope).strip().lower() if isinstance(raw_scope, str) else ""
+
+        raw_edit_format = item.get("edit_format")
+        edit_format = str(raw_edit_format).strip() if isinstance(raw_edit_format, str) else ""
+
+        raw_max_refs = item.get("max_references")
+        max_references: int | None = None
+        if raw_max_refs is not None and not isinstance(raw_max_refs, bool):
+            try:
+                parsed_max_refs = int(raw_max_refs)
+                if parsed_max_refs >= 1:
+                    max_references = parsed_max_refs
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Ignored malformed max_references=%r on MOSS LoRA #%d",
+                    raw_max_refs,
+                    slot,
+                )
+
+        normalized.append(
+            {
+                "slot": slot,
+                "strength": strength,
+                "name": name,
+                "kind": kind,
+                "scope": scope,
+                "edit_format": edit_format,
+                "max_references": max_references,
+            }
+        )
+
+    return normalized
+
+
+def normalize_moss_post(raw: Any) -> dict[str, float]:
+    """Validate MOSS optical post-processing settings (5 keys in ``[0, 1]``, dropping ``<= 0``)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("MOSS 光学后期 post 配置必须为对象")
+
+    cleaned: dict[str, float] = {}
+    for key, value in raw.items():
+        if key not in MOSS_POST_KEYS:
+            raise ValueError(
+                f"不支持的 MOSS 光学后期参数：{key!r}（仅支持 {', '.join(MOSS_POST_KEYS)}）"
+            )
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            raise ValueError(f"MOSS 后期参数 {key} 必须为 0 到 1 之间的数值")
+        try:
+            num = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"MOSS 后期参数 {key} 必须为 0 到 1 之间的数值") from exc
+        if not math.isfinite(num) or num < 0.0 or num > 1.0:
+            raise ValueError(f"MOSS 后期参数 {key} 必须在 0 到 1 之间（收到 {value!r}）")
+        if num <= 0.0:
+            continue
+        cleaned[key] = round(num, 4)
+    return cleaned
+
+
+def _truncate_moss_negative_prompt(text: str, max_chars: int) -> str:
+    """Safely truncate MOSS negative prompt on a comma boundary to ``<= max_chars``."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+
+    prefix = text[:max_chars]
+    # If the very next character is already a comma separator, keep the entire prefix cleanly.
+    if text[max_chars] in (",", "，"):
+        exact = _MOSS_TRAILING_SEP_RE.sub("", prefix).strip()
+        if exact:
+            logger.info(
+                "Truncated MOSS negative_prompt at exact comma boundary: %d -> %d chars (limit=%d)",
+                len(text),
+                len(exact),
+                max_chars,
+            )
+            return exact
+
+    last_comma = max(prefix.rfind(","), prefix.rfind("，"))
+    if last_comma > 0:
+        truncated = _MOSS_TRAILING_SEP_RE.sub("", prefix[:last_comma]).strip()
+        if truncated:
+            logger.info(
+                "Truncated MOSS negative_prompt on comma boundary: %d -> %d chars (limit=%d)",
+                len(text),
+                len(truncated),
+                max_chars,
+            )
+            return truncated
+
+    hard_cut = _MOSS_TRAILING_SEP_RE.sub("", prefix).strip() or prefix
+    logger.info(
+        "Truncated MOSS negative_prompt without comma boundary: %d -> %d chars (limit=%d)",
+        len(text),
+        len(hard_cut),
+        max_chars,
+    )
+    return hard_cut
+
+
+def compose_moss_prompt_and_negative(
+    prompt: str,
+    *,
+    negative_prompt: str = "",
+    quality_preset: str = "none",
+    negative_preset: str = "none",
+    max_negative_chars: int = MOSS_MAX_NEGATIVE_CHARS,
+) -> tuple[str, str]:
+    """Idempotently append local MOSS quality & negative presets and bound negative length.
+
+    Matches Starbridge ImagePlayground local preset composition:
+    - ``quality_preset == "default"`` appends the Chinese quality suffix with ``"，"``
+      when ``prompt`` is non-empty and does not already contain the preset text.
+    - ``negative_preset`` (``"default"`` / ``"clean"``) merges missing tags with ``", "``
+      and safely truncates the combined ``negative_prompt`` to ``<= max_negative_chars``.
+    """
+    raw_prompt = prompt if isinstance(prompt, str) else ""
+    stripped_prompt = raw_prompt.strip()
+
+    q_key = (quality_preset or "none").strip().lower()
+    if q_key not in MOSS_QUALITY_PRESET_TEXTS:
+        logger.warning("Unknown MOSS quality_preset=%r; falling back to 'none'", quality_preset)
+        q_key = "none"
+    q_text = MOSS_QUALITY_PRESET_TEXTS[q_key]
+
+    if stripped_prompt and q_text:
+        if q_text.lower() in stripped_prompt.lower():
+            final_prompt = stripped_prompt
+        else:
+            head = _MOSS_TRAILING_SEP_RE.sub("", stripped_prompt)
+            final_prompt = f"{head}，{q_text}" if head else q_text
+    else:
+        final_prompt = stripped_prompt
+
+    n_key = (negative_preset or "none").strip().lower()
+    if n_key not in MOSS_NEGATIVE_PRESET_TEXTS:
+        logger.warning("Unknown MOSS negative_preset=%r; falling back to 'none'", negative_preset)
+        n_key = "none"
+    n_text = MOSS_NEGATIVE_PRESET_TEXTS[n_key]
+
+    user_neg = (negative_prompt if isinstance(negative_prompt, str) else "").strip()
+    if user_neg and n_text:
+        if n_text.lower() in user_neg.lower():
+            combined_neg = user_neg
+        else:
+            existing_tags = {
+                tok.strip().lower()
+                for tok in _MOSS_COMMA_SPLIT_RE.split(user_neg)
+                if tok.strip()
+            }
+            extra_tags = [
+                tok.strip()
+                for tok in _MOSS_COMMA_SPLIT_RE.split(n_text)
+                if tok.strip() and tok.strip().lower() not in existing_tags
+            ]
+            if extra_tags:
+                head = _MOSS_TRAILING_SEP_RE.sub("", user_neg)
+                suffix = ", ".join(extra_tags)
+                combined_neg = f"{head}, {suffix}" if head else suffix
+            else:
+                combined_neg = user_neg
+    else:
+        combined_neg = user_neg or n_text
+
+    final_negative = _truncate_moss_negative_prompt(combined_neg, max_negative_chars)
+    return final_prompt, final_negative

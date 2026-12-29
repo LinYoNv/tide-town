@@ -101,6 +101,7 @@ _BACKEND_UNCONFIGURED_MSG: dict[str, str] = {
     "gpt_image": "GPT Image 渠道尚未配置 API Key，请先在「模型与设置 → 生图引擎」配置后再试",
     "nai_native": "官方 / 中转 NAI 渠道尚未配置 API Key，请先在「模型与设置 → 生图引擎」配置后再试",
     "sta1n": "sta1n 渠道尚未配置 Token，请先在「模型与设置 → 生图引擎」配置后再试",
+    "moss_image": "MOSS Image 渠道尚未配置 API Key，请先在「模型与设置 → 生图引擎」配置后再试",
 }
 
 # Explicitly forbidden single-character model override fields (all characters share chat_main).
@@ -744,7 +745,7 @@ def _validate_backend_override(backend_override: str | None) -> str | None:
     if cleaned not in IMAGE_GEN_BACKENDS:
         raise AppError(
             "ERR_IMAGE_GEN_UNSUPPORTED_BACKEND",
-            f"不支持的生图渠道：{cleaned}（可选：nai_native / sta1n / gpt_image）",
+            f"不支持的生图渠道：{cleaned}（可选：nai_native / sta1n / gpt_image / moss_image）",
             status_code=400,
             detail={"allowed": list(IMAGE_GEN_BACKENDS)},
         )
@@ -774,6 +775,12 @@ async def _resolve_and_check_backend(image_gen_service: Any, backend_override: s
                 raise AppError("ERR_IMAGE_GEN_NOT_CONFIGURED", _BACKEND_UNCONFIGURED_MSG["sta1n"], status_code=400, detail={"backend": effective})
             if not str(sta1n_cfg.get("base_url") or "").strip():
                 raise AppError("ERR_IMAGE_GEN_NOT_CONFIGURED", "请先在生图设置中填写中转接口地址 (Base URL)", status_code=400, detail={"backend": effective})
+        if effective == "moss_image":
+            moss_cfg = raw_cfg.get("moss_image") or {}
+            if not moss_cfg.get("api_key_enc"):
+                raise AppError("ERR_IMAGE_GEN_NOT_CONFIGURED", _BACKEND_UNCONFIGURED_MSG["moss_image"], status_code=400, detail={"backend": effective})
+            if not str(moss_cfg.get("base_url") or "").strip():
+                raise AppError("ERR_IMAGE_GEN_NOT_CONFIGURED", "请先在生图设置中填写 MOSS Image 接口地址 (Base URL)", status_code=400, detail={"backend": effective})
     return effective
 
 
@@ -950,6 +957,17 @@ async def _compose_character_ref_prompt(
             logger.warning("chat_main returned empty character_ref prompt for %s; using deterministic fallback", char_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning("chat_main failed composing character_ref prompt for %s (%s); using deterministic fallback", char_id, exc)
+
+    if backend_type == "moss_image":
+        clauses = [
+            "Full-body standing character reference portrait against a clean neutral studio background",
+            "soft even studio lighting, clear face and hair details, natural expression, looking at the viewer, single character view, no text, no watermark",
+        ]
+        if appearance_tags:
+            clauses.insert(1, f"permanent physical traits: {appearance_tags}")
+        if extra:
+            clauses.append(extra)
+        return ", ".join(clauses)
 
     parts = [
         "1girl, solo, standing, clean neutral background, full body portrait, character reference sheet, soft even studio lighting, looking at viewer",

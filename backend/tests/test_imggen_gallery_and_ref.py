@@ -613,7 +613,12 @@ def test_gallery_api_pin_delete_attachment_strip_and_backend_override(tmp_path: 
 
         # Initial configured_backends are all False
         cfg0 = client.get("/api/image-gen/config", headers=headers).json()
-        assert cfg0["configured_backends"] == {"nai_native": False, "sta1n": False, "gpt_image": False}
+        assert cfg0["configured_backends"] == {
+            "nai_native": False,
+            "sta1n": False,
+            "gpt_image": False,
+            "moss_image": False,
+        }
         assert cfg0["nai_native"]["enable_char_reference"] is True
         assert cfg0["nai_native"]["char_reference_strength"] == 0.85
         assert cfg0["nai_native"]["char_reference_fidelity"] == 0.6
@@ -636,7 +641,12 @@ def test_gallery_api_pin_delete_attachment_strip_and_backend_override(tmp_path: 
         )
         assert r_cfg.status_code == 200, r_cfg.text
         cfg1 = r_cfg.json()
-        assert cfg1["configured_backends"] == {"nai_native": True, "sta1n": False, "gpt_image": False}
+        assert cfg1["configured_backends"] == {
+            "nai_native": True,
+            "sta1n": False,
+            "gpt_image": False,
+            "moss_image": False,
+        }
         assert cfg1["nai_native"]["char_reference_strength"] == 0.78
         assert cfg1["nai_native"]["char_reference_fidelity"] == 0.52
 
@@ -669,7 +679,12 @@ def test_gallery_api_pin_delete_attachment_strip_and_backend_override(tmp_path: 
             json={"gpt_image": {"api_key": "sk-gpt-gallery-8888", "proxy_url": ""}},
         )
         assert r_cfg2.status_code == 200
-        assert r_cfg2.json()["configured_backends"] == {"nai_native": True, "sta1n": False, "gpt_image": True}
+        assert r_cfg2.json()["configured_backends"] == {
+            "nai_native": True,
+            "sta1n": False,
+            "gpt_image": True,
+            "moss_image": False,
+        }
 
         # Create 4 diverse assets (including one attached to live_msg and one linked to recalled_msg)
         live_msg_id = holder["live_msg_id"]
@@ -963,7 +978,12 @@ async def test_service_gallery_query_pin_and_delete_strips_chat_attachment(tmp_p
             transport=httpx.MockTransport(handler),
         )
         pub0 = await svc.get_public_config()
-        assert pub0["configured_backends"] == {"nai_native": False, "sta1n": False, "gpt_image": False}
+        assert pub0["configured_backends"] == {
+            "nai_native": False,
+            "sta1n": False,
+            "gpt_image": False,
+            "moss_image": False,
+        }
 
         pub1 = await svc.update_config(
             {
@@ -979,7 +999,12 @@ async def test_service_gallery_query_pin_and_delete_strips_chat_attachment(tmp_p
                 "gpt_image": {"api_key": "sk-gpt-svc-gallery", "proxy_url": ""},
             }
         )
-        assert pub1["configured_backends"] == {"nai_native": True, "sta1n": False, "gpt_image": True}
+        assert pub1["configured_backends"] == {
+            "nai_native": True,
+            "sta1n": False,
+            "gpt_image": True,
+            "moss_image": False,
+        }
         assert pub1["nai_native"]["char_reference_strength"] == 0.82
         assert pub1["nai_native"]["char_reference_fidelity"] == 0.58
 

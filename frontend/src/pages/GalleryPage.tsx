@@ -36,7 +36,12 @@ const KIND_MAP: Record<string, { label: string; badgeCls: string }> = Object.fro
   KIND_LIST.filter((k) => k.key !== 'all').map((k) => [k.key, k]),
 );
 const FALLBACK_KIND = { label: '生图', badgeCls: 'bg-[#F4EFE6]/95 text-[#5C5047] border-[#E0D6C8]' };
-const BACKEND_LABELS: Record<string, string> = { nai_native: 'NAI', sta1n: 'sta1n', gpt_image: 'GPT Image' };
+const BACKEND_LABELS: Record<string, string> = {
+  nai_native: 'NAI',
+  sta1n: 'sta1n',
+  gpt_image: 'GPT Image',
+  moss_image: 'MOSS Image',
+};
 const INIT_FILTERS = { characterId: '', kind: 'all', pinnedOnly: false, q: '' };
 
 type GalleryFrameMode = 'portrait-cover' | 'scene-contain' | 'garment-contain';
