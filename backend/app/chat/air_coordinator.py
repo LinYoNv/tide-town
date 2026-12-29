@@ -19,8 +19,18 @@ from typing import Any, Awaitable, Callable, Iterable, Sequence
 from zoneinfo import ZoneInfo
 
 from app.chat.timeline_service import TimelineService
+from app.chat.window_summary import (
+    check_message_world_ownership,
+    extract_directed_scene_ids,
+    extract_room_ids_from_message,
+    is_ordinary_shared_phone_message,
+    load_directed_scene_world_map,
+    load_room_world_map,
+    load_world_created_at,
+)
 from app.config import AppError, Settings
 from app.db.database import Database
+from app.db.migrations import BUILTIN_TIDE_TOWN_WORLD_ID
 from app.llm.decision_client import (
     DECISION_PROTOCOLS,
     _redact_diagnostic_text,
@@ -210,6 +220,8 @@ class SharedBlackboard:
     participants: list[dict[str, Any]] = field(default_factory=list)
     formatted_text: str = ""
     latest_seq: int = 0
+    world_id: str = ""
+    world_created_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -219,6 +231,8 @@ class SharedBlackboard:
             "participants": list(self.participants),
             "formatted_text": self.formatted_text,
             "latest_seq": self.latest_seq,
+            "world_id": self.world_id,
+            "world_created_at": self.world_created_at,
         }
 
 
@@ -1518,8 +1532,252 @@ class AirCoordinator:
         self._room_locks: dict[str, asyncio.Lock] = {}
         self._bot_chain_count: dict[str, int] = {}
         self._last_followup_reason: dict[str, str] = {}
-        self._latest_blackboards: dict[str, SharedBlackboard] = {}
-        self._last_initial_followup_noul: dict[str, float | None] = {}
+        # Keyed strictly by (active_world_id, active_world_created_at, room_key) so
+        # cross-world switches or same-ID world delete+recreate never hit stale caches.
+        self._latest_blackboards: dict[tuple[str, str, str], SharedBlackboard] = {}
+        self._last_initial_followup_noul: dict[tuple[str, str, str], float | None] = {}
+        self._last_world_context: tuple[str, str] = ("", "")
+
+    @staticmethod
+    def _blackboard_cache_key(
+        room_key: str,
+        active_world_id: str,
+        active_world_created_at: str,
+    ) -> tuple[str, str, str]:
+        return (
+            str(active_world_id or "").strip(),
+            str(active_world_created_at or "").strip(),
+            str(room_key or "").strip(),
+        )
+
+    async def _resolve_active_world_context(self) -> tuple[str, str]:
+        """Resolve `(active_world_id, active_world_created_at)` from DB and refresh local world context."""
+        if self.db is None:
+            return "", ""
+        try:
+            raw_wid = await self.db.get_config("active_world_id", BUILTIN_TIDE_TOWN_WORLD_ID)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed resolving active_world_id in AirCoordinator: err_type=%s",
+                type(exc).__name__,
+            )
+            return "", ""
+        active_world_id = (
+            str(raw_wid).strip()
+            if isinstance(raw_wid, str) and raw_wid.strip()
+            else BUILTIN_TIDE_TOWN_WORLD_ID
+        )
+        active_world_created_at = await load_world_created_at(self.db, active_world_id)
+        self._last_world_context = (active_world_id, active_world_created_at)
+        return active_world_id, active_world_created_at
+
+    async def _load_world_maps_for_rows(
+        self,
+        rows: Sequence[Any],
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Batch-resolve authoritative `room_id -> world_id` and `scene_id -> world_id` maps for DB rows."""
+        room_ids: set[str] = set()
+        scene_ids: set[str] = set()
+        for row in rows:
+            channel = row["channel"]
+            room_key = row["room_key"]
+            metadata_json = row["metadata_json"]
+            if not is_ordinary_shared_phone_message(
+                channel=channel,
+                room_key=room_key,
+                metadata=metadata_json,
+            ):
+                room_ids.update(
+                    extract_room_ids_from_message(
+                        {},
+                        db_room_id=row["room_id"],
+                        db_room_key=room_key,
+                        authoritative_db=True,
+                    )
+                )
+            scene_ids.update(
+                extract_directed_scene_ids(
+                    {},
+                    db_metadata_json=metadata_json,
+                    db_room_key=room_key,
+                    authoritative_db=True,
+                )
+            )
+        room_world_map = await load_room_world_map(self.db, room_ids) if room_ids else {}
+        scene_world_map = (
+            await load_directed_scene_world_map(self.db, scene_ids) if scene_ids else {}
+        )
+        return room_world_map, scene_world_map
+
+    async def _filter_db_rows_by_active_world(
+        self,
+        rows: Sequence[Any],
+        *,
+        active_world_id: str,
+        active_world_created_at: str,
+        room_key: str,
+        context: str,
+    ) -> list[Any]:
+        """Filter raw DB `timeline_messages` rows strictly to `(active_world_id, active_world_created_at)`."""
+        if not rows or not active_world_id:
+            return list(rows)
+        room_world_map, scene_world_map = await self._load_world_maps_for_rows(rows)
+        kept: list[Any] = []
+        for row in rows:
+            ok_world, world_reason = check_message_world_ownership(
+                {},
+                target_world_id=active_world_id,
+                target_world_created_at=active_world_created_at,
+                room_world_map=room_world_map,
+                scene_world_map=scene_world_map,
+                db_room_id=row["room_id"],
+                db_room_key=row["room_key"],
+                db_metadata_json=row["metadata_json"],
+                db_channel=row["channel"],
+                authoritative_db=True,
+            )
+            if not ok_world:
+                logger.info(
+                    "Filtered cross-world/orphan message (%s) id=%s seq=%s room_key=%s "
+                    "active_world_id=%s reason=%s",
+                    context,
+                    row["id"] if "id" in row.keys() else None,
+                    row["seq"],
+                    room_key,
+                    active_world_id,
+                    world_reason,
+                )
+                continue
+            kept.append(row)
+        return kept
+
+    async def _sanitize_reply_to_for_world(
+        self,
+        reply_to: dict[str, Any] | None,
+        *,
+        room_key: str,
+        required_char_ids: Sequence[str],
+        active_world_id: str,
+        active_world_created_at: str,
+    ) -> dict[str, Any] | None:
+        """Verify that `reply_to` does not quote a recalled, hidden, or cross-world/orphan message."""
+        if not isinstance(reply_to, dict) or reply_to.get("recalled"):
+            return None
+        if not active_world_id:
+            return reply_to
+
+        raw_id = reply_to.get("id") if reply_to.get("id") is not None else reply_to.get("message_id")
+        reply_id: int | None = None
+        if raw_id is not None and not isinstance(raw_id, bool):
+            try:
+                reply_id = int(raw_id)
+            except (TypeError, ValueError):
+                reply_id = None
+
+        if reply_id is not None and self.db is not None:
+            row = await self.db.fetchone(
+                """
+                SELECT id, seq, channel, room_id, room_key,
+                       visible_char_ids_json, metadata_json, recalled_at
+                FROM timeline_messages
+                WHERE id = ?
+                """,
+                (reply_id,),
+            )
+            if row is not None:
+                if row["recalled_at"] is not None:
+                    logger.info(
+                        "Filtered recalled reply_to id=%s in AirCoordinator (room_key=%s)",
+                        reply_id,
+                        room_key,
+                    )
+                    return None
+                target_rk = str(room_key or "").strip()
+                actual_rk = str(row["room_key"] or "").strip()
+                if target_rk and actual_rk != target_rk:
+                    logger.info(
+                        "Filtered cross-room reply_to id=%s in AirCoordinator "
+                        "(expected_room_key=%s actual_room_key=%s)",
+                        reply_id,
+                        target_rk,
+                        actual_rk,
+                    )
+                    return None
+                req_set = set(_dedupe_preserve_order(required_char_ids))
+                if req_set:
+                    msg_vis = set(json.loads(row["visible_char_ids_json"] or "[]"))
+                    if not req_set.issubset(msg_vis):
+                        logger.info(
+                            "Filtered non-co-visible reply_to id=%s in AirCoordinator (room_key=%s)",
+                            reply_id,
+                            room_key,
+                        )
+                        return None
+                kept = await self._filter_db_rows_by_active_world(
+                    [row],
+                    active_world_id=active_world_id,
+                    active_world_created_at=active_world_created_at,
+                    room_key=room_key,
+                    context="reply_to",
+                )
+                if not kept:
+                    return None
+                return reply_to
+
+        has_inline_provenance = any(
+            reply_to.get(k) is not None
+            for k in (
+                "metadata",
+                "metadata_json",
+                "world_id",
+                "world_created_at",
+                "directed_scene_id",
+                "room_id",
+                "room_key",
+            )
+        )
+        if has_inline_provenance:
+            inline_meta: dict[str, Any] = {}
+            if isinstance(reply_to.get("metadata"), dict):
+                inline_meta.update(reply_to["metadata"])
+            for mk in ("world_id", "world_created_at", "directed_scene_id"):
+                if reply_to.get(mk) is not None and mk not in inline_meta:
+                    inline_meta[mk] = reply_to.get(mk)
+            probe: dict[str, Any] = {
+                "channel": reply_to.get("channel"),
+                "room_id": reply_to.get("room_id"),
+                "room_key": reply_to.get("room_key"),
+                "metadata": inline_meta or None,
+                "metadata_json": reply_to.get("metadata_json"),
+            }
+            rids = extract_room_ids_from_message(probe)
+            sids = extract_directed_scene_ids(probe)
+            rmap = await load_room_world_map(self.db, rids) if (rids and self.db is not None) else {}
+            smap = (
+                await load_directed_scene_world_map(self.db, sids)
+                if (sids and self.db is not None)
+                else {}
+            )
+            ok_world, world_reason = check_message_world_ownership(
+                probe,
+                target_world_id=active_world_id,
+                target_world_created_at=active_world_created_at,
+                room_world_map=rmap,
+                scene_world_map=smap,
+                authoritative_db=False,
+            )
+            if not ok_world:
+                logger.info(
+                    "Filtered cross-world/orphan inline reply_to id=%r in AirCoordinator "
+                    "(room_key=%s active_world_id=%s reason=%s)",
+                    reply_id,
+                    room_key,
+                    active_world_id,
+                    world_reason,
+                )
+                return None
+
+        return reply_to
 
     # ------------------------------------------------------------------
     # Room lock & bot chain state
@@ -1537,7 +1795,10 @@ class AirCoordinator:
         """Reset bot-to-bot followup counter when a human speaks in room_key."""
         self._bot_chain_count[room_key] = 0
         self._last_followup_reason.pop(room_key, None)
-        self._last_initial_followup_noul.pop(room_key, None)
+        clean_rk = str(room_key or "").strip()
+        stale_keys = [k for k in self._last_initial_followup_noul if k[2] == clean_rk]
+        for k in stale_keys:
+            self._last_initial_followup_noul.pop(k, None)
 
     def get_bot_chain_count(self, room_key: str) -> int:
         """Return current bot-to-bot followup count for room_key."""
@@ -1557,9 +1818,48 @@ class AirCoordinator:
         """Return the reason recorded by the most recent followup decision."""
         return self._last_followup_reason.get(room_key, "")
 
-    def get_cached_blackboard(self, room_key: str) -> SharedBlackboard | None:
-        """Return the most recently refreshed shared blackboard snapshot for room_key."""
-        return self._latest_blackboards.get(room_key)
+    def get_cached_blackboard(
+        self,
+        room_key: str,
+        *,
+        world_id: str | None = None,
+        world_created_at: str | None = None,
+    ) -> SharedBlackboard | None:
+        """Return the most recently refreshed shared blackboard snapshot for room_key
+        strictly scoped to `(world_id, world_created_at)` (defaulting to the latest
+        resolved active-world incarnation)."""
+        if world_id is not None and world_created_at is not None:
+            key = self._blackboard_cache_key(room_key, world_id, world_created_at)
+            return self._latest_blackboards.get(key)
+        if world_id is not None:
+            clean_wid = str(world_id).strip()
+            if clean_wid != self._last_world_context[0]:
+                return None
+            key = self._blackboard_cache_key(room_key, clean_wid, self._last_world_context[1])
+            return self._latest_blackboards.get(key)
+        if world_created_at is not None:
+            key = self._blackboard_cache_key(
+                room_key,
+                self._last_world_context[0],
+                world_created_at,
+            )
+            return self._latest_blackboards.get(key)
+        key = self._blackboard_cache_key(
+            room_key,
+            self._last_world_context[0],
+            self._last_world_context[1],
+        )
+        return self._latest_blackboards.get(key)
+
+    async def get_cached_blackboard_for_active_world(
+        self,
+        room_key: str,
+    ) -> SharedBlackboard | None:
+        """Resolve live `(active_world_id, active_world_created_at)` from DB and return the cached board."""
+        active_world_id, active_world_created_at = await self._resolve_active_world_context()
+        return self._latest_blackboards.get(
+            self._blackboard_cache_key(room_key, active_world_id, active_world_created_at)
+        )
 
     async def _load_max_bot_chain(self, override: int | None = None) -> int:
         if override is not None:
@@ -1641,11 +1941,20 @@ class AirCoordinator:
         self,
         room_key: str,
         visible_char_ids: Sequence[str],
+        *,
+        active_world_id: str | None = None,
+        active_world_created_at: str | None = None,
     ) -> dict[str, str]:
-        """Determine each character's latest speak timestamp in this co-visible room."""
+        """Determine each character's latest active-world speak timestamp in this co-visible room."""
         char_ids = _dedupe_preserve_order(visible_char_ids)
         if not char_ids:
             return {}
+
+        if active_world_id is None or active_world_created_at is None:
+            eff_world_id, eff_world_created_at = await self._resolve_active_world_context()
+        else:
+            eff_world_id = str(active_world_id).strip()
+            eff_world_created_at = str(active_world_created_at).strip()
 
         last_spoke: dict[str, str] = {}
 
@@ -1660,39 +1969,118 @@ class AirCoordinator:
             if prev_dt is None or cand_dt > prev_dt:
                 last_spoke[cid] = ts
 
-        # 1. Check character_read_cursors for this room_key.
         placeholders = ",".join("?" for _ in char_ids)
-        cursor_rows = await self.db.fetchall(
-            f"""
-            SELECT character_id, last_spoke_at
-            FROM character_read_cursors
-            WHERE scope_key = ? AND character_id IN ({placeholders}) AND last_spoke_at IS NOT NULL
-            """,
-            [room_key, *char_ids],
-        )
-        for row in cursor_rows:
-            _consider(str(row["character_id"]), row["last_spoke_at"])
-
-        # 2. Check non-recalled co-visible messages in timeline_messages for this room_key.
         vis_clauses = " AND ".join(
             "EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)"
             for _ in char_ids
         )
-        msg_rows = await self.db.fetchall(
-            f"""
-            SELECT tm.sender_id, MAX(tm.created_at) AS latest_at
-            FROM timeline_messages tm
-            WHERE tm.room_key = ?
-              AND tm.recalled_at IS NULL
-              AND tm.sender_type = 'character'
-              AND tm.sender_id IN ({placeholders})
-              AND {vis_clauses}
-            GROUP BY tm.sender_id
-            """,
-            [room_key, *char_ids, *char_ids],
-        )
-        for row in msg_rows:
-            _consider(str(row["sender_id"]), row["latest_at"])
+        required_set = set(char_ids)
+
+        # 1. Scan non-recalled co-visible character messages in timeline_messages using
+        #    cursor pagination (tm.seq < cursor_seq) + authoritative active-world filtering.
+        page_size = max(16, len(char_ids) * 8)
+        cursor_seq: int | None = None
+        found_chars: set[str] = set()
+
+        while len(found_chars) < len(char_ids):
+            params: list[Any] = [room_key, *char_ids, *char_ids]
+            cursor_clause = ""
+            if cursor_seq is not None:
+                cursor_clause = "AND tm.seq < ?"
+                params.append(cursor_seq)
+            params.append(page_size)
+
+            msg_rows = await self.db.fetchall(
+                f"""
+                SELECT tm.id, tm.seq, tm.channel, tm.room_id, tm.room_key,
+                       tm.sender_id, tm.visible_char_ids_json, tm.metadata_json, tm.created_at
+                FROM timeline_messages tm
+                WHERE tm.room_key = ?
+                  AND tm.recalled_at IS NULL
+                  AND tm.sender_type = 'character'
+                  AND tm.sender_id IN ({placeholders})
+                  AND {vis_clauses}
+                  {cursor_clause}
+                ORDER BY tm.seq DESC
+                LIMIT ?
+                """,
+                params,
+            )
+            if not msg_rows:
+                break
+
+            world_rows = await self._filter_db_rows_by_active_world(
+                msg_rows,
+                active_world_id=eff_world_id,
+                active_world_created_at=eff_world_created_at,
+                room_key=room_key,
+                context="last_spoke_map",
+            )
+            for row in world_rows:
+                msg_visible = json.loads(row["visible_char_ids_json"] or "[]")
+                if not required_set.issubset(set(msg_visible)):
+                    continue
+                sid = str(row["sender_id"])
+                _consider(sid, row["created_at"])
+                found_chars.add(sid)
+
+            if len(msg_rows) < page_size:
+                break
+            oldest_seq = int(msg_rows[-1]["seq"])
+            if cursor_seq is not None and oldest_seq >= cursor_seq:
+                break
+            cursor_seq = oldest_seq
+
+        # 2. Enrich from character_read_cursors ONLY for characters that have a verified
+        #    active-world speak in this room_key (prevents stale cross-world cursors from
+        #    inventing presence after slug reuse) and whose cursor seq belongs to active world.
+        cursor_candidates = list(found_chars) if eff_world_id else list(char_ids)
+        if cursor_candidates:
+            cand_ph = ",".join("?" for _ in cursor_candidates)
+            cursor_rows = await self.db.fetchall(
+                f"""
+                SELECT character_id, last_seen_seq, last_spoke_at
+                FROM character_read_cursors
+                WHERE scope_key = ? AND character_id IN ({cand_ph}) AND last_spoke_at IS NOT NULL
+                """,
+                [room_key, *cursor_candidates],
+            )
+            valid_seqs: set[int] | None = None
+            if eff_world_id and cursor_rows:
+                seq_list = sorted(
+                    {
+                        int(r["last_seen_seq"])
+                        for r in cursor_rows
+                        if r["last_seen_seq"] is not None and int(r["last_seen_seq"]) > 0
+                    }
+                )
+                if seq_list:
+                    seq_ph = ",".join("?" for _ in seq_list)
+                    seq_rows = await self.db.fetchall(
+                        f"""
+                        SELECT id, seq, channel, room_id, room_key, metadata_json
+                        FROM timeline_messages
+                        WHERE seq IN ({seq_ph}) AND recalled_at IS NULL
+                        """,
+                        seq_list,
+                    )
+                    kept_seq_rows = await self._filter_db_rows_by_active_world(
+                        seq_rows,
+                        active_world_id=eff_world_id,
+                        active_world_created_at=eff_world_created_at,
+                        room_key=room_key,
+                        context="last_spoke_cursor",
+                    )
+                    valid_seqs = {int(r["seq"]) for r in kept_seq_rows}
+                else:
+                    valid_seqs = set()
+
+            for row in cursor_rows:
+                if eff_world_id and valid_seqs is not None:
+                    c_seq = int(row["last_seen_seq"] or 0)
+                    if c_seq > 0 and c_seq not in valid_seqs:
+                        continue
+                _consider(str(row["character_id"]), row["last_spoke_at"])
 
         return last_spoke
 
@@ -1702,8 +2090,16 @@ class AirCoordinator:
         *,
         room_key: str | None = None,
         now_utc: datetime | None = None,
+        active_world_id: str | None = None,
+        active_world_created_at: str | None = None,
     ) -> list[CharacterProfile]:
         """Normalize character specs (IDs, dicts, or profiles) and enrich from DB."""
+        if active_world_id is None or active_world_created_at is None:
+            eff_world_id, eff_world_created_at = await self._resolve_active_world_context()
+        else:
+            eff_world_id = str(active_world_id).strip()
+            eff_world_created_at = str(active_world_created_at).strip()
+
         ordered_items: list[tuple[str, str | dict[str, Any] | CharacterProfile]] = []
         seen: set[str] = set()
         for item in present_characters:
@@ -1729,7 +2125,12 @@ class AirCoordinator:
 
         last_spoke_map: dict[str, str] = {}
         if room_key:
-            last_spoke_map = await self._load_last_spoke_map(room_key, ids)
+            last_spoke_map = await self._load_last_spoke_map(
+                room_key,
+                ids,
+                active_world_id=eff_world_id,
+                active_world_created_at=eff_world_created_at,
+            )
 
         now_dt = _ensure_utc(now_utc)
         profiles: list[CharacterProfile] = []
@@ -1840,15 +2241,27 @@ class AirCoordinator:
         *,
         now_utc: datetime | None = None,
     ) -> SharedBlackboard:
-        """Build the co-visible shared blackboard from non-recalled timeline_messages.
+        """Build the co-visible, active-world-isolated shared blackboard from non-recalled timeline_messages.
 
-        STRICT ISOLATION: only messages in `room_key` whose `visible_char_ids_json`
-        contains EVERY character in `visible_char_ids` are included, preventing
-        private 1v1 messages from ever leaking into a shared multi-character room.
+        STRICT ISOLATION:
+        - Only messages in `room_key` whose `visible_char_ids_json` contains EVERY character
+          in `visible_char_ids` are included, preventing private 1v1 leaks.
+        - Uses `tm.seq < cursor_seq` pagination and authoritative world provenance filtering
+          (`(active_world_id, active_world_created_at)`) so cross-world rooms, cross-world
+          directed reports, deleted `room_id IS NULL` orphan rooms, and prior world incarnations
+          are filtered out while ordinary shared `phone:dm:*` / `phone:group` messages remain.
         """
         clean_visible = _dedupe_preserve_order(visible_char_ids)
         now_dt = _ensure_utc(now_utc)
-        profiles = await self.resolve_profiles(clean_visible, room_key=room_key, now_utc=now_dt)
+        active_world_id, active_world_created_at = await self._resolve_active_world_context()
+        cache_key = self._blackboard_cache_key(room_key, active_world_id, active_world_created_at)
+        profiles = await self.resolve_profiles(
+            clean_visible,
+            room_key=room_key,
+            now_utc=now_dt,
+            active_world_id=active_world_id,
+            active_world_created_at=active_world_created_at,
+        )
 
         if not clean_visible:
             board = SharedBlackboard(
@@ -1858,8 +2271,10 @@ class AirCoordinator:
                 participants=[],
                 formatted_text="",
                 latest_seq=0,
+                world_id=active_world_id,
+                world_created_at=active_world_created_at,
             )
-            self._latest_blackboards[room_key] = board
+            self._latest_blackboards[cache_key] = board
             return board
 
         local_tz = await self._load_timezone()
@@ -1872,37 +2287,72 @@ class AirCoordinator:
             "EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)"
             for _ in clean_visible
         )
-        rows = await self.db.fetchall(
-            f"""
-            SELECT tm.id, tm.seq, tm.channel, tm.room_key, tm.sender_type, tm.sender_id,
-                   tm.visible_char_ids_json, tm.content, tm.created_at,
-                   c.name AS sender_name
-            FROM timeline_messages tm
-            LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
-            WHERE tm.room_key = ?
-              AND tm.recalled_at IS NULL
-              AND {vis_clauses}
-            ORDER BY tm.seq DESC
-            LIMIT ?
-            """,
-            [room_key, *clean_visible, safe_limit],
-        )
-
         required_set = set(clean_visible)
+        page_size = max(16, safe_limit * 4)
+        cursor_seq: int | None = None
+        accepted_desc: list[tuple[Any, list[str]]] = []
+
+        while len(accepted_desc) < safe_limit:
+            params: list[Any] = [room_key, *clean_visible]
+            cursor_clause = ""
+            if cursor_seq is not None:
+                cursor_clause = "AND tm.seq < ?"
+                params.append(cursor_seq)
+            params.append(page_size)
+
+            rows = await self.db.fetchall(
+                f"""
+                SELECT tm.id, tm.seq, tm.channel, tm.room_id, tm.room_key,
+                       tm.sender_type, tm.sender_id,
+                       tm.visible_char_ids_json, tm.content, tm.metadata_json,
+                       tm.created_at,
+                       c.name AS sender_name
+                FROM timeline_messages tm
+                LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
+                WHERE tm.room_key = ?
+                  AND tm.recalled_at IS NULL
+                  AND {vis_clauses}
+                  {cursor_clause}
+                ORDER BY tm.seq DESC
+                LIMIT ?
+                """,
+                params,
+            )
+            if not rows:
+                break
+
+            world_rows = await self._filter_db_rows_by_active_world(
+                rows,
+                active_world_id=active_world_id,
+                active_world_created_at=active_world_created_at,
+                room_key=room_key,
+                context="shared_blackboard",
+            )
+            for row in world_rows:
+                msg_visible = json.loads(row["visible_char_ids_json"] or "[]")
+                if not required_set.issubset(set(msg_visible)):
+                    logger.critical(
+                        "Blackboard isolation safeguard blocked message_id=%s in room_key=%s",
+                        row["id"],
+                        room_key,
+                    )
+                    continue
+                accepted_desc.append((row, msg_visible))
+                if len(accepted_desc) >= safe_limit:
+                    break
+
+            if len(rows) < page_size:
+                break
+            oldest_seq = int(rows[-1]["seq"])
+            if cursor_seq is not None and oldest_seq >= cursor_seq:
+                break
+            cursor_seq = oldest_seq
+
         entries: list[dict[str, Any]] = []
         lines: list[str] = []
         latest_seq = 0
 
-        for row in reversed(rows):
-            msg_visible = json.loads(row["visible_char_ids_json"] or "[]")
-            if not required_set.issubset(set(msg_visible)):
-                logger.critical(
-                    "Blackboard isolation safeguard blocked message_id=%s in room_key=%s",
-                    row["id"],
-                    room_key,
-                )
-                continue
-
+        for row, msg_visible in reversed(accepted_desc):
             seq = int(row["seq"])
             if seq > latest_seq:
                 latest_seq = seq
@@ -1945,8 +2395,10 @@ class AirCoordinator:
             participants=[p.to_participant_dict() for p in profiles],
             formatted_text="\n".join(lines),
             latest_seq=latest_seq,
+            world_id=active_world_id,
+            world_created_at=active_world_created_at,
         )
-        self._latest_blackboards[room_key] = board
+        self._latest_blackboards[cache_key] = board
         return board
 
     # ------------------------------------------------------------------
@@ -2515,12 +2967,30 @@ class AirCoordinator:
             else:
                 matched_alias_names.append(term)
 
+        safe_reply_to = reply_to
+        effective_quoted_profile = quoted_profile
+        if reply_to is not None:
+            if blackboard.world_id:
+                eff_wid = blackboard.world_id
+                eff_wca = blackboard.world_created_at
+            else:
+                eff_wid, eff_wca = await self._resolve_active_world_context()
+            safe_reply_to = await self._sanitize_reply_to_for_world(
+                reply_to,
+                room_key=room_key,
+                required_char_ids=valid_char_ids,
+                active_world_id=eff_wid,
+                active_world_created_at=eff_wca,
+            )
+            if safe_reply_to is None:
+                effective_quoted_profile = None
+
         state, questions = build_initial_air_decision_request(
             blackboard,
             profiles,
             user_message,
-            reply_to=reply_to,
-            quoted_profile=quoted_profile,
+            reply_to=safe_reply_to,
+            quoted_profile=effective_quoted_profile,
             trigger_context=clean_trigger or None,
             allow_silent=effective_allow_silent,
             matched_wake_word=matched_wake_word,
@@ -2911,7 +3381,13 @@ class AirCoordinator:
         hedge_delay_s: float | None = None,
     ) -> AirDecision:
         """Execute the 5-level speaker selection funnel (with single-character 0-cost bypass)."""
-        self._last_initial_followup_noul.pop(room_key, None)
+        active_world_id, active_world_created_at = await self._resolve_active_world_context()
+        world_room_key = self._blackboard_cache_key(
+            room_key,
+            active_world_id,
+            active_world_created_at,
+        )
+        self._last_initial_followup_noul.pop(world_room_key, None)
         deduped_ids = _dedupe_preserve_order(
             self._extract_char_id(item) for item in present_characters
         )
@@ -2945,7 +3421,13 @@ class AirCoordinator:
             )
 
         now_dt = _ensure_utc(now_utc)
-        profiles = await self.resolve_profiles(present_characters, room_key=room_key, now_utc=now_dt)
+        profiles = await self.resolve_profiles(
+            present_characters,
+            room_key=room_key,
+            now_utc=now_dt,
+            active_world_id=active_world_id,
+            active_world_created_at=active_world_created_at,
+        )
         present_count = len(profiles)
         if present_count <= 1:
             return self._log_decision(
@@ -2982,7 +3464,14 @@ class AirCoordinator:
                 ),
             )
 
-        quoted_profile = _resolve_quoted_profile(reply_to, profiles)
+        safe_reply_to = await self._sanitize_reply_to_for_world(
+            reply_to,
+            room_key=room_key,
+            required_char_ids=[p.id for p in profiles],
+            active_world_id=active_world_id,
+            active_world_created_at=active_world_created_at,
+        )
+        quoted_profile = _resolve_quoted_profile(safe_reply_to, profiles)
 
         # Probe active decision routes ONCE and reuse in Level 4 to avoid duplicate DB lookups.
         judge_purposes = await self._select_judge_purposes()
@@ -3069,7 +3558,7 @@ class AirCoordinator:
             profiles=profiles,
             blackboard=blackboard,
             timeout_s=effective_timeout,
-            reply_to=reply_to,
+            reply_to=safe_reply_to,
             quoted_profile=quoted_profile,
             cancel_event=cancel_event,
             trigger_context=clean_trigger or None,
@@ -3079,7 +3568,7 @@ class AirCoordinator:
             matched_wake_word=matched_wake_word,
             alias_hits=alias_hits,
         )
-        self._last_initial_followup_noul[room_key] = decision.followup_noul
+        self._last_initial_followup_noul[world_room_key] = decision.followup_noul
         return self._log_decision(
             room_key=room_key,
             present_count=present_count,
@@ -3211,7 +3700,7 @@ class AirCoordinator:
         if hop_initial_followup and unspoken_profiles:
             effective_recent = recent_messages
             if effective_recent is None:
-                cached_board = self._latest_blackboards.get(room_key)
+                cached_board = self.get_cached_blackboard(room_key)
                 if cached_board is not None:
                     effective_recent = cached_board.entries
             picked = _pick_least_recently_spoken(unspoken_profiles, effective_recent)
@@ -3709,12 +4198,27 @@ class AirCoordinator:
         effective_max = clamp_max_bot_chain(max_bot_chain)
         last_sid = str(last_speaker_id or "")
         effective_hop = int(bot_chain_count) if hop is None else int(hop)
+        active_world_id, active_world_created_at = await self._resolve_active_world_context()
+        world_room_key = self._blackboard_cache_key(
+            room_key,
+            active_world_id,
+            active_world_created_at,
+        )
         cached_followup_noul = (
-            self._last_initial_followup_noul.pop(room_key, None) if effective_hop == 0 else None
+            self._last_initial_followup_noul.pop(world_room_key, None) if effective_hop == 0 else None
         )
         effective_followup_noul = (
             followup_noul if followup_noul is not None else cached_followup_noul
         )
+        effective_recent = recent_messages
+        if effective_recent is None:
+            cached_board = self.get_cached_blackboard(
+                room_key,
+                world_id=active_world_id,
+                world_created_at=active_world_created_at,
+            )
+            if cached_board is not None:
+                effective_recent = cached_board.entries
 
         def _finalize(dec: FollowupDecision) -> FollowupDecision:
             self._last_followup_reason[room_key] = dec.reason
@@ -3858,7 +4362,7 @@ class AirCoordinator:
                     latest_reply_text=latest_reply_text,
                     hop_initial_followup=hop_initial_followup,
                     pending_queue=queue,
-                    recent_messages=recent_messages,
+                    recent_messages=effective_recent,
                     allow_banter=effective_allow_banter,
                     path="rule",
                 )
@@ -3914,7 +4418,7 @@ class AirCoordinator:
                 latest_reply_text=latest_reply_text,
                 hop_initial_followup=hop_initial_followup,
                 pending_queue=queue,
-                recent_messages=recent_messages,
+                recent_messages=effective_recent,
                 allow_banter=effective_allow_banter,
                 path="rule_fallback",
             )
@@ -3935,12 +4439,6 @@ class AirCoordinator:
             if prof.id == last_sid:
                 last_speaker_name = prof.name or last_sid
                 break
-
-        effective_recent = recent_messages
-        if effective_recent is None:
-            cached_board = self._latest_blackboards.get(room_key)
-            if cached_board is not None:
-                effective_recent = cached_board.entries
 
         effective_timeout = (
             DEFAULT_FOLLOWUP_JUDGE_TIMEOUT_S
@@ -4103,16 +4601,48 @@ class AirCoordinator:
         if isinstance(saved_msg, dict) and saved_msg.get("seq") is not None:
             seq = int(saved_msg["seq"])
         else:
-            row = await self.db.fetchone(
-                """
-                SELECT seq FROM timeline_messages
-                WHERE room_key = ? AND sender_type = 'character' AND sender_id = ? AND recalled_at IS NULL
-                ORDER BY seq DESC LIMIT 1
-                """,
-                (room_key, char_id),
-            )
-            if row is not None:
-                seq = int(row["seq"])
+            active_world_id, active_world_created_at = await self._resolve_active_world_context()
+            page_size = 16
+            cursor_seq: int | None = None
+            while seq is None:
+                params: list[Any] = [room_key, char_id]
+                cursor_clause = ""
+                if cursor_seq is not None:
+                    cursor_clause = "AND tm.seq < ?"
+                    params.append(cursor_seq)
+                params.append(page_size)
+                rows = await self.db.fetchall(
+                    f"""
+                    SELECT tm.id, tm.seq, tm.channel, tm.room_id, tm.room_key, tm.metadata_json
+                    FROM timeline_messages tm
+                    WHERE tm.room_key = ?
+                      AND tm.sender_type = 'character'
+                      AND tm.sender_id = ?
+                      AND tm.recalled_at IS NULL
+                      {cursor_clause}
+                    ORDER BY tm.seq DESC
+                    LIMIT ?
+                    """,
+                    params,
+                )
+                if not rows:
+                    break
+                kept = await self._filter_db_rows_by_active_world(
+                    rows,
+                    active_world_id=active_world_id,
+                    active_world_created_at=active_world_created_at,
+                    room_key=room_key,
+                    context="advance_blackboard_seq",
+                )
+                if kept:
+                    seq = int(kept[0]["seq"])
+                    break
+                if len(rows) < page_size:
+                    break
+                oldest_seq = int(rows[-1]["seq"])
+                if cursor_seq is not None and oldest_seq >= cursor_seq:
+                    break
+                cursor_seq = oldest_seq
 
         if seq is not None and self.timeline_service is not None:
             await self.timeline_service.update_read_cursor(char_id, room_key, seq, spoke=True)
@@ -4314,7 +4844,7 @@ class AirCoordinator:
                         spoken_ids=initial_spoken,
                         explicit_only=has_judge_route,
                     )
-                    cached_board = self.get_cached_blackboard(room_key)
+                    cached_board = await self.get_cached_blackboard_for_active_world(room_key)
                     recent_messages = cached_board.entries if cached_board is not None else None
                     last_speaker_id = non_silent_initial[-1].character_id
                     last_reply_content = non_silent_initial[-1].content

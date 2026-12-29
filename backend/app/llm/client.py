@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -10,7 +11,7 @@ import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Callable, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -1070,6 +1071,17 @@ def _extract_nonstream_reply(protocol: str, payload: Any) -> str | None:
     return None
 
 
+async def _run_pre_request_guard(
+    pre_request_guard: Callable[[], Any] | None,
+) -> None:
+    """Invoke an optional sync/async guard immediately before upstream HTTP dispatch."""
+    if pre_request_guard is None:
+        return
+    res = pre_request_guard()
+    if inspect.isawaitable(res):
+        await res
+
+
 class LLMClient:
     """Unified explicit HTTP LLM client (OpenAI Chat / OpenAI Responses / Gemini Native)."""
 
@@ -1739,6 +1751,7 @@ class LLMClient:
         primary_model_id: str | None = None,
         fallback_from_trace_id: str | None = None,
         start_mono: float | None = None,
+        pre_request_guard: Callable[[], Any] | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
         provider, model_id, _route_params = resolved_route
         stream_flag = bool(effective_params.get("stream", True))
@@ -1856,6 +1869,7 @@ class LLMClient:
                     state.wire_request = wire_request
                     attempt_stack = AsyncExitStack()
                     try:
+                        await _run_pre_request_guard(pre_request_guard)
                         stream_cm = client.stream(
                             "POST", url, headers=headers, json=attempt_body, timeout=req_timeout
                         )
@@ -2416,8 +2430,10 @@ class LLMClient:
         disable_thinking: bool | None = None,
         allow_fallback: bool = True,
         route_override: ResolvedRoute | None = None,
+        pre_request_guard: Callable[[], Any] | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
         _reject_decision_only_purpose(purpose, caller="stream_chat")
+        await _run_pre_request_guard(pre_request_guard)
         if route_override is not None:
             primary_route = route_override
             fallback_route = None
@@ -2489,18 +2505,22 @@ class LLMClient:
                         prior_retries=attempt_idx,
                         record_trace_on_error=False,
                         start_mono=primary_start_mono,
+                        pre_request_guard=pre_request_guard,
                     ):
                         yield chunk
                     return
                 except asyncio.CancelledError:
                     raise
                 except AppError as exc:
+                    if exc.code == "ERR_STALE_WORLD_INCARNATION":
+                        raise
                     retries_used = attempt_idx + single_state.retries_done
                     if cancel_event is not None and cancel_event.is_set():
                         await _record_primary_aborted(single_state.wire_request, retries_used)
                         raise asyncio.CancelledError("LLM call cancelled after primary failure")
 
                     if attempt_idx == 0 and exc.code == "ERR_UPSTREAM_FIRST_TOKEN_TIMEOUT":
+                        await _run_pre_request_guard(pre_request_guard)
                         ft_limit_raw = (exc.detail or {}).get("first_token_timeout_s")
                         ft_limit = float(ft_limit_raw) if isinstance(ft_limit_raw, (int, float)) else 0.0
                         logger.warning(
@@ -2580,6 +2600,7 @@ class LLMClient:
                     prior_retries=attempt_idx,
                     record_trace_on_error=False,
                     start_mono=primary_start_mono,
+                    pre_request_guard=pre_request_guard,
                 ):
                     if chunk.kind in ("thought", "content"):
                         primary_emitted_any = True
@@ -2588,6 +2609,8 @@ class LLMClient:
             except asyncio.CancelledError:
                 raise
             except AppError as exc:
+                if exc.code == "ERR_STALE_WORLD_INCARNATION":
+                    raise
                 last_primary_err = exc
                 last_primary_state = state
                 primary_retries_used = attempt_idx + state.retries_done
@@ -2597,6 +2620,7 @@ class LLMClient:
                     raise asyncio.CancelledError("LLM call cancelled after primary failure")
 
                 if attempt_idx == 0 and _is_primary_transient_retryable(exc):
+                    await _run_pre_request_guard(pre_request_guard)
                     logger.warning(
                         "Primary LLM route failed transiently (purpose=%s, provider=%s, model=%s, code=%s, msg=%s); "
                         "retrying primary once after %.2fs backoff before fallback",
@@ -2620,6 +2644,8 @@ class LLMClient:
                         await _record_primary_aborted(last_primary_state.wire_request, primary_retries_used)
                         raise asyncio.CancelledError("LLM call cancelled during primary retry backoff")
 
+                    await _run_pre_request_guard(pre_request_guard)
+
                     if primary_emitted_any:
                         yield LLMStreamChunk(
                             kind="reset",
@@ -2641,6 +2667,8 @@ class LLMClient:
         if cancel_event is not None and cancel_event.is_set():
             await _record_primary_aborted(last_primary_state.wire_request, primary_retries_used)
             raise asyncio.CancelledError("LLM call cancelled before fallback dispatch")
+
+        await _run_pre_request_guard(pre_request_guard)
 
         primary_error_code = last_primary_err.code
         primary_error_status = _extract_error_status(last_primary_err)
@@ -2736,9 +2764,12 @@ class LLMClient:
                 fallback_used=True,
                 primary_model_id=primary_route.model_id,
                 fallback_from_trace_id=primary_trace_id,
+                pre_request_guard=pre_request_guard,
             ):
                 yield chunk
         except AppError as fb_exc:
+            if fb_exc.code == "ERR_STALE_WORLD_INCARNATION":
+                raise
             detail = dict(fb_exc.detail) if isinstance(fb_exc.detail, dict) else {}
             detail.setdefault("fallback_used", True)
             detail.setdefault("fallback_from_trace_id", primary_trace_id)
@@ -2760,6 +2791,7 @@ class LLMClient:
         disable_thinking: bool | None = None,
         allow_fallback: bool = True,
         route_override: ResolvedRoute | None = None,
+        pre_request_guard: Callable[[], Any] | None = None,
     ) -> LLMResult:
         final_result: LLMResult | None = None
         async for chunk in self.stream_chat(
@@ -2773,6 +2805,7 @@ class LLMClient:
             disable_thinking=disable_thinking,
             allow_fallback=allow_fallback,
             route_override=route_override,
+            pre_request_guard=pre_request_guard,
         ):
             if chunk.kind == "done" and chunk.result is not None:
                 final_result = chunk.result

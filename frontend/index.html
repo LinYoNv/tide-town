@@ -3,27 +3,148 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#faf7f2" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>潮汐小镇 · Tide Town</title>
     <script>
       (function () {
         try {
-          var t = window.localStorage.getItem('rp_town_last_world_theme');
-          var bg = {
+          var s = window.localStorage;
+          var t = s.getItem('rp_town_last_world_theme');
+          var cachedWorldId = s.getItem('rp_town_last_world_id');
+          var worldTodOverrideRaw = s.getItem('rp_town_last_world_tod_override');
+          var todChoice = s.getItem('rp_town_tod_choice');
+          var nightFollowRaw = s.getItem('rp_town_night_ui_follow');
+          var nightFollowNorm =
+            typeof nightFollowRaw === 'string' ? nightFollowRaw.trim().toLowerCase() : '';
+          var nightFollow = nightFollowNorm !== '0' && nightFollowNorm !== 'false';
+          var lastTz = s.getItem('rp_town_last_tz');
+          var lastTod = s.getItem('rp_town_last_effective_tod');
+
+          var validThemes = {
+            warm_paper: 1,
+            ink_wash: 1,
+            cyber_neon: 1,
+            starry_academy: 1,
+            gothic_crimson: 1,
+          };
+          var hasTheme = Boolean(t && Object.prototype.hasOwnProperty.call(validThemes, t));
+
+          var validTods = { morning: 1, afternoon: 1, dusk: 1, night: 1 };
+          var worldTodOverride = null;
+          if (hasTheme && worldTodOverrideRaw) {
+            try {
+              var parsedOverride = JSON.parse(worldTodOverrideRaw);
+              if (
+                parsedOverride &&
+                typeof parsedOverride === 'object' &&
+                !Array.isArray(parsedOverride) &&
+                typeof parsedOverride.tod === 'string' &&
+                Object.prototype.hasOwnProperty.call(validTods, parsedOverride.tod)
+              ) {
+                var overrideWorldId =
+                  typeof parsedOverride.worldId === 'string' ? parsedOverride.worldId.trim() : '';
+                var cachedWid = typeof cachedWorldId === 'string' ? cachedWorldId.trim() : '';
+                if (cachedWid ? overrideWorldId === cachedWid : Boolean(overrideWorldId)) {
+                  worldTodOverride = parsedOverride.tod;
+                }
+              }
+            } catch (_) {}
+          }
+
+          var tod = null;
+          if (todChoice && Object.prototype.hasOwnProperty.call(validTods, todChoice)) {
+            tod = todChoice;
+          } else if (worldTodOverride) {
+            tod = worldTodOverride;
+          } else {
+            var now = new Date();
+            var h = now.getHours();
+            var usedTz = false;
+            if (lastTz) {
+              try {
+                var parts = new Intl.DateTimeFormat('zh-CN', {
+                  timeZone: lastTz,
+                  hour: '2-digit',
+                  hour12: false,
+                }).formatToParts(now);
+                for (var i = 0; i < parts.length; i++) {
+                  if (parts[i].type === 'hour') {
+                    var parsed = parseInt(parts[i].value, 10);
+                    if (!isNaN(parsed)) {
+                      h = ((parsed % 24) + 24) % 24;
+                      usedTz = true;
+                    }
+                    break;
+                  }
+                }
+              } catch (_) {}
+            }
+            if (!usedTz && isNaN(h) && lastTod && Object.prototype.hasOwnProperty.call(validTods, lastTod)) {
+              tod = lastTod;
+            } else if (h >= 5 && h < 11) {
+              tod = 'morning';
+            } else if (h >= 11 && h < 17) {
+              tod = 'afternoon';
+            } else if (h >= 17 && h < 20) {
+              tod = 'dusk';
+            } else {
+              tod = 'night';
+            }
+          }
+
+          if (!hasTheme && !(tod === 'night' && nightFollow && !t)) {
+            return;
+          }
+
+          var themeKey = hasTheme ? t : 'warm_paper';
+          var isInherentlyDark =
+            themeKey === 'cyber_neon' ||
+            themeKey === 'starry_academy' ||
+            themeKey === 'gothic_crimson';
+          var isDark = isInherentlyDark || (tod === 'night' && nightFollow);
+          var mode = isDark ? 'dark' : 'light';
+
+          var palette = {
             cyber_neon: ['#0b1120', '#e8f1ff'],
             starry_academy: ['#12152b', '#f2ecdd'],
             gothic_crimson: ['#151014', '#f5ece8'],
-            ink_wash: ['#f3f5f0', '#1e2b2a'],
+            ink_wash_light: ['#f3f5f0', '#1e2b2a'],
+            ink_wash_dark: ['#141d1d', '#edf3ee'],
+            warm_paper_dark: ['#121a25', '#f2f6fb'],
           };
-          if (t === 'warm_paper' || Object.prototype.hasOwnProperty.call(bg, t)) {
-            var d = t === 'cyber_neon' || t === 'starry_academy' || t === 'gothic_crimson';
-            var r = document.documentElement;
-            r.dataset.worldTheme = t;
-            r.dataset.themeMode = d ? 'dark' : 'light';
-            r.style.colorScheme = d ? 'dark' : 'light';
-            if (Object.prototype.hasOwnProperty.call(bg, t)) {
-              r.style.backgroundColor = bg[t][0];
-              r.style.color = bg[t][1];
+          var metaColors = {
+            cyber_neon: '#0b1120',
+            starry_academy: '#12152b',
+            gothic_crimson: '#151014',
+            ink_wash_light: '#f3f5f0',
+            ink_wash_dark: '#141d1d',
+            warm_paper_light: '#faf7f2',
+            warm_paper_dark: '#121a25',
+          };
+
+          var r = document.documentElement;
+          if (hasTheme) {
+            r.dataset.worldTheme = themeKey;
+          }
+          if (tod) {
+            r.dataset.tod = tod;
+          }
+          r.dataset.themeMode = mode;
+          r.style.colorScheme = mode;
+
+          var palKey = isInherentlyDark ? themeKey : themeKey + '_' + mode;
+          if (Object.prototype.hasOwnProperty.call(palette, palKey)) {
+            r.style.backgroundColor = palette[palKey][0];
+            r.style.color = palette[palKey][1];
+          }
+
+          if (typeof document.querySelector === 'function') {
+            var metaCs = document.querySelector('meta[name="color-scheme"]');
+            if (metaCs) metaCs.setAttribute('content', mode);
+            var metaTc = document.querySelector('meta[name="theme-color"]');
+            if (metaTc && Object.prototype.hasOwnProperty.call(metaColors, palKey)) {
+              metaTc.setAttribute('content', metaColors[palKey]);
             }
           }
         } catch (_) {}

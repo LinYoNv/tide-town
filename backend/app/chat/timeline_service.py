@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import re
 import secrets
 import sqlite3
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
+from app.chat.window_summary import (
+    bump_mem_invalidation_gen,
+    check_message_world_ownership,
+    extract_directed_scene_ids,
+    filter_messages_by_world_provenance,
+    invalidate_bridge_summary_in_conn,
+    is_ordinary_shared_phone_message,
+    load_directed_scene_world_map,
+    load_room_world_map,
+    load_world_created_at,
+)
 from app.config import AppError, Settings
 from app.db.crypto import atomic_write_bytes
 from app.db.database import Database, utc_now_iso
@@ -106,12 +119,15 @@ _TIMELINE_SELECT_SQL = """
            c.name AS sender_name,
            rt.id AS rt_id,
            rt.seq AS rt_seq,
+           rt.channel AS rt_channel,
+           rt.room_id AS rt_room_id,
            rt.room_key AS rt_room_key,
            rt.sender_type AS rt_sender_type,
            rt.sender_id AS rt_sender_id,
            rt.visible_char_ids_json AS rt_visible_char_ids_json,
            rt.content AS rt_content,
            rt.attachments_json AS rt_attachments_json,
+           rt.metadata_json AS rt_metadata_json,
            rt.recalled_at AS rt_recalled_at,
            rt.created_at AS rt_created_at,
            rc.name AS rt_sender_name
@@ -444,6 +460,7 @@ def _row_to_message(
     *,
     user_display_name: str = "你",
     viewer_character_id: str | None = None,
+    include_reply_provenance: bool = False,
 ) -> dict[str, Any]:
     keys = set(row.keys())
     visible_char_ids = json.loads(row["visible_char_ids_json"] or "[]")
@@ -504,17 +521,208 @@ def _row_to_message(
         msg["place_name"] = row["place_name"]
     if "sender_name" in keys:
         msg["sender_name"] = row["sender_name"]
+    if include_reply_provenance and reply_to is not None:
+        msg["_reply_to_provenance"] = {
+            "rt_id": row["rt_id"] if "rt_id" in keys else None,
+            "channel": row["rt_channel"] if "rt_channel" in keys else None,
+            "room_id": row["rt_room_id"] if "rt_room_id" in keys else None,
+            "room_key": row["rt_room_key"] if "rt_room_key" in keys else None,
+            "metadata_json": row["rt_metadata_json"] if "rt_metadata_json" in keys else None,
+        }
     return msg
 
 
 class TimelineService:
     """Manages unified timeline_messages with strict character visibility isolation."""
 
-    def __init__(self, db: Database, settings: Settings) -> None:
+    def __init__(
+        self,
+        db: Database,
+        settings: Settings,
+        *,
+        on_window_anchor_stepped: Callable[..., Any] | None = None,
+        on_recall_invalidation: Callable[..., Any] | None = None,
+    ) -> None:
         self.db = db
         self.settings = settings
         # In-memory fallback for character_window_anchors when running on legacy pre-v5 schemas.
         self._fallback_window_anchors: dict[str, int] = {}
+        self._on_window_anchor_stepped: Callable[..., Any] | None = on_window_anchor_stepped
+        self._on_recall_invalidation: Callable[..., Any] | None = on_recall_invalidation
+        self._callback_tasks: set[asyncio.Task[Any]] = set()
+
+    def set_window_step_callback(self, cb: Callable[..., Any] | None) -> None:
+        """Register an optional callback invoked when the stepped history window anchor advances."""
+        self._on_window_anchor_stepped = cb
+
+    def set_recall_invalidation_callback(self, cb: Callable[..., Any] | None) -> None:
+        """Register an optional callback invoked when recalls or anchor clears invalidate bridge summaries."""
+        self._on_recall_invalidation = cb
+
+    def _dispatch_window_step_callback(
+        self,
+        character_id: str,
+        evicted_messages: list[dict[str, Any]],
+        new_anchor_seq: int,
+        *,
+        active_world_id: str | None = None,
+    ) -> None:
+        """Invoke `on_window_anchor_stepped` without blocking or raising into history reads."""
+        cb = self._on_window_anchor_stepped
+        if cb is None:
+            return
+
+        def _call_cb() -> Any:
+            try:
+                sig = inspect.signature(cb)
+                params = list(sig.parameters.values())
+            except (TypeError, ValueError):
+                return cb(character_id, evicted_messages, new_anchor_seq)
+
+            param_names = {p.name for p in params}
+            has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            pos_params = [
+                p
+                for p in params
+                if p.kind
+                in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            kw_only_names = {
+                p.name for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY
+            }
+
+            if len(pos_params) >= 4:
+                return cb(character_id, evicted_messages, new_anchor_seq, active_world_id)
+            if len(pos_params) == 3:
+                if "active_world_id" in kw_only_names or has_var_kw:
+                    return cb(
+                        character_id,
+                        evicted_messages,
+                        new_anchor_seq,
+                        active_world_id=active_world_id,
+                    )
+                return cb(character_id, evicted_messages, new_anchor_seq)
+            if has_var_pos:
+                if "active_world_id" in kw_only_names or has_var_kw:
+                    return cb(
+                        character_id,
+                        evicted_messages,
+                        new_anchor_seq,
+                        active_world_id=active_world_id,
+                    )
+                return cb(character_id, evicted_messages, new_anchor_seq)
+
+            kwargs: dict[str, Any] = {}
+            if has_var_kw or "character_id" in param_names:
+                kwargs["character_id"] = character_id
+            if has_var_kw or "evicted_messages" in param_names:
+                kwargs["evicted_messages"] = evicted_messages
+            if has_var_kw or "new_anchor_seq" in param_names:
+                kwargs["new_anchor_seq"] = new_anchor_seq
+            if has_var_kw or "active_world_id" in param_names:
+                kwargs["active_world_id"] = active_world_id
+            return cb(**kwargs)
+
+        try:
+            result = _call_cb()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Window step callback raised synchronously for character_id=%s new_anchor_seq=%d: %r",
+                character_id,
+                new_anchor_seq,
+                exc,
+            )
+            return
+
+        if isinstance(result, asyncio.Future):
+            # Already scheduled Task/Future (e.g. from WindowBridgeSummaryService.schedule_step_compression).
+            return
+
+        if inspect.isawaitable(result):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                if inspect.iscoroutine(result):
+                    result.close()
+                logger.warning(
+                    "Skipped async window step callback for character_id=%s: no running event loop",
+                    character_id,
+                )
+                return
+
+            async def _run_async_cb() -> None:
+                try:
+                    await result
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Async window step callback failed for character_id=%s new_anchor_seq=%d: %r",
+                        character_id,
+                        new_anchor_seq,
+                        exc,
+                    )
+
+            task = loop.create_task(
+                _run_async_cb(),
+                name=f"timeline-window-step:{character_id}:{new_anchor_seq}",
+            )
+            self._callback_tasks.add(task)
+            task.add_done_callback(self._callback_tasks.discard)
+
+    async def _dispatch_recall_invalidation_callback(
+        self,
+        character_id: str,
+        *,
+        recalled_min_seq: int | None,
+        db_already_invalidated: bool = False,
+    ) -> None:
+        """Invoke `on_recall_invalidation` defensively so callback failures never break recall."""
+        cb = self._on_recall_invalidation
+        if cb is None:
+            return
+
+        def _call_cb() -> Any:
+            try:
+                sig = inspect.signature(cb)
+                params = list(sig.parameters.values())
+            except (TypeError, ValueError):
+                return cb(character_id, recalled_min_seq=recalled_min_seq)
+
+            param_names = {p.name for p in params}
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            pos_params = [
+                p
+                for p in params
+                if p.kind
+                in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            kwargs: dict[str, Any] = {}
+            if "recalled_min_seq" in param_names or has_var_kw:
+                kwargs["recalled_min_seq"] = recalled_min_seq
+            if "db_already_invalidated" in param_names or has_var_kw:
+                kwargs["db_already_invalidated"] = db_already_invalidated
+            if kwargs:
+                return cb(character_id, **kwargs)
+            if has_var_pos or len(pos_params) >= 2:
+                return cb(character_id, recalled_min_seq)
+            return cb(character_id)
+
+        try:
+            result = _call_cb()
+            if inspect.isawaitable(result):
+                await result
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Recall invalidation callback failed for character_id=%s recalled_min_seq=%r: %r",
+                character_id,
+                recalled_min_seq,
+                exc,
+            )
 
     async def _get_window_anchor(self, character_id: str) -> int | None:
         """Read persisted KV-cache window anchor_seq for character_id (fallback to process dict)."""
@@ -560,15 +768,26 @@ class TimelineService:
             )
 
     async def _clear_window_anchor(self, character_id: str) -> None:
-        """Clear stale window anchor when all messages at or after anchor_seq were recalled."""
+        """Clear stale window anchor and invalidate any persisted bridge summary for character_id."""
         self._fallback_window_anchors.pop(character_id, None)
-        try:
-            await self.db.execute_write(
-                "DELETE FROM character_window_anchors WHERE character_id = ?",
-                (character_id,),
+        async with self.db.write_transaction() as conn:
+            try:
+                await conn.execute(
+                    "DELETE FROM character_window_anchors WHERE character_id = ?",
+                    (character_id,),
+                )
+            except sqlite3.OperationalError:
+                pass
+            await invalidate_bridge_summary_in_conn(
+                conn,
+                character_id,
+                recalled_min_seq=None,
             )
-        except sqlite3.OperationalError:
-            pass
+        await self._dispatch_recall_invalidation_callback(
+            character_id,
+            recalled_min_seq=None,
+            db_already_invalidated=True,
+        )
 
     @staticmethod
     def _msg_char_len(msg: dict[str, Any]) -> int:
@@ -646,6 +865,8 @@ class TimelineService:
         metadata: dict[str, Any] | None = None,
         bump_epoch_for: Iterable[str] | None = None,
         conn: Any | None = None,
+        expected_world_id: str | None = None,
+        expected_world_created_at: str | None = None,
     ) -> dict[str, Any]:
         """Atomically assign next timeline seq and persist a message verbatim.
 
@@ -654,9 +875,21 @@ class TimelineService:
         to the exact same ``room_key`` (raising ``ValueError`` otherwise to prevent
         cross-room privacy leaks).
 
+        When ``expected_world_id`` is provided for a non-ordinary-shared-phone message,
+        strictly validates inside the write transaction before inserting that the current
+        active world (`system_config.active_world_id`) AND the target room/world incarnation
+        still match ``(expected_world_id, expected_world_created_at)``,
+        raising ``AppError("ERR_STALE_WORLD_INCARNATION", ..., status_code=409)`` otherwise.
+
         When ``conn`` is provided, reuses the caller's active write transaction instead
         of opening a nested ``write_transaction()``.
         """
+        exp_wid = str(expected_world_id or "").strip()
+        exp_wca = (
+            str(expected_world_created_at).strip()
+            if isinstance(expected_world_created_at, str) and expected_world_created_at.strip()
+            else ""
+        )
         validated_reply_id: int | None = None
         user_display_name = "你"
         if reply_to_message_id is not None:
@@ -702,7 +935,286 @@ class TimelineService:
                 normalized_metadata = dict(metadata)
                 metadata_json = json.dumps(normalized_metadata, ensure_ascii=False)
 
-        async def _persist_in_conn(tx_conn: Any) -> tuple[int, int, dict[str, Any] | None]:
+        async def _persist_in_conn(
+            tx_conn: Any,
+        ) -> tuple[int, int, dict[str, Any] | None, dict[str, Any] | None]:
+            # P1-R2-02 + P1-R3-03/04 + P1-R4-01 + P1-R5-03: Classify world scope and verify
+            # expected world incarnation INSIDE the write transaction before inserting any row,
+            # assigning seq, or bumping input_epoch. Ordinary shared phone DM/group messages
+            # (`is_ordinary_shared_phone_message`) remain strictly exempt from both the guard
+            # and automatic `world_id` stamping.
+            rk_clean = str(room_key or "").strip()
+            rid_clean = str(room_id or "").strip()
+            ch_clean = str(channel or "").strip()
+            raw_scene_id = (
+                normalized_metadata.get("directed_scene_id")
+                if isinstance(normalized_metadata, dict)
+                else None
+            )
+            scene_id_clean = (
+                str(raw_scene_id).strip()
+                if (
+                    raw_scene_id is not None
+                    and not isinstance(raw_scene_id, bool)
+                    and str(raw_scene_id).strip()
+                )
+                else (
+                    rk_clean[len("phone:peer:") :].strip()
+                    if rk_clean.startswith("phone:peer:")
+                    else ""
+                )
+            )
+            raw_existing_wid = (
+                normalized_metadata.get("world_id")
+                if isinstance(normalized_metadata, dict)
+                else None
+            )
+            existing_wid = (
+                str(raw_existing_wid).strip()
+                if (
+                    raw_existing_wid is not None
+                    and not isinstance(raw_existing_wid, bool)
+                    and str(raw_existing_wid).strip()
+                )
+                else ""
+            )
+            raw_existing_wca = (
+                normalized_metadata.get("world_created_at")
+                if isinstance(normalized_metadata, dict)
+                else None
+            )
+            existing_wca_meta = (
+                str(raw_existing_wca).strip()
+                if (
+                    raw_existing_wca is not None
+                    and not isinstance(raw_existing_wca, bool)
+                    and str(raw_existing_wca).strip()
+                )
+                else ""
+            )
+            is_ordinary_shared_phone = is_ordinary_shared_phone_message(
+                channel=ch_clean,
+                room_key=rk_clean,
+                metadata=normalized_metadata,
+            )
+
+            verified_expected_world: tuple[str, str] | None = None
+            if exp_wid and not is_ordinary_shared_phone:
+                if (existing_wid and existing_wid != exp_wid) or (
+                    exp_wca and existing_wca_meta and existing_wca_meta != exp_wca
+                ):
+                    logger.info(
+                        "Blocked stale-world append_message (metadata conflict): "
+                        "room_key=%s room_id=%s expected=(%s, %s) metadata=(%s, %s)",
+                        rk_clean,
+                        rid_clean or None,
+                        exp_wid,
+                        exp_wca or None,
+                        existing_wid or None,
+                        existing_wca_meta or None,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界或房间已变更，已放弃写入过期回复",
+                        status_code=409,
+                        detail={
+                            "room_key": rk_clean,
+                            "room_id": rid_clean or None,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca or None,
+                            "reason": "metadata_world_mismatch",
+                        },
+                    )
+
+                # P1-R6-02: Verify inside the write transaction that the active world itself
+                # has NOT switched away from `exp_wid` (closing the race where World A's room
+                # still exists after switching to World B).
+                tx_active_wid = BUILTIN_TIDE_TOWN_WORLD_ID
+                try:
+                    async with tx_conn.execute(
+                        "SELECT value_json FROM system_config WHERE key = ?",
+                        ("active_world_id",),
+                    ) as cur:
+                        cfg_wrow = await cur.fetchone()
+                    if cfg_wrow is not None and cfg_wrow["value_json"]:
+                        raw_aw = cfg_wrow["value_json"]
+                        if isinstance(raw_aw, str) and raw_aw.strip():
+                            cleaned_aw = raw_aw.strip()
+                            try:
+                                parsed_aw = json.loads(cleaned_aw)
+                            except (TypeError, ValueError):
+                                parsed_aw = cleaned_aw
+                            if isinstance(parsed_aw, str) and parsed_aw.strip():
+                                tx_active_wid = parsed_aw.strip()
+                except (sqlite3.OperationalError, TypeError, ValueError):
+                    tx_active_wid = BUILTIN_TIDE_TOWN_WORLD_ID
+
+                if tx_active_wid != exp_wid:
+                    logger.info(
+                        "Blocked stale-world append_message (active world switched): "
+                        "room_key=%s room_id=%s expected=(%s, %s) active_world_id=%s",
+                        rk_clean,
+                        rid_clean or None,
+                        exp_wid,
+                        exp_wca or None,
+                        tx_active_wid,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界已切换或变更，已放弃写入过期回复",
+                        status_code=409,
+                        detail={
+                            "room_key": rk_clean,
+                            "room_id": rid_clean or None,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca or None,
+                            "active_world_id": tx_active_wid,
+                            "reason": "active_world_switched",
+                        },
+                    )
+
+                is_room_world_msg = bool(
+                    rid_clean
+                    or rk_clean.startswith(("room:", "backstage:"))
+                    or ch_clean in ("in_person", "backstage")
+                )
+                if is_room_world_msg:
+                    guard_room_id = rid_clean
+                    if not guard_room_id:
+                        if rk_clean.startswith("room:"):
+                            guard_room_id = rk_clean[len("room:") :].strip()
+                        elif rk_clean.startswith("backstage:"):
+                            guard_room_id = rk_clean[len("backstage:") :].strip()
+                    if not guard_room_id:
+                        logger.info(
+                            "Blocked stale-world append_message (missing room_id): "
+                            "room_key=%s channel=%s expected_world_id=%s",
+                            rk_clean,
+                            ch_clean,
+                            exp_wid,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "原世界或房间已变更，已放弃写入过期回复",
+                            status_code=409,
+                            detail={
+                                "room_key": rk_clean,
+                                "room_id": None,
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": exp_wca or None,
+                                "reason": "missing_room_id",
+                            },
+                        )
+                    async with tx_conn.execute(
+                        """
+                        SELECT r.id AS room_id, tp.world_id AS world_id, w.created_at AS world_created_at
+                        FROM rooms r
+                        JOIN town_places tp ON tp.id = r.place_id
+                        JOIN worlds w ON w.id = tp.world_id
+                        WHERE r.id = ?
+                        """,
+                        (guard_room_id,),
+                    ) as cur:
+                        room_world_row = await cur.fetchone()
+                    if room_world_row is None:
+                        logger.info(
+                            "Blocked stale-world append_message (room or world deleted): "
+                            "room_key=%s room_id=%s expected=(%s, %s)",
+                            rk_clean,
+                            guard_room_id,
+                            exp_wid,
+                            exp_wca or None,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "原世界或房间已变更，已放弃写入过期回复",
+                            status_code=409,
+                            detail={
+                                "room_key": rk_clean,
+                                "room_id": guard_room_id,
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": exp_wca or None,
+                                "reason": "room_or_world_deleted",
+                            },
+                        )
+                    actual_wid = str(room_world_row["world_id"] or "").strip()
+                    actual_wca = str(room_world_row["world_created_at"] or "").strip()
+                    if actual_wid != exp_wid or (exp_wca and actual_wca != exp_wca):
+                        logger.info(
+                            "Blocked stale-world append_message (room world incarnation mismatch): "
+                            "room_key=%s room_id=%s expected=(%s, %s) actual=(%s, %s)",
+                            rk_clean,
+                            guard_room_id,
+                            exp_wid,
+                            exp_wca or None,
+                            actual_wid or None,
+                            actual_wca or None,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "原世界或房间已变更，已放弃写入过期回复",
+                            status_code=409,
+                            detail={
+                                "room_key": rk_clean,
+                                "room_id": guard_room_id,
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": exp_wca or None,
+                                "actual_world_id": actual_wid or None,
+                                "actual_world_created_at": actual_wca or None,
+                                "reason": "room_world_incarnation_mismatch",
+                            },
+                        )
+                    verified_expected_world = (exp_wid, exp_wca or actual_wca)
+                else:
+                    async with tx_conn.execute(
+                        "SELECT id, created_at FROM worlds WHERE id = ?",
+                        (exp_wid,),
+                    ) as cur:
+                        world_row = await cur.fetchone()
+                    if world_row is None:
+                        logger.info(
+                            "Blocked stale-world append_message (world deleted): "
+                            "room_key=%s expected=(%s, %s)",
+                            rk_clean,
+                            exp_wid,
+                            exp_wca or None,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "原世界或房间已变更，已放弃写入过期回复",
+                            status_code=409,
+                            detail={
+                                "room_key": rk_clean,
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": exp_wca or None,
+                                "reason": "world_deleted",
+                            },
+                        )
+                    actual_wca = str(world_row["created_at"] or "").strip()
+                    if exp_wca and actual_wca != exp_wca:
+                        logger.info(
+                            "Blocked stale-world append_message (world incarnation mismatch): "
+                            "room_key=%s expected=(%s, %s) actual=(%s, %s)",
+                            rk_clean,
+                            exp_wid,
+                            exp_wca,
+                            exp_wid,
+                            actual_wca or None,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "原世界或房间已变更，已放弃写入过期回复",
+                            status_code=409,
+                            detail={
+                                "room_key": rk_clean,
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": exp_wca,
+                                "actual_world_created_at": actual_wca or None,
+                                "reason": "world_incarnation_mismatch",
+                            },
+                        )
+                    verified_expected_world = (exp_wid, exp_wca or actual_wca)
+
             local_reply_summary: dict[str, Any] | None = None
             if validated_reply_id is not None:
                 async with tx_conn.execute(
@@ -763,6 +1275,83 @@ class TimelineService:
                     viewer_character_id=None,
                 )
 
+            is_world_scoped = (not is_ordinary_shared_phone) and bool(
+                rk_clean.startswith(("room:", "backstage:"))
+                or rk_clean.startswith("phone:peer:")
+                or ch_clean in ("in_person", "backstage")
+                or scene_id_clean
+                or existing_wid
+                or rid_clean
+                or exp_wid
+            )
+            final_metadata: dict[str, Any] | None = (
+                dict(normalized_metadata) if normalized_metadata is not None else None
+            )
+            final_metadata_json = metadata_json
+            if is_world_scoped:
+                if verified_expected_world is not None:
+                    verified_wid, verified_wca = verified_expected_world
+                    if final_metadata is None:
+                        final_metadata = {}
+                    final_metadata["world_id"] = verified_wid
+                    if verified_wca:
+                        final_metadata["world_created_at"] = verified_wca
+                    final_metadata_json = json.dumps(final_metadata, ensure_ascii=False)
+                else:
+                    resolved_wid = existing_wid
+                    if not resolved_wid and scene_id_clean and rk_clean.startswith("phone:"):
+                        smap = await load_directed_scene_world_map(tx_conn, [scene_id_clean])
+                        resolved_wid = smap.get(scene_id_clean, "")
+                    if not resolved_wid:
+                        candidate_rids: list[str] = []
+                        if rid_clean:
+                            candidate_rids.append(rid_clean)
+                        if rk_clean.startswith("room:"):
+                            slug = rk_clean[len("room:") :].strip()
+                            if slug and slug not in candidate_rids:
+                                candidate_rids.append(slug)
+                        elif rk_clean.startswith("backstage:"):
+                            slug = rk_clean[len("backstage:") :].strip()
+                            if slug and slug not in candidate_rids:
+                                candidate_rids.append(slug)
+                        if candidate_rids:
+                            rmap = await load_room_world_map(tx_conn, candidate_rids)
+                            for cand_rid in candidate_rids:
+                                if rmap.get(cand_rid):
+                                    resolved_wid = rmap[cand_rid]
+                                    break
+                    if not resolved_wid and scene_id_clean:
+                        smap = await load_directed_scene_world_map(tx_conn, [scene_id_clean])
+                        resolved_wid = smap.get(scene_id_clean, "")
+                    if not resolved_wid:
+                        try:
+                            async with tx_conn.execute(
+                                "SELECT value_json FROM system_config WHERE key = ?",
+                                ("active_world_id",),
+                            ) as cur:
+                                wrow = await cur.fetchone()
+                            if wrow is not None and wrow["value_json"]:
+                                parsed_w = json.loads(wrow["value_json"])
+                                if isinstance(parsed_w, str) and parsed_w.strip():
+                                    resolved_wid = parsed_w.strip()
+                        except (sqlite3.OperationalError, TypeError, ValueError):
+                            pass
+                    if not resolved_wid:
+                        resolved_wid = BUILTIN_TIDE_TOWN_WORLD_ID
+                    if final_metadata is None:
+                        final_metadata = {}
+                    final_metadata["world_id"] = resolved_wid
+                    existing_wca = (
+                        final_metadata.get("world_created_at").strip()
+                        if isinstance(final_metadata.get("world_created_at"), str)
+                        else ""
+                    )
+                    if not existing_wca:
+                        resolved_wca = await load_world_created_at(tx_conn, resolved_wid)
+                        if resolved_wca:
+                            final_metadata["world_created_at"] = resolved_wca
+                    final_metadata_json = json.dumps(final_metadata, ensure_ascii=False)
+
             local_seq = await self.db.next_timeline_seq(tx_conn)
             cursor = await tx_conn.execute(
                 """
@@ -791,7 +1380,7 @@ class TimelineService:
                     1 if is_proactive else 0,
                     trace_id,
                     validated_reply_id,
-                    metadata_json,
+                    final_metadata_json,
                     now,
                 ),
             )
@@ -807,13 +1396,13 @@ class TimelineService:
                         """,
                         (now, cid),
                     )
-            return local_msg_id, local_seq, local_reply_summary
+            return local_msg_id, local_seq, local_reply_summary, final_metadata
 
         if conn is not None:
-            msg_id, seq, reply_to_summary = await _persist_in_conn(conn)
+            msg_id, seq, reply_to_summary, persisted_metadata = await _persist_in_conn(conn)
         else:
             async with self.db.write_transaction() as tx_conn:
-                msg_id, seq, reply_to_summary = await _persist_in_conn(tx_conn)
+                msg_id, seq, reply_to_summary, persisted_metadata = await _persist_in_conn(tx_conn)
 
         return {
             "id": msg_id,
@@ -834,7 +1423,7 @@ class TimelineService:
             "trace_id": trace_id,
             "reply_to_message_id": validated_reply_id,
             "reply_to": reply_to_summary,
-            "metadata": normalized_metadata,
+            "metadata": persisted_metadata,
             "created_at": now,
         }
 
@@ -842,8 +1431,25 @@ class TimelineService:
         self,
         message_id: int,
         attachment: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Atomically append an attachment (deduped by id) to a live message without bumping input_epoch."""
+        *,
+        expected_world_id: str | None = None,
+        expected_world_created_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically append an attachment (deduped by id) to a live message without bumping input_epoch.
+
+        When ``expected_world_id`` is provided, strictly verifies inside the write transaction:
+        - Always (including for ordinary shared phone messages): the pinned ``worlds`` row still
+          exists and its ``worlds.created_at`` incarnation matches ``expected_world_created_at``
+          (when provided).
+        - For non-ordinary-shared-phone messages only: ``system_config.active_world_id`` still
+          matches ``expected_world_id`` and the target message's authoritative DB world ownership
+          matches. Ordinary shared phone messages remain exempt from active-world switching and
+          room/scene ownership checks so cross-world A->B selfies continue to persist while still
+          blocking deleted or same-ID-recreated pinned worlds.
+
+        Any guard violation raises ``AppError("ERR_STALE_WORLD_INCARNATION", ..., 409)`` and aborts
+        the transaction before modifying ``attachments_json``.
+        """
         if not isinstance(attachment, dict):
             raise AppError(
                 "ERR_INVALID_ATTACHMENT",
@@ -854,10 +1460,24 @@ class TimelineService:
         mid = int(message_id)
         att_copy = dict(attachment)
         att_id = str(att_copy.get("id") or "").strip()
+        exp_wid = (
+            str(expected_world_id).strip()
+            if isinstance(expected_world_id, str) and expected_world_id.strip()
+            else ""
+        )
+        exp_wca = (
+            str(expected_world_created_at).strip()
+            if isinstance(expected_world_created_at, str) and expected_world_created_at.strip()
+            else ""
+        )
 
         async with self.db.write_transaction() as conn:
             async with conn.execute(
-                "SELECT id, recalled_at, attachments_json FROM timeline_messages WHERE id = ?",
+                """
+                SELECT id, recalled_at, attachments_json, channel, room_id, room_key, metadata_json
+                FROM timeline_messages
+                WHERE id = ?
+                """,
                 (mid,),
             ) as cur:
                 row = await cur.fetchone()
@@ -882,6 +1502,220 @@ class TimelineService:
                     status_code=409,
                     detail={"message_id": mid},
                 )
+
+            row_channel = row["channel"]
+            row_room_id = row["room_id"]
+            row_room_key = row["room_key"]
+            row_metadata_json = row["metadata_json"]
+            if exp_wid:
+                row_is_ordinary_shared = is_ordinary_shared_phone_message(
+                    channel=row_channel,
+                    room_key=row_room_key,
+                    metadata=row_metadata_json,
+                )
+
+                # 1. Verify current system_config.active_world_id == exp_wid inside the write tx
+                #    (skipped for ordinary shared phone messages to preserve A->B world-switch exemption).
+                if not row_is_ordinary_shared:
+                    tx_active_wid = ""
+                    try:
+                        async with conn.execute(
+                            "SELECT value_json FROM system_config WHERE key = ?",
+                            ("active_world_id",),
+                        ) as cur:
+                            cfg_wrow = await cur.fetchone()
+                        if cfg_wrow is None or cfg_wrow["value_json"] is None:
+                            tx_active_wid = BUILTIN_TIDE_TOWN_WORLD_ID
+                        else:
+                            raw_aw = cfg_wrow["value_json"]
+                            if isinstance(raw_aw, str):
+                                cleaned_aw = raw_aw.strip()
+                                if not cleaned_aw:
+                                    tx_active_wid = BUILTIN_TIDE_TOWN_WORLD_ID
+                                else:
+                                    try:
+                                        parsed_aw = json.loads(cleaned_aw)
+                                    except (TypeError, ValueError):
+                                        parsed_aw = cleaned_aw
+                                    if isinstance(parsed_aw, str) and parsed_aw.strip():
+                                        tx_active_wid = parsed_aw.strip()
+                                    elif parsed_aw is None:
+                                        tx_active_wid = BUILTIN_TIDE_TOWN_WORLD_ID
+                    except sqlite3.OperationalError as exc:
+                        logger.info(
+                            "Blocked stale-world append_message_attachment (system_config unavailable): "
+                            "message_id=%s att_id=%r expected=(%s, %s) err=%s",
+                            mid,
+                            att_id,
+                            exp_wid,
+                            exp_wca or None,
+                            exc,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "世界状态已切换或重建，已中止附件落盘",
+                            status_code=409,
+                            detail={
+                                "message_id": mid,
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": exp_wca or None,
+                                "reason": "system_config_unavailable",
+                            },
+                        ) from exc
+
+                    if tx_active_wid != exp_wid:
+                        logger.info(
+                            "Blocked stale-world append_message_attachment (active world switched): "
+                            "message_id=%s att_id=%r expected=(%s, %s) active_world_id=%r",
+                            mid,
+                            att_id,
+                            exp_wid,
+                            exp_wca or None,
+                            tx_active_wid or None,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "世界状态已切换或重建，已中止附件落盘",
+                            status_code=409,
+                            detail={
+                                "message_id": mid,
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": exp_wca or None,
+                                "active_world_id": tx_active_wid or None,
+                                "reason": "active_world_switched",
+                            },
+                        )
+
+                # 2. Verify pinned worlds row still exists and matches expected_world_created_at
+                #    (enforced for all messages, including ordinary shared phone messages, whenever exp_wid is set).
+                try:
+                    async with conn.execute(
+                        "SELECT id, created_at FROM worlds WHERE id = ?",
+                        (exp_wid,),
+                    ) as cur:
+                        world_row = await cur.fetchone()
+                except sqlite3.OperationalError as exc:
+                    logger.info(
+                        "Blocked stale-world append_message_attachment (worlds lookup failed): "
+                        "message_id=%s att_id=%r expected=(%s, %s) shared_phone=%s err=%s",
+                        mid,
+                        att_id,
+                        exp_wid,
+                        exp_wca or None,
+                        row_is_ordinary_shared,
+                        exc,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "世界状态已切换或重建，已中止附件落盘",
+                        status_code=409,
+                        detail={
+                            "message_id": mid,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca or None,
+                            "reason": "worlds_lookup_failed",
+                        },
+                    ) from exc
+
+                if world_row is None:
+                    logger.info(
+                        "Blocked stale-world append_message_attachment (world deleted): "
+                        "message_id=%s att_id=%r expected=(%s, %s) shared_phone=%s",
+                        mid,
+                        att_id,
+                        exp_wid,
+                        exp_wca or None,
+                        row_is_ordinary_shared,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "世界状态已切换或重建，已中止附件落盘",
+                        status_code=409,
+                        detail={
+                            "message_id": mid,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca or None,
+                            "reason": "world_deleted",
+                        },
+                    )
+
+                actual_wca = str(world_row["created_at"] or "").strip()
+                if exp_wca and actual_wca != exp_wca:
+                    logger.info(
+                        "Blocked stale-world append_message_attachment (world incarnation mismatch): "
+                        "message_id=%s att_id=%r expected=(%s, %s) actual_created_at=%r shared_phone=%s",
+                        mid,
+                        att_id,
+                        exp_wid,
+                        exp_wca,
+                        actual_wca or None,
+                        row_is_ordinary_shared,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "世界状态已切换或重建，已中止附件落盘",
+                        status_code=409,
+                        detail={
+                            "message_id": mid,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca,
+                            "actual_world_created_at": actual_wca or None,
+                            "reason": "world_incarnation_mismatch",
+                        },
+                    )
+
+                # 3. Verify target message's authoritative DB world ownership inside the same write tx
+                #    (skipped for ordinary shared phone messages).
+                if not row_is_ordinary_shared:
+                    effective_wca = exp_wca or actual_wca
+                    room_ids = (
+                        [str(row_room_id).strip()]
+                        if isinstance(row_room_id, str) and row_room_id.strip()
+                        else []
+                    )
+                    scene_ids = extract_directed_scene_ids(
+                        {},
+                        db_metadata_json=row_metadata_json,
+                        db_room_key=row_room_key,
+                        authoritative_db=True,
+                    )
+                    room_world_map = await load_room_world_map(conn, room_ids) if room_ids else {}
+                    scene_world_map = (
+                        await load_directed_scene_world_map(conn, scene_ids) if scene_ids else {}
+                    )
+                    owner_ok, owner_reason = check_message_world_ownership(
+                        {},
+                        target_world_id=exp_wid,
+                        target_world_created_at=effective_wca,
+                        room_world_map=room_world_map,
+                        scene_world_map=scene_world_map,
+                        db_room_id=row_room_id,
+                        db_room_key=row_room_key,
+                        db_metadata_json=row_metadata_json,
+                        db_channel=row_channel,
+                        authoritative_db=True,
+                    )
+                    if not owner_ok:
+                        logger.info(
+                            "Blocked stale-world append_message_attachment (message ownership mismatch): "
+                            "message_id=%s att_id=%r expected=(%s, %s) reason=%s",
+                            mid,
+                            att_id,
+                            exp_wid,
+                            effective_wca or None,
+                            owner_reason,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "世界状态已切换或重建，已中止附件落盘",
+                            status_code=409,
+                            detail={
+                                "message_id": mid,
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": effective_wca or None,
+                                "reason": owner_reason,
+                            },
+                        )
 
             try:
                 parsed = json.loads(row["attachments_json"] or "[]")
@@ -1013,6 +1847,9 @@ class TimelineService:
         max_chars: int = 18000,
         exclude_backstage: bool = True,
         current_room_key: str | None = None,
+        dry_run: bool = False,
+        active_world_id: str | None = None,
+        active_world_created_at: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return strictly isolated cross-channel history visible to `character_id` (seq ASC).
 
@@ -1020,6 +1857,9 @@ class TimelineService:
         `input[0..k]` byte-stable across pure-append growth in `[soft_min, hard_max]` for
         maximum KV-cache reuse, stepping forward ~20 messages aligned to a `user` turn boundary
         only when exceeding `hard_max` (or `max_chars * 1.25`).
+
+        When `dry_run=True`, performs a strictly read-only computation: never mutates or clears
+        `character_window_anchors` and never fires `on_window_anchor_stepped`.
 
         When `current_room_key != 'phone:group'` and `(character_id, 'wakeup_pending:phone:group')`
         exists, strictly excludes unread sleeping `phone:group` messages (`seq > group_read_floor`)
@@ -1091,6 +1931,7 @@ class TimelineService:
                     row,
                     user_display_name=user_display_name,
                     viewer_character_id=character_id,
+                    include_reply_provenance=True,
                 )
                 if character_id not in msg["visible_char_ids"]:
                     logger.critical(
@@ -1117,34 +1958,175 @@ class TimelineService:
                 result.append(msg)
             return result
 
+        # Resolve active world & incarnation timestamp up front so BOTH surviving `window` AND `evicted`
+        # slices (plus nested `reply_to` quotes) obey strict world provenance isolation.
+        effective_world_id = str(active_world_id or "").strip()
+        if not effective_world_id:
+            raw_wid = await self.db.get_config("active_world_id", BUILTIN_TIDE_TOWN_WORLD_ID)
+            effective_world_id = (
+                str(raw_wid).strip()
+                if isinstance(raw_wid, str) and raw_wid.strip()
+                else BUILTIN_TIDE_TOWN_WORLD_ID
+            )
+        effective_world_created_at = (
+            str(active_world_created_at).strip()
+            if isinstance(active_world_created_at, str) and active_world_created_at.strip()
+            else await load_world_created_at(self.db, effective_world_id)
+        )
+
+        async def _scrub_reply_to_world_provenance(messages: list[dict[str, Any]]) -> None:
+            """Fail-closed scrub cross-world/orphan `reply_to` payloads and strip internal provenance."""
+            if not messages:
+                return
+            rt_room_ids: list[str] = []
+            rt_scene_ids: list[str] = []
+            for msg in messages:
+                rt_prov = msg.get("_reply_to_provenance")
+                if not isinstance(rt_prov, dict) or rt_prov.get("rt_id") is None:
+                    continue
+                raw_rt_rid = rt_prov.get("room_id")
+                if isinstance(raw_rt_rid, str) and raw_rt_rid.strip():
+                    rt_room_ids.append(raw_rt_rid.strip())
+                rt_scene_ids.extend(
+                    extract_directed_scene_ids(
+                        {},
+                        db_metadata_json=rt_prov.get("metadata_json"),
+                        db_room_key=rt_prov.get("room_key"),
+                        authoritative_db=True,
+                    )
+                )
+
+            rt_room_world_map = await load_room_world_map(self.db, rt_room_ids) if rt_room_ids else {}
+            rt_scene_world_map = (
+                await load_directed_scene_world_map(self.db, rt_scene_ids) if rt_scene_ids else {}
+            )
+
+            for msg in messages:
+                rt_prov = msg.pop("_reply_to_provenance", None)
+                if msg.get("reply_to") is None or not isinstance(rt_prov, dict):
+                    continue
+                if rt_prov.get("rt_id") is None:
+                    continue
+                rt_ok, rt_reason = check_message_world_ownership(
+                    {},
+                    target_world_id=effective_world_id,
+                    target_world_created_at=effective_world_created_at,
+                    room_world_map=rt_room_world_map,
+                    scene_world_map=rt_scene_world_map,
+                    db_room_id=rt_prov.get("room_id"),
+                    db_room_key=rt_prov.get("room_key"),
+                    db_metadata_json=rt_prov.get("metadata_json"),
+                    db_channel=rt_prov.get("channel"),
+                    authoritative_db=True,
+                )
+                if not rt_ok:
+                    logger.info(
+                        "Scrubbed cross-world/orphan reply_to target_id=%r on message id=%r seq=%r "
+                        "for character_id=%s (%s)",
+                        rt_prov.get("rt_id"),
+                        msg.get("id"),
+                        msg.get("seq"),
+                        character_id,
+                        rt_reason,
+                    )
+                    msg["reply_to"] = None
+
+        async def _fetch_world_filtered_asc(
+            extra_conditions: list[str],
+            extra_params: list[Any],
+            *,
+            paginate_backward: bool = False,
+        ) -> tuple[list[dict[str, Any]], int]:
+            """Fetch visible rows, apply fail-closed world provenance filtering, return (filtered_asc, raw_count)."""
+            max_pages = 5 if paginate_backward else 1
+            cursor_before_seq: int | None = None
+            raw_total = 0
+            chunks_desc_to_asc: list[list[dict[str, Any]]] = []
+            collected_count = 0
+
+            for _page in range(max_pages):
+                conds = [*base_conditions, *extra_conditions]
+                params = [*base_params, *extra_params]
+                if cursor_before_seq is not None:
+                    conds.append("tm.seq < ?")
+                    params.append(cursor_before_seq)
+                rows = await self.db.fetchall(
+                    f"""
+                    {_TIMELINE_SELECT_SQL}
+                    WHERE {" AND ".join(conds)}
+                    ORDER BY tm.seq DESC
+                    LIMIT ?
+                    """,
+                    [*params, fetch_cap],
+                )
+                if not rows:
+                    break
+                raw_total += len(rows)
+                converted_asc = _convert_rows_asc(rows)
+                world_filtered_asc = await filter_messages_by_world_provenance(
+                    self.db,
+                    converted_asc,
+                    effective_world_id,
+                    character_id=character_id,
+                    context="history_window",
+                    target_world_created_at=effective_world_created_at,
+                )
+                await _scrub_reply_to_world_provenance(world_filtered_asc)
+                if world_filtered_asc:
+                    chunks_desc_to_asc.append(world_filtered_asc)
+                    collected_count += len(world_filtered_asc)
+                if not paginate_backward or len(rows) < fetch_cap or collected_count > hard_max:
+                    break
+                oldest_seq_in_page = int(rows[-1]["seq"])
+                if cursor_before_seq is not None and oldest_seq_in_page >= cursor_before_seq:
+                    break
+                cursor_before_seq = oldest_seq_in_page
+
+            if not chunks_desc_to_asc:
+                return [], raw_total
+            # Each page fetched older rows than the previous page, so stitch oldest-page first.
+            merged: list[dict[str, Any]] = []
+            for chunk in reversed(chunks_desc_to_asc):
+                merged.extend(chunk)
+            return merged, raw_total
+
         anchor_seq = await self._get_window_anchor(character_id)
         fetch_cap = max(hard_max * 2, 160)
         window: list[dict[str, Any]] = []
         used_anchor = False
 
         if anchor_seq is not None:
-            anchor_conditions = [*base_conditions, "tm.seq >= ?"]
-            rows = await self.db.fetchall(
-                f"""
-                {_TIMELINE_SELECT_SQL}
-                WHERE {" AND ".join(anchor_conditions)}
-                ORDER BY tm.seq DESC
-                LIMIT ?
-                """,
-                [*base_params, anchor_seq, fetch_cap],
+            window, raw_anchored_count = await _fetch_world_filtered_asc(
+                ["tm.seq >= ?"],
+                [anchor_seq],
+                paginate_backward=False,
             )
-            window = _convert_rows_asc(rows)
             if window:
                 used_anchor = True
             else:
-                if unread_group_floor is None:
-                    # Anchor became stale (e.g., all messages >= anchor_seq were recalled).
+                if raw_anchored_count > 0:
                     logger.info(
-                        "Clearing stale history anchor_seq=%d for character_id=%s (no surviving rows)",
-                        anchor_seq,
+                        "Anchored window empty after world provenance filter (world_id=%r) "
+                        "for character_id=%s; falling back to unanchored history without clearing anchor_seq=%d",
+                        effective_world_id,
                         character_id,
+                        anchor_seq,
                     )
-                    await self._clear_window_anchor(character_id)
+                elif unread_group_floor is None:
+                    if dry_run:
+                        logger.debug(
+                            "dry_run=True: skipped clearing stale history anchor_seq=%d for character_id=%s",
+                            anchor_seq,
+                            character_id,
+                        )
+                    else:
+                        # Anchor became stale (e.g., all messages >= anchor_seq were recalled).
+                        logger.info(
+                            "Clearing stale history anchor_seq=%d for character_id=%s (no surviving rows)",
+                            anchor_seq,
+                            character_id,
+                        )
+                        await self._clear_window_anchor(character_id)
                 else:
                     logger.info(
                         "Anchored window empty while wakeup_pending:phone:group guard (floor=%d) active "
@@ -1156,22 +2138,18 @@ class TimelineService:
                 anchor_seq = None
 
         if not used_anchor:
-            rows = await self.db.fetchall(
-                f"""
-                {_TIMELINE_SELECT_SQL}
-                WHERE {" AND ".join(base_conditions)}
-                ORDER BY tm.seq DESC
-                LIMIT ?
-                """,
-                [*base_params, fetch_cap],
+            window, _ = await _fetch_world_filtered_asc(
+                [],
+                [],
+                paginate_backward=True,
             )
-            window = _convert_rows_asc(rows)
 
         if not window:
             return []
 
-        # If anchored start message itself was recalled and exposed a dangling non-user message,
-        # re-align forward to the next user boundary so history never opens with assistant.
+        # If anchored start message itself was recalled (or belonged to another world) and exposed
+        # a dangling non-user message, re-align forward to the next user boundary so history never
+        # opens with assistant.
         if used_anchor and anchor_seq is not None:
             first_seq = int(window[0]["seq"])
             if first_seq > anchor_seq and window[0].get("sender_type") != "user":
@@ -1179,7 +2157,8 @@ class TimelineService:
                 if realigned_idx > 0:
                     window = window[realigned_idx:]
                     new_anchor = int(window[0]["seq"])
-                    await self._set_window_anchor(character_id, new_anchor)
+                    if not dry_run:
+                        await self._set_window_anchor(character_id, new_anchor)
                     anchor_seq = new_anchor
 
         total_chars = sum(self._msg_char_len(m) for m in window)
@@ -1190,7 +2169,7 @@ class TimelineService:
         if not count_exceeded and not chars_exceeded:
             # Initialize anchor once history reaches target_msgs (or soft_min) so subsequent
             # turns up to hard_max stay 100% prefix-locked.
-            if anchor_seq is None and len(window) >= soft_min:
+            if anchor_seq is None and len(window) >= soft_min and not dry_run:
                 init_anchor = int(window[0]["seq"])
                 await self._set_window_anchor(character_id, init_anchor)
             return window
@@ -1217,14 +2196,27 @@ class TimelineService:
         if not trimmed:
             trimmed = window[-1:]
 
+        prev_anchor_seq = anchor_seq
         new_anchor_seq = int(trimmed[0]["seq"])
+        if dry_run:
+            logger.debug(
+                "dry_run=True: skipped stepping history anchor and bridge callback for character_id=%s "
+                "(prev_anchor=%s candidate_anchor=%d window=%d->%d)",
+                character_id,
+                prev_anchor_seq,
+                new_anchor_seq,
+                len(window),
+                len(trimmed),
+            )
+            return trimmed
+
         await self._set_window_anchor(character_id, new_anchor_seq)
         trimmed_chars = sum(self._msg_char_len(m) for m in trimmed)
         logger.info(
             "History anchor stepped forward for character_id=%s: prev_anchor=%s new_anchor=%d "
             "window=%d->%d chars=%d->%d (soft_min=%d hard_max=%d hard_max_chars=%d)",
             character_id,
-            anchor_seq,
+            prev_anchor_seq,
             new_anchor_seq,
             len(window),
             len(trimmed),
@@ -1234,6 +2226,15 @@ class TimelineService:
             hard_max,
             hard_max_chars,
         )
+        if aligned_idx > 0 and new_anchor_seq > (prev_anchor_seq or 0):
+            evicted = [dict(m) for m in window[:aligned_idx]]
+            if evicted:
+                self._dispatch_window_step_callback(
+                    character_id,
+                    evicted,
+                    new_anchor_seq,
+                    active_world_id=effective_world_id,
+                )
         return trimmed
 
     async def search_messages(
@@ -1708,18 +2709,28 @@ class TimelineService:
 
             recalled_ids: list[int] = []
             affected_chars: set[str] = set()
+            recalled_min_seq_by_char: dict[str, int] = {}
             for r in to_recall_rows:
                 mid = int(r["id"])
+                r_seq = int(r["seq"])
                 recalled_ids.append(mid)
+                row_chars: set[str] = set()
+                for cid in json.loads(r["visible_char_ids_json"] or "[]"):
+                    if cid:
+                        affected_chars.add(cid)
+                        row_chars.add(cid)
+                if r["sender_type"] == "character" and r["sender_id"]:
+                    affected_chars.add(r["sender_id"])
+                    row_chars.add(r["sender_id"])
+                for cid in row_chars:
+                    bump_mem_invalidation_gen(cid)
+                    prev_min = recalled_min_seq_by_char.get(cid)
+                    if prev_min is None or r_seq < prev_min:
+                        recalled_min_seq_by_char[cid] = r_seq
                 await conn.execute(
                     "UPDATE timeline_messages SET recalled_at = ? WHERE id = ?",
                     (now, mid),
                 )
-                for cid in json.loads(r["visible_char_ids_json"] or "[]"):
-                    if cid:
-                        affected_chars.add(cid)
-                if r["sender_type"] == "character" and r["sender_id"]:
-                    affected_chars.add(r["sender_id"])
 
             if recalled_ids:
                 placeholders = ",".join("?" for _ in recalled_ids)
@@ -1748,6 +2759,20 @@ class TimelineService:
                     (now, cid),
                 )
 
+            for cid, min_seq in sorted(recalled_min_seq_by_char.items()):
+                await invalidate_bridge_summary_in_conn(
+                    conn,
+                    cid,
+                    recalled_min_seq=min_seq,
+                )
+
+        for cid, min_seq in sorted(recalled_min_seq_by_char.items()):
+            await self._dispatch_recall_invalidation_callback(
+                cid,
+                recalled_min_seq=min_seq,
+                db_already_invalidated=True,
+            )
+
         logger.info(
             "Recalled timeline messages %s; bumped input_epoch for characters %s",
             recalled_ids,
@@ -1760,13 +2785,225 @@ class TimelineService:
             "recalled_at": now,
         }
 
-    async def bump_input_epoch(self, character_ids: Iterable[str]) -> None:
-        """Atomically increment character_states.input_epoch for the given characters."""
+    async def bump_input_epoch(
+        self,
+        character_ids: Iterable[str],
+        *,
+        expected_world_id: str | None = None,
+        expected_world_created_at: str | None = None,
+        world_guarded: bool = False,
+        room_id: str | None = None,
+        room_key: str | None = None,
+    ) -> None:
+        """Atomically increment character_states.input_epoch for the given characters.
+
+        When ``world_guarded=True``, strictly verifies inside the SAME SQLite write transaction
+        BEFORE executing any ``UPDATE character_states`` that:
+        1. ``expected_world_id`` is non-empty and matches ``system_config['active_world_id']``
+           as well as an existing ``worlds(id, created_at)`` incarnation;
+        2. When ``room_id`` is non-empty (and ``room_key`` is not ``phone:*``), or when
+           ``room_key`` is room/backstage-scoped, ``rooms JOIN town_places`` still belongs
+           to ``expected_world_id``.
+        Any mismatch raises 409 ``ERR_STALE_WORLD_INCARNATION`` with zero ``input_epoch`` updates.
+        """
         targets = _dedupe_preserve_order(character_ids)
-        if not targets:
+        if not targets and not world_guarded:
             return
+
         now = utc_now_iso()
+        exp_wid = str(expected_world_id or "").strip()
+        exp_wca = (
+            str(expected_world_created_at).strip()
+            if isinstance(expected_world_created_at, str) and expected_world_created_at.strip()
+            else ""
+        )
+        rk_clean = str(room_key or "").strip()
+        rid_clean = str(room_id or "").strip()
+
         async with self.db.write_transaction() as conn:
+            if world_guarded:
+                if not exp_wid:
+                    logger.info(
+                        "Blocked bump_input_epoch in write_transaction (missing expected_world_id): "
+                        "room_key=%s room_id=%s targets=%s",
+                        rk_clean or None,
+                        rid_clean or None,
+                        targets,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界或房间已变更，已放弃更新角色状态",
+                        status_code=409,
+                        detail={
+                            "room_key": rk_clean or None,
+                            "room_id": rid_clean or None,
+                            "reason": "missing_expected_world_id",
+                        },
+                    )
+
+                async with conn.execute(
+                    """
+                    SELECT
+                      (SELECT value_json FROM system_config WHERE key = 'active_world_id') AS active_world_json,
+                      w.id AS world_id,
+                      w.created_at AS world_created_at
+                    FROM (SELECT 1 AS _one) _anchor
+                    LEFT JOIN worlds w ON w.id = ?
+                    """,
+                    (exp_wid,),
+                ) as wcur:
+                    wrow = await wcur.fetchone()
+
+                tx_active_wid = BUILTIN_TIDE_TOWN_WORLD_ID
+                if wrow is not None and wrow["active_world_json"]:
+                    raw_aw = wrow["active_world_json"]
+                    if isinstance(raw_aw, str) and raw_aw.strip():
+                        cleaned_aw = raw_aw.strip()
+                        try:
+                            parsed_aw = json.loads(cleaned_aw)
+                        except (TypeError, ValueError):
+                            parsed_aw = cleaned_aw
+                        if isinstance(parsed_aw, str) and parsed_aw.strip():
+                            tx_active_wid = parsed_aw.strip()
+
+                tx_world_id = str(wrow["world_id"] or "").strip() if wrow is not None else ""
+                tx_world_wca = str(wrow["world_created_at"] or "").strip() if wrow is not None else ""
+
+                if tx_active_wid != exp_wid:
+                    logger.info(
+                        "Blocked bump_input_epoch in write_transaction (active world switched): "
+                        "room_key=%s room_id=%s expected=(%s, %s) active_world_id=%s targets=%s",
+                        rk_clean or None,
+                        rid_clean or None,
+                        exp_wid,
+                        exp_wca or None,
+                        tx_active_wid,
+                        targets,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界或房间已变更，已放弃更新角色状态",
+                        status_code=409,
+                        detail={
+                            "room_key": rk_clean or None,
+                            "room_id": rid_clean or None,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca or None,
+                            "active_world_id": tx_active_wid,
+                            "reason": "active_world_switched",
+                        },
+                    )
+
+                if tx_world_id != exp_wid:
+                    logger.info(
+                        "Blocked bump_input_epoch in write_transaction (world deleted): "
+                        "room_key=%s room_id=%s expected=(%s, %s) targets=%s",
+                        rk_clean or None,
+                        rid_clean or None,
+                        exp_wid,
+                        exp_wca or None,
+                        targets,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界或房间已变更，已放弃更新角色状态",
+                        status_code=409,
+                        detail={
+                            "room_key": rk_clean or None,
+                            "room_id": rid_clean or None,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca or None,
+                            "reason": "world_deleted",
+                        },
+                    )
+
+                if exp_wca and tx_world_wca != exp_wca:
+                    logger.info(
+                        "Blocked bump_input_epoch in write_transaction (world incarnation mismatch): "
+                        "room_key=%s room_id=%s expected=(%s, %s) actual_created_at=%s targets=%s",
+                        rk_clean or None,
+                        rid_clean or None,
+                        exp_wid,
+                        exp_wca,
+                        tx_world_wca or None,
+                        targets,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界或房间已变更，已放弃更新角色状态",
+                        status_code=409,
+                        detail={
+                            "room_key": rk_clean or None,
+                            "room_id": rid_clean or None,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca,
+                            "actual_world_created_at": tx_world_wca or None,
+                            "reason": "world_incarnation_mismatch",
+                        },
+                    )
+
+                is_phone_room_key = rk_clean.startswith("phone:")
+                if not is_phone_room_key and rk_clean.startswith(("room:", "backstage:")) and not rid_clean:
+                    logger.info(
+                        "Blocked bump_input_epoch in write_transaction (missing room_id for room-scoped key): "
+                        "room_key=%s expected=(%s, %s) targets=%s",
+                        rk_clean,
+                        exp_wid,
+                        exp_wca or None,
+                        targets,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界或房间已变更，已放弃更新角色状态",
+                        status_code=409,
+                        detail={
+                            "room_key": rk_clean,
+                            "room_id": None,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca or None,
+                            "reason": "missing_room_id",
+                        },
+                    )
+
+                if rid_clean and not is_phone_room_key:
+                    async with conn.execute(
+                        """
+                        SELECT r.id AS room_id, tp.world_id AS world_id
+                        FROM rooms r
+                        JOIN town_places tp ON tp.id = r.place_id
+                        WHERE r.id = ?
+                        """,
+                        (rid_clean,),
+                    ) as rcur:
+                        rrow = await rcur.fetchone()
+                    actual_room_wid = (
+                        str(rrow["world_id"] or "").strip() if rrow is not None else ""
+                    )
+                    if rrow is None or actual_room_wid != exp_wid:
+                        logger.info(
+                            "Blocked bump_input_epoch in write_transaction (room deleted or world mismatch): "
+                            "room_key=%s room_id=%s expected=(%s, %s) actual_room_world_id=%s targets=%s",
+                            rk_clean or None,
+                            rid_clean,
+                            exp_wid,
+                            exp_wca or None,
+                            actual_room_wid or None,
+                            targets,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "原世界或房间已变更，已放弃更新角色状态",
+                            status_code=409,
+                            detail={
+                                "room_key": rk_clean or None,
+                                "room_id": rid_clean,
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": exp_wca or None,
+                                "actual_world_id": actual_room_wid or None,
+                                "reason": "room_deleted_or_world_mismatch",
+                            },
+                        )
+
             for cid in targets:
                 await conn.execute(
                     """

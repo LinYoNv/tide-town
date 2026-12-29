@@ -21,10 +21,12 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from app.chat import window_summary as _window_summary_mod
 from app.chat.timeline_service import detect_image_magic
+from app.chat.window_summary import invalidate_bridge_summaries_for_world_in_conn
 from app.config import AppError, Settings
 from app.db.crypto import atomic_write_bytes
-from app.db.database import Database, utc_now_iso
+from app.db.database import Database, bump_world_switch_generation, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_WORLD_ID
 from app.world.map_service import (
     ALLOWED_PLACE_CATEGORIES,
@@ -802,6 +804,270 @@ def _validate_text_field(value: Any, field_name: str, *, max_len: int, strip: bo
     return out
 
 
+_TIMELINE_SEQ_HWM_CONFIG_KEY = "timeline_seq_hwm"
+
+
+def _is_ordinary_shared_phone_row(
+    *,
+    channel: Any,
+    room_key: Any,
+    metadata_json: Any,
+) -> bool:
+    """Return True iff the row is an ordinary shared phone DM/group message without world/scene provenance."""
+    shared_fn = getattr(_window_summary_mod, "is_ordinary_shared_phone_message", None)
+    if callable(shared_fn):
+        return bool(shared_fn(channel=channel, room_key=room_key, metadata=metadata_json))
+    ch = str(channel or "").strip()
+    if ch and ch != "phone":
+        return False
+    rk = str(room_key or "").strip()
+    if rk != "phone:group" and not rk.startswith("phone:dm:"):
+        return False
+    if metadata_json is None:
+        return True
+    if isinstance(metadata_json, str):
+        cleaned = metadata_json.strip()
+        if not cleaned or cleaned == "null":
+            return True
+        try:
+            parsed = json.loads(cleaned)
+        except (TypeError, ValueError):
+            return False
+    elif isinstance(metadata_json, dict):
+        parsed = metadata_json
+    else:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if str(parsed.get("world_id") or "").strip():
+        return False
+    if str(parsed.get("directed_scene_id") or "").strip():
+        return False
+    return True
+
+
+async def _sync_timeline_seq_hwm_fallback_in_conn(conn: Any) -> int:
+    """Lock monotonic `system_config['timeline_seq_hwm']` inside `conn` before deleting timeline rows."""
+    persisted_hwm = 0
+    try:
+        async with conn.execute(
+            "SELECT value_json FROM system_config WHERE key = ?",
+            (_TIMELINE_SEQ_HWM_CONFIG_KEY,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None and row["value_json"] is not None:
+            parsed = json.loads(row["value_json"])
+            if not isinstance(parsed, bool):
+                persisted_hwm = max(0, int(parsed))
+    except (sqlite3.OperationalError, TypeError, ValueError):
+        persisted_hwm = 0
+
+    candidates = [persisted_hwm]
+    for sql in (
+        "SELECT COALESCE(MAX(seq), 0) AS v FROM timeline_messages",
+        "SELECT COALESCE(MAX(last_seen_seq), 0) AS v FROM character_read_cursors",
+        "SELECT COALESCE(MAX(anchor_seq), 0) AS v FROM character_window_anchors",
+    ):
+        try:
+            async with conn.execute(sql) as cur:
+                r = await cur.fetchone()
+            if r is not None and r["v"] is not None:
+                candidates.append(max(0, int(r["v"])))
+        except (sqlite3.OperationalError, TypeError, ValueError):
+            pass
+
+    try:
+        async with conn.execute(
+            "SELECT value_json FROM system_config WHERE key = 'phone_read_cursors'"
+        ) as cur:
+            crow = await cur.fetchone()
+        if crow is not None and crow["value_json"]:
+            parsed_cursors = json.loads(crow["value_json"])
+            if isinstance(parsed_cursors, dict):
+                for val in parsed_cursors.values():
+                    if not isinstance(val, bool):
+                        try:
+                            candidates.append(max(0, int(val)))
+                        except (TypeError, ValueError):
+                            pass
+    except (sqlite3.OperationalError, TypeError, ValueError):
+        pass
+
+    hwm = max(candidates)
+    if hwm > persisted_hwm:
+        try:
+            await conn.execute(
+                """
+                INSERT INTO system_config (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                  value_json = excluded.value_json,
+                  updated_at = excluded.updated_at
+                """,
+                (_TIMELINE_SEQ_HWM_CONFIG_KEY, json.dumps(hwm), utc_now_iso()),
+            )
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+    return hwm
+
+
+async def _cleanup_deleted_world_timeline_messages_in_conn(
+    conn: Any,
+    world_id: str,
+    *,
+    db: Any = None,
+) -> int:
+    """Delete timeline_messages strictly owned by `world_id` before cascading places/scenes.
+
+    - Locks monotonic `timeline_seq_hwm` BEFORE deleting rows so `MAX(seq)` can never regress.
+    - Preserves all ordinary shared phone messages (`phone:dm:*` / `phone:group` without explicit
+      `world_id` or `directed_scene_id`), even when their incidental `room_id` points into `world_id`
+      (relying on FK `ON DELETE SET NULL` to clear `room_id` while retaining the message, bookmarks,
+      and reply references).
+    """
+    wid = str(world_id or "").strip()
+    if not wid:
+        return 0
+
+    # P1-R4-04: Lock monotonic timeline_seq_hwm BEFORE physically deleting rows.
+    sync_hwm_fn = getattr(db, "sync_timeline_seq_hwm_in_conn", None) if db is not None else None
+    if callable(sync_hwm_fn):
+        await sync_hwm_fn(conn)
+    else:
+        await _sync_timeline_seq_hwm_fallback_in_conn(conn)
+
+    target_msg_ids: set[int] = set()
+    scene_ids: set[str] = set()
+
+    # 1. Directed scenes belonging to `world_id`: peer phone messages & linked report messages.
+    try:
+        async with conn.execute(
+            "SELECT scene_id, report_message_id FROM directed_scenes WHERE world_id = ?",
+            (wid,),
+        ) as cur:
+            scene_rows = await cur.fetchall()
+        for srow in scene_rows:
+            sid = str(srow["scene_id"] or "").strip()
+            if sid:
+                scene_ids.add(sid)
+            if srow["report_message_id"] is not None:
+                target_msg_ids.add(int(srow["report_message_id"]))
+
+        async with conn.execute(
+            """
+            SELECT id FROM timeline_messages
+            WHERE room_key IN (
+              SELECT 'phone:peer:' || scene_id
+              FROM directed_scenes
+              WHERE world_id = ?
+            )
+            """,
+            (wid,),
+        ) as cur:
+            for mrow in await cur.fetchall():
+                target_msg_ids.add(int(mrow["id"]))
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            logger.debug(
+                "directed_scenes table unavailable during delete_world(%s): err_type=%s",
+                wid,
+                type(exc).__name__,
+            )
+        else:
+            raise
+
+    # 2. World-owned room / backstage messages currently bound to rooms belonging to `world_id`.
+    #    P1-R4-01: Ordinary shared phone messages (`phone:dm:*` / `phone:group` without world/scene
+    #    provenance) MUST NOT be deleted even when their incidental `room_id` points into `world_id`.
+    preserved_shared_phone_count = 0
+    try:
+        async with conn.execute(
+            """
+            SELECT id, channel, room_key, metadata_json
+            FROM timeline_messages
+            WHERE room_id IN (
+              SELECT r.id
+              FROM rooms r
+              JOIN town_places tp ON tp.id = r.place_id
+              WHERE tp.world_id = ?
+            )
+            """,
+            (wid,),
+        ) as cur:
+            for mrow in await cur.fetchall():
+                if _is_ordinary_shared_phone_row(
+                    channel=mrow["channel"],
+                    room_key=mrow["room_key"],
+                    metadata_json=mrow["metadata_json"],
+                ):
+                    preserved_shared_phone_count += 1
+                    continue
+                row_ch = str(mrow["channel"] or "").strip()
+                row_rk = str(mrow["room_key"] or "").strip()
+                if row_ch in ("in_person", "backstage") or row_rk.startswith(("room:", "backstage:")):
+                    target_msg_ids.add(int(mrow["id"]))
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+
+    if preserved_shared_phone_count > 0:
+        logger.info(
+            "Preserved %d ordinary shared phone message(s) with incidental room_id during delete_world(%s) "
+            "(room_id will be nulled via FK ON DELETE SET NULL)",
+            preserved_shared_phone_count,
+            wid,
+        )
+
+    # 3. Messages carrying immutable `metadata.world_id == world_id` (or referencing a deleted scene
+    #    belonging to `world_id`), including previously orphaned rooms/scenes and world-scoped reports.
+    try:
+        async with conn.execute(
+            "SELECT id, metadata_json FROM timeline_messages WHERE metadata_json IS NOT NULL"
+        ) as cur:
+            meta_rows = await cur.fetchall()
+        for mrow in meta_rows:
+            raw_meta = mrow["metadata_json"]
+            if not isinstance(raw_meta, str) or not raw_meta.strip():
+                continue
+            try:
+                parsed = json.loads(raw_meta)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            meta_wid = str(parsed.get("world_id") or "").strip()
+            meta_sid = str(parsed.get("directed_scene_id") or "").strip()
+            if meta_wid == wid or (scene_ids and meta_sid in scene_ids):
+                target_msg_ids.add(int(mrow["id"]))
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+
+    if not target_msg_ids:
+        return 0
+
+    deleted_total = 0
+    sorted_ids = sorted(target_msg_ids)
+    batch_size = 500
+    for idx in range(0, len(sorted_ids), batch_size):
+        chunk = sorted_ids[idx : idx + batch_size]
+        placeholders = ",".join("?" for _ in chunk)
+        cur = await conn.execute(
+            f"DELETE FROM timeline_messages WHERE id IN ({placeholders})",
+            tuple(chunk),
+        )
+        deleted_total += int(cur.rowcount or 0)
+
+    if deleted_total > 0:
+        logger.info(
+            "Cleaned up %d world-owned timeline_messages row(s) during delete_world(%s)",
+            deleted_total,
+            wid,
+        )
+    return deleted_total
+
+
 class WorldService:
     """Domain service for multi-world CRUD, atomic activation, and standard world-pack import/export."""
 
@@ -815,6 +1081,7 @@ class WorldService:
         transit_service: Any = None,
         tv_service: Any = None,
         directed_scene_service: Any = None,
+        window_bridge_summary_service: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -822,6 +1089,7 @@ class WorldService:
         self.transit_service = transit_service
         self.tv_service = tv_service
         self.directed_scene_service = directed_scene_service
+        self.window_bridge_summary_service = window_bridge_summary_service
         self._activate_lock = asyncio.Lock()
         self.map_service = map_service or MapService(
             db=db,
@@ -830,6 +1098,24 @@ class WorldService:
             transit_service=transit_service,
             tv_service=tv_service,
         )
+
+    async def _cancel_bridge_summaries_for_world(self, world_id: str) -> None:
+        svc = getattr(self, "window_bridge_summary_service", None)
+        if svc is None:
+            return
+        cancel_fn = getattr(svc, "cancel_in_flight_for_world", None)
+        if not callable(cancel_fn):
+            return
+        try:
+            res = cancel_fn(world_id)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "WorldService window_bridge_summary_service.cancel_in_flight_for_world failed (world_id=%s): err_type=%s",
+                world_id,
+                type(exc).__name__,
+            )
 
     async def _cancel_directed_scenes_for_world(self, world_id: str, *, reason: str) -> None:
         svc = getattr(self, "directed_scene_service", None)
@@ -1333,18 +1619,12 @@ class WorldService:
                     status_code=400,
                     detail={"world_id": world_id},
                 )
+            bump_world_switch_generation(self.db)
+            # P1-R3-04: Atomically purge bridge summaries & bump invalidation gens for this world
+            # and clean world-owned timeline messages so same-ID world recreation can never resurrect them.
+            await invalidate_bridge_summaries_for_world_in_conn(conn, world_id)
+            await _cleanup_deleted_world_timeline_messages_in_conn(conn, world_id, db=self.db)
             try:
-                await conn.execute(
-                    """
-                    DELETE FROM timeline_messages
-                    WHERE room_key IN (
-                      SELECT 'phone:peer:' || scene_id
-                      FROM directed_scenes
-                      WHERE world_id = ?
-                    )
-                    """,
-                    (world_id,),
-                )
                 await conn.execute("DELETE FROM directed_scenes WHERE world_id = ?", (world_id,))
             except sqlite3.OperationalError as exc:
                 if "no such table" in str(exc).lower():
@@ -1359,6 +1639,10 @@ class WorldService:
             await conn.execute("DELETE FROM town_places WHERE world_id = ?", (world_id,))
             await conn.execute("DELETE FROM character_world_profiles WHERE world_id = ?", (world_id,))
             await conn.execute("DELETE FROM worlds WHERE id = ?", (world_id,))
+            bump_world_switch_generation(self.db)
+        bump_world_switch_generation(self.db)
+
+        await self._cancel_bridge_summaries_for_world(world_id)
 
         # Clean up isolated asset directory safely (never touches tide_town or root map_assets_dir)
         try:
@@ -1458,7 +1742,8 @@ class WorldService:
                 detail={"world_id": world_id},
             )
 
-        # Step 2 (pre-tx): Enter world-switch barrier, cancel all in-flight walking transits & old-world directed scenes
+        # Step 2 (pre-tx): Bump generation and enter world-switch barrier, cancelling in-flight walks & old-world scenes
+        bump_world_switch_generation(self.db)
         world_switch_entered = await self._begin_world_switch()
         try:
             pre_old_world_id = await get_active_world_id(self.db)
@@ -1592,6 +1877,7 @@ class WorldService:
                             pass
                 target_spawn_room_id = next_user_room_id
 
+                bump_world_switch_generation(self.db)
                 for cfg_key, cfg_val in (
                     ("active_world_id", world_id),
                     ("town_world_prompt", str(target_world["world_prompt"] or "")),
@@ -1606,6 +1892,7 @@ class WorldService:
                         """,
                         (cfg_key, json.dumps(cfg_val, ensure_ascii=False), now),
                     )
+                bump_world_switch_generation(self.db)
 
                 # Step 4: Restore target world character_world_profiles (or re-place characters into target world)
                 if should_rebalance:
@@ -1777,6 +2064,8 @@ class WorldService:
                                 )
                             else:
                                 raise
+                bump_world_switch_generation(self.db)
+            bump_world_switch_generation(self.db)
 
             # Step 4.5: Immediately clean up any TV sessions & concurrent old-world directed scenes
             if old_world_id != world_id and old_world_id != cancelled_directed_world_id:
@@ -2840,6 +3129,10 @@ class WorldService:
                             "room_ids": previous_room_ids,
                             "characters": character_snapshots,
                         }
+                    # P1-R3-04: Invalidate bridge summaries & bump invgen atomically on overwrite import
+                    # so stale summaries from replaced rooms/settings never carry over.
+                    bump_world_switch_generation(self.db)
+                    await invalidate_bridge_summaries_for_world_in_conn(conn, target_world_id)
                     await conn.execute("DELETE FROM worldbook_entries WHERE scope_world_id = ?", (target_world_id,))
                     if not overwrote_active_world:
                         await conn.execute("DELETE FROM town_places WHERE world_id = ?", (target_world_id,))
@@ -3073,7 +3366,10 @@ class WorldService:
                             target_world_id,
                         ),
                     )
-
+                if is_overwrite:
+                    bump_world_switch_generation(self.db)
+            if is_overwrite:
+                bump_world_switch_generation(self.db)
 
             # 3. Swap staged assets into final per-world directory
             has_staged_files = any(staging_dir.iterdir())
@@ -3098,6 +3394,8 @@ class WorldService:
             raise
 
         try:
+            if is_overwrite and existing_world_row is not None:
+                await self._cancel_bridge_summaries_for_world(target_world_id)
             if overwrote_active_world:
                 removed_room_ids = set(impact["removed_room_ids"])
                 transit = self.transit_service

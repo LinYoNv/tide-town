@@ -5,6 +5,7 @@ import {
   getApiBase,
   isCapacitorNative,
   isCharacterTransitExpired,
+  normalizeMapConfig,
   normalizeWorldSummary,
   setUnauthorizedHandler,
 } from '../lib/api';
@@ -26,12 +27,28 @@ import type {
   CharacterMovedNotice,
   CharacterTransit,
   SystemConfig,
+  TimeOfDay,
+  TimeOfDayChoice,
   ToastItem,
   TownPlace,
   WorldSummary,
 } from '../lib/types';
 import { listWorlds } from '../lib/worldApi';
-import { applyWorldThemeToDocument } from '../lib/worldThemes';
+import {
+  applyWorldThemeToDocument,
+  clearStoredWorldTodOverride,
+  extractWorldTodOverride,
+  readNightUiFollowEnabled,
+  readStoredLastTz,
+  readStoredTodChoice,
+  readStoredWorldId,
+  readStoredWorldThemeKey,
+  readStoredWorldTodOverride,
+  resolveEffectiveTod,
+  writeNightUiFollowEnabled,
+  writeStoredTodChoice,
+  writeStoredWorldTodOverride,
+} from '../lib/worldThemes';
 import { townWs } from '../lib/ws';
 
 export type AuthStatus = 'checking' | 'unauthenticated' | 'authenticated';
@@ -57,6 +74,18 @@ export interface CharacterTransitSyncItem {
   transit?: CharacterTransit | null;
 }
 
+export interface TodOverrideReadToken {
+  startTodRev: number;
+  startWorldId: string | null;
+  requestSeq: number;
+}
+
+export interface CommitHttpMapTodOverrideOptions extends TodOverrideReadToken {
+  worldId: string | null;
+  /** Optional world payload used only for cold-boot hydration when `activeWorld` is still null. */
+  hydrateWorldIfEmpty?: WorldSummary | null;
+}
+
 interface AppState {
   authStatus: AuthStatus;
   authCheckedOnce: boolean;
@@ -67,12 +96,20 @@ interface AppState {
   systemConfig: SystemConfig | null;
   activeWorld: WorldSummary | null;
   worlds: WorldSummary[];
+  todChoice: TimeOfDayChoice;
+  mapTodOverride: TimeOfDay | null;
+  nightUiFollowEnabled: boolean;
+  effectiveTod: TimeOfDay;
   places: TownPlace[];
   userRoomId: string | null;
   characters: Character[];
   transitsByChar: Record<string, CharacterTransit>;
   endedWalkTombstones: EndedWalkTombstones;
   worldStateEpoch: number;
+  todOverrideMutationRev: number;
+  todOverrideMutationWorldId: string | null;
+  lastCommittedTodHttpSeq: number;
+  lastCommittedTodHttpWorldId: string | null;
   transitMutationEpoch: number;
   transitInstanceEpoch: number;
   lastWsTransitEpochByChar: Record<string, number>;
@@ -99,7 +136,20 @@ interface AppState {
   loadBootstrap: (force?: boolean) => Promise<void>;
   loadWorlds: () => Promise<void>;
   setActiveWorld: (world: WorldSummary | null) => void;
-  handleWorldSwitched: (opts?: { world?: WorldSummary | null; userRoomId?: string | null }) => void;
+  setTodChoice: (choice: TimeOfDayChoice) => void;
+  setMapTodOverride: (override: TimeOfDay | null, opts?: { worldId?: string | null }) => void;
+  beginTodOverrideRead: () => TodOverrideReadToken;
+  commitHttpMapTodOverride: (
+    override: TimeOfDay | null,
+    opts: CommitHttpMapTodOverrideOptions,
+  ) => TimeOfDay | null;
+  setNightUiFollowEnabled: (enabled: boolean) => void;
+  syncEffectiveTod: () => void;
+  handleWorldSwitched: (opts?: {
+    world?: WorldSummary | null;
+    userRoomId?: string | null;
+    mapTodOverride?: TimeOfDay | null;
+  }) => void;
   resetTransitSeqWatermarksOnReconnect: () => void;
   refreshWorld: (opts?: { immediate?: boolean }) => Promise<void>;
   moveUserToRoom: (roomId: string) => Promise<void>;
@@ -144,6 +194,7 @@ interface ToastTimerEntry {
 }
 
 let toastSeq = 0;
+let todOverrideHttpReadSeq = 0;
 const toastTimers = new Map<string, ToastTimerEntry>();
 
 function clearToastTimer(id: string): void {
@@ -390,57 +441,245 @@ function updateMaxTransitSeqMap(
   return next ?? prevMap;
 }
 
+function resolveStoreTimezone(systemConfig: SystemConfig | null): string {
+  const configured = systemConfig?.system_timezone?.trim();
+  if (configured) return configured;
+  return readStoredLastTz() ?? '';
+}
+
+function normalizeOptionalTimeOfDay(value: TimeOfDay | null | undefined): TimeOfDay | null {
+  if (value === 'morning' || value === 'afternoon' || value === 'dusk' || value === 'night') {
+    return value;
+  }
+  return null;
+}
+
+function normalizeTimeOfDayChoice(value: TimeOfDayChoice): TimeOfDayChoice {
+  if (
+    value === 'auto' ||
+    value === 'morning' ||
+    value === 'afternoon' ||
+    value === 'dusk' ||
+    value === 'night'
+  ) {
+    return value;
+  }
+  return 'auto';
+}
+
+function deriveWorldMapTodOverride(
+  world: WorldSummary | null | undefined,
+  prevWorld: WorldSummary | null,
+  prevOverride: TimeOfDay | null,
+): TimeOfDay | null {
+  if (!world) return null;
+  if (world.map_config !== undefined) {
+    return extractWorldTodOverride(world);
+  }
+  if (prevWorld && prevWorld.id === world.id) {
+    return prevOverride;
+  }
+  return null;
+}
+
+function applyTodOverrideToWorld(
+  world: WorldSummary | null,
+  override: TimeOfDay | null,
+): WorldSummary | null {
+  if (!world) return null;
+  if (world.map_config && world.map_config.time_of_day_override === override) {
+    return world;
+  }
+  return {
+    ...world,
+    map_config: {
+      ...(world.map_config ?? {}),
+      time_of_day_override: override,
+    },
+  };
+}
+
+function syncWorldTodOverrideInList(
+  worlds: WorldSummary[],
+  worldId: string | null | undefined,
+  override: TimeOfDay | null,
+): WorldSummary[] {
+  if (!worldId) return worlds;
+  let changed = false;
+  const next = worlds.map((w) => {
+    if (w.id !== worldId) return w;
+    const patched = applyTodOverrideToWorld(w, override);
+    if (patched && patched !== w) {
+      changed = true;
+      return patched;
+    }
+    return w;
+  });
+  return changed ? next : worlds;
+}
+
+function normalizeOptionalWorldId(value: string | null | undefined): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function shouldPreserveCurrentTodOverrideForHttpRead(params: {
+  token: TodOverrideReadToken;
+  targetWorldId: string | null;
+  prev: {
+    activeWorld: WorldSummary | null;
+    todOverrideMutationRev: number;
+    todOverrideMutationWorldId: string | null;
+    lastCommittedTodHttpSeq: number;
+    lastCommittedTodHttpWorldId: string | null;
+  };
+}): boolean {
+  const { token, targetWorldId, prev } = params;
+  const startWorldId = normalizeOptionalWorldId(token.startWorldId);
+
+  // Guard 1: Same-world authoritative local/WS mutation occurred after this HTTP read started.
+  if (prev.todOverrideMutationRev !== token.startTodRev) {
+    if (targetWorldId === null) {
+      return prev.activeWorld === null && startWorldId === null;
+    }
+    if (startWorldId !== null) {
+      if (targetWorldId === startWorldId) return true;
+    } else if (prev.activeWorld !== null) {
+      if (targetWorldId === prev.activeWorld.id) return true;
+    } else if (
+      prev.todOverrideMutationWorldId === null ||
+      targetWorldId === prev.todOverrideMutationWorldId
+    ) {
+      return true;
+    }
+  }
+
+  // Guard 2: A newer overlapping HTTP read for the same world already committed its TOD override.
+  if (
+    token.requestSeq < prev.lastCommittedTodHttpSeq &&
+    prev.lastCommittedTodHttpWorldId === targetWorldId
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export const useAppStore = create<AppState>((set, get) => {
+  const applyCurrentTheme = (
+    worldOverride?: WorldSummary | null,
+    opts?: { preserveCachedWorldOnPending?: boolean },
+  ) => {
+    const state = get();
+    const tz = resolveStoreTimezone(state.systemConfig);
+    const effectiveTod = resolveEffectiveTod(state.todChoice, state.mapTodOverride, tz);
+    if (effectiveTod !== state.effectiveTod) {
+      set({ effectiveTod });
+    }
+    const targetWorld = worldOverride !== undefined ? worldOverride : state.activeWorld;
+    if (
+      opts?.preserveCachedWorldOnPending &&
+      !targetWorld &&
+      state.authStatus !== 'unauthenticated' &&
+      !state.bootstrapLoaded
+    ) {
+      const cachedKey = readStoredWorldThemeKey();
+      const cachedWorldId = readStoredWorldId();
+      applyWorldThemeToDocument(
+        cachedKey
+          ? { id: cachedWorldId ?? undefined, name: '', theme_key: cachedKey }
+          : null,
+        {
+          effectiveTod,
+          nightUiFollowEnabled: state.nightUiFollowEnabled,
+          tz: tz || null,
+        },
+      );
+      return;
+    }
+    applyWorldThemeToDocument(targetWorld, {
+      effectiveTod,
+      nightUiFollowEnabled: state.nightUiFollowEnabled,
+      tz: tz || null,
+    });
+  };
+
   const handleAuthLost = () => {
     cancelPendingWorldRefresh();
     phoneUnreadMutationEpoch += 1;
     phoneRoomMutationEpoch.clear();
     lastPhoneUnreadRefreshAt = 0;
     rerunPhoneUnreadQueued = false;
-    set((prev) => ({
-      authStatus: 'unauthenticated',
-      bootstrapLoaded: false,
-      bootstrapError: null,
-      activeWorld: null,
-      worlds: [],
-      transitsByChar: {},
-      endedWalkTombstones: {},
-      worldStateEpoch: prev.worldStateEpoch + 1,
-      transitMutationEpoch: prev.transitMutationEpoch + 1,
-      transitInstanceEpoch: prev.transitInstanceEpoch + 1,
-      lastWsTransitEpochByChar: {},
-      lastTransitSeqByChar: {},
-      lastTransitInstanceId: null,
-      retiredTransitInstanceIds: new Set<string>(),
-      movedNotice: null,
-      unreadPhoneCount: 0,
-      unreadPhoneByRoom: {},
-      unreadPhoneByChar: {},
-      phoneUnreadLoaded: false,
-      unreadBackstageCount: 0,
-      unreadDiaryCount: 0,
-      unreadJournalCount: 0,
-    }));
-    applyWorldThemeToDocument(null);
+    clearStoredWorldTodOverride();
+    set((prev) => {
+      const tz = resolveStoreTimezone(prev.systemConfig);
+      return {
+        authStatus: 'unauthenticated',
+        bootstrapLoaded: false,
+        bootstrapError: null,
+        activeWorld: null,
+        worlds: [],
+        mapTodOverride: null,
+        effectiveTod: resolveEffectiveTod(prev.todChoice, null, tz),
+        transitsByChar: {},
+        endedWalkTombstones: {},
+        worldStateEpoch: prev.worldStateEpoch + 1,
+        todOverrideMutationRev: prev.todOverrideMutationRev + 1,
+        todOverrideMutationWorldId: null,
+        lastCommittedTodHttpSeq: 0,
+        lastCommittedTodHttpWorldId: null,
+        transitMutationEpoch: prev.transitMutationEpoch + 1,
+        transitInstanceEpoch: prev.transitInstanceEpoch + 1,
+        lastWsTransitEpochByChar: {},
+        lastTransitSeqByChar: {},
+        lastTransitInstanceId: null,
+        retiredTransitInstanceIds: new Set<string>(),
+        movedNotice: null,
+        unreadPhoneCount: 0,
+        unreadPhoneByRoom: {},
+        unreadPhoneByChar: {},
+        phoneUnreadLoaded: false,
+        unreadBackstageCount: 0,
+        unreadDiaryCount: 0,
+        unreadJournalCount: 0,
+      };
+    });
+    applyCurrentTheme(null);
   };
 
   // Fail-closed: any 401 on protected HTTP endpoint or 4401 WS close returns user to LoginGate
   setUnauthorizedHandler(handleAuthLost);
   townWs.onAuthError(handleAuthLost);
 
-  // Sync active world, theme, and map state on world.switched / world.updated WS events
-  townWs.subscribeTypes(['world.switched', 'world.updated'], (msg) => {
+  // Sync active world, theme, and map state on world.switched / world.updated / map.updated WS events
+  townWs.subscribeTypes(['world.switched', 'world.updated', 'map.updated'], (msg) => {
     if (get().authStatus !== 'authenticated') return;
     if (msg.type === 'world.switched') {
-      const worldRaw =
+      const msgMapConfig =
+        msg.map_config && typeof msg.map_config === 'object' && !Array.isArray(msg.map_config)
+          ? normalizeMapConfig(msg.map_config)
+          : undefined;
+      const worldObj =
         msg.world && typeof msg.world === 'object' && !Array.isArray(msg.world)
-          ? normalizeWorldSummary(msg.world as Record<string, unknown>)
+          ? (msg.world as Record<string, unknown>)
           : null;
+      const worldRaw = worldObj
+        ? normalizeWorldSummary({
+            ...worldObj,
+            ...(!worldObj.map_config && msgMapConfig ? { map_config: msgMapConfig } : {}),
+          })
+        : null;
       const nextUserRoomId =
         typeof msg.user_room_id === 'string' && msg.user_room_id ? msg.user_room_id : undefined;
+      const explicitOverride =
+        msgMapConfig !== undefined
+          ? (msgMapConfig.time_of_day_override ?? null)
+          : worldRaw?.map_config !== undefined
+            ? extractWorldTodOverride(worldRaw)
+            : undefined;
       get().handleWorldSwitched({
         world: worldRaw ? { ...worldRaw, is_active: true } : undefined,
         userRoomId: nextUserRoomId,
+        ...(explicitOverride !== undefined ? { mapTodOverride: explicitOverride } : {}),
       });
       const switchedWorldEpoch = get().worldStateEpoch;
       void get().loadWorlds();
@@ -452,7 +691,15 @@ export const useAppStore = create<AppState>((set, get) => {
             get().authStatus === 'authenticated' &&
             get().worldStateEpoch === switchedWorldEpoch
           ) {
-            set({ systemConfig: cfg });
+            set((prev) => ({
+              systemConfig: cfg,
+              effectiveTod: resolveEffectiveTod(
+                prev.todChoice,
+                prev.mapTodOverride,
+                resolveStoreTimezone(cfg),
+              ),
+            }));
+            applyCurrentTheme(undefined, { preserveCachedWorldOnPending: true });
           }
         })
         .catch(() => {
@@ -462,15 +709,50 @@ export const useAppStore = create<AppState>((set, get) => {
     }
 
     if (msg.type === 'world.updated') {
-      const worldRaw =
+      const msgMapConfig =
+        msg.map_config && typeof msg.map_config === 'object' && !Array.isArray(msg.map_config)
+          ? normalizeMapConfig(msg.map_config)
+          : undefined;
+      const worldObj =
         msg.world && typeof msg.world === 'object' && !Array.isArray(msg.world)
-          ? normalizeWorldSummary(msg.world as Record<string, unknown>)
+          ? (msg.world as Record<string, unknown>)
           : null;
+      const worldRaw = worldObj
+        ? normalizeWorldSummary({
+            ...worldObj,
+            ...(!worldObj.map_config && msgMapConfig ? { map_config: msgMapConfig } : {}),
+          })
+        : null;
       const curActive = get().activeWorld;
       if (worldRaw && curActive && worldRaw.id === curActive.id) {
-        get().setActiveWorld({ ...curActive, ...worldRaw, is_active: true });
+        get().setActiveWorld({
+          ...curActive,
+          ...worldRaw,
+          map_config: worldRaw.map_config,
+          is_active: true,
+        });
       }
       void get().loadWorlds();
+      return;
+    }
+
+    if (msg.type === 'map.updated') {
+      const rawMapCfg =
+        msg.map_config && typeof msg.map_config === 'object' && !Array.isArray(msg.map_config)
+          ? (msg.map_config as Record<string, unknown>)
+          : null;
+      if (rawMapCfg && 'time_of_day_override' in rawMapCfg) {
+        const msgWorldId =
+          typeof msg.world_id === 'string' && msg.world_id.trim() ? msg.world_id.trim() : null;
+        const curActive = get().activeWorld;
+        if (!msgWorldId || !curActive || msgWorldId === curActive.id) {
+          const normalized = normalizeMapConfig(rawMapCfg);
+          get().setMapTodOverride(
+            normalized.time_of_day_override ?? null,
+            msgWorldId ? { worldId: msgWorldId } : undefined,
+          );
+        }
+      }
     }
   });
   townWs.onReconnect(() => {
@@ -610,6 +892,18 @@ export const useAppStore = create<AppState>((set, get) => {
     return run;
   };
 
+  const initialTodChoice = readStoredTodChoice();
+  const initialNightUiFollowEnabled = readNightUiFollowEnabled();
+  const initialCachedWorldTheme = readStoredWorldThemeKey();
+  const initialMapTodOverride = initialCachedWorldTheme
+    ? readStoredWorldTodOverride(readStoredWorldId())
+    : null;
+  const initialEffectiveTod = resolveEffectiveTod(
+    initialTodChoice,
+    initialMapTodOverride,
+    readStoredLastTz() ?? '',
+  );
+
   return {
     authStatus: 'checking',
     authCheckedOnce: false,
@@ -620,12 +914,20 @@ export const useAppStore = create<AppState>((set, get) => {
     systemConfig: null,
     activeWorld: null,
     worlds: [],
+    todChoice: initialTodChoice,
+    mapTodOverride: initialMapTodOverride,
+    nightUiFollowEnabled: initialNightUiFollowEnabled,
+    effectiveTod: initialEffectiveTod,
     places: [],
     userRoomId: null,
     characters: [],
     transitsByChar: {},
     endedWalkTombstones: {},
     worldStateEpoch: 0,
+    todOverrideMutationRev: 0,
+    todOverrideMutationWorldId: null,
+    lastCommittedTodHttpSeq: 0,
+    lastCommittedTodHttpWorldId: null,
     transitMutationEpoch: 0,
     transitInstanceEpoch: 0,
     lastWsTransitEpochByChar: {},
@@ -662,13 +964,26 @@ export const useAppStore = create<AppState>((set, get) => {
         await get().loadBootstrap(true);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
-          set({
+          clearStoredWorldTodOverride();
+          set((prev) => ({
             authStatus: 'unauthenticated',
             authCheckedOnce: true,
             bootstrapError: null,
+            activeWorld: null,
+            mapTodOverride: null,
+            todOverrideMutationRev: prev.todOverrideMutationRev + 1,
+            todOverrideMutationWorldId: null,
+            lastCommittedTodHttpSeq: 0,
+            lastCommittedTodHttpWorldId: null,
+            effectiveTod: resolveEffectiveTod(
+              prev.todChoice,
+              null,
+              resolveStoreTimezone(prev.systemConfig),
+            ),
             transitsByChar: {},
             movedNotice: null,
-          });
+          }));
+          applyCurrentTheme(null);
         } else {
           const message =
             err instanceof ApiError
@@ -703,6 +1018,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch {
         // still clear local state
       }
+      clearStoredWorldTodOverride();
       set((prev) => ({
         authStatus: 'unauthenticated',
         bootstrapLoaded: false,
@@ -710,11 +1026,17 @@ export const useAppStore = create<AppState>((set, get) => {
         systemConfig: null,
         activeWorld: null,
         worlds: [],
+        mapTodOverride: null,
+        effectiveTod: resolveEffectiveTod(prev.todChoice, null, readStoredLastTz() ?? ''),
         places: [],
         characters: [],
         transitsByChar: {},
         endedWalkTombstones: {},
         worldStateEpoch: prev.worldStateEpoch + 1,
+        todOverrideMutationRev: prev.todOverrideMutationRev + 1,
+        todOverrideMutationWorldId: null,
+        lastCommittedTodHttpSeq: 0,
+        lastCommittedTodHttpWorldId: null,
         transitMutationEpoch: prev.transitMutationEpoch + 1,
         transitInstanceEpoch: prev.transitInstanceEpoch + 1,
         lastWsTransitEpochByChar: {},
@@ -731,12 +1053,13 @@ export const useAppStore = create<AppState>((set, get) => {
         unreadDiaryCount: 0,
         unreadJournalCount: 0,
       }));
-      applyWorldThemeToDocument(null);
+      applyCurrentTheme(null);
     },
 
     loadWorlds: async () => {
       if (get().authStatus !== 'authenticated') return;
       const reqWorldEpoch = get().worldStateEpoch;
+      const readToken = get().beginTodOverrideRead();
       try {
         const res = await listWorlds();
         if (get().authStatus !== 'authenticated' || get().worldStateEpoch !== reqWorldEpoch) {
@@ -752,16 +1075,60 @@ export const useAppStore = create<AppState>((set, get) => {
           if (prev.authStatus !== 'authenticated' || prev.worldStateEpoch !== reqWorldEpoch) {
             return prev;
           }
+          const targetWorldId = active?.id ?? null;
+          // If a newer HTTP read already hydrated a different active world in this epoch
+          // (e.g. cold-boot race), drop this older cross-world snapshot instead of switching backwards.
+          if (
+            readToken.requestSeq < prev.lastCommittedTodHttpSeq &&
+            prev.activeWorld !== null &&
+            prev.activeWorld.id !== targetWorldId
+          ) {
+            return prev;
+          }
           committed = true;
+          const preserveCurrentTodOverride = shouldPreserveCurrentTodOverrideForHttpRead({
+            token: readToken,
+            targetWorldId,
+            prev,
+          });
+          const nextMapOverride = preserveCurrentTodOverride
+            ? prev.mapTodOverride
+            : deriveWorldMapTodOverride(active, prev.activeWorld, prev.mapTodOverride);
+          const mergedActiveWorld = preserveCurrentTodOverride
+            ? applyTodOverrideToWorld(active, nextMapOverride)
+            : active;
+          const mergedWorlds = preserveCurrentTodOverride
+            ? syncWorldTodOverrideInList(res.worlds, mergedActiveWorld?.id ?? null, nextMapOverride)
+            : res.worlds;
+          const nextEffectiveTod = resolveEffectiveTod(
+            prev.todChoice,
+            nextMapOverride,
+            resolveStoreTimezone(prev.systemConfig),
+          );
           // T64 & T65: Discovering a different active world via HTTP advances worldStateEpoch
           // and clears stale world transits identically to handleWorldSwitched.
           const discoveredWorldSwitch =
-            prev.activeWorld !== null && prev.activeWorld.id !== (active?.id ?? null);
+            prev.activeWorld !== null && prev.activeWorld.id !== (mergedActiveWorld?.id ?? null);
+          const shouldAdvanceHttpSeq =
+            !preserveCurrentTodOverride &&
+            (active === null || active.map_config !== undefined || discoveredWorldSwitch);
+          const httpSeqPatch = shouldAdvanceHttpSeq
+            ? {
+                lastCommittedTodHttpSeq: readToken.requestSeq,
+                lastCommittedTodHttpWorldId: mergedActiveWorld?.id ?? null,
+              }
+            : {};
           if (discoveredWorldSwitch) {
             return {
-              worlds: res.worlds,
-              activeWorld: active,
+              worlds: mergedWorlds,
+              activeWorld: mergedActiveWorld,
+              mapTodOverride: nextMapOverride,
+              effectiveTod: nextEffectiveTod,
               worldStateEpoch: prev.worldStateEpoch + 1,
+              todOverrideMutationRev: prev.todOverrideMutationRev + 1,
+              todOverrideMutationWorldId: mergedActiveWorld?.id ?? null,
+              lastCommittedTodHttpSeq: readToken.requestSeq,
+              lastCommittedTodHttpWorldId: mergedActiveWorld?.id ?? null,
               transitMutationEpoch: prev.transitMutationEpoch + 1,
               transitsByChar: {},
               endedWalkTombstones: {},
@@ -771,12 +1138,20 @@ export const useAppStore = create<AppState>((set, get) => {
             };
           }
           return {
-            worlds: res.worlds,
-            activeWorld: active,
+            worlds: mergedWorlds,
+            activeWorld: mergedActiveWorld,
+            mapTodOverride: nextMapOverride,
+            effectiveTod: nextEffectiveTod,
+            ...httpSeqPatch,
           };
         });
         if (committed) {
-          applyWorldThemeToDocument(active);
+          const latestState = get();
+          writeStoredWorldTodOverride(
+            latestState.activeWorld?.id ?? null,
+            latestState.mapTodOverride,
+          );
+          applyCurrentTheme(latestState.activeWorld);
         }
       } catch (err) {
         if (get().worldStateEpoch !== reqWorldEpoch) return;
@@ -788,13 +1163,20 @@ export const useAppStore = create<AppState>((set, get) => {
 
     setActiveWorld: (world) => {
       set((prev) => {
+        const tz = resolveStoreTimezone(prev.systemConfig);
         if (!world) {
           const changed = prev.activeWorld !== null;
           return {
             activeWorld: null,
+            mapTodOverride: null,
+            effectiveTod: resolveEffectiveTod(prev.todChoice, null, tz),
             ...(changed
               ? {
                   worldStateEpoch: prev.worldStateEpoch + 1,
+                  todOverrideMutationRev: prev.todOverrideMutationRev + 1,
+                  todOverrideMutationWorldId: null,
+                  lastCommittedTodHttpSeq: 0,
+                  lastCommittedTodHttpWorldId: null,
                   transitMutationEpoch: prev.transitMutationEpoch + 1,
                   transitsByChar: {},
                   endedWalkTombstones: {},
@@ -806,20 +1188,52 @@ export const useAppStore = create<AppState>((set, get) => {
           };
         }
         const switchedWorld = Boolean(prev.activeWorld && prev.activeWorld.id !== world.id);
-        const exists = prev.worlds.some((w) => w.id === world.id);
+        const mergedWorld: WorldSummary =
+          !switchedWorld &&
+          prev.activeWorld &&
+          world.map_config === undefined &&
+          prev.activeWorld.map_config !== undefined
+            ? { ...world, map_config: prev.activeWorld.map_config, is_active: true }
+            : { ...world, is_active: true };
+        const exists = prev.worlds.some((w) => w.id === mergedWorld.id);
         const nextWorlds = exists
           ? prev.worlds.map((w) =>
-              w.id === world.id
-                ? { ...w, ...world, is_active: true }
+              w.id === mergedWorld.id
+                ? {
+                    ...w,
+                    ...mergedWorld,
+                    map_config: mergedWorld.map_config ?? w.map_config,
+                    is_active: true,
+                  }
                 : { ...w, is_active: false },
             )
-          : [...prev.worlds.map((w) => ({ ...w, is_active: false })), { ...world, is_active: true }];
+          : [...prev.worlds.map((w) => ({ ...w, is_active: false })), mergedWorld];
+        const nextMapOverride = deriveWorldMapTodOverride(
+          mergedWorld,
+          prev.activeWorld,
+          prev.mapTodOverride,
+        );
+        const nextEffectiveTod = resolveEffectiveTod(prev.todChoice, nextMapOverride, tz);
+        const todOverrideMutated =
+          switchedWorld ||
+          world.map_config !== undefined ||
+          nextMapOverride !== prev.mapTodOverride;
         return {
-          activeWorld: { ...world, is_active: true },
+          activeWorld: mergedWorld,
           worlds: nextWorlds,
+          mapTodOverride: nextMapOverride,
+          effectiveTod: nextEffectiveTod,
+          ...(todOverrideMutated
+            ? {
+                todOverrideMutationRev: prev.todOverrideMutationRev + 1,
+                todOverrideMutationWorldId: mergedWorld.id,
+              }
+            : {}),
           ...(switchedWorld
             ? {
                 worldStateEpoch: prev.worldStateEpoch + 1,
+                lastCommittedTodHttpSeq: 0,
+                lastCommittedTodHttpWorldId: null,
                 transitMutationEpoch: prev.transitMutationEpoch + 1,
                 transitsByChar: {},
                 endedWalkTombstones: {},
@@ -830,12 +1244,227 @@ export const useAppStore = create<AppState>((set, get) => {
             : {}),
         };
       });
-      applyWorldThemeToDocument(world);
+      const latestState = get();
+      writeStoredWorldTodOverride(latestState.activeWorld?.id ?? null, latestState.mapTodOverride);
+      applyCurrentTheme(latestState.activeWorld);
+    },
+
+    setTodChoice: (choice) => {
+      const nextChoice = normalizeTimeOfDayChoice(choice);
+      writeStoredTodChoice(nextChoice);
+      set((prev) => ({
+        todChoice: nextChoice,
+        effectiveTod: resolveEffectiveTod(
+          nextChoice,
+          prev.mapTodOverride,
+          resolveStoreTimezone(prev.systemConfig),
+        ),
+      }));
+      applyCurrentTheme(undefined, { preserveCachedWorldOnPending: true });
+    },
+
+    setMapTodOverride: (override, opts) => {
+      const nextOverride = normalizeOptionalTimeOfDay(override);
+      const explicitWorldId =
+        typeof opts?.worldId === 'string' && opts.worldId.trim() ? opts.worldId.trim() : null;
+      let changed = false;
+      let currentWorldId: string | null = null;
+      set((prev) => {
+        currentWorldId = prev.activeWorld?.id ?? explicitWorldId ?? readStoredWorldId();
+        const nextEffectiveTod = resolveEffectiveTod(
+          prev.todChoice,
+          nextOverride,
+          resolveStoreTimezone(prev.systemConfig),
+        );
+        const nextActiveWorld = applyTodOverrideToWorld(prev.activeWorld, nextOverride);
+        const activeWorldNeedsUpdate = nextActiveWorld !== prev.activeWorld;
+        const nextWorlds = syncWorldTodOverrideInList(
+          prev.worlds,
+          prev.activeWorld?.id ?? explicitWorldId,
+          nextOverride,
+        );
+        const worldsNeedUpdate = nextWorlds !== prev.worlds;
+        changed =
+          prev.mapTodOverride !== nextOverride ||
+          prev.effectiveTod !== nextEffectiveTod ||
+          activeWorldNeedsUpdate;
+        return {
+          ...(activeWorldNeedsUpdate ? { activeWorld: nextActiveWorld } : {}),
+          ...(worldsNeedUpdate ? { worlds: nextWorlds } : {}),
+          mapTodOverride: nextOverride,
+          effectiveTod: nextEffectiveTod,
+          todOverrideMutationRev: prev.todOverrideMutationRev + 1,
+          todOverrideMutationWorldId: prev.activeWorld?.id ?? explicitWorldId,
+        };
+      });
+      writeStoredWorldTodOverride(currentWorldId, nextOverride);
+      if (changed) {
+        applyCurrentTheme(undefined, { preserveCachedWorldOnPending: true });
+      }
+    },
+
+    beginTodOverrideRead: () => {
+      todOverrideHttpReadSeq += 1;
+      const state = get();
+      return {
+        startTodRev: state.todOverrideMutationRev,
+        startWorldId: state.activeWorld?.id ?? null,
+        requestSeq: todOverrideHttpReadSeq,
+      };
+    },
+
+    commitHttpMapTodOverride: (override, opts) => {
+      const nextOverride = normalizeOptionalTimeOfDay(override);
+      const explicitWorldId = normalizeOptionalWorldId(opts.worldId);
+      const startWorldId = normalizeOptionalWorldId(opts.startWorldId);
+      let committed = false;
+      let hydratedWorld = false;
+      let resultOverride: TimeOfDay | null = get().mapTodOverride;
+
+      set((prev) => {
+        resultOverride = prev.mapTodOverride;
+        if (prev.authStatus !== 'authenticated') {
+          return prev;
+        }
+        const currentWorldId = prev.activeWorld?.id ?? null;
+
+        // 1. Cross-world switch / world mismatch guard: ignore stale HTTP snapshots
+        //    if the active world changed/cleared since this read started or differs from target.
+        if (startWorldId !== null && currentWorldId !== startWorldId) {
+          return prev;
+        }
+        if (currentWorldId !== null && explicitWorldId !== currentWorldId) {
+          return prev;
+        }
+
+        const targetWorldId = currentWorldId ?? explicitWorldId;
+        const preserveCurrent = shouldPreserveCurrentTodOverrideForHttpRead({
+          token: {
+            startTodRev: opts.startTodRev,
+            startWorldId,
+            requestSeq: opts.requestSeq,
+          },
+          targetWorldId,
+          prev,
+        });
+
+        const coldBootWorld =
+          prev.activeWorld === null && opts.hydrateWorldIfEmpty
+            ? opts.hydrateWorldIfEmpty
+            : null;
+
+        // 2 & 3. Preserve current override when a newer local/WS mutation or newer HTTP read won.
+        if (preserveCurrent) {
+          resultOverride = prev.mapTodOverride;
+          if (!coldBootWorld) {
+            return prev;
+          }
+          const patchedWorld: WorldSummary = {
+            ...(applyTodOverrideToWorld(coldBootWorld, prev.mapTodOverride) ?? coldBootWorld),
+            is_active: true,
+          };
+          const exists = prev.worlds.some((w) => w.id === patchedWorld.id);
+          const nextWorlds = exists
+            ? syncWorldTodOverrideInList(
+                prev.worlds.map((w) =>
+                  w.id === patchedWorld.id
+                    ? { ...w, ...patchedWorld, is_active: true }
+                    : { ...w, is_active: false },
+                ),
+                patchedWorld.id,
+                prev.mapTodOverride,
+              )
+            : [...prev.worlds.map((w) => ({ ...w, is_active: false })), patchedWorld];
+          hydratedWorld = true;
+          return {
+            activeWorld: patchedWorld,
+            worlds: nextWorlds,
+          };
+        }
+
+        // 4. All guards passed: adopt HTTP override and record lastCommittedTodHttpSeq
+        //    without incrementing todOverrideMutationRev.
+        committed = true;
+        resultOverride = nextOverride;
+        const tz = resolveStoreTimezone(prev.systemConfig);
+        const nextEffectiveTod = resolveEffectiveTod(prev.todChoice, nextOverride, tz);
+        const baseActiveWorld =
+          prev.activeWorld ?? (coldBootWorld ? { ...coldBootWorld, is_active: true } : null);
+        const nextActiveWorld = applyTodOverrideToWorld(baseActiveWorld, nextOverride);
+        const activeWorldChanged = nextActiveWorld !== prev.activeWorld;
+        let nextWorlds = prev.worlds;
+        if (coldBootWorld && nextActiveWorld) {
+          hydratedWorld = true;
+          const exists = prev.worlds.some((w) => w.id === nextActiveWorld.id);
+          nextWorlds = exists
+            ? prev.worlds.map((w) =>
+                w.id === nextActiveWorld.id
+                  ? { ...w, ...nextActiveWorld, is_active: true }
+                  : { ...w, is_active: false },
+              )
+            : [...prev.worlds.map((w) => ({ ...w, is_active: false })), nextActiveWorld];
+        } else {
+          nextWorlds = syncWorldTodOverrideInList(prev.worlds, targetWorldId, nextOverride);
+        }
+        const worldsChanged = nextWorlds !== prev.worlds;
+        return {
+          ...(activeWorldChanged ? { activeWorld: nextActiveWorld } : {}),
+          ...(worldsChanged ? { worlds: nextWorlds } : {}),
+          mapTodOverride: nextOverride,
+          effectiveTod: nextEffectiveTod,
+          lastCommittedTodHttpSeq: opts.requestSeq,
+          lastCommittedTodHttpWorldId: targetWorldId,
+        };
+      });
+
+      if (committed || hydratedWorld) {
+        const latestState = get();
+        const persistWorldId =
+          latestState.activeWorld?.id ?? explicitWorldId ?? readStoredWorldId();
+        writeStoredWorldTodOverride(persistWorldId, latestState.mapTodOverride);
+        if (hydratedWorld) {
+          applyCurrentTheme(latestState.activeWorld);
+        } else {
+          applyCurrentTheme(undefined, { preserveCachedWorldOnPending: true });
+        }
+      }
+
+      return resultOverride;
+    },
+
+    setNightUiFollowEnabled: (enabled) => {
+      const nextEnabled = Boolean(enabled);
+      writeNightUiFollowEnabled(nextEnabled);
+      set((prev) => ({
+        nightUiFollowEnabled: nextEnabled,
+        effectiveTod: resolveEffectiveTod(
+          prev.todChoice,
+          prev.mapTodOverride,
+          resolveStoreTimezone(prev.systemConfig),
+        ),
+      }));
+      applyCurrentTheme(undefined, { preserveCachedWorldOnPending: true });
+    },
+
+    syncEffectiveTod: () => {
+      set((prev) => {
+        const nextEffectiveTod = resolveEffectiveTod(
+          prev.todChoice,
+          prev.mapTodOverride,
+          resolveStoreTimezone(prev.systemConfig),
+        );
+        if (prev.effectiveTod === nextEffectiveTod) {
+          return prev;
+        }
+        return { effectiveTod: nextEffectiveTod };
+      });
+      applyCurrentTheme(undefined, { preserveCachedWorldOnPending: true });
     },
 
     handleWorldSwitched: (opts) => {
       const nextWorld = opts?.world;
       const nextUserRoomId = opts?.userRoomId;
+      const explicitOverride = opts?.mapTodOverride;
       set((prev) => {
         let nextWorlds = prev.worlds;
         let activeWorld = prev.activeWorld;
@@ -843,25 +1472,55 @@ export const useAppStore = create<AppState>((set, get) => {
           if (nextWorld === null) {
             activeWorld = null;
           } else {
-            const exists = prev.worlds.some((w) => w.id === nextWorld.id);
+            const normalizedWorld: WorldSummary = { ...nextWorld, is_active: true };
+            const exists = prev.worlds.some((w) => w.id === normalizedWorld.id);
             nextWorlds = exists
               ? prev.worlds.map((w) =>
-                  w.id === nextWorld.id
-                    ? { ...w, ...nextWorld, is_active: true }
+                  w.id === normalizedWorld.id
+                    ? {
+                        ...w,
+                        ...normalizedWorld,
+                        map_config: normalizedWorld.map_config ?? w.map_config,
+                        is_active: true,
+                      }
                     : { ...w, is_active: false },
                 )
               : [
                   ...prev.worlds.map((w) => ({ ...w, is_active: false })),
-                  { ...nextWorld, is_active: true },
+                  normalizedWorld,
                 ];
-            activeWorld = { ...nextWorld, is_active: true };
+            activeWorld = normalizedWorld;
           }
         }
+        const nextMapOverride =
+          explicitOverride !== undefined
+            ? normalizeOptionalTimeOfDay(explicitOverride)
+            : nextWorld !== undefined
+              ? extractWorldTodOverride(nextWorld)
+              : null;
+        const syncedActiveWorld =
+          activeWorld && explicitOverride !== undefined
+            ? applyTodOverrideToWorld(activeWorld, nextMapOverride)
+            : activeWorld;
+        const syncedWorlds =
+          syncedActiveWorld && explicitOverride !== undefined
+            ? syncWorldTodOverrideInList(nextWorlds, syncedActiveWorld.id, nextMapOverride)
+            : nextWorlds;
         return {
-          activeWorld,
-          worlds: nextWorlds,
+          activeWorld: syncedActiveWorld,
+          worlds: syncedWorlds,
+          mapTodOverride: nextMapOverride,
+          effectiveTod: resolveEffectiveTod(
+            prev.todChoice,
+            nextMapOverride,
+            resolveStoreTimezone(prev.systemConfig),
+          ),
           userRoomId: nextUserRoomId !== undefined ? nextUserRoomId : prev.userRoomId,
           worldStateEpoch: prev.worldStateEpoch + 1,
+          todOverrideMutationRev: prev.todOverrideMutationRev + 1,
+          todOverrideMutationWorldId: syncedActiveWorld?.id ?? null,
+          lastCommittedTodHttpSeq: 0,
+          lastCommittedTodHttpWorldId: null,
           transitMutationEpoch: prev.transitMutationEpoch + 1,
           transitsByChar: {},
           endedWalkTombstones: {},
@@ -870,8 +1529,12 @@ export const useAppStore = create<AppState>((set, get) => {
           movedNotice: null,
         };
       });
+      const latestState = get();
+      writeStoredWorldTodOverride(latestState.activeWorld?.id ?? null, latestState.mapTodOverride);
       if (nextWorld !== undefined) {
-        applyWorldThemeToDocument(nextWorld);
+        applyCurrentTheme(latestState.activeWorld);
+      } else {
+        applyCurrentTheme(undefined, { preserveCachedWorldOnPending: true });
       }
     },
 
@@ -893,6 +1556,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (state.bootstrapLoaded && !force) return;
       set({ bootstrapLoading: true, bootstrapError: null });
       const reqWorldEpoch = get().worldStateEpoch;
+      const readToken = get().beginTodOverrideRead();
       const pollStartEpoch = get().transitMutationEpoch;
       const pollInstanceEpoch = get().transitInstanceEpoch;
       try {
@@ -907,19 +1571,66 @@ export const useAppStore = create<AppState>((set, get) => {
           return;
         }
         const userRoomId = placesRes.user_room_id ?? config.user_room_id ?? null;
-        const nextWorlds = worldsRes?.worlds ?? get().worlds;
-        const nextActiveWorld = worldsRes
-          ? (worldsRes.worlds.find((w) => w.id === worldsRes.active_world_id) ??
-              worldsRes.worlds.find((w) => w.is_active) ??
-              worldsRes.worlds[0] ??
-              null)
-          : get().activeWorld;
         let committed = false;
         set((prev) => {
-          if (prev.worldStateEpoch !== reqWorldEpoch) {
+          if (prev.authStatus !== 'authenticated' || prev.worldStateEpoch !== reqWorldEpoch) {
             return { bootstrapLoading: false };
           }
           committed = true;
+          const candidateActiveWorld = worldsRes
+            ? (worldsRes.worlds.find((w) => w.id === worldsRes.active_world_id) ??
+                worldsRes.worlds.find((w) => w.is_active) ??
+                worldsRes.worlds[0] ??
+                null)
+            : null;
+          const staleCrossWorldBootstrapWorlds =
+            worldsRes !== null &&
+            readToken.requestSeq < prev.lastCommittedTodHttpSeq &&
+            prev.activeWorld !== null &&
+            prev.activeWorld.id !== (candidateActiveWorld?.id ?? null);
+          const effectiveWorldsRes = staleCrossWorldBootstrapWorlds ? null : worldsRes;
+          const rawNextWorlds = effectiveWorldsRes?.worlds ?? prev.worlds;
+          const rawNextActiveWorld = effectiveWorldsRes
+            ? candidateActiveWorld
+            : prev.activeWorld;
+          const targetWorldId = rawNextActiveWorld?.id ?? null;
+          const preserveCurrentTodOverride =
+            effectiveWorldsRes === null ||
+            shouldPreserveCurrentTodOverrideForHttpRead({
+              token: readToken,
+              targetWorldId,
+              prev,
+            });
+          const nextMapOverride = preserveCurrentTodOverride
+            ? prev.mapTodOverride
+            : deriveWorldMapTodOverride(rawNextActiveWorld, prev.activeWorld, prev.mapTodOverride);
+          const nextActiveWorld =
+            preserveCurrentTodOverride && effectiveWorldsRes !== null
+              ? applyTodOverrideToWorld(rawNextActiveWorld, nextMapOverride)
+              : rawNextActiveWorld;
+          const nextWorlds =
+            preserveCurrentTodOverride && effectiveWorldsRes !== null
+              ? syncWorldTodOverrideInList(
+                  rawNextWorlds,
+                  nextActiveWorld?.id ?? null,
+                  nextMapOverride,
+                )
+              : rawNextWorlds;
+          const nextEffectiveTod = resolveEffectiveTod(
+            prev.todChoice,
+            nextMapOverride,
+            resolveStoreTimezone(config),
+          );
+          const shouldAdvanceHttpSeq =
+            effectiveWorldsRes !== null &&
+            !preserveCurrentTodOverride &&
+            (rawNextActiveWorld === null || rawNextActiveWorld.map_config !== undefined);
+          const httpSeqPatch = shouldAdvanceHttpSeq
+            ? {
+                lastCommittedTodHttpSeq: readToken.requestSeq,
+                lastCommittedTodHttpWorldId: nextActiveWorld?.id ?? null,
+              }
+            : {};
           const nowMs = Date.now();
           if (prev.transitInstanceEpoch !== pollInstanceEpoch) {
             const sanitizedCharacters = reconcilePolledCharactersTransits(
@@ -937,6 +1648,9 @@ export const useAppStore = create<AppState>((set, get) => {
               systemConfig: config,
               activeWorld: nextActiveWorld,
               worlds: nextWorlds,
+              mapTodOverride: nextMapOverride,
+              effectiveTod: nextEffectiveTod,
+              ...httpSeqPatch,
               places: placesRes.places,
               userRoomId,
               characters: sanitizedCharacters,
@@ -1006,6 +1720,9 @@ export const useAppStore = create<AppState>((set, get) => {
             systemConfig: config,
             activeWorld: nextActiveWorld,
             worlds: nextWorlds,
+            mapTodOverride: nextMapOverride,
+            effectiveTod: nextEffectiveTod,
+            ...httpSeqPatch,
             places: placesRes.places,
             userRoomId,
             characters: sanitizedCharacters,
@@ -1023,7 +1740,14 @@ export const useAppStore = create<AppState>((set, get) => {
           };
         });
         if (!committed) return;
-        applyWorldThemeToDocument(nextActiveWorld);
+        const latestState = get();
+        if (worldsRes !== null || latestState.activeWorld !== null) {
+          writeStoredWorldTodOverride(
+            latestState.activeWorld?.id ?? null,
+            latestState.mapTodOverride,
+          );
+        }
+        applyCurrentTheme(latestState.activeWorld);
         // Non-blocking: fetch authoritative server unread counts right after bootstrap
         void get().refreshPhoneUnread({ force: true });
       } catch (err) {

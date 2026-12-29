@@ -24,6 +24,7 @@ class AppContainer:
     decision_client: Any = None
     prompt_composer: Any = None
     timeline_service: Any = None
+    window_bridge_summary_service: Any = None
     turn_orchestrator: Any = None
     # M2 services
     ws_hub: Any = None

@@ -1704,6 +1704,55 @@ function normalizeUserPersona(raw: unknown): UserPersona {
 }
 
 export const DEFAULT_PHONE_DEBOUNCE_MS = 2200;
+export const DEFAULT_CONTEXT_MAX_INPUT_TOKENS = 32000;
+export const MIN_CONTEXT_MAX_INPUT_TOKENS = 4000;
+export const MAX_CONTEXT_MAX_INPUT_TOKENS = 1_000_000;
+
+export type ContextMaxInputTokensValidationResult =
+  | { ok: true; value: number }
+  | { ok: false; error: string };
+
+const CONTEXT_MAX_INPUT_TOKENS_NON_INT_ERROR =
+  '单次输入 Token 硬上限必须为整数（允许 0 表示关闭硬裁剪，或 4000..1,000,000）';
+const CONTEXT_MAX_INPUT_TOKENS_RANGE_ERROR =
+  '单次输入 Token 硬上限必须为 0（关闭硬裁剪）或 4000..1,000,000 范围内的整数';
+const STRICT_INTEGER_INPUT_RE = /^-?\d+$/;
+
+export function validateContextMaxInputTokensInput(
+  raw: string,
+  badInput = false,
+): ContextMaxInputTokensValidationResult {
+  if (badInput) {
+    return { ok: false, error: CONTEXT_MAX_INPUT_TOKENS_NON_INT_ERROR };
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '' || !STRICT_INTEGER_INPUT_RE.test(trimmed)) {
+    return { ok: false, error: CONTEXT_MAX_INPUT_TOKENS_NON_INT_ERROR };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) {
+    return { ok: false, error: CONTEXT_MAX_INPUT_TOKENS_RANGE_ERROR };
+  }
+  if (parsed === 0) {
+    return { ok: true, value: 0 };
+  }
+  if (parsed < MIN_CONTEXT_MAX_INPUT_TOKENS || parsed > MAX_CONTEXT_MAX_INPUT_TOKENS) {
+    return { ok: false, error: CONTEXT_MAX_INPUT_TOKENS_RANGE_ERROR };
+  }
+  return { ok: true, value: parsed };
+}
+
+function parseContextMaxInputTokens(val: unknown): number {
+  const parsed = asOptionalNumber(val);
+  if (parsed === undefined || !Number.isInteger(parsed)) {
+    return DEFAULT_CONTEXT_MAX_INPUT_TOKENS;
+  }
+  if (parsed === 0) return 0;
+  if (parsed >= MIN_CONTEXT_MAX_INPUT_TOKENS && parsed <= MAX_CONTEXT_MAX_INPUT_TOKENS) {
+    return parsed;
+  }
+  return DEFAULT_CONTEXT_MAX_INPUT_TOKENS;
+}
 
 function parseBooleanWithDefault(val: unknown, fallback: boolean): boolean {
   if (val === undefined || val === null) return fallback;
@@ -1751,6 +1800,11 @@ export function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfi
     history_max_chars: Number(cfg.history_max_chars ?? 12000),
     worldbook_max_chars: Number(cfg.worldbook_max_chars ?? 2500),
     vision_recent_turns: Number(cfg.vision_recent_turns ?? 3),
+    context_bridge_summary_enabled: parseBooleanWithDefault(
+      cfg.context_bridge_summary_enabled,
+      true,
+    ),
+    context_max_input_tokens: parseContextMaxInputTokens(cfg.context_max_input_tokens),
     phone_debounce_enabled: parseBooleanWithDefault(cfg.phone_debounce_enabled, true),
     phone_debounce_ms:
       rawPhoneDebounceMs !== undefined ? rawPhoneDebounceMs : DEFAULT_PHONE_DEBOUNCE_MS,

@@ -32,6 +32,16 @@ from typing import Any
 
 from app.config import AppError
 from app.llm.decision_client import DecisionAnswer, DecisionQuestion
+from app.prompt.composer import (
+    check_msg_world_ownership,
+    extract_msg_authoritative_room_id,
+    extract_msg_directed_scene_ids,
+    filter_messages_by_active_world,
+    is_ordinary_shared_phone_message,
+    load_directed_scene_world_map,
+    load_room_world_map,
+    resolve_active_world_context,
+)
 from app.world.state_service import classify_emotion_target
 
 logger = logging.getLogger(__name__)
@@ -258,12 +268,16 @@ def _filter_common_visible_messages(
     target_char_ids: list[str],
     *,
     exclude_message_id: int | None = None,
-    limit: int = POST_TURN_MAX_RECENT_MESSAGES,
+    limit: int | None = POST_TURN_MAX_RECENT_MESSAGES,
 ) -> list[dict[str, Any]]:
     """Enforce recalled_at IS NULL and strict common-visibility intersection across target_char_ids."""
     if not messages:
         return []
-    safe_limit = max(1, min(int(limit), POST_TURN_MAX_RECENT_MESSAGES))
+    safe_limit = (
+        max(1, min(int(limit), POST_TURN_MAX_RECENT_MESSAGES))
+        if limit is not None
+        else None
+    )
     required = _dedupe_ids(target_char_ids)
     kept: list[dict[str, Any]] = []
     for msg in messages:
@@ -309,7 +323,7 @@ def _filter_common_visible_messages(
         if not content:
             continue
         kept.append(msg)
-    return kept[-safe_limit:]
+    return kept[-safe_limit:] if safe_limit is not None else kept
 
 
 async def _load_common_visible_recent_messages(
@@ -320,69 +334,150 @@ async def _load_common_visible_recent_messages(
     exclude_message_id: int | None = None,
     limit: int = POST_TURN_MAX_RECENT_MESSAGES,
 ) -> list[dict[str, Any]]:
-    """Load up to 4 non-recalled recent messages commonly visible to EVERY character in target_char_ids."""
+    """Load up to 4 non-recalled active-world recent messages commonly visible to EVERY character in target_char_ids."""
     clean_targets = _dedupe_ids(target_char_ids)
     if db is None or not room_key or not clean_targets:
         return []
     safe_limit = max(1, min(int(limit), POST_TURN_MAX_RECENT_MESSAGES))
-    conditions = ["tm.room_key = ?", "tm.recalled_at IS NULL"]
-    params: list[Any] = [room_key]
+    base_conditions = ["tm.room_key = ?", "tm.recalled_at IS NULL"]
+    base_params: list[Any] = [room_key]
     if exclude_message_id is not None:
-        conditions.append("tm.id != ?")
-        params.append(int(exclude_message_id))
+        base_conditions.append("tm.id != ?")
+        base_params.append(int(exclude_message_id))
     for cid in clean_targets:
-        conditions.append(
+        base_conditions.append(
             "EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)"
         )
-        params.append(cid)
-    params.append(safe_limit)
+        base_params.append(cid)
 
-    try:
-        rows = await db.fetchall(
-            f"""
-            SELECT tm.id, tm.seq, tm.sender_type, tm.sender_id,
-                   tm.visible_char_ids_json, tm.content,
-                   c.name AS sender_name
-            FROM timeline_messages tm
-            LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
-            WHERE {" AND ".join(conditions)}
-            ORDER BY tm.seq DESC
-            LIMIT ?
-            """,
-            params,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "Failed loading common-visible recent messages for post-turn decision (room_key=%s err_type=%s)",
-            room_key,
-            type(exc).__name__,
-        )
-        return []
+    active_world_id, active_world_created_at = await resolve_active_world_context(db)
+    page_size = max(16, safe_limit * 4)
+    cursor_before_seq: int | None = None
+    out_desc: list[dict[str, Any]] = []
 
-    out: list[dict[str, Any]] = []
-    for row in reversed(rows):
-        row_vis = set(_parse_visible_ids(row["visible_char_ids_json"]) or ())
-        if not all(cid in row_vis for cid in clean_targets):
-            logger.warning(
-                "Filtered DB message id=%s failing post-turn common visibility check "
-                "(required=%s actual=%s)",
-                row["id"],
-                clean_targets,
-                sorted(row_vis),
+    while True:
+        page_conditions = list(base_conditions)
+        page_params = list(base_params)
+        if cursor_before_seq is not None:
+            page_conditions.append("tm.seq < ?")
+            page_params.append(cursor_before_seq)
+        page_params.append(page_size)
+
+        try:
+            rows = await db.fetchall(
+                f"""
+                SELECT tm.id, tm.seq, tm.channel, tm.room_id, tm.room_key,
+                       tm.sender_type, tm.sender_id,
+                       tm.visible_char_ids_json, tm.content, tm.metadata_json,
+                       c.name AS sender_name
+                FROM timeline_messages tm
+                LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
+                WHERE {" AND ".join(page_conditions)}
+                ORDER BY tm.seq DESC
+                LIMIT ?
+                """,
+                page_params,
             )
-            continue
-        out.append(
-            {
-                "id": int(row["id"]),
-                "seq": int(row["seq"]),
-                "sender_type": str(row["sender_type"] or ""),
-                "sender_id": str(row["sender_id"] or ""),
-                "sender_name": str(row["sender_name"] or ""),
-                "visible_char_ids": sorted(row_vis),
-                "content": str(row["content"] or ""),
-            }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed loading common-visible recent messages for post-turn decision (room_key=%s err_type=%s)",
+                room_key,
+                type(exc).__name__,
+            )
+            return []
+
+        if not rows:
+            break
+
+        room_ids: set[str] = set()
+        scene_ids: set[str] = set()
+        if active_world_id:
+            for row in rows:
+                row_probe = {
+                    "channel": row["channel"],
+                    "room_id": row["room_id"],
+                    "room_key": row["room_key"],
+                    "metadata_json": row["metadata_json"],
+                }
+                if not is_ordinary_shared_phone_message(row_probe, authoritative_db=True):
+                    rid = extract_msg_authoritative_room_id(row_probe)
+                    if rid:
+                        room_ids.add(rid)
+                sids, _ = extract_msg_directed_scene_ids(row_probe, authoritative_db=True)
+                scene_ids.update(sids)
+
+        room_world_map = await load_room_world_map(db, room_ids) if room_ids else {}
+        scene_world_map = (
+            await load_directed_scene_world_map(db, scene_ids) if scene_ids else {}
         )
-    return out[-safe_limit:]
+
+        for row in rows:
+            row_vis = set(_parse_visible_ids(row["visible_char_ids_json"]) or ())
+            if not all(cid in row_vis for cid in clean_targets):
+                logger.warning(
+                    "Filtered DB message id=%s failing post-turn common visibility check "
+                    "(required=%s actual=%s)",
+                    row["id"],
+                    clean_targets,
+                    sorted(row_vis),
+                )
+                continue
+            if active_world_id:
+                row_dict = {
+                    "id": int(row["id"]),
+                    "channel": row["channel"],
+                    "room_id": row["room_id"],
+                    "room_key": row["room_key"],
+                    "metadata_json": row["metadata_json"],
+                }
+                ok_world, world_reason = check_msg_world_ownership(
+                    row_dict,
+                    target_world_id=active_world_id,
+                    target_world_created_at=active_world_created_at,
+                    room_world_map=room_world_map,
+                    scene_world_map=scene_world_map,
+                    authoritative_db=True,
+                )
+                if not ok_world:
+                    logger.info(
+                        "Filtered cross-world/orphan DB message id=%s seq=%s from post-turn decision context "
+                        "(room_key=%s active_world_id=%s reason=%s)",
+                        row["id"],
+                        row["seq"],
+                        room_key,
+                        active_world_id,
+                        world_reason,
+                    )
+                    continue
+            content = str(row["content"] or "")
+            if not content.strip():
+                continue
+            out_desc.append(
+                {
+                    "id": int(row["id"]),
+                    "seq": int(row["seq"]),
+                    "channel": str(row["channel"] or ""),
+                    "room_id": row["room_id"],
+                    "room_key": str(row["room_key"] or room_key),
+                    "sender_type": str(row["sender_type"] or ""),
+                    "sender_id": str(row["sender_id"] or ""),
+                    "sender_name": str(row["sender_name"] or ""),
+                    "visible_char_ids": sorted(row_vis),
+                    "content": content,
+                    "metadata_json": row["metadata_json"],
+                }
+            )
+            if len(out_desc) >= safe_limit:
+                break
+
+        if len(out_desc) >= safe_limit or len(rows) < page_size:
+            break
+        oldest_seq = int(rows[-1]["seq"])
+        if cursor_before_seq is not None and oldest_seq >= cursor_before_seq:
+            break
+        cursor_before_seq = oldest_seq
+
+    return list(reversed(out_desc))[-safe_limit:]
 
 
 async def _check_recall_and_epoch_fences(
@@ -942,14 +1037,21 @@ async def evaluate_post_turn_decisions(
     if pre_fence_status != "ok":
         return None
 
-    # Resolve common-visible recent messages (max 4, strict visibility intersection)
+    # Resolve common-visible active-world recent messages (max 4, strict visibility & world isolation)
     if recent_messages is not None:
-        shared_recent = _filter_common_visible_messages(
+        candidate_recent = _filter_common_visible_messages(
             recent_messages,
             all_target_chars,
             exclude_message_id=trigger_message_id,
-            limit=POST_TURN_MAX_RECENT_MESSAGES,
+            limit=None,
         )
+        if db is not None and candidate_recent:
+            candidate_recent = await filter_messages_by_active_world(
+                db,
+                candidate_recent,
+                context_label="post_turn_decision",
+            )
+        shared_recent = candidate_recent[-POST_TURN_MAX_RECENT_MESSAGES:]
     else:
         shared_recent = await _load_common_visible_recent_messages(
             db,
@@ -1039,6 +1141,24 @@ async def evaluate_post_turn_decisions(
     if active_pending_promise_chars:
         manifest["pending_promise_char_ids"] = list(active_pending_promise_chars)
     single_char_id = all_target_chars[0] if len(all_target_chars) == 1 else None
+
+    # Re-verify recall & input_epoch fences strictly AFTER async recent-message / outfit-snapshot
+    # reads and IMMEDIATELY BEFORE dispatching `decision_client.decide()` so a newer turn arriving
+    # during context loading aborts cleanly with zero wasted decision HTTP call.
+    pre_dispatch_fence = await _check_recall_and_epoch_fences(
+        db,
+        trigger_message_id=trigger_message_id,
+        expected_epochs=expected_epochs,
+        room_key=room_key,
+        stage="pre_dispatch",
+    )
+    if pre_dispatch_fence == "stale_or_recalled":
+        return PostTurnDecisionBundle(
+            status=POST_TURN_STATUS_STALE_OR_RECALLED,
+            aborted_stale=True,
+        )
+    if pre_dispatch_fence != "ok":
+        return None
 
     decide_fn = decision_client.decide
     sig = inspect.signature(decide_fn)

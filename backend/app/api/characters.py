@@ -24,6 +24,12 @@ from app.api.system import _compute_upcoming_dates
 from app.auth.deps import get_container, require_auth
 from app.auth.service import AuthSessionInfo
 from app.chat.timeline_service import resolve_upload_file
+from app.chat.window_summary import (
+    BRIDGE_INVGEN_KEY_PREFIX,
+    BRIDGE_SUMMARY_KEY_PREFIX,
+    bump_mem_invalidation_gen,
+    invalidate_bridge_summary_in_conn,
+)
 from app.config import AppError
 from app.db.database import Database, utc_now_iso
 from app.image_gen.service import ImageGenService
@@ -3293,8 +3299,53 @@ async def delete_character(
             if container.transit_service is not None:
                 await container.transit_service.cancel_walk(char_id)
             await _cancel_directed_scenes_for_character(container, char_id, reason="角色已删除")
+            affected_peer_min_seq: dict[str, int] = {}
             async with container.db.write_transaction() as conn:
+                bump_mem_invalidation_gen(char_id)
+                # P2-R5-01: Lock monotonic timeline_seq_hwm BEFORE physically deleting
+                # `phone:peer:*` rows, bridge summaries, window anchors, or cascading cursors.
+                sync_hwm_fn = getattr(container.db, "sync_timeline_seq_hwm_in_conn", None)
+                if callable(sync_hwm_fn):
+                    await sync_hwm_fn(conn)
                 try:
+                    # P2-R2-06: Before deleting `phone:peer:*` messages for directed scenes involving
+                    # `char_id`, collect all surviving peers and their minimum deleted `seq` so we
+                    # can atomically invalidate stale peer bridge summaries in the same transaction.
+                    async with conn.execute(
+                        """
+                        SELECT seq, visible_char_ids_json, sender_type, sender_id
+                        FROM timeline_messages
+                        WHERE recalled_at IS NULL
+                          AND room_key IN (
+                            SELECT 'phone:peer:' || scene_id
+                            FROM directed_scenes
+                            WHERE initiator_id = ? OR target_id = ?
+                          )
+                        """,
+                        (char_id, char_id),
+                    ) as cur:
+                        peer_rows = await cur.fetchall()
+                    for prow in peer_rows:
+                        p_seq = int(prow["seq"])
+                        row_peers: set[str] = set()
+                        try:
+                            parsed_vis = json.loads(prow["visible_char_ids_json"] or "[]")
+                        except (TypeError, ValueError):
+                            parsed_vis = []
+                        if isinstance(parsed_vis, list):
+                            for vis_cid in parsed_vis:
+                                clean_vis = str(vis_cid or "").strip()
+                                if clean_vis and clean_vis != char_id:
+                                    row_peers.add(clean_vis)
+                        if prow["sender_type"] == "character":
+                            clean_sender = str(prow["sender_id"] or "").strip()
+                            if clean_sender and clean_sender != char_id:
+                                row_peers.add(clean_sender)
+                        for peer_cid in row_peers:
+                            prev_min = affected_peer_min_seq.get(peer_cid)
+                            if prev_min is None or p_seq < prev_min:
+                                affected_peer_min_seq[peer_cid] = p_seq
+
                     await conn.execute(
                         """
                         DELETE FROM timeline_messages
@@ -3315,7 +3366,75 @@ async def delete_character(
                         )
                     else:
                         raise
+
+                for peer_cid, peer_min_seq in sorted(affected_peer_min_seq.items()):
+                    await invalidate_bridge_summary_in_conn(
+                        conn,
+                        peer_cid,
+                        recalled_min_seq=peer_min_seq,
+                    )
+
+                await conn.execute(
+                    "DELETE FROM system_config WHERE key IN (?, ?)",
+                    (f"{BRIDGE_SUMMARY_KEY_PREFIX}{char_id}", f"{BRIDGE_INVGEN_KEY_PREFIX}{char_id}"),
+                )
+                try:
+                    await conn.execute(
+                        "DELETE FROM character_window_anchors WHERE character_id = ?",
+                        (char_id,),
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "no such table" in str(exc).lower():
+                        logger.debug(
+                            "character_window_anchors table unavailable during delete_character(%s): %s",
+                            char_id,
+                            exc,
+                        )
+                    else:
+                        raise
                 await conn.execute("DELETE FROM characters WHERE id = ?", (char_id,))
+            bridge_svc = getattr(container, "window_bridge_summary_service", None)
+            delete_bridge_fn = (
+                getattr(bridge_svc, "delete_for_character", None) if bridge_svc is not None else None
+            )
+            if callable(delete_bridge_fn):
+                try:
+                    res = delete_bridge_fn(char_id)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed bridge summary cleanup during delete_character(%s): %r",
+                        char_id,
+                        exc,
+                    )
+            if affected_peer_min_seq and bridge_svc is not None:
+                cancel_peer_fn = getattr(bridge_svc, "cancel_in_flight_for_character", None)
+                inv_peer_fn = getattr(bridge_svc, "invalidate_if_recalled", None)
+                for peer_cid, peer_min_seq in sorted(affected_peer_min_seq.items()):
+                    try:
+                        if callable(cancel_peer_fn):
+                            if _accepts_kwarg(cancel_peer_fn, "recalled_min_seq"):
+                                res = cancel_peer_fn(peer_cid, recalled_min_seq=peer_min_seq)
+                            else:
+                                res = cancel_peer_fn(peer_cid)
+                            if inspect.isawaitable(res):
+                                await res
+                        elif callable(inv_peer_fn) and _accepts_kwarg(inv_peer_fn, "db_already_invalidated"):
+                            res = inv_peer_fn(
+                                peer_cid,
+                                recalled_min_seq=peer_min_seq,
+                                db_already_invalidated=True,
+                            )
+                            if inspect.isawaitable(res):
+                                await res
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed cancelling in-flight bridge tasks for surviving peer=%s during delete_character(%s): %r",
+                            peer_cid,
+                            char_id,
+                            exc,
+                        )
             qq_svc = getattr(container, "qq_bridge_service", None)
             on_disabled = getattr(qq_svc, "on_character_disabled", None) if qq_svc is not None else None
             if callable(on_disabled):

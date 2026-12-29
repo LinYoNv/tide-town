@@ -24,16 +24,38 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field, fields as dataclass_fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from app.chat.timeline_service import detect_image_magic
+from app.chat.window_summary import (
+    check_message_world_ownership,
+    extract_directed_scene_ids,
+    extract_room_ids_from_message,
+    is_ordinary_shared_phone_message,
+    load_directed_scene_world_map,
+    load_room_world_map,
+    load_world_created_at,
+)
 from app.config import AppError
-from app.db.database import Database
+try:
+    from app.db.database import Database, get_world_switch_generation
+except ImportError:  # pragma: no cover - defensive fallback
+    from app.db.database import Database
+
+    def get_world_switch_generation(db: Any) -> int:
+        getter = getattr(db, "get_world_switch_generation", None)
+        if callable(getter):
+            try:
+                return int(getter())
+            except Exception:  # noqa: BLE001
+                return 0
+        return 0
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.image_gen.types import (
     DEFAULT_NEGATIVE_PROMPT,
@@ -809,6 +831,8 @@ class ComposedImagePrompt:
     char_captions: list[dict[str, Any]] = field(default_factory=list)
     char_reference_strength_override: float | None = None
     includes_protagonist: bool = False
+    resolved_world_id: str = ""
+    resolved_world_created_at: str = ""
 
 
 _MIME_TO_EXT: dict[str, str] = {
@@ -3493,6 +3517,8 @@ async def compose_image_prompt_with_chat_main(
     local_hour: int | None = None,
     recent_messages: list[dict[str, Any]] | None = None,
     reply_to: dict[str, Any] | None = None,
+    expected_world_id: str | None = None,
+    expected_world_created_at: str | None = None,
 ) -> ComposedImagePrompt:
     """Invoke stateless LLM route (chat_image_prompt -> utility_default -> chat_main) to compose
     a structured image prompt (including framing mode, ``char_captions``, and strength override)."""
@@ -3501,6 +3527,101 @@ async def compose_image_prompt_with_chat_main(
 
     normalized_mode = "selfie" if mode == "selfie" else "scene"
     normalized_backend = str(backend_type or "sta1n").strip() or "sta1n"
+
+    # P1-R6-03 / P1-R7-04: Pin & verify a single world incarnation and target provenance before any work.
+    exp_wid = str(expected_world_id or "").strip()
+    exp_wca = str(expected_world_created_at or "").strip()
+    init_gen = get_world_switch_generation(db)
+    target_probe, target_is_db, target_is_shared_phone = await _resolve_target_provenance_probe(
+        db, target_msg
+    )
+    if exp_wid:
+        active_world_id, active_world_created_at = await _verify_chat_image_world_incarnation(
+            db,
+            expected_world_id=exp_wid,
+            expected_world_created_at=exp_wca,
+            target_msg=target_msg,
+            target_is_shared_phone=target_is_shared_phone,
+            stage="compose_entry",
+            verify_target_ownership=False,
+        )
+    else:
+        try:
+            active_world_id, active_world_created_at = await _resolve_active_world_context(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Chat image compose_image_prompt initial active world resolution raised %s "
+                "for target id=%r: %s",
+                type(exc).__name__,
+                target_msg.get("id"),
+                exc,
+            )
+            active_world_id, active_world_created_at = "", ""
+        if not active_world_id and (
+            not target_is_shared_phone
+            or (db is not None and callable(getattr(db, "get_config", None)))
+        ):
+            logger.warning(
+                "Chat image compose_image_prompt fail-closed: unable to confirm active world "
+                "for target id=%r room_key=%r shared_phone=%s",
+                target_msg.get("id"),
+                target_probe.get("room_key"),
+                target_is_shared_phone,
+            )
+            raise AppError(
+                "ERR_STALE_WORLD_INCARNATION",
+                "无法确认当前活跃世界，已安全中止生图",
+                status_code=409,
+                detail={
+                    "message_id": _extract_optional_int_id(target_msg.get("id")),
+                    "stage": "compose_initial_world_resolve",
+                },
+            )
+
+    if active_world_id and not target_is_shared_phone:
+        target_ok, target_reason = await _check_single_message_world_ownership(
+            db,
+            target_probe,
+            active_world_id=active_world_id,
+            active_world_created_at=active_world_created_at,
+            authoritative_db=target_is_db,
+        )
+        if not target_ok:
+            logger.info(
+                "Chat image compose_image_prompt blocked cross-world/orphan target message "
+                "id=%r active_world_id=%s (%s)",
+                target_msg.get("id"),
+                active_world_id,
+                target_reason,
+            )
+            raise AppError(
+                "ERR_CROSS_WORLD_MESSAGE",
+                "该消息不属于当前活跃世界，无法生成图片提示词",
+                status_code=409,
+                detail={
+                    "message_id": _extract_optional_int_id(target_msg.get("id")),
+                    "active_world_id": active_world_id,
+                    "reason": target_reason,
+                },
+            )
+        if get_world_switch_generation(db) != init_gen:
+            logger.info(
+                "Chat image compose_image_prompt aborted due to concurrent world switch "
+                "during entry check: id=%r active_world_id=%s",
+                target_msg.get("id"),
+                active_world_id,
+            )
+            raise AppError(
+                "ERR_STALE_WORLD_INCARNATION",
+                "当前活跃世界已切换或重建，已取消过期的生图任务",
+                status_code=409,
+                detail={
+                    "message_id": _extract_optional_int_id(target_msg.get("id")),
+                    "stage": "compose_entry_gen",
+                    "expected_world_id": active_world_id,
+                    "expected_world_created_at": active_world_created_at or None,
+                },
+            )
 
     user_persona = await _load_user_persona(db)
     user_name = user_persona["name"]
@@ -3563,45 +3684,219 @@ async def compose_image_prompt_with_chat_main(
     world_name = str(BUILTIN_TIDE_TOWN_META.get("name") or "潮汐小镇")
     world_visual_style = ""
     world_genre_style = str(BUILTIN_TIDE_TOWN_META.get("genre_style") or "slice_of_life")
-    try:
-        raw_wid = await db.get_config("active_world_id", BUILTIN_TIDE_TOWN_WORLD_ID)
-        active_wid = str(raw_wid).strip() if isinstance(raw_wid, str) and raw_wid.strip() else BUILTIN_TIDE_TOWN_WORLD_ID
-        wrow = await db.fetchone(
-            "SELECT name, visual_style_prompt, genre_style FROM worlds WHERE id = ?",
-            (active_wid,),
-        )
-        if wrow is None and active_wid != BUILTIN_TIDE_TOWN_WORLD_ID:
+    if callable(getattr(db, "fetchone", None)):
+        try:
+            lookup_wid = active_world_id or BUILTIN_TIDE_TOWN_WORLD_ID
             wrow = await db.fetchone(
-                "SELECT name, visual_style_prompt, genre_style FROM worlds WHERE id = ?",
-                (BUILTIN_TIDE_TOWN_WORLD_ID,),
+                "SELECT name, visual_style_prompt, genre_style, created_at FROM worlds WHERE id = ?",
+                (lookup_wid,),
             )
-        if wrow is not None:
-            if wrow["name"] and str(wrow["name"]).strip():
-                world_name = str(wrow["name"]).strip()
-            world_visual_style = str(wrow["visual_style_prompt"] or "").strip()
-            world_genre_style = str(wrow["genre_style"] or world_genre_style).strip()
-    except Exception:  # noqa: BLE001
-        pass
+            if wrow is None and exp_wid:
+                logger.info(
+                    "Chat image compose_image_prompt aborted: pinned world_id=%s no longer exists",
+                    exp_wid,
+                )
+                raise AppError(
+                    "ERR_STALE_WORLD_INCARNATION",
+                    "原世界已删除或重建，已取消过期的生图任务",
+                    status_code=409,
+                    detail={
+                        "message_id": _extract_optional_int_id(target_msg.get("id")),
+                        "stage": "compose_world_lookup",
+                        "expected_world_id": exp_wid,
+                        "expected_world_created_at": exp_wca or None,
+                    },
+                )
+            if wrow is not None and exp_wid and active_world_created_at:
+                row_wca = str(dict(wrow).get("created_at") or "").strip()
+                if row_wca != active_world_created_at:
+                    logger.info(
+                        "Chat image compose_image_prompt aborted: pinned world_id=%s recreated "
+                        "(expected_created_at=%s current_created_at=%s)",
+                        exp_wid,
+                        active_world_created_at,
+                        row_wca or None,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界已删除或重建，已取消过期的生图任务",
+                        status_code=409,
+                        detail={
+                            "message_id": _extract_optional_int_id(target_msg.get("id")),
+                            "stage": "compose_world_lookup",
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": active_world_created_at,
+                            "current_world_created_at": row_wca or None,
+                        },
+                    )
+            if wrow is None and not exp_wid and lookup_wid != BUILTIN_TIDE_TOWN_WORLD_ID:
+                wrow = await db.fetchone(
+                    "SELECT name, visual_style_prompt, genre_style, created_at FROM worlds WHERE id = ?",
+                    (BUILTIN_TIDE_TOWN_WORLD_ID,),
+                )
+            if wrow is not None:
+                if wrow["name"] and str(wrow["name"]).strip():
+                    world_name = str(wrow["name"]).strip()
+                world_visual_style = str(wrow["visual_style_prompt"] or "").strip()
+                world_genre_style = str(wrow["genre_style"] or world_genre_style).strip()
+        except AppError:
+            raise
+        except sqlite3.OperationalError as exc:
+            logger.debug("worlds lookup unavailable during compose_image_prompt: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Unexpected worlds lookup error during compose_image_prompt: err_type=%s",
+                type(exc).__name__,
+            )
+
+    raw_target_mid = _extract_optional_int_id(target_msg.get("id"))
+    has_db_target_id = raw_target_mid is not None and callable(getattr(db, "fetchone", None))
+    is_db_backed_shared_phone = target_is_shared_phone and (target_is_db or has_db_target_id)
 
     room = _as_dict(room_info)
-    place_name = str(room.get("place_name") or target_msg.get("place_name") or "").strip()
-    room_name = str(room.get("room_name") or room.get("name") or target_msg.get("room_name") or "").strip()
-    place_desc = str(room.get("place_description") or "").strip()
-    room_desc = str(room.get("room_description") or room.get("description") or "").strip()
+    room_wid = str(room.get("world_id") or "").strip()
+    room_wca = str(room.get("world_created_at") or "").strip()
+    room_rid = str(room.get("room_id") or room.get("id") or "").strip()
+    if active_world_id and not room_wid and room_rid:
+        room_wmap = await load_room_world_map(db, [room_rid])
+        room_wid = str(room_wmap.get(room_rid) or "").strip()
+    if active_world_id and room and (
+        (room_wid and room_wid != active_world_id)
+        or (active_world_created_at and room_wca and room_wca != active_world_created_at)
+        or (is_db_backed_shared_phone and active_world_created_at and not room_wca)
+    ):
+        logger.info(
+            "Chat image compose_image_prompt ignored cross-world/unverified room_info "
+            "(room_id=%r room_world=(%s, %s) active_world=(%s, %s) db_shared=%s)",
+            room_rid or None,
+            room_wid or None,
+            room_wca or None,
+            active_world_id,
+            active_world_created_at or None,
+            is_db_backed_shared_phone,
+        )
+        room = {}
+
+    target_room_fallback_ok = True
+    fresh_shared_room_id = ""
+    fresh_shared_place_name = ""
+    fresh_shared_room_name = ""
+    fresh_shared_place_desc = ""
+    fresh_shared_room_desc = ""
+    fresh_shared_bg_prompt = ""
+    if active_world_id and target_is_shared_phone:
+        if target_is_db or has_db_target_id:
+            # P1-R13-01 / P1-R14-01 / P1-R14-02: For DB-backed shared-phone messages, NEVER fall back
+            # to pre-pin caller dict `room_name`/`place_name` or pre-pin `target_probe["room_id"]`.
+            # Re-read authoritative `room_id` + room/place metadata strictly AFTER pinning the active
+            # world incarnation, treating missing rows, NULL room_id, foreign worlds, or DB errors as untrusted.
+            target_room_fallback_ok = False
+            if raw_target_mid is not None and callable(getattr(db, "fetchone", None)):
+                try:
+                    fresh_row = await db.fetchone(
+                        """
+                        SELECT tm.room_id AS room_id,
+                               r.name AS room_name,
+                               r.description AS room_description,
+                               r.bg_prompt AS room_bg_prompt,
+                               tp.name AS place_name,
+                               tp.description AS place_description,
+                               tp.world_id AS world_id
+                        FROM timeline_messages tm
+                        LEFT JOIN rooms r ON r.id = tm.room_id
+                        LEFT JOIN town_places tp ON tp.id = r.place_id
+                        WHERE tm.id = ?
+                        """,
+                        (int(raw_target_mid),),
+                    )
+                except sqlite3.OperationalError as exc:
+                    logger.warning(
+                        "Chat image compose_image_prompt failed refreshing shared-phone room_id "
+                        "for message_id=%s: %s",
+                        raw_target_mid,
+                        exc,
+                    )
+                    fresh_row = None
+                if fresh_row is not None:
+                    rid_val = str(fresh_row["room_id"] or "").strip()
+                    wid_val = str(fresh_row["world_id"] or "").strip()
+                    if rid_val and wid_val == active_world_id:
+                        fresh_shared_room_id = rid_val
+                        fresh_shared_room_name = str(fresh_row["room_name"] or "").strip()
+                        fresh_shared_place_name = str(fresh_row["place_name"] or "").strip()
+                        fresh_shared_room_desc = str(fresh_row["room_description"] or "").strip()
+                        fresh_shared_place_desc = str(fresh_row["place_description"] or "").strip()
+                        fresh_shared_bg_prompt = str(fresh_row["room_bg_prompt"] or "").strip()
+        else:
+            target_incidental_rid = str(target_msg.get("room_id") or "").strip()
+            if target_incidental_rid:
+                inc_map = await load_room_world_map(db, [target_incidental_rid])
+                inc_wid = inc_map.get(target_incidental_rid)
+                # P1-R12-01: Treat BOTH foreign-world AND missing/deleted room mappings as untrusted.
+                if inc_wid != active_world_id:
+                    logger.info(
+                        "Chat image compose_image_prompt ignored untrusted/deleted incidental room_id=%s "
+                        "on shared phone target id=%r (room_world_id=%s active_world_id=%s)",
+                        target_incidental_rid,
+                        target_msg.get("id"),
+                        inc_wid,
+                        active_world_id,
+                    )
+                    target_room_fallback_ok = False
+                else:
+                    fresh_shared_room_id = target_incidental_rid
+
+    place_name = str(
+        room.get("place_name")
+        or fresh_shared_place_name
+        or (target_msg.get("place_name") if target_room_fallback_ok else "")
+        or ""
+    ).strip()
+    room_name = str(
+        room.get("room_name")
+        or room.get("name")
+        or fresh_shared_room_name
+        or (target_msg.get("room_name") if target_room_fallback_ok else "")
+        or ""
+    ).strip()
+    place_desc = str(room.get("place_description") or fresh_shared_place_desc or "").strip()
+    room_desc = str(
+        room.get("room_description") or room.get("description") or fresh_shared_room_desc or ""
+    ).strip()
 
     if "room_bg_prompt" in room or "bg_prompt" in room:
         room_bg_prompt = str(room.get("room_bg_prompt") or room.get("bg_prompt") or "").strip()
+    elif fresh_shared_bg_prompt:
+        room_bg_prompt = fresh_shared_bg_prompt
     else:
         room_bg_prompt = ""
         lookup_room_id = str(
-            room.get("room_id") or room.get("id") or target_msg.get("room_id") or ""
+            room.get("room_id")
+            or room.get("id")
+            or (
+                fresh_shared_room_id
+                if (active_world_id and target_is_shared_phone)
+                else (target_msg.get("room_id") if target_room_fallback_ok else "")
+            )
+            or ""
         ).strip()
         if lookup_room_id:
             try:
-                bg_row = await db.fetchone(
-                    "SELECT bg_prompt FROM rooms WHERE id = ?",
-                    (lookup_room_id,),
-                )
+                if active_world_id:
+                    bg_row = await db.fetchone(
+                        """
+                        SELECT r.bg_prompt
+                        FROM rooms r
+                        JOIN town_places tp ON tp.id = r.place_id
+                        WHERE r.id = ? AND tp.world_id = ?
+                        """,
+                        (lookup_room_id, active_world_id),
+                    )
+                else:
+                    bg_row = await db.fetchone(
+                        "SELECT bg_prompt FROM rooms WHERE id = ?",
+                        (lookup_room_id,),
+                    )
                 if bg_row is not None and bg_row["bg_prompt"]:
                     room_bg_prompt = str(bg_row["bg_prompt"]).strip()
             except Exception as exc:  # noqa: BLE001
@@ -3632,7 +3927,24 @@ async def compose_image_prompt_with_chat_main(
         env_lines.append(f"- 固定场景视觉锚点 (Room Fixed Decor)：{room_scene_anchor}")
 
     user_speaker_label = f"主角（{user_name}）" if user_name and user_name != "你" else "主角（你）"
-    recent_list = list(recent_messages or [])[-6:]
+    filtered_recent = await _filter_recent_messages_for_active_world(
+        db,
+        recent_messages,
+        active_world_id=active_world_id,
+        active_world_created_at=active_world_created_at,
+        character_id=primary_id,
+        context_label="compose_image_prompt",
+    )
+    recent_list = filtered_recent[-6:]
+    sanitized_reply_to = await _sanitize_reply_to_for_image_prompt(
+        db,
+        reply_to,
+        active_world_id=active_world_id,
+        active_world_created_at=active_world_created_at,
+        room_key=str(target_msg.get("room_key") or "").strip() or None,
+        character_id=primary_id or None,
+        context_label="compose_image_prompt",
+    )
     dialogue_lines: list[str] = []
     for msg in recent_list:
         md = _as_dict(msg)
@@ -3695,10 +4007,12 @@ async def compose_image_prompt_with_chat_main(
         user_sections.append("## 同框同伴信息（同房在场角色）\n" + "\n\n".join(companion_blocks))
     if dialogue_lines:
         user_sections.append("## 近期对话上下文（最近 6 条）\n" + "\n".join(dialogue_lines))
-    if isinstance(reply_to, dict) and not reply_to.get("recalled"):
-        quote_excerpt = _truncate_clean(str(reply_to.get("excerpt") or ""), 120)
+    if isinstance(sanitized_reply_to, dict) and not sanitized_reply_to.get("recalled"):
+        quote_excerpt = _truncate_clean(str(sanitized_reply_to.get("excerpt") or ""), 120)
         if quote_excerpt:
-            quote_sender = str(reply_to.get("sender_name") or reply_to.get("sender_id") or "消息")
+            quote_sender = str(
+                sanitized_reply_to.get("sender_name") or sanitized_reply_to.get("sender_id") or "消息"
+            )
             user_sections.append(f"## 本轮引用的消息\n- {quote_sender}：{quote_excerpt}")
 
     output_instruction = (
@@ -3729,7 +4043,33 @@ async def compose_image_prompt_with_chat_main(
 
     res: Any = None
     used_purpose = preferred_purpose
+    complete_supports_guard = _supports_kwarg(llm_client.complete, "pre_request_guard")
     for idx, cand_purpose in enumerate(candidate_purposes):
+        # P1-R6-03 / P1-R7-04 / P1-R8-03: Final pre-LLM world incarnation & target ownership
+        # barrier plus real-HTTP pre_request_guard (closing async resolve_route/fallback gaps).
+        pre_prompt_gen = get_world_switch_generation(db)
+        if active_world_id or not target_is_shared_phone:
+            await _verify_chat_image_world_incarnation(
+                db,
+                expected_world_id=active_world_id,
+                expected_world_created_at=active_world_created_at,
+                target_msg=target_msg,
+                target_is_shared_phone=target_is_shared_phone,
+                stage="pre_prompt_llm",
+                verify_target_ownership=not target_is_shared_phone,
+            )
+        prompt_pre_request_guard: Callable[[], Any] | None = None
+        if active_world_id or not target_is_shared_phone:
+            prompt_pre_request_guard = _make_chat_image_dispatch_guard(
+                db,
+                expected_gen=pre_prompt_gen,
+                expected_world_id=active_world_id,
+                expected_world_created_at=active_world_created_at,
+                target_msg=target_msg,
+                target_is_shared_phone=target_is_shared_phone,
+                stage="pre_prompt_llm_dispatch",
+                message_id=_extract_optional_int_id(target_msg_id),
+            )
         manifest: dict[str, Any] = {
             "task": "chat_image_prompt",
             "route_purpose": cand_purpose,
@@ -3739,14 +4079,17 @@ async def compose_image_prompt_with_chat_main(
             "character_id": primary_id,
             "companion_char_ids": [str(c.get("id") or "") for c in norm_companions],
         }
+        complete_kwargs: dict[str, Any] = {
+            "purpose": cand_purpose,
+            "system_prompt": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+            "manifest": manifest,
+            "character_id": primary_id or None,
+        }
+        if prompt_pre_request_guard is not None and complete_supports_guard:
+            complete_kwargs["pre_request_guard"] = prompt_pre_request_guard
         try:
-            res = await llm_client.complete(
-                purpose=cand_purpose,
-                system_prompt=system_prompt,
-                messages=[{"role": "user", "content": user_prompt}],
-                manifest=manifest,
-                character_id=primary_id or None,
-            )
+            res = await llm_client.complete(**complete_kwargs)
             used_purpose = cand_purpose
             break
         except AppError as exc:
@@ -3813,6 +4156,9 @@ async def compose_image_prompt_with_chat_main(
             detail={"message_id": target_msg_id, "mode": normalized_mode, "purpose": used_purpose},
         )
 
+    composed.resolved_world_id = active_world_id
+    composed.resolved_world_created_at = active_world_created_at
+
     logger.info(
         "Built chat image prompt via %s (message_id=%s char=%s mode=%s framing=%s "
         "includes_protagonist=%s backend=%s companions=%d char_captions=%d "
@@ -3846,6 +4192,8 @@ async def build_image_prompt_with_chat_main(
     local_hour: int | None = None,
     recent_messages: list[dict[str, Any]] | None = None,
     reply_to: dict[str, Any] | None = None,
+    expected_world_id: str | None = None,
+    expected_world_created_at: str | None = None,
 ) -> str:
     """Backward-compatible wrapper returning only the composed prompt string."""
     composed = await compose_image_prompt_with_chat_main(
@@ -3861,6 +4209,8 @@ async def build_image_prompt_with_chat_main(
         local_hour=local_hour,
         recent_messages=recent_messages,
         reply_to=reply_to,
+        expected_world_id=expected_world_id,
+        expected_world_created_at=expected_world_created_at,
     )
     return composed.prompt
 
@@ -3929,35 +4279,988 @@ async def _resolve_local_hour_and_date(db: Database, created_at: Any) -> tuple[i
     return local_dt.hour, local_dt.strftime("%Y-%m-%d")
 
 
-async def _load_room_info(db: Database, room_id: str | None, char_id: str) -> dict[str, Any] | None:
-    effective_room_id = (room_id or "").strip()
-    if not effective_room_id and char_id:
+async def _resolve_active_world_context(db: Any) -> tuple[str, str]:
+    """Resolve a generation-stable `(active_world_id, active_world_created_at)` snapshot."""
+    if db is None:
+        return "", ""
+    get_cfg = getattr(db, "get_config", None)
+    if not callable(get_cfg):
+        return "", ""
+
+    for _attempt in range(4):
+        gen_before = get_world_switch_generation(db)
+        try:
+            raw_wid = await get_cfg("active_world_id", BUILTIN_TIDE_TOWN_WORLD_ID)
+        except sqlite3.OperationalError as exc:
+            logger.warning("active_world_id lookup unavailable in chat_image: %s", exc)
+            return "", ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed resolving active_world_id in chat_image: err_type=%s",
+                type(exc).__name__,
+            )
+            return "", ""
+
+        active_world_id = (
+            raw_wid.strip()
+            if isinstance(raw_wid, str) and raw_wid.strip()
+            else BUILTIN_TIDE_TOWN_WORLD_ID
+        )
+        worlds_table_missing = False
+        try:
+            if callable(getattr(db, "fetchone", None)):
+                wrow = await db.fetchone(
+                    "SELECT created_at FROM worlds WHERE id = ?",
+                    (active_world_id,),
+                )
+                active_world_created_at = (
+                    str(wrow["created_at"]).strip()
+                    if wrow is not None and wrow["created_at"] is not None
+                    else ""
+                )
+            else:
+                active_world_created_at = await load_world_created_at(db, active_world_id)
+                wrow = {"created_at": active_world_created_at} if active_world_created_at else None
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                logger.debug("worlds table unavailable in chat_image: %s", exc)
+                active_world_created_at = ""
+                worlds_table_missing = True
+            else:
+                logger.warning(
+                    "Failed resolving worlds.created_at in chat_image for world_id=%r: %s",
+                    active_world_id,
+                    exc,
+                )
+                return "", ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed resolving worlds.created_at in chat_image for world_id=%r: err_type=%s",
+                active_world_id,
+                type(exc).__name__,
+            )
+            return "", ""
+
+        if get_world_switch_generation(db) != gen_before:
+            continue
+
+        # P2-R12-01: On real databases with a `worlds` table, require BOTH world_id AND a
+        # non-empty `created_at` incarnation timestamp; reject missing rows or blank timestamps
+        # rather than returning a half-pinned `(world_id, "")` pair.
+        if not worlds_table_missing and not active_world_created_at:
+            logger.warning(
+                "Incomplete active world incarnation in chat_image (world_id=%r missing row or blank created_at)",
+                active_world_id,
+            )
+            return "", ""
+
+        return active_world_id, active_world_created_at
+
+    logger.warning(
+        "Failed stabilizing active world snapshot in chat_image after concurrent world switches"
+    )
+    return "", ""
+
+
+async def _load_single_active_world_incarnation(db: Any) -> tuple[str, str]:
+    """Read `(active_world_id, active_world_created_at)` in a single atomic SQLite SELECT.
+
+    Eliminates any async yield gap between reading `system_config.active_world_id` and reading
+    `worlds.created_at`. Falls back to `_resolve_active_world_context(db)` only for non-SQLite
+    stubs lacking `fetchone` or minimal test schemas missing `worlds`/`system_config`.
+    """
+    if db is None:
+        return "", ""
+    fetchone = getattr(db, "fetchone", None)
+    if not callable(fetchone):
+        return await _resolve_active_world_context(db)
+
+    try:
+        row = await fetchone(
+            """
+            SELECT
+                sc.value_json AS raw_active_world_id,
+                w.created_at AS world_created_at
+            FROM (SELECT 1) AS _anchor
+            LEFT JOIN system_config sc ON sc.key = 'active_world_id'
+            LEFT JOIN worlds w ON w.id = COALESCE(
+                NULLIF(
+                    TRIM(
+                        CASE
+                            WHEN sc.value_json IS NULL THEN ''
+                            WHEN json_valid(sc.value_json) THEN
+                                CASE
+                                    WHEN json_type(sc.value_json) = 'text'
+                                        THEN json_extract(sc.value_json, '$')
+                                    ELSE ''
+                                END
+                            ELSE sc.value_json
+                        END
+                    ),
+                    ''
+                ),
+                ?
+            )
+            """,
+            (BUILTIN_TIDE_TOWN_WORLD_ID,),
+        )
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "no such table" in msg or "no such function" in msg:
+            logger.debug("Single-query active world lookup falling back: %s", exc)
+            return await _resolve_active_world_context(db)
+        logger.warning("Single-query active world lookup failed in chat_image: %s", exc)
+        return "", ""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Unexpected error in single-query active world lookup: err_type=%s",
+            type(exc).__name__,
+        )
+        return "", ""
+
+    if row is None:
+        return "", ""
+
+    raw_val = row["raw_active_world_id"]
+    active_world_id = BUILTIN_TIDE_TOWN_WORLD_ID
+    if isinstance(raw_val, str) and raw_val.strip():
+        try:
+            parsed = json.loads(raw_val)
+        except (TypeError, ValueError):
+            parsed = raw_val
+        if isinstance(parsed, str) and parsed.strip():
+            active_world_id = parsed.strip()
+
+    raw_wca = row["world_created_at"]
+    active_world_created_at = str(raw_wca).strip() if raw_wca is not None else ""
+    return active_world_id, active_world_created_at
+
+
+async def _load_pinned_world_incarnation(db: Any, world_id: str) -> tuple[bool, str]:
+    """Read ``(exists, created_at)`` for a pinned world row in a single SQLite SELECT.
+
+    Fails closed with ``ERR_STALE_WORLD_INCARNATION`` (409) when the database handle is
+    unavailable or raises ``sqlite3.OperationalError``.
+    """
+    wid = str(world_id or "").strip()
+    if not wid:
+        return False, ""
+    if db is None:
+        raise AppError(
+            "ERR_STALE_WORLD_INCARNATION",
+            "无法确认原世界状态，已取消过期的生图任务",
+            status_code=409,
+            detail={
+                "expected_world_id": wid,
+                "reason": "pinned_world_lookup_unavailable",
+            },
+        )
+    sql = "SELECT id, created_at FROM worlds WHERE id = ?"
+    try:
+        fetchone = getattr(db, "fetchone", None)
+        if callable(fetchone):
+            row = await fetchone(sql, (wid,))
+        elif callable(getattr(db, "execute", None)):
+            async with db.execute(sql, (wid,)) as cur:
+                row = await cur.fetchone()
+        else:
+            raise AppError(
+                "ERR_STALE_WORLD_INCARNATION",
+                "无法确认原世界状态，已取消过期的生图任务",
+                status_code=409,
+                detail={
+                    "expected_world_id": wid,
+                    "reason": "pinned_world_lookup_unavailable",
+                },
+            )
+    except AppError:
+        raise
+    except sqlite3.OperationalError as exc:
+        logger.warning(
+            "Chat image pinned world incarnation lookup failed (fail-closed) for world_id=%r: %s",
+            wid,
+            exc,
+        )
+        raise AppError(
+            "ERR_STALE_WORLD_INCARNATION",
+            "无法确认原世界状态，已取消过期的生图任务",
+            status_code=409,
+            detail={
+                "expected_world_id": wid,
+                "reason": "pinned_world_lookup_failed",
+            },
+        ) from exc
+
+    if row is None:
+        return False, ""
+    return True, str(row["created_at"] or "").strip()
+
+
+async def _load_provenance_maps_for_messages(
+    db: Any,
+    items: list[tuple[dict[str, Any], bool]],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Batch-load `(room_world_map, scene_world_map)` for `(msg_dict, authoritative_db)` pairs."""
+    room_ids: set[str] = set()
+    scene_ids: set[str] = set()
+    for msg, authoritative_db in items:
+        meta_src = (
+            msg.get("metadata_json")
+            if authoritative_db
+            else (msg.get("metadata") if msg.get("metadata") is not None else msg.get("metadata_json"))
+        )
+        if not is_ordinary_shared_phone_message(
+            channel=msg.get("channel"),
+            room_key=msg.get("room_key"),
+            metadata=meta_src,
+        ):
+            room_ids.update(
+                extract_room_ids_from_message(
+                    msg,
+                    db_room_id=msg.get("room_id"),
+                    db_room_key=msg.get("room_key"),
+                    authoritative_db=authoritative_db,
+                )
+            )
+        scene_ids.update(
+            extract_directed_scene_ids(
+                msg,
+                db_metadata_json=msg.get("metadata_json") if authoritative_db else None,
+                db_room_key=msg.get("room_key"),
+                authoritative_db=authoritative_db,
+            )
+        )
+    room_world_map = await load_room_world_map(db, room_ids) if room_ids else {}
+    scene_world_map = await load_directed_scene_world_map(db, scene_ids) if scene_ids else {}
+    return room_world_map, scene_world_map
+
+
+def _check_message_with_maps(
+    msg: dict[str, Any],
+    *,
+    active_world_id: str,
+    active_world_created_at: str,
+    room_world_map: dict[str, str],
+    scene_world_map: dict[str, str],
+    authoritative_db: bool,
+) -> tuple[bool, str]:
+    """Run fail-closed world ownership check using preloaded room & directed-scene maps."""
+    if not active_world_id:
+        return True, ""
+    return check_message_world_ownership(
+        msg,
+        target_world_id=active_world_id,
+        target_world_created_at=active_world_created_at,
+        room_world_map=room_world_map,
+        scene_world_map=scene_world_map,
+        db_room_id=msg.get("room_id"),
+        db_room_key=msg.get("room_key"),
+        db_metadata_json=msg.get("metadata_json") if authoritative_db else None,
+        db_channel=msg.get("channel"),
+        authoritative_db=authoritative_db,
+    )
+
+
+async def _check_single_message_world_ownership(
+    db: Any,
+    msg_row: dict[str, Any],
+    *,
+    active_world_id: str,
+    active_world_created_at: str,
+    authoritative_db: bool = True,
+) -> tuple[bool, str]:
+    """Fail-closed world provenance check for a single DB-backed or inline message dict."""
+    if not active_world_id:
+        return True, ""
+    room_world_map, scene_world_map = await _load_provenance_maps_for_messages(
+        db, [(msg_row, authoritative_db)]
+    )
+    return _check_message_with_maps(
+        msg_row,
+        active_world_id=active_world_id,
+        active_world_created_at=active_world_created_at,
+        room_world_map=room_world_map,
+        scene_world_map=scene_world_map,
+        authoritative_db=authoritative_db,
+    )
+
+
+def _extract_optional_int_id(raw_id: Any) -> int | None:
+    if raw_id is None or isinstance(raw_id, bool):
+        return None
+    try:
+        return int(raw_id)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _resolve_target_provenance_probe(
+    db: Any,
+    target_msg: dict[str, Any],
+) -> tuple[dict[str, Any], bool, bool]:
+    """Return ``(probe_row, authoritative_db, target_is_shared_phone)`` for ``target_msg``.
+
+    Prefers the authoritative ``timeline_messages`` row when ``target_msg["id"]`` exists in SQLite
+    so callers cannot strip metadata to bypass provenance checks.
+    """
+    msg_dict = _as_dict(target_msg)
+    mid = _extract_optional_int_id(msg_dict.get("id"))
+    if mid is not None and callable(getattr(db, "fetchone", None)):
+        try:
+            row = await db.fetchone(
+                """
+                SELECT id, channel, room_id, room_key, recalled_at, metadata_json, reply_to_message_id
+                FROM timeline_messages
+                WHERE id = ?
+                """,
+                (mid,),
+            )
+            if row is not None:
+                probe = dict(row)
+                is_shared = is_ordinary_shared_phone_message(
+                    channel=probe.get("channel"),
+                    room_key=probe.get("room_key"),
+                    metadata=probe.get("metadata_json"),
+                )
+                return probe, True, is_shared
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                logger.debug(
+                    "timeline_messages lookup unavailable for target_msg id=%s: %s",
+                    mid,
+                    exc,
+                )
+            else:
+                # P1-R14-02: Fail closed on genuine database errors rather than silently
+                # downgrading a DB-backed target into an untrusted caller dictionary.
+                logger.warning(
+                    "Chat image target provenance lookup failed for message_id=%s: %s",
+                    mid,
+                    exc,
+                )
+                raise AppError(
+                    "ERR_STALE_WORLD_INCARNATION",
+                    "无法校验目标消息归属，已安全中止生图",
+                    status_code=409,
+                    detail={
+                        "message_id": mid,
+                        "reason": "target_provenance_lookup_failed",
+                    },
+                ) from exc
+
+    meta_sources: list[Any] = []
+    if msg_dict.get("metadata") is not None:
+        meta_sources.append(msg_dict.get("metadata"))
+    if msg_dict.get("metadata_json") is not None:
+        meta_sources.append(msg_dict.get("metadata_json"))
+    if not meta_sources:
+        meta_sources.append(None)
+
+    is_shared = all(
+        is_ordinary_shared_phone_message(
+            channel=msg_dict.get("channel"),
+            room_key=msg_dict.get("room_key"),
+            metadata=meta_src,
+        )
+        for meta_src in meta_sources
+    )
+    return msg_dict, False, is_shared
+
+
+async def _verify_chat_image_world_incarnation(
+    db: Any,
+    *,
+    expected_world_id: str,
+    expected_world_created_at: str,
+    target_msg: dict[str, Any],
+    target_is_shared_phone: bool,
+    stage: str,
+    message_id: int | None = None,
+    verify_target_ownership: bool = True,
+) -> tuple[str, str]:
+    """Verify target ownership and pinned world incarnation with a synchronous generation barrier.
+
+    Order of checks (P1-R7-04):
+    1. Snapshot `gen_before = get_world_switch_generation(db)` synchronously at entry.
+    2. Complete ALL async target-row reload and provenance map queries (`timeline_messages`,
+       `rooms`, `directed_scenes`) FIRST.
+    3. Execute the SINGLE final active-world / incarnation lookup LAST.
+    4. Evaluate target provenance ownership synchronously from preloaded maps (zero awaits).
+    5. Perform a final pure synchronous check `get_world_switch_generation(db) != gen_before`
+       immediately before returning (zero awaits after step 3).
+
+    - For world-scoped / world-tagged targets (``target_is_shared_phone=False``):
+      requires the currently active world to match ``(expected_world_id, expected_world_created_at)``
+      exactly, requires zero concurrent world switches during this barrier, and re-verifies target
+      message provenance. Any mismatch or missing world context raises
+      ``ERR_STALE_WORLD_INCARNATION`` (409).
+    - For ordinary untagged shared phone DM/group targets (``target_is_shared_phone=True``):
+      preserves cross-world switch compatibility (normal selfies keep working if active world
+      switches while the pinned world still exists), while enforcing a bounded generation-stable
+      seqlock loop over ``_load_pinned_world_incarnation()`` so concurrent switch+delete or
+      switch+delete+recreate of the pinned world is deterministically rejected with zero awaits
+      after the final stable generation check.
+    """
+    exp_wid = str(expected_world_id or "").strip()
+    exp_wca = str(expected_world_created_at or "").strip()
+    msg_id_val = (
+        int(message_id)
+        if message_id is not None
+        else _extract_optional_int_id(_as_dict(target_msg).get("id"))
+    )
+    if not exp_wid:
+        if not target_is_shared_phone:
+            logger.warning(
+                "Chat image fail-closed at stage=%s: missing expected_world_id for "
+                "world-scoped target message_id=%s",
+                stage,
+                msg_id_val,
+            )
+            raise AppError(
+                "ERR_STALE_WORLD_INCARNATION",
+                "无法确认当前活跃世界，已安全中止生图",
+                status_code=409,
+                detail={
+                    "message_id": msg_id_val,
+                    "stage": stage,
+                },
+            )
+        return "", ""
+
+    # 1. Synchronous world-switch generation snapshot BEFORE any async DB query.
+    gen_before = get_world_switch_generation(db)
+
+    # 2. Complete all async target reload and provenance map queries FIRST.
+    probe: dict[str, Any] | None = None
+    is_db = False
+    probe_is_shared = target_is_shared_phone
+    room_world_map: dict[str, str] = {}
+    scene_world_map: dict[str, str] = {}
+    if verify_target_ownership:
+        probe, is_db, probe_is_shared = await _resolve_target_provenance_probe(db, target_msg)
+        if not probe_is_shared:
+            room_world_map, scene_world_map = await _load_provenance_maps_for_messages(
+                db, [(probe, is_db)]
+            )
+
+    effective_is_shared = target_is_shared_phone and probe_is_shared
+
+    # 3. Execute the SINGLE final active-world / incarnation verification query LAST.
+    if not effective_is_shared:
+        current_wid, current_wca = await _load_single_active_world_incarnation(db)
+        if not current_wid or current_wid != exp_wid or (exp_wca and current_wca != exp_wca):
+            logger.info(
+                "Chat image aborted at stage=%s due to stale world incarnation: "
+                "message_id=%s expected=(%s, %s) current=(%s, %s)",
+                stage,
+                msg_id_val,
+                exp_wid,
+                exp_wca or None,
+                current_wid or None,
+                current_wca or None,
+            )
+            raise AppError(
+                "ERR_STALE_WORLD_INCARNATION",
+                "当前活跃世界已切换或重建，已取消过期的生图任务",
+                status_code=409,
+                detail={
+                    "message_id": msg_id_val,
+                    "stage": stage,
+                    "expected_world_id": exp_wid,
+                    "expected_world_created_at": exp_wca or None,
+                    "current_world_id": current_wid or None,
+                    "current_world_created_at": current_wca or None,
+                },
+            )
+        effective_wca = exp_wca or current_wca
+    else:
+        stable_pinned_wca = ""
+        pinned_stable = False
+        for _attempt in range(4):
+            pinned_gen_before = get_world_switch_generation(db)
+            pinned_exists, pinned_wca = await _load_pinned_world_incarnation(db, exp_wid)
+            if not pinned_exists or (exp_wca and pinned_wca != exp_wca):
+                logger.info(
+                    "Chat image aborted at stage=%s because pinned world incarnation disappeared/recreated: "
+                    "message_id=%s expected=(%s, %s) exists=%s pinned_created_at=%s",
+                    stage,
+                    msg_id_val,
+                    exp_wid,
+                    exp_wca or None,
+                    pinned_exists,
+                    pinned_wca or None,
+                )
+                raise AppError(
+                    "ERR_STALE_WORLD_INCARNATION",
+                    "原世界已删除或重建，已取消过期的生图任务",
+                    status_code=409,
+                    detail={
+                        "message_id": msg_id_val,
+                        "stage": stage,
+                        "expected_world_id": exp_wid,
+                        "expected_world_created_at": exp_wca or None,
+                        "current_world_created_at": pinned_wca or None,
+                        "reason": (
+                            "world_deleted" if not pinned_exists else "world_incarnation_mismatch"
+                        ),
+                    },
+                )
+            if get_world_switch_generation(db) == pinned_gen_before:
+                stable_pinned_wca = pinned_wca
+                pinned_stable = True
+                break
+        if not pinned_stable:
+            logger.info(
+                "Chat image aborted at stage=%s because pinned world generation remained unstable "
+                "across seqlock retries: message_id=%s expected=(%s, %s)",
+                stage,
+                msg_id_val,
+                exp_wid,
+                exp_wca or None,
+            )
+            raise AppError(
+                "ERR_STALE_WORLD_INCARNATION",
+                "世界状态正在并发变更，已取消过期的生图任务",
+                status_code=409,
+                detail={
+                    "message_id": msg_id_val,
+                    "stage": stage,
+                    "expected_world_id": exp_wid,
+                    "expected_world_created_at": exp_wca or None,
+                    "reason": "pinned_world_generation_unstable",
+                },
+            )
+        effective_wca = exp_wca or stable_pinned_wca
+
+    # 4. Pure synchronous provenance ownership evaluation (ZERO awaits after step 3).
+    if verify_target_ownership and probe is not None and not probe_is_shared:
+        target_ok, target_reason = _check_message_with_maps(
+            probe,
+            active_world_id=exp_wid,
+            active_world_created_at=effective_wca,
+            room_world_map=room_world_map,
+            scene_world_map=scene_world_map,
+            authoritative_db=is_db,
+        )
+        if not target_ok:
+            logger.info(
+                "Chat image aborted at stage=%s due to target provenance mismatch: "
+                "message_id=%s expected=(%s, %s) reason=%s",
+                stage,
+                msg_id_val,
+                exp_wid,
+                effective_wca or None,
+                target_reason,
+            )
+            raise AppError(
+                "ERR_STALE_WORLD_INCARNATION",
+                "目标消息不再属于当前世界，已取消过期的生图任务",
+                status_code=409,
+                detail={
+                    "message_id": msg_id_val,
+                    "stage": stage,
+                    "expected_world_id": exp_wid,
+                    "expected_world_created_at": effective_wca or None,
+                    "reason": target_reason,
+                },
+            )
+
+    # 5. Pure synchronous final generation barrier immediately before return (ZERO awaits).
+    if not effective_is_shared and get_world_switch_generation(db) != gen_before:
+        logger.info(
+            "Chat image aborted at stage=%s due to concurrent world switch generation bump: "
+            "message_id=%s expected=(%s, %s) gen_before=%d gen_after=%d",
+            stage,
+            msg_id_val,
+            exp_wid,
+            effective_wca or None,
+            gen_before,
+            get_world_switch_generation(db),
+        )
+        raise AppError(
+            "ERR_STALE_WORLD_INCARNATION",
+            "当前活跃世界已切换或重建，已取消过期的生图任务",
+            status_code=409,
+            detail={
+                "message_id": msg_id_val,
+                "stage": stage,
+                "expected_world_id": exp_wid,
+                "expected_world_created_at": effective_wca or None,
+            },
+        )
+
+    return exp_wid, effective_wca
+
+
+def _make_chat_image_dispatch_guard(
+    db: Any,
+    *,
+    expected_gen: int,
+    expected_world_id: str,
+    expected_world_created_at: str,
+    target_msg: dict[str, Any],
+    target_is_shared_phone: bool,
+    stage: str,
+    message_id: int | None = None,
+) -> Callable[[], Any]:
+    """Build an async pre-dispatch guard for real LLM HTTP / ImageGen provider calls.
+
+    - For world-scoped targets (``target_is_shared_phone=False``): runs a pure synchronous
+      generation fast-check, re-verifies DB incarnation & target ownership via
+      ``_verify_chat_image_world_incarnation(..., verify_target_ownership=True)``, and ends
+      with a pure synchronous generation barrier (ZERO awaits after).
+    - For ordinary shared phone targets (``target_is_shared_phone=True``): only verifies the
+      pinned world incarnation was not deleted/recreated (preserving cross-world switch exemption).
+    """
+    exp_wid = str(expected_world_id or "").strip()
+    exp_wca = str(expected_world_created_at or "").strip()
+    msg_id_val = (
+        int(message_id)
+        if message_id is not None
+        else _extract_optional_int_id(_as_dict(target_msg).get("id"))
+    )
+
+    def _assert_gen_unchanged(phase: str) -> None:
+        cur_gen = get_world_switch_generation(db)
+        if cur_gen != expected_gen:
+            logger.info(
+                "Chat image dispatch aborted at stage=%s (%s) due to world switch generation bump: "
+                "message_id=%s expected=(%s, %s) gen_before=%d gen_after=%d",
+                stage,
+                phase,
+                msg_id_val,
+                exp_wid or None,
+                exp_wca or None,
+                expected_gen,
+                cur_gen,
+            )
+            raise AppError(
+                "ERR_STALE_WORLD_INCARNATION",
+                "当前活跃世界已切换或重建，已取消过期的生图任务",
+                status_code=409,
+                detail={
+                    "message_id": msg_id_val,
+                    "stage": stage,
+                    "expected_world_id": exp_wid or None,
+                    "expected_world_created_at": exp_wca or None,
+                },
+            )
+
+    async def _guard() -> None:
+        if not target_is_shared_phone:
+            _assert_gen_unchanged("pre_verify")
+            await _verify_chat_image_world_incarnation(
+                db,
+                expected_world_id=exp_wid,
+                expected_world_created_at=exp_wca,
+                target_msg=target_msg,
+                target_is_shared_phone=False,
+                stage=stage,
+                message_id=msg_id_val,
+                verify_target_ownership=True,
+            )
+            _assert_gen_unchanged("post_verify")
+        elif exp_wid:
+            await _verify_chat_image_world_incarnation(
+                db,
+                expected_world_id=exp_wid,
+                expected_world_created_at=exp_wca,
+                target_msg=target_msg,
+                target_is_shared_phone=True,
+                stage=stage,
+                message_id=msg_id_val,
+                verify_target_ownership=False,
+            )
+
+    return _guard
+
+
+async def _filter_recent_messages_for_active_world(
+    db: Any,
+    messages: list[dict[str, Any]] | None,
+    *,
+    active_world_id: str,
+    active_world_created_at: str,
+    character_id: str = "",
+    context_label: str = "compose_image_prompt",
+) -> list[dict[str, Any]]:
+    """Defense-in-depth world provenance filter on caller-provided `recent_messages`."""
+    if not messages:
+        return []
+    raw_items = [_as_dict(m) for m in messages if m is not None]
+    if not raw_items or not active_world_id:
+        return raw_items
+
+    unique_ids = sorted(
+        {mid for item in raw_items if (mid := _extract_optional_int_id(item.get("id"))) is not None}
+    )
+    db_rows_by_id: dict[int, dict[str, Any]] = {}
+    if unique_ids and callable(getattr(db, "fetchall", None)):
+        placeholders = ",".join("?" for _ in unique_ids)
+        try:
+            db_rows = await db.fetchall(
+                f"""
+                SELECT id, channel, room_id, room_key, recalled_at, metadata_json
+                FROM timeline_messages
+                WHERE id IN ({placeholders})
+                """,
+                tuple(unique_ids),
+            )
+            db_rows_by_id = {int(r["id"]): dict(r) for r in db_rows}
+        except sqlite3.OperationalError as exc:
+            logger.debug(
+                "timeline_messages unavailable during %s world provenance check: %s",
+                context_label,
+                exc,
+            )
+
+    probe_pairs: list[tuple[dict[str, Any], bool]] = []
+    for item in raw_items:
+        mid = _extract_optional_int_id(item.get("id"))
+        db_row = db_rows_by_id.get(mid) if mid is not None else None
+        probe_pairs.append((db_row, True) if db_row is not None else (item, False))
+
+    room_world_map, scene_world_map = await _load_provenance_maps_for_messages(db, probe_pairs)
+
+    kept: list[dict[str, Any]] = []
+    for item, (probe, is_db) in zip(raw_items, probe_pairs):
+        if is_db and probe.get("recalled_at") is not None:
+            logger.info(
+                "Chat image %s dropped recalled message id=%r for character_id=%s",
+                context_label,
+                probe.get("id"),
+                character_id or "<unspecified>",
+            )
+            continue
+        ok, reason = _check_message_with_maps(
+            probe,
+            active_world_id=active_world_id,
+            active_world_created_at=active_world_created_at,
+            room_world_map=room_world_map,
+            scene_world_map=scene_world_map,
+            authoritative_db=is_db,
+        )
+        if not ok:
+            logger.info(
+                "Chat image %s dropped cross-world/orphan message id=%r seq=%r "
+                "character_id=%s active_world_id=%s (%s)",
+                context_label,
+                item.get("id"),
+                item.get("seq"),
+                character_id or "<unspecified>",
+                active_world_id,
+                reason,
+            )
+            continue
+        kept.append(item)
+    return kept
+
+
+async def _sanitize_reply_to_for_image_prompt(
+    db: Any,
+    reply_to: dict[str, Any] | None,
+    *,
+    active_world_id: str,
+    active_world_created_at: str,
+    room_key: str | None = None,
+    character_id: str | None = None,
+    context_label: str = "chat_image",
+) -> dict[str, Any] | None:
+    """Validate quoted `reply_to` against recall, room/visibility, and active world ownership.
+
+    Strips cross-world, orphan, recalled, missing, or non-visible quotes with INFO logging so
+    foreign-world context never reaches the image prompt LLM.
+    """
+    if not isinstance(reply_to, dict) or reply_to.get("recalled"):
+        return None
+
+    raw_qid = reply_to.get("id")
+    quoted_id: int | None = None
+    if raw_qid is not None and not isinstance(raw_qid, bool):
+        try:
+            quoted_id = int(raw_qid)
+        except (TypeError, ValueError):
+            logger.info(
+                "Chat image %s stripped reply_to with invalid id=%r (room_key=%r)",
+                context_label,
+                raw_qid,
+                room_key,
+            )
+            return None
+
+    if quoted_id is not None and callable(getattr(db, "fetchone", None)):
+        try:
+            qrow = await db.fetchone(
+                """
+                SELECT id, seq, channel, room_id, room_key, visible_char_ids_json,
+                       recalled_at, metadata_json
+                FROM timeline_messages
+                WHERE id = ?
+                """,
+                (quoted_id,),
+            )
+        except sqlite3.OperationalError as exc:
+            logger.debug(
+                "timeline_messages unavailable while validating reply_to id=%s (%s): %s",
+                quoted_id,
+                context_label,
+                exc,
+            )
+            return None
+        if qrow is None:
+            logger.info(
+                "Chat image %s stripped missing/deleted reply_to id=%s "
+                "(room_key=%r active_world_id=%s)",
+                context_label,
+                quoted_id,
+                room_key,
+                active_world_id,
+            )
+            return None
+        if qrow["recalled_at"] is not None:
+            logger.info(
+                "Chat image %s stripped recalled reply_to id=%s (room_key=%r)",
+                context_label,
+                quoted_id,
+                room_key,
+            )
+            return None
+        q_room_key = str(qrow["room_key"] or "").strip()
+        if room_key and q_room_key and q_room_key != str(room_key).strip():
+            logger.info(
+                "Chat image %s stripped cross-room reply_to id=%s "
+                "(target_room_key=%r quote_room_key=%r)",
+                context_label,
+                quoted_id,
+                room_key,
+                q_room_key,
+            )
+            return None
+        if character_id:
+            try:
+                parsed_vis = json.loads(qrow["visible_char_ids_json"] or "[]")
+            except (TypeError, ValueError):
+                parsed_vis = []
+            if not isinstance(parsed_vis, list) or character_id not in {
+                str(v) for v in parsed_vis if v
+            }:
+                logger.info(
+                    "Chat image %s stripped non-visible reply_to id=%s for character_id=%s",
+                    context_label,
+                    quoted_id,
+                    character_id,
+                )
+                return None
+        if active_world_id:
+            ok, reason = await _check_single_message_world_ownership(
+                db,
+                dict(qrow),
+                active_world_id=active_world_id,
+                active_world_created_at=active_world_created_at,
+                authoritative_db=True,
+            )
+            if not ok:
+                logger.info(
+                    "Chat image %s stripped cross-world/orphan reply_to id=%s "
+                    "(room_key=%r active_world_id=%s reason=%s)",
+                    context_label,
+                    quoted_id,
+                    room_key,
+                    active_world_id,
+                    reason,
+                )
+                return None
+        return dict(reply_to)
+
+    if active_world_id:
+        ok, reason = await _check_single_message_world_ownership(
+            db,
+            reply_to,
+            active_world_id=active_world_id,
+            active_world_created_at=active_world_created_at,
+            authoritative_db=False,
+        )
+        if not ok:
+            logger.info(
+                "Chat image %s stripped cross-world/orphan inline reply_to "
+                "(active_world_id=%s reason=%s)",
+                context_label,
+                active_world_id,
+                reason,
+            )
+            return None
+    return dict(reply_to)
+
+
+async def _load_room_info(
+    db: Database,
+    room_id: str | None,
+    char_id: str,
+    *,
+    active_world_id: str | None = None,
+) -> dict[str, Any] | None:
+    target_world = str(active_world_id or "").strip()
+
+    async def _fetch_room(rid: str) -> dict[str, Any] | None:
+        row = await db.fetchone(
+            """
+            SELECT r.id AS room_id,
+                   r.name AS room_name,
+                   r.description AS room_description,
+                   r.bg_prompt AS room_bg_prompt,
+                   tp.id AS place_id,
+                   tp.name AS place_name,
+                   tp.description AS place_description,
+                   tp.world_id AS world_id,
+                   w.created_at AS world_created_at
+            FROM rooms r
+            JOIN town_places tp ON tp.id = r.place_id
+            LEFT JOIN worlds w ON w.id = tp.world_id
+            WHERE r.id = ?
+            """,
+            (rid,),
+        )
+        return dict(row) if row is not None else None
+
+    explicit_room_id = (room_id or "").strip()
+    if explicit_room_id:
+        explicit_info = await _fetch_room(explicit_room_id)
+        if explicit_info is not None:
+            room_wid = str(explicit_info.get("world_id") or "").strip()
+            if not target_world or not room_wid or room_wid == target_world:
+                return explicit_info
+            logger.info(
+                "Chat image _load_room_info ignored cross-world incidental room_id=%s "
+                "(room_world_id=%s active_world_id=%s char=%s); falling back to current room",
+                explicit_room_id,
+                room_wid,
+                target_world,
+                char_id,
+            )
+
+    if char_id:
         state_row = await db.fetchone(
             "SELECT room_id FROM character_states WHERE character_id = ?",
             (char_id,),
         )
         if state_row is not None and state_row["room_id"]:
-            effective_room_id = str(state_row["room_id"]).strip()
+            fallback_rid = str(state_row["room_id"]).strip()
+            if fallback_rid and fallback_rid != explicit_room_id:
+                fallback_info = await _fetch_room(fallback_rid)
+                if fallback_info is not None:
+                    fb_wid = str(fallback_info.get("world_id") or "").strip()
+                    if not target_world or not fb_wid or fb_wid == target_world:
+                        return fallback_info
+                    logger.info(
+                        "Chat image _load_room_info skipped cross-world state room_id=%s "
+                        "(room_world_id=%s active_world_id=%s char=%s)",
+                        fallback_rid,
+                        fb_wid,
+                        target_world,
+                        char_id,
+                    )
 
-    if not effective_room_id:
-        return None
-
-    row = await db.fetchone(
-        """
-        SELECT r.id AS room_id,
-               r.name AS room_name,
-               r.description AS room_description,
-               r.bg_prompt AS room_bg_prompt,
-               tp.id AS place_id,
-               tp.name AS place_name,
-               tp.description AS place_description
-        FROM rooms r
-        JOIN town_places tp ON tp.id = r.place_id
-        WHERE r.id = ?
-        """,
-        (effective_room_id,),
-    )
-    return dict(row) if row is not None else None
+    return None
 
 
 async def _load_recent_visible_messages(
@@ -3967,32 +5270,170 @@ async def _load_recent_visible_messages(
     character_id: str,
     upto_seq: int | None,
     limit: int = 6,
+    active_world_id: str | None = None,
+    active_world_created_at: str | None = None,
 ) -> list[dict[str, Any]]:
-    conditions = ["tm.room_key = ?", "tm.recalled_at IS NULL"]
-    params: list[Any] = [room_key]
-    if upto_seq is not None and upto_seq > 0:
-        conditions.append("tm.seq <= ?")
-        params.append(int(upto_seq))
+    target_limit = max(1, int(limit))
+    resolved_world_id = str(active_world_id or "").strip()
+    if not resolved_world_id:
+        resolved_world_id, resolved_world_created_at = await _resolve_active_world_context(db)
+    elif active_world_created_at is None:
+        resolved_world_created_at = await load_world_created_at(db, resolved_world_id)
+    else:
+        resolved_world_created_at = str(active_world_created_at).strip()
+
+    base_conditions = ["tm.room_key = ?", "tm.recalled_at IS NULL"]
+    base_params: list[Any] = [room_key]
+    if upto_seq is not None and int(upto_seq) > 0:
+        base_conditions.append("tm.seq <= ?")
+        base_params.append(int(upto_seq))
     if character_id:
-        conditions.append(
+        base_conditions.append(
             "EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)"
         )
-        params.append(character_id)
-    params.append(max(1, int(limit)))
+        base_params.append(character_id)
 
-    rows = await db.fetchall(
-        f"""
-        SELECT tm.id, tm.seq, tm.sender_type, tm.sender_id, tm.content, tm.created_at,
-               c.name AS sender_name
-        FROM timeline_messages tm
-        LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
-        WHERE {" AND ".join(conditions)}
-        ORDER BY tm.seq DESC
-        LIMIT ?
-        """,
-        params,
-    )
-    return [dict(r) for r in reversed(rows)]
+    page_size = max(target_limit * 4, 24)
+    cursor_before_seq: int | None = None
+    kept_desc: list[dict[str, Any]] = []
+    dropped_count = 0
+
+    while len(kept_desc) < target_limit:
+        conditions = list(base_conditions)
+        params = list(base_params)
+        if cursor_before_seq is not None:
+            conditions.append("tm.seq < ?")
+            params.append(cursor_before_seq)
+        params.append(page_size)
+
+        rows = await db.fetchall(
+            f"""
+            SELECT tm.id, tm.seq, tm.channel, tm.room_id, tm.room_key,
+                   tm.sender_type, tm.sender_id, tm.content,
+                   tm.reply_to_message_id, tm.metadata_json, tm.created_at,
+                   c.name AS sender_name
+            FROM timeline_messages tm
+            LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
+            WHERE {" AND ".join(conditions)}
+            ORDER BY tm.seq DESC
+            LIMIT ?
+            """,
+            params,
+        )
+        if not rows:
+            break
+
+        page_dicts = [dict(r) for r in rows]
+        if resolved_world_id:
+            room_world_map, scene_world_map = await _load_provenance_maps_for_messages(
+                db, [(item, True) for item in page_dicts]
+            )
+            for item in page_dicts:
+                ok, reason = _check_message_with_maps(
+                    item,
+                    active_world_id=resolved_world_id,
+                    active_world_created_at=resolved_world_created_at,
+                    room_world_map=room_world_map,
+                    scene_world_map=scene_world_map,
+                    authoritative_db=True,
+                )
+                if not ok:
+                    dropped_count += 1
+                    logger.info(
+                        "Chat image _load_recent_visible_messages dropped cross-world/orphan message "
+                        "id=%r seq=%r room_key=%r character_id=%s active_world_id=%s (%s)",
+                        item.get("id"),
+                        item.get("seq"),
+                        item.get("room_key"),
+                        character_id or "<unspecified>",
+                        resolved_world_id,
+                        reason,
+                    )
+                    continue
+                kept_desc.append(item)
+                if len(kept_desc) >= target_limit:
+                    break
+        else:
+            kept_desc.extend(page_dicts[: target_limit - len(kept_desc)])
+            break
+
+        if len(rows) < page_size:
+            break
+        oldest_seq = int(rows[-1]["seq"])
+        if cursor_before_seq is not None and oldest_seq >= cursor_before_seq:
+            break
+        cursor_before_seq = oldest_seq
+
+    if dropped_count > 0:
+        logger.info(
+            "Chat image _load_recent_visible_messages excluded %d cross-world/orphan message(s) "
+            "for room_key=%r character_id=%s active_world_id=%s (kept=%d/%d)",
+            dropped_count,
+            room_key,
+            character_id or "<unspecified>",
+            resolved_world_id,
+            len(kept_desc),
+            target_limit,
+        )
+
+    # Validate any reply_to_message_id carried on kept rows against active world provenance
+    if kept_desc and resolved_world_id:
+        quoted_ids = sorted(
+            {
+                rt_id
+                for item in kept_desc
+                if (rt_id := _extract_optional_int_id(item.get("reply_to_message_id"))) is not None
+            }
+        )
+        if quoted_ids:
+            q_placeholders = ",".join("?" for _ in quoted_ids)
+            q_rows = await db.fetchall(
+                f"""
+                SELECT id, channel, room_id, room_key, recalled_at, metadata_json
+                FROM timeline_messages
+                WHERE id IN ({q_placeholders})
+                """,
+                tuple(quoted_ids),
+            )
+            q_by_id = {int(r["id"]): dict(r) for r in q_rows}
+            q_room_map, q_scene_map = await _load_provenance_maps_for_messages(
+                db, [(qd, True) for qd in q_by_id.values()]
+            )
+
+            for item in kept_desc:
+                rt_id = _extract_optional_int_id(item.get("reply_to_message_id"))
+                if rt_id is None:
+                    continue
+                qd = q_by_id.get(rt_id)
+                if qd is None or qd.get("recalled_at") is not None:
+                    logger.info(
+                        "Chat image _load_recent_visible_messages scrubbed missing/recalled "
+                        "reply_to_message_id=%s on message id=%r",
+                        rt_id,
+                        item.get("id"),
+                    )
+                    item["reply_to_message_id"] = None
+                    continue
+                q_ok, q_reason = _check_message_with_maps(
+                    qd,
+                    active_world_id=resolved_world_id,
+                    active_world_created_at=resolved_world_created_at,
+                    room_world_map=q_room_map,
+                    scene_world_map=q_scene_map,
+                    authoritative_db=True,
+                )
+                if not q_ok:
+                    logger.info(
+                        "Chat image _load_recent_visible_messages scrubbed cross-world/orphan "
+                        "reply_to_message_id=%s on message id=%r active_world_id=%s (%s)",
+                        rt_id,
+                        item.get("id"),
+                        resolved_world_id,
+                        q_reason,
+                    )
+                    item["reply_to_message_id"] = None
+
+    return list(reversed(kept_desc))
 
 
 async def _verify_message_and_epoch(
@@ -4796,7 +6237,178 @@ async def generate_image_for_message(
         )
     primary_char = dict(primary_row)
 
-    effective_mode = _resolve_effective_chat_image_mode(mode, target_msg)
+    # P1-R5-01 / P1-R6-03 / P1-R7-04: Authoritatively snapshot world incarnation & verify target ownership once.
+    effective_target_msg = dict(target_msg)
+    effective_mode = _resolve_effective_chat_image_mode(mode, effective_target_msg)
+    init_gen = get_world_switch_generation(db)
+    target_probe, target_is_db, target_is_shared_phone = await _resolve_target_provenance_probe(
+        db, effective_target_msg
+    )
+    try:
+        origin_world_id, origin_world_created_at = await _resolve_active_world_context(db)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Chat image initial active world resolution raised %s "
+            "(message_id=%s room_key=%r char=%s): %s",
+            type(exc).__name__,
+            message_id,
+            room_key,
+            char_id,
+            exc,
+        )
+        origin_world_id, origin_world_created_at = "", ""
+
+    # P1-R11-01 / P2-R12-01: On a real DB supporting `get_config`, require a complete pinned
+    # `(origin_world_id, origin_world_created_at)` incarnation BEFORE loading ANY world-dependent
+    # prompt context (including `_load_room_info()`). Ordinary shared-phone targets get one
+    # immediate recovery attempt for one-shot transient DB faults; fail closed if still incomplete.
+    has_real_world_db = db is not None and callable(getattr(db, "get_config", None))
+    has_worlds_query = has_real_world_db and callable(getattr(db, "fetchone", None))
+    origin_incomplete = (not origin_world_id) or (has_worlds_query and not origin_world_created_at)
+    if origin_incomplete and target_is_shared_phone and has_real_world_db:
+        try:
+            origin_world_id, origin_world_created_at = await _resolve_active_world_context(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Chat image shared-phone active world recovery raised %s "
+                "(message_id=%s room_key=%r char=%s): %s",
+                type(exc).__name__,
+                message_id,
+                room_key,
+                char_id,
+                exc,
+            )
+            origin_world_id, origin_world_created_at = "", ""
+        origin_incomplete = (not origin_world_id) or (has_worlds_query and not origin_world_created_at)
+
+    if origin_incomplete and (not target_is_shared_phone or has_real_world_db):
+        logger.warning(
+            "Chat image generation fail-closed: unable to confirm complete active world incarnation "
+            "for target message_id=%s room_key=%r char=%s shared_phone=%s origin=(%r, %r)",
+            message_id,
+            room_key,
+            char_id,
+            target_is_shared_phone,
+            origin_world_id,
+            origin_world_created_at,
+        )
+        err = AppError(
+            "ERR_STALE_WORLD_INCARNATION",
+            "无法确认当前活跃世界，已安全中止生图",
+            status_code=409,
+            detail={
+                "message_id": int(message_id),
+                "stage": "initial_world_resolve",
+            },
+        )
+        await _broadcast_ws(
+            ws_hub,
+            "message.image_failed",
+            {
+                "room_key": room_key,
+                "message_id": int(message_id),
+                "character_id": char_id,
+                "mode": effective_mode,
+                "error": err.message,
+            },
+        )
+        raise err
+
+    if origin_world_id:
+        target_ok, target_reason = await _check_single_message_world_ownership(
+            db,
+            target_probe,
+            active_world_id=origin_world_id,
+            active_world_created_at=origin_world_created_at,
+            authoritative_db=target_is_db,
+        )
+        if not target_ok:
+            logger.info(
+                "Chat image generation blocked for cross-world/orphan target message "
+                "id=%s room_key=%r char=%s active_world_id=%s (%s)",
+                message_id,
+                room_key,
+                char_id,
+                origin_world_id,
+                target_reason,
+            )
+            raise AppError(
+                "ERR_CROSS_WORLD_MESSAGE",
+                "该消息不属于当前活跃世界，无法生成图片",
+                status_code=409,
+                detail={
+                    "message_id": int(message_id),
+                    "active_world_id": origin_world_id,
+                    "reason": target_reason,
+                },
+            )
+        if not target_is_shared_phone and get_world_switch_generation(db) != init_gen:
+            logger.info(
+                "Chat image generation aborted due to concurrent world switch during initial check: "
+                "message_id=%s room_key=%r char=%s origin_world_id=%s",
+                message_id,
+                room_key,
+                char_id,
+                origin_world_id,
+            )
+            err = AppError(
+                "ERR_STALE_WORLD_INCARNATION",
+                "当前活跃世界已切换或重建，已取消过期的生图任务",
+                status_code=409,
+                detail={
+                    "message_id": int(message_id),
+                    "stage": "initial_world_check",
+                    "expected_world_id": origin_world_id,
+                    "expected_world_created_at": origin_world_created_at or None,
+                },
+            )
+            await _broadcast_ws(
+                ws_hub,
+                "message.image_failed",
+                {
+                    "room_key": room_key,
+                    "message_id": int(message_id),
+                    "character_id": char_id,
+                    "mode": effective_mode,
+                    "error": err.message,
+                },
+            )
+            raise err
+
+        # P1-R12-01: For ordinary shared-phone targets, ALWAYS discard pre-pin joined room_name /
+        # place_name loaded by `timeline_service.get_message()` before the origin incarnation was
+        # pinned, and re-verify `room_id` against the authoritative post-pin DB row & active world
+        # mapping (treating missing/deleted room mappings as untrusted).
+        if target_is_shared_phone:
+            effective_target_msg["room_name"] = None
+            effective_target_msg["place_name"] = None
+            post_pin_rid = str(effective_target_msg.get("room_id") or "").strip()
+            if callable(getattr(db, "fetchone", None)):
+                try:
+                    fresh_rid_row = await db.fetchone(
+                        "SELECT room_id FROM timeline_messages WHERE id = ?",
+                        (int(message_id),),
+                    )
+                    if fresh_rid_row is not None:
+                        post_pin_rid = str(fresh_rid_row["room_id"] or "").strip()
+                        effective_target_msg["room_id"] = post_pin_rid or None
+                except sqlite3.OperationalError:
+                    post_pin_rid = ""
+                    effective_target_msg["room_id"] = None
+            if post_pin_rid:
+                incidental_map = await load_room_world_map(db, [post_pin_rid])
+                incidental_wid = incidental_map.get(post_pin_rid)
+                if incidental_wid != origin_world_id:
+                    logger.info(
+                        "Chat image cleared untrusted/deleted incidental room_id=%s on shared message id=%s "
+                        "(room_world_id=%s active_world_id=%s)",
+                        post_pin_rid,
+                        message_id,
+                        incidental_wid,
+                        origin_world_id,
+                    )
+                    effective_target_msg["room_id"] = None
+
     image_kind = "chat_selfie" if effective_mode == "selfie" else "chat_scene"
     logger.info(
         "Chat image generation mode resolved: requested=%s effective=%s kind=%s message_id=%s room_key=%s char=%s",
@@ -4829,7 +6441,28 @@ async def generate_image_for_message(
     )
 
     try:
-        room_info = await _load_room_info(db, target_msg.get("room_id"), char_id)
+        # P1-R6-03 / P1-R7-04 / P2-R12-01 Fence 1: Re-verify world incarnation after async WS
+        # broadcast before any DB/LLM work, retaining the verified incarnation pair.
+        if origin_world_id or not target_is_shared_phone:
+            origin_world_id, origin_world_created_at = await _verify_chat_image_world_incarnation(
+                db,
+                expected_world_id=origin_world_id,
+                expected_world_created_at=origin_world_created_at,
+                target_msg=effective_target_msg,
+                target_is_shared_phone=target_is_shared_phone,
+                stage="post_image_generating",
+                message_id=int(message_id),
+                verify_target_ownership=not target_is_shared_phone,
+            )
+
+        room_info = await _load_room_info(
+            db,
+            effective_target_msg.get("room_id"),
+            char_id,
+            active_world_id=origin_world_id,
+        )
+        if isinstance(room_info, dict) and origin_world_created_at and not room_info.get("world_created_at"):
+            room_info = {**room_info, "world_created_at": origin_world_created_at}
 
         # Collect companion characters for multi-character scenes (with physical-room DB fallback
         # when caller omitted companion_char_ids, while preserving explicit empty list from 2A policy)
@@ -4848,11 +6481,11 @@ async def generate_image_for_message(
                     row_map = {str(r["id"]): dict(r) for r in comp_rows}
                     companion_chars = [row_map[cid] for cid in clean_comp_ids if cid in row_map]
             else:
-                is_phone_msg = _is_phone_channel(target_msg.get("channel")) or room_key.strip().lower().startswith(
+                is_phone_msg = _is_phone_channel(effective_target_msg.get("channel")) or room_key.strip().lower().startswith(
                     "phone:"
                 )
                 if not is_phone_msg:
-                    physical_room_id = str(target_msg.get("room_id") or "").strip()
+                    physical_room_id = str(effective_target_msg.get("room_id") or "").strip()
                     if not physical_room_id and room_key.startswith("room:"):
                         physical_room_id = room_key[5:].strip()
                     if not physical_room_id and isinstance(room_info, dict):
@@ -4874,19 +6507,48 @@ async def generate_image_for_message(
                                 [str(c.get("id") or "") for c in companion_chars],
                             )
 
-        local_hour, local_date = await _resolve_local_hour_and_date(db, target_msg.get("created_at"))
+        local_hour, local_date = await _resolve_local_hour_and_date(
+            db, effective_target_msg.get("created_at")
+        )
         weather_text = ""
         try:
             weather_text = (await wardrobe_store.get_town_weather(db, local_date=local_date) or "").strip()
         except Exception as exc:
             logger.warning("Chat image town weather lookup failed: %s", exc)
 
+        # Scrub any cross-world/orphan quote embedded on target_msg or passed via reply_to
+        if effective_target_msg.get("reply_to") is not None:
+            sanitized_target_rt = await _sanitize_reply_to_for_image_prompt(
+                db,
+                effective_target_msg.get("reply_to"),
+                active_world_id=origin_world_id,
+                active_world_created_at=origin_world_created_at,
+                room_key=room_key,
+                character_id=char_id,
+                context_label="generate_image_target_reply_to",
+            )
+            effective_target_msg["reply_to"] = sanitized_target_rt
+            if sanitized_target_rt is None:
+                effective_target_msg["reply_to_message_id"] = None
+
+        sanitized_reply_to = await _sanitize_reply_to_for_image_prompt(
+            db,
+            reply_to,
+            active_world_id=origin_world_id,
+            active_world_created_at=origin_world_created_at,
+            room_key=room_key,
+            character_id=char_id,
+            context_label="generate_image_for_message",
+        )
+
         recent_messages = await _load_recent_visible_messages(
             db,
             room_key=room_key,
             character_id=char_id,
-            upto_seq=target_msg.get("seq"),
+            upto_seq=effective_target_msg.get("seq"),
             limit=6,
+            active_world_id=origin_world_id,
+            active_world_created_at=origin_world_created_at,
         )
 
         # 5. Compose structured prompt with stateless route, then re-verify fences before generating image
@@ -4895,16 +6557,48 @@ async def generate_image_for_message(
             llm_client,
             mode=effective_mode,
             backend_type=backend_type,
-            target_msg=target_msg,
+            target_msg=effective_target_msg,
             primary_char=primary_char,
             companion_chars=companion_chars,
             room_info=room_info,
             weather_text=weather_text,
             local_hour=local_hour,
             recent_messages=recent_messages,
-            reply_to=reply_to,
+            reply_to=sanitized_reply_to,
+            expected_world_id=origin_world_id or None,
+            expected_world_created_at=origin_world_created_at or None,
         )
         prompt_text = composed.prompt
+
+        # P1-R10-01: Retain any world incarnation recovered during prompt composition so a
+        # transient initial world lookup error can never silently disable downstream fences or
+        # transactional attachment enforcement for shared-phone targets.
+        composed_wid = str(getattr(composed, "resolved_world_id", "") or "").strip()
+        composed_wca = str(getattr(composed, "resolved_world_created_at", "") or "").strip()
+        if not origin_world_id and composed_wid:
+            origin_world_id = composed_wid
+            origin_world_created_at = composed_wca
+        elif (
+            origin_world_id
+            and not origin_world_created_at
+            and composed_wid == origin_world_id
+            and composed_wca
+        ):
+            origin_world_created_at = composed_wca
+
+        # P1-R6-03 / P1-R7-04 / P1-R9-02 Fence 3a: Re-verify world incarnation after prompt LLM
+        # before building reference plan (including pinned world verification for shared phone).
+        if not target_is_shared_phone or origin_world_id:
+            await _verify_chat_image_world_incarnation(
+                db,
+                expected_world_id=origin_world_id,
+                expected_world_created_at=origin_world_created_at,
+                target_msg=effective_target_msg,
+                target_is_shared_phone=target_is_shared_phone,
+                stage="post_prompt",
+                message_id=int(message_id),
+                verify_target_ownership=not target_is_shared_phone,
+            )
 
         await _verify_message_and_epoch(
             db,
@@ -4983,9 +6677,62 @@ async def generate_image_for_message(
         if custom_negative_prompt and _supports_kwarg(gen_fn, "negative_prompt"):
             gen_call_kwargs["negative_prompt"] = custom_negative_prompt
 
+        # P1-R6-03 / P1-R7-04 / P1-R8-04 / P1-R9-02 Fence 3b: Final incarnation barrier strictly
+        # immediately before invoking image_gen backend plus real-provider pre_dispatch_guard
+        # (closing async get_raw_config() window inside ImageGenService.generate_image for both
+        # world-scoped targets and pinned shared-phone worlds).
+        if not target_is_shared_phone or origin_world_id:
+            pre_img_gen = get_world_switch_generation(db)
+            await _verify_chat_image_world_incarnation(
+                db,
+                expected_world_id=origin_world_id,
+                expected_world_created_at=origin_world_created_at,
+                target_msg=effective_target_msg,
+                target_is_shared_phone=target_is_shared_phone,
+                stage="pre_image_gen",
+                message_id=int(message_id),
+                verify_target_ownership=not target_is_shared_phone,
+            )
+            if _supports_kwarg(gen_fn, "pre_dispatch_guard"):
+                gen_call_kwargs["pre_dispatch_guard"] = _make_chat_image_dispatch_guard(
+                    db,
+                    expected_gen=pre_img_gen,
+                    expected_world_id=origin_world_id,
+                    expected_world_created_at=origin_world_created_at,
+                    target_msg=effective_target_msg,
+                    target_is_shared_phone=target_is_shared_phone,
+                    stage="pre_image_gen_dispatch",
+                    message_id=int(message_id),
+                )
+
         gen_result = await gen_fn(**gen_call_kwargs)
         images = gen_result.get("images") if isinstance(gen_result, dict) else None
+        generated_asset_ids: list[str] = []
+        if isinstance(images, list):
+            for img_item in images:
+                if isinstance(img_item, dict):
+                    aid = str(img_item.get("asset_id") or img_item.get("id") or "").strip()
+                    if aid and aid not in generated_asset_ids:
+                        generated_asset_ids.append(aid)
+
+        async def _unbind_generated_assets() -> None:
+            if not generated_asset_ids:
+                return
+            try:
+                placeholders = ",".join("?" for _ in generated_asset_ids)
+                await db.execute_write(
+                    f"UPDATE generated_images SET message_id = NULL WHERE id IN ({placeholders})",
+                    tuple(generated_asset_ids),
+                )
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "Failed unbinding generated_images.message_id for assets=%s after append failure: %s",
+                    generated_asset_ids,
+                    cleanup_exc,
+                )
+
         if not isinstance(images, list) or not images or not isinstance(images[0], dict):
+            await _unbind_generated_assets()
             raise AppError(
                 "ERR_IMAGE_GEN_EMPTY_RESULT",
                 "生图引擎未返回有效图片结果",
@@ -4997,6 +6744,7 @@ async def generate_image_for_message(
         first_img = images[0]
         asset_id = str(first_img.get("asset_id") or first_img.get("id") or "").strip()
         if not asset_id:
+            await _unbind_generated_assets()
             raise AppError(
                 "ERR_IMAGE_GEN_EMPTY_RESULT",
                 "生图引擎返回的图片缺少资产 ID",
@@ -5090,20 +6838,32 @@ async def generate_image_for_message(
         }
 
         try:
-            await timeline_service.append_message_attachment(int(message_id), attachment)
+            # P1-R6-03 / P1-R7-04 / P1-R9-02 Fence 4: Final incarnation barrier strictly before
+            # binding image attachment to timeline, backed by transactional expected_world_id /
+            # expected_world_created_at enforcement inside `append_message_attachment`.
+            if not target_is_shared_phone or origin_world_id:
+                await _verify_chat_image_world_incarnation(
+                    db,
+                    expected_world_id=origin_world_id,
+                    expected_world_created_at=origin_world_created_at,
+                    target_msg=effective_target_msg,
+                    target_is_shared_phone=target_is_shared_phone,
+                    stage="pre_attach",
+                    message_id=int(message_id),
+                    verify_target_ownership=not target_is_shared_phone,
+                )
+            append_fn = timeline_service.append_message_attachment
+            append_kwargs: dict[str, Any] = {}
+            if origin_world_id:
+                if _supports_kwarg(append_fn, "expected_world_id"):
+                    append_kwargs["expected_world_id"] = origin_world_id
+                if _supports_kwarg(append_fn, "expected_world_created_at"):
+                    append_kwargs["expected_world_created_at"] = origin_world_created_at or None
+            await append_fn(int(message_id), attachment, **append_kwargs)
         except Exception:
-            # Clean up generated_images.message_id binding if message was recalled concurrently
-            try:
-                await db.execute_write(
-                    "UPDATE generated_images SET message_id = NULL WHERE id = ?",
-                    (asset_id,),
-                )
-            except Exception as cleanup_exc:
-                logger.warning(
-                    "Failed unbinding generated_images.message_id for asset=%s after append failure: %s",
-                    asset_id,
-                    cleanup_exc,
-                )
+            # P2-R10-01: Unbind EVERY generated_images row produced by this operation (including
+            # secondary images in multi-image provider results) when attachment fails or is stale.
+            await _unbind_generated_assets()
             raise
 
         # 7. Broadcast WS message.image_ready

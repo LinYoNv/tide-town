@@ -11,7 +11,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   SlidersHorizontal,
   Server,
@@ -58,9 +58,16 @@ import {
   Check,
   PlugZap,
 } from 'lucide-react';
-import { api, buildApiUrl, DEFAULT_PHONE_DEBOUNCE_MS } from '../lib/api';
+import {
+  api,
+  buildApiUrl,
+  DEFAULT_CONTEXT_MAX_INPUT_TOKENS,
+  DEFAULT_PHONE_DEBOUNCE_MS,
+  validateContextMaxInputTokensInput,
+} from '../lib/api';
 import { APP_WEB_VERSION, formatAppVersion } from '../lib/appVersion';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
+import { getWorldThemeMeta } from '../lib/worldThemes';
 import type {
   AirFollowupMode,
   AuthSessionItem,
@@ -80,10 +87,10 @@ import type {
   ProviderUpsertPayload,
   StorageStatusResponse,
   SystemConfig,
+  TimeOfDay,
   UserPersona,
 } from '../lib/types';
 import { useAppStore } from '../stores/appStore';
-import { AppUpdateCard } from '../components/AppUpdateCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ImageLightbox } from '../components/ImageLightbox';
 import { ModelCombobox, type ModelComboboxGroup } from '../components/ModelCombobox';
@@ -1038,11 +1045,240 @@ function handleTabListKeyDown(e: KeyboardEvent<HTMLDivElement>) {
   scrollTabIntoView(nextTab ?? null);
 }
 
+export interface ContextCompressionFieldState {
+  contextBridgeSummaryEnabled: boolean;
+  savedContextBridgeSummary: boolean;
+  contextBridgeSummaryDirty: boolean;
+  contextMaxInputTokensInput: string;
+  contextMaxInputTokensBadInput: boolean;
+  contextMaxInputTokensTouched: boolean;
+  savedContextMaxInputTokens: number;
+  contextMaxInputTokensDirty: boolean;
+}
+
+export function createContextCompressionFieldState(
+  cfg?: Pick<SystemConfig, 'context_bridge_summary_enabled' | 'context_max_input_tokens'> | null,
+): ContextCompressionFieldState {
+  const bridgeSummary = cfg?.context_bridge_summary_enabled ?? true;
+  const maxTokens = cfg?.context_max_input_tokens ?? DEFAULT_CONTEXT_MAX_INPUT_TOKENS;
+  return {
+    contextBridgeSummaryEnabled: bridgeSummary,
+    savedContextBridgeSummary: bridgeSummary,
+    contextBridgeSummaryDirty: false,
+    contextMaxInputTokensInput: String(maxTokens),
+    contextMaxInputTokensBadInput: false,
+    contextMaxInputTokensTouched: false,
+    savedContextMaxInputTokens: maxTokens,
+    contextMaxInputTokensDirty: false,
+  };
+}
+
+export function updateContextBridgeSummaryField(
+  current: ContextCompressionFieldState,
+  nextValue: boolean,
+  serverBaseline?: boolean,
+): ContextCompressionFieldState {
+  const baseline = serverBaseline ?? current.savedContextBridgeSummary;
+  return {
+    ...current,
+    contextBridgeSummaryEnabled: nextValue,
+    savedContextBridgeSummary: baseline,
+    contextBridgeSummaryDirty: nextValue !== baseline,
+  };
+}
+
+export function updateContextMaxInputTokensField(
+  current: ContextCompressionFieldState,
+  nextRaw: string,
+  badInput: boolean,
+  serverBaseline?: number,
+): ContextCompressionFieldState {
+  const baseline = serverBaseline ?? current.savedContextMaxInputTokens;
+  const check = validateContextMaxInputTokensInput(nextRaw, badInput);
+  const nextDirty = badInput || !check.ok || check.value !== baseline;
+  return {
+    ...current,
+    contextMaxInputTokensInput: nextRaw,
+    contextMaxInputTokensBadInput: badInput,
+    savedContextMaxInputTokens: baseline,
+    contextMaxInputTokensDirty: nextDirty,
+  };
+}
+
+export function reconcileContextCompressionHydration(
+  current: ContextCompressionFieldState,
+  incoming: Pick<SystemConfig, 'context_bridge_summary_enabled' | 'context_max_input_tokens'>,
+  isFirstHydration: boolean,
+): ContextCompressionFieldState {
+  const nextServerBridgeSummary = incoming.context_bridge_summary_enabled ?? true;
+  const nextServerMaxTokens =
+    incoming.context_max_input_tokens ?? DEFAULT_CONTEXT_MAX_INPUT_TOKENS;
+
+  let nextBridgeSummary = current.contextBridgeSummaryEnabled;
+  let nextBridgeSummaryDirty = current.contextBridgeSummaryDirty;
+  if (isFirstHydration || !current.contextBridgeSummaryDirty) {
+    nextBridgeSummary = nextServerBridgeSummary;
+    nextBridgeSummaryDirty = false;
+  } else if (current.contextBridgeSummaryEnabled === nextServerBridgeSummary) {
+    nextBridgeSummaryDirty = false;
+  }
+
+  let nextMaxTokensInput = current.contextMaxInputTokensInput;
+  let nextMaxTokensBadInput = current.contextMaxInputTokensBadInput;
+  let nextMaxTokensTouched = current.contextMaxInputTokensTouched;
+  let nextMaxTokensDirty = current.contextMaxInputTokensDirty;
+  if (isFirstHydration || !current.contextMaxInputTokensDirty) {
+    nextMaxTokensInput = String(nextServerMaxTokens);
+    nextMaxTokensBadInput = false;
+    nextMaxTokensTouched = false;
+    nextMaxTokensDirty = false;
+  } else {
+    const draftCheck = validateContextMaxInputTokensInput(
+      current.contextMaxInputTokensInput,
+      current.contextMaxInputTokensBadInput,
+    );
+    if (
+      !current.contextMaxInputTokensBadInput &&
+      draftCheck.ok &&
+      draftCheck.value === nextServerMaxTokens
+    ) {
+      nextMaxTokensDirty = false;
+    }
+  }
+
+  return {
+    contextBridgeSummaryEnabled: nextBridgeSummary,
+    savedContextBridgeSummary: nextServerBridgeSummary,
+    contextBridgeSummaryDirty: nextBridgeSummaryDirty,
+    contextMaxInputTokensInput: nextMaxTokensInput,
+    contextMaxInputTokensBadInput: nextMaxTokensBadInput,
+    contextMaxInputTokensTouched: nextMaxTokensTouched,
+    savedContextMaxInputTokens: nextServerMaxTokens,
+    contextMaxInputTokensDirty: nextMaxTokensDirty,
+  };
+}
+
+export function resetContextCompressionToBaseline(
+  cfg: Pick<SystemConfig, 'context_bridge_summary_enabled' | 'context_max_input_tokens'>,
+): ContextCompressionFieldState {
+  return createContextCompressionFieldState(cfg);
+}
+
+export function reconcileContextCompressionAfterSave(
+  current: ContextCompressionFieldState,
+  persisted: {
+    context_bridge_summary_enabled: boolean;
+    context_max_input_tokens: number;
+  },
+  opts: {
+    bridgeSummaryUnchangedDuringSave: boolean;
+    maxInputTokensUnchangedDuringSave: boolean;
+  },
+): ContextCompressionFieldState {
+  let next: ContextCompressionFieldState = {
+    ...current,
+    savedContextBridgeSummary: persisted.context_bridge_summary_enabled,
+    savedContextMaxInputTokens: persisted.context_max_input_tokens,
+  };
+
+  if (opts.bridgeSummaryUnchangedDuringSave) {
+    next = {
+      ...next,
+      contextBridgeSummaryEnabled: persisted.context_bridge_summary_enabled,
+      contextBridgeSummaryDirty: false,
+    };
+  } else {
+    next = updateContextBridgeSummaryField(
+      next,
+      current.contextBridgeSummaryEnabled,
+      persisted.context_bridge_summary_enabled,
+    );
+  }
+
+  if (opts.maxInputTokensUnchangedDuringSave) {
+    next = {
+      ...next,
+      contextMaxInputTokensInput: String(persisted.context_max_input_tokens),
+      contextMaxInputTokensBadInput: false,
+      contextMaxInputTokensTouched: false,
+      contextMaxInputTokensDirty: false,
+    };
+  } else {
+    next = updateContextMaxInputTokensField(
+      next,
+      current.contextMaxInputTokensInput,
+      current.contextMaxInputTokensBadInput,
+      persisted.context_max_input_tokens,
+    );
+  }
+
+  return next;
+}
+
+export type ContextCompressionPatchResult =
+  | {
+      ok: true;
+      patch: Partial<
+        Pick<SystemConfig, 'context_bridge_summary_enabled' | 'context_max_input_tokens'>
+      >;
+      includeBridgeSummary: boolean;
+      includeMaxInputTokens: boolean;
+      validatedMaxInputTokens: number;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export function buildContextCompressionPatch(
+  state: ContextCompressionFieldState,
+): ContextCompressionPatchResult {
+  const includeBridgeSummary =
+    state.contextBridgeSummaryDirty ||
+    state.contextBridgeSummaryEnabled !== state.savedContextBridgeSummary;
+  const maxTokensCheck = validateContextMaxInputTokensInput(
+    state.contextMaxInputTokensInput,
+    state.contextMaxInputTokensBadInput,
+  );
+  const includeMaxInputTokens =
+    state.contextMaxInputTokensDirty ||
+    state.contextMaxInputTokensBadInput ||
+    !maxTokensCheck.ok ||
+    maxTokensCheck.value !== state.savedContextMaxInputTokens;
+
+  if (!maxTokensCheck.ok) {
+    return { ok: false, error: maxTokensCheck.error };
+  }
+
+  const patch: Partial<
+    Pick<SystemConfig, 'context_bridge_summary_enabled' | 'context_max_input_tokens'>
+  > = {};
+  if (includeBridgeSummary) {
+    patch.context_bridge_summary_enabled = state.contextBridgeSummaryEnabled;
+  }
+  if (includeMaxInputTokens) {
+    patch.context_max_input_tokens = maxTokensCheck.value;
+  }
+
+  return {
+    ok: true,
+    patch,
+    includeBridgeSummary,
+    includeMaxInputTokens,
+    validatedMaxInputTokens: maxTokensCheck.value,
+  };
+}
+
 export function ProvidersSettingsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const systemConfig = useAppStore((s) => s.systemConfig);
+  const activeWorld = useAppStore((s) => s.activeWorld);
+  const nightUiFollowEnabled = useAppStore((s) => s.nightUiFollowEnabled);
+  const setNightUiFollowEnabled = useAppStore((s) => s.setNightUiFollowEnabled);
+  const effectiveTod = useAppStore((s) => s.effectiveTod);
+  const todChoice = useAppStore((s) => s.todChoice);
   const characters = useAppStore((s) => s.characters);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -2390,6 +2626,13 @@ export function ProvidersSettingsPage() {
   };
 
   // --- TAB 2: PROFILE & SCENES ---
+  const nightUiFollowToggleId = useId();
+  const nightUiFollowDescId = useId();
+  const contextBridgeSummaryToggleId = useId();
+  const contextBridgeSummaryDescId = useId();
+  const contextMaxInputTokensId = useId();
+  const contextMaxInputTokensDescId = useId();
+  const contextMaxInputTokensErrorId = useId();
   const phoneCasualToggleId = useId();
   const phoneCasualDescId = useId();
   const sleepGateToggleId = useId();
@@ -2406,11 +2649,14 @@ export function ProvidersSettingsPage() {
   const newDateNoteId = useId();
 
   const userRefFileInputRef = useRef<HTMLInputElement | null>(null);
+  const contextMaxInputTokensInputRef = useRef<HTMLInputElement | null>(null);
   const selfPatchedSystemConfigRef = useRef<SystemConfig | null>(null);
   const hydratedSystemConfigOnceRef = useRef(false);
   const lastHydratedProfileCfgRef = useRef<SystemConfig | null>(null);
   const importantDatesRevRef = useRef(0);
   const holidayRevRef = useRef(0);
+  const contextBridgeSummaryRevRef = useRef(0);
+  const contextMaxInputTokensRevRef = useRef(0);
   const profileMutationInFlightRef = useRef(false);
 
   const [userName, setUserName] = useState('');
@@ -2431,6 +2677,18 @@ export function ProvidersSettingsPage() {
   const [phoneCasualMode, setPhoneCasualMode] = useState(true);
   const [historyMaxChars, setHistoryMaxChars] = useState(12000);
   const [worldbookMaxChars, setWorldbookMaxChars] = useState(2500);
+  const [contextBridgeSummaryEnabled, setContextBridgeSummaryEnabled] = useState(true);
+  const [savedContextBridgeSummary, setSavedContextBridgeSummary] = useState(true);
+  const [contextBridgeSummaryDirty, setContextBridgeSummaryDirty] = useState(false);
+  const [contextMaxInputTokensInput, setContextMaxInputTokensInput] = useState(
+    String(DEFAULT_CONTEXT_MAX_INPUT_TOKENS),
+  );
+  const [savedContextMaxInputTokens, setSavedContextMaxInputTokens] = useState(
+    DEFAULT_CONTEXT_MAX_INPUT_TOKENS,
+  );
+  const [contextMaxInputTokensBadInput, setContextMaxInputTokensBadInput] = useState(false);
+  const [contextMaxInputTokensTouched, setContextMaxInputTokensTouched] = useState(false);
+  const [contextMaxInputTokensDirty, setContextMaxInputTokensDirty] = useState(false);
   const [sleepGateEnabled, setSleepGateEnabled] = useState(false);
   const [multiCharReplyMode, setMultiCharReplyMode] = useState<MultiCharReplyMode>('serial');
   const [airMaxBotChain, setAirMaxBotChain] = useState<number>(2);
@@ -2465,6 +2723,26 @@ export function ProvidersSettingsPage() {
   importantDatesDirtyRef.current = importantDatesDirty;
   const holidayDirtyRef = useRef(holidayDirty);
   holidayDirtyRef.current = holidayDirty;
+  const contextCompressionFieldRef = useRef<ContextCompressionFieldState>({
+    contextBridgeSummaryEnabled,
+    savedContextBridgeSummary,
+    contextBridgeSummaryDirty,
+    contextMaxInputTokensInput,
+    contextMaxInputTokensBadInput,
+    contextMaxInputTokensTouched,
+    savedContextMaxInputTokens,
+    contextMaxInputTokensDirty,
+  });
+  contextCompressionFieldRef.current = {
+    contextBridgeSummaryEnabled,
+    savedContextBridgeSummary,
+    contextBridgeSummaryDirty,
+    contextMaxInputTokensInput,
+    contextMaxInputTokensBadInput,
+    contextMaxInputTokensTouched,
+    savedContextMaxInputTokens,
+    contextMaxInputTokensDirty,
+  };
   const profileDraftRef = useRef({
     userName,
     userDesc,
@@ -2497,6 +2775,54 @@ export function ProvidersSettingsPage() {
     airAllowBanter,
     airFollowupMode,
   };
+
+  const applyContextCompressionFieldState = useCallback(
+    (next: ContextCompressionFieldState) => {
+      contextCompressionFieldRef.current = next;
+      setContextBridgeSummaryEnabled(next.contextBridgeSummaryEnabled);
+      setSavedContextBridgeSummary(next.savedContextBridgeSummary);
+      setContextBridgeSummaryDirty(next.contextBridgeSummaryDirty);
+      setContextMaxInputTokensInput(next.contextMaxInputTokensInput);
+      setContextMaxInputTokensBadInput(next.contextMaxInputTokensBadInput);
+      setContextMaxInputTokensTouched(next.contextMaxInputTokensTouched);
+      setSavedContextMaxInputTokens(next.savedContextMaxInputTokens);
+      setContextMaxInputTokensDirty(next.contextMaxInputTokensDirty);
+    },
+    [],
+  );
+
+  const handleContextBridgeSummaryChange = useCallback(
+    (nextValue: boolean) => {
+      contextBridgeSummaryRevRef.current += 1;
+      const serverBaseline =
+        useAppStore.getState().systemConfig?.context_bridge_summary_enabled;
+      applyContextCompressionFieldState(
+        updateContextBridgeSummaryField(
+          contextCompressionFieldRef.current,
+          nextValue,
+          serverBaseline,
+        ),
+      );
+    },
+    [applyContextCompressionFieldState],
+  );
+
+  const handleContextMaxInputTokensChange = useCallback(
+    (nextRaw: string, badInput: boolean) => {
+      contextMaxInputTokensRevRef.current += 1;
+      const serverBaseline =
+        useAppStore.getState().systemConfig?.context_max_input_tokens;
+      applyContextCompressionFieldState(
+        updateContextMaxInputTokensField(
+          contextCompressionFieldRef.current,
+          nextRaw,
+          badInput,
+          serverBaseline,
+        ),
+      );
+    },
+    [applyContextCompressionFieldState],
+  );
 
   // C2 Account Security & Sessions
   const oldPwdId = useId();
@@ -2778,6 +3104,16 @@ export function ProvidersSettingsPage() {
       lastHydratedProfileCfgRef.current = systemConfig;
     }
 
+    // Independent field-level hydration for context compression settings so editing user bio/persona
+    // never blocks remote updates to untouched context settings (and never causes stale overwrites).
+    applyContextCompressionFieldState(
+      reconcileContextCompressionHydration(
+        contextCompressionFieldRef.current,
+        systemConfig,
+        isFirstHydration,
+      ),
+    );
+
     if (isFirstHydration || !importantDatesDirtyRef.current) {
       setImportantDates(
         Array.isArray(systemConfig.important_dates)
@@ -2793,7 +3129,7 @@ export function ProvidersSettingsPage() {
     }
 
     hydratedSystemConfigOnceRef.current = true;
-  }, [systemConfig]);
+  }, [systemConfig, applyContextCompressionFieldState]);
 
   const handleAddImportantDate = () => {
     const cleanTitle = newDateTitle.trim();
@@ -2900,8 +3236,63 @@ export function ProvidersSettingsPage() {
     );
   }, [systemConfig, multiCharReplyMode, airMaxBotChain, airAllowBanter, airFollowupMode]);
 
+  const contextMaxInputTokensValidation = useMemo(
+    () =>
+      validateContextMaxInputTokensInput(
+        contextMaxInputTokensInput,
+        contextMaxInputTokensBadInput,
+      ),
+    [contextMaxInputTokensInput, contextMaxInputTokensBadInput],
+  );
+  const showContextMaxInputTokensError =
+    !contextMaxInputTokensValidation.ok &&
+    (contextMaxInputTokensTouched || contextMaxInputTokensBadInput);
+  const showContextMaxInputTokensReset =
+    contextMaxInputTokensBadInput ||
+    !contextMaxInputTokensValidation.ok ||
+    contextMaxInputTokensValidation.value !== DEFAULT_CONTEXT_MAX_INPUT_TOKENS;
+  const contextMaxInputTokensDescribedBy = showContextMaxInputTokensError
+    ? `${contextMaxInputTokensDescId} ${contextMaxInputTokensErrorId}`
+    : contextMaxInputTokensDescId;
+
+  const activeWorldThemeMeta = useMemo(
+    () => getWorldThemeMeta(activeWorld?.theme_key),
+    [activeWorld?.theme_key],
+  );
+  const nightUiFollowStatusText = useMemo(() => {
+    const todLabelMap: Record<TimeOfDay, string> = {
+      morning: '清晨',
+      afternoon: '午后',
+      dusk: '黄昏',
+      night: '深夜',
+    };
+    if (activeWorldThemeMeta.isDark) {
+      return `当前世界「${activeWorldThemeMeta.name}」使用专属深色皮肤，全天保持深色；切回「暖纸绘本 / 青山水墨」世界后按天色生效`;
+    }
+    const todLabel = todLabelMap[effectiveTod];
+    const todSourceHint = todChoice !== 'auto' ? '（手动指定）' : '';
+    const nightPaletteLabel =
+      activeWorldThemeMeta.key === 'ink_wash' ? '月夜青墨深色' : '护眼暖夜色';
+    if (effectiveTod === 'night') {
+      return nightUiFollowEnabled
+        ? `当前天色：${todLabel}${todSourceHint} · 已自动切换${nightPaletteLabel}`
+        : `当前天色：${todLabel}${todSourceHint} · 已关闭自动联动，继续保持浅色界面`;
+    }
+    return nightUiFollowEnabled
+      ? `当前天色：${todLabel}${todSourceHint} · 入夜后将自动切换${nightPaletteLabel}`
+      : `当前天色：${todLabel}${todSourceHint} · 入夜后仍保持浅色界面`;
+  }, [activeWorldThemeMeta, effectiveTod, todChoice, nightUiFollowEnabled]);
+
   const profilePrefsDirty = useMemo(() => {
     if (!systemConfig) return false;
+    const contextBridgeDirty =
+      contextBridgeSummaryDirty ||
+      contextBridgeSummaryEnabled !== savedContextBridgeSummary;
+    const contextMaxTokensDirty =
+      contextMaxInputTokensDirty ||
+      contextMaxInputTokensBadInput ||
+      !contextMaxInputTokensValidation.ok ||
+      contextMaxInputTokensValidation.value !== savedContextMaxInputTokens;
     return (
       filterEnglishCot !== Boolean(systemConfig.aether_filter_english_cot) ||
       phoneDebounceEnabled !== Boolean(systemConfig.phone_debounce_enabled) ||
@@ -2909,6 +3300,8 @@ export function ProvidersSettingsPage() {
       phoneCasualMode !== (systemConfig.phone_casual_mode ?? true) ||
       historyMaxChars !== Number(systemConfig.history_max_chars ?? 12000) ||
       worldbookMaxChars !== Number(systemConfig.worldbook_max_chars ?? 2500) ||
+      contextBridgeDirty ||
+      contextMaxTokensDirty ||
       sleepGateEnabled !== Boolean(systemConfig.sleep_gate_enabled) ||
       multiCharPrefsDirty
     );
@@ -2920,9 +3313,47 @@ export function ProvidersSettingsPage() {
     phoneCasualMode,
     historyMaxChars,
     worldbookMaxChars,
+    contextBridgeSummaryDirty,
+    contextBridgeSummaryEnabled,
+    savedContextBridgeSummary,
+    contextMaxInputTokensDirty,
+    contextMaxInputTokensBadInput,
+    contextMaxInputTokensValidation,
+    savedContextMaxInputTokens,
     sleepGateEnabled,
     multiCharPrefsDirty,
   ]);
+
+  const handleResetProfilePrefs = useCallback(() => {
+    if (!systemConfig) return;
+    setFilterEnglishCot(Boolean(systemConfig.aether_filter_english_cot));
+    setPhoneDebounceEnabled(Boolean(systemConfig.phone_debounce_enabled));
+    setPhoneDebounceMs(Number(systemConfig.phone_debounce_ms ?? DEFAULT_PHONE_DEBOUNCE_MS));
+    setPhoneCasualMode(systemConfig.phone_casual_mode ?? true);
+    setHistoryMaxChars(Number(systemConfig.history_max_chars ?? 12000));
+    setWorldbookMaxChars(Number(systemConfig.worldbook_max_chars ?? 2500));
+    contextBridgeSummaryRevRef.current += 1;
+    contextMaxInputTokensRevRef.current += 1;
+    applyContextCompressionFieldState(resetContextCompressionToBaseline(systemConfig));
+    setSleepGateEnabled(Boolean(systemConfig.sleep_gate_enabled));
+    setMultiCharReplyMode(
+      systemConfig.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial',
+    );
+    const normalizedRelay = normalizeAirRelayConfig(
+      systemConfig as unknown as Record<string, unknown>,
+    );
+    setAirMaxBotChain(normalizedRelay.air_max_bot_chain);
+    setAirAllowBanter(normalizedRelay.air_allow_banter);
+    setAirFollowupMode(normalizedRelay.air_followup_mode);
+    // Sync hydrated baseline for reset preference fields while preserving any unsaved user_persona baseline.
+    const prevBaseline = lastHydratedProfileCfgRef.current;
+    lastHydratedProfileCfgRef.current = prevBaseline
+      ? {
+          ...systemConfig,
+          user_persona: prevBaseline.user_persona,
+        }
+      : systemConfig;
+  }, [systemConfig, applyContextCompressionFieldState]);
 
   const patchStoreUserPersonaRef = useCallback(
     (
@@ -3110,10 +3541,25 @@ export function ProvidersSettingsPage() {
   const handleSaveProfileAndPrefs = async (e: FormEvent) => {
     e.preventDefault();
     if (profileFormBusy || profileMutationInFlightRef.current) return;
+    const contextCompressionPatchResult = buildContextCompressionPatch(
+      contextCompressionFieldRef.current,
+    );
+    if (!contextCompressionPatchResult.ok) {
+      setContextMaxInputTokensTouched(true);
+      contextMaxInputTokensInputRef.current?.focus();
+      pushToast({
+        type: 'error',
+        code: 'ERR_INVALID_CONFIG',
+        message: contextCompressionPatchResult.error,
+      });
+      return;
+    }
     profileMutationInFlightRef.current = true;
     setSavingProfile(true);
     const includeImportantDates = importantDatesDirty;
     const datesSaveRev = importantDatesRevRef.current;
+    const bridgeSummarySaveRev = contextBridgeSummaryRevRef.current;
+    const maxTokensSaveRev = contextMaxInputTokensRevRef.current;
     const serializedDates = includeImportantDates
       ? serializeImportantDates(importantDates)
       : undefined;
@@ -3133,6 +3579,7 @@ export function ProvidersSettingsPage() {
         phone_casual_mode: phoneCasualMode,
         history_max_chars: Math.max(500, Math.min(100000, Number(historyMaxChars) || 12000)),
         worldbook_max_chars: Math.max(500, Math.min(100000, Number(worldbookMaxChars) || 2500)),
+        ...contextCompressionPatchResult.patch,
         sleep_gate_enabled: sleepGateEnabled,
         multi_char_reply_mode: multiCharReplyMode,
         air_max_bot_chain: airMaxBotChain,
@@ -3141,6 +3588,16 @@ export function ProvidersSettingsPage() {
         ...(includeImportantDates ? { important_dates: serializedDates } : {}),
       });
       const currentCfg = useAppStore.getState().systemConfig;
+      const persistedBridgeSummary =
+        updatedCfg.context_bridge_summary_enabled ??
+        (contextCompressionPatchResult.includeBridgeSummary
+          ? contextBridgeSummaryEnabled
+          : (currentCfg?.context_bridge_summary_enabled ?? savedContextBridgeSummary));
+      const persistedMaxTokens =
+        updatedCfg.context_max_input_tokens ??
+        (contextCompressionPatchResult.includeMaxInputTokens
+          ? contextCompressionPatchResult.validatedMaxInputTokens
+          : (currentCfg?.context_max_input_tokens ?? savedContextMaxInputTokens));
       const nextCfg: SystemConfig = currentCfg
         ? {
             ...currentCfg,
@@ -3154,6 +3611,8 @@ export function ProvidersSettingsPage() {
             phone_casual_mode: updatedCfg.phone_casual_mode ?? phoneCasualMode,
             history_max_chars: updatedCfg.history_max_chars,
             worldbook_max_chars: updatedCfg.worldbook_max_chars,
+            context_bridge_summary_enabled: persistedBridgeSummary,
+            context_max_input_tokens: persistedMaxTokens,
             sleep_gate_enabled: updatedCfg.sleep_gate_enabled,
             multi_char_reply_mode: updatedCfg.multi_char_reply_mode,
             air_max_bot_chain: updatedCfg.air_max_bot_chain,
@@ -3175,6 +3634,23 @@ export function ProvidersSettingsPage() {
       setPhoneCasualMode(nextCfg.phone_casual_mode ?? true);
       setHistoryMaxChars(Number(nextCfg.history_max_chars ?? 12000));
       setWorldbookMaxChars(Number(nextCfg.worldbook_max_chars ?? 2500));
+
+      applyContextCompressionFieldState(
+        reconcileContextCompressionAfterSave(
+          contextCompressionFieldRef.current,
+          {
+            context_bridge_summary_enabled: persistedBridgeSummary,
+            context_max_input_tokens: persistedMaxTokens,
+          },
+          {
+            bridgeSummaryUnchangedDuringSave:
+              contextBridgeSummaryRevRef.current === bridgeSummarySaveRev,
+            maxInputTokensUnchangedDuringSave:
+              contextMaxInputTokensRevRef.current === maxTokensSaveRev,
+          },
+        ),
+      );
+
       setSleepGateEnabled(Boolean(nextCfg.sleep_gate_enabled));
       setMultiCharReplyMode(
         nextCfg.multi_char_reply_mode === 'parallel' ? 'parallel' : 'serial',
@@ -3960,9 +4436,6 @@ export function ProvidersSettingsPage() {
           </button>
         </div>
       )}
-
-      {/* App Version & In-App OTA Update Card (compact, always reachable from Settings top) */}
-      <AppUpdateCard compact className="shadow-[0_2px_14px_rgba(44,37,32,0.03)]" />
 
       {/* ===================================================================== */}
       {/* TAB 1: PROVIDERS & MODEL ROUTES                                       */}
@@ -5587,6 +6060,88 @@ export function ProvidersSettingsPage() {
       {/* ===================================================================== */}
       {activeTab === 'profile' && (
         <div role="tabpanel" aria-labelledby={`${settingsTabIdPrefix}-profile`} className="space-y-5">
+          {/* Local Appearance & Night Theme Auto-Follow Card (instant localStorage apply) */}
+          <section
+            data-testid="settings-appearance-card"
+            className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-3 shadow-[0_2px_14px_rgba(44,37,32,0.04)]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#F2ECE3]">
+              <h2 className="text-base font-semibold text-[#2C2520] flex items-center gap-2">
+                <Moon className="w-4 h-4 text-[#5E836D] shrink-0" aria-hidden="true" />
+                <span>界面外观与天色联动</span>
+              </h2>
+              <span className="px-2 py-0.5 rounded-full bg-[#EEF5F0] border border-[#CFE3D6] text-[10px] font-medium text-[#355A44]">
+                本机即时生效
+              </span>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-xl bg-[#EEF5F0] border border-[#CFE3D6] text-[#355A44] flex items-center justify-center shrink-0 mt-0.5">
+                  <Moon className="w-4 h-4" aria-hidden="true" />
+                </div>
+                <div className="text-xs min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label
+                      htmlFor={nightUiFollowToggleId}
+                      className="font-semibold text-[#2C2520] cursor-pointer"
+                    >
+                      世界入夜自动切换全站深色
+                    </label>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                        nightUiFollowEnabled
+                          ? 'bg-[#EEF5F0] border-[#CFE3D6] text-[#355A44]'
+                          : 'bg-white border-[#E4DACB] text-[#7C7066]'
+                      }`}
+                    >
+                      {nightUiFollowEnabled ? '已开启' : '已关闭'}
+                    </span>
+                    {activeWorldThemeMeta.isDark && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-medium border bg-white border-[#E4DACB] text-[#7C7066]">
+                        专属深色世界
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    id={nightUiFollowDescId}
+                    className="text-[#6E6259] mt-1 space-y-1 leading-relaxed break-words"
+                  >
+                    <p
+                      data-testid="pref-night-ui-follow-status"
+                      className="font-medium text-[#534A43]"
+                    >
+                      {nightUiFollowStatusText}
+                    </p>
+                    <p>
+                      浅色世界在进入深夜时段或手动切换深夜天色时自动转为护眼深色界面；仅保存在当前设备，切换后立即可见、无需点击保存。
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 pl-10 sm:pl-0">
+                <input
+                  id={nightUiFollowToggleId}
+                  type="checkbox"
+                  role="switch"
+                  aria-checked={nightUiFollowEnabled}
+                  aria-describedby={nightUiFollowDescId}
+                  data-testid="pref-night-ui-follow"
+                  checked={nightUiFollowEnabled}
+                  onChange={() => setNightUiFollowEnabled(!nightUiFollowEnabled)}
+                  className="w-4 h-4 accent-[#5E836D] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                />
+                <span
+                  aria-hidden="true"
+                  onClick={() => setNightUiFollowEnabled(!nightUiFollowEnabled)}
+                  className="text-xs font-medium text-[#2C2520] cursor-pointer select-none"
+                >
+                  {nightUiFollowEnabled ? '已启用' : '未启用'}
+                </span>
+              </div>
+            </div>
+          </section>
+
           <form onSubmit={handleSaveProfileAndPrefs} className="space-y-5">
             {/* User Persona Card */}
             <section className="bg-white border border-[#E8E0D5] rounded-3xl p-5 sm:p-6 space-y-4 shadow-[0_2px_14px_rgba(44,37,32,0.04)]">
@@ -5868,6 +6423,175 @@ export function ProvidersSettingsPage() {
                   <input data-testid="input-worldbook-max-chars" type="number" min={500} max={100000} step={500} value={worldbookMaxChars} onChange={(e) => setWorldbookMaxChars(Number(e.target.value) || 0)} className="w-full min-w-0 rounded-lg border border-[#E8E0D5] bg-white px-3 py-2 font-mono focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]" />
                   <span className="block text-[11px] text-[#6E6259]">范围 500–100000，默认 2500 字。</span>
                 </label>
+
+                {/* Context Compression & Token Safety Budget */}
+                <div
+                  data-testid="settings-context-compression-group"
+                  className="sm:col-span-2 p-3.5 sm:p-4 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] space-y-3.5 min-w-0"
+                >
+                  <div className="text-xs min-w-0">
+                    <div className="font-semibold text-[#2C2520] flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 text-[#5E836D] shrink-0" aria-hidden="true" />
+                      <span>上下文压缩与安全上限</span>
+                    </div>
+                    <p className="text-[#6E6259] mt-0.5 leading-relaxed">
+                      控制长对话滑窗交接摘要与单次输入 Token 硬上限，兼顾连贯记忆、KV-Cache 命中与上下文安全
+                    </p>
+                  </div>
+
+                  {/* 1. Stepped Window Bridge Summary Toggle */}
+                  <div className="p-3 rounded-xl bg-[#FCFBF8] border border-[#E8E0D5] flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
+                    <div className="text-xs min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label
+                          htmlFor={contextBridgeSummaryToggleId}
+                          className="font-semibold text-[#2C2520] cursor-pointer"
+                        >
+                          阶梯滑窗前情交接摘要（context_bridge_summary_enabled）
+                        </label>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                            contextBridgeSummaryEnabled
+                              ? 'bg-[#EEF5F0] border-[#CFE3D6] text-[#355A44]'
+                              : 'bg-white border-[#E4DACB] text-[#7C7066]'
+                          }`}
+                        >
+                          {contextBridgeSummaryEnabled ? '已开启' : '已关闭'}
+                        </span>
+                      </div>
+                      <p
+                        id={contextBridgeSummaryDescId}
+                        className="text-[11px] text-[#6E6259] mt-1 leading-relaxed break-words"
+                      >
+                        仅在历史满窗滑步时由辅助模型异步压出前情交接摘要，零破坏 KV-Cache；动图与大图已自动抽帧压缩入模。
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                      <input
+                        id={contextBridgeSummaryToggleId}
+                        type="checkbox"
+                        role="switch"
+                        aria-checked={contextBridgeSummaryEnabled}
+                        aria-describedby={contextBridgeSummaryDescId}
+                        data-testid="pref-context-bridge-summary"
+                        checked={contextBridgeSummaryEnabled}
+                        disabled={profileFormBusy}
+                        onChange={(e) => handleContextBridgeSummaryChange(e.target.checked)}
+                        className="w-4 h-4 accent-[#5E836D] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                      />
+                      <span
+                        aria-hidden="true"
+                        onClick={() => {
+                          if (!profileFormBusy) {
+                            handleContextBridgeSummaryChange(!contextBridgeSummaryEnabled);
+                          }
+                        }}
+                        className={`text-xs font-medium text-[#2C2520] select-none ${
+                          profileFormBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                        }`}
+                      >
+                        {contextBridgeSummaryEnabled ? '已启用' : '未启用'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 2. Context Max Input Tokens Hard Cap */}
+                  <div className="p-3 rounded-xl bg-[#FCFBF8] border border-[#E8E0D5] space-y-2 min-w-0">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
+                        <label
+                          htmlFor={contextMaxInputTokensId}
+                          className="font-semibold text-[#2C2520]"
+                        >
+                          单次输入 Token 硬上限（context_max_input_tokens）
+                        </label>
+                        {contextMaxInputTokensValidation.ok ? (
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                              contextMaxInputTokensValidation.value === 0
+                                ? 'bg-white border-[#E4DACB] text-[#7C7066]'
+                                : 'bg-[#EEF5F0] border-[#CFE3D6] text-[#355A44]'
+                            }`}
+                          >
+                            {contextMaxInputTokensValidation.value === 0
+                              ? '已关闭硬裁剪'
+                              : `${contextMaxInputTokensValidation.value.toLocaleString()} tokens`}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-medium border bg-[#FDF0EF] border-[#F0C8C5] text-[#A63530]">
+                            数值无效
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <input
+                          ref={contextMaxInputTokensInputRef}
+                          id={contextMaxInputTokensId}
+                          name="context_max_input_tokens"
+                          type="number"
+                          inputMode="numeric"
+                          autoComplete="off"
+                          step={1}
+                          data-testid="pref-context-max-input-tokens"
+                          value={contextMaxInputTokensInput}
+                          disabled={profileFormBusy}
+                          aria-invalid={showContextMaxInputTokensError ? 'true' : undefined}
+                          aria-describedby={contextMaxInputTokensDescribedBy}
+                          onChange={(e) => {
+                            handleContextMaxInputTokensChange(
+                              e.target.value,
+                              e.target.validity.badInput,
+                            );
+                          }}
+                          onBlur={() => setContextMaxInputTokensTouched(true)}
+                          className={`w-32 min-h-[34px] pointer-coarse:min-h-11 px-2.5 py-1 rounded-lg bg-white border text-xs font-mono text-[#2C2520] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] ${
+                            showContextMaxInputTokensError
+                              ? 'border-[#A63530] bg-[#FEF5F4] focus:border-[#A63530]'
+                              : 'border-[#E8E0D5] focus:border-[#C86D4E]'
+                          }`}
+                        />
+                        <span className="text-xs text-[#6E6259]">tokens</span>
+                        {showContextMaxInputTokensReset && (
+                          <button
+                            type="button"
+                            data-testid="pref-context-max-input-tokens-reset"
+                            disabled={profileFormBusy}
+                            onClick={() => {
+                              handleContextMaxInputTokensChange(
+                                String(DEFAULT_CONTEXT_MAX_INPUT_TOKENS),
+                                false,
+                              );
+                              setContextMaxInputTokensTouched(false);
+                            }}
+                            className="min-h-[30px] pointer-coarse:min-h-11 px-2 py-1 rounded-lg bg-white hover:bg-[#F5EFE6] border border-[#E4D8C8] text-[11px] font-medium text-[#6E6259] hover:text-[#2C2520] disabled:opacity-50 motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+                          >
+                            恢复默认
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <p
+                      id={contextMaxInputTokensDescId}
+                      className="text-[11px] text-[#6E6259] leading-relaxed"
+                    >
+                      默认 {DEFAULT_CONTEXT_MAX_INPUT_TOKENS}（填 0 关闭硬裁剪，正值范围 4000 ~ 1,000,000）。单次输入超过上限时先降级旧图片，再按轮次裁剪最旧历史，防止上下文爆满。
+                    </p>
+
+                    {showContextMaxInputTokensError && (
+                      <p
+                        id={contextMaxInputTokensErrorId}
+                        role="alert"
+                        data-testid="pref-context-max-input-tokens-error"
+                        className="flex items-start gap-1.5 text-[11px] font-medium text-[#A63530] leading-relaxed"
+                      >
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                        <span>{contextMaxInputTokensValidation.error}</span>
+                      </p>
+                    )}
+                  </div>
+                </div>
 
                 <label className="flex items-start gap-3 p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#EFE8DC] cursor-pointer">
                   <input
@@ -6390,7 +7114,19 @@ export function ProvidersSettingsPage() {
                 </div>
               </div>
 
-              <div className="flex justify-end pt-2">
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                {profilePrefsDirty && (
+                  <button
+                    type="button"
+                    data-testid="reset-profile-prefs"
+                    disabled={profileFormBusy}
+                    onClick={handleResetProfilePrefs}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E4D8C8] disabled:opacity-50 text-[#534A43] text-xs font-medium cursor-pointer motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>还原偏好修改</span>
+                  </button>
+                )}
                 <button
                   type="submit"
                   data-testid="save-profile-prefs"
@@ -7330,6 +8066,24 @@ export function ProvidersSettingsPage() {
           </Suspense>
         </div>
       )}
+
+      {/* Lightweight Version & Update Jump Footer */}
+      <footer
+        data-testid="settings-version-footer"
+        className="pt-3 mt-1 border-t border-[#EFE8DC] flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-[#8C7F74]"
+      >
+        <span className="font-mono tabular-nums">
+          当前界面 {formatAppVersion(APP_WEB_VERSION)}
+        </span>
+        <span aria-hidden="true">·</span>
+        <Link
+          to="/keepalive#app-update"
+          data-testid="settings-version-footer-link"
+          className="inline-flex items-center py-1 px-1.5 rounded-lg text-[#B35B3D] hover:text-[#96452B] hover:bg-[#F5EFE6] font-medium motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]"
+        >
+          前往「保活与更新」检查更新 →
+        </Link>
+      </footer>
 
       <ConfirmDialog
         open={deleteConfirm !== null}

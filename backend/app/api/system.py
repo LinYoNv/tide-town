@@ -58,6 +58,8 @@ PUBLIC_CONFIG_KEYS: tuple[str, ...] = (
     "user_room_id",
     "history_max_turns",
     "history_max_chars",
+    "context_bridge_summary_enabled",
+    "context_max_input_tokens",
     "worldbook_max_chars",
     "vision_recent_turns",
     "phone_debounce_enabled",
@@ -107,6 +109,7 @@ _INT_LIMITS: dict[str, tuple[int, int]] = {
 
 _BOOL_KEYS = frozenset(
     {
+        "context_bridge_summary_enabled",
         "phone_debounce_enabled",
         "phone_casual_mode",
         "aether_filter_english_cot",
@@ -520,6 +523,9 @@ async def _load_public_config(db: Database) -> dict[str, Any]:
     if "town_world_prompt" not in stored and world_prompt:
         config["town_world_prompt"] = world_prompt
     config["user_persona"] = _serialize_user_persona(config.get("user_persona"))
+    config["context_bridge_summary_enabled"] = parse_bool_config(
+        config.get("context_bridge_summary_enabled"), default=True
+    )
     config["phone_casual_mode"] = parse_bool_config(config.get("phone_casual_mode"), default=True)
     config["sleep_gate_enabled"] = parse_bool_config(config.get("sleep_gate_enabled"), default=False)
     return config
@@ -790,6 +796,23 @@ async def _validate_config_entry(db: Database, key: str, value: Any) -> Any:
 
     if key == "holiday_overrides":
         return _validate_holiday_overrides(value)
+
+    if key == "context_max_input_tokens":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                "context_max_input_tokens 必须为整数（允许 0 表示关闭硬裁剪，或 4000..1000000）",
+                status_code=400,
+                detail={"key": key, "min": 4000, "max": 1_000_000, "allow_zero": True},
+            )
+        if value != 0 and not (4000 <= value <= 1_000_000):
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                "context_max_input_tokens 必须为 0（关闭硬裁剪）或 4000..1000000 范围内的整数",
+                status_code=400,
+                detail={"key": key, "min": 4000, "max": 1_000_000, "allow_zero": True},
+            )
+        return value
 
     if key in _INT_LIMITS:
         low, high = _INT_LIMITS[key]

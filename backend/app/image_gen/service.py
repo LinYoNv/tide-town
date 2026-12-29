@@ -3,8 +3,10 @@ atomic asset storage, weak ETag serving, and pinned-safe LRU cache eviction."""
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -1512,6 +1514,7 @@ class ImageGenService:
         allow_when_disabled: bool = False,
         pinned: bool = False,
         transport: Any = None,
+        pre_dispatch_guard: Callable[[], Any] | None = None,
     ) -> dict[str, Any]:
         """Generate image(s) via the active/overridden backend, persist atomically,
         record in ``generated_images``, and enforce pinned-safe LRU cache limits.
@@ -1866,6 +1869,10 @@ class ImageGenService:
             }
 
         try:
+            if pre_dispatch_guard is not None:
+                guard_res = pre_dispatch_guard()
+                if inspect.isawaitable(guard_res):
+                    await guard_res
             result = await provider.generate(req)
         except ImageGenError as exc:
             logger.warning(
@@ -1897,6 +1904,7 @@ class ImageGenService:
         self.settings.ensure_data_dirs()
         saved_images: list[dict[str, Any]] = []
         newly_created_ids: set[str] = set()
+        candidate_bound_ids: set[str] = set()
         now = utc_now_iso()
 
         # Merge provider execution metadata (especially char_reference_* runtime outcome)
@@ -1920,112 +1928,154 @@ class ImageGenService:
             character_id.strip() if isinstance(character_id, str) and character_id.strip() else None
         )
 
-        for img in result.images:
-            raw_bytes = img.data
-            if not raw_bytes:
-                continue
-            detected = detect_image_magic(raw_bytes)
-            if detected is None:
-                logger.warning(
-                    "Rejected non-image bytes returned by image_gen backend=%s head=%s",
-                    target_backend,
-                    raw_bytes[:12].hex(),
+        try:
+            for img in result.images:
+                raw_bytes = img.data
+                if not raw_bytes:
+                    continue
+                detected = detect_image_magic(raw_bytes)
+                if detected is None:
+                    logger.warning(
+                        "Rejected non-image bytes returned by image_gen backend=%s head=%s",
+                        target_backend,
+                        raw_bytes[:12].hex(),
+                    )
+                    raise AppError(
+                        "ERR_IMAGE_GEN_INVALID_IMAGE",
+                        "上游返回的数据不是有效的图片格式（仅支持 PNG/JPEG/WEBP/GIF）",
+                        status_code=502,
+                    )
+
+                mime, ext = detected
+                img_w, img_h = img.width, img.height
+                if img_w is None or img_h is None:
+                    parsed_w, parsed_h = extract_image_dimensions(raw_bytes)
+                    img_w = img_w if img_w is not None else parsed_w
+                    img_h = img_h if img_h is not None else parsed_h
+
+                asset_id = f"gen_{py_secrets.token_hex(8)}"
+                etag = _compute_weak_etag(raw_bytes)
+                byte_size = len(raw_bytes)
+                target_path = self._resolve_disk_path(asset_id, ext)
+
+                try:
+                    _atomic_write_binary(target_path, raw_bytes, mode=0o600)
+                except Exception as exc:
+                    try:
+                        target_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    logger.error("Atomic write failed for generated image %s: %r", asset_id, exc)
+                    raise AppError(
+                        "ERR_IMAGE_GEN_STORAGE_FAILED",
+                        "生成图片落盘失败",
+                        status_code=500,
+                        detail={"reason": str(exc)},
+                    ) from exc
+
+                # P2-R12-02: Register candidate asset_id BEFORE entering write_transaction so
+                # cancellation during SQLite COMMIT still triggers message_id cleanup.
+                if message_id is not None:
+                    candidate_bound_ids.add(asset_id)
+                try:
+                    async with self.db.write_transaction() as conn:
+                        await conn.execute(
+                            """
+                            INSERT INTO generated_images (
+                              id, character_id, message_id, kind, backend_type, model_id,
+                              prompt, negative_prompt, params_json, file_ext, mime,
+                              byte_size, etag, width, height, seed, pinned, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                asset_id,
+                                resolved_char_id,
+                                message_id,
+                                resolved_kind,
+                                str(result.backend or target_backend),
+                                str(result.model or resolved_model),
+                                str(result.final_prompt or effective_prompt),
+                                str(result.negative_prompt or ""),
+                                params_json,
+                                ext,
+                                mime,
+                                byte_size,
+                                etag,
+                                img_w,
+                                img_h,
+                                result.seed,
+                                1 if pinned else 0,
+                                now,
+                            ),
+                        )
+                except Exception:
+                    try:
+                        target_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+
+                self._touch_asset(asset_id, target_path)
+                newly_created_ids.add(asset_id)
+                saved_images.append(
+                    {
+                        "asset_id": asset_id,
+                        "url": f"/api/image-gen/assets/{asset_id}",
+                        "etag": etag,
+                        "width": img_w,
+                        "height": img_h,
+                        "mime_type": mime,
+                        "file_ext": ext,
+                        "bytes": byte_size,
+                    }
                 )
+
+            if not saved_images:
                 raise AppError(
-                    "ERR_IMAGE_GEN_INVALID_IMAGE",
-                    "上游返回的数据不是有效的图片格式（仅支持 PNG/JPEG/WEBP/GIF）",
+                    "ERR_IMAGE_GEN_EMPTY_RESULT",
+                    "生图引擎返回的图片数据为空",
                     status_code=502,
                 )
 
-            mime, ext = detected
-            img_w, img_h = img.width, img.height
-            if img_w is None or img_h is None:
-                parsed_w, parsed_h = extract_image_dimensions(raw_bytes)
-                img_w = img_w if img_w is not None else parsed_w
-                img_h = img_h if img_h is not None else parsed_h
+            await self.enforce_lru_limit(exclude_asset_ids=newly_created_ids)
+        except BaseException:
+            # P2-R11-01 / P2-R12-02: If a multi-image batch fails or is cancelled partway through
+            # (including cancellation arriving right at SQLite COMMIT), shield-unbind message_id on
+            # every candidate/persisted asset from this batch so query_history() never retains stale
+            # message bindings.
+            cleanup_ids = sorted(newly_created_ids | candidate_bound_ids)
+            if cleanup_ids and message_id is not None:
+                placeholders = ",".join("?" for _ in cleanup_ids)
 
-            asset_id = f"gen_{py_secrets.token_hex(8)}"
-            etag = _compute_weak_etag(raw_bytes)
-            byte_size = len(raw_bytes)
-            target_path = self._resolve_disk_path(asset_id, ext)
-
-            try:
-                _atomic_write_binary(target_path, raw_bytes, mode=0o600)
-            except Exception as exc:
-                try:
-                    target_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                logger.error("Atomic write failed for generated image %s: %r", asset_id, exc)
-                raise AppError(
-                    "ERR_IMAGE_GEN_STORAGE_FAILED",
-                    "生成图片落盘失败",
-                    status_code=500,
-                    detail={"reason": str(exc)},
-                ) from exc
-
-            try:
-                async with self.db.write_transaction() as conn:
-                    await conn.execute(
-                        """
-                        INSERT INTO generated_images (
-                          id, character_id, message_id, kind, backend_type, model_id,
-                          prompt, negative_prompt, params_json, file_ext, mime,
-                          byte_size, etag, width, height, seed, pinned, created_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            asset_id,
-                            resolved_char_id,
-                            message_id,
-                            resolved_kind,
-                            str(result.backend or target_backend),
-                            str(result.model or resolved_model),
-                            str(result.final_prompt or effective_prompt),
-                            str(result.negative_prompt or ""),
-                            params_json,
-                            ext,
-                            mime,
-                            byte_size,
-                            etag,
-                            img_w,
-                            img_h,
-                            result.seed,
-                            1 if pinned else 0,
-                            now,
-                        ),
+                async def _unbind_partial_batch() -> None:
+                    await self.db.execute_write(
+                        f"UPDATE generated_images SET message_id = NULL WHERE id IN ({placeholders})",
+                        tuple(cleanup_ids),
                     )
-            except Exception:
-                try:
-                    target_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
 
-            self._touch_asset(asset_id, target_path)
-            newly_created_ids.add(asset_id)
-            saved_images.append(
-                {
-                    "asset_id": asset_id,
-                    "url": f"/api/image-gen/assets/{asset_id}",
-                    "etag": etag,
-                    "width": img_w,
-                    "height": img_h,
-                    "mime_type": mime,
-                    "file_ext": ext,
-                    "bytes": byte_size,
-                }
-            )
-
-        if not saved_images:
-            raise AppError(
-                "ERR_IMAGE_GEN_EMPTY_RESULT",
-                "生图引擎返回的图片数据为空",
-                status_code=502,
-            )
-
-        await self.enforce_lru_limit(exclude_asset_ids=newly_created_ids)
+                cleanup_task = asyncio.ensure_future(_unbind_partial_batch())
+                while not cleanup_task.done():
+                    try:
+                        await asyncio.shield(cleanup_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception as cleanup_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed unbinding partial-batch generated_images.message_id for assets=%s: %s",
+                            cleanup_ids,
+                            cleanup_exc,
+                        )
+                        break
+                if cleanup_task.done() and not cleanup_task.cancelled():
+                    task_exc = cleanup_task.exception()
+                    if isinstance(task_exc, Exception):
+                        logger.warning(
+                            "Failed unbinding partial-batch generated_images.message_id for assets=%s: %s",
+                            cleanup_ids,
+                            task_exc,
+                        )
+            raise
 
         first_img = saved_images[0]
         return GeneratedImageResponse(

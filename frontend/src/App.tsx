@@ -23,6 +23,12 @@ import {
   shouldClearMovedNoticeOnWalkCancelled,
 } from './lib/transitNotice';
 import { isWalkIdTombstoned } from './lib/transitPhase';
+import {
+  NIGHT_UI_FOLLOW_STORAGE_KEY,
+  TOD_STORAGE_KEY,
+  readNightUiFollowEnabled,
+  readStoredTodChoice,
+} from './lib/worldThemes';
 import { townWs } from './lib/ws';
 import { useAppStore } from './stores/appStore';
 
@@ -132,7 +138,11 @@ function ScheduleRedirect() {
 function AppShell() {
   const navigate = useNavigate();
   const authStatus = useAppStore((s) => s.authStatus);
+  const systemTimezone = useAppStore((s) => s.systemConfig?.system_timezone);
   const checkAuth = useAppStore((s) => s.checkAuth);
+  const setTodChoice = useAppStore((s) => s.setTodChoice);
+  const setNightUiFollowEnabled = useAppStore((s) => s.setNightUiFollowEnabled);
+  const syncEffectiveTod = useAppStore((s) => s.syncEffectiveTod);
   const refreshWorld = useAppStore((s) => s.refreshWorld);
   const resetTransitSeqWatermarksOnReconnect = useAppStore(
     (s) => s.resetTransitSeqWatermarksOnReconnect,
@@ -156,6 +166,56 @@ function AppShell() {
   useEffect(() => {
     void checkAuth();
   }, [checkAuth]);
+
+  // Global time-of-day & night-mode synchronization:
+  // - 60s ticker so crossing 20:00 / 05:00 transitions UI automatically on any page
+  // - visibilitychange so mobile/PWA resume after background sleep refreshes sky/theme immediately
+  // - storage event so TOD choice & night-UI-follow toggle stay synced across tabs
+  useEffect(() => {
+    const timerId = window.setInterval(() => {
+      syncEffectiveTod();
+    }, 60_000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        syncEffectiveTod();
+      }
+    };
+
+    const handleStorage = (event: StorageEvent) => {
+      if (event.storageArea && event.storageArea !== window.localStorage) return;
+      if (event.key === TOD_STORAGE_KEY || event.key === null) {
+        const nextChoice = readStoredTodChoice();
+        if (useAppStore.getState().todChoice !== nextChoice) {
+          setTodChoice(nextChoice);
+        } else {
+          syncEffectiveTod();
+        }
+      }
+      if (event.key === NIGHT_UI_FOLLOW_STORAGE_KEY || event.key === null) {
+        const nextFollow = readNightUiFollowEnabled();
+        if (useAppStore.getState().nightUiFollowEnabled !== nextFollow) {
+          setNightUiFollowEnabled(nextFollow);
+        } else {
+          syncEffectiveTod();
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.clearInterval(timerId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [setTodChoice, setNightUiFollowEnabled, syncEffectiveTod]);
+
+  useEffect(() => {
+    if (systemTimezone) {
+      syncEffectiveTod();
+    }
+  }, [systemTimezone, syncEffectiveTod]);
 
   useEffect(() => {
     if (authStatus !== 'authenticated') {

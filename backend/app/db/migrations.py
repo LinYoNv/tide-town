@@ -949,6 +949,8 @@ DEFAULT_SYSTEM_CONFIG: dict[str, Any] = {
     "user_room_id": "home_living",
     "history_max_turns": 24,
     "history_max_chars": 18000,
+    "context_bridge_summary_enabled": True,
+    "context_max_input_tokens": 32000,
     "vision_recent_turns": 3,
     "phone_debounce_enabled": True,
     "phone_debounce_ms": 2200,
@@ -2651,3 +2653,9 @@ async def run_migrations(db: Database) -> None:
                 """,
                 (sid, skey, dname, section, sorder, enabled, tpl, max_chars, now),
             )
+
+        # P2-R5-01: Idempotently initialize/advance monotonic timeline_seq_hwm on startup
+        # migration so upgraded legacy DBs immediately lock their max seq before any delete.
+        sync_hwm_fn = getattr(db, "sync_timeline_seq_hwm_in_conn", None)
+        if callable(sync_hwm_fn):
+            await sync_hwm_fn(conn)

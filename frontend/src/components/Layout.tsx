@@ -146,7 +146,7 @@ const DESKTOP_NAV_GROUPS: NavGroup[] = [
       },
       {
         to: '/keepalive',
-        label: '保活诊断',
+        label: '保活与更新',
         shortLabel: '保活',
         testId: 'nav-keepalive',
         icon: Activity,
@@ -208,9 +208,9 @@ const MOBILE_MORE_GROUPS: NavGroup[] = [
       },
       {
         to: '/keepalive',
-        label: '保活诊断',
+        label: '保活与更新',
         shortLabel: '保活',
-        description: '推送连接与自检',
+        description: '推送保活 · 版本与热更新',
         testId: 'nav-keepalive-mobile',
         icon: Activity,
         badgeKey: 'update',
@@ -679,7 +679,7 @@ function AppUpdateBanner({
       className="shrink-0 bg-[#FCEEE8] border-b border-[#F0D0C2] text-[#8F4329] px-3 sm:px-4 py-1.5 flex items-center justify-between gap-2 motion-safe:transition-colors"
     >
       <Link
-        to="/keepalive"
+        to="/keepalive#app-update"
         data-testid="app-update-banner-link"
         className={`flex-1 min-w-0 flex items-center gap-2 py-1 px-1 rounded-lg hover:text-[#6E301B] motion-safe:transition-colors ${FOCUS_RING}`}
       >
@@ -1123,7 +1123,7 @@ export function Layout({ children }: { children: ReactNode }) {
       {/* Skip link for keyboard navigation (visually hidden until focused, never occupies flex space) */}
       <a
         href="#app-main-content"
-        className="visually-hidden fixed top-3 left-3 z-50 px-3.5 py-2 rounded-xl bg-[#2C2520] text-[#FFFDFA] text-xs font-semibold shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D4E]"
+        className="visually-hidden fixed top-3 left-3 z-50 px-3.5 py-2 rounded-xl bg-[#B35B3D] text-white text-xs font-semibold shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D4E]"
       >
         跳到主要内容
       </a>
@@ -1300,7 +1300,7 @@ export function Layout({ children }: { children: ReactNode }) {
                   </div>
                 </button>
                 <ChevronRight
-                  className="world-brand-subtitle w-3.5 h-3.5 text-[#B5A89D] shrink-0"
+                  className="world-brand-subtitle w-3.5 h-3.5 text-[#9C8F84] shrink-0"
                   aria-hidden="true"
                 />
                 <span className="inline-flex items-center gap-1.5 min-w-0">

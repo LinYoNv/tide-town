@@ -138,6 +138,8 @@ export interface SystemConfig {
   history_max_turns: number;
   history_max_chars: number;
   vision_recent_turns: number;
+  context_bridge_summary_enabled?: boolean;
+  context_max_input_tokens?: number;
   phone_debounce_enabled: boolean;
   phone_debounce_ms: number;
   phone_casual_mode?: boolean;

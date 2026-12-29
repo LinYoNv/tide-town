@@ -1,4 +1,4 @@
-import type { RoomRole, WorldSummary, WorldThemeKey } from './types';
+import type { RoomRole, TimeOfDay, TimeOfDayChoice, WorldSummary, WorldThemeKey } from './types';
 
 export interface WorldThemeMeta {
   key: WorldThemeKey;
@@ -80,40 +80,377 @@ export function getWorldThemeMeta(value: unknown): WorldThemeMeta {
 
 export type ThemeSurfaceMode = 'dark' | 'light';
 
+export const TOD_STORAGE_KEY = 'rp_town_tod_choice';
+export const NIGHT_UI_FOLLOW_STORAGE_KEY = 'rp_town_night_ui_follow';
 export const WORLD_THEME_STORAGE_KEY = 'rp_town_last_world_theme';
+export const LAST_WORLD_ID_STORAGE_KEY = 'rp_town_last_world_id';
+export const LAST_WORLD_TOD_OVERRIDE_STORAGE_KEY = 'rp_town_last_world_tod_override';
+export const LAST_EFFECTIVE_TOD_STORAGE_KEY = 'rp_town_last_effective_tod';
+export const LAST_TZ_STORAGE_KEY = 'rp_town_last_tz';
 
-export function resolveThemeSurfaceMode(themeKey: unknown): ThemeSurfaceMode {
-  return getWorldThemeMeta(themeKey).isDark ? 'dark' : 'light';
+export interface StoredWorldTodOverride {
+  worldId: string;
+  tod: TimeOfDay;
 }
 
-function syncCachedWorldTheme(themeKey: WorldThemeKey | null): void {
+function isValidTimeOfDay(value: unknown): value is TimeOfDay {
+  return value === 'morning' || value === 'afternoon' || value === 'dusk' || value === 'night';
+}
+
+function isValidTimeOfDayChoice(value: unknown): value is TimeOfDayChoice {
+  return value === 'auto' || isValidTimeOfDay(value);
+}
+
+function getSafeLocalStorage(): Storage | null {
   try {
-    if (typeof window === 'undefined') return;
-    const storage = window.localStorage;
+    if (typeof window === 'undefined') return null;
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function getLocalClockInfo(
+  tz: string,
+  now: Date = new Date(),
+): { label: string; autoTod: TimeOfDay } {
+  const trimmedTz = typeof tz === 'string' ? tz.trim() : '';
+  let hour = now.getHours();
+  let timeText = '';
+  let formattedWithTz = false;
+
+  if (trimmedTz) {
+    try {
+      const parts = new Intl.DateTimeFormat('zh-CN', {
+        timeZone: trimmedTz,
+        weekday: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(now);
+      const weekday = parts.find((p) => p.type === 'weekday')?.value ?? '';
+      const hStr = parts.find((p) => p.type === 'hour')?.value ?? '12';
+      const mStr = parts.find((p) => p.type === 'minute')?.value ?? '00';
+      const parsedHour = Number.parseInt(hStr, 10);
+      if (Number.isFinite(parsedHour)) {
+        hour = ((parsedHour % 24) + 24) % 24;
+        const hh = String(hour).padStart(2, '0');
+        timeText = weekday ? `${weekday} ${hh}:${mStr}` : `${hh}:${mStr}`;
+        formattedWithTz = true;
+      }
+    } catch {
+      // Invalid timezone string — safely fall back to local clock below.
+    }
+  }
+
+  if (!formattedWithTz) {
+    hour = now.getHours();
+    timeText = now.toLocaleTimeString('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  }
+
+  let autoTod: TimeOfDay = 'afternoon';
+  if (hour >= 5 && hour < 11) autoTod = 'morning';
+  else if (hour >= 11 && hour < 17) autoTod = 'afternoon';
+  else if (hour >= 17 && hour < 20) autoTod = 'dusk';
+  else autoTod = 'night';
+
+  return { label: timeText, autoTod };
+}
+
+export function readStoredTodChoice(): TimeOfDayChoice {
+  try {
+    const storage = getSafeLocalStorage();
+    const raw = storage?.getItem(TOD_STORAGE_KEY);
+    if (isValidTimeOfDayChoice(raw)) {
+      return raw;
+    }
+  } catch {
+    // Ignore storage read failures.
+  }
+  return 'auto';
+}
+
+export function writeStoredTodChoice(choice: TimeOfDayChoice): void {
+  const safeChoice: TimeOfDayChoice = isValidTimeOfDayChoice(choice) ? choice : 'auto';
+  try {
+    const storage = getSafeLocalStorage();
+    storage?.setItem(TOD_STORAGE_KEY, safeChoice);
+  } catch {
+    // Ignore storage write failures.
+  }
+}
+
+export function readNightUiFollowEnabled(): boolean {
+  try {
+    const storage = getSafeLocalStorage();
+    const raw = storage?.getItem(NIGHT_UI_FOLLOW_STORAGE_KEY);
+    if (raw === null || raw === undefined) return true;
+    const normalized = raw.trim().toLowerCase();
+    return normalized !== '0' && normalized !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function writeNightUiFollowEnabled(enabled: boolean): void {
+  try {
+    const storage = getSafeLocalStorage();
+    storage?.setItem(NIGHT_UI_FOLLOW_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage write failures.
+  }
+}
+
+export function extractWorldTodOverride(
+  world: { map_config?: { time_of_day_override?: unknown } | null } | null | undefined,
+): TimeOfDay | null {
+  const raw = world?.map_config?.time_of_day_override;
+  return isValidTimeOfDay(raw) ? raw : null;
+}
+
+export function readStoredWorldThemeKey(): WorldThemeKey | null {
+  try {
+    const storage = getSafeLocalStorage();
+    const raw = storage?.getItem(WORLD_THEME_STORAGE_KEY);
+    return isValidWorldThemeKey(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readStoredWorldId(): string | null {
+  try {
+    const storage = getSafeLocalStorage();
+    const raw = storage?.getItem(LAST_WORLD_ID_STORAGE_KEY)?.trim();
+    return raw ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readStoredWorldTodOverride(expectedWorldId?: string | null): TimeOfDay | null {
+  try {
+    const storage = getSafeLocalStorage();
+    const raw = storage?.getItem(LAST_WORLD_TOD_OVERRIDE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const worldId = typeof record.worldId === 'string' ? record.worldId.trim() : '';
+    const tod = record.tod;
+    if (!worldId || !isValidTimeOfDay(tod)) return null;
+    const expected = typeof expectedWorldId === 'string' ? expectedWorldId.trim() : '';
+    if (expected && worldId !== expected) return null;
+    return tod;
+  } catch {
+    return null;
+  }
+}
+
+export function writeStoredWorldTodOverride(
+  worldId: string | null | undefined,
+  tod: TimeOfDay | null | undefined,
+): void {
+  try {
+    const storage = getSafeLocalStorage();
+    if (!storage) return;
+    const cleanWorldId = typeof worldId === 'string' ? worldId.trim() : '';
+    if (cleanWorldId && isValidTimeOfDay(tod)) {
+      const payload: StoredWorldTodOverride = { worldId: cleanWorldId, tod };
+      storage.setItem(LAST_WORLD_TOD_OVERRIDE_STORAGE_KEY, JSON.stringify(payload));
+    } else {
+      storage.removeItem(LAST_WORLD_TOD_OVERRIDE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage write failures.
+  }
+}
+
+export function clearStoredWorldTodOverride(): void {
+  writeStoredWorldTodOverride(null, null);
+}
+
+export function readStoredLastTz(): string | null {
+  try {
+    const storage = getSafeLocalStorage();
+    const raw = storage?.getItem(LAST_TZ_STORAGE_KEY)?.trim();
+    return raw ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveEffectiveTod(
+  choice: TimeOfDayChoice,
+  mapOverride: TimeOfDay | null | undefined,
+  tz: string,
+  now?: Date,
+): TimeOfDay {
+  if (choice !== 'auto' && isValidTimeOfDay(choice)) {
+    return choice;
+  }
+  if (isValidTimeOfDay(mapOverride)) {
+    return mapOverride;
+  }
+  return getLocalClockInfo(tz, now).autoTod;
+}
+
+export function resolveThemeSurfaceMode(
+  themeKey: unknown,
+  effectiveTod?: TimeOfDay | null,
+  nightUiFollowEnabled = true,
+): ThemeSurfaceMode {
+  if (getWorldThemeMeta(themeKey).isDark) {
+    return 'dark';
+  }
+  if (effectiveTod === 'night' && nightUiFollowEnabled) {
+    return 'dark';
+  }
+  return 'light';
+}
+
+export function resolveThemeMetaColor(
+  themeKey: WorldThemeKey,
+  surfaceMode: ThemeSurfaceMode,
+): string {
+  const safeKey = resolveWorldThemeKey(themeKey);
+  switch (safeKey) {
+    case 'cyber_neon':
+      return '#0b1120';
+    case 'starry_academy':
+      return '#12152b';
+    case 'gothic_crimson':
+      return '#151014';
+    case 'ink_wash':
+      return surfaceMode === 'dark' ? '#141d1d' : '#f3f5f0';
+    case 'warm_paper':
+    default:
+      return surfaceMode === 'dark' ? '#121a25' : '#faf7f2';
+  }
+}
+
+function syncMetaTag(name: string, content: string): void {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+    return;
+  }
+  let meta = document.querySelector(`meta[name="${name}"]`) as HTMLMetaElement | null;
+  if (!meta && document.head && typeof document.createElement === 'function') {
+    meta = document.createElement('meta');
+    meta.setAttribute('name', name);
+    document.head.appendChild(meta);
+  }
+  if (meta && typeof meta.setAttribute === 'function') {
+    meta.setAttribute('content', content);
+  }
+}
+
+function syncCachedWorldThemeState(
+  themeKey: WorldThemeKey | null,
+  worldId: string | null,
+  effectiveTod: TimeOfDay | null,
+  tz: string | null,
+): void {
+  try {
+    const storage = getSafeLocalStorage();
     if (!storage) return;
     if (themeKey) {
       storage.setItem(WORLD_THEME_STORAGE_KEY, themeKey);
+      const cleanWorldId = typeof worldId === 'string' ? worldId.trim() : '';
+      if (cleanWorldId) {
+        storage.setItem(LAST_WORLD_ID_STORAGE_KEY, cleanWorldId);
+      }
     } else {
       storage.removeItem(WORLD_THEME_STORAGE_KEY);
+      storage.removeItem(LAST_WORLD_ID_STORAGE_KEY);
+      storage.removeItem(LAST_WORLD_TOD_OVERRIDE_STORAGE_KEY);
+    }
+    if (effectiveTod) {
+      storage.setItem(LAST_EFFECTIVE_TOD_STORAGE_KEY, effectiveTod);
+    }
+    const cleanTz = typeof tz === 'string' ? tz.trim() : '';
+    if (cleanTz) {
+      storage.setItem(LAST_TZ_STORAGE_KEY, cleanTz);
     }
   } catch {
     // Ignore storage failures (private browsing / disabled storage / restricted webviews).
   }
 }
 
+export interface ApplyWorldThemeOptions {
+  effectiveTod?: TimeOfDay | null;
+  nightUiFollowEnabled?: boolean;
+  tz?: string | null;
+}
+
 export function applyWorldThemeToDocument(
-  world: Pick<WorldSummary, 'name' | 'theme_key'> | null | undefined,
+  world:
+    | (Pick<WorldSummary, 'name' | 'theme_key'> &
+        Partial<Pick<WorldSummary, 'id' | 'map_config'>>)
+    | null
+    | undefined,
+  opts?: ApplyWorldThemeOptions,
 ): void {
   if (typeof document === 'undefined') return;
+  const root = document.documentElement;
   const themeKey = resolveWorldThemeKey(world?.theme_key);
-  const surfaceMode = resolveThemeSurfaceMode(themeKey);
-  document.documentElement.dataset.worldTheme = themeKey;
-  document.documentElement.dataset.themeMode = surfaceMode;
-  document.documentElement.style.colorScheme = surfaceMode;
+
+  // Defensive fallback: only explicit `effectiveTod: null` clears `data-tod`.
+  // Omitting `opts` or `opts.effectiveTod` preserves active TOD / stored preferences instead of flashing daytime.
+  let effectiveTod: TimeOfDay | null;
+  if (opts?.effectiveTod === null) {
+    effectiveTod = null;
+  } else if (isValidTimeOfDay(opts?.effectiveTod)) {
+    effectiveTod = opts.effectiveTod;
+  } else {
+    const storedChoice = readStoredTodChoice();
+    const worldOverride =
+      world && world.map_config !== undefined
+        ? extractWorldTodOverride(world)
+        : world
+          ? readStoredWorldTodOverride(world.id ?? readStoredWorldId())
+          : null;
+    const domTod = root.dataset.tod;
+    if (storedChoice !== 'auto') {
+      effectiveTod = storedChoice;
+    } else if (worldOverride) {
+      effectiveTod = worldOverride;
+    } else if (isValidTimeOfDay(domTod)) {
+      effectiveTod = domTod;
+    } else {
+      const fallbackTz = opts?.tz ?? readStoredLastTz() ?? '';
+      effectiveTod = resolveEffectiveTod(storedChoice, null, fallbackTz);
+    }
+  }
+
+  const nightUiFollowEnabled = opts?.nightUiFollowEnabled ?? readNightUiFollowEnabled();
+  const surfaceMode = resolveThemeSurfaceMode(themeKey, effectiveTod, nightUiFollowEnabled);
+  const metaColor = resolveThemeMetaColor(themeKey, surfaceMode);
+
+  root.dataset.worldTheme = themeKey;
+  if (effectiveTod) {
+    root.dataset.tod = effectiveTod;
+  } else {
+    delete root.dataset.tod;
+  }
+  root.dataset.themeMode = surfaceMode;
+  root.style.colorScheme = surfaceMode;
   // Clear pre-hydration inline canvas overrides so world-themes.css tokens drive runtime switching cleanly.
-  document.documentElement.style.backgroundColor = '';
-  document.documentElement.style.color = '';
-  syncCachedWorldTheme(world ? themeKey : null);
+  root.style.backgroundColor = '';
+  root.style.color = '';
+
+  syncMetaTag('color-scheme', surfaceMode);
+  syncMetaTag('theme-color', metaColor);
+  syncCachedWorldThemeState(
+    world ? themeKey : null,
+    world?.id ?? null,
+    effectiveTod,
+    opts?.tz ?? null,
+  );
+
   const worldName = world?.name?.trim();
   document.title = worldName ? `${worldName} · Tide Town` : '潮汐小镇 · Tide Town';
 }

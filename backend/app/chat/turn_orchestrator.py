@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import re
+import sqlite3
 import time
 import uuid
 from collections.abc import Sequence
@@ -40,6 +41,7 @@ from app.chat.post_turn_decision import (
     has_active_decision_route_safe,
 )
 from app.chat.timeline_service import TimelineService
+from app.chat.window_summary import invalidate_bridge_summary_in_conn
 from app.chat.voice_tag import (
     VOICE_MAX_CHARS_DEFAULT,
     VOICE_MAX_SECONDS_DEFAULT,
@@ -53,7 +55,9 @@ from app.chat.voice_tag import (
     parse_voice_tags,
 )
 from app.config import AppError, Settings
+from app.db import database as _db_mod
 from app.db.database import Database, utc_now_iso
+from app.db.migrations import BUILTIN_TIDE_TOWN_WORLD_ID
 from app.image_gen import chat_image as _chat_image_mod
 from app.image_gen.chat_image import (
     detect_chat_image_intent,
@@ -61,7 +65,19 @@ from app.image_gen.chat_image import (
     resolve_chat_image_target,
 )
 from app.llm.decision_client import DecisionQuestion
-from app.prompt.composer import ComposedPrompt, PromptComposer, format_voice_directive
+from app.prompt.composer import (
+    ComposedPrompt,
+    PromptComposer,
+    check_msg_world_ownership,
+    enforce_final_context_budget,
+    extract_msg_authoritative_room_id,
+    extract_msg_directed_scene_ids,
+    format_voice_directive,
+    is_ordinary_shared_phone_message,
+    load_directed_scene_world_map,
+    load_room_world_map,
+    resolve_active_world_context,
+)
 from app.world.encounter_service import (
     EncounterTriggerContext,
     build_encounter_cue,
@@ -77,6 +93,127 @@ from app.world.rest_gate import (
 from app.world.state_service import classify_emotion_target
 
 logger = logging.getLogger(__name__)
+
+
+def _get_world_switch_generation(db: Any) -> int:
+    """Read synchronous world-switch generation counter from Database (0 fallback for stubs)."""
+    fn = getattr(_db_mod, "get_world_switch_generation", None)
+    if callable(fn):
+        try:
+            return int(fn(db))
+        except Exception:  # noqa: BLE001
+            return 0
+    method = getattr(db, "get_world_switch_generation", None)
+    if callable(method):
+        try:
+            return int(method())
+        except Exception:  # noqa: BLE001
+            return 0
+    return 0
+
+
+def _parse_active_world_id_json(raw: Any) -> str:
+    """Decode `system_config.value_json` for `active_world_id`, defaulting to `tide_town`."""
+    if raw is None:
+        return BUILTIN_TIDE_TOWN_WORLD_ID
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return BUILTIN_TIDE_TOWN_WORLD_ID
+        try:
+            parsed = json.loads(cleaned)
+        except (TypeError, ValueError):
+            return cleaned
+        if isinstance(parsed, str) and parsed.strip():
+            return parsed.strip()
+        return BUILTIN_TIDE_TOWN_WORLD_ID
+    return BUILTIN_TIDE_TOWN_WORLD_ID
+
+
+def _extract_preserve_world_metadata(
+    target_meta: Any,
+    *,
+    world_guarded: bool,
+    origin_world_id: str | None,
+    origin_world_created_at: str | None,
+) -> dict[str, Any] | None:
+    """Extract immutable world provenance fields to preserve across regenerate replacements.
+
+    Returns ``None`` for ordinary unguarded shared phone DM/group messages so they remain
+    completely untagged and cross-world exempt.
+    """
+    if not world_guarded:
+        return None
+    preserved: dict[str, Any] = {}
+    if isinstance(target_meta, dict):
+        for str_key in ("world_id", "world_created_at", "directed_scene_id", "directed_role"):
+            raw_val = target_meta.get(str_key)
+            if raw_val is not None and not isinstance(raw_val, bool):
+                cleaned_val = str(raw_val).strip()
+                if cleaned_val:
+                    preserved[str_key] = cleaned_val
+        if "directed_report" in target_meta and bool(target_meta.get("directed_report")):
+            preserved["directed_report"] = True
+        if "directed_user_present" in target_meta and isinstance(
+            target_meta.get("directed_user_present"), bool
+        ):
+            preserved["directed_user_present"] = bool(target_meta["directed_user_present"])
+
+    clean_wid = str(origin_world_id or "").strip()
+    clean_wca = (
+        str(origin_world_created_at).strip()
+        if isinstance(origin_world_created_at, str) and origin_world_created_at.strip()
+        else ""
+    )
+    if clean_wid:
+        preserved["world_id"] = clean_wid
+    if clean_wca:
+        preserved["world_created_at"] = clean_wca
+    return preserved or None
+
+
+def _merge_preserve_world_metadata(
+    base_meta: dict[str, Any] | None,
+    preserve_meta: dict[str, Any] | None,
+    *,
+    world_guarded: bool = False,
+    origin_world_id: str | None = None,
+    origin_world_created_at: str | None = None,
+    channel: str = "",
+    room_key: str = "",
+) -> dict[str, Any] | None:
+    """Merge immutable world provenance into message metadata without downgrading guarded turns."""
+    merged: dict[str, Any] = {}
+    if isinstance(base_meta, dict) and base_meta:
+        merged.update(base_meta)
+    if isinstance(preserve_meta, dict) and preserve_meta:
+        for pk, pv in preserve_meta.items():
+            if pv is None:
+                continue
+            if pk in ("world_id", "world_created_at", "directed_scene_id", "directed_report"):
+                # Keep immutable world provenance authoritative
+                merged[pk] = pv
+            elif pk not in merged or merged[pk] is None:
+                merged[pk] = pv
+
+    clean_wid = str(origin_world_id or "").strip()
+    clean_wca = (
+        str(origin_world_created_at).strip()
+        if isinstance(origin_world_created_at, str) and origin_world_created_at.strip()
+        else ""
+    )
+    if world_guarded and clean_wid:
+        # Ensure world-guarded phone:dm:* / phone:group turns always carry world_id so
+        # TimelineService.append_message never classifies them as ordinary shared phone messages.
+        if is_ordinary_shared_phone_message(
+            channel=channel,
+            room_key=room_key,
+            metadata=merged or None,
+        ):
+            merged["world_id"] = clean_wid
+            if clean_wca:
+                merged["world_created_at"] = clean_wca
+    return merged or None
 
 # Complete/closing phrases that must ALWAYS fire immediately with 0 debounce (never suppressed/skipped).
 _COMPLETE_CLOSING_RE = re.compile(
@@ -1951,6 +2088,522 @@ class TurnOrchestrator:
                     type(exc).__name__,
                 )
 
+    async def _resolve_row_world_maps(
+        self,
+        rows: Sequence[Any],
+        *,
+        active_world_id: str,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Batch-load `(room_world_map, scene_world_map)` for `timeline_messages` rows."""
+        if not active_world_id or not rows:
+            return {}, {}
+        room_ids: set[str] = set()
+        scene_ids: set[str] = set()
+        for r in rows:
+            row_probe = {
+                "channel": r["channel"],
+                "room_id": r["room_id"],
+                "room_key": r["room_key"],
+                "metadata_json": r["metadata_json"],
+            }
+            if not is_ordinary_shared_phone_message(row_probe, authoritative_db=True):
+                rid = extract_msg_authoritative_room_id(row_probe)
+                if rid:
+                    room_ids.add(rid)
+            sids, _ = extract_msg_directed_scene_ids(row_probe, authoritative_db=True)
+            scene_ids.update(sids)
+        room_world_map = await load_room_world_map(self.db, room_ids) if room_ids else {}
+        scene_world_map = (
+            await load_directed_scene_world_map(self.db, scene_ids) if scene_ids else {}
+        )
+        return room_world_map, scene_world_map
+
+    @staticmethod
+    def _row_matches_active_world(
+        row: Any,
+        *,
+        active_world_id: str,
+        active_world_created_at: str | None,
+        room_world_map: dict[str, str],
+        scene_world_map: dict[str, str],
+        reject_null_room_for_room_scoped: bool = True,
+    ) -> tuple[bool, str]:
+        """Authoritative active-world incarnation check for a `timeline_messages` row.
+
+        Ordinary shared phone DM/group messages (`phone:dm:*` / `phone:group` with no
+        `world_id` / `directed_scene_id`) always pass. Room/backstage rows with `room_id IS NULL`
+        are rejected as orphan boundaries even when room slugs are reused across worlds or
+        recreated rooms.
+        """
+        if not active_world_id:
+            return True, ""
+        row_keys = set(row.keys())
+        row_dict = {
+            "id": int(row["id"]) if "id" in row_keys and row["id"] is not None else 0,
+            "channel": row["channel"],
+            "room_id": row["room_id"],
+            "room_key": row["room_key"],
+            "metadata_json": row["metadata_json"],
+        }
+        if is_ordinary_shared_phone_message(row_dict, authoritative_db=True):
+            return True, ""
+
+        if reject_null_room_for_room_scoped:
+            row_ch = str(row["channel"] or "").strip()
+            row_rk = str(row["room_key"] or "").strip()
+            row_rid = str(row["room_id"] or "").strip()
+            is_room_scoped = bool(
+                row_ch in ("in_person", "backstage")
+                or row_rk.startswith(("room:", "backstage:"))
+            )
+            if is_room_scoped and not row_rid:
+                return (
+                    False,
+                    f"orphan_null_room_id: channel={row_ch!r} room_key={row_rk!r} room_id=None",
+                )
+
+        return check_msg_world_ownership(
+            row_dict,
+            target_world_id=active_world_id,
+            target_world_created_at=active_world_created_at,
+            room_world_map=room_world_map,
+            scene_world_map=scene_world_map,
+            authoritative_db=True,
+        )
+
+    async def _snapshot_room_world_incarnation(
+        self,
+        *,
+        channel: str,
+        room_key: str,
+        room_id: str | None,
+        metadata: dict[str, Any] | None = None,
+        allow_room_key_slug_fallback: bool = True,
+    ) -> tuple[bool, str | None, str | None, str | None]:
+        """Snapshot `(is_guarded, world_id, world_created_at, verified_room_id)` before LLM / persist.
+
+        - Ordinary shared phone messages (`phone:dm:*` / `phone:group` with no explicit `world_id`
+          or `directed_scene_id`) return `(False, None, None, None)` and remain exempt.
+        - Room-scoped turns (`channel in ('in_person', 'backstage')` or `room_key` starting with
+          `'room:'` / `'backstage:'`) resolve `rooms JOIN town_places JOIN worlds` synchronously;
+          missing/deleted rooms return `(True, None, None, None)` so callers fail closed before LLM.
+          When `allow_room_key_slug_fallback=False`, ONLY authoritative `room_id` is accepted so
+          an orphan `room_id IS NULL` row can NEVER resolve another world's room via `room_key` slug.
+        - Non-room explicitly world-tagged turns (`metadata.world_id`, `metadata.directed_scene_id`,
+          or `phone:peer:*`) resolve `worlds.created_at` synchronously.
+        """
+        ch_clean = str(channel or "").strip()
+        rk_clean = str(room_key or "").strip()
+        rid_clean = str(room_id or "").strip()
+        meta_dict = metadata if isinstance(metadata, dict) else None
+
+        if is_ordinary_shared_phone_message(
+            channel=ch_clean,
+            room_key=rk_clean,
+            metadata=meta_dict,
+        ):
+            return False, None, None, None
+
+        is_room_turn = bool(
+            ch_clean in ("in_person", "backstage")
+            or rk_clean.startswith(("room:", "backstage:"))
+        )
+        if is_room_turn:
+            target_rid = rid_clean
+            if not target_rid and allow_room_key_slug_fallback:
+                if rk_clean.startswith("room:"):
+                    target_rid = rk_clean[len("room:") :].strip()
+                elif rk_clean.startswith("backstage:"):
+                    target_rid = rk_clean[len("backstage:") :].strip()
+            if not target_rid:
+                return True, None, None, None
+            row = await self.db.fetchone(
+                """
+                SELECT tp.world_id AS world_id, w.created_at AS world_created_at
+                FROM rooms r
+                JOIN town_places tp ON tp.id = r.place_id
+                JOIN worlds w ON w.id = tp.world_id
+                WHERE r.id = ?
+                """,
+                (target_rid,),
+            )
+            if row is None:
+                return True, None, None, None
+            wid = str(row["world_id"] or "").strip() or None
+            wca = str(row["world_created_at"] or "").strip() or None
+            if wid is None:
+                return True, None, None, None
+            return True, wid, wca, target_rid
+
+        explicit_wid = ""
+        if meta_dict is not None:
+            raw_wid = meta_dict.get("world_id")
+            if raw_wid is not None and not isinstance(raw_wid, bool):
+                explicit_wid = str(raw_wid).strip()
+
+        scene_id = ""
+        if meta_dict is not None:
+            raw_sid = meta_dict.get("directed_scene_id")
+            if raw_sid is not None and not isinstance(raw_sid, bool):
+                scene_id = str(raw_sid).strip()
+        if not scene_id and rk_clean.startswith("phone:peer:"):
+            scene_id = rk_clean[len("phone:peer:") :].strip()
+
+        if not explicit_wid and scene_id:
+            smap = await load_directed_scene_world_map(self.db, [scene_id])
+            explicit_wid = smap.get(scene_id, "")
+
+        if explicit_wid or scene_id:
+            if not explicit_wid:
+                return True, None, None, None
+            wrow = await self.db.fetchone(
+                "SELECT id, created_at FROM worlds WHERE id = ?",
+                (explicit_wid,),
+            )
+            if wrow is None:
+                return True, None, None, None
+            wca = str(wrow["created_at"] or "").strip() or None
+            return True, str(wrow["id"]).strip(), wca, None
+
+        return False, None, None, None
+
+    async def _verify_active_world_incarnation(
+        self,
+        *,
+        expected_world_id: str | None,
+        expected_world_created_at: str | None = None,
+        channel: str = "",
+        room_key: str = "",
+        room_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        allow_room_key_slug_fallback: bool = True,
+    ) -> tuple[bool, str]:
+        """Atomically verify active world + room/scene incarnation in ONE SQLite query plus a sync generation barrier."""
+        exp_wid = str(expected_world_id or "").strip()
+        exp_wca = (
+            str(expected_world_created_at).strip()
+            if isinstance(expected_world_created_at, str) and expected_world_created_at.strip()
+            else ""
+        )
+        if not exp_wid:
+            return False, "missing_expected_world_id"
+
+        # P1-R7-03: Snapshot synchronous world-switch generation BEFORE the single SQLite read.
+        gen_before = _get_world_switch_generation(self.db)
+
+        ch_clean = str(channel or "").strip()
+        rk_clean = str(room_key or "").strip()
+        rid_clean = str(room_id or "").strip()
+        meta_dict = metadata if isinstance(metadata, dict) else None
+
+        is_room_turn = bool(
+            ch_clean in ("in_person", "backstage")
+            or rk_clean.startswith(("room:", "backstage:"))
+        )
+        target_rid = ""
+        if is_room_turn:
+            target_rid = rid_clean
+            if not target_rid and allow_room_key_slug_fallback:
+                if rk_clean.startswith("room:"):
+                    target_rid = rk_clean[len("room:") :].strip()
+                elif rk_clean.startswith("backstage:"):
+                    target_rid = rk_clean[len("backstage:") :].strip()
+            if not target_rid:
+                return False, "missing_room_id"
+        elif rid_clean and not is_ordinary_shared_phone_message(
+            channel=ch_clean,
+            room_key=rk_clean,
+            metadata=meta_dict,
+        ):
+            target_rid = rid_clean
+            is_room_turn = True
+
+        scene_id = ""
+        meta_wid_matches_exp = False
+        if not is_room_turn:
+            if meta_dict is not None:
+                raw_meta_wid = meta_dict.get("world_id")
+                if raw_meta_wid is not None and not isinstance(raw_meta_wid, bool):
+                    meta_wid = str(raw_meta_wid).strip()
+                    if meta_wid:
+                        if meta_wid != exp_wid:
+                            return (
+                                False,
+                                f"metadata_world_id={meta_wid!r}!=expected_world_id={exp_wid!r}",
+                            )
+                        meta_wid_matches_exp = True
+                raw_meta_wca = meta_dict.get("world_created_at")
+                if exp_wca and raw_meta_wca is not None and not isinstance(raw_meta_wca, bool):
+                    meta_wca = str(raw_meta_wca).strip()
+                    if meta_wca and meta_wca != exp_wca:
+                        return (
+                            False,
+                            f"metadata_world_created_at={meta_wca!r}!=expected_world_created_at={exp_wca!r}",
+                        )
+                raw_sid = meta_dict.get("directed_scene_id")
+                if raw_sid is not None and not isinstance(raw_sid, bool):
+                    scene_id = str(raw_sid).strip()
+            if not scene_id and rk_clean.startswith("phone:peer:"):
+                scene_id = rk_clean[len("phone:peer:") :].strip()
+
+        try:
+            if is_room_turn:
+                row = await self.db.fetchone(
+                    """
+                    SELECT
+                      (SELECT value_json FROM system_config WHERE key = 'active_world_id') AS active_world_json,
+                      w.id AS world_id,
+                      w.created_at AS world_created_at,
+                      r.id AS room_id,
+                      tp.world_id AS room_world_id
+                    FROM (SELECT 1 AS _one) _anchor
+                    LEFT JOIN worlds w ON w.id = ?
+                    LEFT JOIN rooms r ON r.id = ?
+                    LEFT JOIN town_places tp ON tp.id = r.place_id
+                    """,
+                    (exp_wid, target_rid),
+                )
+            elif scene_id:
+                row = await self.db.fetchone(
+                    """
+                    SELECT
+                      (SELECT value_json FROM system_config WHERE key = 'active_world_id') AS active_world_json,
+                      w.id AS world_id,
+                      w.created_at AS world_created_at,
+                      ds.scene_id AS scene_id,
+                      ds.world_id AS scene_world_id
+                    FROM (SELECT 1 AS _one) _anchor
+                    LEFT JOIN worlds w ON w.id = ?
+                    LEFT JOIN directed_scenes ds ON ds.scene_id = ?
+                    """,
+                    (exp_wid, scene_id),
+                )
+            else:
+                row = await self.db.fetchone(
+                    """
+                    SELECT
+                      (SELECT value_json FROM system_config WHERE key = 'active_world_id') AS active_world_json,
+                      w.id AS world_id,
+                      w.created_at AS world_created_at
+                    FROM (SELECT 1 AS _one) _anchor
+                    LEFT JOIN worlds w ON w.id = ?
+                    """,
+                    (exp_wid,),
+                )
+        except sqlite3.OperationalError as exc:
+            logger.warning(
+                "World incarnation verification SQL failed (fail-closed): "
+                "expected_world_id=%s room_key=%s room_id=%s err=%s",
+                exp_wid,
+                rk_clean,
+                target_rid or None,
+                exc,
+            )
+            return False, f"verify_sql_error:{type(exc).__name__}"
+
+        if row is None:
+            return False, "verify_empty_row"
+
+        live_active_wid = _parse_active_world_id_json(row["active_world_json"])
+        if not live_active_wid or live_active_wid != exp_wid:
+            return (
+                False,
+                f"active_world_id={live_active_wid!r}!=expected_world_id={exp_wid!r}",
+            )
+
+        world_row_id = str(row["world_id"] or "").strip()
+        live_active_wca = str(row["world_created_at"] or "").strip()
+        if not world_row_id:
+            return False, f"world_deleted:{exp_wid}"
+        if exp_wca and live_active_wca != exp_wca:
+            return (
+                False,
+                f"active_world_created_at={live_active_wca!r}!=expected_world_created_at={exp_wca!r}",
+            )
+
+        if is_room_turn:
+            found_rid = str(row["room_id"] or "").strip()
+            room_wid = str(row["room_world_id"] or "").strip()
+            if not found_rid:
+                return False, f"room_deleted:{target_rid}"
+            if room_wid != exp_wid:
+                return (
+                    False,
+                    f"room_world_id={room_wid!r}!=expected_world_id={exp_wid!r}",
+                )
+        elif scene_id:
+            found_sid = str(row["scene_id"] or "").strip()
+            scene_wid = str(row["scene_world_id"] or "").strip()
+            if found_sid:
+                if scene_wid != exp_wid:
+                    return (
+                        False,
+                        f"scene_world_id={scene_wid!r}!=expected_world_id={exp_wid!r}",
+                    )
+            elif not meta_wid_matches_exp:
+                return False, f"scene_deleted_without_world_id:{scene_id}"
+
+        # P1-R7-03: Final pure-synchronous generation barrier closing any concurrent switch race.
+        gen_after = _get_world_switch_generation(self.db)
+        if gen_after != gen_before:
+            return False, f"world_switch_generation_changed:{gen_before}->{gen_after}"
+        return True, ""
+
+    async def _validate_regenerate_target_world_ownership(
+        self,
+        *,
+        message_id: int,
+    ) -> tuple[str, str | None, bool, str | None, str | None, str | None]:
+        """Authoritatively validate regenerate target ownership against the active world incarnation.
+
+        Returns `(active_world_id, active_world_created_at, is_world_guarded, origin_world_id,
+        origin_world_created_at, verified_room_id)`. Rejects cross-world, stale-incarnation, or
+        `room_id IS NULL` orphan targets with 409 `ERR_CROSS_WORLD_MESSAGE`. Ordinary shared phone
+        DM/group messages remain exempt.
+        """
+        gen_before = _get_world_switch_generation(self.db)
+        raw_row = await self.db.fetchone(
+            """
+            SELECT id, seq, channel, room_id, room_key, metadata_json, recalled_at
+            FROM timeline_messages
+            WHERE id = ?
+            """,
+            (int(message_id),),
+        )
+        if raw_row is None:
+            raise AppError(
+                "ERR_MESSAGE_NOT_FOUND",
+                f"消息不存在：{message_id}",
+                status_code=404,
+                detail={"message_id": message_id},
+            )
+
+        active_world_id, active_world_created_at = await resolve_active_world_context(self.db)
+        rmap, smap = await self._resolve_row_world_maps(
+            [raw_row],
+            active_world_id=active_world_id,
+        )
+        ok_world, world_reason = self._row_matches_active_world(
+            raw_row,
+            active_world_id=active_world_id,
+            active_world_created_at=active_world_created_at,
+            room_world_map=rmap,
+            scene_world_map=smap,
+            reject_null_room_for_room_scoped=True,
+        )
+        if not ok_world:
+            logger.info(
+                "Blocked cross-world/orphan regenerate target: message_id=%s room_key=%s "
+                "room_id=%s active_world_id=%s active_world_created_at=%s reason=%s",
+                message_id,
+                raw_row["room_key"],
+                raw_row["room_id"],
+                active_world_id,
+                active_world_created_at,
+                world_reason,
+            )
+            raise AppError(
+                "ERR_CROSS_WORLD_MESSAGE",
+                "该消息不属于当前世界，无法重新生成",
+                status_code=409,
+                detail={
+                    "message_id": int(message_id),
+                    "room_key": raw_row["room_key"],
+                    "room_id": raw_row["room_id"],
+                    "active_world_id": active_world_id or None,
+                    "reason": world_reason,
+                },
+            )
+
+        raw_meta: dict[str, Any] | None = None
+        raw_meta_json = raw_row["metadata_json"]
+        if isinstance(raw_meta_json, str) and raw_meta_json.strip():
+            try:
+                parsed_meta = json.loads(raw_meta_json)
+                if isinstance(parsed_meta, dict):
+                    raw_meta = parsed_meta
+            except ValueError:
+                raw_meta = None
+
+        (
+            regen_world_guarded,
+            regen_origin_world_id,
+            regen_origin_world_created_at,
+            regen_verified_room_id,
+        ) = await self._snapshot_room_world_incarnation(
+            channel=str(raw_row["channel"] or ""),
+            room_key=str(raw_row["room_key"] or ""),
+            room_id=raw_row["room_id"],
+            metadata=raw_meta,
+            allow_room_key_slug_fallback=False,
+        )
+        if regen_world_guarded and (
+            not regen_origin_world_id
+            or (active_world_id and regen_origin_world_id != active_world_id)
+            or (
+                active_world_created_at
+                and (regen_origin_world_created_at or "") != active_world_created_at
+            )
+        ):
+            logger.info(
+                "Blocked regenerate (unverified/mismatched world incarnation): "
+                "message_id=%s room_key=%s room_id=%s origin=(%s, %s) active=(%s, %s)",
+                message_id,
+                raw_row["room_key"],
+                raw_row["room_id"],
+                regen_origin_world_id,
+                regen_origin_world_created_at,
+                active_world_id,
+                active_world_created_at,
+            )
+            raise AppError(
+                "ERR_CROSS_WORLD_MESSAGE",
+                "该消息不属于当前世界，无法重新生成",
+                status_code=409,
+                detail={
+                    "message_id": int(message_id),
+                    "room_key": raw_row["room_key"],
+                    "room_id": raw_row["room_id"],
+                    "active_world_id": active_world_id or None,
+                    "origin_world_id": regen_origin_world_id,
+                    "reason": "incarnation_mismatch_or_missing_room",
+                },
+            )
+
+        if regen_world_guarded:
+            gen_after = _get_world_switch_generation(self.db)
+            if gen_after != gen_before:
+                logger.info(
+                    "Blocked regenerate target validation (concurrent world switch during validation): "
+                    "message_id=%s room_key=%s room_id=%s gen=%d->%d",
+                    message_id,
+                    raw_row["room_key"],
+                    raw_row["room_id"],
+                    gen_before,
+                    gen_after,
+                )
+                raise AppError(
+                    "ERR_CROSS_WORLD_MESSAGE",
+                    "该消息不属于当前世界，无法重新生成",
+                    status_code=409,
+                    detail={
+                        "message_id": int(message_id),
+                        "room_key": raw_row["room_key"],
+                        "room_id": raw_row["room_id"],
+                        "active_world_id": active_world_id or None,
+                        "reason": f"world_switch_generation_changed:{gen_before}->{gen_after}",
+                    },
+                )
+
+        return (
+            active_world_id,
+            active_world_created_at,
+            regen_world_guarded,
+            regen_origin_world_id,
+            regen_origin_world_created_at,
+            regen_verified_room_id,
+        )
+
     async def _is_proactive_voice_in_cooldown(
         self,
         *,
@@ -1958,23 +2611,71 @@ class TurnOrchestrator:
         room_key: str,
         cooldown_turns: int,
     ) -> bool:
-        """Return True if any of the character's last `cooldown_turns` replies in `room_key` used proactive voice."""
+        """Return True if any of the character's last `cooldown_turns` active-world replies in `room_key` used proactive voice."""
         if cooldown_turns <= 0:
             return False
-        recent_rows = await self.db.fetchall(
-            """
-            SELECT id FROM timeline_messages
-            WHERE room_key = ? AND sender_type = 'character' AND sender_id = ? AND recalled_at IS NULL
-            ORDER BY seq DESC
-            LIMIT ?
-            """,
-            (room_key, char_id, int(cooldown_turns)),
-        )
-        if not recent_rows:
+        active_world_id, active_world_created_at = await resolve_active_world_context(self.db)
+        target_count = int(cooldown_turns)
+        page_size = max(12, target_count * 4)
+        cursor_before_seq: int | None = None
+        matched_ids: list[int] = []
+
+        while len(matched_ids) < target_count:
+            if cursor_before_seq is not None:
+                rows = await self.db.fetchall(
+                    """
+                    SELECT id, seq, channel, room_id, room_key, metadata_json
+                    FROM timeline_messages
+                    WHERE room_key = ? AND sender_type = 'character' AND sender_id = ?
+                      AND recalled_at IS NULL AND seq < ?
+                    ORDER BY seq DESC
+                    LIMIT ?
+                    """,
+                    (room_key, char_id, cursor_before_seq, page_size),
+                )
+            else:
+                rows = await self.db.fetchall(
+                    """
+                    SELECT id, seq, channel, room_id, room_key, metadata_json
+                    FROM timeline_messages
+                    WHERE room_key = ? AND sender_type = 'character' AND sender_id = ?
+                      AND recalled_at IS NULL
+                    ORDER BY seq DESC
+                    LIMIT ?
+                    """,
+                    (room_key, char_id, page_size),
+                )
+            if not rows:
+                break
+            room_world_map, scene_world_map = await self._resolve_row_world_maps(
+                rows,
+                active_world_id=active_world_id,
+            )
+            for row in rows:
+                ok_world, _reason = self._row_matches_active_world(
+                    row,
+                    active_world_id=active_world_id,
+                    active_world_created_at=active_world_created_at,
+                    room_world_map=room_world_map,
+                    scene_world_map=scene_world_map,
+                )
+                if not ok_world:
+                    continue
+                matched_ids.append(int(row["id"]))
+                if len(matched_ids) >= target_count:
+                    break
+            if len(rows) < page_size:
+                break
+            oldest_seq = int(rows[-1]["seq"])
+            if cursor_before_seq is not None and oldest_seq >= cursor_before_seq:
+                break
+            cursor_before_seq = oldest_seq
+
+        if not matched_ids:
             return False
         meta_map = await self._load_voice_meta_map()
-        for row in recent_rows:
-            meta = meta_map.get(str(row["id"]))
+        for mid in matched_ids:
+            meta = meta_map.get(str(mid))
             if isinstance(meta, dict) and meta.get("voice_source") == "llm_proactive":
                 return True
         return False
@@ -1987,15 +2688,17 @@ class TurnOrchestrator:
         trigger_message_id: int | None,
         merged_from_superseded: bool,
     ) -> tuple[str, int | None, list[dict[str, Any]]]:
-        """Resolve the triggering user text, message_id, and attachments for pre-prompt & post-turn hooks."""
+        """Resolve the triggering active-world user text, message_id, and attachments for pre-prompt & post-turn hooks."""
         latest_user_text = ""
         latest_user_msg_id: int | None = trigger_message_id
         latest_user_attachments: list[dict[str, Any]] = []
+        active_world_id, active_world_created_at = await resolve_active_world_context(self.db)
 
         if trigger_message_id is not None:
             trig_row = await self.db.fetchone(
                 """
-                SELECT id, seq, content, attachments_json, visible_char_ids_json, recalled_at
+                SELECT id, seq, channel, room_id, room_key, content, attachments_json,
+                       visible_char_ids_json, metadata_json, recalled_at
                 FROM timeline_messages
                 WHERE id = ?
                 """,
@@ -2011,6 +2714,28 @@ class TurnOrchestrator:
                         room_key,
                         trigger_message_id,
                         sorted(trig_vis),
+                    )
+                    return "", None, []
+                room_world_map, scene_world_map = await self._resolve_row_world_maps(
+                    [trig_row],
+                    active_world_id=active_world_id,
+                )
+                ok_world, world_reason = self._row_matches_active_world(
+                    trig_row,
+                    active_world_id=active_world_id,
+                    active_world_created_at=active_world_created_at,
+                    room_world_map=room_world_map,
+                    scene_world_map=scene_world_map,
+                )
+                if not ok_world:
+                    logger.info(
+                        "Blocked cross-world/orphan trigger user message in _resolve_trigger_user_context: "
+                        "char=%s room_key=%s trigger_msg=%s active_world_id=%s reason=%s",
+                        char_id,
+                        room_key,
+                        trigger_message_id,
+                        active_world_id,
+                        world_reason,
                     )
                     return "", None, []
                 latest_user_msg_id = int(trig_row["id"])
@@ -2033,37 +2758,97 @@ class TurnOrchestrator:
                     trigger_message_id,
                 )
         else:
-            latest_user_row = await self.db.fetchone(
-                """
-                SELECT id, content, attachments_json, visible_char_ids_json
-                FROM timeline_messages
-                WHERE room_key = ?
-                  AND sender_type = 'user'
-                  AND recalled_at IS NULL
-                  AND EXISTS (
-                    SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
-                    WHERE value = ?
-                  )
-                ORDER BY seq DESC
-                LIMIT 1
-                """,
-                (room_key, char_id),
-            )
-            if latest_user_row is not None:
-                row_vis = set(_parse_str_list_json(latest_user_row["visible_char_ids_json"]))
-                if char_id and char_id not in row_vis:
-                    logger.warning(
-                        "Skipped fallback user context failing visibility double-check: "
-                        "char=%s room_key=%s msg_id=%s visible=%s",
-                        char_id,
-                        room_key,
-                        latest_user_row["id"],
-                        sorted(row_vis),
+            page_size = 20
+            cursor_before_seq: int | None = None
+            selected_row: Any = None
+            while selected_row is None:
+                if cursor_before_seq is not None:
+                    cand_rows = await self.db.fetchall(
+                        """
+                        SELECT id, seq, channel, room_id, room_key, content, attachments_json,
+                               visible_char_ids_json, metadata_json
+                        FROM timeline_messages
+                        WHERE room_key = ?
+                          AND sender_type = 'user'
+                          AND recalled_at IS NULL
+                          AND seq < ?
+                          AND EXISTS (
+                            SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
+                            WHERE value = ?
+                          )
+                        ORDER BY seq DESC
+                        LIMIT ?
+                        """,
+                        (room_key, cursor_before_seq, char_id, page_size),
                     )
                 else:
-                    latest_user_text = str(latest_user_row["content"] or "")
-                    latest_user_msg_id = int(latest_user_row["id"])
-                    latest_user_attachments = _parse_attachments_json(latest_user_row["attachments_json"])
+                    cand_rows = await self.db.fetchall(
+                        """
+                        SELECT id, seq, channel, room_id, room_key, content, attachments_json,
+                               visible_char_ids_json, metadata_json
+                        FROM timeline_messages
+                        WHERE room_key = ?
+                          AND sender_type = 'user'
+                          AND recalled_at IS NULL
+                          AND EXISTS (
+                            SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
+                            WHERE value = ?
+                          )
+                        ORDER BY seq DESC
+                        LIMIT ?
+                        """,
+                        (room_key, char_id, page_size),
+                    )
+                if not cand_rows:
+                    break
+                room_world_map, scene_world_map = await self._resolve_row_world_maps(
+                    cand_rows,
+                    active_world_id=active_world_id,
+                )
+                for cand in cand_rows:
+                    row_vis = set(_parse_str_list_json(cand["visible_char_ids_json"]))
+                    if char_id and char_id not in row_vis:
+                        logger.warning(
+                            "Skipped fallback user context failing visibility double-check: "
+                            "char=%s room_key=%s msg_id=%s visible=%s",
+                            char_id,
+                            room_key,
+                            cand["id"],
+                            sorted(row_vis),
+                        )
+                        continue
+                    ok_world, world_reason = self._row_matches_active_world(
+                        cand,
+                        active_world_id=active_world_id,
+                        active_world_created_at=active_world_created_at,
+                        room_world_map=room_world_map,
+                        scene_world_map=scene_world_map,
+                    )
+                    if not ok_world:
+                        logger.info(
+                            "Filtered cross-world/orphan fallback user context: "
+                            "char=%s room_key=%s msg_id=%s seq=%s active_world_id=%s reason=%s",
+                            char_id,
+                            room_key,
+                            cand["id"],
+                            cand["seq"],
+                            active_world_id,
+                            world_reason,
+                        )
+                        continue
+                    selected_row = cand
+                    break
+                if selected_row is not None or len(cand_rows) < page_size:
+                    break
+                oldest_seq = int(cand_rows[-1]["seq"])
+                if cursor_before_seq is not None and oldest_seq >= cursor_before_seq:
+                    break
+                cursor_before_seq = oldest_seq
+
+            if selected_row is not None:
+                latest_user_text = str(selected_row["content"] or "")
+                latest_user_msg_id = int(selected_row["id"])
+                latest_user_attachments = _parse_attachments_json(selected_row["attachments_json"])
         return latest_user_text, latest_user_msg_id, latest_user_attachments
 
     async def _notify_proactive_user_message(
@@ -2880,6 +3665,145 @@ class TurnOrchestrator:
         task.add_done_callback(self._post_turn_tasks.discard)
         return task
 
+    async def _sanitize_reply_to_for_active_world(
+        self,
+        reply_to: dict[str, Any] | None,
+        *,
+        room_key: str,
+        visible_char_ids: Sequence[str] | None = None,
+        active_world_id: str | None = None,
+        active_world_created_at: str | None = None,
+        context_label: str = "secondary_context",
+    ) -> tuple[dict[str, Any] | None, set[str]]:
+        """Authoritatively verify `reply_to` against DB: exists, non-recalled, same room, visible, and active-world."""
+        if not isinstance(reply_to, dict) or reply_to.get("recalled"):
+            return None, set()
+
+        raw_qid = reply_to.get("id")
+        if raw_qid is None or isinstance(raw_qid, bool):
+            logger.info(
+                "Blocked reply_to missing valid integer id from %s (room_key=%s)",
+                context_label,
+                room_key,
+            )
+            return None, set()
+        try:
+            quoted_id = int(raw_qid)
+        except (TypeError, ValueError):
+            logger.info(
+                "Blocked reply_to invalid id=%r from %s (room_key=%s)",
+                raw_qid,
+                context_label,
+                room_key,
+            )
+            return None, set()
+        if quoted_id <= 0:
+            logger.info(
+                "Blocked reply_to non-positive id=%d from %s (room_key=%s)",
+                quoted_id,
+                context_label,
+                room_key,
+            )
+            return None, set()
+
+        clean_vis = _dedupe_str_ids(list(visible_char_ids or ()))
+        try:
+            qrow = await self.db.fetchone(
+                """
+                SELECT id, channel, room_id, room_key, metadata_json, visible_char_ids_json, recalled_at
+                FROM timeline_messages
+                WHERE id = ?
+                """,
+                (quoted_id,),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Blocked quoted reply_to id=%s from %s after DB lookup failure (room_key=%s err_type=%s)",
+                quoted_id,
+                context_label,
+                room_key,
+                type(exc).__name__,
+            )
+            return None, set()
+
+        if qrow is None:
+            logger.info(
+                "Blocked quoted reply_to id=%s from %s: message not found (room_key=%s)",
+                quoted_id,
+                context_label,
+                room_key,
+            )
+            return None, set()
+
+        qvis = set(_parse_str_list_json(qrow["visible_char_ids_json"]))
+        q_room = str(qrow["room_key"] or "").strip()
+        target_rk = str(room_key or "").strip()
+        if (
+            qrow["recalled_at"] is not None
+            or (target_rk and q_room != target_rk)
+            or (clean_vis and not all(cid in qvis for cid in clean_vis))
+        ):
+            logger.info(
+                "Blocked quoted reply_to id=%s from %s "
+                "(room_key=%s actual_room=%s recalled=%s required=%s actual=%s)",
+                quoted_id,
+                context_label,
+                room_key,
+                q_room,
+                qrow["recalled_at"] is not None,
+                clean_vis,
+                sorted(qvis),
+            )
+            return None, set()
+
+        eff_world_id = str(active_world_id or "").strip()
+        eff_world_created_at = (
+            str(active_world_created_at).strip()
+            if isinstance(active_world_created_at, str) and active_world_created_at.strip()
+            else None
+        )
+        if not eff_world_id:
+            eff_world_id, eff_world_created_at = await resolve_active_world_context(self.db)
+
+        if eff_world_id:
+            q_dict = {
+                "id": int(qrow["id"]),
+                "channel": qrow["channel"],
+                "room_id": qrow["room_id"],
+                "room_key": qrow["room_key"],
+                "metadata_json": qrow["metadata_json"],
+            }
+            q_room_world_map: dict[str, str] = {}
+            if not is_ordinary_shared_phone_message(q_dict, authoritative_db=True):
+                q_rid = extract_msg_authoritative_room_id(q_dict)
+                if q_rid:
+                    q_room_world_map = await load_room_world_map(self.db, [q_rid])
+            q_sids, _ = extract_msg_directed_scene_ids(q_dict, authoritative_db=True)
+            q_scene_world_map = (
+                await load_directed_scene_world_map(self.db, q_sids) if q_sids else {}
+            )
+            ok_world, world_reason = check_msg_world_ownership(
+                q_dict,
+                target_world_id=eff_world_id,
+                target_world_created_at=eff_world_created_at,
+                room_world_map=q_room_world_map,
+                scene_world_map=q_scene_world_map,
+                authoritative_db=True,
+            )
+            if not ok_world:
+                logger.info(
+                    "Blocked cross-world/orphan quoted reply_to id=%s from %s "
+                    "(room_key=%s active_world_id=%s reason=%s)",
+                    quoted_id,
+                    context_label,
+                    room_key,
+                    eff_world_id,
+                    world_reason,
+                )
+                return None, set()
+
+        return dict(reply_to), qvis
+
     async def _load_recent_room_messages_for_image_intent(
         self,
         *,
@@ -2889,13 +3813,13 @@ class TurnOrchestrator:
         reply_to: dict[str, Any] | None = None,
         limit: int = 4,
     ) -> list[dict[str, Any]]:
-        """Load latest 2~4 visible non-recalled messages in ``room_key`` for follow-up image intent detection."""
+        """Load latest 2~4 visible active-world non-recalled messages in ``room_key`` for follow-up image intent detection."""
         safe_limit = max(2, min(int(limit), 4))
-        conditions = ["tm.room_key = ?", "tm.recalled_at IS NULL"]
-        params: list[Any] = [room_key]
+        base_conditions = ["tm.room_key = ?", "tm.recalled_at IS NULL"]
+        base_params: list[Any] = [room_key]
         if exclude_message_id is not None:
-            conditions.append("tm.id != ?")
-            params.append(int(exclude_message_id))
+            base_conditions.append("tm.id != ?")
+            base_params.append(int(exclude_message_id))
         clean_vis = _dedupe_str_ids(list(visible_char_ids))
         if not clean_vis:
             logger.debug(
@@ -2906,62 +3830,141 @@ class TurnOrchestrator:
         # Strict visibility intersection: every target character must be in visible_char_ids_json
         # so private 1v1 messages in a shared room never leak into multi-character image-intent context.
         for cid in clean_vis:
-            conditions.append(
+            base_conditions.append(
                 "EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value = ?)"
             )
-            params.append(cid)
-        params.append(safe_limit)
+            base_params.append(cid)
 
-        try:
-            rows = await self.db.fetchall(
-                f"""
-                SELECT tm.id, tm.seq, tm.channel, tm.room_key, tm.sender_type, tm.sender_id,
-                       tm.visible_char_ids_json, tm.content, tm.created_at,
-                       c.name AS sender_name
-                FROM timeline_messages tm
-                LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
-                WHERE {" AND ".join(conditions)}
-                ORDER BY tm.seq DESC
-                LIMIT ?
-                """,
-                params,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed loading recent room messages for image intent (room_key=%s err_type=%s)",
-                room_key,
-                type(exc).__name__,
-            )
-            return []
+        active_world_id, active_world_created_at = await resolve_active_world_context(self.db)
+        page_size = max(16, safe_limit * 4)
+        cursor_before_seq: int | None = None
+        recent_desc: list[dict[str, Any]] = []
 
-        recent: list[dict[str, Any]] = []
-        for r in reversed(rows):
-            row_vis = set(_parse_str_list_json(r["visible_char_ids_json"]))
-            if not all(cid in row_vis for cid in clean_vis):
-                logger.warning(
-                    "Filtered image-intent context msg=%s failing visibility intersection (required=%s actual=%s)",
-                    r["id"],
-                    clean_vis,
-                    sorted(row_vis),
+        while True:
+            page_conditions = list(base_conditions)
+            page_params = list(base_params)
+            if cursor_before_seq is not None:
+                page_conditions.append("tm.seq < ?")
+                page_params.append(cursor_before_seq)
+            page_params.append(page_size)
+
+            try:
+                rows = await self.db.fetchall(
+                    f"""
+                    SELECT tm.id, tm.seq, tm.channel, tm.room_id, tm.room_key, tm.sender_type, tm.sender_id,
+                           tm.visible_char_ids_json, tm.content, tm.metadata_json, tm.created_at,
+                           c.name AS sender_name
+                    FROM timeline_messages tm
+                    LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
+                    WHERE {" AND ".join(page_conditions)}
+                    ORDER BY tm.seq DESC
+                    LIMIT ?
+                    """,
+                    page_params,
                 )
-                continue
-            recent.append(
-                {
-                    "id": int(r["id"]),
-                    "seq": int(r["seq"]),
-                    "channel": str(r["channel"] or ""),
-                    "room_key": str(r["room_key"] or room_key),
-                    "sender_type": str(r["sender_type"] or ""),
-                    "sender_id": str(r["sender_id"] or ""),
-                    "sender_name": r["sender_name"],
-                    "visible_char_ids": sorted(row_vis),
-                    "content": str(r["content"] or ""),
-                    "created_at": r["created_at"],
-                }
+            except Exception as exc:
+                logger.warning(
+                    "Failed loading recent room messages for image intent (room_key=%s err_type=%s)",
+                    room_key,
+                    type(exc).__name__,
+                )
+                return []
+
+            if not rows:
+                break
+
+            room_ids: set[str] = set()
+            scene_ids: set[str] = set()
+            if active_world_id:
+                for r in rows:
+                    row_probe = {
+                        "channel": r["channel"],
+                        "room_id": r["room_id"],
+                        "room_key": r["room_key"],
+                        "metadata_json": r["metadata_json"],
+                    }
+                    if not is_ordinary_shared_phone_message(row_probe, authoritative_db=True):
+                        rid = extract_msg_authoritative_room_id(row_probe)
+                        if rid:
+                            room_ids.add(rid)
+                    sids, _ = extract_msg_directed_scene_ids(row_probe, authoritative_db=True)
+                    scene_ids.update(sids)
+
+            room_world_map = (
+                await load_room_world_map(self.db, room_ids) if room_ids else {}
             )
+            scene_world_map = (
+                await load_directed_scene_world_map(self.db, scene_ids) if scene_ids else {}
+            )
+
+            for r in rows:
+                row_vis = set(_parse_str_list_json(r["visible_char_ids_json"]))
+                if not all(cid in row_vis for cid in clean_vis):
+                    logger.warning(
+                        "Filtered image-intent context msg=%s failing visibility intersection (required=%s actual=%s)",
+                        r["id"],
+                        clean_vis,
+                        sorted(row_vis),
+                    )
+                    continue
+                if active_world_id:
+                    row_dict = {
+                        "id": int(r["id"]),
+                        "channel": r["channel"],
+                        "room_id": r["room_id"],
+                        "room_key": r["room_key"],
+                        "metadata_json": r["metadata_json"],
+                    }
+                    ok_world, world_reason = check_msg_world_ownership(
+                        row_dict,
+                        target_world_id=active_world_id,
+                        target_world_created_at=active_world_created_at,
+                        room_world_map=room_world_map,
+                        scene_world_map=scene_world_map,
+                        authoritative_db=True,
+                    )
+                    if not ok_world:
+                        logger.info(
+                            "Filtered cross-world/orphan message id=%s seq=%s from image-intent context "
+                            "(room_key=%s active_world_id=%s reason=%s)",
+                            r["id"],
+                            r["seq"],
+                            room_key,
+                            active_world_id,
+                            world_reason,
+                        )
+                        continue
+                recent_desc.append(
+                    {
+                        "id": int(r["id"]),
+                        "seq": int(r["seq"]),
+                        "channel": str(r["channel"] or ""),
+                        "room_id": r["room_id"],
+                        "room_key": str(r["room_key"] or room_key),
+                        "sender_type": str(r["sender_type"] or ""),
+                        "sender_id": str(r["sender_id"] or ""),
+                        "sender_name": r["sender_name"],
+                        "visible_char_ids": sorted(row_vis),
+                        "content": str(r["content"] or ""),
+                        "metadata_json": r["metadata_json"],
+                        "created_at": r["created_at"],
+                    }
+                )
+                if len(recent_desc) >= safe_limit:
+                    break
+
+            if len(recent_desc) >= safe_limit or len(rows) < page_size:
+                break
+            oldest_seq = int(rows[-1]["seq"])
+            if cursor_before_seq is not None and oldest_seq >= cursor_before_seq:
+                break
+            cursor_before_seq = oldest_seq
+
+        recent: list[dict[str, Any]] = list(reversed(recent_desc))
 
         # If the user explicitly quoted an older non-recalled message outside the latest window,
-        # prepend its excerpt ONLY when DB confirms same room_key, non-recalled, and visible to all `clean_vis`.
+        # prepend its excerpt ONLY when DB confirms same room_key, non-recalled, visible to all
+        # `clean_vis`, AND owned by the active world `(active_world_id, active_world_created_at)`.
         if (
             isinstance(reply_to, dict)
             and not reply_to.get("recalled")
@@ -2969,62 +3972,26 @@ class TurnOrchestrator:
         ):
             quoted_id = reply_to.get("id")
             if quoted_id is not None and not any(m.get("id") == quoted_id for m in recent):
-                quote_visible = False
-                qvis: set[str] = set()
-                try:
-                    qrow = await self.db.fetchone(
-                        """
-                        SELECT room_key, visible_char_ids_json, recalled_at
-                        FROM timeline_messages
-                        WHERE id = ?
-                        """,
-                        (int(quoted_id),),
-                    )
-                    if qrow is None:
-                        logger.info(
-                            "Blocked quoted reply_to id=%s from image-intent context: message not found (room_key=%s)",
-                            quoted_id,
-                            room_key,
-                        )
-                    else:
-                        qvis = set(_parse_str_list_json(qrow["visible_char_ids_json"]))
-                        q_room = str(qrow["room_key"] or "")
-                        if (
-                            qrow["recalled_at"] is None
-                            and q_room == room_key
-                            and all(cid in qvis for cid in clean_vis)
-                        ):
-                            quote_visible = True
-                        else:
-                            logger.info(
-                                "Blocked quoted reply_to id=%s from image-intent context "
-                                "(room_key=%s actual_room=%s recalled=%s required=%s actual=%s)",
-                                quoted_id,
-                                room_key,
-                                q_room,
-                                qrow["recalled_at"] is not None,
-                                clean_vis,
-                                sorted(qvis),
-                            )
-                except Exception as exc:
-                    logger.warning(
-                        "Blocked quoted reply_to id=%s after visibility check failure (room_key=%s err_type=%s)",
-                        quoted_id,
-                        room_key,
-                        type(exc).__name__,
-                    )
-                if quote_visible:
+                sanitized_rt, qvis = await self._sanitize_reply_to_for_active_world(
+                    reply_to,
+                    room_key=room_key,
+                    visible_char_ids=clean_vis,
+                    active_world_id=active_world_id,
+                    active_world_created_at=active_world_created_at,
+                    context_label="image_intent_context",
+                )
+                if sanitized_rt is not None:
                     quoted_item = {
-                        "id": quoted_id,
-                        "seq": reply_to.get("seq"),
+                        "id": sanitized_rt.get("id"),
+                        "seq": sanitized_rt.get("seq"),
                         "channel": "",
                         "room_key": room_key,
-                        "sender_type": str(reply_to.get("sender_type") or ""),
-                        "sender_id": str(reply_to.get("sender_id") or ""),
-                        "sender_name": reply_to.get("sender_name"),
+                        "sender_type": str(sanitized_rt.get("sender_type") or ""),
+                        "sender_id": str(sanitized_rt.get("sender_id") or ""),
+                        "sender_name": sanitized_rt.get("sender_name"),
                         "visible_char_ids": sorted(qvis),
-                        "content": str(reply_to.get("excerpt") or ""),
-                        "created_at": reply_to.get("created_at"),
+                        "content": str(sanitized_rt.get("excerpt") or ""),
+                        "created_at": sanitized_rt.get("created_at"),
                     }
                     recent = [quoted_item, *recent[-(safe_limit - 1) :]]
 
@@ -3230,6 +4197,14 @@ class TurnOrchestrator:
                             room_key,
                             type(exc).__name__,
                         )
+
+                if effective_reply_to is not None:
+                    effective_reply_to, _ = await self._sanitize_reply_to_for_active_world(
+                        effective_reply_to,
+                        room_key=room_key,
+                        visible_char_ids=clean_room_char_ids,
+                        context_label="room_image_turn",
+                    )
 
                 if pre_recent_messages is not None:
                     recent_messages = list(pre_recent_messages)
@@ -3833,6 +4808,14 @@ class TurnOrchestrator:
                                 type(exc).__name__,
                             )
 
+                    if pre_img_reply_to is not None:
+                        pre_img_reply_to, _ = await self._sanitize_reply_to_for_active_world(
+                            pre_img_reply_to,
+                            room_key=room_key,
+                            visible_char_ids=clean_room_char_ids,
+                            context_label="post_turn_bundle",
+                        )
+
                     # Image subdomain candidate (ONLY when image_enabled == True AND Gate 1 hits)
                     check_image = False
                     if image_enabled and valid_image_outcomes:
@@ -4155,6 +5138,13 @@ class TurnOrchestrator:
                         trigger_message_id,
                     )
                 else:
+                    if pre_img_reply_to is not None:
+                        pre_img_reply_to, _ = await self._sanitize_reply_to_for_active_world(
+                            pre_img_reply_to,
+                            room_key=room_key,
+                            visible_char_ids=clean_room_char_ids,
+                            context_label="post_turn_bundle_image_handoff",
+                        )
                     it = self._schedule_room_image_turn(
                         room_key=room_key,
                         room_char_ids=clean_room_char_ids,
@@ -4162,7 +5152,7 @@ class TurnOrchestrator:
                         followup_outcomes=followup_outcomes,
                         user_text_override=user_text_override,
                         channel=inferred_channel or None,
-                        reply_to=reply_to,
+                        reply_to=pre_img_reply_to,
                         pre_decision=bundle.image if bundle is not None else None,
                         pre_checked_enabled=pre_checked_img_enabled and image_enabled,
                         pre_detected_mode=pre_img_mode,
@@ -4294,11 +5284,12 @@ class TurnOrchestrator:
         max_seq: int | None = None,
         visible_char_ids: list[str] | None = None,
     ) -> str:
-        """Collect contiguous trailing user messages in `room_key` visible to target character(s)."""
+        """Collect contiguous trailing active-world user messages in `room_key` visible to target character(s)."""
         if max_seq is not None:
             rows = await self.db.fetchall(
                 """
-                SELECT seq, sender_type, content, visible_char_ids_json
+                SELECT id, seq, channel, room_id, room_key, sender_type,
+                       content, visible_char_ids_json, metadata_json
                 FROM timeline_messages
                 WHERE room_key = ? AND recalled_at IS NULL AND seq <= ?
                 ORDER BY seq DESC
@@ -4309,7 +5300,8 @@ class TurnOrchestrator:
         else:
             rows = await self.db.fetchall(
                 """
-                SELECT seq, sender_type, content, visible_char_ids_json
+                SELECT id, seq, channel, room_id, room_key, sender_type,
+                       content, visible_char_ids_json, metadata_json
                 FROM timeline_messages
                 WHERE room_key = ? AND recalled_at IS NULL
                 ORDER BY seq DESC
@@ -4317,10 +5309,36 @@ class TurnOrchestrator:
                 """,
                 (room_key,),
             )
+        if not rows:
+            return fallback
+
+        active_world_id, active_world_created_at = await resolve_active_world_context(self.db)
+        room_world_map, scene_world_map = await self._resolve_row_world_maps(
+            rows,
+            active_world_id=active_world_id,
+        )
         required_vis = _dedupe_str_ids(list(visible_char_ids)) if visible_char_ids else []
         parts: list[str] = []
         for row in rows:
             if row["sender_type"] != "user":
+                break
+            ok_world, world_reason = self._row_matches_active_world(
+                row,
+                active_world_id=active_world_id,
+                active_world_created_at=active_world_created_at,
+                room_world_map=room_world_map,
+                scene_world_map=scene_world_map,
+            )
+            if not ok_world:
+                logger.info(
+                    "Stopped pending user turn merge at cross-world/orphan boundary: "
+                    "room_key=%s msg_id=%s seq=%s active_world_id=%s reason=%s",
+                    room_key,
+                    row["id"],
+                    row["seq"],
+                    active_world_id,
+                    world_reason,
+                )
                 break
             if required_vis:
                 row_vis = set(_parse_str_list_json(row["visible_char_ids_json"]))
@@ -5418,6 +6436,50 @@ class TurnOrchestrator:
         if not clean_room_id and channel == "in_person" and room_key.startswith("room:"):
             clean_room_id = room_key[len("room:") :].strip()
 
+        (
+            send_world_guarded,
+            send_origin_world_id,
+            send_origin_world_created_at,
+            send_verified_room_id,
+        ) = await self._snapshot_room_world_incarnation(
+            channel=channel,
+            room_key=room_key,
+            room_id=clean_room_id or room_id,
+        )
+        if send_world_guarded:
+            send_live_active_wid, send_live_active_wca = await resolve_active_world_context(self.db)
+            if (
+                not send_origin_world_id
+                or not send_live_active_wid
+                or send_origin_world_id != send_live_active_wid
+                or (
+                    send_origin_world_created_at
+                    and (send_live_active_wca or "") != send_origin_world_created_at
+                )
+            ):
+                logger.info(
+                    "Rejected start_send_turn for missing/stale/switched room world incarnation: "
+                    "channel=%s room_key=%s room_id=%s origin=(%s, %s) active=(%s, %s)",
+                    channel,
+                    room_key,
+                    clean_room_id or room_id,
+                    send_origin_world_id,
+                    send_origin_world_created_at,
+                    send_live_active_wid or None,
+                    send_live_active_wca,
+                )
+                raise AppError(
+                    "ERR_STALE_WORLD_INCARNATION",
+                    "原世界或房间已变更，已放弃写入过期回复",
+                    status_code=409,
+                    detail={
+                        "room_key": room_key,
+                        "room_id": clean_room_id or room_id,
+                        "expected_world_id": send_origin_world_id,
+                        "active_world_id": send_live_active_wid or None,
+                    },
+                )
+
         # Lock-free instant cancellation of any pending/running TV auto-comment or room encounter BEFORE room lock.
         if channel == "in_person" and clean_room_id:
             await self._notify_tv_user_activity(channel=channel, room_id=clean_room_id)
@@ -5639,18 +6701,27 @@ class TurnOrchestrator:
 
             # Persist user message verbatim (validating same-room reply_to_message_id if given)
             # and bump input_epoch ONLY for awake speaker_targets (never deferred asleep chars).
-            user_msg = await self.timeline_service.append_message(
-                channel=channel,
-                room_key=room_key,
-                room_id=room_id,
-                sender_type="user",
-                sender_id="user",
-                visible_char_ids=message_visible_ids,
-                content=content,
-                attachments=attachments or [],
-                reply_to_message_id=reply_to_message_id,
-                bump_epoch_for=speaker_targets,
-            )
+            user_append_kwargs: dict[str, Any] = {
+                "channel": channel,
+                "room_key": room_key,
+                "room_id": room_id or send_verified_room_id,
+                "sender_type": "user",
+                "sender_id": "user",
+                "visible_char_ids": message_visible_ids,
+                "content": content,
+                "attachments": attachments or [],
+                "reply_to_message_id": reply_to_message_id,
+                "bump_epoch_for": speaker_targets,
+            }
+            if (
+                send_world_guarded
+                and send_origin_world_id
+                and _accepts_kwarg(self.timeline_service.append_message, "expected_world_id")
+                and _accepts_kwarg(self.timeline_service.append_message, "expected_world_created_at")
+            ):
+                user_append_kwargs["expected_world_id"] = send_origin_world_id
+                user_append_kwargs["expected_world_created_at"] = send_origin_world_created_at
+            user_msg = await self.timeline_service.append_message(**user_append_kwargs)
             if channel == "in_person" and clean_room_id:
                 self._notify_encounter_user_room_message(clean_room_id)
                 user_tv_tag = await self._resolve_active_tv_tag(
@@ -5916,6 +6987,31 @@ class TurnOrchestrator:
                     # Reply dispatch has started: reset debounce chain timer for this room.
                     self._phone_debounce_chain_started_at.pop(room_key, None)
 
+                    if send_world_guarded and send_origin_world_id:
+                        ok_world, stale_reason = await self._verify_active_world_incarnation(
+                            expected_world_id=send_origin_world_id,
+                            expected_world_created_at=send_origin_world_created_at,
+                            channel=channel,
+                            room_key=room_key,
+                            room_id=room_id or send_verified_room_id,
+                            allow_room_key_slug_fallback=False,
+                        )
+                        if not ok_world:
+                            logger.info(
+                                "Aborted start_send_turn background run after lock (stale/switched world): "
+                                "room_key=%s room_id=%s origin=(%s, %s) reason=%s",
+                                room_key,
+                                room_id or send_verified_room_id,
+                                send_origin_world_id,
+                                send_origin_world_created_at,
+                                stale_reason,
+                            )
+                            await self._emit_run_event(
+                                run,
+                                {"type": "superseded", "reason": "stale_world_incarnation"},
+                            )
+                            return
+
                     scene_service = getattr(self, "directed_scene_service", None)
                     if scene_service is not None and content.strip() and not attachments:
                         recognize_kwargs: dict[str, Any] = {
@@ -5998,7 +7094,7 @@ class TurnOrchestrator:
                     async for event in self._run_character_responses(
                         channel=channel,
                         room_key=room_key,
-                        room_id=room_id,
+                        room_id=room_id or send_verified_room_id,
                         visible_char_ids=message_visible_ids,
                         target_char_ids=list(speaker_targets),
                         extra_dynamic=extra_dynamic,
@@ -6011,6 +7107,9 @@ class TurnOrchestrator:
                         merged_from_superseded=merged_from_superseded,
                         allow_immediate_move=(user_msg_id is not None),
                         run_state=run,
+                        world_guarded=send_world_guarded,
+                        expected_world_id=send_origin_world_id if send_world_guarded else None,
+                        expected_world_created_at=send_origin_world_created_at if send_world_guarded else None,
                     ):
                         await self._emit_run_event(run, event)
             except asyncio.CancelledError:
@@ -6191,12 +7290,23 @@ class TurnOrchestrator:
                     "revealed_message_ids": [],
                 }
 
-        # Collect all recent (<=10 min) deferred empty-visibility user messages in this room (seq ASC).
+        # Collect all recent (<=10 min) active-world deferred empty-visibility user messages in this room (seq ASC).
+        active_world_id, active_world_created_at = await resolve_active_world_context(self.db)
+        (
+            wake_world_guarded,
+            wake_origin_world_id,
+            wake_origin_world_created_at,
+            _wake_verified_rid,
+        ) = await self._snapshot_room_world_incarnation(
+            channel="in_person",
+            room_key=clean_room_key,
+            room_id=clean_room_id,
+        )
         cutoff_dt = datetime.now(timezone.utc) - timedelta(minutes=10)
         recent_candidates = await self.db.fetchall(
             """
             SELECT id, seq, room_key, room_id, channel, sender_type,
-                   content, visible_char_ids_json, reply_to_message_id, recalled_at, created_at
+                   content, visible_char_ids_json, reply_to_message_id, metadata_json, recalled_at, created_at
             FROM timeline_messages
             WHERE room_key = ?
               AND sender_type = 'user'
@@ -6206,9 +7316,31 @@ class TurnOrchestrator:
             """,
             (clean_room_key,),
         )
+        cand_room_world_map, cand_scene_world_map = await self._resolve_row_world_maps(
+            recent_candidates,
+            active_world_id=active_world_id,
+        )
         recent_in_window: list[Any] = []
         recent_empty_vis_rows: list[Any] = []
         for cand in recent_candidates:
+            ok_world, world_reason = self._row_matches_active_world(
+                cand,
+                active_world_id=active_world_id,
+                active_world_created_at=active_world_created_at,
+                room_world_map=cand_room_world_map,
+                scene_world_map=cand_scene_world_map,
+            )
+            if not ok_world:
+                logger.info(
+                    "wake_in_person_room filtered cross-world/orphan message id=%s seq=%s "
+                    "(room_key=%s active_world_id=%s reason=%s)",
+                    cand["id"],
+                    cand["seq"],
+                    clean_room_key,
+                    active_world_id,
+                    world_reason,
+                )
+                continue
             created_dt = _parse_iso_utc(cand["created_at"])
             if created_dt is None or created_dt < cutoff_dt:
                 continue
@@ -6223,17 +7355,40 @@ class TurnOrchestrator:
             cand = await self.db.fetchone(
                 """
                 SELECT id, seq, room_key, room_id, channel, sender_type,
-                       content, visible_char_ids_json, reply_to_message_id, recalled_at, created_at
+                       content, visible_char_ids_json, reply_to_message_id, metadata_json, recalled_at, created_at
                 FROM timeline_messages
                 WHERE id = ?
                 """,
                 (int(message_id),),
             )
+            cand_ok_world = True
+            cand_world_reason = ""
+            if cand is not None:
+                rmap, smap = await self._resolve_row_world_maps(
+                    [cand],
+                    active_world_id=active_world_id,
+                )
+                cand_ok_world, cand_world_reason = self._row_matches_active_world(
+                    cand,
+                    active_world_id=active_world_id,
+                    active_world_created_at=active_world_created_at,
+                    room_world_map=rmap,
+                    scene_world_map=smap,
+                )
             if cand is None:
                 logger.info(
                     "wake_in_person_room ignored missing message_id=%s for room_key=%s",
                     message_id,
                     clean_room_key,
+                )
+            elif not cand_ok_world:
+                logger.info(
+                    "wake_in_person_room rejected cross-world/orphan message_id=%s "
+                    "(room_key=%s active_world_id=%s reason=%s)",
+                    message_id,
+                    clean_room_key,
+                    active_world_id,
+                    cand_world_reason,
                 )
             elif cand["recalled_at"] is not None:
                 logger.info(
@@ -6434,6 +7589,11 @@ class TurnOrchestrator:
                         trigger_message_id=resolved_msg_id,
                         allow_immediate_move=(resolved_msg_id is not None),
                         run_state=run,
+                        world_guarded=wake_world_guarded,
+                        expected_world_id=wake_origin_world_id if wake_world_guarded else None,
+                        expected_world_created_at=(
+                            wake_origin_world_created_at if wake_world_guarded else None
+                        ),
                     ):
                         await self._emit_run_event(run, event)
             except asyncio.CancelledError:
@@ -6556,8 +7716,20 @@ class TurnOrchestrator:
         *,
         room_key: str,
         message_ids: list[int],
+        expected_world_id: str | None = None,
+        expected_world_created_at: str | None = None,
+        world_guarded: bool = False,
     ) -> dict[str, Any]:
-        """Atomically soft-recall all target messages for regenerate in ONE SQLite write transaction."""
+        """Atomically soft-recall all target messages for regenerate in ONE SQLite write transaction.
+
+        When ``world_guarded=True``, strictly validates inside the write transaction BEFORE any
+        ``UPDATE recalled_at``, ``input_epoch`` increment, or bridge-summary invalidation that:
+        1. ``system_config.active_world_id == expected_world_id`` and ``worlds.created_at == expected_world_created_at``;
+        2. Every candidate message row (target + siblings) still belongs to that exact world incarnation
+           (including rejecting ``room_id IS NULL`` orphans for room-scoped rows).
+        Any mismatch raises ``AppError("ERR_STALE_WORLD_INCARNATION", ..., status_code=409)``
+        leaving zero rows recalled, zero ``input_epoch`` bumps, and zero invalidated summaries.
+        """
         deduped_ids: list[int] = []
         seen_ids: set[int] = set()
         for raw_id in message_ids:
@@ -6574,6 +7746,13 @@ class TurnOrchestrator:
                 "earliest_seq": None,
             }
 
+        exp_wid = str(expected_world_id or "").strip()
+        exp_wca = (
+            str(expected_world_created_at).strip()
+            if isinstance(expected_world_created_at, str) and expected_world_created_at.strip()
+            else ""
+        )
+
         now = utc_now_iso()
         recalled_ids: list[int] = []
         affected_chars: set[str] = set()
@@ -6581,10 +7760,110 @@ class TurnOrchestrator:
         earliest_seq: int | None = None
 
         async with self.db.write_transaction() as conn:
+            verified_wca = exp_wca
+            if world_guarded:
+                if not exp_wid:
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界或房间已变更，已放弃撤回过期消息",
+                        status_code=409,
+                        detail={
+                            "room_key": room_key,
+                            "reason": "missing_expected_world_id",
+                        },
+                    )
+                async with conn.execute(
+                    """
+                    SELECT
+                      (SELECT value_json FROM system_config WHERE key = 'active_world_id') AS active_world_json,
+                      w.id AS world_id,
+                      w.created_at AS world_created_at
+                    FROM (SELECT 1 AS _one) _anchor
+                    LEFT JOIN worlds w ON w.id = ?
+                    """,
+                    (exp_wid,),
+                ) as wcur:
+                    wrow = await wcur.fetchone()
+
+                tx_active_wid = (
+                    _parse_active_world_id_json(wrow["active_world_json"])
+                    if wrow is not None
+                    else BUILTIN_TIDE_TOWN_WORLD_ID
+                )
+                tx_world_id = str(wrow["world_id"] or "").strip() if wrow is not None else ""
+                tx_world_wca = str(wrow["world_created_at"] or "").strip() if wrow is not None else ""
+
+                if tx_active_wid != exp_wid:
+                    logger.info(
+                        "Blocked atomic regenerate recall in write_transaction (active world switched): "
+                        "room_key=%s ids=%s expected=(%s, %s) active_world_id=%s",
+                        room_key,
+                        deduped_ids,
+                        exp_wid,
+                        exp_wca or None,
+                        tx_active_wid,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界已切换或变更，已放弃撤回过期消息",
+                        status_code=409,
+                        detail={
+                            "room_key": room_key,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca or None,
+                            "active_world_id": tx_active_wid,
+                            "reason": "active_world_switched",
+                        },
+                    )
+                if not tx_world_id:
+                    logger.info(
+                        "Blocked atomic regenerate recall in write_transaction (world deleted): "
+                        "room_key=%s ids=%s expected=(%s, %s)",
+                        room_key,
+                        deduped_ids,
+                        exp_wid,
+                        exp_wca or None,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界已删除或重建，已放弃撤回过期消息",
+                        status_code=409,
+                        detail={
+                            "room_key": room_key,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca or None,
+                            "reason": "world_deleted",
+                        },
+                    )
+                if exp_wca and tx_world_wca != exp_wca:
+                    logger.info(
+                        "Blocked atomic regenerate recall in write_transaction (world incarnation mismatch): "
+                        "room_key=%s ids=%s expected=(%s, %s) actual_created_at=%s",
+                        room_key,
+                        deduped_ids,
+                        exp_wid,
+                        exp_wca,
+                        tx_world_wca or None,
+                    )
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界已重建，已放弃撤回过期消息",
+                        status_code=409,
+                        detail={
+                            "room_key": room_key,
+                            "expected_world_id": exp_wid,
+                            "expected_world_created_at": exp_wca,
+                            "actual_world_created_at": tx_world_wca or None,
+                            "reason": "world_incarnation_mismatch",
+                        },
+                    )
+                verified_wca = exp_wca or tx_world_wca
+
             ph = ",".join("?" for _ in deduped_ids)
             async with conn.execute(
                 f"""
-                SELECT id, seq, sender_type, sender_id, visible_char_ids_json
+                SELECT id, seq, channel, room_id, room_key, sender_type, sender_id,
+                       visible_char_ids_json, metadata_json
                 FROM timeline_messages
                 WHERE room_key = ? AND id IN ({ph}) AND recalled_at IS NULL
                 ORDER BY seq ASC
@@ -6602,18 +7881,176 @@ class TurnOrchestrator:
                     "earliest_seq": None,
                 }
 
+            if not world_guarded:
+                for r in rows:
+                    row_probe = {
+                        "channel": r["channel"],
+                        "room_id": r["room_id"],
+                        "room_key": r["room_key"],
+                        "metadata_json": r["metadata_json"],
+                    }
+                    if not is_ordinary_shared_phone_message(row_probe, authoritative_db=True):
+                        logger.info(
+                            "Blocked unguarded atomic regenerate recall in write_transaction "
+                            "(candidate row is world-scoped, not ordinary shared phone): "
+                            "room_key=%s message_id=%s channel=%s room_id=%s",
+                            room_key,
+                            r["id"],
+                            r["channel"],
+                            r["room_id"],
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "待撤回消息包含世界作用域消息，已拒绝无保护撤回",
+                            status_code=409,
+                            detail={
+                                "room_key": room_key,
+                                "message_id": int(r["id"]),
+                                "channel": r["channel"],
+                                "room_id": r["room_id"],
+                                "reason": "world_scoped_row_in_unguarded_recall",
+                            },
+                        )
+            else:
+                tx_room_ids: set[str] = set()
+                tx_scene_ids: set[str] = set()
+                is_phone_room_key = str(room_key or "").startswith("phone:")
+                for r in rows:
+                    row_probe = {
+                        "channel": r["channel"],
+                        "room_id": r["room_id"],
+                        "room_key": r["room_key"],
+                        "metadata_json": r["metadata_json"],
+                    }
+                    row_is_shared = is_ordinary_shared_phone_message(
+                        row_probe,
+                        authoritative_db=True,
+                    )
+                    if is_phone_room_key and row_is_shared:
+                        logger.info(
+                            "Blocked world-guarded phone atomic regenerate recall in write_transaction "
+                            "(candidate row is ordinary shared phone message): "
+                            "room_key=%s message_id=%s expected=(%s, %s)",
+                            room_key,
+                            r["id"],
+                            exp_wid,
+                            verified_wca or None,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "待撤回消息混入普通共享手机消息，已拒绝世界作用域撤回",
+                            status_code=409,
+                            detail={
+                                "room_key": room_key,
+                                "message_id": int(r["id"]),
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": verified_wca or None,
+                                "reason": "ordinary_shared_phone_row_in_world_guarded_recall",
+                            },
+                        )
+                    if not row_is_shared:
+                        rid = extract_msg_authoritative_room_id(row_probe)
+                        if rid:
+                            tx_room_ids.add(rid)
+                    sids, _ = extract_msg_directed_scene_ids(row_probe, authoritative_db=True)
+                    tx_scene_ids.update(sids)
+
+                tx_room_world_map: dict[str, str] = {}
+                if tx_room_ids:
+                    sorted_rids = sorted(tx_room_ids)
+                    rph = ",".join("?" for _ in sorted_rids)
+                    try:
+                        async with conn.execute(
+                            f"""
+                            SELECT r.id AS room_id, tp.world_id AS world_id
+                            FROM rooms r
+                            JOIN town_places tp ON tp.id = r.place_id
+                            WHERE r.id IN ({rph})
+                            """,
+                            tuple(sorted_rids),
+                        ) as rcur:
+                            for rrow in await rcur.fetchall():
+                                rid_val = str(rrow["room_id"] or "").strip()
+                                wid_val = str(rrow["world_id"] or "").strip()
+                                if rid_val and wid_val:
+                                    tx_room_world_map[rid_val] = wid_val
+                    except sqlite3.OperationalError:
+                        tx_room_world_map = {}
+
+                tx_scene_world_map: dict[str, str] = {}
+                if tx_scene_ids:
+                    sorted_sids = sorted(tx_scene_ids)
+                    sph = ",".join("?" for _ in sorted_sids)
+                    try:
+                        async with conn.execute(
+                            f"SELECT scene_id, world_id FROM directed_scenes WHERE scene_id IN ({sph})",
+                            tuple(sorted_sids),
+                        ) as scur:
+                            for srow in await scur.fetchall():
+                                sid_val = str(srow["scene_id"] or "").strip()
+                                wid_val = str(srow["world_id"] or "").strip()
+                                if sid_val and wid_val:
+                                    tx_scene_world_map[sid_val] = wid_val
+                    except sqlite3.OperationalError:
+                        tx_scene_world_map = {}
+
+                for r in rows:
+                    ok_row, row_reason = self._row_matches_active_world(
+                        r,
+                        active_world_id=exp_wid,
+                        active_world_created_at=verified_wca,
+                        room_world_map=tx_room_world_map,
+                        scene_world_map=tx_scene_world_map,
+                        reject_null_room_for_room_scoped=True,
+                    )
+                    if not ok_row:
+                        logger.info(
+                            "Blocked atomic regenerate recall in write_transaction (candidate row world mismatch): "
+                            "room_key=%s message_id=%s room_id=%s expected=(%s, %s) reason=%s",
+                            room_key,
+                            r["id"],
+                            r["room_id"],
+                            exp_wid,
+                            verified_wca or None,
+                            row_reason,
+                        )
+                        raise AppError(
+                            "ERR_STALE_WORLD_INCARNATION",
+                            "待撤回消息所属世界或房间已变更，已放弃撤回",
+                            status_code=409,
+                            detail={
+                                "room_key": room_key,
+                                "message_id": int(r["id"]),
+                                "room_id": r["room_id"],
+                                "expected_world_id": exp_wid,
+                                "expected_world_created_at": verified_wca or None,
+                                "reason": row_reason,
+                            },
+                        )
+
             recalled_ids = [int(r["id"]) for r in rows]
             earliest_seq = min(int(r["seq"]) for r in rows)
+            recalled_min_seq_by_char: dict[str, int] = {}
             for r in rows:
+                r_seq = int(r["seq"])
+                row_chars: set[str] = set()
                 try:
                     vis_list = json.loads(r["visible_char_ids_json"] or "[]")
                 except (TypeError, ValueError):
                     vis_list = []
                 for cid in vis_list:
                     if cid:
-                        affected_chars.add(str(cid))
+                        cid_str = str(cid)
+                        affected_chars.add(cid_str)
+                        row_chars.add(cid_str)
                 if r["sender_type"] == "character" and r["sender_id"]:
-                    affected_chars.add(str(r["sender_id"]))
+                    sid_str = str(r["sender_id"])
+                    affected_chars.add(sid_str)
+                    row_chars.add(sid_str)
+                for cid_str in row_chars:
+                    prev_min = recalled_min_seq_by_char.get(cid_str)
+                    if prev_min is None or r_seq < prev_min:
+                        recalled_min_seq_by_char[cid_str] = r_seq
 
             rec_ph = ",".join("?" for _ in recalled_ids)
             try:
@@ -6663,6 +8100,13 @@ class TurnOrchestrator:
                     (now, cid),
                 )
 
+            for cid, min_seq in sorted(recalled_min_seq_by_char.items()):
+                await invalidate_bridge_summary_in_conn(
+                    conn,
+                    cid,
+                    recalled_min_seq=min_seq,
+                )
+
         logger.info(
             "Atomically recalled %d timeline message(s) for regenerate: room_key=%s ids=%s affected=%s",
             len(recalled_ids),
@@ -6683,6 +8127,9 @@ class TurnOrchestrator:
         *,
         room_key: str,
         message_ids: list[int],
+        expected_world_id: str | None = None,
+        expected_world_created_at: str | None = None,
+        world_guarded: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         """Run atomic regenerate recall inside a shielded task so COMMIT-boundary cancellation
         still surfaces the committed ``recalled_ids`` for guaranteed compensation."""
@@ -6690,6 +8137,9 @@ class TurnOrchestrator:
             self._atomic_recall_messages_for_regenerate(
                 room_key=room_key,
                 message_ids=message_ids,
+                expected_world_id=expected_world_id,
+                expected_world_created_at=expected_world_created_at,
+                world_guarded=world_guarded,
             )
         )
         cancelled_during_recall = False
@@ -6710,6 +8160,8 @@ class TurnOrchestrator:
         affected_char_ids: list[str],
         image_links: list[tuple[str, int]],
         guard_run: _RoomGenerationRun | None = None,
+        expected_world_id: str | None = None,
+        expected_world_created_at: str | None = None,
     ) -> list[dict[str, Any]]:
         """Atomically restore recalled messages in DB when regeneration ends with 0 persisted replies."""
         effective_guard = guard_run if guard_run is not None else run
@@ -6724,6 +8176,13 @@ class TurnOrchestrator:
                 deduped_ids.append(mid)
         if not deduped_ids:
             return []
+
+        exp_wid = str(expected_world_id or "").strip()
+        exp_wca = (
+            str(expected_world_created_at).strip()
+            if isinstance(expected_world_created_at, str) and expected_world_created_at.strip()
+            else ""
+        )
 
         actual_ids: list[int] = []
         try:
@@ -6778,8 +8237,48 @@ class TurnOrchestrator:
                         except Exception:  # noqa: BLE001
                             pass
 
+                should_bump_epoch = True
+                if exp_wid:
+                    async with conn.execute(
+                        """
+                        SELECT
+                          (SELECT value_json FROM system_config WHERE key = 'active_world_id') AS active_world_json,
+                          w.id AS world_id,
+                          w.created_at AS world_created_at
+                        FROM (SELECT 1 AS _one) _anchor
+                        LEFT JOIN worlds w ON w.id = ?
+                        """,
+                        (exp_wid,),
+                    ) as wcur:
+                        wrow = await wcur.fetchone()
+                    tx_active_wid = (
+                        _parse_active_world_id_json(wrow["active_world_json"])
+                        if wrow is not None
+                        else BUILTIN_TIDE_TOWN_WORLD_ID
+                    )
+                    tx_world_id = str(wrow["world_id"] or "").strip() if wrow is not None else ""
+                    tx_world_wca = (
+                        str(wrow["world_created_at"] or "").strip() if wrow is not None else ""
+                    )
+                    if (
+                        tx_active_wid != exp_wid
+                        or tx_world_id != exp_wid
+                        or (exp_wca and tx_world_wca != exp_wca)
+                    ):
+                        should_bump_epoch = False
+                        logger.info(
+                            "Restored recalled messages without bumping input_epoch (active world changed): "
+                            "room_key=%s restored_ids=%s expected=(%s, %s) active_world_id=%s actual_created_at=%s",
+                            room_key,
+                            actual_ids,
+                            exp_wid,
+                            exp_wca or None,
+                            tx_active_wid,
+                            tx_world_wca or None,
+                        )
+
                 clean_cids = _dedupe_str_ids(list(affected_char_ids))
-                if clean_cids:
+                if should_bump_epoch and clean_cids:
                     ep_ph = ",".join("?" for _ in clean_cids)
                     async with conn.execute(
                         f"SELECT id FROM characters WHERE id IN ({ep_ph}) AND enabled = 1",
@@ -6876,6 +8375,18 @@ class TurnOrchestrator:
                 detail={"sender_type": target_msg["sender_type"]},
             )
 
+        # P1-R6-01: Authoritative read-only active-world ownership pre-check BEFORE draining
+        # any live room run so cross-world or orphan (`room_id IS NULL`) regenerate clicks never
+        # disrupt an unrelated active run in another world reusing the same room_key slug.
+        (
+            _pre_active_wid,
+            _pre_active_wca,
+            pre_world_guarded,
+            pre_origin_world_id,
+            pre_origin_world_created_at,
+            _pre_verified_room_id,
+        ) = await self._validate_regenerate_target_world_ownership(message_id=message_id)
+
         # Quick read-only enabled pre-check BEFORE draining any active room run so invalid/disabled
         # regenerate clicks never disrupt an unrelated live turn.
         if target_msg["sender_type"] == "character":
@@ -6921,9 +8432,75 @@ class TurnOrchestrator:
                     )
 
         # Serialize regenerate admission per room_key so concurrent start_regenerate calls
-        # strictly drain -> recall -> register -> launch in order without racing on room_lock.
+        # strictly validate -> drain -> recall -> register -> launch in order without racing on room_lock.
         admission_lock = self._get_room_regenerate_admission_lock(room_key)
         async with admission_lock:
+            # P1-R7-02(A): Re-load fresh target and authoritatively re-validate active-world
+            # ownership + generation barrier AFTER acquiring admission_lock and STRICTLY BEFORE
+            # calling _drain_room_runs_for_regenerate so a stale queued regenerate NEVER kills
+            # an unrelated active generation in another world sharing `room_key`.
+            pre_drain_gen = _get_world_switch_generation(self.db)
+            fresh_target_pre_drain = await self.timeline_service.get_message(message_id)
+            if fresh_target_pre_drain is None:
+                raise AppError(
+                    "ERR_MESSAGE_NOT_FOUND",
+                    f"消息不存在：{message_id}",
+                    status_code=404,
+                    detail={"message_id": message_id},
+                )
+            has_active_regen_run = any(
+                not r.finished and r.kind == "regenerate"
+                for r in self._room_runs.get(room_key, [])
+            )
+            if fresh_target_pre_drain.get("recalled_at") is not None and not has_active_regen_run:
+                raise AppError(
+                    "ERR_MESSAGE_NOT_FOUND",
+                    f"消息不存在或已撤回：{message_id}",
+                    status_code=404,
+                    detail={"message_id": message_id},
+                )
+            (
+                _pd_active_wid,
+                _pd_active_wca,
+                pd_world_guarded,
+                pd_origin_world_id,
+                pd_origin_world_created_at,
+                _pd_verified_room_id,
+            ) = await self._validate_regenerate_target_world_ownership(message_id=message_id)
+            if pd_world_guarded or pre_world_guarded:
+                incarnation_drifted = bool(
+                    (pre_origin_world_id and pd_origin_world_id != pre_origin_world_id)
+                    or (
+                        pre_origin_world_created_at
+                        and (pd_origin_world_created_at or "") != pre_origin_world_created_at
+                    )
+                    or (_get_world_switch_generation(self.db) != pre_drain_gen)
+                )
+                if incarnation_drifted:
+                    logger.info(
+                        "Blocked queued regenerate before drain (world switched/incarnation drifted): "
+                        "message_id=%s room_key=%s pre_origin=(%s, %s) post_lock_origin=(%s, %s) "
+                        "gen=%d->%d",
+                        message_id,
+                        room_key,
+                        pre_origin_world_id,
+                        pre_origin_world_created_at,
+                        pd_origin_world_id,
+                        pd_origin_world_created_at,
+                        pre_drain_gen,
+                        _get_world_switch_generation(self.db),
+                    )
+                    raise AppError(
+                        "ERR_CROSS_WORLD_MESSAGE",
+                        "该消息不属于当前世界，无法重新生成",
+                        status_code=409,
+                        detail={
+                            "message_id": int(message_id),
+                            "room_key": room_key,
+                            "reason": "world_switched_before_drain",
+                        },
+                    )
+
             # Stop and drain any active turn/run in this room BEFORE querying burst siblings and recalling.
             # If an overlapping regenerate run A had not persisted a replacement yet, draining causes A
             # to atomically restore its recalled siblings before exiting so this run B cleanly inherits them.
@@ -6938,6 +8515,11 @@ class TurnOrchestrator:
             last_recalled_at: str | None = None
             regen_trigger_msg_id: int | None = None
             regen_user_content = ""
+            regen_world_guarded = False
+            regen_origin_world_id: str | None = None
+            regen_origin_world_created_at: str | None = None
+            regen_verified_room_id: str | None = None
+            regen_preserve_world_metadata: dict[str, Any] | None = None
             created_run: _RoomGenerationRun | None = None
             registered_current_turn: _ActiveTurn | None = None
             bg_launched = False
@@ -6952,10 +8534,45 @@ class TurnOrchestrator:
                             status_code=404,
                             detail={"message_id": message_id},
                         )
+                    # P1-R6-01: Re-validate target world ownership & lock immutable incarnation
+                    # AFTER acquiring room lock and BEFORE ANY recall, epoch bump, or replacement.
+                    (
+                        regen_active_wid,
+                        regen_active_wca,
+                        regen_world_guarded,
+                        regen_origin_world_id,
+                        regen_origin_world_created_at,
+                        regen_verified_room_id,
+                    ) = await self._validate_regenerate_target_world_ownership(
+                        message_id=message_id,
+                    )
+                    if (regen_world_guarded or pre_world_guarded) and (
+                        (pre_origin_world_id and regen_origin_world_id != pre_origin_world_id)
+                        or (
+                            pre_origin_world_created_at
+                            and (regen_origin_world_created_at or "") != pre_origin_world_created_at
+                        )
+                    ):
+                        raise AppError(
+                            "ERR_CROSS_WORLD_MESSAGE",
+                            "该消息不属于当前世界，无法重新生成",
+                            status_code=409,
+                            detail={
+                                "message_id": int(message_id),
+                                "room_key": room_key,
+                                "reason": "incarnation_drifted_after_drain",
+                            },
+                        )
+                    regen_preserve_world_metadata = _extract_preserve_world_metadata(
+                        fresh_target.get("metadata"),
+                        world_guarded=regen_world_guarded,
+                        origin_world_id=regen_origin_world_id,
+                        origin_world_created_at=regen_origin_world_created_at,
+                    )
                     target_msg = fresh_target
                     channel = target_msg["channel"]
                     room_key = target_msg["room_key"]
-                    room_id = target_msg["room_id"]
+                    room_id = regen_verified_room_id or target_msg["room_id"]
                     visible_char_ids = list(target_msg["visible_char_ids"])
                     earliest_target_seq = int(target_msg["seq"])
 
@@ -7011,7 +8628,7 @@ class TurnOrchestrator:
                         if burst_group_id:
                             sibling_rows = await self.db.fetchall(
                                 """
-                                SELECT id, seq
+                                SELECT id, seq, channel, room_id, room_key, metadata_json
                                 FROM timeline_messages
                                 WHERE room_key = ?
                                   AND sender_type = 'character'
@@ -7023,26 +8640,93 @@ class TurnOrchestrator:
                                 (room_key, sender_cid, burst_group_id),
                             )
                             if sibling_rows:
-                                ids_to_recall = [int(r["id"]) for r in sibling_rows]
-                                earliest_target_seq = min(
-                                    earliest_target_seq,
-                                    *(int(r["seq"]) for r in sibling_rows),
+                                sib_rmap, sib_smap = await self._resolve_row_world_maps(
+                                    sibling_rows,
+                                    active_world_id=regen_active_wid,
                                 )
-                                if int(target_msg["id"]) not in ids_to_recall:
-                                    ids_to_recall.append(int(target_msg["id"]))
-                                logger.info(
-                                    "Regenerate expanding recall to full burst group: room_key=%s char=%s "
-                                    "target_msg_id=%s burst_group_id=%s sibling_ids=%s",
-                                    room_key,
-                                    sender_cid,
-                                    target_msg["id"],
-                                    burst_group_id,
-                                    ids_to_recall,
-                                )
+                                matched_sibling_rows: list[Any] = []
+                                for srow in sibling_rows:
+                                    srow_probe = {
+                                        "channel": srow["channel"],
+                                        "room_id": srow["room_id"],
+                                        "room_key": srow["room_key"],
+                                        "metadata_json": srow["metadata_json"],
+                                    }
+                                    srow_is_shared = is_ordinary_shared_phone_message(
+                                        srow_probe,
+                                        authoritative_db=True,
+                                    )
+                                    if not regen_world_guarded and not srow_is_shared:
+                                        logger.info(
+                                            "Regenerate skipped world-scoped burst sibling during ordinary shared phone regenerate: "
+                                            "target_message_id=%s skipped_id=%s seq=%s room_key=%s burst_group_id=%s",
+                                            message_id,
+                                            srow["id"],
+                                            srow["seq"],
+                                            room_key,
+                                            burst_group_id,
+                                        )
+                                        continue
+                                    if regen_world_guarded and channel == "phone" and srow_is_shared:
+                                        logger.info(
+                                            "Regenerate skipped ordinary shared phone burst sibling during world-scoped phone regenerate: "
+                                            "target_message_id=%s skipped_id=%s seq=%s room_key=%s burst_group_id=%s",
+                                            message_id,
+                                            srow["id"],
+                                            srow["seq"],
+                                            room_key,
+                                            burst_group_id,
+                                        )
+                                        continue
+                                    sib_ok, sib_reason = self._row_matches_active_world(
+                                        srow,
+                                        active_world_id=regen_active_wid,
+                                        active_world_created_at=regen_active_wca,
+                                        room_world_map=sib_rmap,
+                                        scene_world_map=sib_smap,
+                                        reject_null_room_for_room_scoped=True,
+                                    )
+                                    if not sib_ok:
+                                        logger.info(
+                                            "Regenerate skipped cross-world/orphan burst sibling "
+                                            "id=%s seq=%s (room_key=%s burst_group_id=%s active_world_id=%s reason=%s)",
+                                            srow["id"],
+                                            srow["seq"],
+                                            room_key,
+                                            burst_group_id,
+                                            regen_active_wid,
+                                            sib_reason,
+                                        )
+                                        continue
+                                    matched_sibling_rows.append(srow)
+                                if matched_sibling_rows:
+                                    ids_to_recall = [int(r["id"]) for r in matched_sibling_rows]
+                                    earliest_target_seq = min(
+                                        earliest_target_seq,
+                                        *(int(r["seq"]) for r in matched_sibling_rows),
+                                    )
+                                    if int(target_msg["id"]) not in ids_to_recall:
+                                        ids_to_recall.append(int(target_msg["id"]))
+                                    logger.info(
+                                        "Regenerate expanding recall to full burst group: room_key=%s char=%s "
+                                        "target_msg_id=%s burst_group_id=%s sibling_ids=%s",
+                                        room_key,
+                                        sender_cid,
+                                        target_msg["id"],
+                                        burst_group_id,
+                                        ids_to_recall,
+                                    )
 
                         recall_res, cancelled_during_recall = await self._run_atomic_recall_shielded(
                             room_key=room_key,
                             message_ids=ids_to_recall,
+                            expected_world_id=(
+                                regen_origin_world_id if regen_world_guarded else None
+                            ),
+                            expected_world_created_at=(
+                                regen_origin_world_created_at if regen_world_guarded else None
+                            ),
+                            world_guarded=regen_world_guarded,
                         )
                         recalled_ids = list(recall_res["recalled_ids"])
                         recalled_affected_chars.update(recall_res["affected_character_ids"])
@@ -7054,18 +8738,71 @@ class TurnOrchestrator:
                         if cancelled_during_recall:
                             raise asyncio.CancelledError
                     elif target_msg["sender_type"] == "user":
-                        # Inspect following character replies first (read-only) so disabled characters are never recalled/triggered.
+                        # Inspect following active-world character replies first (read-only) so disabled/cross-world characters are never recalled/triggered.
                         following = await self.db.fetchall(
                             """
-                            SELECT id, sender_type, sender_id
+                            SELECT id, seq, channel, room_id, room_key, sender_type, sender_id, metadata_json
                             FROM timeline_messages
                             WHERE room_key = ? AND seq > ? AND recalled_at IS NULL
                             ORDER BY seq ASC
                             """,
                             (room_key, int(target_msg["seq"])),
                         )
+                        f_rmap, f_smap = await self._resolve_row_world_maps(
+                            following,
+                            active_world_id=regen_active_wid,
+                        )
                         following_char_rows: list[Any] = []
                         for row in following:
+                            row_probe = {
+                                "channel": row["channel"],
+                                "room_id": row["room_id"],
+                                "room_key": row["room_key"],
+                                "metadata_json": row["metadata_json"],
+                            }
+                            row_is_shared = is_ordinary_shared_phone_message(
+                                row_probe,
+                                authoritative_db=True,
+                            )
+                            if not regen_world_guarded and not row_is_shared:
+                                logger.info(
+                                    "Regenerate skipped world-scoped following message during ordinary shared phone regenerate: "
+                                    "target_message_id=%s skipped_id=%s seq=%s room_key=%s",
+                                    message_id,
+                                    row["id"],
+                                    row["seq"],
+                                    room_key,
+                                )
+                                continue
+                            if regen_world_guarded and channel == "phone" and row_is_shared:
+                                logger.info(
+                                    "Regenerate skipped ordinary shared phone following message during world-scoped phone regenerate: "
+                                    "target_message_id=%s skipped_id=%s seq=%s room_key=%s",
+                                    message_id,
+                                    row["id"],
+                                    row["seq"],
+                                    room_key,
+                                )
+                                continue
+                            ok_world, _wreason = self._row_matches_active_world(
+                                row,
+                                active_world_id=regen_active_wid,
+                                active_world_created_at=regen_active_wca,
+                                room_world_map=f_rmap,
+                                scene_world_map=f_smap,
+                                reject_null_room_for_room_scoped=True,
+                            )
+                            if not ok_world:
+                                logger.info(
+                                    "Regenerate skipped cross-world/orphan following message "
+                                    "id=%s seq=%s (room_key=%s active_world_id=%s reason=%s)",
+                                    row["id"],
+                                    row["seq"],
+                                    room_key,
+                                    regen_active_wid,
+                                    _wreason,
+                                )
+                                continue
                             if row["sender_type"] == "user":
                                 break
                             if row["sender_type"] == "character":
@@ -7158,6 +8895,13 @@ class TurnOrchestrator:
                             recall_res, cancelled_during_recall = await self._run_atomic_recall_shielded(
                                 room_key=room_key,
                                 message_ids=planned_following_ids,
+                                expected_world_id=(
+                                    regen_origin_world_id if regen_world_guarded else None
+                                ),
+                                expected_world_created_at=(
+                                    regen_origin_world_created_at if regen_world_guarded else None
+                                ),
+                                world_guarded=regen_world_guarded,
                             )
                             recalled_ids = list(recall_res["recalled_ids"])
                             recalled_affected_chars.update(recall_res["affected_character_ids"])
@@ -7171,7 +8915,66 @@ class TurnOrchestrator:
                                 raise asyncio.CancelledError
 
                         if not target_char_ids:
-                            await self.timeline_service.bump_input_epoch(visible_char_ids)
+                            bump_fn = self.timeline_service.bump_input_epoch
+                            bump_kwargs: dict[str, Any] = {}
+                            supports_tx_guard = False
+                            try:
+                                bump_sig = inspect.signature(bump_fn)
+                                bump_params = bump_sig.parameters
+                                has_var_kw = any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD
+                                    for p in bump_params.values()
+                                )
+                                if has_var_kw or "world_guarded" in bump_params:
+                                    supports_tx_guard = True
+                                    candidate_bump_kwargs: dict[str, Any] = {
+                                        "expected_world_id": (
+                                            regen_origin_world_id if regen_world_guarded else None
+                                        ),
+                                        "expected_world_created_at": (
+                                            regen_origin_world_created_at
+                                            if regen_world_guarded
+                                            else None
+                                        ),
+                                        "world_guarded": regen_world_guarded,
+                                        "room_id": room_id,
+                                        "room_key": room_key,
+                                    }
+                                    if has_var_kw:
+                                        bump_kwargs = candidate_bump_kwargs
+                                    else:
+                                        bump_kwargs = {
+                                            k: v
+                                            for k, v in candidate_bump_kwargs.items()
+                                            if k in bump_params
+                                        }
+                            except (TypeError, ValueError):
+                                supports_tx_guard = False
+
+                            if not supports_tx_guard and regen_world_guarded and regen_origin_world_id:
+                                ok_epoch_world, epoch_stale_reason = (
+                                    await self._verify_active_world_incarnation(
+                                        expected_world_id=regen_origin_world_id,
+                                        expected_world_created_at=regen_origin_world_created_at,
+                                        channel=channel,
+                                        room_key=room_key,
+                                        room_id=room_id,
+                                        metadata=regen_preserve_world_metadata,
+                                        allow_room_key_slug_fallback=False,
+                                    )
+                                )
+                                if not ok_epoch_world:
+                                    raise AppError(
+                                        "ERR_STALE_WORLD_INCARNATION",
+                                        "原世界或房间已变更，已放弃更新角色状态",
+                                        status_code=409,
+                                        detail={
+                                            "room_key": room_key,
+                                            "expected_world_id": regen_origin_world_id,
+                                            "reason": epoch_stale_reason,
+                                        },
+                                    )
+                            await bump_fn(visible_char_ids, **bump_kwargs)
                             target_char_ids = list(planned_targets)
                     else:
                         raise AppError(
@@ -7209,9 +9012,12 @@ class TurnOrchestrator:
                         regen_trigger_msg_id = int(target_msg["id"])
                         regen_user_content = str(target_msg.get("content") or "")
                     else:
-                        prev_user_row = await self.db.fetchone(
+                        regen_wid, regen_wca = regen_active_wid, regen_active_wca
+                        prev_user_row: Any = None
+                        first_prev = await self.db.fetchone(
                             """
-                            SELECT id, content FROM timeline_messages
+                            SELECT id, seq, channel, room_id, room_key, content, metadata_json
+                            FROM timeline_messages
                             WHERE room_key = ?
                               AND sender_type = 'user'
                               AND recalled_at IS NULL
@@ -7225,12 +9031,90 @@ class TurnOrchestrator:
                             """,
                             (room_key, earliest_target_seq, str(target_msg["sender_id"])),
                         )
+                        if first_prev is not None:
+                            fp_rmap, fp_smap = await self._resolve_row_world_maps(
+                                [first_prev],
+                                active_world_id=regen_wid,
+                            )
+                            fp_ok, fp_reason = self._row_matches_active_world(
+                                first_prev,
+                                active_world_id=regen_wid,
+                                active_world_created_at=regen_wca,
+                                room_world_map=fp_rmap,
+                                scene_world_map=fp_smap,
+                            )
+                            if fp_ok:
+                                prev_user_row = first_prev
+                            else:
+                                logger.info(
+                                    "Regenerate skipped cross-world/orphan preceding user message "
+                                    "id=%s seq=%s (room_key=%s active_world_id=%s reason=%s)",
+                                    first_prev["id"],
+                                    first_prev["seq"],
+                                    room_key,
+                                    regen_wid,
+                                    fp_reason,
+                                )
+                                prev_cursor_seq = int(first_prev["seq"])
+                                prev_page_size = 20
+                                while prev_user_row is None:
+                                    prev_rows = await self.db.fetchall(
+                                        """
+                                        SELECT id, seq, channel, room_id, room_key, content, metadata_json
+                                        FROM timeline_messages
+                                        WHERE room_key = ?
+                                          AND sender_type = 'user'
+                                          AND recalled_at IS NULL
+                                          AND seq < ?
+                                          AND EXISTS (
+                                            SELECT 1 FROM json_each(timeline_messages.visible_char_ids_json)
+                                            WHERE value = ?
+                                          )
+                                        ORDER BY seq DESC
+                                        LIMIT ?
+                                        """,
+                                        (room_key, prev_cursor_seq, str(target_msg["sender_id"]), prev_page_size),
+                                    )
+                                    if not prev_rows:
+                                        break
+                                    p_rmap, p_smap = await self._resolve_row_world_maps(
+                                        prev_rows,
+                                        active_world_id=regen_wid,
+                                    )
+                                    for prow in prev_rows:
+                                        ok_world, world_reason = self._row_matches_active_world(
+                                            prow,
+                                            active_world_id=regen_wid,
+                                            active_world_created_at=regen_wca,
+                                            room_world_map=p_rmap,
+                                            scene_world_map=p_smap,
+                                        )
+                                        if not ok_world:
+                                            logger.info(
+                                                "Regenerate skipped cross-world/orphan preceding user message "
+                                                "id=%s seq=%s (room_key=%s active_world_id=%s reason=%s)",
+                                                prow["id"],
+                                                prow["seq"],
+                                                room_key,
+                                                regen_wid,
+                                                world_reason,
+                                            )
+                                            continue
+                                        prev_user_row = prow
+                                        break
+                                    if prev_user_row is not None or len(prev_rows) < prev_page_size:
+                                        break
+                                    oldest_pseq = int(prev_rows[-1]["seq"])
+                                    if oldest_pseq >= prev_cursor_seq:
+                                        break
+                                    prev_cursor_seq = oldest_pseq
                         if prev_user_row is not None:
                             regen_trigger_msg_id = int(prev_user_row["id"])
                             regen_user_content = str(prev_user_row["content"] or "")
                         else:
                             logger.info(
-                                "Regenerate found no preceding non-recalled user message: room_key=%s target_msg_id=%s",
+                                "Regenerate found no preceding non-recalled active-world user message: "
+                                "room_key=%s target_msg_id=%s",
                                 room_key,
                                 message_id,
                             )
@@ -7297,6 +9181,12 @@ class TurnOrchestrator:
                                 affected_char_ids=restore_affected_chars,
                                 image_links=recalled_image_links,
                                 guard_run=run,
+                                expected_world_id=(
+                                    regen_origin_world_id if regen_world_guarded else None
+                                ),
+                                expected_world_created_at=(
+                                    regen_origin_world_created_at if regen_world_guarded else None
+                                ),
                             )
                         )
                         await _await_shielded(restore_task)
@@ -7344,6 +9234,14 @@ class TurnOrchestrator:
                                 trigger_message_id=regen_trigger_msg_id,
                                 allow_immediate_move=(regen_trigger_msg_id is not None),
                                 run_state=run,
+                                world_guarded=regen_world_guarded,
+                                preserve_world_metadata=regen_preserve_world_metadata,
+                                expected_world_id=(
+                                    regen_origin_world_id if regen_world_guarded else None
+                                ),
+                                expected_world_created_at=(
+                                    regen_origin_world_created_at if regen_world_guarded else None
+                                ),
                             )
                             try:
                                 async for event in resp_gen:
@@ -7474,6 +9372,14 @@ class TurnOrchestrator:
                                             affected_char_ids=restore_affected_chars,
                                             image_links=recalled_image_links,
                                             guard_run=run,
+                                            expected_world_id=(
+                                                regen_origin_world_id if regen_world_guarded else None
+                                            ),
+                                            expected_world_created_at=(
+                                                regen_origin_world_created_at
+                                                if regen_world_guarded
+                                                else None
+                                            ),
                                         )
                                     )
                                     await _await_shielded(restore_t)
@@ -7544,6 +9450,12 @@ class TurnOrchestrator:
                             message_ids=recalled_ids,
                             affected_char_ids=comp_affected,
                             image_links=recalled_image_links,
+                            expected_world_id=(
+                                regen_origin_world_id if regen_world_guarded else None
+                            ),
+                            expected_world_created_at=(
+                                regen_origin_world_created_at if regen_world_guarded else None
+                            ),
                         )
                     )
                     try:
@@ -7890,9 +9802,11 @@ class TurnOrchestrator:
 
         room_row = await self.db.fetchone(
             """
-            SELECT r.id, r.enabled AS room_enabled, tp.enabled AS place_enabled
+            SELECT r.id, r.enabled AS room_enabled, tp.enabled AS place_enabled,
+                   w.created_at AS world_created_at
             FROM rooms r
             JOIN town_places tp ON tp.id = r.place_id
+            JOIN worlds w ON w.id = tp.world_id
             WHERE r.id = ? AND tp.world_id = ?
             """,
             (clean_room_id, active_world_id),
@@ -7904,6 +9818,7 @@ class TurnOrchestrator:
                 clean_room_id,
             )
             return {"status": "skipped", "reason": "room_not_in_active_world", "speakers": []}
+        tv_origin_world_created_at = str(room_row["world_created_at"] or "").strip() or None
 
         if cancel_event is not None and cancel_event.is_set():
             return {"status": "skipped", "reason": "cancelled", "speakers": []}
@@ -8086,6 +10001,8 @@ class TurnOrchestrator:
                         tv_user_note=clean_note,
                         skip_schedule_revisor=True,
                         allow_immediate_move=False,
+                        expected_world_id=active_world_id,
+                        expected_world_created_at=tv_origin_world_created_at,
                     ):
                         await self._emit_run_event(run, evt)
 
@@ -8163,22 +10080,37 @@ class TurnOrchestrator:
                 return True, "user_left_room"
             arrived_at = float(getattr(ctx, "arrived_at", 0.0) or 0.0)
             if arrived_at > 0.0:
-                user_row = await self.db.fetchone(
+                enc_wid, enc_wca = await resolve_active_world_context(self.db)
+                user_rows = await self.db.fetchall(
                     """
-                    SELECT created_at
+                    SELECT id, seq, channel, room_id, room_key, metadata_json, created_at
                     FROM timeline_messages
                     WHERE room_key = ?
                       AND sender_type = 'user'
                       AND recalled_at IS NULL
                     ORDER BY seq DESC
-                    LIMIT 1
+                    LIMIT 10
                     """,
                     (room_key,),
                 )
-                if user_row is not None:
+                u_rmap, u_smap = await self._resolve_row_world_maps(
+                    user_rows,
+                    active_world_id=enc_wid,
+                )
+                for user_row in user_rows:
+                    ok_world, _wreason = self._row_matches_active_world(
+                        user_row,
+                        active_world_id=enc_wid,
+                        active_world_created_at=enc_wca,
+                        room_world_map=u_rmap,
+                        scene_world_map=u_smap,
+                    )
+                    if not ok_world:
+                        continue
                     msg_dt = _parse_iso_utc(user_row["created_at"])
                     if msg_dt is not None and msg_dt.timestamp() >= arrived_at:
                         return True, "user_spoke_after_arrival"
+                    break
             state_row = await self.db.fetchone(
                 """
                 SELECT c.enabled, cs.room_id, cs.sleep_state
@@ -8559,6 +10491,10 @@ class TurnOrchestrator:
         allow_immediate_move: bool = False,
         defer_post_turn_decision: bool = False,
         run_state: _RoomGenerationRun | None = None,
+        world_guarded: bool | None = None,
+        preserve_world_metadata: dict[str, Any] | None = None,
+        expected_world_id: str | None = None,
+        expected_world_created_at: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Launch all target characters concurrently and interleave their stream events via a shared queue."""
         event_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -8591,6 +10527,10 @@ class TurnOrchestrator:
                 allow_immediate_move=bool(allow_immediate_move and trigger_message_id is not None),
                 defer_post_turn_decision=defer_post_turn_decision,
                 run_state=run_state,
+                world_guarded=world_guarded,
+                preserve_world_metadata=preserve_world_metadata,
+                expected_world_id=expected_world_id,
+                expected_world_created_at=expected_world_created_at,
             )
             try:
                 async for evt in single_gen:
@@ -8666,6 +10606,10 @@ class TurnOrchestrator:
         merged_from_superseded: bool = False,
         allow_immediate_move: bool = False,
         run_state: _RoomGenerationRun | None = None,
+        world_guarded: bool | None = None,
+        preserve_world_metadata: dict[str, Any] | None = None,
+        expected_world_id: str | None = None,
+        expected_world_created_at: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Execute character responses while guaranteeing deferred post-turn hooks flush on any exit."""
         tracked_outcome_lists: list[list[dict[str, Any]]] = []
@@ -8687,6 +10631,10 @@ class TurnOrchestrator:
             merged_from_superseded=merged_from_superseded,
             allow_immediate_move=allow_immediate_move,
             run_state=run_state,
+            world_guarded=world_guarded,
+            preserve_world_metadata=preserve_world_metadata,
+            expected_world_id=expected_world_id,
+            expected_world_created_at=expected_world_created_at,
             _tracked_outcome_lists=tracked_outcome_lists,
             _tracked_single_outcomes=tracked_single_outcomes,
         )
@@ -8725,15 +10673,122 @@ class TurnOrchestrator:
         merged_from_superseded: bool = False,
         allow_immediate_move: bool = False,
         run_state: _RoomGenerationRun | None = None,
+        world_guarded: bool | None = None,
+        preserve_world_metadata: dict[str, Any] | None = None,
+        expected_world_id: str | None = None,
+        expected_world_created_at: str | None = None,
         _tracked_outcome_lists: list[list[dict[str, Any]]] | None = None,
         _tracked_single_outcomes: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         effective_allow_move = bool(allow_immediate_move and trigger_message_id is not None)
         deduped_visible = _dedupe_str_ids(list(visible_char_ids))
         deduped_targets = _dedupe_str_ids(list(target_char_ids))
+        if isinstance(reply_to, dict):
+            reply_to, _ = await self._sanitize_reply_to_for_active_world(
+                reply_to,
+                room_key=room_key,
+                visible_char_ids=deduped_targets or deduped_visible,
+                context_label="character_responses",
+            )
         effective_room_id = room_id.strip() if isinstance(room_id, str) else ""
         if not effective_room_id and channel == "in_person" and room_key.startswith("room:"):
             effective_room_id = room_key[len("room:") :].strip()
+
+        # P1-R6-02 + P1-R7-01: Lock one immutable `(run_expected_world_id, run_expected_world_created_at)`
+        # for ALL sequential, parallel, and followup/banter speakers in this world-guarded turn.
+        # NEVER downgrade an explicitly guarded or expected_world_id/provenance-tagged phone:dm:*
+        # turn (e.g. regenerating a directed report) solely from `(channel, room_key)`!
+        # Only exempt ordinary untagged shared phone DM/group turns.
+        clean_preserve_meta: dict[str, Any] | None = (
+            dict(preserve_world_metadata)
+            if isinstance(preserve_world_metadata, dict) and preserve_world_metadata
+            else None
+        )
+        run_expected_world_id = (
+            str(expected_world_id).strip()
+            if isinstance(expected_world_id, str) and expected_world_id.strip()
+            else None
+        )
+        run_expected_world_created_at = (
+            str(expected_world_created_at).strip()
+            if isinstance(expected_world_created_at, str) and expected_world_created_at.strip()
+            else None
+        )
+        if world_guarded is False:
+            run_world_guarded = False
+            run_expected_world_id = None
+            run_expected_world_created_at = None
+        elif world_guarded is True:
+            run_world_guarded = True
+            if not run_expected_world_id:
+                (
+                    _snap_guarded,
+                    snap_wid,
+                    snap_wca,
+                    _snap_rid,
+                ) = await self._snapshot_room_world_incarnation(
+                    channel=channel,
+                    room_key=room_key,
+                    room_id=effective_room_id or room_id,
+                    metadata=clean_preserve_meta,
+                    allow_room_key_slug_fallback=False,
+                )
+                if not snap_wid:
+                    logger.info(
+                        "Aborted character responses (explicitly guarded but missing world incarnation): "
+                        "channel=%s room_key=%s room_id=%s",
+                        channel,
+                        room_key,
+                        effective_room_id or room_id,
+                    )
+                    yield {"type": "superseded", "reason": "stale_world_incarnation"}
+                    return
+                run_expected_world_id = snap_wid
+                run_expected_world_created_at = run_expected_world_created_at or snap_wca
+        elif run_expected_world_id:
+            run_world_guarded = True
+        elif clean_preserve_meta is None and is_ordinary_shared_phone_message(
+            channel=channel,
+            room_key=room_key,
+        ):
+            run_world_guarded = False
+        else:
+            (
+                run_world_guarded,
+                snap_wid,
+                snap_wca,
+                _snap_rid,
+            ) = await self._snapshot_room_world_incarnation(
+                channel=channel,
+                room_key=room_key,
+                room_id=effective_room_id or room_id,
+                metadata=clean_preserve_meta,
+            )
+            if run_world_guarded:
+                if not snap_wid:
+                    logger.info(
+                        "Aborted character responses (missing/stale room world incarnation): "
+                        "channel=%s room_key=%s room_id=%s",
+                        channel,
+                        room_key,
+                        effective_room_id or room_id,
+                    )
+                    yield {"type": "superseded", "reason": "stale_world_incarnation"}
+                    return
+                run_expected_world_id = snap_wid
+                run_expected_world_created_at = snap_wca
+
+        if run_world_guarded and run_expected_world_id:
+            clean_preserve_meta = _merge_preserve_world_metadata(
+                None,
+                clean_preserve_meta,
+                world_guarded=True,
+                origin_world_id=run_expected_world_id,
+                origin_world_created_at=run_expected_world_created_at,
+                channel=channel,
+                room_key=room_key,
+            )
+
         turn_tv_tag = await self._resolve_active_tv_tag(
             channel=channel,
             room_id=effective_room_id or None,
@@ -8797,6 +10852,10 @@ class TurnOrchestrator:
                     allow_immediate_move=effective_allow_move,
                     defer_post_turn_decision=True,
                     run_state=run_state,
+                    world_guarded=run_world_guarded,
+                    preserve_world_metadata=clean_preserve_meta,
+                    expected_world_id=run_expected_world_id,
+                    expected_world_created_at=run_expected_world_created_at,
                 )
                 try:
                     async for evt in parallel_gen:
@@ -8807,6 +10866,11 @@ class TurnOrchestrator:
                     self._flush_aborted_turn_deferred_hooks(outcomes)
                     if cancel_reason_getter and cancel_reason_getter() == "stopped_by_user":
                         yield {"type": "done", "room_key": room_key, "stopped": True}
+                    return
+                if any(o.get("abort_reason") == "stale_world_incarnation" for o in outcomes) and not any(
+                    o.get("saved_msg") is not None for o in outcomes
+                ):
+                    self._flush_aborted_turn_deferred_hooks(outcomes)
                     return
                 self._schedule_room_post_turn_bundle(
                     room_key=room_key,
@@ -8857,6 +10921,10 @@ class TurnOrchestrator:
                     allow_immediate_move=effective_allow_move,
                     defer_post_turn_decision=True,
                     run_state=run_state,
+                    world_guarded=run_world_guarded,
+                    preserve_world_metadata=clean_preserve_meta,
+                    expected_world_id=run_expected_world_id,
+                    expected_world_created_at=run_expected_world_created_at,
                 ):
                     yield evt
                 if outcome.get("aborted"):
@@ -8886,6 +10954,28 @@ class TurnOrchestrator:
         # Multi-character AirCoordinator path (room lock already held by caller).
         # Strictly pass awake `deduped_targets` as speaker candidates while preserving
         # `deduped_visible` on persisted replies for symmetric phone:group visibility.
+        if run_world_guarded and run_expected_world_id:
+            ok_world, stale_reason = await self._verify_active_world_incarnation(
+                expected_world_id=run_expected_world_id,
+                expected_world_created_at=run_expected_world_created_at,
+                channel=channel,
+                room_key=room_key,
+                room_id=effective_room_id or room_id,
+                metadata=clean_preserve_meta,
+                allow_room_key_slug_fallback=False,
+            )
+            if not ok_world:
+                logger.info(
+                    "Aborted AirCoordinator speaker selection (stale/switched world): "
+                    "room_key=%s room_id=%s origin=(%s, %s) reason=%s",
+                    room_key,
+                    effective_room_id or room_id,
+                    run_expected_world_id,
+                    run_expected_world_created_at,
+                    stale_reason,
+                )
+                yield {"type": "superseded", "reason": "stale_world_incarnation"}
+                return
         if run_state is not None:
             run_state.stage = "selecting"
             run_state.pending_target_ids.clear()
@@ -8958,6 +11048,10 @@ class TurnOrchestrator:
                 allow_immediate_move=effective_allow_move,
                 defer_post_turn_decision=True,
                 run_state=run_state,
+                world_guarded=run_world_guarded,
+                preserve_world_metadata=clean_preserve_meta,
+                expected_world_id=run_expected_world_id,
+                expected_world_created_at=run_expected_world_created_at,
             )
             try:
                 async for evt in parallel_gen:
@@ -8968,6 +11062,9 @@ class TurnOrchestrator:
                 self._flush_aborted_turn_deferred_hooks(initial_outcomes)
                 if cancel_reason_getter and cancel_reason_getter() == "stopped_by_user":
                     yield {"type": "done", "room_key": room_key, "stopped": True}
+                return
+            if any(o.get("abort_reason") == "stale_world_incarnation" for o in initial_outcomes):
+                self._flush_aborted_turn_deferred_hooks(initial_outcomes)
                 return
             if any(o.get("saved_msg") is not None for o in initial_outcomes):
                 await self.air_coordinator.build_shared_blackboard(room_key, deduped_targets)
@@ -9009,6 +11106,10 @@ class TurnOrchestrator:
                     allow_immediate_move=effective_allow_move,
                     defer_post_turn_decision=True,
                     run_state=run_state,
+                    world_guarded=run_world_guarded,
+                    preserve_world_metadata=clean_preserve_meta,
+                    expected_world_id=run_expected_world_id,
+                    expected_world_created_at=run_expected_world_created_at,
                 ):
                     yield evt
                 if outcome.get("aborted"):
@@ -9128,6 +11229,32 @@ class TurnOrchestrator:
                                 yield {"type": "superseded", "reason": reason or "interrupted_by_new_message"}
                             return
 
+                        if run_world_guarded and run_expected_world_id:
+                            ok_world, stale_reason = await self._verify_active_world_incarnation(
+                                expected_world_id=run_expected_world_id,
+                                expected_world_created_at=run_expected_world_created_at,
+                                channel=channel,
+                                room_key=room_key,
+                                room_id=effective_room_id or room_id,
+                                metadata=clean_preserve_meta,
+                                allow_room_key_slug_fallback=False,
+                            )
+                            if not ok_world:
+                                self._flush_aborted_turn_deferred_hooks(
+                                    initial_outcomes + followup_outcomes
+                                )
+                                logger.info(
+                                    "Aborted followup relay before decision (stale/switched world): "
+                                    "room_key=%s hop=%d origin=(%s, %s) reason=%s",
+                                    room_key,
+                                    hop,
+                                    run_expected_world_id,
+                                    run_expected_world_created_at,
+                                    stale_reason,
+                                )
+                                yield {"type": "superseded", "reason": "stale_world_incarnation"}
+                                return
+
                         eligible_profiles = [
                             p
                             for p in all_profiles
@@ -9241,6 +11368,10 @@ class TurnOrchestrator:
                             allow_immediate_move=effective_allow_move,
                             defer_post_turn_decision=True,
                             run_state=run_state,
+                            world_guarded=run_world_guarded,
+                            preserve_world_metadata=clean_preserve_meta,
+                            expected_world_id=run_expected_world_id,
+                            expected_world_created_at=run_expected_world_created_at,
                         ):
                             yield evt
 
@@ -9320,6 +11451,32 @@ class TurnOrchestrator:
                             yield {"type": "superseded", "reason": "interrupted_by_new_message"}
                         return
 
+                    if run_world_guarded and run_expected_world_id:
+                        ok_world, stale_reason = await self._verify_active_world_incarnation(
+                            expected_world_id=run_expected_world_id,
+                            expected_world_created_at=run_expected_world_created_at,
+                            channel=channel,
+                            room_key=room_key,
+                            room_id=effective_room_id or room_id,
+                            metadata=clean_preserve_meta,
+                            allow_room_key_slug_fallback=False,
+                        )
+                        if not ok_world:
+                            self._flush_aborted_turn_deferred_hooks(
+                                initial_outcomes + followup_outcomes
+                            )
+                            logger.info(
+                                "Aborted legacy followup relay before decision (stale/switched world): "
+                                "room_key=%s hop=%d origin=(%s, %s) reason=%s",
+                                room_key,
+                                hop,
+                                run_expected_world_id,
+                                run_expected_world_created_at,
+                                stale_reason,
+                            )
+                            yield {"type": "superseded", "reason": "stale_world_incarnation"}
+                            return
+
                     hop_initial_followup = bool(decision.followup) if hop == 0 else False
                     eval_kwargs: dict[str, Any] = {
                         "room_key": room_key,
@@ -9379,6 +11536,10 @@ class TurnOrchestrator:
                         allow_immediate_move=effective_allow_move,
                         defer_post_turn_decision=True,
                         run_state=run_state,
+                        world_guarded=run_world_guarded,
+                        preserve_world_metadata=clean_preserve_meta,
+                        expected_world_id=run_expected_world_id,
+                        expected_world_created_at=run_expected_world_created_at,
                     ):
                         yield evt
 
@@ -9454,6 +11615,10 @@ class TurnOrchestrator:
         on_commit_start: Callable[[], None] | None = None,
         defer_post_turn_decision: bool = False,
         run_state: _RoomGenerationRun | None = None,
+        world_guarded: bool | None = None,
+        preserve_world_metadata: dict[str, Any] | None = None,
+        expected_world_id: str | None = None,
+        expected_world_created_at: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream, persist, and schedule post-turn hooks for a single character turn."""
         draft_id = f"draft_{uuid.uuid4().hex[:10]}"
@@ -9510,6 +11675,129 @@ class TurnOrchestrator:
             )
             outcome["aborted"] = True
             return
+
+        # P1-R5-03 + P1-R7-01 + P1-R7-03: Snapshot the room/world immutable incarnation
+        # BEFORE prompt composition and LLM streaming so mid-flight world switches or
+        # deletion + same-ID recreation can NEVER persist stale replies.
+        # Explicitly world-guarded / expected_world_id / provenance-tagged phone:dm:* turns
+        # (such as regenerating a directed report) stay strictly guarded, while ordinary
+        # untagged shared phone DM/group turns return `is_world_guarded=False` and stay exempt.
+        exp_wid_clean = str(expected_world_id or "").strip()
+        exp_wca_clean = (
+            str(expected_world_created_at).strip()
+            if isinstance(expected_world_created_at, str) and expected_world_created_at.strip()
+            else ""
+        )
+        effective_preserve_meta: dict[str, Any] | None = (
+            dict(preserve_world_metadata)
+            if isinstance(preserve_world_metadata, dict) and preserve_world_metadata
+            else None
+        )
+        effective_message_metadata = _merge_preserve_world_metadata(
+            message_metadata if isinstance(message_metadata, dict) else None,
+            effective_preserve_meta,
+            world_guarded=bool(world_guarded is True or exp_wid_clean),
+            origin_world_id=exp_wid_clean or None,
+            origin_world_created_at=exp_wca_clean or None,
+            channel=channel,
+            room_key=room_key,
+        )
+
+        if world_guarded is False:
+            is_world_guarded = False
+            origin_world_id: str | None = None
+            origin_world_created_at: str | None = None
+            verified_room_id: str | None = None
+        else:
+            pre_start_gen = _get_world_switch_generation(self.db)
+            (
+                snap_world_guarded,
+                origin_world_id,
+                origin_world_created_at,
+                verified_room_id,
+            ) = await self._snapshot_room_world_incarnation(
+                channel=channel,
+                room_key=room_key,
+                room_id=room_id,
+                metadata=effective_message_metadata,
+                allow_room_key_slug_fallback=(world_guarded is not True),
+            )
+            if world_guarded is True or exp_wid_clean:
+                is_world_guarded = True
+                if not snap_world_guarded and not origin_world_id and exp_wid_clean:
+                    origin_world_id = exp_wid_clean
+                    if exp_wca_clean:
+                        origin_world_created_at = exp_wca_clean
+                    else:
+                        wrow = await self.db.fetchone(
+                            "SELECT created_at FROM worlds WHERE id = ?",
+                            (exp_wid_clean,),
+                        )
+                        origin_world_created_at = (
+                            str(wrow["created_at"] or "").strip() or None
+                            if wrow is not None
+                            else None
+                        )
+            else:
+                is_world_guarded = snap_world_guarded
+
+        effective_persist_room_id = room_id or verified_room_id
+        if is_world_guarded:
+            effective_message_metadata = _merge_preserve_world_metadata(
+                effective_message_metadata,
+                effective_preserve_meta,
+                world_guarded=True,
+                origin_world_id=origin_world_id,
+                origin_world_created_at=origin_world_created_at,
+                channel=channel,
+                room_key=room_key,
+            )
+            incarnation_stale = (
+                not origin_world_id
+                or (exp_wid_clean and origin_world_id != exp_wid_clean)
+                or (exp_wca_clean and (origin_world_created_at or "") != exp_wca_clean)
+            )
+            stale_detail_reason = "snapshot_incarnation_mismatch"
+            if not incarnation_stale:
+                ok_pre_start, stale_detail_reason = await self._verify_active_world_incarnation(
+                    expected_world_id=origin_world_id,
+                    expected_world_created_at=origin_world_created_at,
+                    channel=channel,
+                    room_key=room_key,
+                    room_id=effective_persist_room_id,
+                    metadata=effective_message_metadata,
+                    allow_room_key_slug_fallback=False,
+                )
+                post_start_gen = _get_world_switch_generation(self.db)
+                if not ok_pre_start or post_start_gen != pre_start_gen:
+                    incarnation_stale = True
+                    if ok_pre_start:
+                        stale_detail_reason = (
+                            f"world_switch_generation_changed:{pre_start_gen}->{post_start_gen}"
+                        )
+            if incarnation_stale:
+                logger.info(
+                    "Aborted character turn before character_start (stale/missing/switched world incarnation): "
+                    "room_key=%s room_id=%s char=%s channel=%s expected=(%s, %s) snapshot=(%s, %s) reason=%s",
+                    room_key,
+                    room_id,
+                    char_id,
+                    channel,
+                    exp_wid_clean or None,
+                    exp_wca_clean or None,
+                    origin_world_id,
+                    origin_world_created_at,
+                    stale_detail_reason,
+                )
+                outcome["aborted"] = True
+                outcome["abort_reason"] = "stale_world_incarnation"
+                yield {
+                    "type": "superseded",
+                    "draft_id": draft_id,
+                    "character_id": char_id,
+                    "reason": "stale_world_incarnation",
+                }
+                return
 
         char_name = str(char_row["name"])
         char_tts_voice_id = str(char_row["tts_voice_id"] or "").strip()
@@ -9607,7 +11895,20 @@ class TurnOrchestrator:
                 build_kwargs["group_members"] = list(visible_char_ids)
             if ephemeral_images and _accepts_kwarg(self.prompt_composer.build, "ephemeral_images"):
                 build_kwargs["ephemeral_images"] = list(ephemeral_images)
+            if is_world_guarded and origin_world_id:
+                if _accepts_kwarg(self.prompt_composer.build, "expected_world_id"):
+                    build_kwargs["expected_world_id"] = origin_world_id
+                if _accepts_kwarg(self.prompt_composer.build, "expected_world_created_at"):
+                    build_kwargs["expected_world_created_at"] = origin_world_created_at
+            has_post_compose_cue = bool(is_tv_companion or encounter_cue)
+            defer_budget = bool(
+                has_post_compose_cue
+                and _accepts_kwarg(self.prompt_composer.build, "defer_budget_enforcement")
+            )
+            if defer_budget:
+                build_kwargs["defer_budget_enforcement"] = True
             composed = await self.prompt_composer.build(**build_kwargs)
+            composed_mutated = False
             if is_tv_companion and (
                 not composed.messages or composed.messages[-1].get("role") != "user"
             ):
@@ -9618,6 +11919,7 @@ class TurnOrchestrator:
                     else "[电视伴看] 像坐在沙发上一起看视频那样，针对眼前刚看到的画面、动作、氛围或笑点随口聊一两句即可；不要报播放时间或进度条秒数，不要重复刚才已经聊过的弹幕或旧内容。"
                 )
                 composed.messages.append({"role": "user", "content": cue_text})
+                composed_mutated = True
             elif encounter_cue:
                 if composed.messages and composed.messages[-1].get("role") == "user":
                     last_msg = dict(composed.messages[-1])
@@ -9632,6 +11934,31 @@ class TurnOrchestrator:
                     composed.messages[-1] = last_msg
                 else:
                     composed.messages.append({"role": "user", "content": encounter_cue})
+                composed_mutated = True
+            if defer_budget or composed_mutated:
+                enforce_fn = getattr(self.prompt_composer, "enforce_final_context_budget", None)
+                if callable(enforce_fn):
+                    composed = enforce_fn(
+                        composed,
+                        character_id=char_id,
+                        dry_run=False,
+                    )
+                else:
+                    raw_max_tok = await self.db.get_config("context_max_input_tokens", 32000)
+                    try:
+                        fallback_max_tok = (
+                            32000
+                            if (isinstance(raw_max_tok, bool) or raw_max_tok is None)
+                            else max(0, int(raw_max_tok))
+                        )
+                    except (TypeError, ValueError):
+                        fallback_max_tok = 32000
+                    composed = enforce_final_context_budget(
+                        composed,
+                        max_input_tokens=fallback_max_tok,
+                        character_id=char_id,
+                        dry_run=False,
+                    )
         except asyncio.CancelledError:
             if cancel_event is not None and cancel_event.is_set():
                 logger.info(
@@ -9645,6 +11972,27 @@ class TurnOrchestrator:
                 return
             raise
         except AppError as exc:
+            if exc.code == "ERR_STALE_WORLD_INCARNATION":
+                logger.info(
+                    "Aborted character turn during prompt composition (stale/switched world incarnation): "
+                    "room_key=%s room_id=%s char=%s channel=%s origin=(%s, %s) detail=%r",
+                    room_key,
+                    effective_persist_room_id,
+                    char_id,
+                    channel,
+                    origin_world_id,
+                    origin_world_created_at,
+                    exc.detail,
+                )
+                outcome["aborted"] = True
+                outcome["abort_reason"] = "stale_world_incarnation"
+                yield {
+                    "type": "superseded",
+                    "draft_id": draft_id,
+                    "character_id": char_id,
+                    "reason": "stale_world_incarnation",
+                }
+                return
             logger.error(
                 "Prompt composition failed for character_id=%s code=%s err_type=%s",
                 char_id,
@@ -9664,6 +12012,8 @@ class TurnOrchestrator:
 
         # Single source of truth for phone_casual_mode within the turn: prefer PromptComposer's manifest
         # so prompt directives and burst splitting can never diverge across mid-turn config updates.
+        # Resolved BEFORE the final pre-LLM world barrier so there are ZERO intervening awaits
+        # between world verification and LLM streaming dispatch.
         manifest_casual = (
             composed.manifest.get("phone_casual_mode")
             if isinstance(composed.manifest, dict) and "phone_casual_mode" in composed.manifest
@@ -9700,11 +12050,115 @@ class TurnOrchestrator:
         fallback_to_model: str | None = None
         stream_obj: Any = None
 
+        # P1-R6-02 + P1-R7-03 + P1-R8-03: Final single-query + synchronous generation barrier
+        # IMMEDIATELY before dispatching the streaming LLM request with ZERO intervening awaits,
+        # plus a pre-request guard propagated into `LLMClient.stream_chat` to close async route-
+        # resolution / retry / fallback windows before any real HTTP request hits the wire.
+        pre_llm_dispatch_guard: Callable[[], Any] | None = None
+        if is_world_guarded and origin_world_id:
+            pre_llm_gen = _get_world_switch_generation(self.db)
+            still_valid, stale_reason = await self._verify_active_world_incarnation(
+                expected_world_id=origin_world_id,
+                expected_world_created_at=origin_world_created_at,
+                channel=channel,
+                room_key=room_key,
+                room_id=effective_persist_room_id,
+                metadata=effective_message_metadata,
+                allow_room_key_slug_fallback=False,
+            )
+            post_verify_gen = _get_world_switch_generation(self.db)
+            if not still_valid or post_verify_gen != pre_llm_gen:
+                effective_stale_reason = (
+                    stale_reason
+                    if not still_valid
+                    else f"world_switch_generation_changed:{pre_llm_gen}->{post_verify_gen}"
+                )
+                logger.info(
+                    "Aborted character turn before LLM dispatch (active world changed after prompt build): "
+                    "room_key=%s room_id=%s char=%s channel=%s origin=(%s, %s) reason=%s",
+                    room_key,
+                    effective_persist_room_id,
+                    char_id,
+                    channel,
+                    origin_world_id,
+                    origin_world_created_at,
+                    effective_stale_reason,
+                )
+                outcome["aborted"] = True
+                outcome["abort_reason"] = "stale_world_incarnation"
+                yield {
+                    "type": "superseded",
+                    "draft_id": draft_id,
+                    "character_id": char_id,
+                    "reason": "stale_world_incarnation",
+                }
+                return
+
+            pinned_gen = pre_llm_gen
+
+            async def _pre_llm_dispatch_guard() -> None:
+                cur_gen = _get_world_switch_generation(self.db)
+                if cur_gen != pinned_gen:
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界已切换或变更，已放弃发起过期模型请求",
+                        status_code=409,
+                        detail={
+                            "room_key": room_key,
+                            "room_id": effective_persist_room_id,
+                            "character_id": char_id,
+                            "expected_world_id": origin_world_id,
+                            "expected_world_created_at": origin_world_created_at,
+                            "reason": f"world_switch_generation_changed:{pinned_gen}->{cur_gen}",
+                        },
+                    )
+                guard_valid, guard_reason = await self._verify_active_world_incarnation(
+                    expected_world_id=origin_world_id,
+                    expected_world_created_at=origin_world_created_at,
+                    channel=channel,
+                    room_key=room_key,
+                    room_id=effective_persist_room_id,
+                    metadata=effective_message_metadata,
+                    allow_room_key_slug_fallback=False,
+                )
+                if not guard_valid:
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界或房间已变更，已放弃发起过期模型请求",
+                        status_code=409,
+                        detail={
+                            "room_key": room_key,
+                            "room_id": effective_persist_room_id,
+                            "character_id": char_id,
+                            "expected_world_id": origin_world_id,
+                            "expected_world_created_at": origin_world_created_at,
+                            "reason": guard_reason,
+                        },
+                    )
+                final_gen = _get_world_switch_generation(self.db)
+                if final_gen != pinned_gen:
+                    raise AppError(
+                        "ERR_STALE_WORLD_INCARNATION",
+                        "原世界已切换或变更，已放弃发起过期模型请求",
+                        status_code=409,
+                        detail={
+                            "room_key": room_key,
+                            "room_id": effective_persist_room_id,
+                            "character_id": char_id,
+                            "expected_world_id": origin_world_id,
+                            "expected_world_created_at": origin_world_created_at,
+                            "reason": f"world_switch_generation_changed:{pinned_gen}->{final_gen}",
+                        },
+                    )
+
+            pre_llm_dispatch_guard = _pre_llm_dispatch_guard
+
         try:
             stream_obj = await self._stream_llm_for_character(
                 char_id=char_id,
                 composed=composed,
                 cancel_event=cancel_event,
+                pre_request_guard=pre_llm_dispatch_guard,
             )
             aiter = stream_obj.__aiter__()
 
@@ -9893,6 +12347,27 @@ class TurnOrchestrator:
                 return
             raise
         except AppError as exc:
+            if exc.code == "ERR_STALE_WORLD_INCARNATION":
+                logger.info(
+                    "Aborted character turn during LLM dispatch/stream (stale/switched world incarnation): "
+                    "room_key=%s room_id=%s char=%s channel=%s origin=(%s, %s) detail=%r",
+                    room_key,
+                    effective_persist_room_id,
+                    char_id,
+                    channel,
+                    origin_world_id,
+                    origin_world_created_at,
+                    exc.detail,
+                )
+                outcome["aborted"] = True
+                outcome["abort_reason"] = "stale_world_incarnation"
+                yield {
+                    "type": "superseded",
+                    "draft_id": draft_id,
+                    "character_id": char_id,
+                    "reason": "stale_world_incarnation",
+                }
+                return
             err_trace_id = trace_id
             if not err_trace_id and isinstance(exc.detail, dict) and exc.detail.get("trace_id"):
                 err_trace_id = str(exc.detail["trace_id"])
@@ -10221,7 +12696,15 @@ class TurnOrchestrator:
             return
 
         supports_metadata = _accepts_kwarg(self.timeline_service.append_message, "metadata")
-        base_meta: dict[str, Any] = dict(message_metadata) if isinstance(message_metadata, dict) else {}
+        supports_expected_world = (
+            _accepts_kwarg(self.timeline_service.append_message, "expected_world_id")
+            and _accepts_kwarg(self.timeline_service.append_message, "expected_world_created_at")
+        )
+        base_meta: dict[str, Any] = (
+            dict(effective_message_metadata)
+            if isinstance(effective_message_metadata, dict)
+            else {}
+        )
         is_multi_burst = bool(burst_enabled and not voice_only and len(burst_bubbles) >= 2)
 
         if callable(on_commit_start):
@@ -10257,11 +12740,30 @@ class TurnOrchestrator:
             sent_bubbles_list: list[str],
             active_draft_id: str,
             burst_group_id: str | None = None,
+            world_guarded: bool | None = None,
+            preserve_world_metadata: dict[str, Any] | None = None,
         ) -> dict[str, Any]:
+            bubble_world_guarded = (
+                is_world_guarded if world_guarded is None else bool(world_guarded)
+            )
+            effective_bubble_preserve = (
+                preserve_world_metadata
+                if isinstance(preserve_world_metadata, dict) and preserve_world_metadata
+                else effective_preserve_meta
+            )
+            merged_bubble_meta = _merge_preserve_world_metadata(
+                bubble_meta,
+                effective_bubble_preserve,
+                world_guarded=bubble_world_guarded,
+                origin_world_id=origin_world_id,
+                origin_world_created_at=origin_world_created_at,
+                channel=channel,
+                room_key=room_key,
+            )
             append_kwargs: dict[str, Any] = {
                 "channel": channel,
                 "room_key": room_key,
-                "room_id": room_id,
+                "room_id": effective_persist_room_id,
                 "sender_type": "character",
                 "sender_id": char_id,
                 "visible_char_ids": visible_char_ids,
@@ -10271,8 +12773,11 @@ class TurnOrchestrator:
                 "is_proactive": is_proactive,
                 "trace_id": trace_id,
             }
-            if bubble_meta and supports_metadata:
-                append_kwargs["metadata"] = dict(bubble_meta)
+            if merged_bubble_meta and supports_metadata:
+                append_kwargs["metadata"] = dict(merged_bubble_meta)
+            if bubble_world_guarded and origin_world_id and supports_expected_world:
+                append_kwargs["expected_world_id"] = origin_world_id
+                append_kwargs["expected_world_created_at"] = origin_world_created_at
             append_task = asyncio.create_task(self.timeline_service.append_message(**append_kwargs))
             try:
                 persisted = await asyncio.shield(append_task)
@@ -10613,15 +13118,42 @@ class TurnOrchestrator:
         if not is_multi_burst:
             saved_msgs: list[dict[str, Any]] = []
             sent_bubbles: list[str] = []
-            saved_msg = await _persist_single_bubble(
-                display_content,
-                bubble_thought=full_thought,
-                bubble_raw_reasoning=full_raw_reasoning,
-                bubble_meta=base_meta or None,
-                saved_msgs_list=saved_msgs,
-                sent_bubbles_list=sent_bubbles,
-                active_draft_id=draft_id,
-            )
+            try:
+                saved_msg = await _persist_single_bubble(
+                    display_content,
+                    bubble_thought=full_thought,
+                    bubble_raw_reasoning=full_raw_reasoning,
+                    bubble_meta=base_meta or None,
+                    saved_msgs_list=saved_msgs,
+                    sent_bubbles_list=sent_bubbles,
+                    active_draft_id=draft_id,
+                    world_guarded=is_world_guarded,
+                    preserve_world_metadata=effective_preserve_meta,
+                )
+            except AppError as exc:
+                if exc.code != "ERR_STALE_WORLD_INCARNATION":
+                    raise
+                logger.info(
+                    "Discarded stale-world character reply on persist guard: "
+                    "room_key=%s room_id=%s char=%s expected=(%s, %s) detail=%r",
+                    room_key,
+                    effective_persist_room_id,
+                    char_id,
+                    origin_world_id,
+                    origin_world_created_at,
+                    exc.detail,
+                )
+                outcome["aborted"] = True
+                outcome["abort_reason"] = "stale_world_incarnation"
+                outcome["saved_msg"] = None
+                outcome["saved_msgs"] = []
+                yield {
+                    "type": "superseded",
+                    "draft_id": draft_id,
+                    "character_id": char_id,
+                    "reason": "stale_world_incarnation",
+                }
+                return
             if tv_tag is not None:
                 await self._persist_tv_message_tag(int(saved_msg["id"]), tv_tag)
             voice_target_msg_id: int | None = None
@@ -10662,16 +13194,43 @@ class TurnOrchestrator:
             "burst_index": 0,
             "burst_total": burst_total,
         }
-        saved_0 = await _persist_single_bubble(
-            burst_bubbles[0],
-            bubble_thought=full_thought,
-            bubble_raw_reasoning=full_raw_reasoning,
-            bubble_meta=bubble_0_meta,
-            saved_msgs_list=saved_msgs,
-            sent_bubbles_list=sent_bubbles,
-            active_draft_id=draft_id,
-            burst_group_id=burst_group_id,
-        )
+        try:
+            saved_0 = await _persist_single_bubble(
+                burst_bubbles[0],
+                bubble_thought=full_thought,
+                bubble_raw_reasoning=full_raw_reasoning,
+                bubble_meta=bubble_0_meta,
+                saved_msgs_list=saved_msgs,
+                sent_bubbles_list=sent_bubbles,
+                active_draft_id=draft_id,
+                burst_group_id=burst_group_id,
+                world_guarded=is_world_guarded,
+                preserve_world_metadata=effective_preserve_meta,
+            )
+        except AppError as exc:
+            if exc.code != "ERR_STALE_WORLD_INCARNATION":
+                raise
+            logger.info(
+                "Discarded stale-world character burst bubble #0 on persist guard: "
+                "room_key=%s room_id=%s char=%s expected=(%s, %s) detail=%r",
+                room_key,
+                effective_persist_room_id,
+                char_id,
+                origin_world_id,
+                origin_world_created_at,
+                exc.detail,
+            )
+            outcome["aborted"] = True
+            outcome["abort_reason"] = "stale_world_incarnation"
+            outcome["saved_msg"] = None
+            outcome["saved_msgs"] = []
+            yield {
+                "type": "superseded",
+                "draft_id": draft_id,
+                "character_id": char_id,
+                "reason": "stale_world_incarnation",
+            }
+            return
         if tv_tag is not None:
             await self._persist_tv_message_tag(int(saved_0["id"]), tv_tag)
         if voice_plan is not None and voice_bubble_idx == 0:
@@ -10790,16 +13349,43 @@ class TurnOrchestrator:
                 "burst_index": idx,
                 "burst_total": burst_total,
             }
-            saved_sub = await _persist_single_bubble(
-                bubble_text,
-                bubble_thought=None,
-                bubble_raw_reasoning=None,
-                bubble_meta=sub_meta,
-                saved_msgs_list=saved_msgs,
-                sent_bubbles_list=sent_bubbles,
-                active_draft_id=sub_draft_id,
-                burst_group_id=burst_group_id,
-            )
+            try:
+                saved_sub = await _persist_single_bubble(
+                    bubble_text,
+                    bubble_thought=None,
+                    bubble_raw_reasoning=None,
+                    bubble_meta=sub_meta,
+                    saved_msgs_list=saved_msgs,
+                    sent_bubbles_list=sent_bubbles,
+                    active_draft_id=sub_draft_id,
+                    burst_group_id=burst_group_id,
+                    world_guarded=is_world_guarded,
+                    preserve_world_metadata=effective_preserve_meta,
+                )
+            except AppError as exc:
+                if exc.code != "ERR_STALE_WORLD_INCARNATION":
+                    raise
+                logger.info(
+                    "Discarded stale-world character burst bubble #%d on persist guard: "
+                    "room_key=%s room_id=%s char=%s burst_group_id=%s expected=(%s, %s) detail=%r",
+                    idx,
+                    room_key,
+                    effective_persist_room_id,
+                    char_id,
+                    burst_group_id,
+                    origin_world_id,
+                    origin_world_created_at,
+                    exc.detail,
+                )
+                outcome["aborted"] = True
+                outcome["abort_reason"] = "stale_world_incarnation"
+                yield {
+                    "type": "superseded",
+                    "draft_id": sub_draft_id,
+                    "character_id": char_id,
+                    "reason": "stale_world_incarnation",
+                }
+                return
             if voice_plan is not None and voice_bubble_idx == idx:
                 await _attach_voice_meta_to_msg(saved_sub)
                 voice_target_msg_id = int(saved_sub["id"])
@@ -10829,6 +13415,7 @@ class TurnOrchestrator:
         char_id: str,
         composed: ComposedPrompt,
         cancel_event: asyncio.Event | None = None,
+        pre_request_guard: Callable[[], Any] | None = None,
     ) -> AsyncIterator[Any]:
         """Invoke llm_client streaming API cleanly with flexible adapter support."""
         if self.llm_client is None:
@@ -10857,6 +13444,7 @@ class TurnOrchestrator:
             "manifest": composed.manifest,
             "character_id": char_id,
             "cancel_event": cancel_event,
+            "pre_request_guard": pre_request_guard,
         }
 
         sig = inspect.signature(method)

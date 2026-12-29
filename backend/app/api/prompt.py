@@ -372,6 +372,7 @@ async def preview_prompt(
         room_key=body.room_key,
         extra_dynamic=body.extra_dynamic,
         current_user_message=sample_msg,
+        dry_run=True,
     )
     return {
         "system_prompt": composed.system_prompt,

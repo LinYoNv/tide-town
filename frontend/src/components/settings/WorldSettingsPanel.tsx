@@ -66,7 +66,6 @@ import {
   ROOM_ROLE_OPTIONS,
   WORLD_THEMES,
   WORLD_THEME_MAP,
-  applyWorldThemeToDocument,
   getPlaceCategoryLabel,
   getRoomRoleMeta,
   resolveWorldThemeKey,
@@ -539,7 +538,6 @@ export function WorldSettingsPanel({
         setActiveWorldId(res.world_id);
         setSelectedWorldId(res.world_id);
         setActiveWorldStore(res.world);
-        applyWorldThemeToDocument(res.world);
         await Promise.all([
           fetchWorldList(res.world_id),
           loadBootstrap(true),
@@ -603,7 +601,6 @@ export function WorldSettingsPanel({
       );
       if (updated.id === activeWorldId) {
         setActiveWorldStore(updated);
-        applyWorldThemeToDocument(updated);
         await loadBootstrap(true);
       }
       void loadWorldsStore();

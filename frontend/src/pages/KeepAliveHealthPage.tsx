@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useLocation } from 'react-router-dom';
 import {
   Activity,
   AlertCircle,
@@ -325,6 +326,7 @@ function formatHeartbeatLabel(
 }
 
 export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPageProps) {
+  const location = useLocation();
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [status, setStatus] = useState<KeepAliveStatus | null>(null);
@@ -355,8 +357,10 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
 
   const mountedRef = useRef(true);
   const serverUrlInputRef = useRef<HTMLInputElement>(null);
+  const appUpdateAnchorRef = useRef<HTMLDivElement>(null);
 
   const isNativeEnv = () => status?.isNative ?? isNativeCapacitor();
+  const isWebBrowser = status ? !status.isNative : !isNativeCapacitor();
   const hasServerUrlError =
     actionFeedback?.code === 'MISSING_API_BASE' ||
     actionFeedback?.code === 'INVALID_SERVER_URL';
@@ -393,6 +397,32 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
       unsubStatus();
     };
   }, [refreshStatus]);
+
+  // Smoothly scroll & focus the update card when navigating to /keepalive#app-update
+  useEffect(() => {
+    if (location.hash !== '#app-update' || typeof window === 'undefined') return;
+    const target = appUpdateAnchorRef.current ?? document.getElementById('app-update');
+    if (!target) return;
+    const reduceMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const frameId = window.requestAnimationFrame(() => {
+      if (typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({
+          behavior: reduceMotion ? 'auto' : 'smooth',
+          block: 'start',
+        });
+      }
+      if (typeof target.focus === 'function') {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          target.focus();
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(frameId);
+  }, [location.hash, location.key]);
 
   // Live heartbeat age ticker + periodic re-query ONLY when running inside native APK
   useEffect(() => {
@@ -819,8 +849,10 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
   const heartbeatView = formatHeartbeatLabel(status, liveHeartbeatAgoSec);
 
   const containerClass = embedded
-    ? 'space-y-5'
-    : 'max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5';
+    ? isWebBrowser
+      ? 'space-y-4'
+      : 'space-y-5'
+    : `max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-7 ${isWebBrowser ? 'space-y-4 sm:space-y-5' : 'space-y-5'}`;
 
   return (
     <div
@@ -840,14 +872,14 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <div className="w-9 h-9 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] flex items-center justify-center text-[#C86D4E] shrink-0">
-              <ShieldCheck className="w-5 h-5" />
+              <ShieldCheck className="w-5 h-5" aria-hidden="true" />
             </div>
             <div className="min-w-0">
               <h1 className="text-lg sm:text-xl font-semibold text-[#2C2520] leading-tight">
-                Android 16 保活与推送体检
+                应用更新与保活诊断
               </h1>
               <p className="text-xs text-[#6E6259] mt-0.5">
-                实时读取原生 remoteMessaging 前台服务、系统权限与 OkHttp WS 心跳，绝不写死假绿灯
+                统一管理 2 秒免重装界面热更新、原生安装包更新，以及 Android 16 推送保活实时体检
               </p>
             </div>
           </div>
@@ -860,7 +892,10 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
           disabled={loading}
           className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs font-medium text-[#2C2520] hover:border-[#C86D4E] hover:text-[#B35B3D] disabled:opacity-60 transition-colors cursor-pointer ${KEEP_ALIVE_FOCUS_RING}`}
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw
+            className={`w-3.5 h-3.5 ${loading ? 'motion-safe:animate-spin' : ''}`}
+            aria-hidden="true"
+          />
           <span>{loading ? '检测中…' : '立即重新体检'}</span>
         </button>
       </div>
@@ -868,7 +903,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
       {/* Environment & Overall Readiness Banner */}
       <section
         data-testid="keepalive-env-banner"
-        className={`rounded-2xl border p-4 sm:p-5 ${
+        className={`rounded-2xl border ${isWebBrowser ? 'p-3.5 sm:p-4' : 'p-4 sm:p-5'} ${
           readiness.tone === 'ok'
             ? 'bg-[#F3FAF5] border-[#C7E2D0]'
             : readiness.tone === 'warn'
@@ -972,7 +1007,14 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
       </section>
 
       {/* App Version & In-App OTA Update Card */}
-      <AppUpdateCard />
+      <div
+        id="app-update"
+        ref={appUpdateAnchorRef}
+        tabIndex={-1}
+        className={`scroll-mt-20 rounded-2xl focus:outline-none ${KEEP_ALIVE_FOCUS_RING}`}
+      >
+        <AppUpdateCard />
+      </div>
 
       {/* Four Real-Time Diagnostic Cards */}
       <section className="grid grid-cols-1 md:grid-cols-2 gap-4" aria-label="保活状态体检项">
@@ -1013,12 +1055,12 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
                   '已发起系统通知权限授权',
                 )
               }
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] text-xs font-medium text-[#B35B3D] hover:bg-[#F9E3D8] disabled:opacity-60 transition-colors cursor-pointer"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] text-xs font-medium text-[#B35B3D] hover:bg-[#F9E3D8] disabled:opacity-60 transition-colors cursor-pointer ${KEEP_ALIVE_FOCUS_RING}`}
             >
               {busyAction === 'request_notif' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
               ) : (
-                <Bell className="w-3.5 h-3.5" />
+                <Bell className="w-3.5 h-3.5" aria-hidden="true" />
               )}
               <span>申请通知权限</span>
             </button>
@@ -1033,9 +1075,9 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
                   '已跳转系统通知设置',
                 )
               }
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-medium text-[#2C2520] hover:border-[#C86D4E] disabled:opacity-60 transition-colors cursor-pointer"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-medium text-[#2C2520] hover:border-[#C86D4E] disabled:opacity-60 transition-colors cursor-pointer ${KEEP_ALIVE_FOCUS_RING}`}
             >
-              <ExternalLink className="w-3.5 h-3.5" />
+              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
               <span>系统通知设置</span>
             </button>
           </div>
@@ -1077,12 +1119,12 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
                   '已跳转电池优化设置',
                 )
               }
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] text-xs font-medium text-[#B35B3D] hover:bg-[#F9E3D8] disabled:opacity-60 transition-colors cursor-pointer"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FCEEE8] border border-[#F3D8CC] text-xs font-medium text-[#B35B3D] hover:bg-[#F9E3D8] disabled:opacity-60 transition-colors cursor-pointer ${KEEP_ALIVE_FOCUS_RING}`}
             >
               {busyAction === 'open_battery' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
               ) : (
-                <ExternalLink className="w-3.5 h-3.5" />
+                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
               )}
               <span>前往电池优化设置</span>
             </button>
@@ -1140,12 +1182,12 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
               onClick={() =>
                 void handleNativeAction('stop_service', stopService, '已停止原生保活服务')
               }
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-medium text-[#6E6259] hover:text-[#A63530] hover:border-[#F3C4C1] disabled:opacity-60 transition-colors cursor-pointer"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FAF7F2] border border-[#E8E0D5] text-xs font-medium text-[#6E6259] hover:text-[#A63530] hover:border-[#F3C4C1] disabled:opacity-60 transition-colors cursor-pointer ${KEEP_ALIVE_FOCUS_RING}`}
             >
               {busyAction === 'stop_service' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" aria-hidden="true" />
               ) : (
-                <Square className="w-3.5 h-3.5" />
+                <Square className="w-3.5 h-3.5" aria-hidden="true" />
               )}
               <span>停止服务</span>
             </button>
@@ -1388,7 +1430,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
                   type="button"
                   data-testid="keepalive-clear-token-btn"
                   onClick={handleClearToken}
-                  className="text-[11px] text-[#9C8F84] hover:text-[#A63530] underline cursor-pointer"
+                  className={`text-[11px] text-[#9C8F84] hover:text-[#A63530] underline rounded-md cursor-pointer ${KEEP_ALIVE_FOCUS_RING}`}
                 >
                   清除
                 </button>
@@ -1430,7 +1472,7 @@ export function KeepAliveHealthPage({ embedded = false }: KeepAliveHealthPagePro
             <button
               type="button"
               onClick={() => setShowManualToken((prev) => !prev)}
-              className="text-[11px] text-[#6E6259] hover:text-[#C86D4E] underline cursor-pointer"
+              className={`text-[11px] text-[#6E6259] hover:text-[#C86D4E] underline rounded-md cursor-pointer ${KEEP_ALIVE_FOCUS_RING}`}
             >
               {showManualToken ? '收起手动粘贴令牌' : '已有 base64url 设备令牌？手动粘贴'}
             </button>

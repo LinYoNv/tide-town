@@ -70,11 +70,19 @@ import type {
   TownDigestResponse,
   TownMapPlace,
 } from '../lib/types';
-import { getPlaceCategoryLabel, PLACE_CATEGORY_OPTIONS } from '../lib/worldThemes';
+import {
+  getLocalClockInfo,
+  getPlaceCategoryLabel,
+  PLACE_CATEGORY_OPTIONS,
+} from '../lib/worldThemes';
 import { townWs } from '../lib/ws';
-import { findRoomMeta, isSameRoomAsUser, useAppStore } from '../stores/appStore';
+import {
+  findRoomMeta,
+  isSameRoomAsUser,
+  useAppStore,
+  type TodOverrideReadToken,
+} from '../stores/appStore';
 
-const TOD_STORAGE_KEY = 'rp_town_tod_choice';
 const DIGEST_COLLAPSED_KEY = 'rp_town_digest_collapsed';
 const CUSTOM_WORLD_BANNER_DISMISSED_KEY = 'rp_town_custom_world_banner_dismissed';
 const AMBIENT_ENABLED_STORAGE_KEY = 'rp_town_ambient_enabled';
@@ -154,48 +162,6 @@ function suggestNextFloorName(existingCount: number): string {
   return presets[existingCount] ?? `${existingCount + 1}楼`;
 }
 
-function getLocalClockInfo(tz: string): { label: string; autoTod: TimeOfDay } {
-  const now = new Date();
-  let hour = now.getHours();
-  let timeText = '';
-  try {
-    const parts = new Intl.DateTimeFormat('zh-CN', {
-      timeZone: tz,
-      weekday: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).formatToParts(now);
-    const weekday = parts.find((p) => p.type === 'weekday')?.value ?? '';
-    const hStr = parts.find((p) => p.type === 'hour')?.value ?? '12';
-    const mStr = parts.find((p) => p.type === 'minute')?.value ?? '00';
-    hour = Number.parseInt(hStr, 10) % 24;
-    timeText = `${weekday} ${String(hour).padStart(2, '0')}:${mStr}`;
-  } catch {
-    timeText = now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-  }
-
-  let autoTod: TimeOfDay = 'afternoon';
-  if (hour >= 5 && hour < 11) autoTod = 'morning';
-  else if (hour >= 11 && hour < 17) autoTod = 'afternoon';
-  else if (hour >= 17 && hour < 20) autoTod = 'dusk';
-  else autoTod = 'night';
-
-  return { label: timeText, autoTod };
-}
-
-function readStoredTodChoice(): TimeOfDayChoice {
-  try {
-    const v = localStorage.getItem(TOD_STORAGE_KEY);
-    if (v === 'auto' || v === 'morning' || v === 'afternoon' || v === 'dusk' || v === 'night') {
-      return v;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return 'auto';
-}
-
 function readStoredDigestCollapsed(): boolean {
   try {
     return localStorage.getItem(DIGEST_COLLAPSED_KEY) === '1';
@@ -249,7 +215,12 @@ export function TownMapPage() {
   const systemConfig = useAppStore((s) => s.systemConfig);
   const activeWorld = useAppStore((s) => s.activeWorld);
   const worlds = useAppStore((s) => s.worlds);
+  const todChoice = useAppStore((s) => s.todChoice);
+  const effectiveTod = useAppStore((s) => s.effectiveTod);
   const setActiveWorld = useAppStore((s) => s.setActiveWorld);
+  const setTodChoice = useAppStore((s) => s.setTodChoice);
+  const beginTodOverrideRead = useAppStore((s) => s.beginTodOverrideRead);
+  const commitHttpMapTodOverride = useAppStore((s) => s.commitHttpMapTodOverride);
   const bootstrapLoading = useAppStore((s) => s.bootstrapLoading);
   const refreshWorld = useAppStore((s) => s.refreshWorld);
   const moveUserToRoom = useAppStore((s) => s.moveUserToRoom);
@@ -296,7 +267,6 @@ export function TownMapPage() {
   const [activeFloorId, setActiveFloorId] = useState<string>('1f');
   const [l2AdjustMode, setL2AdjustMode] = useState(false);
   const [floorplanBusyKey, setFloorplanBusyKey] = useState<string | null>(null);
-  const [todChoice, setTodChoice] = useState<TimeOfDayChoice>(readStoredTodChoice);
   const [adjustMode, setAdjustMode] = useState(false);
   const [uploadingBg, setUploadingBg] = useState(false);
   const [clearingBg, setClearingBg] = useState(false);
@@ -372,11 +342,6 @@ export function TownMapPage() {
     return getLocalClockInfo(tz);
   }, [tz, clockTick]);
 
-  const effectiveTod: TimeOfDay =
-    todChoice !== 'auto'
-      ? todChoice
-      : mapConfig.time_of_day_override ?? clockInfo.autoTod;
-
   // Explicit three-state town background mode: 'preset' (watercolor) | 'custom' | 'svg' (flat vector)
   const hasPresetBg = mapConfig.has_preset_bg ?? (activeWorld ? activeWorld.is_builtin : true);
   const bgMode: 'preset' | 'custom' | 'svg' = useMemo(() => {
@@ -445,21 +410,69 @@ export function TownMapPage() {
   const effectiveUserRoomId = storeUserRoomId ?? mapUserRoomId;
 
   const fetchTownMap = useCallback(
-    (silent = false) =>
-      runEpochScopedFetch(
+    (silent = false) => {
+      let readToken: TodOverrideReadToken | null = null;
+      return runEpochScopedFetch(
         townMapInFlightRef,
         () => useAppStore.getState().worldStateEpoch,
-        () => api.getTownMap(),
+        () => {
+          readToken = beginTodOverrideRead();
+          return api.getTownMap();
+        },
         (res) => {
-          setMapPlaces(res.places);
-          setMapConfig(res.map_config ?? {});
-          if (res.user_room_id) setMapUserRoomId(res.user_room_id);
-          if (res.world) {
-            const current = useAppStore.getState().activeWorld;
-            if (!current || current.id !== res.world.id) {
-              setActiveWorld(res.world);
-            }
+          const token = readToken ?? beginTodOverrideRead();
+          const nextMapConfig = res.map_config ?? {};
+          const hasMapConfigTod = 'time_of_day_override' in nextMapConfig;
+          const incomingOverride = hasMapConfigTod
+            ? (nextMapConfig.time_of_day_override ?? null)
+            : (res.world?.map_config?.time_of_day_override ?? null);
+          const storeState = useAppStore.getState();
+          const current = storeState.activeWorld;
+          const worldWithMapConfig = res.world
+            ? res.world.map_config
+              ? {
+                  ...res.world,
+                  map_config: {
+                    ...nextMapConfig,
+                    ...res.world.map_config,
+                    ...(hasMapConfigTod ? { time_of_day_override: incomingOverride } : {}),
+                  },
+                }
+              : { ...res.world, map_config: nextMapConfig }
+            : null;
+
+          // Ignore a stale cross-world snapshot if another newer request already hydrated a different world.
+          if (
+            worldWithMapConfig &&
+            current &&
+            current.id !== worldWithMapConfig.id &&
+            (token.startWorldId !== current.id ||
+              token.requestSeq < storeState.lastCommittedTodHttpSeq)
+          ) {
+            return;
           }
+
+          let adoptedOverride: TimeOfDay | null;
+          if (worldWithMapConfig && current && current.id !== worldWithMapConfig.id) {
+            setActiveWorld(worldWithMapConfig);
+            adoptedOverride = useAppStore.getState().mapTodOverride;
+          } else {
+            adoptedOverride = commitHttpMapTodOverride(incomingOverride, {
+              ...token,
+              worldId: worldWithMapConfig?.id ?? token.startWorldId,
+              ...(worldWithMapConfig && !current
+                ? { hydrateWorldIfEmpty: worldWithMapConfig }
+                : {}),
+            });
+          }
+
+          const resolvedMapConfig =
+            hasMapConfigTod || adoptedOverride !== null
+              ? { ...nextMapConfig, time_of_day_override: adoptedOverride }
+              : nextMapConfig;
+          setMapPlaces(res.places);
+          setMapConfig(resolvedMapConfig);
+          if (res.user_room_id) setMapUserRoomId(res.user_room_id);
         },
         {
           onStart: () => {
@@ -469,8 +482,9 @@ export function TownMapPage() {
             if (!silent) setLoadingMap(false);
           },
         },
-      ),
-    [setActiveWorld],
+      );
+    },
+    [setActiveWorld, beginTodOverrideRead, commitHttpMapTodOverride],
   );
 
   const fetchTownDigest = useCallback(async (silent = false) => {
@@ -862,11 +876,6 @@ export function TownMapPage() {
 
   const handleTodChange = (next: TimeOfDayChoice) => {
     setTodChoice(next);
-    try {
-      localStorage.setItem(TOD_STORAGE_KEY, next);
-    } catch {
-      // ignore
-    }
   };
 
   const handleToggleDigest = () => {
@@ -974,10 +983,22 @@ export function TownMapPage() {
 
   const handleRestorePresetBg = async () => {
     setRestoringPresetBg(true);
+    const readToken = beginTodOverrideRead();
     try {
       const res = await api.restorePresetTownBg();
       if (res.map_config) {
-        setMapConfig(res.map_config);
+        const hasTod = 'time_of_day_override' in res.map_config;
+        const adoptedOverride = hasTod
+          ? commitHttpMapTodOverride(res.map_config.time_of_day_override ?? null, {
+              ...readToken,
+              worldId: readToken.startWorldId,
+            })
+          : useAppStore.getState().mapTodOverride;
+        setMapConfig(
+          hasTod
+            ? { ...res.map_config, time_of_day_override: adoptedOverride }
+            : res.map_config,
+        );
       }
       pushToast({ type: 'success', message: '已恢复手绘水彩底图' });
       await fetchTownMap(true);
@@ -1168,10 +1189,22 @@ export function TownMapPage() {
 
     const busyKey = `${pending.role}:${pending.targetId ?? 'global'}${pending.floorId ? `:${pending.floorId}` : ''}`;
     setUploadingAssetKey(busyKey);
+    const readToken = beginTodOverrideRead();
     try {
       const res = await api.uploadMapAsset(file, pending.role, pending.targetId, pending.floorId);
       if (res.map_config) {
-        setMapConfig(res.map_config);
+        const hasTod = 'time_of_day_override' in res.map_config;
+        const adoptedOverride = hasTod
+          ? commitHttpMapTodOverride(res.map_config.time_of_day_override ?? null, {
+              ...readToken,
+              worldId: readToken.startWorldId,
+            })
+          : useAppStore.getState().mapTodOverride;
+        setMapConfig(
+          hasTod
+            ? { ...res.map_config, time_of_day_override: adoptedOverride }
+            : res.map_config,
+        );
       }
       if (pending.role === 'place_floorplan' && pending.targetId && res.floors?.length) {
         applyPlaceFloorsUpdate(pending.targetId, res.floors);

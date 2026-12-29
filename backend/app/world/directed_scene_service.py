@@ -16,12 +16,22 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.chat import window_summary as _window_summary_mod
+from app.chat.window_summary import (
+    check_message_world_ownership,
+    extract_directed_scene_ids,
+    extract_room_ids_from_message,
+    load_directed_scene_world_map,
+    load_room_world_map,
+    load_world_created_at,
+)
 from app.config import AppError
 from app.db.database import utc_now_iso
 from app.llm.decision_client import DecisionQuestion
@@ -295,6 +305,45 @@ def _clamp_max_turns(raw: Any) -> int:
     except (TypeError, ValueError):
         return DEFAULT_MAX_TURNS
     return max(MIN_MAX_TURNS, min(MAX_MAX_TURNS, val))
+
+
+def _is_ordinary_shared_phone_row(
+    *,
+    channel: Any,
+    room_key: Any,
+    metadata_json: Any,
+) -> bool:
+    """Return True iff the row is an ordinary shared phone DM/group message without world/scene tags."""
+    shared_fn = getattr(_window_summary_mod, "is_ordinary_shared_phone_message", None)
+    if callable(shared_fn):
+        return bool(shared_fn(channel=channel, room_key=room_key, metadata=metadata_json))
+    ch = str(channel or "").strip()
+    if ch and ch != "phone":
+        return False
+    rk = str(room_key or "").strip()
+    if rk != "phone:group" and not rk.startswith("phone:dm:"):
+        return False
+    if metadata_json is None:
+        return True
+    if isinstance(metadata_json, str):
+        cleaned = metadata_json.strip()
+        if not cleaned or cleaned == "null":
+            return True
+        try:
+            meta = json.loads(cleaned)
+        except (TypeError, ValueError):
+            return False
+    elif isinstance(metadata_json, dict):
+        meta = metadata_json
+    else:
+        return False
+    if not isinstance(meta, dict):
+        return False
+    if str(meta.get("world_id") or "").strip():
+        return False
+    if str(meta.get("directed_scene_id") or "").strip():
+        return False
+    return True
 
 
 def _transport_human_label(transport: str) -> str:
@@ -669,35 +718,140 @@ class DirectedSceneService:
         source_character_ids: list[str],
         source_message_id: int | None,
         limit: int = 6,
+        active_world_id: str | None = None,
+        active_world_created_at: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Load recent room/DM messages strictly visible to source_character_ids, excluding source_message_id."""
+        """Load recent room/DM messages strictly visible to source_character_ids and owned by active world."""
         if not source_character_ids:
             return []
+
+        target_limit = max(1, int(limit))
+        resolved_world_id = str(active_world_id or "").strip() or await self._world()
+        resolved_world_created_at = (
+            str(active_world_created_at).strip()
+            if active_world_created_at is not None
+            else await load_world_created_at(self.db, resolved_world_id)
+        )
+
         placeholders = ",".join("?" for _ in source_character_ids)
-        clauses = [
+        base_clauses = [
             "tm.room_key = ?",
             "tm.recalled_at IS NULL",
             "tm.sender_type IN ('user', 'character')",
             f"EXISTS (SELECT 1 FROM json_each(tm.visible_char_ids_json) WHERE value IN ({placeholders}))",
         ]
-        params: list[Any] = [source_room_key, *source_character_ids]
+        base_params: list[Any] = [source_room_key, *source_character_ids]
         if source_message_id is not None:
-            clauses.append("tm.id != ?")
-            params.append(int(source_message_id))
-        params.append(max(1, int(limit)))
+            base_clauses.append("tm.id != ?")
+            base_params.append(int(source_message_id))
 
-        rows = await self.db.fetchall(
-            f"""
-            SELECT tm.id, tm.sender_type, tm.sender_id, tm.content, c.name AS sender_name
-            FROM timeline_messages tm
-            LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
-            WHERE {' AND '.join(clauses)}
-            ORDER BY tm.seq DESC
-            LIMIT ?
-            """,
-            tuple(params),
-        )
-        return [dict(r) for r in rows]
+        page_size = max(target_limit * 4, 24)
+        cursor_before_seq: int | None = None
+        kept: list[dict[str, Any]] = []
+        dropped_count = 0
+
+        while len(kept) < target_limit:
+            clauses = list(base_clauses)
+            params = list(base_params)
+            if cursor_before_seq is not None:
+                clauses.append("tm.seq < ?")
+                params.append(cursor_before_seq)
+            params.append(page_size)
+
+            rows = await self.db.fetchall(
+                f"""
+                SELECT tm.id, tm.seq, tm.channel, tm.room_id, tm.room_key,
+                       tm.sender_type, tm.sender_id, tm.content, tm.metadata_json,
+                       c.name AS sender_name
+                FROM timeline_messages tm
+                LEFT JOIN characters c ON tm.sender_type = 'character' AND c.id = tm.sender_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY tm.seq DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            )
+            if not rows:
+                break
+
+            page_dicts = [dict(r) for r in rows]
+            room_ids: set[str] = set()
+            scene_ids: set[str] = set()
+            for item in page_dicts:
+                room_ids.update(
+                    extract_room_ids_from_message(
+                        item,
+                        db_room_id=item.get("room_id"),
+                        db_room_key=item.get("room_key"),
+                        authoritative_db=True,
+                    )
+                )
+                scene_ids.update(
+                    extract_directed_scene_ids(
+                        item,
+                        db_metadata_json=item.get("metadata_json"),
+                        db_room_key=item.get("room_key"),
+                        authoritative_db=True,
+                    )
+                )
+
+            room_world_map = await load_room_world_map(self.db, room_ids)
+            scene_world_map = await load_directed_scene_world_map(self.db, scene_ids)
+
+            for item in page_dicts:
+                if _is_ordinary_shared_phone_row(
+                    channel=item.get("channel"),
+                    room_key=item.get("room_key"),
+                    metadata_json=item.get("metadata_json"),
+                ):
+                    ok, reason = True, ""
+                else:
+                    ok, reason = check_message_world_ownership(
+                        item,
+                        target_world_id=resolved_world_id,
+                        target_world_created_at=resolved_world_created_at,
+                        room_world_map=room_world_map,
+                        scene_world_map=scene_world_map,
+                        db_room_id=item.get("room_id"),
+                        db_room_key=item.get("room_key"),
+                        db_metadata_json=item.get("metadata_json"),
+                        db_channel=item.get("channel"),
+                        authoritative_db=True,
+                    )
+                if not ok:
+                    dropped_count += 1
+                    logger.info(
+                        "DirectedSceneService._load_filtered_context dropped cross-world/orphan message "
+                        "id=%r seq=%r room_key=%r active_world_id=%s (%s)",
+                        item.get("id"),
+                        item.get("seq"),
+                        item.get("room_key"),
+                        resolved_world_id,
+                        reason,
+                    )
+                    continue
+                kept.append(item)
+                if len(kept) >= target_limit:
+                    break
+
+            if len(rows) < page_size:
+                break
+            oldest_seq = int(rows[-1]["seq"])
+            if cursor_before_seq is not None and oldest_seq >= cursor_before_seq:
+                break
+            cursor_before_seq = oldest_seq
+
+        if dropped_count > 0:
+            logger.info(
+                "DirectedSceneService._load_filtered_context excluded %d cross-world/orphan message(s) "
+                "for room_key=%r active_world_id=%s (kept=%d/%d)",
+                dropped_count,
+                source_room_key,
+                resolved_world_id,
+                len(kept),
+                target_limit,
+            )
+        return kept
 
     @staticmethod
     def _match_explicit_destination_room(
@@ -743,6 +897,7 @@ class DirectedSceneService:
             return None
 
         world = await self._world()
+        world_created_at = await load_world_created_at(self.db, world)
         actor_rows = await self.db.fetchall(
             """
             SELECT c.id, c.name, c.aliases_json, s.room_id,
@@ -798,6 +953,8 @@ class DirectedSceneService:
                     source_character_ids=list(initiator_id_set),
                     source_message_id=source_message_id,
                     limit=6,
+                    active_world_id=world,
+                    active_world_created_at=world_created_at,
                 )
                 recent_three = context_rows[:3]
                 if any(
@@ -816,6 +973,8 @@ class DirectedSceneService:
                 source_character_ids=list(initiator_id_set),
                 source_message_id=source_message_id,
                 limit=6,
+                active_world_id=world,
+                active_world_created_at=world_created_at,
             )
 
         room_rows = await self.db.fetchall(
@@ -1459,6 +1618,30 @@ class DirectedSceneService:
             if str(active_world or "tide_town") != str(scene["world_id"]):
                 raise AppError("ERR_SCENE_WORLD", "场景世界已变化", status_code=409)
 
+            scene_world_id = (
+                str(scene["world_id"] or "").strip()
+                or str(active_world or "tide_town").strip()
+                or "tide_town"
+            )
+            scene_world_created_at = ""
+            try:
+                async with conn.execute(
+                    "SELECT created_at FROM worlds WHERE id = ?",
+                    (scene_world_id,),
+                ) as cur:
+                    world_row = await cur.fetchone()
+                if world_row is not None and world_row["created_at"]:
+                    scene_world_created_at = str(world_row["created_at"]).strip()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    logger.debug(
+                        "worlds table unavailable during directed_scene _persist (world_id=%s): %s",
+                        scene_world_id,
+                        exc,
+                    )
+                else:
+                    raise
+
             if scene.get("source_message_id") is not None:
                 async with conn.execute(
                     "SELECT recalled_at FROM timeline_messages WHERE id = ?",
@@ -1581,6 +1764,13 @@ class DirectedSceneService:
                     }
 
             if existing_report_mid is None:
+                # P2-R3-02: Stamp immutable world provenance on every direct-SQL directed_scene write
+                # (phone:peer:*, in_person room turns, and directed reports) so deleting directed_scenes
+                # or rooms later never loses authoritative world ownership.
+                metadata["world_id"] = scene_world_id
+                if scene_world_created_at:
+                    metadata["world_created_at"] = scene_world_created_at
+
                 seq = await self.db.next_timeline_seq(conn)
                 clean_thought = _clean_model_text(thought_content) or None
                 cur = await conn.execute(

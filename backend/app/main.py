@@ -43,6 +43,7 @@ from app.auth.service import AuthService
 from app.chat.air_coordinator import AirCoordinator
 from app.chat.timeline_service import TimelineService
 from app.chat.turn_orchestrator import TurnOrchestrator
+from app.chat.window_summary import WindowBridgeSummaryService
 from app.config import APP_VERSION, AppError, Settings
 from app.db.crypto import SecretManager
 from app.db.database import Database
@@ -71,7 +72,7 @@ from app.world.background_life import BackgroundLifeScheduler
 from app.world.calendar_context import CalendarContextService
 from app.world.directed_scene_service import DirectedSceneService
 from app.world.encounter_service import RoomEncounterService
-from app.world.map_service import MapService
+from app.world.map_service import MapService, get_active_world_id
 from app.world.rest_gate import RestGate
 from app.world.schedule_service import ScheduleService
 from app.world.state_service import StateService
@@ -701,6 +702,115 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tv_service.discover_service = tv_discover_service
 
         timeline_service = TimelineService(db=db, settings=cfg)
+        window_bridge_summary_service = WindowBridgeSummaryService(
+            db=db,
+            llm_client=llm_client,
+        )
+
+        async def _on_window_anchor_stepped(
+            character_id: str,
+            evicted_messages: list[dict[str, Any]],
+            new_anchor_seq: int,
+            active_world_id: str | None = None,
+        ) -> None:
+            if getattr(window_bridge_summary_service, "_shutting_down", False):
+                return
+            try:
+                char_row = await db.fetchone(
+                    "SELECT name FROM characters WHERE id = ?",
+                    (character_id,),
+                )
+                if char_row is None:
+                    logger.debug(
+                        "Skipped window step bridge summary: character_id=%s not found",
+                        character_id,
+                    )
+                    return
+                char_name = str(char_row["name"] or character_id).strip() or character_id
+                resolved_world_id = (
+                    str(active_world_id).strip()
+                    if isinstance(active_world_id, str) and active_world_id.strip()
+                    else await get_active_world_id(db)
+                )
+                user_persona_cfg = await db.get_config("user_persona", {"name": "你"})
+                if isinstance(user_persona_cfg, dict):
+                    user_name = str(user_persona_cfg.get("name") or "你").strip() or "你"
+                else:
+                    user_name = str(user_persona_cfg or "你").strip() or "你"
+                window_bridge_summary_service.schedule_step_compression(
+                    character_id=character_id,
+                    character_name=char_name,
+                    evicted_messages=evicted_messages,
+                    new_anchor_seq=new_anchor_seq,
+                    active_world_id=resolved_world_id,
+                    user_name=user_name,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Window step bridge summary callback failed for character_id=%s new_anchor_seq=%d: %r",
+                    character_id,
+                    int(new_anchor_seq),
+                    exc,
+                )
+
+        async def _on_recall_invalidation(
+            character_id: str,
+            recalled_min_seq: int | None = None,
+            *,
+            db_already_invalidated: bool = True,
+        ) -> None:
+            # TimelineService.recall_message / _clear_window_anchor already ran
+            # invalidate_bridge_summary_in_conn inside their SQLite transaction;
+            # only cancel in-flight compression tasks here so invalidation_gen is never bumped twice.
+            if db_already_invalidated:
+                cancel_fn = getattr(
+                    window_bridge_summary_service,
+                    "cancel_in_flight_for_character",
+                    None,
+                )
+                if callable(cancel_fn):
+                    res = cancel_fn(character_id)
+                    if inspect.isawaitable(res):
+                        await res
+                    return
+            inv_fn = getattr(window_bridge_summary_service, "invalidate_if_recalled", None)
+            if callable(inv_fn):
+                try:
+                    sig = inspect.signature(inv_fn)
+                    has_flag = "db_already_invalidated" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    has_flag = False
+                if has_flag:
+                    res = inv_fn(
+                        character_id,
+                        recalled_min_seq=recalled_min_seq,
+                        db_already_invalidated=db_already_invalidated,
+                    )
+                    if inspect.isawaitable(res):
+                        await res
+                    return
+                if not db_already_invalidated:
+                    res = inv_fn(
+                        character_id,
+                        recalled_min_seq=recalled_min_seq,
+                    )
+                    if inspect.isawaitable(res):
+                        await res
+                    return
+            tasks_by_char = getattr(window_bridge_summary_service, "_tasks_by_char", None)
+            if isinstance(tasks_by_char, dict):
+                cid = str(character_id or "").strip()
+                for task in list(tasks_by_char.get(cid, ())):
+                    if not task.done():
+                        task.cancel()
+
+        timeline_service.set_window_step_callback(_on_window_anchor_stepped)
+        timeline_service.set_recall_invalidation_callback(_on_recall_invalidation)
         transit_service = CharacterTransitService(
             db=db,
             ws_hub=ws_hub,
@@ -728,6 +838,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         if _accepts_kwarg(WorldService, "tv_service"):
             world_kwargs["tv_service"] = tv_service
+        if _accepts_kwarg(WorldService, "window_bridge_summary_service"):
+            world_kwargs["window_bridge_summary_service"] = window_bridge_summary_service
         world_service = WorldService(**world_kwargs)
         if getattr(world_service, "tv_service", None) is None:
             setattr(world_service, "tv_service", tv_service)
@@ -896,6 +1008,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             composer_kwargs["transit_service"] = transit_service
         if _accepts_kwarg(PromptComposer, "map_service"):
             composer_kwargs["map_service"] = map_service
+        if _accepts_kwarg(PromptComposer, "window_bridge_summary_service"):
+            composer_kwargs["window_bridge_summary_service"] = window_bridge_summary_service
         prompt_composer = PromptComposer(**composer_kwargs)
         if getattr(prompt_composer, "tv_service", None) is None:
             setattr(prompt_composer, "tv_service", tv_service)
@@ -903,6 +1017,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             setattr(prompt_composer, "transit_service", transit_service)
         if getattr(prompt_composer, "map_service", None) is None:
             setattr(prompt_composer, "map_service", map_service)
+        if getattr(prompt_composer, "window_bridge_summary_service", None) is None:
+            setattr(
+                prompt_composer,
+                "window_bridge_summary_service",
+                window_bridge_summary_service,
+            )
 
         orchestrator_kwargs: dict[str, Any] = {
             "db": db,
@@ -1053,6 +1173,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             decision_client=decision_client,
             prompt_composer=prompt_composer,
             timeline_service=timeline_service,
+            window_bridge_summary_service=window_bridge_summary_service,
             turn_orchestrator=turn_orchestrator,
             ws_hub=ws_hub,
             map_service=map_service,
@@ -1084,6 +1205,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.encounter_service = encounter_service
         app.state.decision_client = decision_client
         app.state.directed_scene_service = directed_scene_service
+        app.state.window_bridge_summary_service = window_bridge_summary_service
 
         ops_interval_s = int(
             os.environ.get(
@@ -1108,7 +1230,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await directed_scene_service.recover(disable_scheduler=disable_scheduler)
 
         logger.info(
-            "潮汐小镇 · Tide Town backend started (version=%s, data_dir=%s, backstage=%s, tts=%s, proactive=%s, wardrobe=%s, image_gen=%s, tv=%s, qq_bridge=%s)",
+            "潮汐小镇 · Tide Town backend started (version=%s, data_dir=%s, backstage=%s, tts=%s, proactive=%s, wardrobe=%s, image_gen=%s, tv=%s, qq_bridge=%s, bridge_summary=%s)",
             APP_VERSION,
             cfg.data_dir,
             backstage_service is not None,
@@ -1118,6 +1240,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             image_gen_service is not None,
             tv_service is not None,
             qq_bridge_service is not None,
+            window_bridge_summary_service is not None,
         )
         try:
             yield
@@ -1134,6 +1257,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             flush_fn = getattr(turn_orchestrator, "flush_post_turn_tasks", None)
             if callable(flush_fn):
                 await flush_fn(timeout=5.0)
+            timeline_service.set_window_step_callback(None)
+            pending_step_cbs = [
+                t for t in list(getattr(timeline_service, "_callback_tasks", ())) if not t.done()
+            ]
+            for t in pending_step_cbs:
+                t.cancel()
+            if pending_step_cbs:
+                await asyncio.gather(*pending_step_cbs, return_exceptions=True)
+            try:
+                await window_bridge_summary_service.shutdown()
+            except Exception as exc:
+                logger.warning("Failed to shut down window_bridge_summary_service cleanly: %s", exc)
             active_transit = getattr(app.state.container, "transit_service", None) or transit_service
             await active_transit.stop()
             retriever_close_fn = getattr(memory_retriever, "aclose", None)

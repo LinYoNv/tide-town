@@ -34,6 +34,7 @@ from app.chat.timeline_service import (
     format_phone_channel_label,
     get_unread_sleep_group_floor_seq,
 )
+from app.chat.window_summary import load_world_created_at
 from app.config import Settings
 from app.db.database import Database, utc_now_iso
 from app.proactive.dispatcher import schedule_town_event_nonblocking
@@ -1061,15 +1062,32 @@ class BackstageService:
         self,
         local_date: str,
         tz: ZoneInfo,
+        *,
+        origin_world_id: str | None = None,
+        origin_world_created_at: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Load today's backstage sessions grouped with timestamps, room, participants, and 1-line recaps."""
+        """Load today's backstage sessions strictly scoped to `(origin_world_id, origin_world_created_at)`."""
+        resolved_world_id = str(origin_world_id or "").strip()
+        resolved_world_created_at = str(origin_world_created_at or "").strip()
+        if not resolved_world_id:
+            wmeta = await load_active_world_meta(self.db)
+            resolved_world_id = str(wmeta.get("id") or "tide_town").strip() or "tide_town"
+        if not resolved_world_created_at and resolved_world_id:
+            resolved_world_created_at = await load_world_created_at(self.db, resolved_world_id)
+
         day_start_utc, day_end_utc = _local_day_utc_bounds(local_date, tz)
         rows = await self.db.fetchall(
             """
-            SELECT tm.trace_id, tm.room_id, tm.room_key, tm.sender_id, tm.visible_char_ids_json,
-                   tm.content, tm.created_at, r.name AS room_name, c.name AS sender_name
+            SELECT tm.id, tm.trace_id, tm.room_id, tm.room_key, tm.sender_id, tm.visible_char_ids_json,
+                   tm.content, tm.metadata_json, tm.created_at,
+                   r.name AS room_name,
+                   tp.world_id AS room_world_id,
+                   w.created_at AS room_world_created_at,
+                   c.name AS sender_name
             FROM timeline_messages tm
             LEFT JOIN rooms r ON r.id = tm.room_id
+            LEFT JOIN town_places tp ON tp.id = r.place_id
+            LEFT JOIN worlds w ON w.id = tp.world_id
             LEFT JOIN characters c ON c.id = tm.sender_id
             WHERE tm.channel = 'backstage'
               AND tm.recalled_at IS NULL
@@ -1085,15 +1103,65 @@ class BackstageService:
         sessions: list[dict[str, Any]] = []
         session_by_trace: dict[str, dict[str, Any]] = {}
         last_null_session: dict[str, Any] | None = None
+        dropped_count = 0
 
         for r in rows:
+            raw_meta = r["metadata_json"]
+            meta: dict[str, Any] = {}
+            if isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    parsed_meta = json.loads(raw_meta)
+                    if isinstance(parsed_meta, dict):
+                        meta = parsed_meta
+                except (TypeError, ValueError):
+                    meta = {}
+
+            meta_wid = str(meta.get("world_id") or "").strip()
+            meta_wca = str(meta.get("world_created_at") or "").strip()
+            raw_room_id = str(r["room_id"] or "").strip()
+            room_wid = str(r["room_world_id"] or "").strip()
+            room_wca = str(r["room_world_created_at"] or "").strip()
+
+            # P1-R4-03A: Strict world-incarnation provenance filtering; NEVER resurrect
+            # orphan `room_id IS NULL` rows via mutable `room_key` slugs.
+            drop_reason = ""
+            if meta_wid:
+                if meta_wid != resolved_world_id:
+                    drop_reason = f"metadata.world_id={meta_wid!r}!=origin_world_id={resolved_world_id!r}"
+                elif meta_wca and resolved_world_created_at and meta_wca != resolved_world_created_at:
+                    drop_reason = (
+                        f"metadata.world_created_at={meta_wca!r}"
+                        f"!=origin_world_created_at={resolved_world_created_at!r}"
+                    )
+                elif raw_room_id and room_wid and room_wid != resolved_world_id:
+                    drop_reason = f"room.world_id={room_wid!r}!=origin_world_id={resolved_world_id!r}"
+            else:
+                if not raw_room_id:
+                    drop_reason = f"orphan_null_room_id:{str(r['room_key'] or '')!r}"
+                elif room_wid != resolved_world_id:
+                    drop_reason = f"room.world_id={room_wid!r}!=origin_world_id={resolved_world_id!r}"
+                elif resolved_world_created_at and room_wca and room_wca != resolved_world_created_at:
+                    drop_reason = (
+                        f"room.world_created_at={room_wca!r}"
+                        f"!=origin_world_created_at={resolved_world_created_at!r}"
+                    )
+
+            if drop_reason:
+                dropped_count += 1
+                logger.debug(
+                    "Excluded cross-world/orphan backstage session row id=%r room_key=%r "
+                    "for world=(%r, %r): %s",
+                    r["id"],
+                    r["room_key"],
+                    resolved_world_id,
+                    resolved_world_created_at,
+                    drop_reason,
+                )
+                continue
+
             tid = str(r["trace_id"] or "").strip()
             cur_dt = _parse_iso_utc(r["created_at"])
-            cur_room_id = str(r["room_id"] or "").strip()
-            if not cur_room_id:
-                rk = str(r["room_key"] or "")
-                if rk.startswith("backstage:"):
-                    cur_room_id = rk[len("backstage:") :].strip()
+            cur_room_id = raw_room_id
             cur_room_name = str(r["room_name"] or cur_room_id or "房间").strip()
             sender_name = str(r["sender_name"] or r["sender_id"] or "角色").strip()
             content = " ".join(str(r["content"] or "").split()).strip()
@@ -1157,6 +1225,15 @@ class BackstageService:
             if content and len(sess["snippets"]) < 2:
                 sess["snippets"].append(f"{sender_name}「{content[:32]}」")
 
+        if dropped_count > 0:
+            logger.info(
+                "BackstageService._load_today_backstage_sessions excluded %d cross-world/orphan row(s) "
+                "for local_date=%s world_id=%r",
+                dropped_count,
+                local_date,
+                resolved_world_id,
+            )
+
         for sess in sessions:
             body = " / ".join(sess["snippets"]) if sess["snippets"] else "简短闲聊"
             sess["one_line_recap"] = f"{sess['hhmm']}（{sess['room_name']}）：{body}"
@@ -1209,6 +1286,7 @@ class BackstageService:
         world_meta = await load_active_world_meta(self.db)
         active_world_id = str(world_meta.get("id") or "tide_town")
         world_name = str(world_meta.get("name") or "潮汐小镇")
+        active_world_created_at = await load_world_created_at(self.db, active_world_id)
         active_room_rows = await self.db.fetchall(
             """
             SELECT r.id
@@ -1356,7 +1434,12 @@ class BackstageService:
         except (TypeError, ValueError):
             room_cooldown_min = float(DEFAULT_BACKSTAGE_ROOM_COOLDOWN_MINUTES)
 
-        today_sessions = await self._load_today_backstage_sessions(today_str, tz)
+        today_sessions = await self._load_today_backstage_sessions(
+            today_str,
+            tz,
+            origin_world_id=active_world_id,
+            origin_world_created_at=active_world_created_at,
+        )
         selected_room_id = ""
         selected_awake_group: list[dict[str, Any]] = []
         cooldown_reasons: dict[str, str] = {}
@@ -1421,17 +1504,56 @@ class BackstageService:
             participants = ranked[:MAX_BACKSTAGE_PARTICIPANTS]
             participants.sort(key=lambda c: c["sort_index"])
 
-        # Resolve room label & description for scene flavor (scoped to active world)
+        # P1-R4-02: Snapshot authoritative origin world incarnation `(origin_world_id, origin_world_created_at)`
+        # via `rooms JOIN town_places JOIN worlds` BEFORE calling LLM so an in-flight delete + same-ID
+        # recreation can never stamp the new world's incarnation onto stale LLM output.
         room_info = await self.db.fetchone(
             """
             SELECT r.id, r.name AS room_name, r.description AS room_desc,
-                   tp.name AS place_name
+                   tp.name AS place_name,
+                   tp.world_id AS origin_world_id,
+                   w.created_at AS origin_world_created_at
             FROM rooms r
             JOIN town_places tp ON tp.id = r.place_id
+            JOIN worlds w ON w.id = tp.world_id
             WHERE r.id = ? AND tp.world_id = ?
             """,
             (selected_room_id, active_world_id),
         )
+        origin_world_id = (
+            str(room_info["origin_world_id"] or "").strip() if room_info is not None else ""
+        )
+        origin_world_created_at = (
+            str(room_info["origin_world_created_at"] or "").strip() if room_info is not None else ""
+        )
+        if not origin_world_id or not origin_world_created_at:
+            logger.info(
+                "Skipping backstage theater: unable to resolve authoritative world incarnation before LLM "
+                "(room_id=%s active_world_id=%s)",
+                selected_room_id,
+                active_world_id,
+            )
+            return {
+                "triggered": False,
+                "skipped_reason": "world_incarnation_unavailable",
+                "local_date": today_str,
+                "room_id": selected_room_id,
+            }
+        if active_world_created_at and origin_world_created_at != active_world_created_at:
+            logger.info(
+                "Skipping backstage theater: active world incarnation changed during preparation "
+                "(room_id=%s world_id=%s expected=%r observed=%r)",
+                selected_room_id,
+                origin_world_id,
+                active_world_created_at,
+                origin_world_created_at,
+            )
+            return {
+                "triggered": False,
+                "skipped_reason": "world_incarnation_changed",
+                "local_date": today_str,
+                "room_id": selected_room_id,
+            }
         place_name = str(room_info["place_name"]) if (room_info and room_info["place_name"]) else world_name
         room_name = str(room_info["room_name"]) if (room_info and room_info["room_name"]) else selected_room_id
         room_desc = str(room_info["room_desc"] or "") if room_info else ""
@@ -1544,56 +1666,119 @@ class BackstageService:
         counts_payload = json.dumps(updated_counts, ensure_ascii=False)
         config_now_iso = utc_now_iso()
 
+        stale_incarnation = False
         async with self.db.write_transaction() as conn:
-            for idx, turn in enumerate(turns):
-                seq = await self.db.next_timeline_seq(conn)
-                turn_iso = _to_utc_iso(now_utc + timedelta(seconds=idx))
-                cur = await conn.execute(
-                    """
-                    INSERT INTO timeline_messages (
-                      seq, channel, room_key, room_id, sender_type, sender_id,
-                      visible_char_ids_json, content, attachments_json,
-                      thought_content, raw_reasoning, audio_asset_id,
-                      is_proactive, recalled_at, trace_id, created_at
-                    )
-                    VALUES (?, 'backstage', ?, ?, 'character', ?, ?, ?, '[]', NULL, NULL, NULL, 0, NULL, ?, ?)
-                    """,
-                    (
-                        seq,
-                        room_key,
-                        selected_room_id,
-                        turn["speaker_id"],
-                        visible_json,
-                        turn["content"],
-                        trace_id,
-                        turn_iso,
-                    ),
+            # P1-R4-02: Re-verify inside the write transaction that `selected_room_id` still exists
+            # and belongs to the EXACT pre-LLM world incarnation `(origin_world_id, origin_world_created_at)`.
+            # NEVER fall back to current `active_world_id` or a recreated world's `created_at`.
+            live_world_row = None
+            async with conn.execute(
+                """
+                SELECT tp.world_id AS current_world_id,
+                       w.created_at AS current_world_created_at
+                FROM rooms r
+                JOIN town_places tp ON tp.id = r.place_id
+                JOIN worlds w ON w.id = tp.world_id
+                WHERE r.id = ?
+                """,
+                (selected_room_id,),
+            ) as cur:
+                live_world_row = await cur.fetchone()
+
+            live_world_id = (
+                str(live_world_row["current_world_id"] or "").strip()
+                if live_world_row is not None
+                else ""
+            )
+            live_world_created_at = (
+                str(live_world_row["current_world_created_at"] or "").strip()
+                if live_world_row is not None
+                else ""
+            )
+            if (
+                live_world_row is None
+                or live_world_id != origin_world_id
+                or live_world_created_at != origin_world_created_at
+            ):
+                stale_incarnation = True
+                logger.info(
+                    "Discarded in-flight backstage theater write: world incarnation changed during LLM "
+                    "(room_id=%s origin=(%r, %r) live=(%r, %r) trace_id=%s)",
+                    selected_room_id,
+                    origin_world_id,
+                    origin_world_created_at,
+                    live_world_id or None,
+                    live_world_created_at or None,
+                    trace_id,
                 )
-                msg_id = int(cur.lastrowid or 0)
-                written_messages.append(
-                    {
-                        "id": msg_id,
-                        "seq": seq,
-                        "channel": "backstage",
-                        "room_key": room_key,
-                        "room_id": selected_room_id,
-                        "sender_type": "character",
-                        "sender_id": turn["speaker_id"],
-                        "visible_char_ids": visible_ids,
-                        "content": turn["content"],
-                        "trace_id": trace_id,
-                        "created_at": turn_iso,
-                    }
+            else:
+                turn_metadata: dict[str, Any] = {
+                    "world_id": origin_world_id,
+                    "world_created_at": origin_world_created_at,
+                }
+                turn_metadata_json = json.dumps(turn_metadata, ensure_ascii=False)
+
+                for idx, turn in enumerate(turns):
+                    seq = await self.db.next_timeline_seq(conn)
+                    turn_iso = _to_utc_iso(now_utc + timedelta(seconds=idx))
+                    cur = await conn.execute(
+                        """
+                        INSERT INTO timeline_messages (
+                          seq, channel, room_key, room_id, sender_type, sender_id,
+                          visible_char_ids_json, content, attachments_json,
+                          thought_content, raw_reasoning, audio_asset_id,
+                          is_proactive, recalled_at, trace_id, metadata_json, created_at
+                        )
+                        VALUES (?, 'backstage', ?, ?, 'character', ?, ?, ?, '[]', NULL, NULL, NULL, 0, NULL, ?, ?, ?)
+                        """,
+                        (
+                            seq,
+                            room_key,
+                            selected_room_id,
+                            turn["speaker_id"],
+                            visible_json,
+                            turn["content"],
+                            trace_id,
+                            turn_metadata_json,
+                            turn_iso,
+                        ),
+                    )
+                    msg_id = int(cur.lastrowid or 0)
+                    written_messages.append(
+                        {
+                            "id": msg_id,
+                            "seq": seq,
+                            "channel": "backstage",
+                            "room_key": room_key,
+                            "room_id": selected_room_id,
+                            "sender_type": "character",
+                            "sender_id": turn["speaker_id"],
+                            "visible_char_ids": visible_ids,
+                            "content": turn["content"],
+                            "trace_id": trace_id,
+                            "metadata": dict(turn_metadata),
+                            "created_at": turn_iso,
+                        }
+                    )
+
+                await conn.execute(
+                    """
+                    INSERT INTO system_config (key, value_json, updated_at)
+                    VALUES ('backstage_daily_counts', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (counts_payload, config_now_iso),
                 )
 
-            await conn.execute(
-                """
-                INSERT INTO system_config (key, value_json, updated_at)
-                VALUES ('backstage_daily_counts', ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-                """,
-                (counts_payload, config_now_iso),
-            )
+        if stale_incarnation:
+            return {
+                "triggered": False,
+                "skipped_reason": "world_incarnation_changed",
+                "local_date": today_str,
+                "room_id": selected_room_id,
+                "origin_world_id": origin_world_id,
+                "trace_id": trace_id,
+            }
 
         logger.info(
             "Backstage theater persisted: date=%s room=%s chars=%s turns=%d session=%d/%d trace_id=%s",
