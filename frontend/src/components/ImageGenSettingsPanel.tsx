@@ -125,6 +125,10 @@ function getBackendMeta(id: ImageGenBackend) {
   return BACKENDS.find((b) => b.id === id) ?? BACKENDS[0];
 }
 
+export function isNaiImageGenBackend(backend: ImageGenBackend): boolean {
+  return backend === 'sta1n' || backend === 'nai_native';
+}
+
 export function isBackendConfigured(
   cfg: ImageGenConfig,
   secrets: SecretDraft,
@@ -927,6 +931,8 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
     [draft, secrets],
   );
 
+  const isEditingNaiBackend = isNaiImageGenBackend(editingBackend);
+
   const handleSave = async () => {
     const mossErr = validateMossConfigBeforeSave(draft.moss_image, {
       catalog: mossCatalog,
@@ -938,14 +944,20 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
       return;
     }
     if (draft.enable_artist_slots) {
-      if (draft.artist_slots.length === 0) {
+      const revealNaiArtistSlots = () => {
+        if (!isEditingNaiBackend) {
+          setEditingBackend(draft.active_backend === 'nai_native' ? 'nai_native' : 'sta1n');
+        }
         setArtistSlotsOpen(true);
+      };
+      if (draft.artist_slots.length === 0) {
+        revealNaiArtistSlots();
         pushToast({ type: 'error', message: '至少需要保留 1 个画风槽位' });
         return;
       }
       const emptySlot = draft.artist_slots.find((slot) => !slot.name.trim());
       if (emptySlot) {
-        setArtistSlotsOpen(true);
+        revealNaiArtistSlots();
         pushToast({ type: 'error', message: '请为所有画风槽位填写名称后再保存' });
         return;
       }
@@ -1139,9 +1151,6 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
   const activeSlotObj =
     draft.artist_slots.find((s) => s.id === draft.active_artist_slot) ?? draft.artist_slots[0];
 
-  const isMossContext = draft.active_backend === 'moss_image' || editingBackend === 'moss_image';
-  const isGptOnlyContext =
-    draft.active_backend === 'gpt_image' && editingBackend === 'gpt_image';
   const artistPresetLabel =
     draft.artist_preset === 'custom'
       ? '自定义画师串'
@@ -1785,358 +1794,345 @@ export function ImageGenSettingsPanel({ characters: _characters }: { characters?
         </div>
       </section>
 
-      {/* ② 高级参数、维护与全局保存卡（常用清晰，低频折叠） */}
+      {/* ② 渠道专属高级参数、引擎维护与全局保存卡 */}
       <section className={CARD_CLS}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <h2 className="flex items-center gap-2 text-base font-semibold text-[#2C2520]">
-              <Palette className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
-              <span>② 高级画风参数与全局保存</span>
+              {isEditingNaiBackend ? (
+                <Palette className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
+              ) : (
+                <HardDrive className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
+              )}
+              <span>
+                {isEditingNaiBackend ? '② NAI 画风参数与全局保存' : '② 引擎维护与全局保存'}
+              </span>
             </h2>
             <p className="mt-0.5 text-xs text-[#7D7066]">
-              低频画风槽位、采样细项与缓存维护已按需折叠，全部参数始终参与统一保存
+              {isEditingNaiBackend
+                ? 'NAI 画风槽位、采样细项与缓存维护已按需折叠，全部渠道参数始终参与统一保存'
+                : `${editingBackendMeta.label} 可调参数均在上方渠道配置中管理；此处配置全局超时、缓存并统一保存`}
             </p>
           </div>
-          {draft.enable_artist_slots && activeSlotObj && (
-            <span className="inline-flex items-center rounded-full border border-[#E8BFA9] bg-[#FCEEE8] px-2.5 py-0.5 text-[11px] font-medium text-[#B35B3D]">
+          {isEditingNaiBackend && draft.enable_artist_slots && activeSlotObj && (
+            <span
+              data-testid="imggen-active-artist-chip"
+              className="inline-flex items-center max-w-full break-words rounded-full border border-[#E8BFA9] bg-[#FCEEE8] px-2.5 py-0.5 text-[11px] font-medium text-[#B35B3D]"
+            >
               当前画风：{activeSlotObj.name.trim() || '未命名画风'}
             </span>
           )}
         </div>
 
         <div className="space-y-2.5">
-          {/* 折叠区 A：NAI 画风槽位 / 画师串预设 */}
-          <DisclosureSection
-            testId="imggen-artist-slots-disclosure"
-            open={artistSlotsOpen}
-            onOpenChange={setArtistSlotsOpen}
-            icon={<Palette className="w-4 h-4" />}
-            title="NAI 画风槽位与画师串预设"
-            summary={artistDisclosureSummary}
-            badge={
-              isMossContext ? (
-                <span
-                  data-testid="imggen-artist-moss-hint-badge"
-                  className="rounded-full border border-[#E2D9CE] bg-[#F3EFE9] px-2 py-0.5 text-[10px] font-medium text-[#7D7066]"
-                >
-                  当前为 MOSS Image（MOSS 参数请在上方渠道卡片配置）
-                </span>
-              ) : isGptOnlyContext ? (
-                <span className="rounded-full border border-[#E2D9CE] bg-[#F3EFE9] px-2 py-0.5 text-[10px] font-medium text-[#7D7066]">
-                  当前为 GPT Image
-                </span>
-              ) : undefined
-            }
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="inline-flex items-center gap-2 rounded-full border border-[#E8E0D5] bg-white px-3 py-1 text-xs font-medium text-[#2C2520] cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  data-testid="imggen-slots-enabled"
-                  checked={draft.enable_artist_slots}
-                  onChange={(e) =>
-                    setDraft((p) => ({ ...p, enable_artist_slots: e.target.checked }))
-                  }
-                  className="rounded border-[#D4C8B8] text-[#C86D4E] focus:ring-[#C86D4E]"
-                />
-                启用自定义画风槽位
-              </label>
+          {isEditingNaiBackend && (
+            <>
+              {/* 折叠区 A：NAI 画风槽位 / 画师串预设 */}
+              <DisclosureSection
+                testId="imggen-artist-slots-disclosure"
+                open={artistSlotsOpen}
+                onOpenChange={setArtistSlotsOpen}
+                icon={<Palette className="w-4 h-4" />}
+                title="NAI 画风槽位与画师串预设"
+                summary={artistDisclosureSummary}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 rounded-full border border-[#E8E0D5] bg-white px-3 py-1 text-xs font-medium text-[#2C2520] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="imggen-slots-enabled"
+                      checked={draft.enable_artist_slots}
+                      onChange={(e) =>
+                        setDraft((p) => ({ ...p, enable_artist_slots: e.target.checked }))
+                      }
+                      className="rounded border-[#D4C8B8] text-[#C86D4E] focus:ring-[#C86D4E]"
+                    />
+                    启用自定义画风槽位
+                  </label>
 
-              {draft.enable_artist_slots && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    data-testid="imggen-slot-add-btn"
-                    disabled={draft.artist_slots.length >= MAX_ARTIST_SLOTS}
-                    onClick={handleAddSlot}
-                    title={
-                      draft.artist_slots.length >= MAX_ARTIST_SLOTS
-                        ? `最多支持 ${MAX_ARTIST_SLOTS} 个画风槽位`
-                        : '新增画风槽位'
-                    }
-                    className={`inline-flex items-center gap-1 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-[#B35B3D] transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
-                  >
-                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                    新增画风槽位
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="imggen-slot-reset-btn"
-                    onClick={handleResetDefaultSlots}
-                    className={`inline-flex items-center gap-1 rounded-xl border border-[#DDD3C5] bg-white hover:bg-[#F5EFE6] px-3 py-1.5 text-xs font-medium text-[#5A4F47] transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                    恢复内置画风
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {draft.enable_artist_slots ? (
-              <div data-testid="imggen-artist-slots-list" className="space-y-2.5">
-                <div className="text-[11px] text-[#6E6259]">
-                  共 <strong className="text-[#2C2520]">{draft.artist_slots.length}</strong> /{' '}
-                  {MAX_ARTIST_SLOTS} 个画风槽位
-                  {draft.artist_slots.length <= 1
-                    ? ' · 至少保留 1 个槽位'
-                    : ' · 支持自由增删改与一键切换'}
-                </div>
-
-                <div className="space-y-2.5">
-                  {draft.artist_slots.map((slot) => {
-                    const isActive = draft.active_artist_slot === slot.id;
-                    const onlyOne = draft.artist_slots.length <= 1;
-                    const modelOptions =
-                      slot.model && !presets.nai_models.includes(slot.model)
-                        ? [slot.model, ...presets.nai_models]
-                        : presets.nai_models;
-                    const sta1nModelWarning =
-                      draft.active_backend === 'sta1n' &&
-                      Boolean(slot.model) &&
-                      !presets.sta1n_models.includes(slot.model);
-
-                    return (
-                      <div
-                        key={slot.id}
-                        className={`rounded-xl border p-3 space-y-2.5 transition-colors ${
-                          isActive
-                            ? 'border-[#C86D4E] bg-[#FFF8F4] ring-1 ring-[#C86D4E]/15'
-                            : 'border-[#E8E0D5] bg-[#FFFDFA] hover:border-[#D6C7B5]'
-                        }`}
+                  {draft.enable_artist_slots && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="imggen-slot-add-btn"
+                        disabled={draft.artist_slots.length >= MAX_ARTIST_SLOTS}
+                        onClick={handleAddSlot}
+                        title={
+                          draft.artist_slots.length >= MAX_ARTIST_SLOTS
+                            ? `最多支持 ${MAX_ARTIST_SLOTS} 个画风槽位`
+                            : '新增画风槽位'
+                        }
+                        className={`inline-flex items-center gap-1 rounded-xl border border-[#E8BFA9] bg-[#FCEEE8] hover:bg-[#F7DFD3] disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-[#B35B3D] transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
                       >
-                        <div className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
-                          <div className="flex items-center gap-2 flex-1 min-w-0">
-                            {isActive && (
-                              <span className="inline-flex items-center rounded-full bg-[#C86D4E] px-2 py-0.5 text-[10px] font-semibold text-white shrink-0">
-                                已生效
-                              </span>
-                            )}
-                            <input
-                              type="text"
-                              maxLength={40}
-                              data-testid={`imggen-slot-name-${slot.id}`}
-                              value={slot.name}
-                              onChange={(e) => handleUpdateSlot(slot.id, { name: e.target.value })}
-                              placeholder="画风名称（必填）"
-                              aria-label="画风名称"
-                              className="w-full min-w-0 flex-1 rounded-lg border border-[#DDD3C5] bg-white px-2.5 py-1.5 text-xs font-medium text-[#2C2520] placeholder:text-[#A3968A] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                        新增画风槽位
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="imggen-slot-reset-btn"
+                        onClick={handleResetDefaultSlots}
+                        className={`inline-flex items-center gap-1 rounded-xl border border-[#DDD3C5] bg-white hover:bg-[#F5EFE6] px-3 py-1.5 text-xs font-medium text-[#5A4F47] transition-colors cursor-pointer ${FOCUS_RING_CLS}`}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                        恢复内置画风
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {draft.enable_artist_slots ? (
+                  <div data-testid="imggen-artist-slots-list" className="space-y-2.5">
+                    <div className="text-[11px] text-[#6E6259]">
+                      共 <strong className="text-[#2C2520]">{draft.artist_slots.length}</strong> /{' '}
+                      {MAX_ARTIST_SLOTS} 个画风槽位
+                      {draft.artist_slots.length <= 1
+                        ? ' · 至少保留 1 个槽位'
+                        : ' · 支持自由增删改与一键切换'}
+                    </div>
+
+                    <div className="space-y-2.5">
+                      {draft.artist_slots.map((slot) => {
+                        const isActive = draft.active_artist_slot === slot.id;
+                        const onlyOne = draft.artist_slots.length <= 1;
+                        const modelOptions =
+                          slot.model && !presets.nai_models.includes(slot.model)
+                            ? [slot.model, ...presets.nai_models]
+                            : presets.nai_models;
+                        const sta1nModelWarning =
+                          draft.active_backend === 'sta1n' &&
+                          Boolean(slot.model) &&
+                          !presets.sta1n_models.includes(slot.model);
+
+                        return (
+                          <div
+                            key={slot.id}
+                            className={`rounded-xl border p-3 space-y-2.5 transition-colors ${
+                              isActive
+                                ? 'border-[#C86D4E] bg-[#FFF8F4] ring-1 ring-[#C86D4E]/15'
+                                : 'border-[#E8E0D5] bg-[#FFFDFA] hover:border-[#D6C7B5]'
+                            }`}
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
+                              <div className="flex items-center gap-2 flex-1 min-w-0">
+                                {isActive && (
+                                  <span className="inline-flex items-center rounded-full bg-[#C86D4E] px-2 py-0.5 text-[10px] font-semibold text-white shrink-0">
+                                    已生效
+                                  </span>
+                                )}
+                                <input
+                                  type="text"
+                                  maxLength={40}
+                                  data-testid={`imggen-slot-name-${slot.id}`}
+                                  value={slot.name}
+                                  onChange={(e) => handleUpdateSlot(slot.id, { name: e.target.value })}
+                                  placeholder="画风名称（必填）"
+                                  aria-label="画风名称"
+                                  className="w-full min-w-0 flex-1 rounded-lg border border-[#DDD3C5] bg-white px-2.5 py-1.5 text-xs font-medium text-[#2C2520] placeholder:text-[#A3968A] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                                />
+                              </div>
+
+                              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
+                                <select
+                                  data-testid={`imggen-slot-model-${slot.id}`}
+                                  value={slot.model}
+                                  onChange={(e) => handleUpdateSlot(slot.id, { model: e.target.value })}
+                                  aria-label="适用模型"
+                                  className="min-w-0 flex-1 sm:flex-none sm:w-48 rounded-lg border border-[#DDD3C5] bg-white px-2.5 py-1.5 text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
+                                >
+                                  <option value="">沿用渠道默认模型</option>
+                                  {modelOptions.map((m) => (
+                                    <option key={m} value={m}>
+                                      {m}
+                                    </option>
+                                  ))}
+                                </select>
+
+                                <button
+                                  type="button"
+                                  data-testid={`imggen-slot-activate-${slot.id}`}
+                                  onClick={() =>
+                                    setDraft((p) => ({ ...p, active_artist_slot: slot.id }))
+                                  }
+                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer shrink-0 ${FOCUS_RING_CLS} ${
+                                    isActive
+                                      ? 'border-[#C86D4E] bg-[#C86D4E] text-white'
+                                      : 'border-[#DDD3C5] bg-white text-[#5A4F47] hover:border-[#C86D4E] hover:text-[#B35B3D]'
+                                  }`}
+                                >
+                                  {isActive && <Check className="w-3.5 h-3.5" aria-hidden="true" />}
+                                  {isActive ? '已生效' : '设为生效'}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  data-testid={`imggen-slot-delete-${slot.id}`}
+                                  disabled={onlyOne}
+                                  onClick={() => handleDeleteSlot(slot.id)}
+                                  title={onlyOne ? '至少保留 1 个画风槽位' : '删除该画风槽位'}
+                                  className={`inline-flex items-center gap-1 rounded-lg border border-[#E8E0D5] bg-white px-2.5 py-1.5 text-xs font-medium text-[#7D7066] hover:border-[#F3C4C1] hover:bg-[#FDF0EF] hover:text-[#A63530] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0 ${FOCUS_RING_CLS}`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                  删除
+                                </button>
+                              </div>
+                            </div>
+
+                            <textarea
+                              rows={2}
+                              maxLength={2000}
+                              data-testid={`imggen-slot-artists-${slot.id}`}
+                              value={slot.artists}
+                              onChange={(e) => handleUpdateSlot(slot.id, { artists: e.target.value })}
+                              placeholder="输入该槽位画师串 / 质量标签，可留空"
+                              className="w-full min-w-0 rounded-lg border border-[#DDD3C5] bg-white px-2.5 py-1.5 text-xs text-[#2C2520] placeholder:text-[#A3968A] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] leading-relaxed"
                             />
+
+                            {sta1nModelWarning && (
+                              <p className="text-[11px] text-[#9E3F24]">
+                                提示：默认渠道 sta1n 仅支持 {presets.sta1n_models.join(' / ')}
+                                ，如需兼容请改选或留空以沿用渠道默认模型
+                              </p>
+                            )}
                           </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <div>
+                    <label className={LABEL_CLS}>画师串 / 风格预设</label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {presets.artists.map((a) => (
+                        <button
+                          key={a.id}
+                          type="button"
+                          onClick={() => setDraft((p) => ({ ...p, artist_preset: a.id }))}
+                          className={pillCls(draft.artist_preset === a.id)}
+                        >
+                          {a.label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setDraft((p) => ({ ...p, artist_preset: 'custom' }))}
+                        className={pillCls(draft.artist_preset === 'custom')}
+                      >
+                        自定义
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDraft((p) => ({ ...p, artist_preset: 'none' }))}
+                        className={pillCls(draft.artist_preset === 'none')}
+                      >
+                        无画师串
+                      </button>
+                    </div>
+                    {activeArtistObj?.tags && (
+                      <p className="mt-1.5 text-[11px] text-[#7D7066] break-words">
+                        内置风格词：{activeArtistObj.tags}
+                      </p>
+                    )}
+                    {draft.artist_preset === 'custom' && (
+                      <textarea
+                        rows={2}
+                        value={draft.custom_artist}
+                        onChange={(e) => setDraft((p) => ({ ...p, custom_artist: e.target.value }))}
+                        placeholder="输入自定义画师串 / 质量标签（英文逗号分隔）"
+                        className={`${INPUT_CLS} mt-2`}
+                      />
+                    )}
+                  </div>
+                )}
+              </DisclosureSection>
 
-                          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
-                            <select
-                              data-testid={`imggen-slot-model-${slot.id}`}
-                              value={slot.model}
-                              onChange={(e) => handleUpdateSlot(slot.id, { model: e.target.value })}
-                              aria-label="适用模型"
-                              className="min-w-0 flex-1 sm:flex-none sm:w-48 rounded-lg border border-[#DDD3C5] bg-white px-2.5 py-1.5 text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D]"
-                            >
-                              <option value="">沿用渠道默认模型</option>
-                              {modelOptions.map((m) => (
-                                <option key={m} value={m}>
-                                  {m}
-                                </option>
-                              ))}
-                            </select>
-
-                            <button
-                              type="button"
-                              data-testid={`imggen-slot-activate-${slot.id}`}
-                              onClick={() =>
-                                setDraft((p) => ({ ...p, active_artist_slot: slot.id }))
-                              }
-                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer shrink-0 ${FOCUS_RING_CLS} ${
-                                isActive
-                                  ? 'border-[#C86D4E] bg-[#C86D4E] text-white'
-                                  : 'border-[#DDD3C5] bg-white text-[#5A4F47] hover:border-[#C86D4E] hover:text-[#B35B3D]'
-                              }`}
-                            >
-                              {isActive && <Check className="w-3.5 h-3.5" aria-hidden="true" />}
-                              {isActive ? '已生效' : '设为生效'}
-                            </button>
-
-                            <button
-                              type="button"
-                              data-testid={`imggen-slot-delete-${slot.id}`}
-                              disabled={onlyOne}
-                              onClick={() => handleDeleteSlot(slot.id)}
-                              title={onlyOne ? '至少保留 1 个画风槽位' : '删除该画风槽位'}
-                              className={`inline-flex items-center gap-1 rounded-lg border border-[#E8E0D5] bg-white px-2.5 py-1.5 text-xs font-medium text-[#7D7066] hover:border-[#F3C4C1] hover:bg-[#FDF0EF] hover:text-[#A63530] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0 ${FOCUS_RING_CLS}`}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                              删除
-                            </button>
-                          </div>
-                        </div>
-
-                        <textarea
-                          rows={2}
-                          maxLength={2000}
-                          data-testid={`imggen-slot-artists-${slot.id}`}
-                          value={slot.artists}
-                          onChange={(e) => handleUpdateSlot(slot.id, { artists: e.target.value })}
-                          placeholder="输入该槽位画师串 / 质量标签，可留空"
-                          className="w-full min-w-0 rounded-lg border border-[#DDD3C5] bg-white px-2.5 py-1.5 text-xs text-[#2C2520] placeholder:text-[#A3968A] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#B35B3D] leading-relaxed"
-                        />
-
-                        {sta1nModelWarning && (
-                          <p className="text-[11px] text-[#9E3F24]">
-                            提示：默认渠道 sta1n 仅支持 {presets.sta1n_models.join(' / ')}
-                            ，如需兼容请改选或留空以沿用渠道默认模型
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : (
-              <div>
-                <label className={LABEL_CLS}>画师串 / 风格预设</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {presets.artists.map((a) => (
+              {/* 折叠区 B：负面提示词与高级采样参数 */}
+              <DisclosureSection
+                testId="imggen-sampling-advanced-disclosure"
+                icon={<Sliders className="w-4 h-4" />}
+                title="高级采样参数与负面提示词"
+                summary={samplingDisclosureSummary}
+              >
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                    <label className="text-xs font-medium text-[#5A4F47]">
+                      负面提示词 (Negative Prompt)
+                    </label>
                     <button
-                      key={a.id}
                       type="button"
-                      onClick={() => setDraft((p) => ({ ...p, artist_preset: a.id }))}
-                      className={pillCls(draft.artist_preset === a.id)}
+                      onClick={() =>
+                        setDraft((p) => ({
+                          ...p,
+                          negative_prompt: presets.default_negative_prompt || DEFAULT_NEGATIVE_PROMPT,
+                        }))
+                      }
+                      className={`inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-[#B35B3D] hover:underline cursor-pointer ${FOCUS_RING_CLS}`}
                     >
-                      {a.label}
+                      <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                      还原默认负面词
                     </button>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => setDraft((p) => ({ ...p, artist_preset: 'custom' }))}
-                    className={pillCls(draft.artist_preset === 'custom')}
-                  >
-                    自定义
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDraft((p) => ({ ...p, artist_preset: 'none' }))}
-                    className={pillCls(draft.artist_preset === 'none')}
-                  >
-                    无画师串
-                  </button>
-                </div>
-                {activeArtistObj?.tags && (
-                  <p className="mt-1.5 text-[11px] text-[#7D7066] break-words">
-                    内置风格词：{activeArtistObj.tags}
-                  </p>
-                )}
-                {draft.artist_preset === 'custom' && (
+                  </div>
                   <textarea
-                    rows={2}
-                    value={draft.custom_artist}
-                    onChange={(e) => setDraft((p) => ({ ...p, custom_artist: e.target.value }))}
-                    placeholder="输入自定义画师串 / 质量标签（英文逗号分隔）"
-                    className={`${INPUT_CLS} mt-2`}
+                    rows={3}
+                    value={draft.negative_prompt}
+                    onChange={(e) => setDraft((p) => ({ ...p, negative_prompt: e.target.value }))}
+                    className={INPUT_CLS}
                   />
-                )}
-              </div>
-            )}
-          </DisclosureSection>
+                </div>
 
-          {/* 折叠区 B：负面提示词与高级采样参数 */}
-          <DisclosureSection
-            testId="imggen-sampling-advanced-disclosure"
-            icon={<Sliders className="w-4 h-4" />}
-            title="高级采样参数与负面提示词"
-            summary={samplingDisclosureSummary}
-            badge={
-              isMossContext ? (
-                <span
-                  data-testid="imggen-sampling-moss-hint-badge"
-                  className="rounded-full border border-[#E2D9CE] bg-[#F3EFE9] px-2 py-0.5 text-[10px] font-medium text-[#7D7066]"
-                >
-                  当前为 MOSS Image（MOSS 参数请在上方渠道卡片配置）
-                </span>
-              ) : isGptOnlyContext ? (
-                <span className="rounded-full border border-[#E2D9CE] bg-[#F3EFE9] px-2 py-0.5 text-[10px] font-medium text-[#7D7066]">
-                  当前为 GPT Image
-                </span>
-              ) : undefined
-            }
-          >
-            <div>
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
-                <label className="text-xs font-medium text-[#5A4F47]">
-                  负面提示词 (Negative Prompt)
-                </label>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setDraft((p) => ({
-                      ...p,
-                      negative_prompt: presets.default_negative_prompt || DEFAULT_NEGATIVE_PROMPT,
-                    }))
-                  }
-                  className={`inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium text-[#B35B3D] hover:underline cursor-pointer ${FOCUS_RING_CLS}`}
-                >
-                  <RotateCcw className="w-3 h-3" aria-hidden="true" />
-                  还原默认负面词
-                </button>
-              </div>
-              <textarea
-                rows={3}
-                value={draft.negative_prompt}
-                onChange={(e) => setDraft((p) => ({ ...p, negative_prompt: e.target.value }))}
-                className={INPUT_CLS}
-              />
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              <SelectField
-                label="分辨率预设"
-                value={draft.resolution}
-                options={presets.resolutions}
-                onChange={(resolution) => setDraft((p) => ({ ...p, resolution }))}
-              />
-              <NumField
-                label="采样步数 (steps)"
-                min={1}
-                max={50}
-                round
-                value={draft.steps}
-                onChange={(steps) => setDraft((p) => ({ ...p, steps }))}
-              />
-              <NumField
-                label="引导系数 (scale)"
-                min={1}
-                max={20}
-                step={0.1}
-                value={draft.scale}
-                onChange={(scale) => setDraft((p) => ({ ...p, scale }))}
-              />
-              <NumField
-                label="CFG Rescale"
-                min={0}
-                max={1}
-                step={0.05}
-                value={draft.cfg_rescale}
-                onChange={(cfg_rescale) => setDraft((p) => ({ ...p, cfg_rescale }))}
-              />
-              <SelectField
-                label="采样器 (sampler)"
-                value={draft.sampler}
-                options={presets.samplers}
-                onChange={(sampler) => setDraft((p) => ({ ...p, sampler }))}
-              />
-              <SelectField
-                label="噪声调度 (noise_schedule)"
-                value={draft.noise_schedule}
-                options={presets.noise_schedules}
-                onChange={(noise_schedule) => setDraft((p) => ({ ...p, noise_schedule }))}
-              />
-              <NumField
-                label="随机种子 (-1 随机)"
-                round
-                value={draft.seed}
-                onChange={(seed) => setDraft((p) => ({ ...p, seed }))}
-                className="col-span-2 sm:col-span-1"
-              />
-            </div>
-          </DisclosureSection>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  <SelectField
+                    label="分辨率预设"
+                    value={draft.resolution}
+                    options={presets.resolutions}
+                    onChange={(resolution) => setDraft((p) => ({ ...p, resolution }))}
+                  />
+                  <NumField
+                    label="采样步数 (steps)"
+                    min={1}
+                    max={50}
+                    round
+                    value={draft.steps}
+                    onChange={(steps) => setDraft((p) => ({ ...p, steps }))}
+                  />
+                  <NumField
+                    label="引导系数 (scale)"
+                    min={1}
+                    max={20}
+                    step={0.1}
+                    value={draft.scale}
+                    onChange={(scale) => setDraft((p) => ({ ...p, scale }))}
+                  />
+                  <NumField
+                    label="CFG Rescale"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={draft.cfg_rescale}
+                    onChange={(cfg_rescale) => setDraft((p) => ({ ...p, cfg_rescale }))}
+                  />
+                  <SelectField
+                    label="采样器 (sampler)"
+                    value={draft.sampler}
+                    options={presets.samplers}
+                    onChange={(sampler) => setDraft((p) => ({ ...p, sampler }))}
+                  />
+                  <SelectField
+                    label="噪声调度 (noise_schedule)"
+                    value={draft.noise_schedule}
+                    options={presets.noise_schedules}
+                    onChange={(noise_schedule) => setDraft((p) => ({ ...p, noise_schedule }))}
+                  />
+                  <NumField
+                    label="随机种子 (-1 随机)"
+                    round
+                    value={draft.seed}
+                    onChange={(seed) => setDraft((p) => ({ ...p, seed }))}
+                    className="col-span-2 sm:col-span-1"
+                  />
+                </div>
+              </DisclosureSection>
+            </>
+          )}
 
           {/* 折叠区 C：超时与图片缓存维护 */}
           <DisclosureSection

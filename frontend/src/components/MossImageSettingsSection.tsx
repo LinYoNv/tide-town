@@ -15,6 +15,7 @@ import { DisclosureSection } from './ui/DisclosureSection';
 import { MossLoraPicker } from './MossLoraPicker';
 import {
   DEFAULT_MOSS_PROXY_URL,
+  MOSS_CUSTOM_SIZE_OPTION_VALUE,
   MOSS_DEFAULT_MODELS,
   MOSS_DETAIL_PRESET_VALUES,
   MOSS_GROUP_PRESETS,
@@ -29,6 +30,7 @@ import {
   MOSS_TIER_DEFAULTS,
   applyMossQualityChange,
   evaluateMossSamplingState,
+  formatMossSizeOptionLabel,
   generateMossRandomSeed,
   getMossSizeTier,
   parseMossSize,
@@ -184,6 +186,7 @@ export function MossImageSettingsSection({
   const modelId = useId();
   const groupId = useId();
   const groupDescId = useId();
+  const sizeSelectId = useId();
   const customWidthId = useId();
   const customHeightId = useId();
   const customSizeErrorId = useId();
@@ -218,11 +221,16 @@ export function MossImageSettingsSection({
   const [customSizeMode, setCustomSizeMode] = useState(
     () => !resolvedSizes.includes(config.size),
   );
-  const parsedCurrentSize = parseMossSize(config.size) ?? { width: 768, height: 1024 };
+  const parsedConfigSize = parseMossSize(config.size);
+  const currentSizeTier = parsedConfigSize
+    ? getMossSizeTier(parsedConfigSize.width, parsedConfigSize.height)
+    : null;
+  const parsedCurrentSize = parsedConfigSize ?? { width: 768, height: 1024 };
   const [customWidthDraft, setCustomWidthDraft] = useState(String(parsedCurrentSize.width));
   const [customHeightDraft, setCustomHeightDraft] = useState(String(parsedCurrentSize.height));
 
   const isPresetSize = resolvedSizes.includes(config.size);
+  const isCustomSizeSelected = customSizeMode || !isPresetSize;
 
   useEffect(() => {
     const parsed = parseMossSize(config.size);
@@ -296,6 +304,25 @@ export function MossImageSettingsSection({
     if (check.valid) {
       onChange({ size: `${check.width}x${check.height}` });
     }
+  };
+
+  const handleSizeSelectChange = (nextVal: string) => {
+    if (nextVal === MOSS_CUSTOM_SIZE_OPTION_VALUE) {
+      const parsed = parseMossSize(config.size);
+      if (parsed) {
+        setCustomWidthDraft(String(parsed.width));
+        setCustomHeightDraft(String(parsed.height));
+      }
+      setCustomSizeMode(true);
+      return;
+    }
+    const parsedNext = parseMossSize(nextVal);
+    if (parsedNext) {
+      setCustomWidthDraft(String(parsedNext.width));
+      setCustomHeightDraft(String(parsedNext.height));
+    }
+    setCustomSizeMode(false);
+    onChange({ size: nextVal });
   };
 
   const handleAlignCustomDimensions = () => {
@@ -624,72 +651,41 @@ export function MossImageSettingsSection({
       <fieldset className="space-y-3 min-w-0 border-0 border-t border-[#E8E0D5]/80 pt-3 p-0 m-0">
         <legend className={`${SECTION_LEGEND_CLS} mb-2`}>画幅与质量档位</legend>
 
-        {/* 11 档预设尺寸 + 自定义 */}
+        {/* 输出画幅下拉（11 档预设 + 自定义） */}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#5A4F47]">输出画幅（16 像素对齐）</span>
-            <span className="text-[11px] text-[#7D7066] tabular-nums">
-              当前：{config.size.replace('x', ' × ')}
-              {(() => {
-                const parsed = parseMossSize(config.size);
-                const tier = parsed ? getMossSizeTier(parsed.width, parsed.height) : null;
-                return tier ? ` · ${tier} 档` : '';
-              })()}
+            <label htmlFor={sizeSelectId} className="text-xs font-medium text-[#5A4F47]">
+              输出画幅（16 像素对齐）
+            </label>
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-[#7D7066] tabular-nums">
+              <span>
+                当前：{config.size.replace('x', ' × ')}
+                {currentSizeTier ? ` · ${currentSizeTier} 档` : ''}
+              </span>
+              {currentSizeTier === '4K' && (
+                <span className="rounded-full bg-[#FEF3E6] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#8F4F14]">
+                  4K
+                </span>
+              )}
             </span>
           </div>
 
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="预设输出画幅">
-            {resolvedSizes.map((sizeOpt) => {
-              const active = !customSizeMode && config.size === sizeOpt;
-              const parsed = parseMossSize(sizeOpt);
-              const tier = parsed ? getMossSizeTier(parsed.width, parsed.height) : null;
-              return (
-                <button
-                  key={sizeOpt}
-                  type="button"
-                  data-testid={`imggen-moss-size-${sizeOpt}`}
-                  aria-pressed={active}
-                  onClick={() => {
-                    setCustomSizeMode(false);
-                    onChange({ size: sizeOpt });
-                  }}
-                  className={pillCls(active, true)}
-                >
-                  <span className="tabular-nums">{sizeOpt.replace('x', '×')}</span>
-                  {tier === '4K' && (
-                    <span
-                      className={`rounded-full px-1 text-[9px] font-semibold leading-tight ${
-                        active ? 'bg-white/20 text-white' : 'bg-[#FEF3E6] text-[#8F4F14]'
-                      }`}
-                    >
-                      4K
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              data-testid="imggen-moss-size-custom-toggle"
-              aria-pressed={customSizeMode}
-              onClick={() => {
-                setCustomSizeMode((prev) => {
-                  const next = !prev;
-                  if (!next && isPresetSize) {
-                    const parsed = parseMossSize(config.size);
-                    if (parsed) {
-                      setCustomWidthDraft(String(parsed.width));
-                      setCustomHeightDraft(String(parsed.height));
-                    }
-                  }
-                  return next;
-                });
-              }}
-              className={pillCls(customSizeMode, true)}
-            >
-              自定义尺寸
-            </button>
-          </div>
+          <select
+            id={sizeSelectId}
+            data-testid="imggen-moss-size-select"
+            value={isCustomSizeSelected ? MOSS_CUSTOM_SIZE_OPTION_VALUE : config.size}
+            onChange={(e) => handleSizeSelectChange(e.target.value)}
+            className={INPUT_CLS}
+          >
+            {resolvedSizes.map((sizeOpt) => (
+              <option key={sizeOpt} value={sizeOpt}>
+                {formatMossSizeOptionLabel(sizeOpt)}
+              </option>
+            ))}
+            <option value={MOSS_CUSTOM_SIZE_OPTION_VALUE}>
+              自定义尺寸（256–4096，16 像素对齐）
+            </option>
+          </select>
 
           {customSizeMode && (
             <div className="rounded-xl border border-[#EAE2D7] bg-[#FFFDFA] p-3 space-y-2">
@@ -1110,12 +1106,12 @@ export function MossImageSettingsSection({
         </div>
       </DisclosureSection>
 
-      {/* ⑥ 高级采样、细节增强与光学后期 */}
+      {/* ⑥ 高级采样与光学后期 */}
       <DisclosureSection
         variant="subtle"
         testId="imggen-moss-sampling-disclosure"
         icon={<Sliders className="w-4 h-4" />}
-        title="高级采样、细节增强与光学后期"
+        title="高级采样与光学后期"
         description="29 种采样器、11 种调度器、实时算力预算 W 护栏、细节增强与 5 项光学后期"
         summary={samplingSummary}
         badge={

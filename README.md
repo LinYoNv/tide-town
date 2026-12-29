@@ -4,7 +4,7 @@
 
 **一座角色 24 小时自己生活、会串门换装写日记、你随时可以推门加入群聊的自托管私密 AI 伴侣小镇**
 
-[![Release v1.4.1](https://img.shields.io/badge/Release-v1.4.1-4F46E5?style=flat-square)](CHANGELOG.md)
+[![Release v1.4.2](https://img.shields.io/badge/Release-v1.4.2-4F46E5?style=flat-square)](CHANGELOG.md)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-EA580C?style=flat-square)](LICENSE)
 [![Python 3.12+ / FastAPI](https://img.shields.io/badge/Python%203.12%2B-FastAPI-3776AB?style=flat-square&logo=python&logoColor=white)](backend/pyproject.toml)
 [![React 19 / TypeScript](https://img.shields.io/badge/React%2019-TypeScript%205.8-61DAFB?style=flat-square&logo=react&logoColor=black)](frontend/package.json)
@@ -30,7 +30,7 @@
 
 ## 核心能力全景
 
-| 能力模块 | 核心特性一览（v1.4.1） |
+| 能力模块 | 核心特性一览（v1.4.2） |
 |---|---|
 | **专用决策模型体系 & 多角色读空气** | 新增全局专职决策路由 **`decision_default`**（原生支持 **SystemOne / Jev / Decider** 与 **Gemini Decisions** 双协议，通用供应商亦可自动识别兼容决策模型路由，严格隔离绝不混用普通聊天模型），0 思考 1~2 秒输出结构化判定，并配 **Decision Inspector** 可视化透视；统一驱动多角色读空气与 `A → B → A` 接力拌嘴（`air_judge_a` / `air_judge_b` 双路竞速且留空自动继承 `decision_default`，内置接力防复读与礼貌反问克制）、群聊唤醒词与裸名提及 **Level 4 语义消歧与 `address_all` 广播**、单次前向的**后处理门控批处理**（日程修订、换装/赠衣、自动生图、记忆整理、语义情绪归因，0ms 主聊 TTFT）、电视选片/到场偶遇门控与 **`PersonaJudge`**；保留主/备双模型回退、30 秒首字超时零双等切换、房间级随时插话打断、`@` 角色联想、草稿防丢与撤回二次确认。 |
 | **手机/QQ 真人打字模式 & QQ 手机桥接（OneBot v11）** | 手机私聊、家庭群与 QQ 频道支持可开关的**「手机真人打字模式」**（零 KV-Cache 破坏）：自动暂停角色卡括号动作与心理演出、允许极短句并克制句尾反问，支持流式 **1~3 条短气泡按自然打字节奏拆条连发**（中途插话自动打断余下气泡，重生成失败原子恢复整组旧气泡）与跨端 **2.2 秒通用攒句防抖**（含 6.5 秒防饿死上限、告别短句即时发送）；内置 **OneBot v11 反向 WebSocket** 服务端（兼容 NapCatQQ 等协议端），无需暴露额外端口即可将手机 QQ 与小镇手机私聊/家庭群实时互通；支持**单小号多角色**（角色专属 2 人小群 + 全员家庭群 + 私聊 `/切` `/列表` `/状态` 快捷指令 + 共享私聊自动跟随、引用精准路由与连发仅首条标名）与**多小号独立绑定**双模式；支持文本、图片（SSRF 安全拉取）与 Fish Audio 语音条双向同步、主动消息直达 QQ（可选抑制重复 `ntfy` 并自动兜底），采用 AES-256-GCM 加密 Access Token 与主人 QQ 白名单强鉴权。 |
@@ -513,7 +513,7 @@ bash mobile/scripts/publish_web_bundle.sh
 
 ## 更新日志
 
-完整版本演进（含 `v1.4.1` 最新正式版及历史版本发布说明）请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
+完整版本演进（含 `v1.4.2` 最新正式版及历史版本发布说明）请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 

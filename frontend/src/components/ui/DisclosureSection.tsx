@@ -104,11 +104,15 @@ export function DisclosureSection({
           )}
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-3 min-w-0 flex-1">
             <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
-                <span className="text-xs sm:text-[13px] font-semibold text-[#2C2520] leading-snug">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 break-words">
+                <span className="text-xs sm:text-[13px] font-semibold text-[#2C2520] leading-snug min-w-0 max-w-full break-words">
                   {title}
                 </span>
-                {badge && <span className="inline-flex items-center shrink-0">{badge}</span>}
+                {badge && (
+                  <span className="inline-flex items-center max-w-full min-w-0 [&>*]:max-w-full [&>*]:whitespace-normal [&>*]:break-words">
+                    {badge}
+                  </span>
+                )}
               </div>
               {description && (
                 <p className="text-[11px] text-[#7C7066] leading-relaxed mt-0.5 break-words">

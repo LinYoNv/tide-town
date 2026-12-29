@@ -9,6 +9,7 @@ import { createServer } from 'vite';
 import {
   DEFAULT_MOSS_BASE_URL,
   DEFAULT_MOSS_IMAGE_CONFIG,
+  MOSS_CUSTOM_SIZE_OPTION_VALUE,
   MOSS_FAVORITE_LORAS_STORAGE_KEY,
   MOSS_GROUP_PRESETS,
   MOSS_NEGATIVE_PRESET_TEXTS,
@@ -24,6 +25,7 @@ import {
   computeMossWork,
   evaluateMossSamplingState,
   formatMossCatalogVersionShort,
+  formatMossSizeOptionLabel,
   getMossDetailLevel,
   getMossLoraDefaultStrength,
   isAnimeEditLora,
@@ -189,6 +191,45 @@ test('parseMossSize, validateMossCustomSize, and isMoss4kSize enforce 16-alignme
   assert.equal(isMoss4kSize('3840x2160'), true);
   assert.equal(isMoss4kSize('2160x3840'), true);
   assert.equal(isMoss4kSize('invalid'), false);
+});
+
+test('formatMossSizeOptionLabel formats all 11 presets (tier, orientation, default, 4K) and falls back on invalid inputs', () => {
+  assert.equal(MOSS_CUSTOM_SIZE_OPTION_VALUE, '__custom__');
+
+  const expectedPresetLabels: Record<string, string> = {
+    '512x512': '512×512 · 方图（1K 档）',
+    '768x1024': '768×1024 · 竖图（1K 档 · 默认）',
+    '1024x768': '1024×768 · 横图（1K 档）',
+    '1024x1024': '1024×1024 · 方图（1K 档）',
+    '1024x1536': '1024×1536 · 竖图（2K 档）',
+    '1536x1024': '1536×1024 · 横图（2K 档）',
+    '1920x1088': '1920×1088 · 宽屏（2K 档）',
+    '1088x1920': '1088×1920 · 竖屏（2K 档）',
+    '2048x2048': '2048×2048 · 方图（2K 档）',
+    '3840x2160': '3840×2160 · 宽屏（4K · 不支持编辑 LoRA）',
+    '2160x3840': '2160×3840 · 竖屏（4K · 不支持编辑 LoRA）',
+  };
+
+  assert.deepEqual(
+    Object.keys(expectedPresetLabels),
+    Array.from(MOSS_SIZE_PRESETS),
+    'Expected preset label table must match MOSS_SIZE_PRESETS exactly',
+  );
+
+  for (const [size, expected] of Object.entries(expectedPresetLabels)) {
+    assert.equal(formatMossSizeOptionLabel(size), expected, `Label mismatch for ${size}`);
+  }
+
+  // Non-preset valid dimensions & boundary aspect ratio (1.7 threshold)
+  assert.equal(formatMossSizeOptionLabel('1280x720'), '1280×720 · 宽屏（1K 档）');
+  assert.equal(formatMossSizeOptionLabel('720x1280'), '720×1280 · 竖屏（1K 档）');
+  assert.equal(formatMossSizeOptionLabel(' 768 × 1024 '), '768×1024 · 竖图（1K 档 · 默认）');
+  assert.equal(formatMossSizeOptionLabel('2064x2048'), '2064×2048 · 横图（4K · 不支持编辑 LoRA）');
+
+  // Unrecognized inputs fall back to original string verbatim
+  for (const raw of ['', '   ', 'auto', '0x1024', '768x', 'invalid-size']) {
+    assert.equal(formatMossSizeOptionLabel(raw), raw);
+  }
 });
 
 test('sampler classification and computeMossWork match MODULE 28561 budget formula', () => {
@@ -532,6 +573,7 @@ test('MossImageSettingsSection and MossLoraPicker render cleanly with key testid
     for (const expectedTestId of [
       'imggen-moss-api-key',
       'imggen-moss-group',
+      'imggen-moss-size-select',
       'imggen-moss-fetch-loras',
       'imggen-moss-quality-medium',
       'imggen-moss-quality-high',
@@ -544,6 +586,71 @@ test('MossImageSettingsSection and MossLoraPicker render cleanly with key testid
         `Default MOSS render missing data-testid="${expectedTestId}"`,
       );
     }
+
+    // Native <select> renders label association, all 11 preset options + __custom__, no legacy pill buttons
+    const sizeSelectMatch = /<select\b([^>]*data-testid="imggen-moss-size-select"[^>]*)>([\s\S]*?)<\/select>/.exec(
+      defaultHtml,
+    );
+    assert.ok(sizeSelectMatch, 'Default MOSS render must include native <select> for size');
+    const sizeSelectIdMatch = /\bid="([^"]+)"/.exec(sizeSelectMatch[1]);
+    assert.ok(sizeSelectIdMatch, 'Size <select> must have an id attribute');
+    assert.ok(
+      defaultHtml.includes(`for="${sizeSelectIdMatch[1]}"`),
+      'Size <select> must have an associated <label htmlFor>',
+    );
+    const sizeOptionsHtml = sizeSelectMatch[2];
+    for (const preset of MOSS_SIZE_PRESETS) {
+      assert.ok(
+        sizeOptionsHtml.includes(`value="${preset}"`),
+        `Size <select> missing preset option value="${preset}"`,
+      );
+      assert.ok(
+        sizeOptionsHtml.includes(formatMossSizeOptionLabel(preset)),
+        `Size <select> missing formatted label for ${preset}`,
+      );
+    }
+    assert.ok(
+      sizeOptionsHtml.includes(`value="${MOSS_CUSTOM_SIZE_OPTION_VALUE}"`),
+      'Size <select> missing custom size option',
+    );
+    assert.ok(
+      sizeOptionsHtml.includes('自定义尺寸（256–4096，16 像素对齐）'),
+      'Size <select> missing custom size option label',
+    );
+    assert.match(
+      sizeOptionsHtml,
+      /<option\b(?=[^>]*\bvalue="768x1024")(?=[^>]*\bselected(?:="")?)[^>]*>/,
+      'Default preset size 768x1024 should be selected in <select>',
+    );
+    assert.equal(
+      defaultHtml.includes('data-testid="imggen-moss-size-512x512"'),
+      false,
+      'Legacy preset size pill buttons must not be rendered',
+    );
+    assert.equal(
+      defaultHtml.includes('data-testid="imggen-moss-size-custom-toggle"'),
+      false,
+      'Legacy custom size toggle button must not be rendered',
+    );
+    assert.equal(
+      defaultHtml.includes('data-testid="imggen-moss-custom-width"'),
+      false,
+      'Default preset size must not expand custom width input',
+    );
+    assert.equal(
+      defaultHtml.includes('data-testid="imggen-moss-custom-height"'),
+      false,
+      'Default preset size must not expand custom height input',
+    );
+    assert.ok(
+      defaultHtml.includes('高级采样与光学后期'),
+      'Sampling disclosure title should use compact 390px single-line wording',
+    );
+    assert.equal(
+      defaultHtml.includes('高级采样、细节增强与光学后期'),
+      false,
+      'Legacy verbose sampling disclosure title should be replaced',
+    );
 
     // 2) Over-budget + 4K + edit LoRA + SDE detail warning + paginated catalog (>24 items)
     const complexHtml = renderToStaticMarkup(
@@ -585,6 +692,18 @@ test('MossImageSettingsSection and MossLoraPicker render cleanly with key testid
       }),
     );
 
+    const complexSizeSelectMatch =
+      /<select\b[^>]*data-testid="imggen-moss-size-select"[^>]*>([\s\S]*?)<\/select>/.exec(
+        complexHtml,
+      );
+    assert.ok(complexSizeSelectMatch, '4K render must include size <select>');
+    assert.match(
+      complexSizeSelectMatch[1],
+      /<option\b(?=[^>]*\bvalue="3840x2160")(?=[^>]*\bselected(?:="")?)[^>]*>/,
+      '4K preset size 3840x2160 should be selected in <select>',
+    );
+    assert.ok(complexHtml.includes('当前：3840 × 2160 · 4K 档'));
+    assert.ok(complexHtml.includes('>4K</span>'));
     assert.ok(complexHtml.includes('data-testid="imggen-moss-budget-alert"'));
     assert.ok(complexHtml.includes('data-testid="imggen-moss-switch-suggested-tier"'));
     assert.ok(complexHtml.includes('data-testid="imggen-moss-4k-notice"'));
@@ -655,8 +774,21 @@ test('MossImageSettingsSection and MossLoraPicker render cleanly with key testid
       driftAndCrossOriginHtml,
       /data-testid="imggen-moss-api-key"[^>]*aria-invalid="true"/,
     );
-    // P2-01: Non-16-aligned custom size opens custom inputs and renders validation alert
+    // P2-01: Non-16-aligned custom size selects __custom__, opens custom inputs, and renders validation alert
+    const driftSizeSelectMatch =
+      /<select\b[^>]*data-testid="imggen-moss-size-select"[^>]*>([\s\S]*?)<\/select>/.exec(
+        driftAndCrossOriginHtml,
+      );
+    assert.ok(driftSizeSelectMatch, 'Custom size render must include size <select>');
+    assert.match(
+      driftSizeSelectMatch[1],
+      new RegExp(
+        `<option\\b(?=[^>]*\\bvalue="${MOSS_CUSTOM_SIZE_OPTION_VALUE}")(?=[^>]*\\bselected(?:="")?)[^>]*>`,
+      ),
+      'Non-preset size 770x1024 must select the custom size option in <select>',
+    );
     assert.ok(driftAndCrossOriginHtml.includes('data-testid="imggen-moss-custom-width"'));
+    assert.ok(driftAndCrossOriginHtml.includes('data-testid="imggen-moss-custom-height"'));
     assert.ok(driftAndCrossOriginHtml.includes('宽度和高度均须为 16 的倍数'));
   } finally {
     await server.close();

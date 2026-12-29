@@ -406,6 +406,7 @@ test('ImageGenSettingsPanel covers P1-05 safe LoRA reconciliation, P1-01 cross-o
       BACKENDS: Array<{ id: string; label: string; desc: string }>;
       EMPTY_SECRETS: Record<string, string | boolean>;
       ImageGenSettingsPanel: React.ComponentType<{ characters?: unknown[] }>;
+      isNaiImageGenBackend: (backend: string) => boolean;
       isBackendConfigured: (cfg: unknown, secrets: unknown, id: string) => boolean;
       isSameOrTrustedMossOrigin: (savedUrl: string, targetUrl: string) => boolean;
       isMossCrossOriginKeyRequired: (params: {
@@ -450,7 +451,7 @@ test('ImageGenSettingsPanel covers P1-05 safe LoRA reconciliation, P1-01 cross-o
       buildImageGenUpdatePayload: (cfg: unknown, secrets: unknown) => Record<string, unknown>;
     };
 
-    // 1) 4 independent backends with exact MOSS metadata
+    // 1) 4 independent backends with exact MOSS metadata + NAI backend classifier
     assert.deepEqual(
       panelMod.BACKENDS.map((b) => b.id),
       ['sta1n', 'nai_native', 'gpt_image', 'moss_image'],
@@ -460,6 +461,10 @@ test('ImageGenSettingsPanel covers P1-05 safe LoRA reconciliation, P1-01 cross-o
       label: 'MOSS Image',
       desc: '星桥自部署 · LoRA',
     });
+    assert.equal(panelMod.isNaiImageGenBackend('sta1n'), true);
+    assert.equal(panelMod.isNaiImageGenBackend('nai_native'), true);
+    assert.equal(panelMod.isNaiImageGenBackend('gpt_image'), false);
+    assert.equal(panelMod.isNaiImageGenBackend('moss_image'), false);
 
     // 2) isBackendConfigured supports moss_image independently
     const cfgWithMoss = normalizeImageGenConfig({
@@ -801,10 +806,31 @@ test('ImageGenSettingsPanel covers P1-05 safe LoRA reconciliation, P1-01 cross-o
     assert.ok(badEditWeightErr && badEditWeightErr.includes('#85'));
 
     // 6) buildImageGenUpdatePayload serializes full moss_image patch + fixture key/clear_api_key + cleaned post
+    //    AND preserves all NAI artist slots / sampling parameters intact when saving moss_image
     const fullDraft = normalizeImageGenConfig({
       enabled: true,
       active_backend: 'moss_image',
       request_timeout: 900,
+      artist_preset: 'custom',
+      custom_artist: 'artist:retained_custom_style',
+      enable_artist_slots: true,
+      active_artist_slot: 'slot_keep_1',
+      artist_slots: [
+        {
+          id: 'slot_keep_1',
+          name: ' 保留画风槽位 ',
+          model: ' nai-diffusion-4-5-full ',
+          artists: 'artist:alpha, best quality',
+        },
+      ],
+      negative_prompt: 'lowres, bad anatomy, keep_nai_negative',
+      resolution: 'portrait_large',
+      steps: 28,
+      scale: 5.5,
+      cfg_rescale: 0.15,
+      sampler: 'k_euler_ancestral',
+      noise_schedule: 'karras',
+      seed: 7788,
       moss_image: {
         base_url: ' https://aiapi.starbridge.zone ',
         model: 'moss-image',
@@ -849,6 +875,28 @@ test('ImageGenSettingsPanel covers P1-05 safe LoRA reconciliation, P1-01 cross-o
     assert.equal(mossPatch.proxy_url, 'socks5h://127.0.0.1:1080');
     assert.equal(Array.isArray(mossPatch.loras), true);
 
+    // NAI fields remain completely intact when saving under moss_image
+    assert.equal(payloadWithKey.artist_preset, 'custom');
+    assert.equal(payloadWithKey.custom_artist, 'artist:retained_custom_style');
+    assert.equal(payloadWithKey.enable_artist_slots, true);
+    assert.equal(payloadWithKey.active_artist_slot, 'slot_keep_1');
+    assert.deepEqual(payloadWithKey.artist_slots, [
+      {
+        id: 'slot_keep_1',
+        name: '保留画风槽位',
+        model: 'nai-diffusion-4-5-full',
+        artists: 'artist:alpha, best quality',
+      },
+    ]);
+    assert.equal(payloadWithKey.negative_prompt, 'lowres, bad anatomy, keep_nai_negative');
+    assert.equal(payloadWithKey.resolution, 'portrait_large');
+    assert.equal(payloadWithKey.steps, 28);
+    assert.equal(payloadWithKey.scale, 5.5);
+    assert.equal(payloadWithKey.cfg_rescale, 0.15);
+    assert.equal(payloadWithKey.sampler, 'k_euler_ancestral');
+    assert.equal(payloadWithKey.noise_schedule, 'karras');
+    assert.equal(payloadWithKey.seed, 7788);
+
     const payloadWithClear = panelMod.buildImageGenUpdatePayload(fullDraft, {
       ...panelMod.EMPTY_SECRETS,
       clearMossKey: true,
@@ -857,7 +905,7 @@ test('ImageGenSettingsPanel covers P1-05 safe LoRA reconciliation, P1-01 cross-o
     assert.equal(mossClearPatch.clear_api_key, true);
     assert.equal('api_key' in mossClearPatch, false);
 
-    // 7) SSR smoke test
+    // 7) SSR smoke test for ImageGenSettingsPanel + DisclosureSection mobile overflow guard
     const ssrHtml = renderToStaticMarkup(
       React.createElement(
         routerMod.MemoryRouter,
@@ -867,9 +915,90 @@ test('ImageGenSettingsPanel covers P1-05 safe LoRA reconciliation, P1-01 cross-o
     );
     assert.ok(ssrHtml.includes('正在加载生图引擎配置'));
 
-    // 8) Static wiring & theme-token verification on ImageGenSettingsPanel.tsx
+    const disclosureMod = (await server.ssrLoadModule(
+      '/src/components/ui/DisclosureSection.tsx',
+    )) as {
+      DisclosureSection: React.ComponentType<{
+        title: string;
+        description?: string;
+        summary?: React.ReactNode;
+        badge?: React.ReactNode;
+        testId?: string;
+        children?: React.ReactNode;
+      }>;
+    };
+    const longBadgeText =
+      '超长状态徽章文本用于验证390px移动端自动换行且绝不撑爆容器遮挡右侧折叠箭头按钮';
+    const disclosureHtml = renderToStaticMarkup(
+      React.createElement(
+        disclosureMod.DisclosureSection,
+        {
+          testId: 'test-overflow-disclosure',
+          title: '高级采样参数与超长无空格标题验证MobileOverflowGuard',
+          description: '验证移动端标题与徽章不会越界',
+          summary: '28 步 · CFG 5.5 · k_euler_ancestral',
+          badge: React.createElement(
+            'span',
+            {
+              'data-testid': 'test-long-badge-inner',
+              className: 'whitespace-nowrap rounded-full px-2 py-0.5 text-[10px]',
+            },
+            longBadgeText,
+          ),
+        },
+        React.createElement('div', null, 'inner body'),
+      ),
+    );
+
+    const summaryTagMatch = disclosureHtml.match(
+      /<summary[^>]*data-testid="test-overflow-disclosure-summary"[^>]*>/,
+    );
+    assert.ok(summaryTagMatch, 'DisclosureSection must render summary with testId');
+    assert.equal(
+      summaryTagMatch[0].includes('overflow-hidden'),
+      false,
+      'DisclosureSection <summary> must not use overflow-hidden (preserves focus-visible outline)',
+    );
+
+    const badgeWrapperMatch = disclosureHtml.match(
+      /<span class="([^"]*)"><span data-testid="test-long-badge-inner"/,
+    );
+    assert.ok(badgeWrapperMatch, 'DisclosureSection must wrap badge in a flex-safe span');
+    const badgeWrapperClass = badgeWrapperMatch[1];
+    assert.equal(
+      badgeWrapperClass.includes('shrink-0'),
+      false,
+      'DisclosureSection badge wrapper must not include shrink-0',
+    );
+    assert.ok(badgeWrapperClass.includes('max-w-full'));
+    assert.ok(badgeWrapperClass.includes('min-w-0'));
+    assert.ok(badgeWrapperClass.includes('[&amp;&gt;*]:max-w-full') || badgeWrapperClass.includes('[&>*]:max-w-full'));
+    assert.ok(
+      badgeWrapperClass.includes('[&amp;&gt;*]:whitespace-normal') ||
+        badgeWrapperClass.includes('[&>*]:whitespace-normal'),
+    );
+    assert.ok(
+      badgeWrapperClass.includes('[&amp;&gt;*]:break-words') ||
+        badgeWrapperClass.includes('[&>*]:break-words'),
+    );
+
+    const titleMatch = disclosureHtml.match(
+      /<span class="([^"]*)">高级采样参数与超长无空格标题验证MobileOverflowGuard<\/span>/,
+    );
+    assert.ok(titleMatch && titleMatch[1].includes('break-words'));
+    assert.ok(disclosureHtml.includes(longBadgeText));
+    assert.ok(
+      disclosureHtml.includes('w-6 h-6') && disclosureHtml.includes('shrink-0'),
+      'Chevron button must retain fixed w-6 h-6 shrink-0 geometry',
+    );
+
+    // 8) Static wiring & theme-token verification on ImageGenSettingsPanel.tsx + DisclosureSection.tsx
     const panelSrc = fs.readFileSync(
       path.join(FRONTEND_ROOT, 'src', 'components', 'ImageGenSettingsPanel.tsx'),
+      'utf8',
+    );
+    const disclosureSrc = fs.readFileSync(
+      path.join(FRONTEND_ROOT, 'src', 'components', 'ui', 'DisclosureSection.tsx'),
       'utf8',
     );
     assert.ok(panelSrc.includes('四套渠道密钥与参数独立保存'));
@@ -878,9 +1007,71 @@ test('ImageGenSettingsPanel covers P1-05 safe LoRA reconciliation, P1-01 cross-o
     assert.ok(panelSrc.includes('onCustomSizeErrorChange={setMossCustomSizeError}'));
     assert.ok(panelSrc.includes('onAcceptDriftedLora={handleAcceptDriftedLora}'));
     assert.ok(panelSrc.includes('crossOriginNeedsKey={mossCrossOriginNeedsKey}'));
-    assert.ok(panelSrc.includes('当前为 MOSS Image（MOSS 参数请在上方渠道卡片配置）'));
     assert.ok(panelSrc.includes('max={900}'));
     assert.ok(panelSrc.includes('imggen-backend-${b.id}'));
+
+    // Removed overflow hint badges and redundant context flags must stay absent
+    assert.equal(panelSrc.includes('当前为 MOSS Image（MOSS 参数请在上方渠道卡片配置）'), false);
+    assert.equal(panelSrc.includes('当前为 GPT Image'), false);
+    assert.equal(panelSrc.includes('imggen-artist-moss-hint-badge'), false);
+    assert.equal(panelSrc.includes('imggen-sampling-moss-hint-badge'), false);
+    assert.equal(panelSrc.includes('isMossContext'), false);
+    assert.equal(panelSrc.includes('isGptOnlyContext'), false);
+
+    // Card ② NAI gating, dynamic header copy, and active artist chip
+    assert.ok(panelSrc.includes('const isEditingNaiBackend = isNaiImageGenBackend(editingBackend);'));
+    assert.ok(panelSrc.includes('② NAI 画风参数与全局保存'));
+    assert.ok(panelSrc.includes('② 引擎维护与全局保存'));
+    assert.ok(
+      panelSrc.includes(
+        'NAI 画风槽位、采样细项与缓存维护已按需折叠，全部渠道参数始终参与统一保存',
+      ),
+    );
+    assert.ok(
+      panelSrc.includes(
+        '${editingBackendMeta.label} 可调参数均在上方渠道配置中管理；此处配置全局超时、缓存并统一保存',
+      ),
+    );
+    assert.match(
+      panelSrc,
+      /\{isEditingNaiBackend && draft\.enable_artist_slots && activeSlotObj && \(\s*<span\s+data-testid="imggen-active-artist-chip"\s+className="[^"]*max-w-full[^"]*"/,
+      'Active artist chip must be gated by isEditingNaiBackend and include max-w-full overflow guard',
+    );
+
+    // Both NAI disclosures must live strictly inside the {isEditingNaiBackend && (...)} block,
+    // while maintenance disclosure remains outside and always visible across all 4 channels
+    const naiGateIdx = panelSrc.indexOf('{isEditingNaiBackend && (');
+    const artistDiscIdx = panelSrc.indexOf('testId="imggen-artist-slots-disclosure"');
+    const samplingDiscIdx = panelSrc.indexOf('testId="imggen-sampling-advanced-disclosure"');
+    const maintenanceDiscIdx = panelSrc.indexOf('testId="imggen-maintenance-disclosure"');
+    assert.ok(naiGateIdx > 0, 'Missing {isEditingNaiBackend && ( gate around NAI disclosures');
+    assert.ok(artistDiscIdx > naiGateIdx, 'Artist slots disclosure must be inside isEditingNaiBackend gate');
+    assert.ok(
+      samplingDiscIdx > artistDiscIdx,
+      'Sampling advanced disclosure must be inside isEditingNaiBackend gate',
+    );
+    const betweenSamplingAndMaintenance = panelSrc.slice(samplingDiscIdx, maintenanceDiscIdx);
+    assert.match(
+      betweenSamplingAndMaintenance,
+      /<\/>\s*\)\}/,
+      'isEditingNaiBackend gate must close before imggen-maintenance-disclosure',
+    );
+    const naiGateBody = panelSrc.slice(naiGateIdx, maintenanceDiscIdx);
+    assert.equal(
+      /\bbadge\s*=/.test(naiGateBody),
+      false,
+      'NAI disclosures inside Card ② must not pass badge prop',
+    );
+    assert.ok(maintenanceDiscIdx > samplingDiscIdx);
+
+    // Edge guard: saving with invalid NAI artist slots from a non-NAI tab switches back to NAI & expands slots
+    assert.ok(
+      panelSrc.includes(
+        "setEditingBackend(draft.active_backend === 'nai_native' ? 'nai_native' : 'sta1n')",
+      ),
+      'handleSave must switch back to an NAI backend when artist slot validation fails on non-NAI tab',
+    );
+
     // Unconditional MOSS save gate regardless of active_backend / editingBackend tab
     assert.match(
       panelSrc,
@@ -902,15 +1093,20 @@ test('ImageGenSettingsPanel covers P1-05 safe LoRA reconciliation, P1-01 cross-o
     );
     const tokenRe =
       /(?:[a-z0-9-]+:)*(?:(?:bg|text|border|ring|outline|divide|from|via|to|accent)-\[#[0-9A-Fa-f]{3,8}\](?:\/\d+)?|(?:bg|ring)-white(?:\/\d+)?)/g;
-    const usedTokens = new Set(Array.from(panelSrc.matchAll(tokenRe), (m) => m[0]));
-    const unmapped = Array.from(usedTokens).filter(
-      (token) => !worldThemesCss.includes(`[class~="${token}"]`),
-    );
-    assert.deepEqual(
-      unmapped,
-      [],
-      `ImageGenSettingsPanel.tsx uses unmapped dark-theme color tokens: ${unmapped.join(', ')}`,
-    );
+    for (const [fileLabel, src] of [
+      ['ImageGenSettingsPanel.tsx', panelSrc],
+      ['DisclosureSection.tsx', disclosureSrc],
+    ] as const) {
+      const usedTokens = new Set(Array.from(src.matchAll(tokenRe), (m) => m[0]));
+      const unmapped = Array.from(usedTokens).filter(
+        (token) => !worldThemesCss.includes(`[class~="${token}"]`),
+      );
+      assert.deepEqual(
+        unmapped,
+        [],
+        `${fileLabel} uses unmapped dark-theme color tokens: ${unmapped.join(', ')}`,
+      );
+    }
   } finally {
     await server.close();
   }

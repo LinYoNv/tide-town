@@ -189,6 +189,7 @@ export interface MossSamplingState {
 export const DEFAULT_MOSS_BASE_URL = 'https://api.starbridge.zone';
 export const DEFAULT_MOSS_MODEL = 'moss-image';
 export const DEFAULT_MOSS_SIZE = '768x1024';
+export const MOSS_CUSTOM_SIZE_OPTION_VALUE = '__custom__';
 export const DEFAULT_MOSS_PROXY_URL = 'socks5h://127.0.0.1:1080';
 
 export const MOSS_DEFAULT_MODELS: readonly string[] = [DEFAULT_MOSS_MODEL];
@@ -512,6 +513,30 @@ export function getMossSizeTier(width: number, height: number): MossSizeTier | n
   if (pixels <= MOSS_1K_MAX_PIXELS) return '1K';
   if (pixels <= MOSS_2K_MAX_PIXELS) return '2K';
   return '4K';
+}
+
+export function formatMossSizeOptionLabel(size: string): string {
+  const parsed = parseMossSize(size);
+  if (!parsed) return typeof size === 'string' ? size : '';
+  const { width, height } = parsed;
+  const tier = getMossSizeTier(width, height);
+  if (!tier) return size;
+
+  let orientation: string;
+  if (width === height) {
+    orientation = '方图';
+  } else if (width > height) {
+    orientation = width / height >= 1.7 ? '宽屏' : '横图';
+  } else {
+    orientation = height / width >= 1.7 ? '竖屏' : '竖图';
+  }
+
+  const metaParts: string[] = tier === '4K' ? ['4K', '不支持编辑 LoRA'] : [`${tier} 档`];
+  if (`${width}x${height}` === DEFAULT_MOSS_SIZE) {
+    metaParts.push('默认');
+  }
+
+  return `${width}×${height} · ${orientation}（${metaParts.join(' · ')}）`;
 }
 
 export function validateMossCustomSize(w: number, h: number): MossSizeValidationResult {
