@@ -389,6 +389,7 @@ test('formatTracePurposeLabel covers all registered purposes and unknown fallbac
     persona_judge: '人设审核',
     backstage: '幕后剧场',
     chat_image_prompt: '生图提示词',
+    chat_assist: 'AI 帮写',
     embedding: '向量嵌入',
     rerank: '重排序',
   };

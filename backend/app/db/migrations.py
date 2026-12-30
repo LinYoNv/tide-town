@@ -965,6 +965,8 @@ DEFAULT_SYSTEM_CONFIG: dict[str, Any] = {
     "air_followup_mode": "judge",
     "important_dates": [],
     "holiday_overrides": {},
+    "chat_assist_prompt_preset": "auto",
+    "chat_assist_custom_prompt": "",
     TV_CONFIG_KEY: DEFAULT_TV_CONFIG,
 }
 

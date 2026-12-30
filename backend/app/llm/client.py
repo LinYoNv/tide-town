@@ -1126,11 +1126,11 @@ class LLMClient:
 
         # chat_main strictly reads ONLY chat_main;
         # utility purposes fall back to utility_default;
-        # chat_image_prompt falls back utility_default -> chat_main when unconfigured.
+        # chat_image_prompt and chat_assist fall back utility_default -> chat_main when unconfigured.
         if purpose != "chat_main" and purpose != "utility_default" and (not provider_id or not model_id):
             fallback_purposes = (
                 ("utility_default", "chat_main")
-                if purpose == "chat_image_prompt"
+                if purpose in ("chat_image_prompt", "chat_assist")
                 else ("utility_default",)
             )
             for fb_purpose in fallback_purposes:

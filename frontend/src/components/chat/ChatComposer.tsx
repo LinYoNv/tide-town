@@ -14,7 +14,17 @@ import {
   type RefObject,
 } from 'react';
 import {
-  ArrowRight, CornerUpLeft, ImagePlus, Loader2, MapPin, Send, Square, X,
+  ArrowRight,
+  CornerUpLeft,
+  ImagePlus,
+  Loader2,
+  MapPin,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Square,
+  Wand2,
+  X,
 } from 'lucide-react';
 import { StorybookAvatar } from '../StorybookAvatar';
 import { buildApiUrl } from '../../lib/api';
@@ -50,8 +60,15 @@ export interface ChatMentionCandidate {
   sleep_state?: string;
 }
 
+export interface ChatAssistDraftResult {
+  text: string;
+  mode: 'compose' | 'expand';
+  preset?: string;
+}
+
 export interface ChatComposerProps {
   roomKey?: string;
+  worldEpoch?: number;
   mode: 'in_person' | 'phone';
   isGroup: boolean;
   dmCharName?: string;
@@ -69,6 +86,11 @@ export interface ChatComposerProps {
   sending: boolean;
   allowInterruptSend?: boolean;
   submittingSend?: boolean;
+  onAssistDraft?: (params: {
+    draft: string;
+    signal: AbortSignal;
+  }) => Promise<ChatAssistDraftResult | null>;
+  assistPresetLabel?: string;
   onUploadFiles: (files: FileList | File[]) => void;
   onSendText: (text: string) => boolean | void;
   onStop: () => void;
@@ -196,10 +218,11 @@ export async function compressImageFilesForUpload(files: FileList | File[]): Pro
 
 function ChatComposerImpl(props: ChatComposerProps) {
   const {
-    roomKey, mode, isGroup, dmCharName, dmCharRoomName, mentionCandidates,
+    roomKey, worldEpoch = 0, mode, isGroup, dmCharName, dmCharRoomName, mentionCandidates,
     blockedSameRoom, guardTargetRoomId, onGotoGuardRoom, replyTarget, onCancelReply,
     pendingAttachments, onRemovePendingAttachment, onPreviewAttachment, uploadingCount,
     sending, allowInterruptSend = false, submittingSend = false,
+    onAssistDraft, assistPresetLabel,
     onUploadFiles, onSendText, onStop, fileInputRef, textareaRef, composerHandleRef,
   } = props;
 
@@ -217,6 +240,21 @@ function ChatComposerImpl(props: ChatComposerProps) {
   const [dismissedMentionAt, setDismissedMentionAt] = useState<number | null>(null);
   const [mentionActiveIdx, setMentionActiveIdx] = useState<number>(0);
   const [draftStorageWarning, setDraftStorageWarning] = useState<boolean>(false);
+  const [assisting, setAssisting] = useState<boolean>(false);
+  const [assistUndoState, setAssistUndoState] = useState<{
+    originalDraft: string;
+    mode: 'compose' | 'expand';
+    generatedText: string;
+  } | null>(null);
+  const assistAbortRef = useRef<AbortController | null>(null);
+  const assistRequestSeqRef = useRef<number>(0);
+  const assistExpectedDraftRef = useRef<string | null>(null);
+  const assistUndoStateRef = useRef<{
+    originalDraft: string;
+    mode: 'compose' | 'expand';
+    generatedText: string;
+  } | null>(null);
+  assistUndoStateRef.current = assistUndoState;
   const isComposingRef = useRef<boolean>(false);
   const lastCompositionEndAtRef = useRef<number | null>(null);
   const mentionOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -224,11 +262,59 @@ function ChatComposerImpl(props: ChatComposerProps) {
   const mountedRef = useRef<boolean>(true);
   const activeRoomKeyRef = useRef<string | undefined>(roomKey);
   activeRoomKeyRef.current = roomKey;
+  const activeWorldEpochRef = useRef<number>(worldEpoch);
+  activeWorldEpochRef.current = worldEpoch;
+
+  const updateAssistUndoState = useCallback(
+    (
+      next: {
+        originalDraft: string;
+        mode: 'compose' | 'expand';
+        generatedText: string;
+      } | null,
+    ) => {
+      assistUndoStateRef.current = next;
+      setAssistUndoState(next);
+    },
+    [],
+  );
+
+  const abortActiveAssist = useCallback(() => {
+    assistRequestSeqRef.current += 1;
+    assistExpectedDraftRef.current = null;
+    const ctrl = assistAbortRef.current;
+    assistAbortRef.current = null;
+    if (ctrl) {
+      ctrl.abort();
+    }
+    setAssisting(false);
+  }, []);
+
+  const invalidateAssistForDraftChange = useCallback(
+    (nextText: string, prevText: string) => {
+      if (nextText === prevText) return;
+      if (
+        assistAbortRef.current !== null &&
+        nextText !== assistExpectedDraftRef.current
+      ) {
+        abortActiveAssist();
+      }
+      const undo = assistUndoStateRef.current;
+      if (undo && nextText !== undo.generatedText) {
+        updateAssistUndoState(null);
+      }
+    },
+    [abortActiveAssist, updateAssistUndoState],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      assistRequestSeqRef.current += 1;
+      assistExpectedDraftRef.current = null;
+      assistAbortRef.current?.abort();
+      assistAbortRef.current = null;
     };
   }, []);
 
@@ -260,14 +346,43 @@ function ChatComposerImpl(props: ChatComposerProps) {
     [roomKey],
   );
 
+  const applyUserDraftChange = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      const prevText = draftTextRef.current;
+      const nextText = typeof next === 'function' ? next(prevText) : next;
+      if (nextText === prevText) return;
+      invalidateAssistForDraftChange(nextText, prevText);
+      setInputText(nextText);
+    },
+    [invalidateAssistForDraftChange, setInputText],
+  );
+
   useEffect(() => {
     setCaretPos(null);
     setDismissedMentionAt(null);
     setMentionActiveIdx(0);
     setDraftStorageWarning(false);
+    abortActiveAssist();
+    updateAssistUndoState(null);
     isComposingRef.current = false;
     mentionKeyboardNavRef.current = false;
-  }, [roomKey]);
+  }, [roomKey, worldEpoch, abortActiveAssist, updateAssistUndoState]);
+
+  const assistDisabled =
+    blockedSameRoom || submittingSend || (sending && !allowInterruptSend);
+
+  useEffect(() => {
+    if (blockedSameRoom) {
+      abortActiveAssist();
+      updateAssistUndoState(null);
+    }
+  }, [blockedSameRoom, abortActiveAssist, updateAssistUndoState]);
+
+  useEffect(() => {
+    if (assistDisabled && assistAbortRef.current) {
+      abortActiveAssist();
+    }
+  }, [assistDisabled, abortActiveAssist]);
 
   // Persist full verbatim user draft in sessionStorage per roomKey (never .trim(), never silently truncate)
   useEffect(() => {
@@ -368,7 +483,7 @@ function ChatComposerImpl(props: ChatComposerProps) {
         activeMentionMatch,
         candidate.name,
       );
-      setInputText(nextText);
+      applyUserDraftChange(nextText);
       setCaretPos(nextCaret);
       setDismissedMentionAt(null);
       setMentionActiveIdx(0);
@@ -383,7 +498,7 @@ function ChatComposerImpl(props: ChatComposerProps) {
         }
       });
     },
-    [activeMentionMatch, inputText, setInputText, textareaRef],
+    [activeMentionMatch, applyUserDraftChange, inputText, textareaRef],
   );
 
   const syncCaretFromTextarea = useCallback((el: HTMLTextAreaElement | null) => {
@@ -396,12 +511,12 @@ function ChatComposerImpl(props: ChatComposerProps) {
     () => ({
       getText: () => draftTextRef.current,
       setText: (next) => {
-        setInputText(next);
+        applyUserDraftChange(next);
         setCaretPos(null);
       },
       appendMention: (name) => {
         const tag = `@${name}`;
-        setInputText((prev) => {
+        applyUserDraftChange((prev) => {
           if (prev.includes(tag)) return prev;
           if (!prev) return `${tag} `;
           return /\s$/.test(prev) ? `${prev}${tag} ` : `${prev} ${tag} `;
@@ -424,14 +539,136 @@ function ChatComposerImpl(props: ChatComposerProps) {
         textareaRef.current?.focus();
       },
       clear: () => {
+        abortActiveAssist();
+        updateAssistUndoState(null);
         setInputText('');
         setCaretPos(null);
         setDismissedMentionAt(null);
         if (roomKey) clearChatDraft(roomKey);
       },
     }),
-    [roomKey, setInputText, textareaRef],
+    [abortActiveAssist, applyUserDraftChange, roomKey, setInputText, textareaRef, updateAssistUndoState],
   );
+
+  const runAssist = useCallback(
+    async (seedDraft: string) => {
+      if (!onAssistDraft || assistDisabled) return;
+      assistAbortRef.current?.abort();
+      const controller = new AbortController();
+      assistAbortRef.current = controller;
+      const reqSeq = ++assistRequestSeqRef.current;
+      const originRoomKey = activeRoomKeyRef.current;
+      const originWorldEpoch = activeWorldEpochRef.current;
+      const expectedDraftAtStart = draftTextRef.current;
+      assistExpectedDraftRef.current = expectedDraftAtStart;
+
+      setAssisting(true);
+      try {
+        const res = await onAssistDraft({
+          draft: seedDraft,
+          signal: controller.signal,
+        });
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          assistRequestSeqRef.current !== reqSeq ||
+          activeRoomKeyRef.current !== originRoomKey ||
+          activeWorldEpochRef.current !== originWorldEpoch ||
+          draftTextRef.current !== expectedDraftAtStart
+        ) {
+          return;
+        }
+        const nextText = typeof res?.text === 'string' ? res.text : '';
+        if (!nextText.trim()) {
+          return;
+        }
+        const resolvedMode: 'compose' | 'expand' =
+          res?.mode === 'expand' || res?.mode === 'compose'
+            ? res.mode
+            : seedDraft.trim()
+              ? 'expand'
+              : 'compose';
+        updateAssistUndoState({
+          originalDraft: seedDraft,
+          mode: resolvedMode,
+          generatedText: nextText,
+        });
+        setInputText(nextText);
+        setCaretPos(null);
+        setDismissedMentionAt(null);
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          window.requestAnimationFrame(() => {
+            const ta = textareaRef.current;
+            if (
+              !ta ||
+              !mountedRef.current ||
+              activeRoomKeyRef.current !== originRoomKey ||
+              activeWorldEpochRef.current !== originWorldEpoch
+            ) {
+              return;
+            }
+            syncTextareaHeight(ta);
+            ta.focus();
+            try {
+              const end = ta.value.length;
+              ta.setSelectionRange(end, end);
+            } catch {
+              // ignore selection range errors on unsupported inputs
+            }
+          });
+        }
+      } catch (err) {
+        if (
+          !controller.signal.aborted &&
+          !(err instanceof DOMException && err.name === 'AbortError') &&
+          !(err instanceof Error && err.name === 'AbortError')
+        ) {
+          console.warn('[ChatComposer] onAssistDraft failed:', err);
+        }
+      } finally {
+        if (mountedRef.current && assistRequestSeqRef.current === reqSeq) {
+          if (assistAbortRef.current === controller) {
+            assistAbortRef.current = null;
+          }
+          assistExpectedDraftRef.current = null;
+          setAssisting(false);
+        }
+      }
+    },
+    [assistDisabled, onAssistDraft, setInputText, syncTextareaHeight, textareaRef, updateAssistUndoState],
+  );
+
+  const handleAssistButtonClick = useCallback(() => {
+    if (assisting) {
+      abortActiveAssist();
+      return;
+    }
+    void runAssist(draftTextRef.current);
+  }, [abortActiveAssist, assisting, runAssist]);
+
+  const handleUndoAssist = useCallback(() => {
+    if (!assistUndoState) return;
+    abortActiveAssist();
+    const restored = assistUndoState.originalDraft;
+    setInputText(restored);
+    updateAssistUndoState(null);
+    setCaretPos(null);
+    setDismissedMentionAt(null);
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        syncTextareaHeight(ta);
+        ta.focus();
+        try {
+          const end = ta.value.length;
+          ta.setSelectionRange(end, end);
+        } catch {
+          // ignore selection range errors
+        }
+      });
+    }
+  }, [abortActiveAssist, assistUndoState, setInputText, syncTextareaHeight, textareaRef, updateAssistUndoState]);
 
   const hasDraftContent = Boolean(inputText.trim()) || pendingAttachments.length > 0;
   const isInterruptSend = sending && allowInterruptSend;
@@ -448,11 +685,13 @@ function ChatComposerImpl(props: ChatComposerProps) {
     const raw = inputText;
     const accepted = onSendText(raw);
     if (accepted === false) return;
+    abortActiveAssist();
+    updateAssistUndoState(null);
     setInputText('');
     setCaretPos(null);
     setDismissedMentionAt(null);
     if (roomKey) clearChatDraft(roomKey);
-  }, [canSend, inputText, onSendText, roomKey, setInputText]);
+  }, [abortActiveAssist, canSend, inputText, onSendText, roomKey, setInputText, updateAssistUndoState]);
 
   const handleFormSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -591,6 +830,21 @@ function ChatComposerImpl(props: ChatComposerProps) {
     ? replyTarget.sender_name?.trim() || (replyTarget.sender_type === 'user' ? '你' : replyTarget.sender_id || '消息')
     : '';
 
+  const hasDraftText = inputText.trim().length > 0;
+  const presetHintSuffix = assistPresetLabel?.trim()
+    ? `（风格：${assistPresetLabel.trim()}）`
+    : '';
+  const assistAriaLabel = assisting
+    ? '取消 AI 帮写'
+    : hasDraftText
+      ? 'AI 扩写润色当前草稿'
+      : 'AI 帮写回复';
+  const assistTitle = assisting
+    ? '点击取消 AI 帮写'
+    : hasDraftText
+      ? `AI 扩写润色当前草稿${presetHintSuffix}`
+      : `AI 帮写回复${presetHintSuffix}`;
+
   return (
     <form ref={formRef} onSubmit={handleFormSubmit} onBlur={handleFormBlur} className="relative space-y-2.5">
       {/* Warm-paper @-mention candidate picker (only when in-room / group candidates match) */}
@@ -695,6 +949,68 @@ function ChatComposerImpl(props: ChatComposerProps) {
           >
             <X className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
+        </div>
+      )}
+
+      {/* Non-destructive AI assist undo / retry bar (below replyTarget, above input row) */}
+      {assistUndoState && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="chat-assist-bar"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#FCEEE8] border border-[#E8BFA9] text-xs"
+        >
+          <div className="flex items-center gap-1.5 min-w-0 text-[#8F3F24]">
+            <Wand2 className="w-3.5 h-3.5 text-[#C86D4E] shrink-0" aria-hidden="true" />
+            <span className="font-medium shrink-0">
+              {assistUndoState.mode === 'expand' ? 'AI 已扩写草稿' : 'AI 已帮写回复'}
+            </span>
+            {assistPresetLabel?.trim() && (
+              <span className="text-[11px] text-[#6E6259] truncate max-w-[140px] sm:max-w-[200px]">
+                · {assistPresetLabel.trim()}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onAssistDraft && (
+              <button
+                type="button"
+                data-testid="chat-assist-retry"
+                disabled={assisting || assistDisabled}
+                onClick={() => void runAssist(assistUndoState.originalDraft)}
+                className={`inline-flex items-center gap-1 min-h-7 px-2.5 py-1 rounded-lg bg-[#FAF7F2] hover:bg-[#EFE8DC] border border-[#E8E0D5] text-[#534A43] hover:text-[#B35B3D] disabled:opacity-50 text-[11px] font-medium motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
+              >
+                <RefreshCw
+                  className={`w-3 h-3 shrink-0 ${assisting ? 'motion-safe:animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>换一条</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="chat-assist-undo"
+              disabled={assisting}
+              onClick={handleUndoAssist}
+              className={`inline-flex items-center gap-1 min-h-7 px-2.5 py-1 rounded-lg bg-[#FAF7F2] hover:bg-[#EFE8DC] border border-[#E8E0D5] text-[#534A43] hover:text-[#2C2520] disabled:opacity-50 text-[11px] font-medium motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
+            >
+              <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span>撤销</span>
+            </button>
+            <button
+              type="button"
+              data-testid="chat-assist-dismiss"
+              onClick={() => {
+                if (assisting) abortActiveAssist();
+                updateAssistUndoState(null);
+              }}
+              aria-label="关闭 AI 帮写提示条"
+              title="收起提示条（保留当前文本）"
+              className={`min-w-7 min-h-7 inline-flex items-center justify-center p-1 rounded-lg text-[#8C7F74] hover:text-[#2C2520] hover:bg-[#EFE8DC] shrink-0 motion-safe:transition-colors cursor-pointer ${FOCUS_RING}`}
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -807,7 +1123,7 @@ function ChatComposerImpl(props: ChatComposerProps) {
           }
           value={inputText}
           onChange={(e) => {
-            setInputText(e.target.value);
+            applyUserDraftChange(e.target.value);
             syncCaretFromTextarea(e.currentTarget);
           }}
           onClick={(e) => syncCaretFromTextarea(e.currentTarget)}
@@ -840,6 +1156,30 @@ function ChatComposerImpl(props: ChatComposerProps) {
           placeholder="说点什么…"
           className={`tide-autogrow-textarea flex-1 min-w-0 w-full resize-none max-h-[8.5rem] px-3.5 py-2 sm:py-2.5 rounded-2xl bg-[#FAF7F2] border border-[#E8E0D5] text-base sm:text-sm text-[#2C2520] placeholder:text-[#9C8F84] focus:border-[#C86D4E] focus:bg-white motion-safe:transition-colors ${FOCUS_RING}`}
         />
+
+        {onAssistDraft && (
+          <button
+            type="button"
+            data-testid="chat-assist-btn"
+            data-assisting={assisting ? 'true' : undefined}
+            disabled={assistDisabled}
+            aria-busy={assisting || undefined}
+            aria-label={assistAriaLabel}
+            title={assistTitle}
+            onClick={handleAssistButtonClick}
+            className={`w-[42px] h-[42px] inline-flex items-center justify-center rounded-xl border disabled:opacity-50 shrink-0 motion-safe:transition-colors cursor-pointer ${FOCUS_RING} ${
+              assisting
+                ? 'bg-[#FCEEE8] hover:bg-[#F7DFD3] border-[#E8BFA9] text-[#B35B3D]'
+                : 'bg-[#FAF7F2] hover:bg-[#FCEEE8] border-[#E8E0D5] text-[#6E6259] hover:text-[#B35B3D]'
+            }`}
+          >
+            {assisting ? (
+              <Loader2 className="w-5 h-5 motion-safe:animate-spin text-[#C86D4E]" aria-hidden="true" />
+            ) : (
+              <Wand2 className="w-5 h-5" aria-hidden="true" />
+            )}
+          </button>
+        )}
 
         {showStopButton ? (
           <button

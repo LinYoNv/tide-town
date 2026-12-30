@@ -847,7 +847,7 @@ async def test_providers_api_secret_isolation_probe_readonly_and_routes(tmp_path
             assert after_probe_row is not None
             assert json.loads(after_probe_row["models_json"]) == ["saved-only-model"]
 
-            # 6) Model routes: 13 fixed routes + invalid purpose rejected + apply-utility-default does not touch chat_main
+            # 6) Model routes: 14 fixed routes + invalid purpose rejected + apply-utility-default does not touch chat_main
             r_routes = await api.get("/api/model-routes")
             assert r_routes.status_code == 200
             routes = r_routes.json()["routes"]
@@ -863,6 +863,7 @@ async def test_providers_api_secret_isolation_probe_readonly_and_routes(tmp_path
                 "persona_judge",
                 "backstage",
                 "chat_image_prompt",
+                "chat_assist",
                 "embedding",
                 "rerank",
             ]
@@ -944,6 +945,7 @@ async def test_providers_api_secret_isolation_probe_readonly_and_routes(tmp_path
                 "persona_judge",
                 "backstage",
                 "chat_image_prompt",
+                "chat_assist",
             )
             assert set(apply_payload["applied_purposes"]) == set(expected_utility_text_purposes)
             assert apply_payload["applied_count"] == len(expected_utility_text_purposes)

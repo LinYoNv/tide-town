@@ -1,3 +1,4 @@
+import { normalizeChatAssistPreset } from './chatAssistPresets';
 import { normalizeAirRelayConfig } from './chatStreamMerge';
 import { DEFAULT_NATIVE_API_BASE } from './serverPresets';
 import { isProviderProtocol } from './providerProtocolHelpers';
@@ -23,6 +24,8 @@ import type {
   CharacterTtsConfig,
   CharacterUpsertPayload,
   CharReferenceStatusFields,
+  ChatAssistRequest,
+  ChatAssistResponse,
   ChatAttachment,
   ChatSearchResultItem,
   CoreCardUpsertPayload,
@@ -471,8 +474,14 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     if (timedOut) {
       throw new ApiError(0, 'TIMEOUT', '请求超时，请检查网络或服务器连接后重试');
     }
-    if (err instanceof DOMException && err.name === 'AbortError' && externalSignal?.aborted) {
-      throw err;
+    if (externalSignal?.aborted) {
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        (externalSignal.reason !== undefined && err === externalSignal.reason)
+      ) {
+        throw err;
+      }
     }
     const msg = err instanceof Error ? err.message : '网络连接失败';
     throw new ApiError(0, 'NETWORK_ERROR', `无法连接服务器：${msg}`);
@@ -1818,6 +1827,10 @@ export function normalizeSystemConfig(raw: Record<string, unknown>): SystemConfi
     air_followup_mode: airRelay.air_followup_mode,
     important_dates: importantDates,
     holiday_overrides: holidayOverrides,
+    chat_assist_prompt_preset: normalizeChatAssistPreset(cfg.chat_assist_prompt_preset),
+    // NEVER .trim() chat_assist_custom_prompt — preserve user indentation/newlines verbatim.
+    chat_assist_custom_prompt:
+      typeof cfg.chat_assist_custom_prompt === 'string' ? cfg.chat_assist_custom_prompt : '',
     trace_max_rows: Number(cfg.trace_max_rows ?? 300),
     trace_max_bytes: Number(cfg.trace_max_bytes ?? 52428800),
   };
@@ -4373,6 +4386,14 @@ export const api = {
     onEvent: (evt: SseEvent) => void,
     signal?: AbortSignal,
   ) => apiStreamSSE('/api/chat/send', payload, onEvent, signal),
+
+  chatAssist: (payload: ChatAssistRequest, signal?: AbortSignal) =>
+    apiRequest<ChatAssistResponse>('/api/chat/assist', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+      timeoutMs: 60_000,
+    }),
 
   recallMessage: (messageId: number, recallPair = true) =>
     apiRequest<{ ok?: boolean; recalled_ids?: number[] }>(

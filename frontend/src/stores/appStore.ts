@@ -650,8 +650,8 @@ export const useAppStore = create<AppState>((set, get) => {
   setUnauthorizedHandler(handleAuthLost);
   townWs.onAuthError(handleAuthLost);
 
-  // Sync active world, theme, and map state on world.switched / world.updated / map.updated WS events
-  townWs.subscribeTypes(['world.switched', 'world.updated', 'map.updated'], (msg) => {
+  // Sync active world, theme, map, and user room state on WS events
+  townWs.subscribeTypes(['world.switched', 'world.updated', 'map.updated', 'user.moved'], (msg) => {
     if (get().authStatus !== 'authenticated') return;
     if (msg.type === 'world.switched') {
       const msgMapConfig =
@@ -752,6 +752,44 @@ export const useAppStore = create<AppState>((set, get) => {
             msgWorldId ? { worldId: msgWorldId } : undefined,
           );
         }
+      }
+      return;
+    }
+
+    if (msg.type === 'user.moved') {
+      const msgWorldId =
+        typeof msg.world_id === 'string' && msg.world_id.trim() ? msg.world_id.trim() : null;
+      const curActive = get().activeWorld;
+      if (msgWorldId && curActive && msgWorldId !== curActive.id) {
+        return;
+      }
+      const nextRoomId =
+        typeof msg.to_room_id === 'string' && msg.to_room_id.trim()
+          ? msg.to_room_id.trim()
+          : typeof msg.user_room_id === 'string' && msg.user_room_id.trim()
+            ? msg.user_room_id.trim()
+            : null;
+      if (!nextRoomId) return;
+
+      set((prev) => {
+        if (msgWorldId && prev.activeWorld && msgWorldId !== prev.activeWorld.id) {
+          return prev;
+        }
+        const nextSystemConfig =
+          prev.systemConfig && prev.systemConfig.user_room_id !== nextRoomId
+            ? { ...prev.systemConfig, user_room_id: nextRoomId }
+            : prev.systemConfig;
+        if (prev.userRoomId === nextRoomId && nextSystemConfig === prev.systemConfig) {
+          return prev;
+        }
+        return {
+          userRoomId: nextRoomId,
+          systemConfig: nextSystemConfig,
+        };
+      });
+
+      if (msg.source === 'joint_move') {
+        void get().refreshWorld({ immediate: true });
       }
     }
   });

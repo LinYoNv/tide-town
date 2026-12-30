@@ -235,6 +235,8 @@ export function formatTracePurposeLabel(purpose: string | null | undefined): str
       return '幕后剧场';
     case 'chat_image_prompt':
       return '生图提示词';
+    case 'chat_assist':
+      return 'AI 帮写';
     case 'embedding':
       return '向量嵌入';
     case 'rerank':

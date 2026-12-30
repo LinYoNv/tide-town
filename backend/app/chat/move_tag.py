@@ -2,6 +2,7 @@
 
 Parses invisible character movement directives embedded in main-model chat replies:
     - ``<move room="home_living" />``
+    - ``<move room="home_living" together="true" />``
     - ``<move room="user" />``
     - ``<move to='home_kitchen' />``
     - ``<move room="home_living"></move>``
@@ -31,6 +32,12 @@ _ROOM_ATTR_RE = re.compile(
     r"""(?:^|\s)(?:room|to)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'/>]+))""",
     re.I,
 )
+_TOGETHER_ATTR_RE = re.compile(
+    r"""(?:^|\s)(?:together|with_user|joint|escort)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'/>]+))""",
+    re.I,
+)
+_TRUE_ATTR_VALUES = frozenset({"true", "1", "yes"})
+_FALSE_ATTR_VALUES = frozenset({"false", "0", "no"})
 _TRAILING_LINE_SPACE_RE = re.compile(r"[ \t]+(?=\n|$)")
 _MULTI_BLANK_LINE_RE = re.compile(r"\n{3,}")
 
@@ -39,6 +46,7 @@ _MULTI_BLANK_LINE_RE = re.compile(r"\n{3,}")
 class MoveTagIntent:
     target_room: str
     raw_tag: str
+    together: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,6 +67,25 @@ def _parse_room_attr(attrs: str) -> str:
         match.group(2) if match.group(2) is not None else (match.group(3) or "")
     )
     return raw.strip()
+
+
+def _parse_together_attr(attrs: str) -> bool:
+    """Extract boolean `together`/`with_user`/`joint`/`escort` flag from `<move ...>` attributes."""
+    if not attrs:
+        return False
+    match = _TOGETHER_ATTR_RE.search(f" {attrs}")
+    if match is None:
+        return False
+    raw = match.group(1) if match.group(1) is not None else (
+        match.group(2) if match.group(2) is not None else (match.group(3) or "")
+    )
+    norm = raw.strip().lower()
+    if norm in _TRUE_ATTR_VALUES:
+        return True
+    if norm in _FALSE_ATTR_VALUES or not norm:
+        return False
+    logger.info("Ignoring unrecognized boolean value for <move> together attribute: raw=%r", raw)
+    return False
 
 
 def _is_open_prefix(tail_l: str) -> bool:
@@ -190,17 +217,23 @@ class StreamingMoveTagSplitter:
             if m_open is not None and m_open.end() <= _MAX_MOVE_TAG_LEN:
                 self._saw_move_tag = True
                 raw_tag = m_open.group(0)
-                target_room = _parse_room_attr(m_open.group(1) or "")
+                attrs_text = m_open.group(1) or ""
+                target_room = _parse_room_attr(attrs_text)
+                together = _parse_together_attr(attrs_text)
                 is_self_closing = bool(m_open.group(2))
                 if target_room:
                     if self._intents:
                         logger.info(
-                            "Multiple <move> tags detected in reply; updating target_room %r -> %r (raw_tag=%r)",
+                            "Multiple <move> tags detected in reply; updating target_room %r -> %r "
+                            "(together=%s, raw_tag=%r)",
                             self._intents[-1].target_room,
                             target_room,
+                            together,
                             raw_tag,
                         )
-                    self._intents.append(MoveTagIntent(target_room=target_room, raw_tag=raw_tag))
+                    self._intents.append(
+                        MoveTagIntent(target_room=target_room, raw_tag=raw_tag, together=together)
+                    )
                     if not is_self_closing:
                         self._awaiting_close_intent_idx = len(self._intents) - 1
                         self._between_open_and_close_ws.clear()
@@ -221,6 +254,7 @@ class StreamingMoveTagSplitter:
                     self._intents[self._awaiting_close_intent_idx] = MoveTagIntent(
                         target_room=prev.target_room,
                         raw_tag=f"{prev.raw_tag}{gap_ws}{close_raw}",
+                        together=prev.together,
                     )
                 self._awaiting_close_intent_idx = None
                 self._between_open_and_close_ws.clear()

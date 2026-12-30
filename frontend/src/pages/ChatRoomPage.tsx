@@ -98,6 +98,7 @@ import {
   savePendingSendDraft,
   type PendingSendDraft,
 } from '../lib/chatDrafts';
+import { getChatAssistPresetMeta } from '../lib/chatAssistPresets';
 import {
   CHARACTER_ARCHIVE_COPY,
   formatArchivedDmBannerText,
@@ -207,6 +208,7 @@ const AUTOPLAY_VOICE_STORAGE_KEY = 'rp_town_chat_autoplay_voice';
 const ROOM_BG_STORAGE_KEY = 'rp_town_chat_room_bg';
 const TV_PRE_SEND_SYNC_TIMEOUT_MS = 180;
 const TV_PRE_SEND_FLUSH_FRAME_TIMEOUT_MS = 280;
+const JOINT_MOVE_NAV_DELAY_MS = 700;
 const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C86D4E]';
 const EMPTY_TRANSITS: CharacterTransit[] = [];
@@ -259,6 +261,13 @@ interface ChatRoomPageProps {
 
 interface CuratedBadgeItem extends MemoryCuratedBadge {
   anchor_msg_id: number | null;
+}
+
+interface PendingJointMoveState {
+  fromRoomId: string;
+  toRoomId: string;
+  toRoomName: string;
+  companionLabel: string;
 }
 
 const DEFAULT_PHONE_ASLEEP_NOTICES = new Set([
@@ -1957,6 +1966,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const systemConfig = useAppStore((s) => s.systemConfig);
   const authStatus = useAppStore((s) => s.authStatus);
   const activeWorld = useAppStore((s) => s.activeWorld);
+  const worldStateEpoch = useAppStore((s) => s.worldStateEpoch);
   const activeWorldId = activeWorld?.id ?? null;
   const worldName = activeWorld?.name || '潮汐小镇';
   const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
@@ -1972,6 +1982,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const pushApiError = useAppStore((s) => s.pushApiError);
 
   const [walkClockTick, setWalkClockTick] = useState(0);
+  const [pendingJointMove, setPendingJointMove] = useState<PendingJointMoveState | null>(null);
 
   const enabledChars = useMemo(() => characters.filter((c) => c.enabled), [characters]);
   const charMap = useMemo(
@@ -2047,7 +2058,12 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     mode === 'in_person' &&
       movedNotice &&
       movedNotice.to_room_id !== roomId &&
-      (!movedNotice.from_room_id || movedNotice.from_room_id === roomId),
+      (!movedNotice.from_room_id || movedNotice.from_room_id === roomId) &&
+      !(
+        pendingJointMove &&
+        pendingJointMove.fromRoomId === roomId &&
+        pendingJointMove.toRoomId === movedNotice.to_room_id
+      ),
   );
   const followNoticeTransit =
     followBannerActive && movedNotice
@@ -2440,6 +2456,11 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   roomIdRef.current = roomId;
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const sendingRef = useRef(sending);
+  sendingRef.current = sending;
+  const pendingJointMoveRef = useRef<PendingJointMoveState | null>(pendingJointMove);
+  pendingJointMoveRef.current = pendingJointMove;
+  const jointMoveNavTimerRef = useRef<number | null>(null);
   const activeRoomKeyRef = useRef(roomKey);
   activeRoomKeyRef.current = roomKey;
   const wakingInPersonRef = useRef(false);
@@ -2453,6 +2474,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const mountedRef = useRef(true);
   const activeWorldIdRef = useRef<string | null>(activeWorldId);
   activeWorldIdRef.current = activeWorldId;
+  const worldStateEpochRef = useRef<number>(worldStateEpoch);
+  worldStateEpochRef.current = worldStateEpoch;
   const routeKeyRef = useRef(`${mode}:${roomKey}:${location.pathname}`);
   routeKeyRef.current = `${mode}:${roomKey}:${location.pathname}`;
   const tvConfigRespRef = useRef<TvConfigResponse | null>(tvConfigResp);
@@ -4374,6 +4397,185 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       recordMemoryCurated(msg);
     });
   }, [recordMemoryCurated]);
+
+  const clearJointMoveNavTimer = useCallback(() => {
+    if (jointMoveNavTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(jointMoveNavTimerRef.current);
+      jointMoveNavTimerRef.current = null;
+    }
+  }, []);
+
+  // Reset pending joint-move transition on room/mode/world change or unmount (prevents stale navigation)
+  useEffect(() => {
+    clearJointMoveNavTimer();
+    pendingJointMoveRef.current = null;
+    setPendingJointMove(null);
+    return clearJointMoveNavTimer;
+  }, [mode, roomId, activeWorldId, clearJointMoveNavTimer]);
+
+  // Listen for 1A joint_move `user.moved` events so in-person shared room moves transition smoothly
+  useEffect(() => {
+    return townWs.subscribeTypes(['user.moved'], (msg) => {
+      const inner = unwrapWsPayload(msg);
+      const evtWorldId = readTrimmedString(msg.world_id ?? inner.world_id);
+      if (evtWorldId && activeWorldIdRef.current && evtWorldId !== activeWorldIdRef.current) {
+        return;
+      }
+
+      const source = readTrimmedString(msg.source ?? inner.source);
+      const toRoomId = readTrimmedString(
+        msg.to_room_id ?? inner.to_room_id ?? msg.user_room_id ?? inner.user_room_id,
+      );
+      if (source !== 'joint_move') {
+        if (
+          pendingJointMoveRef.current &&
+          toRoomId &&
+          toRoomId !== pendingJointMoveRef.current.toRoomId
+        ) {
+          clearJointMoveNavTimer();
+          pendingJointMoveRef.current = null;
+          setPendingJointMove(null);
+        }
+        return;
+      }
+
+      const currentRoomId = roomIdRef.current;
+      const fromRoomId = readTrimmedString(msg.from_room_id ?? inner.from_room_id);
+      if (
+        modeRef.current !== 'in_person' ||
+        !currentRoomId ||
+        fromRoomId !== currentRoomId ||
+        !toRoomId ||
+        toRoomId === currentRoomId
+      ) {
+        return;
+      }
+
+      const resolvedNames: string[] = [];
+      const rawNames = msg.companion_names ?? inner.companion_names;
+      if (Array.isArray(rawNames)) {
+        for (const item of rawNames) {
+          const name = readTrimmedString(item);
+          if (name && !resolvedNames.includes(name)) {
+            resolvedNames.push(name);
+          }
+        }
+      }
+      if (resolvedNames.length === 0) {
+        const rawIds = msg.companion_char_ids ?? inner.companion_char_ids;
+        if (Array.isArray(rawIds)) {
+          for (const item of rawIds) {
+            const cid = readTrimmedString(item);
+            const name = cid ? charMapRef.current.get(cid)?.name?.trim() : undefined;
+            if (name && !resolvedNames.includes(name)) {
+              resolvedNames.push(name);
+            }
+          }
+        }
+      }
+
+      const roomObj =
+        msg.room && typeof msg.room === 'object' && !Array.isArray(msg.room)
+          ? (msg.room as Record<string, unknown>)
+          : inner.room && typeof inner.room === 'object' && !Array.isArray(inner.room)
+            ? (inner.room as Record<string, unknown>)
+            : null;
+      const toRoomName =
+        readTrimmedString(roomObj?.name) ??
+        readTrimmedString(msg.to_room_name ?? inner.to_room_name) ??
+        findRoomMeta(placesRef.current, toRoomId)?.room.name ??
+        toRoomId;
+
+      setPendingJointMove((prev) => {
+        let mergedLabel = resolvedNames.join('、');
+        if (
+          prev &&
+          prev.fromRoomId === fromRoomId &&
+          prev.toRoomId === toRoomId &&
+          prev.companionLabel
+        ) {
+          const existingNames = prev.companionLabel.split('、').filter(Boolean);
+          for (const name of resolvedNames) {
+            if (!existingNames.includes(name)) existingNames.push(name);
+          }
+          mergedLabel = existingNames.join('、');
+        }
+        const next: PendingJointMoveState = {
+          fromRoomId,
+          toRoomId,
+          toRoomName,
+          companionLabel: mergedLabel,
+        };
+        pendingJointMoveRef.current = next;
+        return next;
+      });
+    });
+  }, [clearJointMoveNavTimer]);
+
+  // Once streaming finishes (`!sending`), wait 700ms so the user reads the finished bubble,
+  // then toast, clear movedNotice, and smoothly navigate into the destination room.
+  useEffect(() => {
+    clearJointMoveNavTimer();
+    if (!pendingJointMove || sending || typeof window === 'undefined') {
+      return clearJointMoveNavTimer;
+    }
+    if (
+      mode !== 'in_person' ||
+      !roomId ||
+      pendingJointMove.fromRoomId !== roomId ||
+      pendingJointMove.toRoomId === roomId
+    ) {
+      pendingJointMoveRef.current = null;
+      setPendingJointMove(null);
+      return clearJointMoveNavTimer;
+    }
+
+    const targetMove = pendingJointMove;
+    jointMoveNavTimerRef.current = window.setTimeout(() => {
+      jointMoveNavTimerRef.current = null;
+      if (
+        !mountedRef.current ||
+        sendingRef.current ||
+        modeRef.current !== 'in_person' ||
+        roomIdRef.current !== targetMove.fromRoomId ||
+        pendingJointMoveRef.current?.fromRoomId !== targetMove.fromRoomId ||
+        pendingJointMoveRef.current?.toRoomId !== targetMove.toRoomId
+      ) {
+        return;
+      }
+      const latest = pendingJointMoveRef.current;
+      pendingJointMoveRef.current = null;
+      setPendingJointMove(null);
+
+      const activeNotice = useAppStore.getState().movedNotice ?? movedNoticeRef.current;
+      if (
+        activeNotice &&
+        (activeNotice.from_room_id === latest.fromRoomId ||
+          activeNotice.to_room_id === latest.toRoomId)
+      ) {
+        setMovedNotice(null);
+      }
+
+      pushToast({
+        type: 'info',
+        message: latest.companionLabel
+          ? `已与 ${latest.companionLabel} 一同前往「${latest.toRoomName}」`
+          : `已一同前往「${latest.toRoomName}」`,
+      });
+      navigate(`/room/${encodeURIComponent(latest.toRoomId)}`);
+    }, JOINT_MOVE_NAV_DELAY_MS);
+
+    return clearJointMoveNavTimer;
+  }, [
+    pendingJointMove,
+    sending,
+    mode,
+    roomId,
+    clearJointMoveNavTimer,
+    navigate,
+    pushToast,
+    setMovedNotice,
+  ]);
 
   // Listen for real-time schedule.updated events over WebSocket:
   // Display a gentle non-blocking status banner for current room/phone participants
@@ -8003,6 +8205,61 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     }
   };
 
+  const assistPresetLabel = useMemo(
+    () => getChatAssistPresetMeta(systemConfig?.chat_assist_prompt_preset).shortLabel,
+    [systemConfig?.chat_assist_prompt_preset],
+  );
+
+  const handleAssistDraft = useCallback(
+    async ({
+      draft,
+      signal,
+    }: {
+      draft: string;
+      signal: AbortSignal;
+    }): Promise<{ text: string; mode: 'compose' | 'expand'; preset?: string } | null> => {
+      if (isInputBlocked || !roomKey) return null;
+      const targetRoomKey = roomKey;
+      const originWorldEpoch = worldStateEpochRef.current;
+      const replyId = replyTarget?.id && replyTarget.id > 0 ? replyTarget.id : null;
+      try {
+        const res = await api.chatAssist(
+          {
+            room_key: targetRoomKey,
+            draft,
+            reply_to_message_id: replyId,
+          },
+          signal,
+        );
+        if (
+          signal.aborted ||
+          activeRoomKeyRef.current !== targetRoomKey ||
+          worldStateEpochRef.current !== originWorldEpoch
+        ) {
+          return null;
+        }
+        return {
+          text: res.text,
+          mode: res.mode,
+          preset: res.preset,
+        };
+      } catch (err) {
+        if (
+          signal.aborted ||
+          activeRoomKeyRef.current !== targetRoomKey ||
+          worldStateEpochRef.current !== originWorldEpoch ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          return null;
+        }
+        pushApiError(err, draft.trim() ? 'AI 扩写失败' : 'AI 帮写失败');
+        return null;
+      }
+    },
+    [isInputBlocked, pushApiError, replyTarget?.id, roomKey],
+  );
+
   const renderCuratedBadge = (badge: CuratedBadgeItem) => (
     <div
       key={badge.mutation_id}
@@ -10529,6 +10786,7 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
             <ChatComposer
               key={roomKey}
               roomKey={roomKey}
+              worldEpoch={worldStateEpoch}
               mode={mode}
               isGroup={isGroup}
               dmCharName={dmChar?.name}
@@ -10546,6 +10804,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
               sending={sending}
               allowInterruptSend={allowInterruptSend}
               submittingSend={submittingSend}
+              onAssistDraft={handleAssistDraft}
+              assistPresetLabel={assistPresetLabel}
               onUploadFiles={handleUploadFiles}
               onSendText={handleSendText}
               onStop={handleStopGeneration}

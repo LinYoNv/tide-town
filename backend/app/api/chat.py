@@ -23,6 +23,10 @@ from pydantic import BaseModel, Field
 
 from app.auth.deps import get_container, require_auth
 from app.auth.service import AuthSessionInfo
+from app.chat.assist_service import (
+    CHAT_ASSIST_MAX_DRAFT_CHARS,
+    generate_chat_assist_reply,
+)
 from app.chat.timeline_service import (
     TimelineService,
     load_attachments_by_ids,
@@ -62,6 +66,13 @@ class ChatSendRequest(BaseModel):
 
 class ChatStopRequest(BaseModel):
     room_key: str
+
+
+class ChatAssistRequest(BaseModel):
+    room_key: str = Field(..., min_length=1, max_length=200)
+    draft: str = Field(default="", max_length=CHAT_ASSIST_MAX_DRAFT_CHARS)
+    reply_to_message_id: int | None = None
+    preset_override: str | None = None
 
 
 class WakeInPersonRequest(BaseModel):
@@ -2562,6 +2573,30 @@ async def stop_chat_generation(
         )
     orchestrator = _get_orchestrator(request)
     return await orchestrator.stop_room_generation(cleaned)
+
+
+@router.post("/chat/assist")
+async def assist_chat_draft(
+    body: ChatAssistRequest,
+    request: Request,
+    _: AuthSessionInfo = Depends(require_auth),
+) -> dict[str, Any]:
+    """Statelessly compose or expand a protagonist chat draft without affecting main-chat KV-Cache."""
+    container = get_container(request)
+    if container.llm_client is None:
+        raise AppError(
+            "ERR_LLM_CLIENT_UNAVAILABLE",
+            "LLM 客户端未初始化",
+            status_code=503,
+        )
+    return await generate_chat_assist_reply(
+        container.db,
+        container.llm_client,
+        room_key=body.room_key,
+        draft=body.draft,
+        reply_to_message_id=body.reply_to_message_id,
+        preset_override=body.preset_override,
+    )
 
 
 @router.post("/chat/wake-in-person")

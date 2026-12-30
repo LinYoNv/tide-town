@@ -106,11 +106,11 @@ def _run_on_client_loop(client: TestClient, coro_factory):
 
 def test_version_110_and_deploy_scripts_and_caddy_contract() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    assert APP_VERSION == "1.4.2"
-    assert auth_api.APP_VERSION == "1.4.2"
+    assert APP_VERSION == "1.5.0"
+    assert auth_api.APP_VERSION == "1.5.0"
 
     pyproject_text = (repo_root / "backend" / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.4.2"' in pyproject_text
+    assert 'version = "1.5.0"' in pyproject_text
 
     backup_sh = repo_root / "deploy" / "scripts" / "backup.sh"
     restore_sh = repo_root / "deploy" / "scripts" / "restore.sh"
@@ -311,7 +311,7 @@ def test_c1_storage_status_and_c3_readiness_and_llm_stats(tmp_path: Path) -> Non
         st_resp = client.get("/api/system/storage-status", headers=headers)
         assert st_resp.status_code == 200
         st = st_resp.json()
-        assert st["app_version"] == "1.4.2"
+        assert st["app_version"] == "1.5.0"
         assert st["scheduler_running"] is False
         assert st["db_size_bytes"] > 0
         assert st["wal_size_bytes"] >= 0

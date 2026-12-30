@@ -66,11 +66,19 @@ import {
   validateContextMaxInputTokensInput,
 } from '../lib/api';
 import { APP_WEB_VERSION, formatAppVersion } from '../lib/appVersion';
+import {
+  CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH,
+  CHAT_ASSIST_PROMPT_PRESETS,
+  DEFAULT_CHAT_ASSIST_PRESET,
+  getChatAssistPresetMeta,
+  normalizeChatAssistPreset,
+} from '../lib/chatAssistPresets';
 import { normalizeAirRelayConfig } from '../lib/chatStreamMerge';
 import { getWorldThemeMeta } from '../lib/worldThemes';
 import type {
   AirFollowupMode,
   AuthSessionItem,
+  ChatAssistPromptPreset,
   HolidayOverrideValue,
   ImportantDateItem,
   ModelPurpose,
@@ -636,9 +644,10 @@ function getProtocolBadgeClass(protocol: ProviderProtocol): string {
   }
 }
 
-const TEXT_UTILITY_PURPOSES: readonly ModelPurpose[] = UTILITY_SUBTASKS.filter(
-  (t) => t.isTextUtility,
-).map((t) => t.purpose);
+const TEXT_UTILITY_PURPOSES: readonly ModelPurpose[] = [
+  ...UTILITY_SUBTASKS.filter((t) => t.isTextUtility).map((t) => t.purpose),
+  'chat_assist',
+];
 
 const TEXT_UTILITY_COUNT = TEXT_UTILITY_PURPOSES.length;
 
@@ -669,6 +678,7 @@ const ALL_PURPOSES: ModelPurpose[] = [
   'chat_main',
   'utility_default',
   'decision_default',
+  'chat_assist',
   ...AIR_JUDGE_OVERRIDE_SUBTASKS.map((t) => t.purpose),
   ...UTILITY_SUBTASKS.map((t) => t.purpose),
 ];
@@ -677,6 +687,7 @@ function getPurposeDisplayLabel(purpose: ModelPurpose): string {
   if (purpose === 'chat_main') return '主对话模型';
   if (purpose === 'utility_default') return '默认便宜小模型';
   if (purpose === 'decision_default') return '默认决策模型';
+  if (purpose === 'chat_assist') return 'AI 帮写与扩写';
   const airJudge = AIR_JUDGE_OVERRIDE_SUBTASKS.find((t) => t.purpose === purpose);
   if (airJudge) return airJudge.label;
   return UTILITY_SUBTASKS.find((t) => t.purpose === purpose)?.label ?? purpose;
@@ -1269,6 +1280,159 @@ export function buildContextCompressionPatch(
   };
 }
 
+export interface ChatAssistPromptFieldState {
+  chatAssistPreset: ChatAssistPromptPreset;
+  chatAssistCustomPrompt: string;
+  savedChatAssistPreset: ChatAssistPromptPreset;
+  savedChatAssistCustomPrompt: string;
+  chatAssistPromptDirty: boolean;
+}
+
+export function createChatAssistPromptFieldState(
+  cfg?: Pick<SystemConfig, 'chat_assist_prompt_preset' | 'chat_assist_custom_prompt'> | null,
+): ChatAssistPromptFieldState {
+  const preset = normalizeChatAssistPreset(cfg?.chat_assist_prompt_preset);
+  const customPrompt =
+    typeof cfg?.chat_assist_custom_prompt === 'string' ? cfg.chat_assist_custom_prompt : '';
+  return {
+    chatAssistPreset: preset,
+    chatAssistCustomPrompt: customPrompt,
+    savedChatAssistPreset: preset,
+    savedChatAssistCustomPrompt: customPrompt,
+    chatAssistPromptDirty: false,
+  };
+}
+
+function resolveChatAssistServerBaseline(
+  current: ChatAssistPromptFieldState,
+  serverBaseline?: Pick<SystemConfig, 'chat_assist_prompt_preset' | 'chat_assist_custom_prompt'> | null,
+): { preset: ChatAssistPromptPreset; customPrompt: string } {
+  return {
+    preset:
+      serverBaseline?.chat_assist_prompt_preset !== undefined
+        ? normalizeChatAssistPreset(serverBaseline.chat_assist_prompt_preset)
+        : current.savedChatAssistPreset,
+    customPrompt:
+      typeof serverBaseline?.chat_assist_custom_prompt === 'string'
+        ? serverBaseline.chat_assist_custom_prompt
+        : current.savedChatAssistCustomPrompt,
+  };
+}
+
+export function updateChatAssistPresetField(
+  current: ChatAssistPromptFieldState,
+  nextPresetRaw: unknown,
+  serverBaseline?: Pick<SystemConfig, 'chat_assist_prompt_preset' | 'chat_assist_custom_prompt'> | null,
+): ChatAssistPromptFieldState {
+  const nextPreset = normalizeChatAssistPreset(nextPresetRaw);
+  const baseline = resolveChatAssistServerBaseline(current, serverBaseline);
+  return {
+    ...current,
+    chatAssistPreset: nextPreset,
+    savedChatAssistPreset: baseline.preset,
+    savedChatAssistCustomPrompt: baseline.customPrompt,
+    chatAssistPromptDirty:
+      nextPreset !== baseline.preset || current.chatAssistCustomPrompt !== baseline.customPrompt,
+  };
+}
+
+export function updateChatAssistCustomPromptField(
+  current: ChatAssistPromptFieldState,
+  nextCustomPrompt: string,
+  serverBaseline?: Pick<SystemConfig, 'chat_assist_prompt_preset' | 'chat_assist_custom_prompt'> | null,
+): ChatAssistPromptFieldState {
+  const baseline = resolveChatAssistServerBaseline(current, serverBaseline);
+  return {
+    ...current,
+    chatAssistCustomPrompt: nextCustomPrompt,
+    savedChatAssistPreset: baseline.preset,
+    savedChatAssistCustomPrompt: baseline.customPrompt,
+    chatAssistPromptDirty:
+      current.chatAssistPreset !== baseline.preset || nextCustomPrompt !== baseline.customPrompt,
+  };
+}
+
+export function applyChatAssistPresetAsCustomTemplate(
+  current: ChatAssistPromptFieldState,
+  templatePrompt: string,
+  serverBaseline?: Pick<SystemConfig, 'chat_assist_prompt_preset' | 'chat_assist_custom_prompt'> | null,
+): ChatAssistPromptFieldState {
+  const baseline = resolveChatAssistServerBaseline(current, serverBaseline);
+  const nextCustomPrompt = templatePrompt.slice(0, CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH);
+  return {
+    chatAssistPreset: 'custom',
+    chatAssistCustomPrompt: nextCustomPrompt,
+    savedChatAssistPreset: baseline.preset,
+    savedChatAssistCustomPrompt: baseline.customPrompt,
+    chatAssistPromptDirty:
+      'custom' !== baseline.preset || nextCustomPrompt !== baseline.customPrompt,
+  };
+}
+
+export function reconcileChatAssistPromptHydration(
+  current: ChatAssistPromptFieldState,
+  incoming: Pick<SystemConfig, 'chat_assist_prompt_preset' | 'chat_assist_custom_prompt'>,
+  _isFirstHydration = false,
+): ChatAssistPromptFieldState {
+  const nextServerPreset = normalizeChatAssistPreset(incoming.chat_assist_prompt_preset);
+  const nextServerCustomPrompt =
+    typeof incoming.chat_assist_custom_prompt === 'string'
+      ? incoming.chat_assist_custom_prompt
+      : '';
+
+  if (!current.chatAssistPromptDirty) {
+    return {
+      chatAssistPreset: nextServerPreset,
+      chatAssistCustomPrompt: nextServerCustomPrompt,
+      savedChatAssistPreset: nextServerPreset,
+      savedChatAssistCustomPrompt: nextServerCustomPrompt,
+      chatAssistPromptDirty: false,
+    };
+  }
+
+  return {
+    chatAssistPreset: current.chatAssistPreset,
+    chatAssistCustomPrompt: current.chatAssistCustomPrompt,
+    savedChatAssistPreset: nextServerPreset,
+    savedChatAssistCustomPrompt: nextServerCustomPrompt,
+    chatAssistPromptDirty:
+      current.chatAssistPreset !== nextServerPreset ||
+      current.chatAssistCustomPrompt !== nextServerCustomPrompt,
+  };
+}
+
+export function reconcileChatAssistPromptAfterSave(
+  current: ChatAssistPromptFieldState,
+  persisted: {
+    chat_assist_prompt_preset: ChatAssistPromptPreset;
+    chat_assist_custom_prompt: string;
+  },
+  opts: { unchangedDuringSave: boolean },
+): ChatAssistPromptFieldState {
+  const savedPreset = normalizeChatAssistPreset(persisted.chat_assist_prompt_preset);
+  const savedCustomPrompt = persisted.chat_assist_custom_prompt;
+
+  if (opts.unchangedDuringSave) {
+    return {
+      chatAssistPreset: savedPreset,
+      chatAssistCustomPrompt: savedCustomPrompt,
+      savedChatAssistPreset: savedPreset,
+      savedChatAssistCustomPrompt: savedCustomPrompt,
+      chatAssistPromptDirty: false,
+    };
+  }
+
+  return {
+    chatAssistPreset: current.chatAssistPreset,
+    chatAssistCustomPrompt: current.chatAssistCustomPrompt,
+    savedChatAssistPreset: savedPreset,
+    savedChatAssistCustomPrompt: savedCustomPrompt,
+    chatAssistPromptDirty:
+      current.chatAssistPreset !== savedPreset ||
+      current.chatAssistCustomPrompt !== savedCustomPrompt,
+  };
+}
+
 export function ProvidersSettingsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -1340,6 +1504,9 @@ export function ProvidersSettingsPage() {
 
   // --- TAB 1: PROVIDERS & MODEL ROUTES ---
   const routeFieldIdPrefix = useId();
+  const chatAssistPresetSelectId = useId();
+  const chatAssistCustomPromptId = useId();
+  const chatAssistCustomPromptHintId = useId();
   const providersSectionHeadingId = useId();
   const providersSectionBodyId = useId();
   const [providersSectionCollapsed, setProvidersSectionCollapsed] = useState<boolean>(
@@ -1349,6 +1516,102 @@ export function ProvidersSettingsPage() {
   const [routesMap, setRoutesMap] = useState<Record<ModelPurpose, ModelRoute>>(createInitialRoutesMap);
   const [savedRoutesMap, setSavedRoutesMap] = useState<Record<ModelPurpose, ModelRoute>>(
     createInitialRoutesMap,
+  );
+  const [chatAssistPreset, setChatAssistPreset] = useState<ChatAssistPromptPreset>(() =>
+    normalizeChatAssistPreset(systemConfig?.chat_assist_prompt_preset),
+  );
+  const [chatAssistCustomPrompt, setChatAssistCustomPrompt] = useState<string>(() =>
+    typeof systemConfig?.chat_assist_custom_prompt === 'string'
+      ? systemConfig.chat_assist_custom_prompt
+      : '',
+  );
+  const [savedChatAssistPreset, setSavedChatAssistPreset] = useState<ChatAssistPromptPreset>(() =>
+    normalizeChatAssistPreset(systemConfig?.chat_assist_prompt_preset),
+  );
+  const [savedChatAssistCustomPrompt, setSavedChatAssistCustomPrompt] = useState<string>(() =>
+    typeof systemConfig?.chat_assist_custom_prompt === 'string'
+      ? systemConfig.chat_assist_custom_prompt
+      : '',
+  );
+  const [chatAssistPromptDirty, setChatAssistPromptDirty] = useState(false);
+  const chatAssistCustomPromptRef = useRef<HTMLTextAreaElement | null>(null);
+  const chatAssistPromptRevRef = useRef(0);
+  const chatAssistPromptFieldRef = useRef<ChatAssistPromptFieldState>({
+    chatAssistPreset,
+    chatAssistCustomPrompt,
+    savedChatAssistPreset,
+    savedChatAssistCustomPrompt,
+    chatAssistPromptDirty,
+  });
+  chatAssistPromptFieldRef.current = {
+    chatAssistPreset,
+    chatAssistCustomPrompt,
+    savedChatAssistPreset,
+    savedChatAssistCustomPrompt,
+    chatAssistPromptDirty,
+  };
+
+  const applyChatAssistPromptFieldState = useCallback((next: ChatAssistPromptFieldState) => {
+    chatAssistPromptFieldRef.current = next;
+    setChatAssistPreset(next.chatAssistPreset);
+    setChatAssistCustomPrompt(next.chatAssistCustomPrompt);
+    setSavedChatAssistPreset(next.savedChatAssistPreset);
+    setSavedChatAssistCustomPrompt(next.savedChatAssistCustomPrompt);
+    setChatAssistPromptDirty(next.chatAssistPromptDirty);
+  }, []);
+
+  const handleChatAssistPresetChange = useCallback(
+    (nextPreset: ChatAssistPromptPreset) => {
+      chatAssistPromptRevRef.current += 1;
+      applyChatAssistPromptFieldState(
+        updateChatAssistPresetField(
+          chatAssistPromptFieldRef.current,
+          nextPreset,
+          useAppStore.getState().systemConfig,
+        ),
+      );
+    },
+    [applyChatAssistPromptFieldState],
+  );
+
+  const handleChatAssistCustomPromptChange = useCallback(
+    (nextCustomPrompt: string) => {
+      chatAssistPromptRevRef.current += 1;
+      applyChatAssistPromptFieldState(
+        updateChatAssistCustomPromptField(
+          chatAssistPromptFieldRef.current,
+          nextCustomPrompt,
+          useAppStore.getState().systemConfig,
+        ),
+      );
+    },
+    [applyChatAssistPromptFieldState],
+  );
+
+  const handleUsePresetAsCustomTemplate = useCallback(
+    (templatePrompt: string) => {
+      chatAssistPromptRevRef.current += 1;
+      applyChatAssistPromptFieldState(
+        applyChatAssistPresetAsCustomTemplate(
+          chatAssistPromptFieldRef.current,
+          templatePrompt,
+          useAppStore.getState().systemConfig,
+        ),
+      );
+      requestAnimationFrame(() => {
+        chatAssistCustomPromptRef.current?.focus();
+      });
+    },
+    [applyChatAssistPromptFieldState],
+  );
+
+  const handleResetChatAssistDefaultPreset = useCallback(() => {
+    handleChatAssistPresetChange(DEFAULT_CHAT_ASSIST_PRESET);
+  }, [handleChatAssistPresetChange]);
+
+  const activeChatAssistPresetMeta = useMemo(
+    () => getChatAssistPresetMeta(chatAssistPreset),
+    [chatAssistPreset],
   );
   const [chatMainFirstTokenTimeoutInput, setChatMainFirstTokenTimeoutInput] = useState<string>(
     String(DEFAULT_CHAT_MAIN_FIRST_TOKEN_TIMEOUT_S),
@@ -1532,7 +1795,12 @@ export function ProvidersSettingsPage() {
     [isRoutePurposeDirty],
   );
 
-  const routesDirty = dirtyRoutePurposes.length > 0;
+  const routesDirty = dirtyRoutePurposes.length > 0 || chatAssistPromptDirty;
+
+  useEffect(() => {
+    if (isLegacyCharactersRedirect || activeTab !== 'providers' || systemConfig) return;
+    void loadBootstrap();
+  }, [activeTab, isLegacyCharactersRedirect, loadBootstrap, systemConfig]);
 
   const loadProvidersAndRoutes = useCallback(async () => {
     if (providersFetchingRef.current) return;
@@ -2548,31 +2816,108 @@ export function ProvidersSettingsPage() {
   const handleSaveRoutes = async () => {
     if (persistingRoutesRef.current || isPersistingRoutes || loadingProviders) return;
     const dirtyPurposes = dirtyRoutePurposes;
-    if (dirtyPurposes.length === 0) {
+    const shouldSaveChatAssistPrompt = chatAssistPromptDirty;
+    if (dirtyPurposes.length === 0 && !shouldSaveChatAssistPrompt) {
       pushToast({ type: 'info', message: '模型分配配置暂无未保存变更' });
       return;
     }
-    const validation = validateRoutesForPurposes(dirtyPurposes);
-    if (validation) {
-      if (validation.focusChatMainTimeout) {
-        setChatMainTimeoutTouched(true);
-        chatMainFirstTokenTimeoutInputRef.current?.focus();
+    if (dirtyPurposes.length > 0) {
+      const validation = validateRoutesForPurposes(dirtyPurposes);
+      if (validation) {
+        if (validation.focusChatMainTimeout) {
+          setChatMainTimeoutTouched(true);
+          chatMainFirstTokenTimeoutInputRef.current?.focus();
+        }
+        pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: validation.error });
+        return;
       }
-      pushToast({ type: 'error', code: 'VALIDATION_ERROR', message: validation.error });
+    }
+    if (
+      shouldSaveChatAssistPrompt &&
+      chatAssistCustomPrompt.length > CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH
+    ) {
+      chatAssistCustomPromptRef.current?.focus();
+      pushToast({
+        type: 'error',
+        code: 'VALIDATION_ERROR',
+        message: `自定义扩写提示词不能超过 ${CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH} 字`,
+      });
       return;
     }
 
-    const snapshot = captureRouteSubmissionSnapshot(dirtyPurposes);
-    const payload = dirtyPurposes.map((p) => buildRoutePayloadItem(p));
+    const snapshot =
+      dirtyPurposes.length > 0 ? captureRouteSubmissionSnapshot(dirtyPurposes) : null;
+    const payload =
+      dirtyPurposes.length > 0 ? dirtyPurposes.map((p) => buildRoutePayloadItem(p)) : [];
+    const promptSaveRev = chatAssistPromptRevRef.current;
+    const submittedPreset = chatAssistPreset;
+    const submittedCustomPrompt = chatAssistCustomPrompt;
 
     persistingRoutesRef.current = true;
     setSavingRoutes(true);
+    let routesSaved = false;
+    let promptSaved = false;
     try {
-      const updated = await api.updateModelRoutes(payload);
-      mergeRoutesFromServerResponse(updated, snapshot);
-      pushToast({ type: 'success', message: '模型分配配置已保存' });
+      if (payload.length > 0 && snapshot) {
+        const updated = await api.updateModelRoutes(payload);
+        mergeRoutesFromServerResponse(updated, snapshot);
+        routesSaved = true;
+      }
+      if (shouldSaveChatAssistPrompt) {
+        const updatedCfg = await api.updateSystemConfig({
+          chat_assist_prompt_preset: submittedPreset,
+          chat_assist_custom_prompt: submittedCustomPrompt,
+        });
+        const currentCfg = useAppStore.getState().systemConfig;
+        const persistedPreset = normalizeChatAssistPreset(
+          updatedCfg.chat_assist_prompt_preset ?? submittedPreset,
+        );
+        const persistedCustomPrompt =
+          typeof updatedCfg.chat_assist_custom_prompt === 'string'
+            ? updatedCfg.chat_assist_custom_prompt
+            : submittedCustomPrompt;
+        const nextCfg: SystemConfig = currentCfg
+          ? {
+              ...currentCfg,
+              chat_assist_prompt_preset: persistedPreset,
+              chat_assist_custom_prompt: persistedCustomPrompt,
+            }
+          : updatedCfg;
+        if (hydratedSystemConfigOnceRef.current) {
+          selfPatchedSystemConfigRef.current = nextCfg;
+        }
+        useAppStore.setState({ systemConfig: nextCfg });
+        applyChatAssistPromptFieldState(
+          reconcileChatAssistPromptAfterSave(
+            chatAssistPromptFieldRef.current,
+            {
+              chat_assist_prompt_preset: persistedPreset,
+              chat_assist_custom_prompt: persistedCustomPrompt,
+            },
+            {
+              unchangedDuringSave: chatAssistPromptRevRef.current === promptSaveRev,
+            },
+          ),
+        );
+        promptSaved = true;
+      }
+      pushToast({
+        type: 'success',
+        message:
+          routesSaved && promptSaved
+            ? '模型分配与 AI 帮写提示词已保存'
+            : promptSaved
+              ? 'AI 帮写提示词已保存'
+              : '模型分配配置已保存',
+      });
     } catch (err) {
-      pushApiError(err, '保存模型分配失败');
+      if (routesSaved && !promptSaved) {
+        pushApiError(err, '模型分配已保存，但保存 AI 帮写提示词失败');
+      } else if (!routesSaved && shouldSaveChatAssistPrompt && payload.length === 0) {
+        pushApiError(err, '保存 AI 帮写提示词失败');
+      } else {
+        pushApiError(err, '保存模型分配失败');
+      }
     } finally {
       persistingRoutesRef.current = false;
       setSavingRoutes(false);
@@ -3114,6 +3459,16 @@ export function ProvidersSettingsPage() {
       ),
     );
 
+    // Independent field-level hydration for Tab 1 chat assist prompt config so Tab 2 profile edits
+    // never lock Tab 1 prompt sync, and unsaved Tab 1 edits are never clobbered.
+    applyChatAssistPromptFieldState(
+      reconcileChatAssistPromptHydration(
+        chatAssistPromptFieldRef.current,
+        systemConfig,
+        isFirstHydration,
+      ),
+    );
+
     if (isFirstHydration || !importantDatesDirtyRef.current) {
       setImportantDates(
         Array.isArray(systemConfig.important_dates)
@@ -3129,7 +3484,7 @@ export function ProvidersSettingsPage() {
     }
 
     hydratedSystemConfigOnceRef.current = true;
-  }, [systemConfig, applyContextCompressionFieldState]);
+  }, [systemConfig, applyContextCompressionFieldState, applyChatAssistPromptFieldState]);
 
   const handleAddImportantDate = () => {
     const cleanTitle = newDateTitle.trim();
@@ -4012,7 +4367,9 @@ export function ProvidersSettingsPage() {
                   ? '（未分配 · 退回 0ms 本地规则 / 文本兜底）'
                   : isDecisionPurpose
                     ? '（留空 · 自动继承默认决策模型）'
-                    : '（未分配）'}
+                    : purpose === 'chat_assist'
+                      ? '（留空 · 自动回落默认小模型或主对话模型）'
+                      : '（未分配）'}
             </option>
             {slotMissingProviderId && (
               <option value={slotMissingProviderId}>
@@ -5985,7 +6342,167 @@ export function ProvidersSettingsPage() {
                       </div>
                     </div>
 
-                    {/* 3. Remaining 8 Utility & Retrieval Subtasks */}
+                    {/* 3. AI Chat Assist & Draft Expansion Card (chat_assist) */}
+                    <div
+                      data-testid="route-card-chat-assist"
+                      className="rounded-2xl bg-[#FCF9F4] border border-[#E7D4C5] p-4 sm:p-5 space-y-3.5 min-w-0"
+                    >
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <h3 className="text-sm font-semibold text-[#2C2520] inline-flex items-center gap-1.5 min-w-0">
+                            <Wand2 className="w-4 h-4 text-[#C86D4E] shrink-0" aria-hidden="true" />
+                            <span>AI 帮写与扩写</span>
+                          </h3>
+                          <span className="px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#F2D9CC] text-[#B35B3D] text-[10px] font-mono font-semibold">
+                            chat_assist
+                          </span>
+                          {chatAssistPromptDirty && (
+                            <span
+                              data-testid="chat-assist-prompt-dirty-pill"
+                              className="px-2 py-0.5 rounded-full bg-[#FCEEE8] border border-[#E8BFA9] text-[#B35B3D] text-[10px] font-medium"
+                            >
+                              提示词待保存
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-[#6E6259]">
+                          在聊天输入框旁一键代答或扩写草稿；留空模型时自动回落默认小模型或主对话模型
+                        </p>
+                      </div>
+
+                      {renderRouteSelectors('chat_assist')}
+
+                      <div className="rounded-xl bg-[#FAF7F2] border border-[#EFE8DC] p-3 sm:p-3.5 space-y-3 min-w-0">
+                        <div className="space-y-1.5 min-w-0">
+                          <label
+                            htmlFor={chatAssistPresetSelectId}
+                            className="block text-xs font-semibold text-[#2C2520]"
+                          >
+                            扩写 / 帮写提示词风格
+                          </label>
+                          <select
+                            id={chatAssistPresetSelectId}
+                            data-testid="chat-assist-preset-select"
+                            value={chatAssistPreset}
+                            disabled={isPersistingRoutes}
+                            onChange={(e) =>
+                              handleChatAssistPresetChange(
+                                normalizeChatAssistPreset(e.target.value),
+                              )
+                            }
+                            className="w-full min-h-[38px] pointer-coarse:min-h-11 px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs text-[#2C2520] focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] disabled:opacity-60"
+                          >
+                            {CHAT_ASSIST_PROMPT_PRESETS.map((preset) => (
+                              <option key={preset.id} value={preset.id}>
+                                {preset.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {chatAssistPreset !== 'custom' ? (
+                          <div
+                            data-testid="chat-assist-preset-preview"
+                            className="rounded-xl bg-white border border-[#EFE8DC] p-3 space-y-2 min-w-0"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+                              <div className="space-y-0.5 min-w-0 flex-1">
+                                <p className="text-xs font-medium text-[#2C2520]">
+                                  {activeChatAssistPresetMeta.label}
+                                </p>
+                                <p className="text-[11px] leading-relaxed text-[#6E6259] break-words">
+                                  {activeChatAssistPresetMeta.description}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                data-testid="chat-assist-use-preset-template"
+                                disabled={isPersistingRoutes}
+                                onClick={() =>
+                                  handleUsePresetAsCustomTemplate(
+                                    activeChatAssistPresetMeta.templatePrompt,
+                                  )
+                                }
+                                className="shrink-0 inline-flex items-center gap-1 min-h-[30px] pointer-coarse:min-h-11 px-2.5 py-1 rounded-lg bg-[#FAF7F2] hover:bg-[#FCEEE8] border border-[#E4D8C8] hover:border-[#E8BFA9] text-[11px] font-medium text-[#6E6259] hover:text-[#B35B3D] disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+                              >
+                                <Edit3 className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                <span>以此为模板自定义</span>
+                              </button>
+                            </div>
+                            {activeChatAssistPresetMeta.templatePrompt && (
+                              <div className="rounded-lg bg-[#FAF7F2] border border-[#EFE8DC] px-2.5 py-2 space-y-1 min-w-0">
+                                <p className="text-[10px] font-medium text-[#8C7F74]">
+                                  参考风格指引
+                                </p>
+                                <p className="text-[11px] leading-relaxed text-[#4E443D] whitespace-pre-wrap break-words">
+                                  {activeChatAssistPresetMeta.templatePrompt}
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div
+                            data-testid="chat-assist-custom-editor"
+                            className="space-y-2 min-w-0"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                              <label
+                                htmlFor={chatAssistCustomPromptId}
+                                className="text-xs font-medium text-[#2C2520]"
+                              >
+                                自定义扩写提示词
+                              </label>
+                              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                <span
+                                  data-testid="chat-assist-custom-prompt-count"
+                                  className={`text-[11px] tabular-nums ${
+                                    chatAssistCustomPrompt.length >=
+                                    CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH
+                                      ? 'text-[#B35B3D] font-medium'
+                                      : 'text-[#8C7F74]'
+                                  }`}
+                                >
+                                  {chatAssistCustomPrompt.length} /{' '}
+                                  {CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH}
+                                </span>
+                                <button
+                                  type="button"
+                                  data-testid="chat-assist-reset-default-preset"
+                                  disabled={isPersistingRoutes}
+                                  onClick={handleResetChatAssistDefaultPreset}
+                                  className="inline-flex items-center gap-1 min-h-[28px] pointer-coarse:min-h-11 px-2.5 py-1 rounded-lg bg-white hover:bg-[#F5EFE6] border border-[#E4D8C8] text-[11px] font-medium text-[#6E6259] hover:text-[#2C2520] disabled:opacity-50 disabled:cursor-not-allowed motion-safe:transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] cursor-pointer"
+                                >
+                                  <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                  <span>恢复默认预设</span>
+                                </button>
+                              </div>
+                            </div>
+                            <textarea
+                              ref={chatAssistCustomPromptRef}
+                              id={chatAssistCustomPromptId}
+                              data-testid="chat-assist-custom-prompt"
+                              rows={4}
+                              maxLength={CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH}
+                              value={chatAssistCustomPrompt}
+                              disabled={isPersistingRoutes}
+                              aria-describedby={chatAssistCustomPromptHintId}
+                              onChange={(e) => handleChatAssistCustomPromptChange(e.target.value)}
+                              placeholder="例如：用温柔克制的第一人称口语回复，适当带一点简短动作或语气停顿，不写旁白解释，直接输出我要发的话。"
+                              className="w-full px-3 py-2 rounded-xl bg-white border border-[#E8E0D5] text-xs text-[#2C2520] placeholder:text-[#8C7F74] leading-relaxed resize-y focus:border-[#C86D4E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] disabled:opacity-60"
+                            />
+                            <p
+                              id={chatAssistCustomPromptHintId}
+                              className="text-[11px] text-[#6E6259] leading-relaxed"
+                            >
+                              自定义要求会作为帮写/扩写时的风格指导（保留换行与缩进，最多{' '}
+                              {CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH} 字；留空时自动回落默认风格）。
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 4. Remaining 8 Utility & Retrieval Subtasks */}
                     <div
                       data-testid="route-section-subtasks"
                       className="rounded-2xl bg-[#FCFBF8] border border-[#E8E0D5] p-4 sm:p-5 space-y-3 min-w-0"

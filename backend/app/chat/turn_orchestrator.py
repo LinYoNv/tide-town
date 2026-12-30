@@ -309,6 +309,75 @@ def _get_followup_hint(style: str | None) -> str:
     key = str(style or "").strip().lower()
     return _FOLLOWUP_STYLE_HINTS.get(key, _FOLLOWUP_STYLE_HINTS["add_on"])
 
+
+_MOVE_TOGETHER_ATTR_FALLBACK_RE = re.compile(
+    r"""(?:^|\s)(?:together|with_user|joint|escort)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'/>]+))""",
+    re.I,
+)
+
+
+def _resolve_move_intent_together(move_intent: Any) -> bool:
+    """Read ``together`` flag from ``MoveTagIntent`` (backward-compatible with older ``move_tag`` builds)."""
+    if move_intent is None:
+        return False
+    if hasattr(move_intent, "together"):
+        return bool(getattr(move_intent, "together", False))
+    raw_tag = str(getattr(move_intent, "raw_tag", "") or "")
+    if not raw_tag:
+        return False
+    match = _MOVE_TOGETHER_ATTR_FALLBACK_RE.search(raw_tag)
+    if match is None:
+        return False
+    raw_val = (
+        match.group(1)
+        if match.group(1) is not None
+        else (match.group(2) if match.group(2) is not None else (match.group(3) or ""))
+    )
+    return raw_val.strip().lower() in ("true", "1", "yes")
+
+
+def _extract_joint_move_info(outcome: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return normalized room-transition metadata if ``outcome`` completed a joint move with the user."""
+    if not isinstance(outcome, dict):
+        return None
+    move_res = outcome.get("immediate_move")
+    if not isinstance(move_res, dict) or not bool(move_res.get("joint_move")):
+        return None
+    target_rid = str(move_res.get("target_room_id") or "").strip() or None
+    from_rid = str(move_res.get("from_room_id") or "").strip() or None
+    target_label = str(move_res.get("target_room_name") or "").strip()
+    if not target_label:
+        applied = move_res.get("applied")
+        if isinstance(applied, list) and applied and isinstance(applied[0], dict):
+            target_label = str(applied[0].get("room_name") or "").strip()
+    return {
+        "character_id": str(outcome.get("character_id") or "").strip(),
+        "character_name": str(outcome.get("character_name") or "").strip(),
+        "from_room_id": from_rid,
+        "target_room_id": target_rid,
+        "target_label": target_label or target_rid or "另一房间",
+        "user_moved": bool(move_res.get("user_moved")),
+    }
+
+
+def _find_joint_move_info(outcomes: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the first completed joint-move transition across a batch of character turn outcomes."""
+    for item in outcomes:
+        info = _extract_joint_move_info(item)
+        if info is not None:
+            return info
+    return None
+
+
+def _build_joint_move_peer_hint(joint_info: dict[str, Any]) -> str:
+    """Inform subsequent speakers in the original room that a peer and user just moved out together."""
+    mover = joint_info.get("character_name") or joint_info.get("character_id") or "前一位同伴"
+    target_label = joint_info.get("target_label") or "另一房间"
+    return (
+        f"房间动态：刚才{mover}已与{{{{user}}}}一同动身前往「{target_label}」；"
+        "若你也被邀同行可顺势回应跟上，否则自然告别或保持 [SILENT] 即可。"
+    )
+
 _DEFAULT_MULTI_CHAR_REPLY_MODE = "serial"
 
 _IN_PERSON_ASLEEP_DEFAULT_NOTICE = "她正在熟睡，没有吵醒她"
@@ -1176,6 +1245,7 @@ class TurnOrchestrator:
         encounter_service: Any = None,
         decision_client: Any = None,
         directed_scene_service: Any = None,
+        map_service: Any = None,
         burst_delay_fn: Callable[[str], float] | None = None,
     ) -> None:
         self.db = db
@@ -1199,6 +1269,7 @@ class TurnOrchestrator:
         self.encounter_service = encounter_service
         self.decision_client = decision_client
         self.directed_scene_service = directed_scene_service
+        self.map_service = map_service
         self._burst_delay_fn: Callable[[str], float] = (
             burst_delay_fn if burst_delay_fn is not None else compute_burst_delay_seconds
         )
@@ -1237,6 +1308,10 @@ class TurnOrchestrator:
     def set_directed_scene_service(self, directed_scene_service: Any) -> None:
         """Bind or update the optional DirectedSceneService instance."""
         self.directed_scene_service = directed_scene_service
+
+    def set_map_service(self, map_service: Any) -> None:
+        """Bind or update the optional MapService instance."""
+        self.map_service = map_service
 
     def is_room_busy(self, room_key: str) -> bool:
         """Return True if `room_key` currently holds its room lock or has any active uncancelled run."""
@@ -10885,6 +10960,7 @@ class TurnOrchestrator:
                 return
 
             seq_outcomes: list[dict[str, Any]] = []
+            prior_joint_move: dict[str, Any] | None = None
             for speaker_idx, char_id in enumerate(targets):
                 outcome: dict[str, Any] = {}
                 if _tracked_single_outcomes is not None:
@@ -10897,12 +10973,24 @@ class TurnOrchestrator:
                 speaker_extra_dynamic = extra_dynamic
                 if speaker_idx >= 1:
                     speaker_extra_dynamic = dict(extra_dynamic or {})
-                    prev_peer = speaker_extra_dynamic.get("current_state_peer", "")
-                    speaker_extra_dynamic["current_state_peer"] = (
-                        f"{prev_peer}\n{_SERIAL_NEXT_SPEAKER_DEDUP_HINT}"
-                        if prev_peer.strip()
-                        else _SERIAL_NEXT_SPEAKER_DEDUP_HINT
-                    )
+                    peer_notes: list[str] = []
+                    prev_peer = str(speaker_extra_dynamic.get("current_state_peer") or "").strip()
+                    if prev_peer:
+                        peer_notes.append(prev_peer)
+                    peer_notes.append(_SERIAL_NEXT_SPEAKER_DEDUP_HINT)
+                    if channel == "in_person" and prior_joint_move is not None:
+                        logger.info(
+                            "In-person sequential loop continuing to char=%s in room_key=%s after prior "
+                            "joint_move by char=%s (%s -> %s, user_moved=%s)",
+                            char_id,
+                            room_key,
+                            prior_joint_move["character_id"],
+                            prior_joint_move["from_room_id"],
+                            prior_joint_move["target_room_id"],
+                            prior_joint_move["user_moved"],
+                        )
+                        peer_notes.append(_build_joint_move_peer_hint(prior_joint_move))
+                    speaker_extra_dynamic["current_state_peer"] = "\n".join(peer_notes)
                 async for evt in self._execute_single_character_turn(
                     char_id=char_id,
                     channel=channel,
@@ -10938,6 +11026,8 @@ class TurnOrchestrator:
                         yield {"type": "done", "room_key": room_key, "stopped": True}
                     return
                 seq_outcomes.append(outcome)
+                if channel == "in_person" and prior_joint_move is None:
+                    prior_joint_move = _extract_joint_move_info(outcome)
 
             self._schedule_room_post_turn_bundle(
                 room_key=room_key,
@@ -11070,6 +11160,7 @@ class TurnOrchestrator:
                 await self.air_coordinator.build_shared_blackboard(room_key, deduped_targets)
         else:
             # Strictly sequential execution: speaker #2 sees speaker #1's complete persisted reply.
+            prior_air_joint_move: dict[str, Any] | None = None
             for speaker_idx, char_id in enumerate(decision.targets):
                 outcome = {}
                 if _tracked_single_outcomes is not None:
@@ -11082,12 +11173,24 @@ class TurnOrchestrator:
                 speaker_extra_dynamic = extra_dynamic
                 if speaker_idx >= 1:
                     speaker_extra_dynamic = dict(extra_dynamic or {})
-                    prev_peer = speaker_extra_dynamic.get("current_state_peer", "")
-                    speaker_extra_dynamic["current_state_peer"] = (
-                        f"{prev_peer}\n{_SERIAL_NEXT_SPEAKER_DEDUP_HINT}"
-                        if prev_peer.strip()
-                        else _SERIAL_NEXT_SPEAKER_DEDUP_HINT
-                    )
+                    peer_notes = []
+                    prev_peer = str(speaker_extra_dynamic.get("current_state_peer") or "").strip()
+                    if prev_peer:
+                        peer_notes.append(prev_peer)
+                    peer_notes.append(_SERIAL_NEXT_SPEAKER_DEDUP_HINT)
+                    if channel == "in_person" and prior_air_joint_move is not None:
+                        logger.info(
+                            "In-person AirCoordinator sequential loop continuing to char=%s in room_key=%s "
+                            "after prior joint_move by char=%s (%s -> %s, user_moved=%s)",
+                            char_id,
+                            room_key,
+                            prior_air_joint_move["character_id"],
+                            prior_air_joint_move["from_room_id"],
+                            prior_air_joint_move["target_room_id"],
+                            prior_air_joint_move["user_moved"],
+                        )
+                        peer_notes.append(_build_joint_move_peer_hint(prior_air_joint_move))
+                    speaker_extra_dynamic["current_state_peer"] = "\n".join(peer_notes)
                 async for evt in self._execute_single_character_turn(
                     char_id=char_id,
                     channel=channel,
@@ -11123,6 +11226,8 @@ class TurnOrchestrator:
                         yield {"type": "done", "room_key": room_key, "stopped": True}
                     return
                 initial_outcomes.append(outcome)
+                if channel == "in_person" and prior_air_joint_move is None:
+                    prior_air_joint_move = _extract_joint_move_info(outcome)
                 if not outcome.get("silent"):
                     await self.air_coordinator.build_shared_blackboard(room_key, deduped_targets)
 
@@ -11143,7 +11248,22 @@ class TurnOrchestrator:
         non_silent_initial = [
             o for o in initial_outcomes if not o.get("silent") and not o.get("aborted")
         ]
-        if non_silent_initial and len(deduped_targets) >= 2:
+        initial_joint_move = (
+            _find_joint_move_info(initial_outcomes)
+            if channel == "in_person"
+            else None
+        )
+        if initial_joint_move is not None and non_silent_initial and len(deduped_targets) >= 2:
+            logger.info(
+                "Skipping in-person followup relay in room_key=%s after joint_move by char=%s "
+                "(%s -> %s, user_moved=%s)",
+                room_key,
+                initial_joint_move["character_id"],
+                initial_joint_move["from_room_id"],
+                initial_joint_move["target_room_id"],
+                initial_joint_move["user_moved"],
+            )
+        elif non_silent_initial and len(deduped_targets) >= 2:
             if run_state is not None:
                 run_state.stage = "relay_deciding"
                 run_state.pending_target_ids.clear()
@@ -11410,6 +11530,19 @@ class TurnOrchestrator:
                         speak_counts[next_char_id] = speak_counts.get(next_char_id, 0) + 1
                         if followup_outcome.get("saved_msg") is not None:
                             followup_outcomes.append(followup_outcome)
+                        if channel == "in_person":
+                            followup_joint_move = _extract_joint_move_info(followup_outcome)
+                            if followup_joint_move is not None:
+                                logger.info(
+                                    "Stopping in-person followup relay in room_key=%s after followup "
+                                    "joint_move by char=%s (%s -> %s, user_moved=%s)",
+                                    room_key,
+                                    followup_joint_move["character_id"],
+                                    followup_joint_move["from_room_id"],
+                                    followup_joint_move["target_room_id"],
+                                    followup_joint_move["user_moved"],
+                                )
+                                break
                         board = await self.air_coordinator.build_shared_blackboard(room_key, deduped_targets)
                         if board is not None:
                             recent_messages = board.entries
@@ -11563,6 +11696,19 @@ class TurnOrchestrator:
 
                     if followup_outcome.get("saved_msg") is not None:
                         followup_outcomes.append(followup_outcome)
+                    if channel == "in_person":
+                        followup_joint_move = _extract_joint_move_info(followup_outcome)
+                        if followup_joint_move is not None:
+                            logger.info(
+                                "Stopping legacy in-person followup relay in room_key=%s after followup "
+                                "joint_move by char=%s (%s -> %s, user_moved=%s)",
+                                room_key,
+                                followup_joint_move["character_id"],
+                                followup_joint_move["from_room_id"],
+                                followup_joint_move["target_room_id"],
+                                followup_joint_move["user_moved"],
+                            )
+                            break
                     board = await self.air_coordinator.build_shared_blackboard(room_key, deduped_targets)
                     if board is not None:
                         recent_messages = board.entries
@@ -12892,6 +13038,7 @@ class TurnOrchestrator:
             # 0-second immediate move dispatch (Scheme 2A) ONLY once per turn on authorized user-initiated turns
             immediate_move_applied = False
             if move_result.move is not None and not interrupted_mid_burst:
+                is_together_move = _resolve_move_intent_together(move_result.move)
                 can_execute_move = bool(
                     allow_immediate_move
                     and not is_tv_companion
@@ -12902,11 +13049,12 @@ class TurnOrchestrator:
                 if not can_execute_move:
                     logger.info(
                         "Ignored <move> tag on unauthorized turn: char=%s room_key=%s target=%r "
-                        "allow_immediate_move=%s is_tv_companion=%s is_proactive=%s "
+                        "together=%s allow_immediate_move=%s is_tv_companion=%s is_proactive=%s "
                         "trigger_message_id=%s latest_user_msg_id=%s",
                         char_id,
                         room_key,
                         move_result.move.target_room,
+                        is_together_move,
                         allow_immediate_move,
                         is_tv_companion,
                         is_proactive,
@@ -12959,24 +13107,37 @@ class TurnOrchestrator:
                                 if isinstance(raw_user_room, str) and raw_user_room.strip()
                                 else None
                             )
-                            move_res = await apply_move_fn(
-                                character_id=char_id,
-                                raw_target_room=move_result.move.target_room,
-                                user_room_id=current_user_room_id,
-                                channel=channel,
-                                trigger_message_id=latest_user_msg_id,
-                                reply_message_id=int(last_saved_msg["id"]),
-                                user_text=latest_user_text,
-                                reply_text=combined_sent_text,
-                                ws_hub=self.ws_hub,
-                                transit_service=self.transit_service,
-                            )
+                            move_kwargs: dict[str, Any] = {
+                                "character_id": char_id,
+                                "raw_target_room": move_result.move.target_room,
+                                "user_room_id": current_user_room_id,
+                                "channel": channel,
+                                "trigger_message_id": latest_user_msg_id,
+                                "reply_message_id": int(last_saved_msg["id"]),
+                                "user_text": latest_user_text,
+                                "reply_text": combined_sent_text,
+                                "ws_hub": self.ws_hub,
+                                "transit_service": self.transit_service,
+                            }
+                            if _accepts_kwarg(apply_move_fn, "together"):
+                                move_kwargs["together"] = is_together_move
+                            if _accepts_kwarg(apply_move_fn, "map_service"):
+                                move_kwargs["map_service"] = self.map_service
+                            move_res = await apply_move_fn(**move_kwargs)
                             outcome["immediate_move"] = move_res
-                            if isinstance(move_res, dict) and bool(move_res.get("moved")):
+                            is_joint_move = bool(
+                                isinstance(move_res, dict) and move_res.get("joint_move")
+                            )
+                            user_moved = bool(
+                                isinstance(move_res, dict) and move_res.get("user_moved")
+                            )
+                            if isinstance(move_res, dict) and (
+                                bool(move_res.get("moved")) or is_joint_move
+                            ):
                                 immediate_move_applied = True
                                 logger.info(
                                     "Immediate <move> tag applied (0s start): char=%s raw_target=%r target=%s "
-                                    "from=%s channel=%s reply_msg=%s walking=%s",
+                                    "from=%s channel=%s reply_msg=%s walking=%s together=%s joint_move=%s user_moved=%s",
                                     char_id,
                                     move_result.move.target_room,
                                     move_res.get("target_room_id"),
@@ -12984,19 +13145,26 @@ class TurnOrchestrator:
                                     channel,
                                     last_saved_msg["id"],
                                     move_res.get("transit") is not None,
+                                    is_together_move,
+                                    is_joint_move,
+                                    user_moved,
                                 )
                             else:
                                 logger.info(
-                                    "Immediate <move> tag skipped: char=%s raw_target=%r reason=%s",
+                                    "Immediate <move> tag skipped: char=%s raw_target=%r together=%s "
+                                    "user_moved=%s reason=%s",
                                     char_id,
                                     move_result.move.target_room,
+                                    is_together_move,
+                                    user_moved,
                                     move_res.get("skipped_reason") if isinstance(move_res, dict) else None,
                                 )
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(
-                                "apply_immediate_chat_move failed for char=%s reply_msg=%s err_type=%s",
+                                "apply_immediate_chat_move failed for char=%s reply_msg=%s together=%s err_type=%s",
                                 char_id,
                                 last_saved_msg["id"],
+                                is_together_move,
                                 type(exc).__name__,
                             )
 

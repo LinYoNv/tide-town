@@ -2949,8 +2949,22 @@ class MapService:
             detail={"asset_id": asset_id},
         )
 
-    async def move_user(self, room_id: str) -> dict[str, Any]:
-        """Instantaneously move the user to an enabled room in the active world, persist user_room_id, and broadcast."""
+    async def move_user(
+        self,
+        room_id: str,
+        *,
+        source: str = "manual",
+        companion_char_ids: list[str] | None = None,
+        companion_names: list[str] | None = None,
+        reason: str | None = None,
+        expected_from_room_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Instantaneously move the user to an enabled room in the active world, persist user_room_id, and broadcast.
+
+        When ``expected_from_room_id`` is provided, checks and updates ``system_config.user_room_id``
+        atomically inside a single SQLite write transaction (CAS). On mismatch, aborts without mutating
+        state, updating ``_last_user_enter``, broadcasting ``user.moved``, or notifying listeners.
+        """
         active_wid = await self.get_active_world_id()
         room_row = await self.db.fetchone(
             """
@@ -2986,34 +3000,101 @@ class MapService:
                 detail={"place_id": str(room_row["place_id"]), "world_id": active_wid},
             )
 
-        prev_room_id_raw = await self.db.get_config("user_room_id")
-        prev_room_id = (
-            str(prev_room_id_raw).strip()
-            if isinstance(prev_room_id_raw, str) and prev_room_id_raw.strip()
-            else None
+        clean_source = str(source or "manual").strip() or "manual"
+        expected_room = (
+            expected_from_room_id.strip() if expected_from_room_id is not None else None
         )
-        await self.db.set_config("user_room_id", room_id)
+        prev_room_id: str | None = None
+        cas_skipped_reason: str | None = None
+        now_iso = utc_now_iso()
+        payload_json = json.dumps(room_id, ensure_ascii=False)
+
+        async with self.db.write_transaction() as conn:
+            async with conn.execute(
+                "SELECT value_json FROM system_config WHERE key = 'user_room_id'"
+            ) as cur:
+                cfg_row = await cur.fetchone()
+            if cfg_row is not None and cfg_row["value_json"]:
+                try:
+                    prev_raw = json.loads(cfg_row["value_json"])
+                except (TypeError, ValueError):
+                    logger.warning("Malformed user_room_id JSON in system_config during move_user")
+                    prev_raw = None
+                if isinstance(prev_raw, str) and prev_raw.strip():
+                    prev_room_id = prev_raw.strip()
+
+            if expected_room is not None and prev_room_id != expected_room:
+                cas_skipped_reason = (
+                    "already_in_target_room"
+                    if prev_room_id == room_id
+                    else "user_moved_elsewhere"
+                )
+            else:
+                await conn.execute(
+                    """
+                    INSERT INTO system_config (key, value_json, updated_at)
+                    VALUES ('user_room_id', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (payload_json, now_iso),
+                )
+
+        if cas_skipped_reason is not None:
+            logger.info(
+                "move_user aborted by expected_from_room_id CAS mismatch: "
+                "expected=%r actual=%r target=%r source=%r skipped_reason=%r",
+                expected_room,
+                prev_room_id,
+                room_id,
+                clean_source,
+                cas_skipped_reason,
+            )
+            return {
+                "user_room_id": prev_room_id,
+                "moved": False,
+                "skipped_reason": cas_skipped_reason,
+                "room": None,
+                "place": None,
+            }
+
         if prev_room_id != room_id:
             self._last_user_enter = (room_id, time.time())
 
         place = _row_to_place(place_row, self.settings)
         room = _row_to_room(room_row, place["floors"])
         room["bg_image_url"] = self._resolve_room_bg_url(room["id"], room["bg_image_url"], world_id=active_wid)
-        await self._broadcast(
-            "user.moved",
-            {
-                "from_room_id": prev_room_id,
-                "to_room_id": room_id,
-                "user_room_id": room_id,
-                "world_id": active_wid,
-                "room": room,
-                "place": place,
-            },
-        )
+        ws_payload: dict[str, Any] = {
+            "from_room_id": prev_room_id,
+            "to_room_id": room_id,
+            "user_room_id": room_id,
+            "world_id": active_wid,
+            "room": room,
+            "place": place,
+            "source": clean_source,
+        }
+        clean_companion_ids = [
+            str(cid).strip()
+            for cid in (companion_char_ids or ())
+            if str(cid or "").strip()
+        ]
+        if clean_companion_ids:
+            ws_payload["companion_char_ids"] = clean_companion_ids
+        clean_companion_names = [
+            str(cname).strip()
+            for cname in (companion_names or ())
+            if str(cname or "").strip()
+        ]
+        if clean_companion_names:
+            ws_payload["companion_names"] = clean_companion_names
+        clean_reason = str(reason).strip() if isinstance(reason, str) and reason.strip() else ""
+        if clean_reason:
+            ws_payload["reason"] = clean_reason
+        await self._broadcast("user.moved", ws_payload)
         if prev_room_id != room_id:
             await self._notify_user_move_listeners(prev_room_id, room_id)
         return {
             "user_room_id": room_id,
+            "moved": True,
             "room": room,
             "place": place,
         }

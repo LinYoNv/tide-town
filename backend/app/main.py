@@ -880,6 +880,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             schedule_kwargs["rest_gate"] = rest_gate
         if _accepts_kwarg(ScheduleService, "decision_client"):
             schedule_kwargs["decision_client"] = decision_client
+        if _accepts_kwarg(ScheduleService, "map_service"):
+            schedule_kwargs["map_service"] = map_service
         schedule_service = ScheduleService(**schedule_kwargs)
         if getattr(schedule_service, "transit_service", None) is None:
             setattr(schedule_service, "transit_service", transit_service)
@@ -887,6 +889,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             setattr(schedule_service, "rest_gate", rest_gate)
         if getattr(schedule_service, "decision_client", None) is None:
             setattr(schedule_service, "decision_client", decision_client)
+        set_schedule_map_fn = getattr(schedule_service, "set_map_service", None)
+        if callable(set_schedule_map_fn):
+            set_schedule_map_fn(map_service)
+        if getattr(schedule_service, "map_service", None) is None:
+            setattr(schedule_service, "map_service", map_service)
 
         # M3 services: Worldbook, Character-Isolated Long-Term Memory, AirCoordinator, optional BackstageService
         worldbook_engine = WorldbookEngine(db=db, settings=cfg)
@@ -1052,6 +1059,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             orchestrator_kwargs["decision_client"] = decision_client
         if _accepts_kwarg(TurnOrchestrator, "directed_scene_service"):
             orchestrator_kwargs["directed_scene_service"] = directed_scene_service
+        if _accepts_kwarg(TurnOrchestrator, "map_service"):
+            orchestrator_kwargs["map_service"] = map_service
         turn_orchestrator = TurnOrchestrator(**orchestrator_kwargs)
         if getattr(turn_orchestrator, "transit_service", None) is None:
             setattr(turn_orchestrator, "transit_service", transit_service)
@@ -1061,6 +1070,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             setattr(turn_orchestrator, "decision_client", decision_client)
         if getattr(turn_orchestrator, "directed_scene_service", None) is None:
             setattr(turn_orchestrator, "directed_scene_service", directed_scene_service)
+        if getattr(turn_orchestrator, "map_service", None) is None:
+            set_orch_map_fn = getattr(turn_orchestrator, "set_map_service", None)
+            if callable(set_orch_map_fn):
+                set_orch_map_fn(map_service)
+            else:
+                setattr(turn_orchestrator, "map_service", map_service)
         directed_scene_service.turn_orchestrator = turn_orchestrator
         tv_service.turn_orchestrator = turn_orchestrator
 

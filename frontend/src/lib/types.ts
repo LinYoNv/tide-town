@@ -20,7 +20,30 @@ export type ModelPurpose =
   | 'rerank'
   | 'persona_judge'
   | 'backstage'
-  | 'chat_image_prompt';
+  | 'chat_image_prompt'
+  | 'chat_assist';
+
+export type ChatAssistPromptPreset =
+  | 'auto'
+  | 'immersive_rp'
+  | 'casual_daily'
+  | 'concise_short'
+  | 'custom';
+
+export interface ChatAssistRequest {
+  room_key: string;
+  draft?: string;
+  reply_to_message_id?: number | null;
+  preset_override?: ChatAssistPromptPreset | null;
+}
+
+export interface ChatAssistResponse {
+  text: string;
+  mode: 'compose' | 'expand';
+  preset: ChatAssistPromptPreset | string;
+  purpose?: string;
+  model?: string | null;
+}
 
 export type ChatChannel = 'in_person' | 'phone' | 'backstage';
 
@@ -151,6 +174,8 @@ export interface SystemConfig {
   air_followup_mode?: AirFollowupMode;
   important_dates?: ImportantDateItem[];
   holiday_overrides?: Record<string, HolidayOverrideValue>;
+  chat_assist_prompt_preset?: ChatAssistPromptPreset;
+  chat_assist_custom_prompt?: string;
   trace_max_rows: number;
   trace_max_bytes: number;
 }

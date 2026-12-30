@@ -85,6 +85,7 @@ IGNORED_ARRIVAL_SOURCES: frozenset[str] = frozenset(
         "character_create",
         "character_edit",
         "daily_regen",
+        "joint_move",
     }
 )
 

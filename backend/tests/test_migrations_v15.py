@@ -178,13 +178,14 @@ def test_route_registry_single_source_of_truth() -> None:
             "persona_judge",
             "backstage",
             "chat_image_prompt",
+            "chat_assist",
         }
     )
     assert TESTABLE_ROUTE_PURPOSES == frozenset(
         {"decision_default", "air_judge_a", "air_judge_b", "embedding", "rerank"}
     )
     assert ALL_MODEL_PURPOSES == DEFAULT_MODEL_PURPOSES
-    assert len(ALL_MODEL_PURPOSES) == 13
+    assert len(ALL_MODEL_PURPOSES) == 14
     assert set(MODEL_ROUTE_PURPOSE_META.keys()) == set(ALL_MODEL_PURPOSES)
 
     # All downstream consumers stay synchronized with route_registry

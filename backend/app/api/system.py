@@ -18,6 +18,12 @@ from pydantic import BaseModel, ConfigDict
 
 from app.auth.deps import get_container, require_auth
 from app.auth.service import AuthSessionInfo
+from app.chat.assist_service import (
+    CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH,
+    CHAT_ASSIST_PRESET_IDS,
+    CHAT_ASSIST_PRESET_ORDER,
+    DEFAULT_CHAT_ASSIST_PRESET,
+)
 from app.config import APP_VERSION, AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID, DEFAULT_SYSTEM_CONFIG
@@ -75,6 +81,8 @@ PUBLIC_CONFIG_KEYS: tuple[str, ...] = (
     "air_followup_mode",
     "important_dates",
     "holiday_overrides",
+    "chat_assist_prompt_preset",
+    "chat_assist_custom_prompt",
 )
 _PUBLIC_CONFIG_KEY_SET = frozenset(PUBLIC_CONFIG_KEYS)
 _READONLY_PUBLIC_CONFIG_KEYS = frozenset({"active_world_id", "active_world"})
@@ -85,6 +93,8 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     "worldbook_max_chars": 2500,
     "important_dates": [],
     "holiday_overrides": {},
+    "chat_assist_prompt_preset": DEFAULT_CHAT_ASSIST_PRESET,
+    "chat_assist_custom_prompt": "",
 }
 
 _DATE_STR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -797,6 +807,31 @@ async def _validate_config_entry(db: Database, key: str, value: Any) -> Any:
     if key == "holiday_overrides":
         return _validate_holiday_overrides(value)
 
+    if key == "chat_assist_prompt_preset":
+        if not isinstance(value, str) or value not in CHAT_ASSIST_PRESET_IDS:
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                f"chat_assist_prompt_preset 必须为合法预设值: {', '.join(CHAT_ASSIST_PRESET_ORDER)}",
+                status_code=400,
+                detail={"key": key, "allowed": list(CHAT_ASSIST_PRESET_ORDER)},
+            )
+        return value
+
+    if key == "chat_assist_custom_prompt":
+        if not isinstance(value, str) or len(value) > CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH:
+            raise AppError(
+                "ERR_INVALID_CONFIG",
+                f"chat_assist_custom_prompt 必须为不超过 {CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH} 字符的字符串",
+                status_code=400,
+                detail={
+                    "key": key,
+                    "max_length": CHAT_ASSIST_CUSTOM_PROMPT_MAX_LENGTH,
+                    "actual_length": len(value) if isinstance(value, str) else None,
+                },
+            )
+        # Preserve raw user custom prompt text without calling .strip().
+        return value
+
     if key == "context_max_input_tokens":
         if isinstance(value, bool) or not isinstance(value, int):
             raise AppError(
@@ -839,6 +874,7 @@ async def get_system_config(
 
 
 @router.put("/system/config")
+@router.patch("/system/config")
 async def update_system_config(
     payload: dict[str, Any],
     request: Request,

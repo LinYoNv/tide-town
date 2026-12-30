@@ -1569,6 +1569,7 @@ async def test_api_apply_utility_default_never_pollutes_decision_or_vector_route
                 "persona_judge",
                 "backstage",
                 "chat_image_prompt",
+                "chat_assist",
             }
             assert set(data["applied_purposes"]) == expected_applied
             assert data["applied_count"] == len(expected_applied)
@@ -1893,6 +1894,7 @@ async def test_p2_04_provider_protocol_switch_and_route_save_are_atomic_under_co
                 "persona_judge",
                 "backstage",
                 "chat_image_prompt",
+                "chat_assist",
             ):
                 assert (await _route_row(db, p_name))[0] is None, p_name
     finally:

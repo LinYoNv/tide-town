@@ -91,9 +91,9 @@ async def test_migrations_idempotent_and_defaults(tmp_path: Path) -> None:
         assert wardrobe_cols["image_style"] == "''"
 
         routes = await db.fetchall("SELECT purpose FROM model_routes")
-        assert len(routes) == 13
+        assert len(routes) == 14
         route_purposes = {r["purpose"] for r in routes}
-        assert {"chat_main", "decision_default", "chat_image_prompt"}.issubset(route_purposes)
+        assert {"chat_main", "decision_default", "chat_image_prompt", "chat_assist"}.issubset(route_purposes)
         route_cols = {str(r["name"]) for r in await db.fetchall("PRAGMA table_info(model_routes)")}
         assert {
             "fallback_provider_id",

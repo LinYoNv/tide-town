@@ -96,6 +96,14 @@ MODEL_ROUTE_PURPOSE_META: dict[str, dict[str, Any]] = {
         "supports_fallback": False,
         "testable": False,
     },
+    "chat_assist": {
+        "label": "AI 帮写 / 扩写",
+        "description": "在聊天输入框旁一键代答或扩写草稿（留空自动回落默认小模型或主对话模型）",
+        "category": "utility",
+        "inherits_from": "utility_default",
+        "supports_fallback": False,
+        "testable": False,
+    },
     "embedding": {
         "label": "向量嵌入模型",
         "description": "为长期记忆生成向量用于语义检索",
@@ -127,6 +135,7 @@ UTILITY_TEXT_PURPOSES: frozenset[str] = frozenset(
         "persona_judge",
         "backstage",
         "chat_image_prompt",
+        "chat_assist",
     }
 )
 UTILITY_APPLY_TARGET_PURPOSES: tuple[str, ...] = tuple(

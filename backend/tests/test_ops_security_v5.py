@@ -731,7 +731,7 @@ async def test_ops_maintenance_gc_safety_and_health_endpoint(
         body = h.json()
         assert body["status"] == "ok"
         assert body["db"] == "ok"
-        assert APP_VERSION == "1.4.2"
+        assert APP_VERSION == "1.5.0"
         assert body["version"] == APP_VERSION
         assert body["version"] != "0.1.0"
         assert body["scheduler"] == "running"
