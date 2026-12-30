@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import sqlite3
 import struct
 import zlib
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 import pytest
 from fastapi import FastAPI, Request
@@ -21,7 +23,7 @@ from app.auth.service import AuthService
 from app.config import AppError, Settings
 from app.db.crypto import SecretManager
 from app.db.database import Database, utc_now_iso
-from app.db.migrations import SCHEMA_VERSION, run_migrations
+from app.db.migrations import BUILTIN_TIDE_TOWN_WORLD_ID, SCHEMA_VERSION, run_migrations
 from app.realtime.ws_hub import WSHub
 from app.runtime import AppContainer
 from app.world import map_service as map_service_module
@@ -615,11 +617,37 @@ def test_town_bg_full_three_state_lifecycle(tmp_path: Path) -> None:
         assert t3["bg_night_asset_id"] is None
         assert t3["time_of_day_override"] == "dusk"
 
-        # State 5: restore_preset_town_bg() from custom -> preset & GC old uploaded file (never deletes preset!)
-        rest2_resp = client.post("/api/map/assets/town-bg/restore-preset")
+        # State 5: SVG hides both bindings without changing the saved artwork.
+        night = client.post(
+            "/api/map/assets",
+            files={"file": ("night.png", _make_png((20, 30, 80)), "image/png")},
+            data={"role": "town_bg_night"},
+        ).json()
+        saved = night["map_config"]
+        assert saved["has_custom_bg"] is True
+        assert saved["bg_asset_id"] == custom_day_id
+        assert saved["bg_night_asset_id"] == night["asset_id"]
+        assets = container.settings.map_assets_dir
+        paths = [assets / f"{asset_id}.png" for asset_id in (custom_day_id, night["asset_id"])]
+        hidden = client.delete("/api/map/assets/town-bg").json()
+        assert hidden["bg_mode"] == "svg"
+        assert hidden["has_custom_bg"] is hidden["map_config"]["has_custom_bg"] is True
+        assert hidden["has_preset_bg"] is True
+        for key in ("bg_asset_id", "bg_image_url", "bg_night_asset_id", "bg_night_image_url"):
+            assert hidden["map_config"][key] is None
+        assert all(path.is_file() for path in paths)
+        restored = client.post("/api/map/assets/town-bg/restore-preset").json()
+        assert restored["bg_mode"] == "custom"
+        assert restored["map_config"] == saved
+
+        # Only an explicit reset should collect both uploads.
+        rest2_resp = client.post("/api/map/assets/town-bg/restore-preset?delete_custom=true")
         assert rest2_resp.status_code == 200
         rest2_body = rest2_resp.json()
         assert rest2_body["restored"] is True
+        assert rest2_body["has_custom_bg"] is False
+        assert not any(path.exists() for path in paths)
+        assert client.get(f"/api/map/assets/{PRESET_TOWN_BG_NIGHT_ID}").status_code == 200
         assert rest2_body["bg_mode"] == "preset"
         assert rest2_body["bg_cleared"] is False
         assert rest2_body["has_preset_bg"] is True
@@ -644,7 +672,8 @@ def test_town_bg_full_three_state_lifecycle(tmp_path: Path) -> None:
         assert up_night.json()["map_config"]["bg_night_asset_id"] == custom_night_id
 
         # State 7: clear_town_bg() from custom -> svg & cleans custom night asset
-        clr2 = client.delete("/api/map/assets/town-bg")
+        assert up_night.json()["map_config"]["has_custom_bg"] is True
+        clr2 = client.delete("/api/map/assets/town-bg?delete_custom=true")
         assert clr2.status_code == 200
         assert clr2.json()["bg_mode"] == "svg"
         assert clr2.json()["bg_cleared"] is True
@@ -707,3 +736,418 @@ def test_no_presets_available_falls_back_honestly_to_svg(
         assert clr["bg_mode"] == "svg"
         assert clr["bg_cleared"] is True
         assert clr["has_preset_bg"] is False
+        assert clr["has_custom_bg"] is True
+        (app.state.container.settings.map_assets_dir / f"{up.json()['asset_id']}.png").unlink()
+        assert client.get("/api/map/town").json()["map_config"]["has_custom_bg"] is False
+        restored = client.post("/api/map/assets/town-bg/restore-preset").json()
+        assert restored["has_custom_bg"] is False
+        assert restored["bg_mode"] == "svg"
+
+
+@pytest.mark.parametrize("missing_file", [False, True])
+def test_floorplan_view_preserves_custom_until_reset(tmp_path: Path, missing_file: bool) -> None:
+    app = _build_map_test_app(tmp_path)
+    with TestClient(app) as client:
+        _login(client)
+        url = "/api/map/assets/floorplan/home/1f"
+        upload = client.post(
+            "/api/map/assets",
+            data={"role": "place_floorplan", "target_id": "home", "floor_id": "1f"},
+            files={"file": ("plan.png", _make_png(), "image/png")},
+        )
+        assert upload.status_code == 200
+        path = app.state.container.settings.map_assets_dir / "floorplan_home_1f.png"
+        if missing_file:
+            path.unlink()
+        hidden = client.delete(url).json()
+        assert hidden["bg_mode"] == "svg"
+        assert hidden["image_url"] is None
+        assert hidden["has_custom"] is hidden["floor"]["has_custom"] is (not missing_file)
+        assert path.is_file() is (not missing_file)
+        restored = client.post(f"{url}/restore-preset").json()
+        if not missing_file:
+            assert restored["bg_mode"] == "custom"
+            assert restored["has_custom"] is True
+            assert restored["image_url"] == upload.json()["image_url"]
+            restored = client.post(f"{url}/restore-preset?delete_custom=true").json()
+        assert restored["bg_mode"] == "preset"
+        assert restored["has_custom"] is False
+        assert not path.exists()
+        assert client.get(restored["image_url"]).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 6. Concurrency: upload must never interleave with delete_custom
+# ---------------------------------------------------------------------------
+
+
+def _floorplan_custom_files(assets_dir: Path, stem: str) -> list[Path]:
+    """Every custom floorplan file present in the world asset dir (flat legacy layout included)."""
+    dirs = (assets_dir, assets_dir / "tide_town")
+    exts = ("png", "jpg", "jpeg", "webp", "gif")
+    return [d / f"{stem}.{ext}" for d in dirs for ext in exts if (d / f"{stem}.{ext}").is_file()]
+
+
+async def _read_floor(service: MapService, place_id: str, floor_id: str) -> dict[str, Any]:
+    """Resolve one floor exactly as the API does (DB floors_json + current disk state)."""
+    row = await service.db.fetchone("SELECT world_id, floors_json FROM town_places WHERE id = ?", (place_id,))
+    assert row is not None
+    world_id = str(row["world_id"] or "tide_town")
+    floors = map_service_module._resolve_place_floors(
+        service.settings, place_id, row["floors_json"], world_id=world_id
+    )
+    return next(f for f in floors if f["id"] == floor_id)
+
+
+async def _read_persisted_floor_entry(
+    service: MapService, place_id: str, floor_id: str
+) -> dict[str, Any]:
+    """Read the raw persisted town_places.floors_json entry for one floor (no disk resolution)."""
+    row = await service.db.fetchone(
+        "SELECT floors_json FROM town_places WHERE id = ?", (place_id,)
+    )
+    assert row is not None
+    assert row["floors_json"], f"floors_json for place_id={place_id} must not be empty"
+    parsed = map_service_module._parse_raw_floors_json(place_id, row["floors_json"])
+    return next(f for f in parsed if f["id"] == floor_id)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_floorplan_upload_and_delete_keep_db_and_disk_consistent(tmp_path: Path) -> None:
+    """A floorplan upload racing `delete_custom=True` must land on a coherent DB + disk state."""
+    cfg = Settings(data_dir=tmp_path / "data", admin_password="MapConcurrency!2026")
+    cfg.ensure_data_dirs()
+    db = Database(cfg.db_path)
+    await db.connect()
+    try:
+        await run_migrations(db)
+        service = MapService(db=db, settings=cfg, ws_hub=None)
+        place_id, floor_id = "home", "1f"
+        stem = f"floorplan_{place_id}_{floor_id}"
+
+        for round_idx in range(12):
+            pixel = (40 + round_idx, 140, 220)
+            upload = asyncio.create_task(
+                service.save_map_asset("plan.png", _make_png(pixel), role="place_floorplan", target_id=place_id, floor_id=floor_id)
+            )
+            clear = asyncio.create_task(service.clear_floorplan_asset(place_id, floor_id, delete_custom=True))
+            # No swallowed exceptions: a racing pair must both succeed, never "fail silently".
+            for res in await asyncio.gather(upload, clear):
+                assert not isinstance(res, BaseException), f"round={round_idx} unexpected error: {res!r}"
+
+            floor = await _read_floor(service, place_id, floor_id)
+            entry = await _read_persisted_floor_entry(service, place_id, floor_id)
+            files = _floorplan_custom_files(cfg.map_assets_dir, stem)
+
+            # DB view and disk must agree: 'custom' <=> the file really exists, and it is unique.
+            assert floor["has_custom"] is bool(files), f"round={round_idx} floor={floor} files={files}"
+            assert len(files) <= 1, f"round={round_idx} 残留多个自定义平面图文件：{files}"
+            if not files:
+                assert floor["bg_mode"] == "svg", f"round={round_idx} floor={floor}"
+                assert floor["bg_cleared"] is True
+                assert floor["image_url"] is None
+                assert entry["bg_cleared"] is True, f"round={round_idx} entry={entry}"
+                assert "custom_etag" not in entry, f"round={round_idx} entry={entry}"
+            else:
+                assert len(files) == 1, f"round={round_idx} files={files}"
+                assert floor["bg_mode"] == "custom", f"round={round_idx} floor={floor}"
+                assert floor["bg_cleared"] is False
+                assert entry["bg_cleared"] is False, f"round={round_idx} entry={entry}"
+                assert entry.get("custom_etag"), f"round={round_idx} entry={entry}"
+                assert floor["image_url"].split("?")[0] == f"/api/map/assets/{stem}.png"
+                raw, _mime, _etag = service.load_map_asset(f"{stem}.png")
+                assert raw == _make_png(pixel), f"round={round_idx} 读回的像素不是本轮上传内容"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_town_bg_upload_survives_lossless_clear(tmp_path: Path) -> None:
+    """A town_bg upload must never be overwritten by a concurrent `clear_town_bg(delete_custom=False)`."""
+    cfg = Settings(data_dir=tmp_path / "data", admin_password="MapConcurrency!2026")
+    cfg.ensure_data_dirs()
+    db = Database(cfg.db_path)
+    await db.connect()
+    try:
+        await run_migrations(db)
+        service = MapService(db=db, settings=cfg, ws_hub=None)
+
+        for round_idx in range(12):
+            upload = asyncio.create_task(
+                service.save_map_asset("bg.png", _make_png((230, 120, 40)), role="town_bg")
+            )
+            clear = asyncio.create_task(service.clear_town_bg(delete_custom=False))
+            uploaded, cleared = await asyncio.gather(upload, clear)
+            assert not isinstance(uploaded, BaseException), f"round={round_idx} upload failed: {uploaded!r}"
+            assert not isinstance(cleared, BaseException), f"round={round_idx} clear failed: {cleared!r}"
+            assert cleared["bg_mode"] == "svg"
+
+            asset_id = uploaded["asset_id"]
+            # The freshly uploaded custom bg binding must still be persisted (no lost read-modify-write).
+            map_config = await service.get_map_config()
+            # The persisted raw binding must be exactly this round's upload, never a previous one.
+            raw_config = await service._load_raw_map_config()
+            assert raw_config["bg_asset_id"] == asset_id, (
+                f"round={round_idx} raw_config={raw_config} uploaded={asset_id}"
+            )
+            assert map_config["has_custom_bg"] is True, f"round={round_idx} map_config={map_config}"
+            if map_config["bg_cleared"] is True:
+                # The lossless clear committed AFTER the upload: the custom binding is retained
+                # ("keep day/night bindings while hidden") but the SVG view masks it.
+                assert map_config["bg_mode"] == "svg", f"round={round_idx} map_config={map_config}"
+                assert map_config["bg_asset_id"] is None, (
+                    f"round={round_idx} map_config={map_config} uploaded={asset_id}"
+                )
+                restored = await service.restore_preset_town_bg(delete_custom=False)
+                assert restored["bg_mode"] == "custom", f"round={round_idx} restored={restored}"
+                assert restored["map_config"]["bg_asset_id"] == asset_id, (
+                    f"round={round_idx} restored={restored} uploaded={asset_id}"
+                )
+            else:
+                # The upload committed AFTER the clear: it re-opens the custom bg view.
+                assert map_config["bg_mode"] == "custom", f"round={round_idx} map_config={map_config}"
+                assert map_config["bg_asset_id"] == asset_id, (
+                    f"round={round_idx} map_config={map_config} uploaded={asset_id}"
+                )
+            # Only the newest upload is bound; its file must exist and must never have been GC'd.
+            referenced = service.resolve_map_asset(asset_id)
+            assert referenced[0].is_file(), f"round={round_idx} asset file was deleted: {referenced[0]}"
+        raw_config = await service._load_raw_map_config()
+        assert raw_config["bg_asset_id"] is not None
+        assert service.resolve_map_asset(raw_config["bg_asset_id"])[0].is_file()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_update_map_config_and_town_bg_upload_do_not_clobber_each_other(
+    tmp_path: Path,
+) -> None:
+    """`update_map_config` must not clobber a racing town_bg upload's binding (and vice versa)."""
+    cfg = Settings(data_dir=tmp_path / "data", admin_password="MapConcurrency!2026")
+    cfg.ensure_data_dirs()
+    db = Database(cfg.db_path)
+    await db.connect()
+    try:
+        await run_migrations(db)
+        service = MapService(db=db, settings=cfg, ws_hub=None)
+
+        for round_idx in range(12):
+            day_prompt = f"round-{round_idx} 白天色调"
+            override = "dusk" if round_idx % 2 == 0 else "morning"
+            upload = asyncio.create_task(
+                service.save_map_asset("bg.png", _make_png((230, 120, 40)), role="town_bg")
+            )
+            config_update = asyncio.create_task(
+                service.update_map_config(time_of_day_override=override, day_prompt=day_prompt)
+            )
+            uploaded, updated = await asyncio.gather(upload, config_update)
+            assert not isinstance(uploaded, BaseException), f"round={round_idx} upload failed: {uploaded!r}"
+            assert not isinstance(updated, BaseException), f"round={round_idx} config failed: {updated!r}"
+
+            asset_id = uploaded["asset_id"]
+            raw_config = await service._load_raw_map_config()
+            # Neither side of the race may lose its write: both the new asset binding AND the
+            # new prompt/override must survive in the same persisted config.
+            assert raw_config["bg_asset_id"] == asset_id, (
+                f"round={round_idx} lost bg_asset_id: raw_config={raw_config} uploaded={asset_id}"
+            )
+            assert raw_config["day_prompt"] == day_prompt, (
+                f"round={round_idx} lost day_prompt: raw_config={raw_config} expected={day_prompt!r}"
+            )
+            assert raw_config["time_of_day_override"] == override, (
+                f"round={round_idx} lost time_of_day_override: raw_config={raw_config}"
+            )
+            assert service.resolve_map_asset(asset_id)[0].is_file(), (
+                f"round={round_idx} uploaded asset file was deleted"
+            )
+
+        final_config = await service.get_map_config()
+        assert final_config["bg_asset_id"] is not None
+        assert final_config["day_prompt"] == "round-11 白天色调"
+        assert final_config["time_of_day_override"] == "morning"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_load_raw_map_config_waits_for_world_switch_transaction_commit(
+    tmp_path: Path,
+) -> None:
+    """P1-03-B: map_config reads must never see an uncommitted mid-switch state.
+
+    ``WorldService.switch_world`` updates ``active_world_id`` and ``town_map_config`` in two
+    statements inside one ``write_transaction`` on the SAME aiosqlite connection that
+    ``MapService`` reads from. Before the fix, a plain ``db.fetchall`` read the committed
+    A-mirror paired with the uncommitted ``active_world_id = B`` (cross-world pollution).
+    """
+    cfg = Settings(data_dir=tmp_path / "data", admin_password="MapConcurrency!2026")
+    cfg.ensure_data_dirs()
+    db = Database(cfg.db_path)
+    await db.connect()
+    try:
+        await run_migrations(db)
+        service = MapService(db=db, settings=cfg, ws_hub=None)
+
+        world_a = BUILTIN_TIDE_TOWN_WORLD_ID
+        world_b = "custom_world_b"
+        now = utc_now_iso()
+        cfg_a = {"day_prompt": "WORLD_A_ONLY", "bg_cleared": False}
+        cfg_b = {"day_prompt": "WORLD_B_ONLY", "bg_cleared": False}
+        payload_a = json.dumps(cfg_a, ensure_ascii=False)
+        payload_b = json.dumps(cfg_b, ensure_ascii=False)
+
+        async with db.write_transaction() as conn:
+            await conn.execute(
+                "UPDATE worlds SET map_config_json = ?, updated_at = ? WHERE id = ?",
+                (payload_a, now, world_a),
+            )
+            await conn.execute(
+                """
+                INSERT INTO worlds (
+                  id, name, badge_char, subtitle, genre_style, theme_key,
+                  world_prompt, visual_style_prompt, map_negative_prompt, map_config_json,
+                  rules_json, is_builtin, sort_order, created_at, updated_at
+                ) VALUES (?, ?, 'B', '', 'slice_of_life', 'warm_paper', '', '', '', ?, '{}', 0, 1, ?, ?)
+                """,
+                (world_b, "自定义世界 B", payload_b, now, now),
+            )
+            for cfg_key, cfg_payload in (
+                ("active_world_id", json.dumps(world_a)),
+                ("town_map_config", payload_a),
+            ):
+                await conn.execute(
+                    """
+                    INSERT INTO system_config (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (cfg_key, cfg_payload, now),
+                )
+
+        started = asyncio.Event()
+        reader_started = asyncio.Event()
+        load_task: asyncio.Task[dict[str, Any]] | None = None
+
+        async def _reader() -> dict[str, Any]:
+            reader_started.set()
+            return await service._load_raw_map_config(world_id=world_b)
+
+        async def _wait_for_reader_blocked(task: asyncio.Task[dict[str, Any]]) -> None:
+            """Deterministically wait until the reader is parked on db._write_lock."""
+            await reader_started.wait()
+            waiters = getattr(db._write_lock, "_waiters", None)
+            for _ in range(100):
+                if waiters and any(not w.done() for w in list(waiters)):
+                    return
+                await asyncio.sleep(0)
+            raise AssertionError(
+                f"reader never parked on db._write_lock: done={task.done()} "
+                f"waiters={getattr(db._write_lock, '_waiters', None)!r}"
+            )
+
+        async with db.write_transaction() as conn:
+            # Half-done switch: active_world_id already points at B, but town_map_config is
+            # still world A's mirror (exactly what switch_world's step 3 does, uncommitted).
+            await conn.execute(
+                """
+                INSERT INTO system_config (key, value_json, updated_at)
+                VALUES ('active_world_id', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (json.dumps(world_b), now),
+            )
+            started.set()
+            await started.wait()
+            load_task = asyncio.create_task(_reader())
+            await _wait_for_reader_blocked(load_task)
+            # The reader must block on the open write transaction instead of dirty-reading
+            # world A's town_map_config mirror through the shared connection.
+            assert not load_task.done(), (
+                f"load_raw_map_config dirty-read while a world switch was uncommitted: "
+                f"{load_task.result() if load_task.done() else None!r}"
+            )
+            await conn.execute(
+                """
+                INSERT INTO system_config (key, value_json, updated_at)
+                VALUES ('town_map_config', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (payload_b, now),
+            )
+        # Transaction committed: the waiting reader now sees world B's own config.
+        loaded = await load_task
+        assert loaded["day_prompt"] == "WORLD_B_ONLY", loaded
+        assert (await service.get_map_config(world_id=world_b))["day_prompt"] == "WORLD_B_ONLY"
+        assert (await service.get_map_config(world_id=world_a))["day_prompt"] == "WORLD_A_ONLY"
+
+        # --- Rollback scenario -------------------------------------------------------
+        # active_world_id is temporarily switched to B inside a transaction that then rolls
+        # back. A `get_map_config()` that resolves the default world id OUTSIDE
+        # db._write_lock would observe the uncommitted B and return world B's config.
+        # The commit above left active_world_id = B and town_map_config = B behind, so restore
+        # both to world A in a committed transaction before starting the rollback scenario.
+        async with db.write_transaction() as conn:
+            for cfg_key, cfg_payload in (
+                ("active_world_id", json.dumps(world_a)),
+                ("town_map_config", payload_a),
+            ):
+                await conn.execute(
+                    """
+                    INSERT INTO system_config (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (cfg_key, cfg_payload, now),
+                )
+        assert await service.get_active_world_id() == BUILTIN_TIDE_TOWN_WORLD_ID, (
+            "rollback scenario must start from world A as the active world"
+        )
+
+        switch_wid_started = asyncio.Event()
+        default_reader_started = asyncio.Event()
+        default_task: asyncio.Task[dict[str, Any]] | None = None
+
+        async def _default_reader() -> dict[str, Any]:
+            default_reader_started.set()
+            return await service.get_map_config()
+
+        async def _wait_for_default_reader_blocked(task: asyncio.Task[dict[str, Any]]) -> None:
+            await default_reader_started.wait()
+            waiters = getattr(db._write_lock, "_waiters", None)
+            for _ in range(100):
+                if waiters and any(not w.done() for w in list(waiters)):
+                    return
+                await asyncio.sleep(0)
+            raise AssertionError(
+                f"get_map_config never parked on db._write_lock: done={task.done()} "
+                f"waiters={getattr(db._write_lock, '_waiters', None)!r}"
+            )
+
+        with pytest.raises(RuntimeError, match="forced world-switch rollback"):
+            async with db.write_transaction() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO system_config (key, value_json, updated_at)
+                    VALUES ('active_world_id', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (json.dumps(world_b), now),
+                )
+                switch_wid_started.set()
+                await switch_wid_started.wait()
+                default_task = asyncio.create_task(_default_reader())
+                await _wait_for_default_reader_blocked(default_task)
+                assert not default_task.done(), (
+                    f"get_map_config read an uncommitted active_world_id: "
+                    f"{default_task.result() if default_task.done() else None!r}"
+                )
+                raise RuntimeError("forced world-switch rollback")
+
+        assert default_task is not None
+        rolled_back = await default_task
+        assert rolled_back["day_prompt"] == "WORLD_A_ONLY", rolled_back
+        assert (await service._load_raw_map_config())["day_prompt"] == "WORLD_A_ONLY"
+        assert await service.get_active_world_id() == world_a
+    finally:
+        await db.close()

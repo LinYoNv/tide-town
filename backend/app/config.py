@@ -9,7 +9,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 DEFAULT_WALK_SECONDS_PER_HOP: float = 5.0
 DEFAULT_DRESS_TIDY_SECONDS: float = 10.0
 DEFAULT_DRESS_CHANGE_SECONDS: float = 18.0

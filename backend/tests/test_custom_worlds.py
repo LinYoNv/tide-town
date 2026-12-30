@@ -2996,11 +2996,44 @@ async def test_regression_worldbook_rest_api_scope_world_id_crud_list_and_test(
 
 
 @pytest.mark.asyncio
+async def test_custom_world_floorplan_restore_without_preset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _open_test_app(tmp_path, monkeypatch) as (_app, container, client, headers):
+        imported = await client.post(
+            "/api/worlds/import?activate=true",
+            json=_make_cyber_world_pack(world_id="cyber_floor", with_assets=True),
+            headers=headers,
+        )
+        assert imported.status_code == 200
+        url = "/api/map/assets/floorplan/neon_loft/1f"
+        path = container.settings.map_assets_dir / "cyber_floor" / "floorplan_neon_loft_1f.png"
+        hidden = (await client.delete(url, headers=headers)).json()
+        assert hidden["bg_mode"] == "svg"
+        assert hidden["has_custom"] is True
+        assert hidden["has_preset"] is False
+        assert path.is_file()
+        restored = (await client.post(f"{url}/restore-preset", headers=headers)).json()
+        assert restored["bg_mode"] == "custom"
+        assert restored["has_custom"] is True
+        assert (await client.get(restored["image_url"], headers=headers)).content == path.read_bytes()
+
+        reset = await client.post(f"{url}/restore-preset?delete_custom=true", headers=headers)
+        assert reset.status_code == 404
+        assert reset.json()["error"]["code"] == "ERR_FLOORPLAN_PRESET_NOT_FOUND"
+        assert path.is_file()
+        deleted = (await client.delete(f"{url}?delete_custom=true", headers=headers)).json()
+        assert deleted["has_custom"] is False
+        assert not path.exists()
+        missing = await client.post(f"{url}/restore-preset", headers=headers)
+        assert missing.status_code == 404
+        assert missing.json()["error"]["code"] == "ERR_FLOORPLAN_PRESET_NOT_FOUND"
+
+
+@pytest.mark.asyncio
 async def test_regression_inactive_world_clear_town_bg_gc_and_tide_town_restore_preset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """[P1-4] Inactive world DELETE town-bg?world_id=... GCs disk files; inactive tide_town restores preset."""
+    """[P1-4] Inactive world DELETE only collects uploads on explicit request; inactive tide_town restores preset."""
     async with _open_test_app(tmp_path, monkeypatch) as (_app, container, client, headers):
         # 1. Clear active tide_town overview -> svg mode
         clr_tt = await client.delete("/api/map/assets/town-bg", headers=headers)
@@ -3034,7 +3067,7 @@ async def test_regression_inactive_world_clear_town_bg_gc_and_tide_town_restore_
         pngs_before = list(inactive_dir.glob("*.png"))
         assert len(pngs_before) == 1
 
-        # 4. DELETE /api/map/assets/town-bg?world_id=cyber_inactive GCs its disk PNG without touching active world
+        # 4. Toggle the inactive world without losing its upload, then explicitly delete it.
         clr_inactive = await client.delete(
             "/api/map/assets/town-bg",
             params={"world_id": "cyber_inactive"},
@@ -3043,7 +3076,22 @@ async def test_regression_inactive_world_clear_town_bg_gc_and_tide_town_restore_
         assert clr_inactive.status_code == 200
         assert clr_inactive.json()["cleared"] is True
         assert clr_inactive.json()["bg_mode"] == "svg"
-        assert list(inactive_dir.glob("*.png")) == []  # disk file GC'd!
+        assert clr_inactive.json()["has_custom_bg"] is True
+        assert pngs_before[0].is_file()
+        restored = await client.post(
+            "/api/map/assets/town-bg/restore-preset",
+            params={"world_id": "cyber_inactive"},
+            headers=headers,
+        )
+        assert restored.json()["bg_mode"] == "custom"
+        assert restored.json()["map_config"] == up_inactive.json()["map_config"]
+        deleted = await client.delete(
+            "/api/map/assets/town-bg",
+            params={"world_id": "cyber_inactive", "delete_custom": True},
+            headers=headers,
+        )
+        assert deleted.json()["has_custom_bg"] is False
+        assert not pngs_before[0].exists()
 
         # Active cyber_active remains untouched in custom mode
         active_town = (await client.get("/api/map/town", headers=headers)).json()

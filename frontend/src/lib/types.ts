@@ -745,6 +745,8 @@ export interface PlaceFloor {
   sort_order: number;
   image_url: string | null;
   has_preset: boolean;
+  /** True when a custom floorplan file exists on disk (even while hidden in SVG mode). */
+  has_custom?: boolean;
   bg_mode: MapBgMode;
   bg_cleared?: boolean;
   floorplan_prompt?: string;
@@ -772,6 +774,8 @@ export interface FloorplanAssetResponse {
   bg_mode: MapBgMode;
   bg_cleared: boolean;
   has_preset: boolean;
+  /** True when the floor still owns a custom floorplan file on disk. */
+  has_custom?: boolean;
   image_url: string | null;
   floor: PlaceFloor;
   floors: PlaceFloor[];
@@ -787,6 +791,8 @@ export interface MapConfig {
   night_prompt?: string;
   bg_cleared?: boolean;
   has_preset_bg?: boolean;
+  /** True when a custom town background file exists on disk (even while hidden in SVG mode). */
+  has_custom_bg?: boolean;
   bg_mode?: MapBgMode;
 }
 
@@ -934,6 +940,8 @@ export interface MapAssetUploadResponse {
   bg_cleared?: boolean;
   has_preset_bg?: boolean;
   has_preset?: boolean;
+  has_custom_bg?: boolean;
+  has_custom?: boolean;
   map_config?: MapConfig;
   floor?: PlaceFloor;
   floors?: PlaceFloor[];

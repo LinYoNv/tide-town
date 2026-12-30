@@ -1845,6 +1845,7 @@ function normalizePlaceFloor(raw: Record<string, unknown>, fallbackIndex = 0): P
   const imageUrl =
     typeof raw.image_url === 'string' && raw.image_url.trim() ? raw.image_url.trim() : null;
   const hasPreset = Boolean(raw.has_preset);
+  const hasCustom = typeof raw.has_custom === 'boolean' ? raw.has_custom : undefined;
   const bgCleared = typeof raw.bg_cleared === 'boolean' ? raw.bg_cleared : undefined;
   const rawBgMode = raw.bg_mode;
   const bgMode: MapBgMode =
@@ -1863,6 +1864,7 @@ function normalizePlaceFloor(raw: Record<string, unknown>, fallbackIndex = 0): P
     sort_order: sortOrder,
     image_url: imageUrl,
     has_preset: hasPreset,
+    has_custom: hasCustom,
     bg_mode: bgMode,
     bg_cleared: bgCleared,
     floorplan_prompt: typeof raw.floorplan_prompt === 'string' ? raw.floorplan_prompt : '',
@@ -2002,6 +2004,7 @@ export function normalizeMapConfig(raw: unknown): MapConfig {
       : undefined;
   const bgCleared = typeof obj.bg_cleared === 'boolean' ? obj.bg_cleared : undefined;
   const hasPresetBg = typeof obj.has_preset_bg === 'boolean' ? obj.has_preset_bg : undefined;
+  const hasCustomBg = typeof obj.has_custom_bg === 'boolean' ? obj.has_custom_bg : undefined;
   return {
     bg_asset_id: typeof obj.bg_asset_id === 'string' && obj.bg_asset_id ? obj.bg_asset_id : null,
     bg_image_url: typeof obj.bg_image_url === 'string' && obj.bg_image_url ? obj.bg_image_url : null,
@@ -2018,6 +2021,7 @@ export function normalizeMapConfig(raw: unknown): MapConfig {
     night_prompt: typeof obj.night_prompt === 'string' ? obj.night_prompt : '',
     bg_cleared: bgCleared,
     has_preset_bg: hasPresetBg,
+    has_custom_bg: hasCustomBg,
     bg_mode: bgMode,
   };
 }
@@ -2682,6 +2686,9 @@ function normalizeMapAssetUploadResponse(
     has_preset_bg:
       typeof raw.has_preset_bg === 'boolean' ? raw.has_preset_bg : mapConfig?.has_preset_bg,
     has_preset: typeof raw.has_preset === 'boolean' ? raw.has_preset : floor?.has_preset,
+    has_custom_bg:
+      typeof raw.has_custom_bg === 'boolean' ? raw.has_custom_bg : mapConfig?.has_custom_bg,
+    has_custom: typeof raw.has_custom === 'boolean' ? raw.has_custom : floor?.has_custom,
     map_config: mapConfig,
     floor,
     floors,
@@ -2702,6 +2709,7 @@ function normalizeFloorplanAssetResponse(
             id: raw.floor_id ?? fallbackFloorId,
             image_url: raw.image_url,
             has_preset: raw.has_preset,
+            has_custom: raw.has_custom,
             bg_mode: raw.bg_mode,
             bg_cleared: raw.bg_cleared,
           }));
@@ -2719,6 +2727,7 @@ function normalizeFloorplanAssetResponse(
     bg_cleared:
       typeof raw.bg_cleared === 'boolean' ? raw.bg_cleared : Boolean(floorRaw.bg_cleared),
     has_preset: typeof raw.has_preset === 'boolean' ? raw.has_preset : floorRaw.has_preset,
+    has_custom: typeof raw.has_custom === 'boolean' ? raw.has_custom : floorRaw.has_custom,
     image_url:
       typeof raw.image_url === 'string'
         ? raw.image_url
@@ -2890,6 +2899,20 @@ export async function clearPlaceCover(
   };
 }
 
+/** `?delete_custom=true` suffix — omitted by default so map bg switches stay lossless. */
+function deleteCustomQuery(opts?: { deleteCustom?: boolean }): string {
+  return opts?.deleteCustom === true ? '?delete_custom=true' : '';
+}
+
+/** Town-bg query string: optional `world_id` plus opt-in `delete_custom=true`. */
+function buildTownBgQuery(worldId?: string, opts?: { deleteCustom?: boolean }): string {
+  const qs = new URLSearchParams();
+  if (worldId?.trim()) qs.set('world_id', worldId.trim());
+  if (opts?.deleteCustom === true) qs.set('delete_custom', 'true');
+  const str = qs.toString();
+  return str ? `?${str}` : '';
+}
+
 export async function clearRoomBg(
   roomId: string,
 ): Promise<{ cleared: boolean; room_id: string; room: Room }> {
@@ -2907,9 +2930,10 @@ export async function clearRoomBg(
 export async function clearFloorplanAsset(
   placeId: string,
   floorId: string,
+  opts?: { deleteCustom?: boolean },
 ): Promise<FloorplanAssetResponse> {
   const raw = await apiRequest<Record<string, unknown>>(
-    `/api/map/assets/floorplan/${encodeURIComponent(placeId)}/${encodeURIComponent(floorId)}`,
+    `/api/map/assets/floorplan/${encodeURIComponent(placeId)}/${encodeURIComponent(floorId)}${deleteCustomQuery(opts)}`,
     { method: 'DELETE' },
   );
   return normalizeFloorplanAssetResponse(raw, placeId, floorId);
@@ -2918,9 +2942,10 @@ export async function clearFloorplanAsset(
 export async function restorePresetFloorplan(
   placeId: string,
   floorId: string,
+  opts?: { deleteCustom?: boolean },
 ): Promise<FloorplanAssetResponse> {
   const raw = await apiRequest<Record<string, unknown>>(
-    `/api/map/assets/floorplan/${encodeURIComponent(placeId)}/${encodeURIComponent(floorId)}/restore-preset`,
+    `/api/map/assets/floorplan/${encodeURIComponent(placeId)}/${encodeURIComponent(floorId)}/restore-preset${deleteCustomQuery(opts)}`,
     { method: 'POST' },
   );
   return normalizeFloorplanAssetResponse(raw, placeId, floorId);
@@ -4582,15 +4607,16 @@ export const api = {
   clearFloorplanAsset,
   restorePresetFloorplan,
 
-  clearTownBg: async (worldId?: string): Promise<{
+  clearTownBg: async (worldId?: string, opts?: { deleteCustom?: boolean }): Promise<{
     ok?: boolean;
     cleared: boolean;
     bg_mode?: MapBgMode;
     bg_cleared?: boolean;
     has_preset_bg?: boolean;
+    has_custom_bg?: boolean;
     map_config: MapConfig;
   }> => {
-    const qs = worldId?.trim() ? `?world_id=${encodeURIComponent(worldId.trim())}` : '';
+    const qs = buildTownBgQuery(worldId, opts);
     const raw = await apiRequest<Record<string, unknown>>(`/api/map/assets/town-bg${qs}`, {
       method: 'DELETE',
     });
@@ -4607,18 +4633,20 @@ export const api = {
       bg_mode: mapConfig.bg_mode,
       bg_cleared: mapConfig.bg_cleared,
       has_preset_bg: mapConfig.has_preset_bg,
+      has_custom_bg: mapConfig.has_custom_bg,
       map_config: mapConfig,
     };
   },
 
-  restorePresetTownBg: async (worldId?: string): Promise<{
+  restorePresetTownBg: async (worldId?: string, opts?: { deleteCustom?: boolean }): Promise<{
     restored: boolean;
     bg_mode?: MapBgMode;
     bg_cleared?: boolean;
     has_preset_bg?: boolean;
+    has_custom_bg?: boolean;
     map_config: MapConfig;
   }> => {
-    const qs = worldId?.trim() ? `?world_id=${encodeURIComponent(worldId.trim())}` : '';
+    const qs = buildTownBgQuery(worldId, opts);
     const raw = await apiRequest<Record<string, unknown>>(
       `/api/map/assets/town-bg/restore-preset${qs}`,
       { method: 'POST' },
@@ -4629,6 +4657,7 @@ export const api = {
       bg_mode: mapConfig.bg_mode,
       bg_cleared: mapConfig.bg_cleared,
       has_preset_bg: mapConfig.has_preset_bg,
+      has_custom_bg: mapConfig.has_custom_bg,
       map_config: mapConfig,
     };
   },

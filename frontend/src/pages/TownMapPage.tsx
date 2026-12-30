@@ -113,6 +113,59 @@ const DEFAULT_PLACE_FLOOR: PlaceFloor = {
   bg_mode: 'svg',
 };
 
+/**
+ * Pending destructive map-background action. Every entry here physically deletes
+ * custom / AI generated image files from disk, so it is guarded by a confirm dialog.
+ */
+type MapBgDestructiveConfirm =
+  | { kind: 'town-bg-restore-preset'; worldId: string; worldName: string }
+  | { kind: 'town-bg-delete-custom'; worldId: string; worldName: string }
+  | {
+      kind: 'floorplan-restore-preset';
+      worldId: string;
+      worldName: string;
+      placeId: string;
+      floorId: string;
+      floorLabel: string;
+    }
+  | {
+      kind: 'floorplan-delete-custom';
+      worldId: string;
+      worldName: string;
+      placeId: string;
+      floorId: string;
+      floorLabel: string;
+    };
+
+const MAP_BG_CONFIRM_COPY: Record<
+  MapBgDestructiveConfirm['kind'],
+  { title: string; description: string; confirmLabel: string }
+> = {
+  'town-bg-restore-preset': {
+    title: '恢复内置水彩底图？',
+    description:
+      '恢复内置水彩底图将永久删除当前自定义/AI 生成的全景底图文件（日间与夜间），此操作无法撤销。',
+    confirmLabel: '删除并恢复水彩底图',
+  },
+  'town-bg-delete-custom': {
+    title: '删除自定义全景底图？',
+    description:
+      '将永久删除当前自定义/AI 生成的全景底图文件（日间与夜间），此操作无法撤销。',
+    confirmLabel: '永久删除底图文件',
+  },
+  'floorplan-restore-preset': {
+    title: '恢复内置水彩平面图？',
+    description:
+      '恢复内置水彩平面图将永久删除该楼层当前自定义/AI 生成的平面图文件，此操作无法撤销。',
+    confirmLabel: '删除并恢复水彩平面图',
+  },
+  'floorplan-delete-custom': {
+    title: '删除自定义平面图？',
+    description: '将永久删除该楼层当前自定义/AI 生成的平面图文件，此操作无法撤销。',
+    confirmLabel: '永久删除平面图文件',
+  },
+};
+
 function getSortedPlaceFloors(floors?: PlaceFloor[] | null): PlaceFloor[] {
   if (floors && floors.length > 0) {
     return [...floors].sort((a, b) => a.sort_order - b.sort_order);
@@ -229,6 +282,11 @@ export function TownMapPage() {
 
   const worldName = activeWorld?.name || '潮汐小镇';
   const worldShortName = activeWorld && !activeWorld.is_builtin ? activeWorld.name : '小镇';
+  // Frozen target world for every destructive map-asset action: a missing id must never
+  // fall back to "whatever world the backend considers active right now".
+  const currentWorldId = activeWorld?.id ?? null;
+  const currentWorldIdRef = useRef<string | null>(currentWorldId);
+  currentWorldIdRef.current = currentWorldId;
   const [customWorldBannerDismissed, setCustomWorldBannerDismissed] = useState<boolean>(
     readStoredCustomWorldBannerDismissed,
   );
@@ -271,6 +329,10 @@ export function TownMapPage() {
   const [uploadingBg, setUploadingBg] = useState(false);
   const [clearingBg, setClearingBg] = useState(false);
   const [restoringPresetBg, setRestoringPresetBg] = useState(false);
+  // Destructive map-bg confirmation (physically deletes custom / AI generated files)
+  const [bgConfirm, setBgConfirm] = useState<MapBgDestructiveConfirm | null>(null);
+  const [bgConfirmBusy, setBgConfirmBusy] = useState(false);
+  const bgConfirmDialogRef = useRef<HTMLDialogElement | null>(null);
   const [savingPlaceId, setSavingPlaceId] = useState<string | null>(null);
   const [movingRoomId, setMovingRoomId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -283,6 +345,8 @@ export function TownMapPage() {
   const spaceCloseBtnRef = useRef<HTMLButtonElement | null>(null);
   const spaceClosingByPropRef = useRef(false);
   const spaceDialogTitleId = useId();
+  const bgConfirmTitleId = useId();
+  const bgConfirmDescId = useId();
   const spaceFileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingUploadRef = useRef<PendingAssetUpload | null>(null);
   const [uploadingAssetKey, setUploadingAssetKey] = useState<string | null>(null);
@@ -367,6 +431,8 @@ export function TownMapPage() {
     }
     return 'custom';
   }, [mapConfig, hasPresetBg]);
+  // Custom town/floorplan files may sit hidden on disk while the flat SVG view is active.
+  const hasCustomBg = Boolean(mapConfig.has_custom_bg || bgMode === 'custom');
   const bgActionBusy = uploadingBg || clearingBg || restoringPresetBg;
 
   // Fallback synthesis from global store if /api/map/town hasn't returned yet
@@ -751,6 +817,25 @@ export function TownMapPage() {
     };
   }, []);
 
+  // Open / close the destructive map-bg confirm dialog as a real modal (ESC + backdrop close).
+  useEffect(() => {
+    const dialog = bgConfirmDialogRef.current;
+    if (!dialog) return;
+    if (bgConfirm && !dialog.open) {
+      dialog.showModal();
+    } else if (!bgConfirm && dialog.open) {
+      dialog.close('');
+    }
+  }, [bgConfirm]);
+
+  // A destructive confirmation was frozen against one world. If the active world changes
+  // while the dialog is open, drop the pending action instead of executing it cross-world.
+  useEffect(() => {
+    setBgConfirm((pending) =>
+      pending && pending.worldId !== (currentWorldId ?? pending.worldId) ? null : pending,
+    );
+  }, [currentWorldId]);
+
   const currentLoc = useMemo(() => {
     const fromStore = findRoomMeta(storePlaces, effectiveUserRoomId);
     if (fromStore) {
@@ -981,27 +1066,37 @@ export function TownMapPage() {
     }
   };
 
-  const handleRestorePresetBg = async () => {
+  const handleRestorePresetBg = async (deleteCustom = false, targetWorldId?: string) => {
+    const wid = targetWorldId || currentWorldId;
+    if (deleteCustom && !wid) {
+      pushToast({ type: 'error', message: '当前世界标识缺失，已阻止破坏性恢复预设' });
+      return;
+    }
     setRestoringPresetBg(true);
     const readToken = beginTodOverrideRead();
     try {
-      const res = await api.restorePresetTownBg();
-      if (res.map_config) {
-        const hasTod = 'time_of_day_override' in res.map_config;
-        const adoptedOverride = hasTod
-          ? commitHttpMapTodOverride(res.map_config.time_of_day_override ?? null, {
-              ...readToken,
-              worldId: readToken.startWorldId,
-            })
-          : useAppStore.getState().mapTodOverride;
-        setMapConfig(
-          hasTod
-            ? { ...res.map_config, time_of_day_override: adoptedOverride }
-            : res.map_config,
-        );
+      const res = await api.restorePresetTownBg(wid ?? undefined, { deleteCustom });
+      if (currentWorldIdRef.current === (wid ?? currentWorldId)) {
+        if (res.map_config) {
+          const hasTod = 'time_of_day_override' in res.map_config;
+          const adoptedOverride = hasTod
+            ? commitHttpMapTodOverride(res.map_config.time_of_day_override ?? null, {
+                ...readToken,
+                worldId: readToken.startWorldId,
+              })
+            : useAppStore.getState().mapTodOverride;
+          setMapConfig(
+            hasTod
+              ? { ...res.map_config, time_of_day_override: adoptedOverride }
+              : res.map_config,
+          );
+        }
+        pushToast({
+          type: 'success',
+          message: res.bg_mode === 'custom' ? '已恢复自定义底图' : '已恢复手绘水彩底图',
+        });
+        await fetchTownMap(true);
       }
-      pushToast({ type: 'success', message: '已恢复手绘水彩底图' });
-      await fetchTownMap(true);
     } catch (err) {
       pushApiError(err, '恢复水彩底图失败');
     } finally {
@@ -1009,24 +1104,38 @@ export function TownMapPage() {
     }
   };
 
-  const handleClearBg = async () => {
+  const handleClearBg = async (deleteCustom = false, targetWorldId?: string) => {
+    const wid = targetWorldId || currentWorldId;
+    if (deleteCustom && !wid) {
+      pushToast({ type: 'error', message: '当前世界标识缺失，已阻止破坏性删除底图' });
+      return;
+    }
     setClearingBg(true);
     try {
-      await api.clearTownBg();
-      setMapConfig((prev) => ({
-        ...prev,
-        bg_asset_id: null,
-        bg_image_url: null,
-        bg_night_asset_id: null,
-        bg_night_image_url: null,
-        bg_cleared: true,
-        bg_mode: 'svg',
-      }));
-      pushToast({
-        type: 'success',
-        message: '已切换为扁平矢量底图（可随时点「恢复水彩底图」切回）',
-      });
-      await fetchTownMap(true);
+      const res = await api.clearTownBg(wid ?? undefined, { deleteCustom });
+      if (currentWorldIdRef.current === (wid ?? currentWorldId)) {
+        const keptCustomBg = Boolean(res.has_custom_bg ?? hasCustomBg) && !deleteCustom;
+        setMapConfig((prev) => ({
+          ...prev,
+          ...(res.map_config ?? {}),
+          bg_asset_id: null,
+          bg_image_url: null,
+          bg_night_asset_id: null,
+          bg_night_image_url: null,
+          bg_cleared: true,
+          bg_mode: 'svg',
+          has_custom_bg: keptCustomBg,
+        }));
+        pushToast({
+          type: 'success',
+          message: deleteCustom
+            ? '已删除自定义底图并切回扁平矢量底图'
+            : keptCustomBg
+              ? '已切换为扁平矢量底图（自定义底图已保留，可随时点「恢复自定义底图」切回）'
+              : '已切换为扁平矢量底图（可随时点「恢复水彩底图」切回）',
+        });
+        await fetchTownMap(true);
+      }
     } catch (err) {
       pushApiError(err, '切换扁平底图失败');
     } finally {
@@ -1129,15 +1238,22 @@ export function TownMapPage() {
     pid: string,
     fid: string,
     floorLabel?: string,
+    deleteCustom = false,
   ) => {
     const key = `${pid}:${fid}:restore`;
     setFloorplanBusyKey(key);
     try {
-      const res = await api.restorePresetFloorplan(pid, fid);
+      const res = await api.restorePresetFloorplan(pid, fid, { deleteCustom });
       if (res.floors && res.floors.length > 0) {
         applyPlaceFloorsUpdate(pid, res.floors);
       }
-      pushToast({ type: 'success', message: `已恢复「${floorLabel || fid}」水彩平面图` });
+      pushToast({
+        type: 'success',
+        message:
+          res.bg_mode === 'custom'
+            ? `已恢复「${floorLabel || fid}」自定义平面图`
+            : `已恢复「${floorLabel || fid}」水彩平面图`,
+      });
       await syncAllTownViews();
     } catch (err) {
       pushApiError(err, '恢复水彩平面图失败');
@@ -1158,15 +1274,80 @@ export function TownMapPage() {
       if (res.floors && res.floors.length > 0) {
         applyPlaceFloorsUpdate(pid, res.floors);
       }
+      const keptCustomFloorplan = Boolean(res.has_custom ?? res.floor?.has_custom);
       pushToast({
         type: 'success',
-        message: `已将「${floorLabel || fid}」切换为建筑简图`,
+        message: keptCustomFloorplan
+          ? `已将「${floorLabel || fid}」切换为建筑简图（原自定义平面图已保留，可随时切回）`
+          : `已将「${floorLabel || fid}」切换为建筑简图`,
       });
       await syncAllTownViews();
     } catch (err) {
       pushApiError(err, '切换建筑简图失败');
     } finally {
       setFloorplanBusyKey(null);
+    }
+  };
+
+  // --- Destructive Map Background Confirmation ---
+
+  /**
+   * Opens the confirm dialog with the target world frozen at click time. Refuses to open
+   * when the world id is unknown: these actions delete files, and an unfrozen request
+   * would silently target whichever world the backend currently considers active.
+   */
+  const openBgDestructiveConfirm = (
+    pending:
+      | { kind: 'town-bg-restore-preset' }
+      | { kind: 'town-bg-delete-custom' }
+      | { kind: 'floorplan-restore-preset'; placeId: string; floorId: string; floorLabel: string }
+      | { kind: 'floorplan-delete-custom'; placeId: string; floorId: string; floorLabel: string },
+  ) => {
+    if (!currentWorldId) {
+      pushToast({ type: 'error', message: '当前世界尚未就绪，已阻止破坏性底图操作' });
+      return;
+    }
+    setBgConfirm({ ...pending, worldId: currentWorldId, worldName });
+  };
+
+  const runBgDestructiveConfirm = async (pending: MapBgDestructiveConfirm) => {
+    setBgConfirmBusy(true);
+    try {
+      if (pending.kind === 'town-bg-restore-preset') {
+        await handleRestorePresetBg(true, pending.worldId);
+      } else if (pending.kind === 'town-bg-delete-custom') {
+        await handleClearBg(true, pending.worldId);
+      } else if (pending.kind === 'floorplan-restore-preset') {
+        await handleRestorePresetFloorplan(
+          pending.placeId,
+          pending.floorId,
+          pending.floorLabel,
+          true,
+        );
+      } else {
+        const busyKey = `${pending.placeId}:${pending.floorId}:delete-custom`;
+        setFloorplanBusyKey(busyKey);
+        try {
+          const res = await api.clearFloorplanAsset(pending.placeId, pending.floorId, {
+            deleteCustom: true,
+          });
+          if (res.floors && res.floors.length > 0) {
+            applyPlaceFloorsUpdate(pending.placeId, res.floors);
+          }
+          pushToast({
+            type: 'success',
+            message: `已永久删除「${pending.floorLabel}」自定义平面图`,
+          });
+          await syncAllTownViews();
+        } finally {
+          setFloorplanBusyKey(null);
+        }
+      }
+      setBgConfirm(null);
+    } catch (err) {
+      pushApiError(err, '删除自定义底图失败');
+    } finally {
+      setBgConfirmBusy(false);
     }
   };
 
@@ -1831,12 +2012,22 @@ export function TownMapPage() {
                   <span>换自定义底图</span>
                 </button>
 
-                {bgMode !== 'preset' && hasPresetBg && (
+                {((bgMode === 'svg' && (hasCustomBg || hasPresetBg)) ||
+                  (bgMode === 'custom' && hasPresetBg)) && (
                   <button
                     type="button"
                     data-testid="town-restore-preset-bg-btn"
                     disabled={bgActionBusy}
-                    onClick={() => void handleRestorePresetBg()}
+                    onClick={() => {
+                      if (bgMode === 'svg') {
+                        // Lossless: the custom file (if any) stays on disk. `restore_preset`
+                        // only un-hides the built-in watercolor preset.
+                        void handleRestorePresetBg();
+                        return;
+                      }
+                      // bgMode === 'custom': physically deletes the custom / AI generated files.
+                      openBgDestructiveConfirm({ kind: 'town-bg-restore-preset' });
+                    }}
                     className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer disabled:opacity-60 transition-opacity hover:opacity-95 shrink-0 whitespace-nowrap ${FOCUS_RING}`}
                     style={{
                       background: 'var(--t-accent-btn-bg, var(--t-accent))',
@@ -1849,7 +2040,13 @@ export function TownMapPage() {
                     ) : (
                       <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
                     )}
-                    <span>恢复水彩底图</span>
+                    <span>
+                      {bgMode === 'svg' && hasCustomBg
+                        ? '恢复自定义底图'
+                        : bgMode === 'svg'
+                          ? '恢复水彩底图'
+                          : '恢复默认水彩'}
+                    </span>
                   </button>
                 )}
 
@@ -2465,33 +2662,53 @@ export function TownMapPage() {
                             <span>换平面图</span>
                           </button>
 
-                          {activeFloor.bg_mode !== 'preset' && activeFloor.has_preset && (
-                            <button
-                              type="button"
-                              data-testid="l2-restore-floorplan-btn"
-                              disabled={l2FloorBusy}
-                              onClick={() =>
-                                void handleRestorePresetFloorplan(
-                                  selectedPlace.id,
-                                  activeFloor.id,
-                                  `${selectedPlace.name} · ${activeFloor.name}`,
-                                )
-                              }
-                              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer disabled:opacity-60 transition-opacity hover:opacity-95 shrink-0 whitespace-nowrap ${FOCUS_RING}`}
-                              style={{
-                                background: 'var(--t-accent-btn-bg, var(--t-accent))',
-                                border: '1px solid var(--t-accent-btn-bg, var(--t-accent))',
-                                color: 'var(--t-accent-btn-ink, #ffffff)',
-                              }}
-                            >
-                              {restoringThisFloor ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
-                              ) : (
-                                <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                              )}
-                              <span>恢复水彩平面图</span>
-                            </button>
-                          )}
+                          {((activeFloor.bg_mode === 'svg' &&
+                            (activeFloor.has_custom || activeFloor.has_preset)) ||
+                            (activeFloor.bg_mode === 'custom' && activeFloor.has_preset)) && (
+                              <button
+                                type="button"
+                                data-testid="l2-restore-floorplan-btn"
+                                disabled={l2FloorBusy}
+                                onClick={() => {
+                                  const label = `${selectedPlace.name} · ${activeFloor.name}`;
+                                  if (activeFloor.bg_mode === 'svg') {
+                                    // Lossless: the custom floorplan (if any) stays on disk.
+                                    void handleRestorePresetFloorplan(
+                                      selectedPlace.id,
+                                      activeFloor.id,
+                                      label,
+                                    );
+                                    return;
+                                  }
+                                  // bgMode === 'custom': physically deletes the custom file.
+                                  openBgDestructiveConfirm({
+                                    kind: 'floorplan-restore-preset',
+                                    placeId: selectedPlace.id,
+                                    floorId: activeFloor.id,
+                                    floorLabel: label,
+                                  });
+                                }}
+                                className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full text-[11px] sm:text-xs font-semibold cursor-pointer disabled:opacity-60 transition-opacity hover:opacity-95 shrink-0 whitespace-nowrap ${FOCUS_RING}`}
+                                style={{
+                                  background: 'var(--t-accent-btn-bg, var(--t-accent))',
+                                  border: '1px solid var(--t-accent-btn-bg, var(--t-accent))',
+                                  color: 'var(--t-accent-btn-ink, #ffffff)',
+                                }}
+                              >
+                                {restoringThisFloor ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                                ) : (
+                                  <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                )}
+                                <span>
+                                  {activeFloor.bg_mode === 'svg'
+                                    ? activeFloor.has_custom
+                                      ? '恢复自定义平面图'
+                                      : '恢复水彩平面图'
+                                    : '恢复默认水彩'}
+                                </span>
+                              </button>
+                            )}
 
                           {activeFloor.bg_mode !== 'svg' && (
                             <button
@@ -2793,9 +3010,38 @@ export function TownMapPage() {
                     <h2 className="text-sm font-bold text-[#2C2520]">{worldShortName}昼 / 夜全景底图</h2>
                     <p className="text-[11px] text-[#6E6259]">
                       当前模式：{bgMode === 'preset' ? '手绘水彩预设' : bgMode === 'custom' ? '自定义全景图' : '扁平矢量'}
+                      {bgMode === 'svg' && hasCustomBg ? '（自定义底图已保留在磁盘，随时可切回）' : ''}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    {bgMode === 'svg' && hasCustomBg && (
+                      <button
+                        type="button"
+                        data-testid="space-restore-custom-town-bg"
+                        disabled={bgActionBusy}
+                        onClick={() => void handleRestorePresetBg()}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#EEF5F0] hover:bg-[#E1EFE6] border border-[#CFE3D6] text-xs font-semibold text-[#355A44] cursor-pointer disabled:opacity-55 ${MODAL_FOCUS_RING}`}
+                      >
+                        {restoringPresetBg ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>恢复自定义底图</span>
+                      </button>
+                    )}
+                    {hasCustomBg && (
+                      <button
+                        type="button"
+                        data-testid="space-delete-custom-town-bg"
+                        disabled={bgActionBusy}
+                        onClick={() => openBgDestructiveConfirm({ kind: 'town-bg-delete-custom' })}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-[#FDF0EF] border border-[#E8E0D5] text-xs font-semibold text-[#A63530] cursor-pointer disabled:opacity-55 ${MODAL_FOCUS_RING}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>删除自定义底图</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       data-testid="space-upload-town-day-bg"
@@ -2845,7 +3091,13 @@ export function TownMapPage() {
                     )}
                     <div className="min-w-0">
                       <div className="font-semibold text-[#2C2520]">日间底图</div>
-                      <div className="truncate">{mapConfig.bg_image_url ? '已配置' : '扁平矢量'}</div>
+                      <div className="truncate">
+                        {mapConfig.bg_image_url
+                          ? '已配置'
+                          : bgMode === 'svg' && hasCustomBg
+                            ? '已保留（扁平隐藏）'
+                            : '扁平矢量'}
+                      </div>
                     </div>
                   </div>
 
@@ -2865,7 +3117,13 @@ export function TownMapPage() {
                     )}
                     <div className="min-w-0">
                       <div className="font-semibold text-[#2C2520]">夜间底图</div>
-                      <div className="truncate">{mapConfig.bg_night_image_url ? '已配置' : '随日间调暗'}</div>
+                      <div className="truncate">
+                        {mapConfig.bg_night_image_url
+                          ? '已配置'
+                          : bgMode === 'svg' && hasCustomBg
+                            ? '已保留（扁平隐藏）'
+                            : '随日间调暗'}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -3439,28 +3697,71 @@ export function TownMapPage() {
                                       <span>上传平面图</span>
                                     </button>
 
-                                    {floor.bg_mode !== 'preset' && floor.has_preset && (
+                                    {floor.has_custom && (
                                       <button
                                         type="button"
-                                        data-testid={`space-restore-floorplan-${place.id}-${floor.id}`}
+                                        data-testid={`space-delete-custom-floorplan-${place.id}-${floor.id}`}
                                         disabled={anyBusy}
                                         onClick={() =>
-                                          void handleRestorePresetFloorplan(
-                                            place.id,
-                                            floor.id,
+                                          openBgDestructiveConfirm({
+                                            kind: 'floorplan-delete-custom',
+                                            placeId: place.id,
+                                            floorId: floor.id,
                                             floorLabel,
-                                          )
+                                          })
                                         }
-                                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#FCEEE8] hover:bg-[#F7DFD4] border border-[#F2D5C7] text-[10.5px] font-semibold text-[#B35B3D] cursor-pointer disabled:opacity-55 ${MODAL_FOCUS_RING}`}
+                                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white hover:bg-[#FDF0EF] border border-[#E8E0D5] text-[10.5px] font-medium text-[#A63530] cursor-pointer disabled:opacity-55 ${MODAL_FOCUS_RING}`}
                                       >
-                                        {floorplanBusyKey === `${place.id}:${floor.id}:restore` ? (
+                                        {floorplanBusyKey === `${place.id}:${floor.id}:delete-custom` ? (
                                           <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
                                         ) : (
-                                          <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                                          <Trash2 className="w-3 h-3" aria-hidden="true" />
                                         )}
-                                        <span>恢复水彩</span>
+                                        <span>删除自定义</span>
                                       </button>
                                     )}
+
+                                    {((floor.bg_mode === 'svg' &&
+                                      (floor.has_custom || floor.has_preset)) ||
+                                      (floor.bg_mode === 'custom' && floor.has_preset)) && (
+                                        <button
+                                          type="button"
+                                          data-testid={`space-restore-floorplan-${place.id}-${floor.id}`}
+                                          disabled={anyBusy}
+                                          onClick={() => {
+                                            if (floor.bg_mode === 'svg') {
+                                              // Lossless: the custom floorplan (if any) stays on disk.
+                                              void handleRestorePresetFloorplan(
+                                                place.id,
+                                                floor.id,
+                                                floorLabel,
+                                              );
+                                              return;
+                                            }
+                                            // bgMode === 'custom': physically deletes the custom file.
+                                            openBgDestructiveConfirm({
+                                              kind: 'floorplan-restore-preset',
+                                              placeId: place.id,
+                                              floorId: floor.id,
+                                              floorLabel,
+                                            });
+                                          }}
+                                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#FCEEE8] hover:bg-[#F7DFD4] border border-[#F2D5C7] text-[10.5px] font-semibold text-[#B35B3D] cursor-pointer disabled:opacity-55 ${MODAL_FOCUS_RING}`}
+                                        >
+                                          {floorplanBusyKey === `${place.id}:${floor.id}:restore` ? (
+                                            <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                          ) : (
+                                            <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                                          )}
+                                          <span>
+                                            {floor.bg_mode === 'svg'
+                                              ? floor.has_custom
+                                                ? '恢复自定义'
+                                                : '恢复水彩'
+                                              : '恢复默认水彩'}
+                                          </span>
+                                        </button>
+                                      )}
 
                                     {floor.bg_mode !== 'svg' && (
                                       <button
@@ -3689,6 +3990,76 @@ export function TownMapPage() {
               </section>
             </div>
           </>
+        )}
+      </dialog>
+
+      {/* Destructive map-background confirmation (never window.confirm) */}
+      <dialog
+        ref={bgConfirmDialogRef}
+        data-testid="map-bg-destructive-confirm-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={bgConfirmTitleId}
+        aria-describedby={bgConfirmDescId}
+        onCancel={(e) => {
+          e.preventDefault();
+          if (!bgConfirmBusy) setBgConfirm(null);
+        }}
+        {...({ closedby: bgConfirmBusy ? 'none' : 'any' } as Record<string, string>)}
+        className="tide-confirm-dialog"
+      >
+        {bgConfirm && (
+          <div className="p-5 sm:p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-2xl flex items-center justify-center shrink-0 border bg-[#FDF0EF] border-[#F3C4C1] text-[#A63530]">
+                  <Trash2 className="w-4 h-4" aria-hidden="true" />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <h2 id={bgConfirmTitleId} className="text-sm sm:text-base font-bold text-[#2C2520] break-words">
+                    {MAP_BG_CONFIRM_COPY[bgConfirm.kind].title}
+                  </h2>
+                  <p id={bgConfirmDescId} className="text-xs text-[#5C5148] leading-relaxed break-words">
+                    {MAP_BG_CONFIRM_COPY[bgConfirm.kind].description}
+                  </p>
+                  <p className="text-[11px] text-[#8C7F74] break-words">
+                    所属世界：{bgConfirm.worldName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={bgConfirmBusy}
+                onClick={() => setBgConfirm(null)}
+                aria-label="关闭确认框"
+                className={`min-w-7 min-h-7 inline-flex items-center justify-center p-1.5 rounded-lg text-[#8C7F74] hover:bg-[#F4EFE6] hover:text-[#2C2520] disabled:opacity-50 shrink-0 cursor-pointer ${MODAL_FOCUS_RING}`}
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="map-bg-confirm-cancel-btn"
+                autoFocus
+                disabled={bgConfirmBusy}
+                onClick={() => setBgConfirm(null)}
+                className={`px-3.5 py-2 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-xs font-medium text-[#534A43] disabled:opacity-50 transition-colors cursor-pointer ${MODAL_FOCUS_RING}`}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-testid="map-bg-confirm-proceed-btn"
+                disabled={bgConfirmBusy}
+                onClick={() => void runBgDestructiveConfirm(bgConfirm)}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-semibold shadow-xs disabled:opacity-60 transition-colors cursor-pointer bg-[#A63530] hover:bg-[#8E2A26] ${MODAL_FOCUS_RING}`}
+              >
+                {bgConfirmBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />}
+                <span>{MAP_BG_CONFIRM_COPY[bgConfirm.kind].confirmLabel}</span>
+              </button>
+            </div>
+          </div>
         )}
       </dialog>
     </div>

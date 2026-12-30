@@ -42,7 +42,6 @@ import {
   Footprints,
   Search,
   Volume2,
-  Image as ImageIcon,
   ImagePlus,
   PauseCircle,
   PlayCircle,
@@ -205,7 +204,6 @@ const TIMELINE_PAGE_SIZE = 50;
 const MAX_JUMP_FETCH_PAGES = 4;
 const NEAR_BOTTOM_THRESHOLD_PX = DEFAULT_NEAR_BOTTOM_THRESHOLD_PX;
 const AUTOPLAY_VOICE_STORAGE_KEY = 'rp_town_chat_autoplay_voice';
-const ROOM_BG_STORAGE_KEY = 'rp_town_chat_room_bg';
 const TV_PRE_SEND_SYNC_TIMEOUT_MS = 180;
 const TV_PRE_SEND_FLUSH_FRAME_TIMEOUT_MS = 280;
 const JOINT_MOVE_NAV_DELAY_MS = 700;
@@ -214,13 +212,6 @@ const FOCUS_RING =
 const EMPTY_TRANSITS: CharacterTransit[] = [];
 const EMPTY_CHARS: Character[] = [];
 const EMPTY_MENTION_CANDIDATES: ChatMentionCandidate[] = [];
-
-const TOD_AMBIENCE_TINT_CLS: Record<TimeOfDay, string> = {
-  morning: 'bg-gradient-to-b from-[#DCEBF7]/32 via-[#EAF3FA]/14 to-transparent',
-  afternoon: 'bg-gradient-to-b from-[#FFF3D8]/24 via-[#FAF0DE]/10 to-transparent',
-  dusk: 'bg-gradient-to-b from-[#F5C596]/30 via-[#F8DCC0]/14 to-transparent',
-  night: 'bg-gradient-to-b from-[#2A3950]/18 via-[#DFB47C]/12 to-transparent',
-};
 
 function readIsMobileViewport(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -234,14 +225,6 @@ function readStoredAutoPlayVoice(): boolean {
     return localStorage.getItem(AUTOPLAY_VOICE_STORAGE_KEY) === '1';
   } catch {
     return false;
-  }
-}
-
-function readStoredShowRoomBg(): boolean {
-  try {
-    return localStorage.getItem(ROOM_BG_STORAGE_KEY) !== '0';
-  } catch {
-    return true;
   }
 }
 
@@ -2299,7 +2282,6 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const [scrolledUpAnchorMaxId, setScrolledUpAnchorMaxId] = useState<number | null>(null);
   const [autoPlayVoice, setAutoPlayVoice] = useState<boolean>(readStoredAutoPlayVoice);
-  const [showRoomBg, setShowRoomBg] = useState<boolean>(readStoredShowRoomBg);
   const [audioPlaySignalByMsgId, setAudioPlaySignalByMsgId] = useState<Record<number, number>>({});
   const [bookmarkedIds, setBookmarkedIds] = useState<Record<number, boolean>>({});
   const [bookmarkBusyByMsgId, setBookmarkBusyByMsgId] = useState<Record<number, boolean>>({});
@@ -3011,15 +2993,6 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
       activeAutoPlayMsgIdRef.current = null;
     }
   }, [autoPlayVoice]);
-
-  // Persist room watercolor ambience backdrop preference
-  useEffect(() => {
-    try {
-      localStorage.setItem(ROOM_BG_STORAGE_KEY, showRoomBg ? '1' : '0');
-    } catch {
-      // ignore storage errors
-    }
-  }, [showRoomBg]);
 
   // Lazily fetch today's town digest in in-person rooms for holiday/anniversary micro-badge & weather fallback
   useEffect(() => {
@@ -8397,10 +8370,6 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     [sending, messages],
   );
 
-  const showRoomAmbienceBackdrop = Boolean(
-    mode === 'in_person' && showRoomBg && showRoomBannerArt && roomBannerUrl,
-  );
-
   return (
     <div
       className={`chat-room-root flex flex-col flex-1 h-full w-full min-w-0 min-h-0 overflow-hidden bg-[#FAF7F2] relative ${
@@ -8818,52 +8787,6 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
                       />
                     </span>
                   </button>
-
-                  {mode === 'in_person' && (
-                    <button
-                      type="button"
-                      role="menuitemcheckbox"
-                      aria-checked={showRoomBg}
-                      data-testid="chat-room-bg-toggle"
-                      onClick={() => setShowRoomBg((v) => !v)}
-                      className={`w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer ${FOCUS_RING} ${
-                        showRoomBg
-                          ? 'bg-[#FDF4EE] hover:bg-[#FAE9DF]'
-                          : 'hover:bg-[#FAF5EC]'
-                      }`}
-                    >
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <ImageIcon
-                          className={`w-4 h-4 shrink-0 mt-0.5 ${
-                            showRoomBg ? 'text-[#C86D4E]' : 'text-[#8C7F74]'
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-[#2C2520]">房间氛围底纹</div>
-                          <div className="text-[11px] text-[#8C7F74] leading-snug">
-                            {showRoomBg
-                              ? '已开启 · 消息区顶部柔和水彩底纹'
-                              : '已关闭 · 纯净暖纸对话背景'}
-                          </div>
-                        </div>
-                      </div>
-                      <span
-                        aria-hidden="true"
-                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                          showRoomBg
-                            ? 'bg-[#C86D4E] border-[#B95F40]'
-                            : 'bg-[#EDE6DC] border-[#DDD2C4]'
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-2xs transition-transform ${
-                            showRoomBg ? 'translate-x-[18px]' : 'translate-x-0.5'
-                          }`}
-                        />
-                      </span>
-                    </button>
-                  )}
 
                   <div role="separator" className="my-1 border-t border-[#EFE8DC]" />
 
@@ -9770,27 +9693,8 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
         </div>
       )}
 
-      {/* Message List + Watercolor Room Ambience Layer + Floating Scroll-to-Bottom Button */}
+      {/* Message List + Floating Scroll-to-Bottom Button */}
       <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
-        {showRoomAmbienceBackdrop && roomBannerUrl && (
-          <div
-            data-testid="chat-room-bg-ambience"
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 top-0 h-56 sm:h-64 z-0 overflow-hidden select-none"
-          >
-            <img
-              src={roomBannerUrl}
-              alt=""
-              decoding="async"
-              onError={() =>
-                setFailedBannerUrls((prev) => ({ ...prev, [roomBannerUrl]: true }))
-              }
-              className="w-full h-full object-cover object-center opacity-[0.11] scale-[1.02]"
-            />
-            <div className={`absolute inset-0 ${TOD_AMBIENCE_TINT_CLS[effectiveTod]}`} />
-            <div className="absolute inset-0 bg-gradient-to-b from-transparent via-[#FAF7F2]/55 to-[#FAF7F2]" />
-          </div>
-        )}
         <div
           ref={messageListRef}
           onScroll={handleMessageListScroll}
@@ -10885,4 +10789,3 @@ export function ChatRoomPage({ mode }: ChatRoomPageProps) {
     </div>
   );
 }
-

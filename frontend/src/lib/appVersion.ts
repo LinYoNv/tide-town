@@ -1,4 +1,4 @@
-export const APP_WEB_VERSION = '1.5.0';
+export const APP_WEB_VERSION = '1.5.1';
 
 /**
  * Format a version string with a single leading `v` prefix (e.g. `'1.2.0'` or `'v1.2.0'` -> `'v1.2.0'`).

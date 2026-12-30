@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -356,6 +357,23 @@ def _parse_raw_floors_json(
     return [entry for _, _, entry in normalized]
 
 
+def _find_floorplan_assets(
+    settings: Settings, world_id: str, stem: str,
+) -> tuple[tuple[Path, str, str] | None, tuple[Path, str, str] | None]:
+    """Return custom and preset files independently of the selected view."""
+    if not _SAFE_INNER_STEM_RE.fullmatch(stem):
+        return None, None
+    if world_id == BUILTIN_TIDE_TOWN_WORLD_ID:
+        custom = _find_asset_in_dir(settings.map_assets_dir, stem) or _find_asset_in_dir(
+            settings.map_assets_dir / BUILTIN_TIDE_TOWN_WORLD_ID, stem
+        )
+        return custom, _find_asset_in_dir(DEFAULT_MAP_ASSETS_PRESET_DIR, stem)
+    try:
+        return _find_asset_in_dir(_world_asset_dir(settings, world_id), stem), None
+    except AppError:
+        return None, None
+
+
 def _resolve_place_floors(
     settings: Settings,
     place_id: str,
@@ -364,7 +382,6 @@ def _resolve_place_floors(
     world_id: str = BUILTIN_TIDE_TOWN_WORLD_ID,
 ) -> list[dict[str, Any]]:
     """Resolve explicit three-state floorplan metadata (custom / preset / svg) isolated per world."""
-    is_tide_town = world_id == BUILTIN_TIDE_TOWN_WORLD_ID
     raw_floors = _parse_raw_floors_json(place_id, raw_floors_json, world_id=world_id)
     resolved: list[dict[str, Any]] = []
     for item in raw_floors:
@@ -372,23 +389,7 @@ def _resolve_place_floors(
         bg_cleared = bool(item.get("bg_cleared", False))
         stem = _floorplan_asset_stem(place_id, floor_id)
 
-        preset_found: tuple[Path, str, str] | None = None
-        custom_found: tuple[Path, str, str] | None = None
-        if _SAFE_INNER_STEM_RE.fullmatch(stem):
-            if is_tide_town:
-                preset_found = _find_asset_in_dir(DEFAULT_MAP_ASSETS_PRESET_DIR, stem)
-                custom_found = _find_asset_in_dir(settings.map_assets_dir, stem)
-                if custom_found is None:
-                    custom_found = _find_asset_in_dir(
-                        settings.map_assets_dir / BUILTIN_TIDE_TOWN_WORLD_ID, stem
-                    )
-            else:
-                try:
-                    wdir = _world_asset_dir(settings, world_id)
-                    custom_found = _find_asset_in_dir(wdir, stem)
-                except AppError:
-                    custom_found = None
-
+        custom_found, preset_found = _find_floorplan_assets(settings, world_id, stem)
         has_preset = preset_found is not None
         if custom_found is not None and not bg_cleared:
             custom_path, custom_ext, _ = custom_found
@@ -420,6 +421,7 @@ def _resolve_place_floors(
                 "sort_order": int(item["sort_order"]),
                 "image_url": image_url,
                 "has_preset": has_preset,
+                "has_custom": custom_found is not None,
                 "bg_mode": bg_mode,
                 "bg_cleared": bg_cleared,
                 "floorplan_prompt": str(item.get("floorplan_prompt") or ""),
@@ -878,6 +880,9 @@ class MapService:
         self.tv_service = tv_service
         self._last_user_enter: tuple[str, float] | None = None
         self._user_move_listeners: list[Callable[[str | None, str], Any]] = []
+        # Serializes "disk write/delete + map_config read-modify-write" for town bg & floorplan assets,
+        # so concurrent uploads and deletes can neither lose updates nor delete freshly uploaded files.
+        self._asset_mutation_lock = asyncio.Lock()
 
     def add_user_move_listener(self, listener: Callable[[str | None, str], Any]) -> Callable[[], None]:
         """Register an async/sync listener invoked after user moves to a different room; returns unregister fn."""
@@ -951,8 +956,8 @@ class MapService:
         except Exception as exc:  # noqa: BLE001
             logger.warning("MapService failed to broadcast event=%s: %r", event_type, exc)
 
-    async def get_active_world_id(self) -> str:
-        return await get_active_world_id(self.db)
+    async def get_active_world_id(self, conn: Any | None = None) -> str:
+        return await get_active_world_id(conn if conn is not None else self.db)
 
     def _has_disk_asset(
         self,
@@ -1031,16 +1036,83 @@ class MapService:
             "is_builtin": True,
         }
 
-    async def _load_raw_map_config(self, *, world_id: str | None = None) -> dict[str, Any]:
-        """Load raw persisted map_config for a world (syncing with system_config.town_map_config for active world)."""
-        active_wid = await self.get_active_world_id()
-        target_wid = world_id or active_wid
+    async def _load_raw_map_config(
+        self,
+        *,
+        world_id: str | None = None,
+        conn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Load raw persisted map_config for a world (syncing with system_config.town_map_config for active world).
+
+        Isolation: every writer (including ``WorldService.switch_world``, which updates
+        ``active_world_id`` and ``town_map_config`` in two steps) runs inside
+        ``db.write_transaction()``, which holds ``db._write_lock`` and shares ONE aiosqlite
+        connection with all readers. A plain ``db.fetchall`` therefore sees uncommitted
+        mid-transaction state (e.g. the new ``active_world_id`` paired with the previous
+        world's ``town_map_config`` mirror). When ``conn`` is None we take ``db._write_lock``
+        around the snapshot so readers are strictly mutually exclusive with any open write
+        transaction. Callers already inside a ``write_transaction()`` MUST pass ``conn``
+        (re-entering ``_write_lock`` on the same connection would deadlock).
+        """
+        _target_wid, merged = await self._load_raw_map_config_snapshot(world_id=world_id, conn=conn)
+        return merged
+
+    async def _load_raw_map_config_snapshot(
+        self,
+        *,
+        world_id: str | None = None,
+        conn: Any | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Resolve ``target_wid`` + the raw map_config snapshot in ONE isolation unit.
+
+        The default world id (``world_id=None``) is resolved from the SAME committed snapshot
+        that the config is read from, never in a separate lock-free step: reading
+        ``active_world_id`` outside ``db._write_lock`` could observe the uncommitted value of a
+        world-switch transaction that later rolls back.
+        """
+        if conn is None:
+            async with self.db._write_lock:
+                return await self._read_raw_map_config_snapshot(
+                    world_id=world_id, conn=self.db.conn
+                )
+        return await self._read_raw_map_config_snapshot(world_id=world_id, conn=conn)
+
+    async def _read_raw_map_config_snapshot(
+        self,
+        *,
+        world_id: str | None,
+        conn: Any,
+    ) -> tuple[str, dict[str, Any]]:
+        """Read ``(target_wid, map_config)`` off ``conn`` (caller guarantees isolation)."""
         merged: dict[str, Any] = {**DEFAULT_TOWN_MAP_CONFIG, "bg_cleared": False}
 
-        world_row = await self.db.fetchone(
+        # Snapshot active_world_id + town_map_config in a single SELECT so the active mirror can
+        # never be paired with a different active world id than the one it was written for.
+        async with conn.execute(
+            "SELECT key, value_json FROM system_config WHERE key IN ('active_world_id', 'town_map_config')"
+        ) as cur:
+            config_rows = list(await cur.fetchall())
+        # Sentinel: a system_config.town_map_config row that exists but is unparseable must NOT be
+        # mistaken for "no row", otherwise the stale worlds.map_config_json would silently win.
+        _MALFORMED: Any = object()
+        config_values: dict[str, Any] = {}
+        for row in config_rows:
+            try:
+                config_values[str(row["key"])] = json.loads(row["value_json"])
+            except (TypeError, ValueError):
+                logger.warning("Malformed system_config row key=%r while loading map_config", row["key"])
+                config_values[str(row["key"])] = _MALFORMED
+        snapshot_active = config_values.get("active_world_id")
+        active_wid = snapshot_active.strip() if isinstance(snapshot_active, str) else ""
+        if not active_wid:
+            active_wid = BUILTIN_TIDE_TOWN_WORLD_ID
+        target_wid = world_id or active_wid
+
+        async with conn.execute(
             "SELECT map_config_json FROM worlds WHERE id = ?",
             (target_wid,),
-        )
+        ) as cur:
+            world_row = await cur.fetchone()
         if world_row is not None and world_row["map_config_json"]:
             try:
                 parsed = json.loads(world_row["map_config_json"])
@@ -1054,46 +1126,73 @@ class MapService:
                     merged["bg_cleared"] = bool(parsed["bg_cleared"])
 
         if target_wid == active_wid:
-            raw = await self.db.get_config("town_map_config")
+            raw = config_values.get("town_map_config", _MALFORMED)
             if isinstance(raw, dict):
                 for key in DEFAULT_TOWN_MAP_CONFIG:
                     if key in raw:
                         merged[key] = raw[key]
                 if "bg_cleared" in raw:
                     merged["bg_cleared"] = bool(raw["bg_cleared"])
-        return merged
+            elif raw is not _MALFORMED:
+                # Mirror row absent: worlds.map_config_json is the only source (already merged above).
+                logger.debug(
+                    "system_config.town_map_config missing for active world=%s; using worlds.map_config_json",
+                    target_wid,
+                )
+        return target_wid, merged
 
     async def _save_raw_map_config(
         self,
         raw_config: dict[str, Any],
         *,
         world_id: str | None = None,
+        conn: Any | None = None,
     ) -> None:
-        """Persist raw map_config to worlds.map_config_json and (if active) system_config.town_map_config."""
-        active_wid = await self.get_active_world_id()
-        target_wid = world_id or active_wid
+        """Persist raw map_config to worlds.map_config_json and (if active) system_config.town_map_config.
+
+        ``conn`` given: write inside the caller's ``write_transaction()``. Otherwise open one here.
+        """
         now = utc_now_iso()
         payload = json.dumps(raw_config, ensure_ascii=False)
-        async with self.db.write_transaction() as conn:
-            await conn.execute(
-                "UPDATE worlds SET map_config_json = ?, updated_at = ? WHERE id = ?",
-                (payload, now, target_wid),
-            )
-            if target_wid == active_wid:
-                await conn.execute(
-                    """
-                    INSERT INTO system_config (key, value_json, updated_at)
-                    VALUES ('town_map_config', ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-                    """,
-                    (payload, now),
+        if conn is None:
+            async with self.db.write_transaction() as tx_conn:
+                await self._write_raw_map_config(
+                    tx_conn, payload=payload, now=now, world_id=world_id
                 )
+            return
+        await self._write_raw_map_config(conn, payload=payload, now=now, world_id=world_id)
+
+    async def _write_raw_map_config(
+        self,
+        conn: Any,
+        *,
+        payload: str,
+        now: str,
+        world_id: str | None,
+    ) -> None:
+        # Resolve the active world inside the same transaction so a concurrent world switch
+        # cannot make world A's config land in world B's active mirror (or vice versa).
+        active_wid = await get_active_world_id(conn)
+        target_wid = world_id or active_wid
+        await conn.execute(
+            "UPDATE worlds SET map_config_json = ?, updated_at = ? WHERE id = ?",
+            (payload, now, target_wid),
+        )
+        if target_wid == active_wid:
+            await conn.execute(
+                """
+                INSERT INTO system_config (key, value_json, updated_at)
+                VALUES ('town_map_config', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (payload, now),
+            )
 
     async def get_map_config(self, *, world_id: str | None = None) -> dict[str, Any]:
         """Load effective map_config with explicit three-state fields isolated per world."""
-        target_wid = world_id or await self.get_active_world_id()
+        # Resolve the default world id inside the same isolation unit as the config snapshot.
+        target_wid, raw = await self._load_raw_map_config_snapshot(world_id=world_id)
         is_tide_town = target_wid == BUILTIN_TIDE_TOWN_WORLD_ID
-        raw = await self._load_raw_map_config(world_id=target_wid)
         effective: dict[str, Any] = {key: raw.get(key) for key in DEFAULT_TOWN_MAP_CONFIG}
         effective["day_prompt"] = str(effective.get("day_prompt") or "")
         effective["night_prompt"] = str(effective.get("night_prompt") or "")
@@ -1107,17 +1206,17 @@ class MapService:
             has_night_preset = False
         has_preset_bg = has_day_preset or has_night_preset
 
-        # Drop stale custom references if their underlying uploaded file was removed
-        if isinstance(effective["bg_asset_id"], str) and not self._has_disk_asset(
-            effective["bg_asset_id"], world_id=target_wid
-        ):
-            effective["bg_asset_id"] = None
-            effective["bg_image_url"] = None
-        if isinstance(effective["bg_night_asset_id"], str) and not self._has_disk_asset(
-            effective["bg_night_asset_id"], world_id=target_wid
-        ):
-            effective["bg_night_asset_id"] = None
-            effective["bg_night_image_url"] = None
+        # Validate stored references before masking them for the SVG view.
+        effective["has_custom_bg"] = False
+        for prefix in ("bg", "bg_night"):
+            asset_id = raw.get(f"{prefix}_asset_id")
+            if not isinstance(asset_id, str):
+                continue
+            if not self._has_disk_asset(asset_id, world_id=target_wid):
+                effective[f"{prefix}_asset_id"] = None
+                effective[f"{prefix}_image_url"] = None
+            elif asset_id not in PRESET_TOWN_BG_IDS:
+                effective["has_custom_bg"] = True
 
         if bg_cleared:
             effective["bg_asset_id"] = None
@@ -1159,7 +1258,6 @@ class MapService:
         world_id: str | None = None,
     ) -> dict[str, Any]:
         """Update configurable map display options (time_of_day_override, day_prompt, night_prompt) and sync world."""
-        target_wid = world_id or await self.get_active_world_id()
         if time_of_day_override is not _UNSET:
             if time_of_day_override is not None and time_of_day_override not in ALLOWED_TIME_OVERRIDES:
                 raise AppError(
@@ -1169,15 +1267,31 @@ class MapService:
                     detail={"allowed": sorted(ALLOWED_TIME_OVERRIDES)},
                 )
 
-        raw_config = await self._load_raw_map_config(world_id=target_wid)
-        if time_of_day_override is not _UNSET:
-            raw_config["time_of_day_override"] = time_of_day_override
+        validated_day_prompt: Any = _UNSET
         if day_prompt is not _UNSET:
-            raw_config["day_prompt"] = _validate_prompt_text(day_prompt, "day_prompt", "ERR_INVALID_MAP_CONFIG")
+            validated_day_prompt = _validate_prompt_text(day_prompt, "day_prompt", "ERR_INVALID_MAP_CONFIG")
+        validated_night_prompt: Any = _UNSET
         if night_prompt is not _UNSET:
-            raw_config["night_prompt"] = _validate_prompt_text(night_prompt, "night_prompt", "ERR_INVALID_MAP_CONFIG")
+            validated_night_prompt = _validate_prompt_text(
+                night_prompt, "night_prompt", "ERR_INVALID_MAP_CONFIG"
+            )
 
-        await self._save_raw_map_config(raw_config, world_id=target_wid)
+        # Read-modify-write of map_config must be serialized with asset uploads/deletes, otherwise
+        # a concurrent upload's newly bound asset_id (or a detached-asset cleanup) gets clobbered.
+        # Lock order (repo-wide, strictly acyclic): _asset_mutation_lock -> db._write_lock.
+        async with self._asset_mutation_lock:
+            async with self.db.write_transaction() as conn:
+                target_wid, raw_config = await self._load_raw_map_config_snapshot(
+                    world_id=world_id, conn=conn
+                )
+                if time_of_day_override is not _UNSET:
+                    raw_config["time_of_day_override"] = time_of_day_override
+                if validated_day_prompt is not _UNSET:
+                    raw_config["day_prompt"] = validated_day_prompt
+                if validated_night_prompt is not _UNSET:
+                    raw_config["night_prompt"] = validated_night_prompt
+                await self._save_raw_map_config(raw_config, world_id=target_wid, conn=conn)
+
         effective = await self.get_map_config(world_id=target_wid)
         await self._broadcast(
             "map.updated",
@@ -2332,6 +2446,9 @@ class MapService:
 
         target_wid: str
         old_target_asset_to_gc: str | None = None
+        # For town_bg / town_bg_night the default world id must be resolved INSIDE
+        # db._write_lock (below), never lock-free here.
+        is_town_bg = role in ("town_bg", "town_bg_night")
         if role == "place_cover":
             if not target_id:
                 raise AppError("ERR_INVALID_ASSET_TARGET", "上传地点封面时必须指定 target_id", status_code=400)
@@ -2378,55 +2495,67 @@ class MapService:
                 if wrow is None:
                     raise AppError("ERR_WORLD_NOT_FOUND", f"目标世界不存在：{target_wid}", status_code=404)
             else:
-                target_wid = await self.get_active_world_id()
+                target_wid = ""
 
         mime, ext = _validate_image_upload(filename, content_bytes, role=role)
         sha256 = hashlib.sha256(content_bytes).hexdigest()
         etag = f'"{sha256}"'
         raw_stem = f"map_{secrets.token_urlsafe(12)}"
-        asset_id = encode_world_asset_id(target_wid, raw_stem)
-        dest_dir = _world_asset_dir(self.settings, target_wid)
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        file_path = (dest_dir.resolve() / f"{raw_stem}.{ext}").resolve()
-        if file_path.parent != dest_dir.resolve():
-            raise AppError("ERR_INVALID_ASSET_TARGET", "非法的地图资产路径", status_code=400)
 
-        atomic_write_bytes(file_path, content_bytes, mode=0o600)
+        def _resolve_bg_paths(wid: str) -> tuple[str, str, Path]:
+            """Derive (asset_id, asset_url, file_path) from the resolved world id."""
+            resolved_asset_id = encode_world_asset_id(wid, raw_stem)
+            dir_ = _world_asset_dir(self.settings, wid)
+            dir_.mkdir(parents=True, exist_ok=True)
+            path_ = (dir_.resolve() / f"{raw_stem}.{ext}").resolve()
+            if path_.parent != dir_.resolve():
+                raise AppError("ERR_INVALID_ASSET_TARGET", "非法的地图资产路径", status_code=400)
+            return resolved_asset_id, f"/api/map/assets/{resolved_asset_id}", path_
 
-        asset_url = f"/api/map/assets/{asset_id}"
+        if not is_town_bg:
+            asset_id, asset_url, file_path = _resolve_bg_paths(target_wid)
+        else:
+            # Resolved inside the transaction below so the default world id comes from the
+            # committed snapshot (never from an uncommitted world-switch transaction).
+            asset_id, asset_url, file_path = "", "", Path()
 
         old_asset_id_to_gc: str | None = old_target_asset_to_gc
-        if role == "town_bg":
-            raw_config = await self._load_raw_map_config(world_id=target_wid)
-            prev = raw_config.get("bg_asset_id")
-            if isinstance(prev, str) and prev != asset_id:
-                old_asset_id_to_gc = prev
-            raw_config["bg_asset_id"] = asset_id
-            raw_config["bg_image_url"] = asset_url
-            raw_config["bg_cleared"] = False
-            await self._save_raw_map_config(raw_config, world_id=target_wid)
-        elif role == "town_bg_night":
-            raw_config = await self._load_raw_map_config(world_id=target_wid)
-            prev = raw_config.get("bg_night_asset_id")
-            if isinstance(prev, str) and prev != asset_id:
-                old_asset_id_to_gc = prev
-            raw_config["bg_night_asset_id"] = asset_id
-            raw_config["bg_night_image_url"] = asset_url
-            raw_config["bg_cleared"] = False
-            await self._save_raw_map_config(raw_config, world_id=target_wid)
-        elif role == "place_cover":
-            await self.db.execute_write(
-                "UPDATE town_places SET cover_image_url = ? WHERE id = ?",
-                (asset_url, target_id),
-            )
-        elif role == "room_bg":
-            await self.db.execute_write(
-                "UPDATE rooms SET bg_image_url = ? WHERE id = ?",
-                (asset_url, target_id),
-            )
-
-        if old_asset_id_to_gc and old_asset_id_to_gc != asset_id:
-            await self._cleanup_unreferenced_asset(old_asset_id_to_gc)
+        if is_town_bg:
+            async with self._asset_mutation_lock:
+                prefix = "bg" if role == "town_bg" else "bg_night"
+                async with self.db.write_transaction() as conn:
+                    if not target_wid:
+                        # Resolve the committed default world id inside db._write_lock, then
+                        # derive asset_id / file paths from it.
+                        target_wid = world_id or await self.get_active_world_id(conn)
+                    asset_id, asset_url, file_path = _resolve_bg_paths(target_wid)
+                    atomic_write_bytes(file_path, content_bytes, mode=0o600)
+                    raw_config = await self._load_raw_map_config(world_id=target_wid, conn=conn)
+                    prev = raw_config.get(f"{prefix}_asset_id")
+                    if isinstance(prev, str) and prev != asset_id:
+                        old_asset_id_to_gc = prev
+                    raw_config[f"{prefix}_asset_id"] = asset_id
+                    raw_config[f"{prefix}_image_url"] = asset_url
+                    raw_config["bg_cleared"] = False
+                    await self._save_raw_map_config(raw_config, world_id=target_wid, conn=conn)
+                # GC runs after the transaction commits (it only reads, and must not re-enter
+                # db._write_lock); it stays inside _asset_mutation_lock.
+                if old_asset_id_to_gc and old_asset_id_to_gc != asset_id:
+                    await self._cleanup_unreferenced_asset(old_asset_id_to_gc)
+        else:
+            atomic_write_bytes(file_path, content_bytes, mode=0o600)
+            if role == "place_cover":
+                await self.db.execute_write(
+                    "UPDATE town_places SET cover_image_url = ? WHERE id = ?",
+                    (asset_url, target_id),
+                )
+            elif role == "room_bg":
+                await self.db.execute_write(
+                    "UPDATE rooms SET bg_image_url = ? WHERE id = ?",
+                    (asset_url, target_id),
+                )
+            if old_asset_id_to_gc and old_asset_id_to_gc != asset_id:
+                await self._cleanup_unreferenced_asset(old_asset_id_to_gc)
 
         result: dict[str, Any] = {
             "asset_id": asset_id,
@@ -2506,38 +2635,39 @@ class MapService:
         if file_path.parent != assets_root:
             raise AppError("ERR_INVALID_ASSET_TARGET", "非法的平面图资产路径", status_code=400)
 
-        atomic_write_bytes(file_path, raw_bytes, mode=0o600)
-        self._remove_floorplan_custom_files(clean_place_id, clean_floor_id, world_id=target_wid, keep_ext=ext)
-
         persisted_json = "[]"
-        async with self.db.write_transaction() as conn:
-            async with conn.execute(
-                "SELECT floors_json FROM town_places WHERE id = ?",
-                (clean_place_id,),
-            ) as cur:
-                fresh_row = await cur.fetchone()
-            if fresh_row is None:
-                raise AppError("ERR_PLACE_NOT_FOUND", f"目标地点不存在：{clean_place_id}", status_code=404)
-            raw_floors = _parse_raw_floors_json(clean_place_id, fresh_row["floors_json"], world_id=target_wid)
-            matched = False
-            for f in raw_floors:
-                if str(f["id"]) == clean_floor_id:
-                    f["bg_cleared"] = False
-                    f["custom_etag"] = short_etag
-                    matched = True
-                    break
-            if not matched:
-                raise AppError(
-                    "ERR_FLOOR_NOT_FOUND",
-                    f"目标楼层不存在：{clean_place_id}/{clean_floor_id}",
-                    status_code=404,
-                    detail={"place_id": clean_place_id, "floor_id": clean_floor_id},
+        async with self._asset_mutation_lock:
+            atomic_write_bytes(file_path, raw_bytes, mode=0o600)
+            self._remove_floorplan_custom_files(clean_place_id, clean_floor_id, world_id=target_wid, keep_ext=ext)
+
+            async with self.db.write_transaction() as conn:
+                async with conn.execute(
+                    "SELECT floors_json FROM town_places WHERE id = ?",
+                    (clean_place_id,),
+                ) as cur:
+                    fresh_row = await cur.fetchone()
+                if fresh_row is None:
+                    raise AppError("ERR_PLACE_NOT_FOUND", f"目标地点不存在：{clean_place_id}", status_code=404)
+                raw_floors = _parse_raw_floors_json(clean_place_id, fresh_row["floors_json"], world_id=target_wid)
+                matched = False
+                for f in raw_floors:
+                    if str(f["id"]) == clean_floor_id:
+                        f["bg_cleared"] = False
+                        f["custom_etag"] = short_etag
+                        matched = True
+                        break
+                if not matched:
+                    raise AppError(
+                        "ERR_FLOOR_NOT_FOUND",
+                        f"目标楼层不存在：{clean_place_id}/{clean_floor_id}",
+                        status_code=404,
+                        detail={"place_id": clean_place_id, "floor_id": clean_floor_id},
+                    )
+                persisted_json = json.dumps(raw_floors, ensure_ascii=False)
+                await conn.execute(
+                    "UPDATE town_places SET floors_json = ? WHERE id = ?",
+                    (persisted_json, clean_place_id),
                 )
-            persisted_json = json.dumps(raw_floors, ensure_ascii=False)
-            await conn.execute(
-                "UPDATE town_places SET floors_json = ? WHERE id = ?",
-                (persisted_json, clean_place_id),
-            )
 
         resolved_floors = _resolve_place_floors(self.settings, clean_place_id, persisted_json, world_id=target_wid)
         updated_floor = next(f for f in resolved_floors if f["id"] == clean_floor_id)
@@ -2558,6 +2688,7 @@ class MapService:
             "bg_mode": updated_floor["bg_mode"],
             "bg_cleared": updated_floor["bg_cleared"],
             "has_preset": updated_floor["has_preset"],
+            "has_custom": updated_floor["has_custom"],
             "floor": updated_floor,
             "floors": resolved_floors,
         }
@@ -2575,56 +2706,75 @@ class MapService:
         )
         return result
 
-    async def clear_floorplan_asset(self, place_id: str, floor_id: str) -> dict[str, Any]:
-        """Remove custom floorplan file and switch the floor to SVG schematic mode (bg_cleared=True)."""
+    async def clear_floorplan_asset(
+        self, place_id: str, floor_id: str, *, delete_custom: bool = False,
+    ) -> dict[str, Any]:
+        return await self._set_floorplan_view(place_id, floor_id, cleared=True, delete_custom=delete_custom)
+
+    async def restore_preset_floorplan(
+        self, place_id: str, floor_id: str, *, delete_custom: bool = False,
+    ) -> dict[str, Any]:
+        return await self._set_floorplan_view(place_id, floor_id, cleared=False, delete_custom=delete_custom)
+
+    async def _set_floorplan_view(
+        self, place_id: str, floor_id: str, *, cleared: bool, delete_custom: bool,
+    ) -> dict[str, Any]:
+        """Switch views without discarding the custom file or its cache key unless requested."""
         clean_place_id = _validate_id(place_id, "地点", "ERR_INVALID_PLACE")
         clean_floor_id = _validate_floor_id(floor_id, normalize=True)
 
-        persisted_json = "[]"
-        target_wid = BUILTIN_TIDE_TOWN_WORLD_ID
-        async with self.db.write_transaction() as conn:
-            async with conn.execute(
-                "SELECT world_id, floors_json FROM town_places WHERE id = ?",
-                (clean_place_id,),
-            ) as cur:
-                place_row = await cur.fetchone()
-            if place_row is None:
-                raise AppError(
-                    "ERR_PLACE_NOT_FOUND",
-                    f"目标地点不存在：{clean_place_id}",
-                    status_code=404,
-                    detail={"place_id": clean_place_id},
+        async with self._asset_mutation_lock:
+            async with self.db.write_transaction() as conn:
+                async with conn.execute(
+                    "SELECT world_id, floors_json FROM town_places WHERE id = ?",
+                    (clean_place_id,),
+                ) as cur:
+                    place_row = await cur.fetchone()
+                if place_row is None:
+                    raise AppError(
+                        "ERR_PLACE_NOT_FOUND",
+                        f"目标地点不存在：{clean_place_id}",
+                        status_code=404,
+                        detail={"place_id": clean_place_id},
+                    )
+                target_wid = str(place_row["world_id"] or BUILTIN_TIDE_TOWN_WORLD_ID)
+                raw_floors = _parse_raw_floors_json(clean_place_id, place_row["floors_json"], world_id=target_wid)
+                target_entry = next((f for f in raw_floors if str(f["id"]) == clean_floor_id), None)
+                if target_entry is None:
+                    raise AppError(
+                        "ERR_FLOOR_NOT_FOUND",
+                        f"目标楼层不存在：{clean_place_id}/{clean_floor_id}",
+                        status_code=404,
+                        detail={"place_id": clean_place_id, "floor_id": clean_floor_id},
+                    )
+                if not cleared:
+                    stem = _floorplan_asset_stem(clean_place_id, clean_floor_id)
+                    custom, preset = _find_floorplan_assets(self.settings, target_wid, stem)
+                    if preset is None and (delete_custom or custom is None):
+                        raise AppError(
+                            "ERR_FLOORPLAN_PRESET_NOT_FOUND",
+                            f"该楼层没有可恢复的平面图：{clean_place_id}/{clean_floor_id}",
+                            status_code=404,
+                            detail={"place_id": clean_place_id, "floor_id": clean_floor_id},
+                        )
+                target_entry["bg_cleared"] = cleared
+                if delete_custom:
+                    target_entry.pop("custom_etag", None)
+                persisted_json = json.dumps(raw_floors, ensure_ascii=False)
+                await conn.execute(
+                    "UPDATE town_places SET floors_json = ? WHERE id = ?",
+                    (persisted_json, clean_place_id),
                 )
-            target_wid = str(place_row["world_id"] or BUILTIN_TIDE_TOWN_WORLD_ID)
-            raw_floors = _parse_raw_floors_json(clean_place_id, place_row["floors_json"], world_id=target_wid)
-            matched = False
-            for f in raw_floors:
-                if str(f["id"]) == clean_floor_id:
-                    f["bg_cleared"] = True
-                    f.pop("custom_etag", None)
-                    matched = True
-                    break
-            if not matched:
-                raise AppError(
-                    "ERR_FLOOR_NOT_FOUND",
-                    f"目标楼层不存在：{clean_place_id}/{clean_floor_id}",
-                    status_code=404,
-                    detail={"place_id": clean_place_id, "floor_id": clean_floor_id},
-                )
-            persisted_json = json.dumps(raw_floors, ensure_ascii=False)
-            await conn.execute(
-                "UPDATE town_places SET floors_json = ? WHERE id = ?",
-                (persisted_json, clean_place_id),
-            )
 
-        self._remove_floorplan_custom_files(clean_place_id, clean_floor_id, world_id=target_wid)
+            if delete_custom:
+                self._remove_floorplan_custom_files(clean_place_id, clean_floor_id, world_id=target_wid)
 
         resolved_floors = _resolve_place_floors(self.settings, clean_place_id, persisted_json, world_id=target_wid)
         updated_floor = next(f for f in resolved_floors if f["id"] == clean_floor_id)
         await self._broadcast(
             "map.updated",
             {
-                "action": "floorplan_cleared",
+                "action": "floorplan_cleared" if cleared else "floorplan_restored",
                 "world_id": target_wid,
                 "place_id": clean_place_id,
                 "floor_id": clean_floor_id,
@@ -2633,91 +2783,13 @@ class MapService:
             },
         )
         return {
-            "cleared": True,
+            ("cleared" if cleared else "restored"): True,
             "place_id": clean_place_id,
             "floor_id": clean_floor_id,
             "bg_mode": updated_floor["bg_mode"],
             "bg_cleared": updated_floor["bg_cleared"],
             "has_preset": updated_floor["has_preset"],
-            "image_url": updated_floor["image_url"],
-            "floor": updated_floor,
-            "floors": resolved_floors,
-        }
-
-    async def restore_preset_floorplan(self, place_id: str, floor_id: str) -> dict[str, Any]:
-        """Clear custom floorplan and restore built-in watercolor preset (Tide Town only, requires has_preset==True)."""
-        clean_place_id = _validate_id(place_id, "地点", "ERR_INVALID_PLACE")
-        clean_floor_id = _validate_floor_id(floor_id, normalize=True)
-
-        stem = _floorplan_asset_stem(clean_place_id, clean_floor_id)
-
-        persisted_json = "[]"
-        target_wid = BUILTIN_TIDE_TOWN_WORLD_ID
-        async with self.db.write_transaction() as conn:
-            async with conn.execute(
-                "SELECT world_id, floors_json FROM town_places WHERE id = ?",
-                (clean_place_id,),
-            ) as cur:
-                place_row = await cur.fetchone()
-            if place_row is None:
-                raise AppError(
-                    "ERR_PLACE_NOT_FOUND",
-                    f"目标地点不存在：{clean_place_id}",
-                    status_code=404,
-                    detail={"place_id": clean_place_id},
-                )
-            target_wid = str(place_row["world_id"] or BUILTIN_TIDE_TOWN_WORLD_ID)
-            has_preset = (
-                target_wid == BUILTIN_TIDE_TOWN_WORLD_ID
-                and _SAFE_ASSET_ID_RE.fullmatch(stem) is not None
-                and _find_asset_in_dir(DEFAULT_MAP_ASSETS_PRESET_DIR, stem) is not None
-            )
-            raw_floors = _parse_raw_floors_json(clean_place_id, place_row["floors_json"], world_id=target_wid)
-            target_entry = next((f for f in raw_floors if str(f["id"]) == clean_floor_id), None)
-            if target_entry is None:
-                raise AppError(
-                    "ERR_FLOOR_NOT_FOUND",
-                    f"目标楼层不存在：{clean_place_id}/{clean_floor_id}",
-                    status_code=404,
-                    detail={"place_id": clean_place_id, "floor_id": clean_floor_id},
-                )
-            if not has_preset:
-                raise AppError(
-                    "ERR_FLOORPLAN_PRESET_NOT_FOUND",
-                    f"该楼层没有内置水彩预设平面图：{clean_place_id}/{clean_floor_id}",
-                    status_code=404,
-                    detail={"place_id": clean_place_id, "floor_id": clean_floor_id},
-                )
-            target_entry["bg_cleared"] = False
-            target_entry.pop("custom_etag", None)
-            persisted_json = json.dumps(raw_floors, ensure_ascii=False)
-            await conn.execute(
-                "UPDATE town_places SET floors_json = ? WHERE id = ?",
-                (persisted_json, clean_place_id),
-            )
-
-        self._remove_floorplan_custom_files(clean_place_id, clean_floor_id, world_id=target_wid)
-
-        resolved_floors = _resolve_place_floors(self.settings, clean_place_id, persisted_json, world_id=target_wid)
-        updated_floor = next(f for f in resolved_floors if f["id"] == clean_floor_id)
-        await self._broadcast(
-            "map.updated",
-            {
-                "action": "floorplan_restored",
-                "world_id": target_wid,
-                "place_id": clean_place_id,
-                "floor_id": clean_floor_id,
-                "floor": updated_floor,
-                "floors": resolved_floors,
-            },
-        )
-        return {
-            "restored": True,
-            "place_id": clean_place_id,
-            "floor_id": clean_floor_id,
-            "bg_mode": updated_floor["bg_mode"],
-            "bg_cleared": updated_floor["bg_cleared"],
-            "has_preset": updated_floor["has_preset"],
+            "has_custom": updated_floor["has_custom"],
             "image_url": updated_floor["image_url"],
             "floor": updated_floor,
             "floors": resolved_floors,
@@ -2819,69 +2891,50 @@ class MapService:
         )
         return {"cleared": True, "room_id": room_id, "room": room}
 
-    async def clear_town_bg(self, *, world_id: str | None = None) -> dict[str, Any]:
-        """Clear town background assets for active (or specified) world and switch to SVG mode."""
-        target_wid = world_id or await self.get_active_world_id()
-        raw_config = await self._load_raw_map_config(world_id=target_wid)
-        old_asset_ids = [
-            aid
-            for aid in (raw_config.get("bg_asset_id"), raw_config.get("bg_night_asset_id"))
-            if isinstance(aid, str)
-        ]
+    async def clear_town_bg(
+        self, *, world_id: str | None = None, delete_custom: bool = False,
+    ) -> dict[str, Any]:
+        return await self._set_town_bg_view(world_id=world_id, cleared=True, delete_custom=delete_custom)
 
-        raw_config["bg_asset_id"] = None
-        raw_config["bg_image_url"] = None
-        raw_config["bg_night_asset_id"] = None
-        raw_config["bg_night_image_url"] = None
-        raw_config["bg_cleared"] = True
-        await self._save_raw_map_config(raw_config, world_id=target_wid)
+    async def restore_preset_town_bg(
+        self, *, world_id: str | None = None, delete_custom: bool = False,
+    ) -> dict[str, Any]:
+        return await self._set_town_bg_view(world_id=world_id, cleared=False, delete_custom=delete_custom)
 
-        for old_asset_id in old_asset_ids:
-            await self._cleanup_unreferenced_asset(old_asset_id)
+    async def _set_town_bg_view(
+        self, *, world_id: str | None, cleared: bool, delete_custom: bool,
+    ) -> dict[str, Any]:
+        """Keep day/night bindings while hidden; only collect explicitly detached assets."""
+        async with self._asset_mutation_lock:
+            async with self.db.write_transaction() as conn:
+                target_wid, raw_config = await self._load_raw_map_config_snapshot(
+                    world_id=world_id, conn=conn
+                )
+                raw_config["bg_cleared"] = cleared
+                detached: set[str] = set()
+                if delete_custom:
+                    for prefix in ("bg", "bg_night"):
+                        asset_id = raw_config.get(f"{prefix}_asset_id")
+                        if isinstance(asset_id, str) and asset_id not in PRESET_TOWN_BG_IDS:
+                            detached.add(asset_id)
+                        raw_config[f"{prefix}_asset_id"] = None
+                        raw_config[f"{prefix}_image_url"] = None
+                await self._save_raw_map_config(raw_config, world_id=target_wid, conn=conn)
+            for asset_id in detached:
+                await self._cleanup_unreferenced_asset(asset_id)
 
         effective = await self.get_map_config(world_id=target_wid)
+        action = "town_bg_cleared" if cleared else "town_bg_restored"
         await self._broadcast(
             "map.updated",
-            {"action": "town_bg_cleared", "world_id": target_wid, "map_config": effective},
+            {"action": action, "world_id": target_wid, "map_config": effective},
         )
         return {
-            "cleared": True,
+            ("cleared" if cleared else "restored"): True,
             "bg_mode": effective["bg_mode"],
             "bg_cleared": effective["bg_cleared"],
             "has_preset_bg": effective["has_preset_bg"],
-            "map_config": effective,
-        }
-
-    async def restore_preset_town_bg(self, *, world_id: str | None = None) -> dict[str, Any]:
-        """Clear custom town backgrounds and re-enable built-in preset art (Tide Town only; SVG for custom worlds)."""
-        target_wid = world_id or await self.get_active_world_id()
-        raw_config = await self._load_raw_map_config(world_id=target_wid)
-        old_asset_ids = [
-            aid
-            for aid in (raw_config.get("bg_asset_id"), raw_config.get("bg_night_asset_id"))
-            if isinstance(aid, str)
-        ]
-
-        raw_config["bg_asset_id"] = None
-        raw_config["bg_image_url"] = None
-        raw_config["bg_night_asset_id"] = None
-        raw_config["bg_night_image_url"] = None
-        raw_config["bg_cleared"] = False
-        await self._save_raw_map_config(raw_config, world_id=target_wid)
-
-        for old_asset_id in old_asset_ids:
-            await self._cleanup_unreferenced_asset(old_asset_id)
-
-        effective = await self.get_map_config(world_id=target_wid)
-        await self._broadcast(
-            "map.updated",
-            {"action": "town_bg_restored", "world_id": target_wid, "map_config": effective},
-        )
-        return {
-            "restored": True,
-            "bg_mode": effective["bg_mode"],
-            "bg_cleared": effective["bg_cleared"],
-            "has_preset_bg": effective["has_preset_bg"],
+            "has_custom_bg": effective["has_custom_bg"],
             "map_config": effective,
         }
 

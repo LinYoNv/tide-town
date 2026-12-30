@@ -88,6 +88,51 @@ type ConfirmAction =
   | { kind: 'delete-place'; place: TownPlace }
   | { kind: 'delete-room'; place: TownPlace; room: Room };
 
+/**
+ * Pending destructive background / floorplan cleanup. Every variant physically deletes
+ * custom or AI generated image files, so it is always guarded by `world-bg-destructive-confirm-dialog`.
+ */
+interface DestroyAssetConfirm {
+  kind: 'clear-town-bg' | 'restore-town-bg' | 'clear-floorplan' | 'restore-floorplan';
+  role: MapAssetRole;
+  label: string;
+  /** Frozen target world: the panel may have switched worlds before the user confirms. */
+  worldId: string;
+  worldName: string;
+  targetId?: string;
+  floorId?: string;
+}
+
+const DESTROY_ASSET_CONFIRM_COPY: Record<
+  DestroyAssetConfirm['kind'],
+  { title: string; description: string; confirmLabel: string }
+> = {
+  'clear-town-bg': {
+    title: '清除自定义全景底图？',
+    description:
+      '清除将永久删除当前自定义/AI 生成的全景底图文件（日间与夜间），此操作无法撤销；清除后地图切回动态通用简图。',
+    confirmLabel: '永久删除底图文件',
+  },
+  'restore-town-bg': {
+    title: '恢复内置水彩总览底图？',
+    description:
+      '恢复内置水彩预设将永久删除当前自定义/AI 生成的全景底图文件（日间与夜间），此操作无法撤销。',
+    confirmLabel: '删除并恢复预设',
+  },
+  'clear-floorplan': {
+    title: '清除自定义楼层平面图？',
+    description:
+      '清除将永久删除该楼层当前自定义/AI 生成的平面图文件，此操作无法撤销；清除后该层回到动态平面简图 SVG。',
+    confirmLabel: '永久删除平面图文件',
+  },
+  'restore-floorplan': {
+    title: '恢复内置水彩楼层平面图？',
+    description:
+      '恢复内置水彩预设将永久删除该楼层当前自定义/AI 生成的平面图文件，此操作无法撤销。',
+    confirmLabel: '删除并恢复预设',
+  },
+};
+
 interface PlaceEditDraft {
   name: string;
   category: string;
@@ -196,6 +241,8 @@ export function WorldSettingsPanel({
   const refreshWorldStore = useAppStore((s) => s.refreshWorld);
 
   const idPrefix = useId();
+  const destroyAssetTitleId = useId();
+  const destroyAssetDescId = useId();
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const assetFileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingUploadTargetRef = useRef<AssetUploadTarget | null>(null);
@@ -206,12 +253,17 @@ export function WorldSettingsPanel({
   const [agentGuideOpen, setAgentGuideOpen] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [destroyAssetConfirm, setDestroyAssetConfirm] = useState<DestroyAssetConfirm | null>(null);
+  const [destroyAssetBusy, setDestroyAssetBusy] = useState(false);
+  const destroyAssetDialogRef = useRef<HTMLDialogElement | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string; caption?: string } | null>(null);
 
   // Section A: Worlds list
   const [worlds, setWorlds] = useState<WorldSummary[]>([]);
   const [activeWorldId, setActiveWorldId] = useState<string>('tide_town');
   const [selectedWorldId, setSelectedWorldId] = useState<string>('');
+  const selectedWorldIdRef = useRef<string>(selectedWorldId);
+  selectedWorldIdRef.current = selectedWorldId;
   const [loadingWorlds, setLoadingWorlds] = useState(true);
   const [exportingKey, setExportingKey] = useState<string | null>(null);
 
@@ -500,6 +552,23 @@ export function WorldSettingsPanel({
       window.clearInterval(timer);
     };
   }, [selectedWorldId, activeWorldId, activeAssetJobId, isAssetJobActive, hydrateWorldDetail, refreshWorldStore]);
+
+  // Open / close the destructive asset-cleanup dialog as a real modal (ESC + backdrop close).
+  useEffect(() => {
+    const dialog = destroyAssetDialogRef.current;
+    if (!dialog) return;
+    if (destroyAssetConfirm && !dialog.open) {
+      dialog.showModal();
+    } else if (!destroyAssetConfirm && dialog.open) {
+      dialog.close('');
+    }
+  }, [destroyAssetConfirm]);
+
+  // A pending destructive asset action was frozen against one world. Switching the
+  // selection while it is open must drop it instead of firing it at the new world.
+  useEffect(() => {
+    setDestroyAssetConfirm(null);
+  }, [selectedWorldId]);
 
   const syncIfActiveWorld = useCallback(
     async (worldId: string) => {
@@ -995,9 +1064,10 @@ export function WorldSettingsPanel({
   const handleClearAsset = async (
     role: MapAssetRole,
     label: string,
-    opts?: { targetId?: string; floorId?: string },
+    opts?: { targetId?: string; floorId?: string; deleteCustom?: boolean; worldId?: string },
   ) => {
     if (!selectedWorld) return;
+    const targetWorldId = opts?.worldId ?? selectedWorld.id;
     const key =
       role === 'town_bg' || role === 'town_bg_night'
         ? 'clear:town_bg::'
@@ -1005,16 +1075,20 @@ export function WorldSettingsPanel({
     setBusyAssetKey(key);
     try {
       if (role === 'town_bg' || role === 'town_bg_night') {
-        await api.clearTownBg(selectedWorld.id);
+        await api.clearTownBg(targetWorldId, { deleteCustom: opts?.deleteCustom });
       } else if (role === 'place_floorplan' && opts?.targetId && opts?.floorId) {
-        await api.clearFloorplanAsset(opts.targetId, opts.floorId);
+        await api.clearFloorplanAsset(opts.targetId, opts.floorId, {
+          deleteCustom: opts?.deleteCustom,
+        });
       } else if (role === 'place_cover' && opts?.targetId) {
         await api.clearPlaceCover(opts.targetId);
       } else if (role === 'room_bg' && opts?.targetId) {
         await api.clearRoomBg(opts.targetId);
       }
-      await fetchWorldDetail(selectedWorld.id);
-      await syncIfActiveWorld(selectedWorld.id);
+      if (selectedWorldIdRef.current === targetWorldId) {
+        await fetchWorldDetail(targetWorldId);
+      }
+      await syncIfActiveWorld(targetWorldId);
       pushToast({ type: 'success', message: `已清除「${label}」，恢复动态通用简图` });
     } catch (err) {
       pushApiError(err, `清除「${label}」失败`);
@@ -1026,24 +1100,152 @@ export function WorldSettingsPanel({
   const handleRestorePresetAsset = async (
     role: 'town_bg' | 'place_floorplan',
     label: string,
-    opts?: { targetId?: string; floorId?: string },
+    opts?: { targetId?: string; floorId?: string; deleteCustom?: boolean; worldId?: string },
   ) => {
     if (!selectedWorld) return;
+    const targetWorldId = opts?.worldId ?? selectedWorld.id;
     const key = `restore:${role}:${opts?.targetId ?? ''}:${opts?.floorId ?? ''}`;
     setBusyAssetKey(key);
     try {
       if (role === 'town_bg') {
-        await api.restorePresetTownBg(selectedWorld.id);
+        await api.restorePresetTownBg(targetWorldId, { deleteCustom: opts?.deleteCustom });
       } else if (opts?.targetId && opts?.floorId) {
-        await api.restorePresetFloorplan(opts.targetId, opts.floorId);
+        await api.restorePresetFloorplan(opts.targetId, opts.floorId, {
+          deleteCustom: opts?.deleteCustom,
+        });
       }
-      await fetchWorldDetail(selectedWorld.id);
-      await syncIfActiveWorld(selectedWorld.id);
+      if (selectedWorldIdRef.current === targetWorldId) {
+        await fetchWorldDetail(targetWorldId);
+      }
+      await syncIfActiveWorld(targetWorldId);
       pushToast({ type: 'success', message: `已为「${label}」恢复内置水彩预设` });
     } catch (err) {
       pushApiError(err, `恢复「${label}」预设失败`);
     } finally {
       setBusyAssetKey(null);
+    }
+  };
+
+  /**
+   * True only when the panel holds the detail of the world the user actually selected.
+   * While false, `selectedWorld` still belongs to the previous world (or none), so any
+   * asset action routed through it would hit the wrong world.
+   */
+  const worldDetailReady = Boolean(!loadingDetail && selectedWorld && selectedWorld.id === selectedWorldId);
+
+  /** True when the world's town background is a custom / AI generated file on disk. */
+  const worldHasCustomTownBg = Boolean(
+    selectedWorld?.map_config?.has_custom_bg ||
+      selectedWorld?.map_config?.bg_mode === 'custom',
+  );
+
+  /** True when this floor owns a custom / AI generated floorplan file on disk. */
+  const placeHasCustomFloorplan = (placeId: string, floorId: string): boolean => {
+    const fl = selectedWorld?.places
+      ?.find((pl) => pl.id === placeId)
+      ?.floors?.find((f) => f.id === floorId);
+    return Boolean(fl?.has_custom || fl?.bg_mode === 'custom');
+  };
+
+  /** Clears a town/floorplan asset, asking first when it would delete a custom file. */
+  const requestClearAsset = (
+    role: MapAssetRole,
+    label: string,
+    opts?: { targetId?: string; floorId?: string },
+  ) => {
+    if (!worldDetailReady || !selectedWorld) return;
+    if (role === 'town_bg' || role === 'town_bg_night') {
+      if (worldHasCustomTownBg) {
+        setDestroyAssetConfirm({
+          kind: 'clear-town-bg',
+          role,
+          label,
+          worldId: selectedWorld.id,
+          worldName: selectedWorld.name,
+          targetId: opts?.targetId,
+          floorId: opts?.floorId,
+        });
+        return;
+      }
+      void handleClearAsset(role, label, opts);
+      return;
+    }
+    if (role === 'place_floorplan' && opts?.targetId && opts?.floorId) {
+      if (placeHasCustomFloorplan(opts.targetId, opts.floorId)) {
+        setDestroyAssetConfirm({
+          kind: 'clear-floorplan',
+          role,
+          label,
+          worldId: selectedWorld.id,
+          worldName: selectedWorld.name,
+          targetId: opts.targetId,
+          floorId: opts.floorId,
+        });
+        return;
+      }
+      void handleClearAsset(role, label, opts);
+      return;
+    }
+    void handleClearAsset(role, label, opts);
+  };
+
+  /** Restores the built-in watercolor preset, asking first when a custom file would be deleted. */
+  const requestRestorePresetAsset = (
+    role: 'town_bg' | 'place_floorplan',
+    label: string,
+    opts?: { targetId?: string; floorId?: string },
+  ) => {
+    if (!worldDetailReady || !selectedWorld) return;
+    const wouldDeleteCustom =
+      role === 'town_bg'
+        ? worldHasCustomTownBg
+        : Boolean(
+            opts?.targetId &&
+              opts?.floorId &&
+              placeHasCustomFloorplan(opts.targetId, opts.floorId),
+          );
+    if (wouldDeleteCustom) {
+      setDestroyAssetConfirm({
+        kind: role === 'town_bg' ? 'restore-town-bg' : 'restore-floorplan',
+        role,
+        label,
+        worldId: selectedWorld.id,
+        worldName: selectedWorld.name,
+        targetId: opts?.targetId,
+        floorId: opts?.floorId,
+      });
+      return;
+    }
+    void handleRestorePresetAsset(role, label, opts);
+  };
+
+  const runDestroyAssetConfirm = async () => {
+    const pending = destroyAssetConfirm;
+    if (!pending) return;
+    setDestroyAssetBusy(true);
+    try {
+      if (pending.kind === 'clear-town-bg' || pending.kind === 'clear-floorplan') {
+        await handleClearAsset(pending.role, pending.label, {
+          targetId: pending.targetId,
+          floorId: pending.floorId,
+          deleteCustom: true,
+          worldId: pending.worldId,
+        });
+      } else {
+        await handleRestorePresetAsset(
+          pending.kind === 'restore-town-bg' ? 'town_bg' : 'place_floorplan',
+          pending.label,
+          {
+            targetId: pending.targetId,
+            floorId: pending.floorId,
+            deleteCustom: true,
+            worldId: pending.worldId,
+          },
+        );
+      }
+      setDestroyAssetConfirm(null);
+    } finally {
+      setDestroyAssetBusy(false);
     }
   };
 
@@ -2989,8 +3191,8 @@ export function WorldSettingsPanel({
                             </button>
                             <button
                               type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleClearAsset(card.role, '总览昼夜底图')}
+                              disabled={isBusy || !worldDetailReady}
+                              onClick={() => requestClearAsset(card.role, '总览昼夜底图')}
                               className={`min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-white hover:bg-[#FDF0EF] border border-[#E8E0D5] text-[11px] text-[#A63530] cursor-pointer ${FOCUS_RING}`}
                             >
                               <Trash2 className="w-3 h-3" aria-hidden="true" />
@@ -2999,8 +3201,8 @@ export function WorldSettingsPanel({
                             {isBuiltinTideTown && card.role === 'town_bg' && (
                               <button
                                 type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleRestorePresetAsset('town_bg', '潮汐小镇总览')}
+                                disabled={isBusy || !worldDetailReady}
+                                onClick={() => requestRestorePresetAsset('town_bg', '潮汐小镇总览')}
                                 className={`min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-[#EEF5F0] hover:bg-[#E1EFE6] border border-[#CFE3D6] text-[11px] font-medium text-[#355A44] cursor-pointer ${FOCUS_RING}`}
                               >
                                 <RotateCcw className="w-3 h-3" aria-hidden="true" />
@@ -3136,9 +3338,9 @@ export function WorldSettingsPanel({
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={isBusy}
+                                    disabled={isBusy || !worldDetailReady}
                                     onClick={() =>
-                                      void handleClearAsset(
+                                      requestClearAsset(
                                         'place_floorplan',
                                         `${currentPlace.name} · ${fl.name}平面图`,
                                         { targetId: currentPlace.id, floorId: fl.id },
@@ -3152,9 +3354,9 @@ export function WorldSettingsPanel({
                                   {isBuiltinTideTown && fl.has_preset && (
                                     <button
                                       type="button"
-                                      disabled={isBusy}
+                                      disabled={isBusy || !worldDetailReady}
                                       onClick={() =>
-                                        void handleRestorePresetAsset(
+                                        requestRestorePresetAsset(
                                           'place_floorplan',
                                           `${currentPlace.name} · ${fl.name}平面图`,
                                           { targetId: currentPlace.id, floorId: fl.id },
@@ -3342,6 +3544,85 @@ export function WorldSettingsPanel({
         onCancel={() => setConfirmAction(null)}
         onConfirm={() => void executeConfirmAction()}
       />
+
+      {/* Destructive cleanup of custom / AI generated town bg & floorplan files (never window.confirm) */}
+      <dialog
+        ref={destroyAssetDialogRef}
+        data-testid="world-bg-destructive-confirm-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={destroyAssetTitleId}
+        aria-describedby={destroyAssetDescId}
+        onCancel={(e) => {
+          e.preventDefault();
+          if (!destroyAssetBusy) setDestroyAssetConfirm(null);
+        }}
+        {...({ closedby: destroyAssetBusy ? 'none' : 'any' } as Record<string, string>)}
+        className="tide-confirm-dialog"
+      >
+        {destroyAssetConfirm && (
+          <div className="p-5 sm:p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-2xl flex items-center justify-center shrink-0 border bg-[#FDF0EF] border-[#F3C4C1] text-[#A63530]">
+                  <Trash2 className="w-4 h-4" aria-hidden="true" />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <h2
+                    id={destroyAssetTitleId}
+                    className="text-sm sm:text-base font-bold text-[#2C2520] break-words"
+                  >
+                    {DESTROY_ASSET_CONFIRM_COPY[destroyAssetConfirm.kind].title}
+                  </h2>
+                  <p
+                    id={destroyAssetDescId}
+                    className="text-xs text-[#5C5148] leading-relaxed break-words"
+                  >
+                    {DESTROY_ASSET_CONFIRM_COPY[destroyAssetConfirm.kind].description}
+                  </p>
+                  <p className="text-[11px] text-[#8C7F74] break-words">
+                    所属世界：{destroyAssetConfirm.worldName}
+                  </p>
+                  <p className="text-[11px] text-[#8C7F74] break-words">
+                    目标：{destroyAssetConfirm.label}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={destroyAssetBusy}
+                onClick={() => setDestroyAssetConfirm(null)}
+                aria-label="关闭确认框"
+                className={`min-w-7 min-h-7 inline-flex items-center justify-center p-1.5 rounded-lg text-[#8C7F74] hover:bg-[#F4EFE6] hover:text-[#2C2520] disabled:opacity-50 shrink-0 cursor-pointer ${FOCUS_RING}`}
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="world-bg-confirm-cancel-btn"
+                autoFocus
+                disabled={destroyAssetBusy}
+                onClick={() => setDestroyAssetConfirm(null)}
+                className={`px-3.5 py-2 rounded-xl bg-white hover:bg-[#F5EFE6] border border-[#E8E0D5] text-xs font-medium text-[#534A43] disabled:opacity-50 transition-colors cursor-pointer ${FOCUS_RING}`}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-testid="world-bg-confirm-proceed-btn"
+                disabled={destroyAssetBusy}
+                onClick={() => void runDestroyAssetConfirm()}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-semibold shadow-xs disabled:opacity-60 transition-colors cursor-pointer bg-[#A63530] hover:bg-[#8E2A26] ${FOCUS_RING}`}
+              >
+                {destroyAssetBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />}
+                <span>{DESTROY_ASSET_CONFIRM_COPY[destroyAssetConfirm.kind].confirmLabel}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </dialog>
 
       <ImageLightbox
         src={lightbox?.src ?? null}

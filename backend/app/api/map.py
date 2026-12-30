@@ -522,6 +522,7 @@ def _with_town_bg_three_state(result: dict[str, Any]) -> dict[str, Any]:
         result.setdefault("bg_mode", map_config.get("bg_mode"))
         result.setdefault("bg_cleared", map_config.get("bg_cleared"))
         result.setdefault("has_preset_bg", map_config.get("has_preset_bg"))
+        result.setdefault("has_custom_bg", map_config.get("has_custom_bg"))
     return result
 
 
@@ -529,10 +530,15 @@ def _with_town_bg_three_state(result: dict[str, Any]) -> dict[str, Any]:
 async def clear_town_bg(
     request: Request,
     world_id: str | None = Query(default=None),
+    delete_custom: bool = Query(default=False),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
-    """Switch town overview background to flat SVG vector mode (bg_cleared=True, bg_mode='svg')."""
-    result = await _get_map_service(request).clear_town_bg(world_id=world_id)
+    """Switch town overview background to flat SVG vector mode (bg_cleared=True, bg_mode='svg').
+
+    Non-destructive by default: the custom background asset stays on disk so the user can switch back.
+    Pass ``delete_custom=true`` to physically delete the custom background files as well.
+    """
+    result = await _get_map_service(request).clear_town_bg(world_id=world_id, delete_custom=delete_custom)
     return _with_town_bg_three_state(result)
 
 
@@ -540,10 +546,15 @@ async def clear_town_bg(
 async def restore_preset_town_bg(
     request: Request,
     world_id: str | None = Query(default=None),
+    delete_custom: bool = Query(default=False),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
-    """Clear custom town backgrounds and restore built-in watercolor presets (bg_cleared=False, bg_mode='preset')."""
-    result = await _get_map_service(request).restore_preset_town_bg(world_id=world_id)
+    """Restore built-in watercolor presets (bg_cleared=False, bg_mode='preset').
+
+    Non-destructive by default: the custom background asset stays on disk so the user can switch back.
+    Pass ``delete_custom=true`` to physically delete the custom background files as well.
+    """
+    result = await _get_map_service(request).restore_preset_town_bg(world_id=world_id, delete_custom=delete_custom)
     return _with_town_bg_three_state(result)
 
 
@@ -552,10 +563,17 @@ async def clear_place_floorplan(
     place_id: str,
     floor_id: str,
     request: Request,
+    delete_custom: bool = Query(default=False),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
-    """Clear custom floorplan and switch floor to flat SVG schematic mode (bg_cleared=True, bg_mode='svg')."""
-    return await _get_map_service(request).clear_floorplan_asset(place_id, floor_id)
+    """Switch floor to flat SVG schematic mode (bg_cleared=True, bg_mode='svg').
+
+    Non-destructive by default: the custom floorplan asset stays on disk so the user can switch back.
+    Pass ``delete_custom=true`` to physically delete the custom floorplan files as well.
+    """
+    return await _get_map_service(request).clear_floorplan_asset(
+        place_id, floor_id, delete_custom=delete_custom
+    )
 
 
 @router.post("/map/assets/floorplan/{place_id}/{floor_id}/restore-preset")
@@ -563,10 +581,17 @@ async def restore_preset_place_floorplan(
     place_id: str,
     floor_id: str,
     request: Request,
+    delete_custom: bool = Query(default=False),
     _: AuthSessionInfo = Depends(require_auth),
 ) -> dict[str, Any]:
-    """Clear custom floorplan and restore built-in watercolor preset (bg_cleared=False, bg_mode='preset')."""
-    return await _get_map_service(request).restore_preset_floorplan(place_id, floor_id)
+    """Restore built-in watercolor floorplan preset (bg_cleared=False, bg_mode='preset').
+
+    Non-destructive by default: the custom floorplan asset stays on disk so the user can switch back.
+    Pass ``delete_custom=true`` to physically delete the custom floorplan files as well.
+    """
+    return await _get_map_service(request).restore_preset_floorplan(
+        place_id, floor_id, delete_custom=delete_custom
+    )
 
 
 @router.get("/map/assets/{asset_id}")

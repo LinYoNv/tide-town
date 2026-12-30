@@ -420,8 +420,8 @@ def test_map_assets_magic_validation_etag_cache_and_clear_town_bg(tmp_path: Path
         living = next(r for r in home_detail["rooms"] if r["id"] == "home_living")
         assert living["bg_image_url"] == room_bg_res.json()["url"]
 
-        # 5. DELETE /api/map/assets/town-bg restores default SVG fallback and removes unreferenced file
-        clr = client.delete("/api/map/assets/town-bg")
+        # 5. Explicit deletion switches to SVG and removes the unreferenced file
+        clr = client.delete("/api/map/assets/town-bg?delete_custom=true")
         assert clr.status_code == 200
         assert clr.json()["cleared"] is True
         assert clr.json()["map_config"]["bg_asset_id"] is None
