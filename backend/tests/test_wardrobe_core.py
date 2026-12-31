@@ -506,6 +506,48 @@ def test_wardrobe_assets_auth_magic_etag_304_and_disk_gc(tmp_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
+def test_free_dressing_isolated_preview_and_collection(tmp_path: Path) -> None:
+    app, _, _ = _build_wardrobe_test_app(tmp_path)
+    url = '/api/wardrobe/free/char_a'
+    other = '/api/wardrobe/free/char_b'
+    with TestClient(app) as c:
+        assert c.get(url).status_code == 401
+        _login(c)
+        _seed_character(c, 'char_a', '林晚')
+        _seed_character(c, 'char_b', '苏晴')
+        empty = {'free_dressing': False, 'pieces': []}
+        assert c.get(url).json() == empty
+        assert c.post(url + '/preview', json={'base': []}).status_code == 409
+        assert c.put(url, json={'free_dressing': True}).status_code == 200
+        shirt = dict(slot='top', name='衬衫', description='白色', visual_tags='white shirt')
+        coat = dict(slot='outerwear', name='风衣', description='蓝色', visual_tags='blue coat')
+        old = dict(coat, description='红色', visual_tags='red coat')
+        base = [shirt, old]
+        preview = url + '/preview'
+        draft = c.post(preview, json={'base': base, 'equip': [coat]}).json()
+        assert draft['pieces'] == [shirt, coat]
+        assert draft['set_fields']['visual_tags'] == 'white shirt, blue coat'
+        items = '/api/wardrobe/items'
+        original = c.post(items, json=dict(character_id='char_a', name='旧套装', description='白衬衫配红风衣',
+                                           visual_tags='white shirt, red coat')).json()['item']
+        new = c.post(items, json=dict(character_id='char_a', name='新套装', **draft['set_fields'])).json()['item']
+        assert new['id'] != original['id']
+        rows = c.get(items, params={'character_id': 'char_a'}).json()['items']
+        assert {r['id']: r['visual_tags'] for r in rows} == {
+            original['id']: 'white shirt, red coat', new['id']: 'white shirt, blue coat'}
+        assert c.post(preview, json={'base': base, 'remove': ['outerwear']}).json()['pieces'] == [shirt]
+        assert c.post(preview, json={'base': base, 'remove': ['outerwear', 'top']}).json()['pieces'] == []
+        assert c.post(preview, json={'base': [old, coat]}).status_code == 422
+        assert c.get(url).json()['pieces'] == []
+        saved = c.post(url + '/pieces', json=coat).json()
+        assert saved['name'] == coat['name']
+        assert c.post(url + '/pieces', json=coat).json() == saved
+        assert c.get(other).json() == empty
+        assert c.put(url, json={'free_dressing': False}).status_code == 200
+        assert c.post(url + '/pieces', json=shirt).status_code == 409
+        assert c.get(url).json() == {'free_dressing': False, 'pieces': [saved]}
+
+
 def test_wardrobe_crud_isolation_filters_and_cross_char_wear_rejected(tmp_path: Path) -> None:
     app, _cfg, _hub = _build_wardrobe_test_app(tmp_path)
 

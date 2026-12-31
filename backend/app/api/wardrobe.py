@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.auth.deps import get_container, require_auth
 from app.auth.service import AuthSessionInfo
+from app.world import free_dressing as free
 from app.config import AppError
 from app.image_gen.service import ImageGenService
 from app.world.wardrobe_service import WARDROBE_ASSET_MAX_BYTES, WardrobeService
@@ -238,6 +239,38 @@ def _parse_bool_flag(value: Any, default: bool = True) -> bool:
 # ---------------------------------------------------------------------------
 # Wardrobe Items CRUD + Gift Undo
 # ---------------------------------------------------------------------------
+
+
+@router.get('/free/{character_id}')
+async def get_free_dressing(request: Request, character_id: str, _: AuthSessionInfo = Depends(require_auth)):
+    db = _get_wardrobe_service(request).db
+    return {'free_dressing': await free.enabled(db, character_id), 'pieces': await free.collection(db, character_id)}
+
+
+@router.put('/free/{character_id}')
+async def set_free_dressing(request: Request, character_id: str, body: free.DressingPreference,
+                            _: AuthSessionInfo = Depends(require_auth)):
+    await free.set_enabled(_get_wardrobe_service(request).db, character_id, body.free_dressing)
+    return body
+
+
+@router.post('/free/{character_id}/preview')
+async def preview_free_dressing(request: Request, character_id: str, body: free.Draft,
+                                _: AuthSessionInfo = Depends(require_auth)):
+    await free.require_enabled(_get_wardrobe_service(request).db, character_id)
+    pieces = body.compose()
+    # Only static garment data belongs in a new set; no old image or wear notes.
+    fields = {
+        'description': '；'.join(f'{p.name}：{p.description}' for p in pieces),
+        'visual_tags': ', '.join(p.visual_tags for p in pieces if p.visual_tags),
+    } if pieces else None
+    return {'pieces': pieces, 'set_fields': fields}
+
+
+@router.post('/free/{character_id}/pieces')
+async def collect_piece(request: Request, character_id: str, body: free.Piece,
+                        _: AuthSessionInfo = Depends(require_auth)):
+    return await free.collect(_get_wardrobe_service(request).db, character_id, body)
 
 
 @router.get("/items")
