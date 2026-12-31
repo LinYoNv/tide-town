@@ -24,6 +24,7 @@ from app.image_gen.types import (
     normalize_prompt,
 )
 from app.world.character_assets import resolve_character_asset
+from app.world import free_dressing
 from app.world import wardrobe_ai as _wardrobe_ai_mod
 from app.world.wardrobe_ai import (
     _broadcast_ws,
@@ -38,6 +39,7 @@ from app.world.wardrobe_store import (
     build_planner_wardrobe_brief,
     build_wardrobe_asset_url,
     claim_pending_gift,
+    compute_outfit_fingerprint,
     create_wardrobe_item,
     delete_wardrobe_item,
     dismiss_pending_gift,
@@ -1950,11 +1952,16 @@ class WardrobeService:
                 ) as cur:
                     st_row = await cur.fetchone()
                 base_outfit = parse_current_outfit_json(st_row["current_outfit_json"]) if st_row else None
+                if (cur_outfit.get("free_layers") or (base_outfit or {}).get("free_layers")) and (
+                    compute_outfit_fingerprint(base_outfit) != compute_outfit_fingerprint(cur_outfit)
+                ):
+                    raise AppError("ERR_OUTFIT_CHANGED", "穿搭已变化，请重新生成预览", status_code=409)
                 if base_outfit is None:
                     base_outfit = dict(cur_outfit)
                 old_asset_id = str(base_outfit.get("image_asset_id") or "").strip() or None
 
                 updated_outfit = {
+                    **base_outfit,
                     "local_date": str(base_outfit.get("local_date") or resolved_date),
                     "wardrobe_item_id": base_outfit.get("wardrobe_item_id"),
                     "name": str(base_outfit.get("name") or ""),
@@ -2108,6 +2115,24 @@ class WardrobeService:
         current_outfit, log = _unpack_wear_result(raw_res)
         weather = await get_town_weather(self.db, local_date=resolved_date)
 
+        await self._notify_worn(character_id, resolved_date, source, current_outfit)
+        return {
+            "current_outfit": current_outfit,
+            "log": log,
+            "weather": weather,
+        }
+
+    async def wear_free_dressing(
+        self, character_id: str, change: free_dressing.ApplyDraft | free_dressing.ChangeSlot,
+    ) -> dict[str, Any]:
+        resolved_date = await self._resolve_local_date()
+        current = await free_dressing.apply(self.db, character_id, change, resolved_date)
+        await self._notify_worn(character_id, resolved_date, "manual", current)
+        return free_dressing.snapshot(current)
+
+    async def _notify_worn(
+        self, character_id: str, resolved_date: str, source: str, current_outfit: dict[str, Any],
+    ) -> None:
         await self._emit(
             "outfit.updated",
             {
@@ -2127,11 +2152,6 @@ class WardrobeService:
                 "daily_outfit": format_outfit_one_line(current_outfit),
             },
         )
-        return {
-            "current_outfit": current_outfit,
-            "log": log,
-            "weather": weather,
-        }
 
     async def set_outfit_lock(
         self,

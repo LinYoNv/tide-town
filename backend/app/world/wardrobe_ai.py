@@ -2043,6 +2043,9 @@ async def process_chat_outfit_turn(
     char_context_blocks: list[str] = []
     current_outfit_map: dict[str, dict[str, Any] | None] = {}
     outfit_snapshot_map: dict[str, tuple[str, str]] = {}
+    ai_dressing_map: dict[str, bool] = {}
+    from app.world import free_dressing as _free_dressing
+
     for ch in clean_room_chars:
         cid = ch["id"]
         cname = ch["name"]
@@ -2051,10 +2054,16 @@ async def process_chat_outfit_turn(
         outfit_snapshot_map[cid] = baseline_snapshots[cid]
         cur_line = format_outfit_one_line(cur_outfit) if cur_outfit else "暂无记录"
         catalog = await build_compact_wardrobe_catalog(db, cid, limit=24)
+        ai_on = await _free_dressing.ai_enabled(db, cid)
+        ai_dressing_map[cid] = ai_on
+        extra_block = ""
+        if ai_on:
+            saved_pieces = await _free_dressing.collection(db, cid)
+            extra_block = "\n" + _free_dressing.format_ai_context(cur_outfit, saved_pieces, limit=20)
         char_context_blocks.append(
             f"【角色 {cname} (character_id={cid})】\n"
             f"- 当前穿着：{cur_line}\n"
-            f"- 衣橱目录：\n{catalog or '（空）'}"
+            f"- 衣橱目录：\n{catalog or '（空）'}{extra_block}"
         )
 
     reply_block = (
@@ -2066,6 +2075,32 @@ async def process_chat_outfit_turn(
         else "（本轮暂无角色回复文本）"
     )
 
+    any_ai_free_dressing = any(ai_dressing_map.values())
+    if any_ai_free_dressing:
+        free_change_rule = (
+            "   - 对于上下文标注了「AI 自主穿搭：已开启」的角色：单件增减、替换、脱下或穿回衣物"
+            "（如披外套、脱外套、摘围巾、换鞋、复用收藏单品、临时加穿新单品），**必须**使用 `\"action\": \"free_change\"`"
+            " 并填写 `remove_slots` / `restore_slots` / `equip_piece_ids` / `equip_pieces`，**不要**改用 `\"custom_change\"` 覆盖整套搭配。\n"
+            "   - 对于未标注「AI 自主穿搭：已开启」的角色，严禁输出 `\"action\": \"free_change\"`。\n"
+        )
+        custom_change_rule = (
+            "   - 若是未开启「AI 自主穿搭」角色的目录外新穿搭，或仅记录穿着状态变化（如凌乱、微湿、解扣、整理好），使用 `\"action\": \"custom_change\"`。\n"
+        )
+        action_enum_line = '      "action": "wear_item" | "custom_change" | "free_change",\n'
+        free_change_fields = (
+            '      "remove_slots": ["仅free_change：要脱下的部位"],\n'
+            '      "restore_slots": ["仅free_change：要原样穿回的已脱部位"],\n'
+            '      "equip_piece_ids": ["仅free_change：要复用穿上的收藏单品ID"],\n'
+            '      "equip_pieces": [{"slot": "outerwear", "name": "临时单品名", "description": "中文描写", "visual_tags": "english tags"}],\n'
+        )
+    else:
+        free_change_rule = ""
+        custom_change_rule = (
+            "   - 若是目录外的新穿搭或仅微调配饰/状态（如披外套、摘围巾、微湿），使用 `\"action\": \"custom_change\"`。\n"
+        )
+        action_enum_line = '      "action": "wear_item" | "custom_change",\n'
+        free_change_fields = ""
+
     world_name = await _load_active_world_name(db)
     system_prompt = (
         f"你是{world_name}的聊天穿搭与赠衣状态提取器。请结合本轮对话、角色回复以及附图（如有），"
@@ -2075,8 +2110,9 @@ async def process_chat_outfit_turn(
         "   - 只有当本轮对话中角色**确实已经换装、穿脱外套/鞋袜、增减配饰或衣物状态发生明确变化**时才填写；"
         "如果只是闲聊夸赞、讨论以后买什么、或询问意见而尚未更换，必须返回 `\"changes\": []`。\n"
         "   - 若换上了该角色衣橱目录中已有条目，使用 `\"action\": \"wear_item\"` 并填写精确的 `wardrobe_item_id`。\n"
-        "   - 若是目录外的新穿搭或仅微调配饰/状态（如披外套、摘围巾、微湿），使用 `\"action\": \"custom_change\"`。\n"
-        "   - **衣物不整/未正常着衣与重新整理记录规则**：\n"
+        + free_change_rule
+        + custom_change_rule
+        + "   - **衣物不整/未正常着衣与重新整理记录规则**：\n"
         "     * 当对话中角色衣物变得凌乱、衣衫不整、扣子解开/松开、领口散开、肩带滑落、裙摆撩起/凌乱、湿身/湿透，"
         "或处于仅穿内衣、仅裹浴巾、未着衣物等状态时，即使未换衣橱新衣服，也**必须**输出 `\"action\": \"custom_change\"`，"
         "并把具体的凌乱/不整/未着衣状态如实写入 `state_note`（保留原衣物 `name` 与 `description`，严禁虚构新衣）。\n"
@@ -2093,9 +2129,10 @@ async def process_chat_outfit_turn(
         '  "changes": [\n'
         "    {\n"
         '      "character_id": "角色ID",\n'
-        '      "action": "wear_item" | "custom_change",\n'
-        '      "wardrobe_item_id": "衣橱条目ID或null",\n'
-        '      "name": "服饰名",\n'
+        + action_enum_line
+        + '      "wardrobe_item_id": "衣橱条目ID或null",\n'
+        + free_change_fields
+        + '      "name": "服饰名",\n'
         '      "category": "outdoor|homewear|sleepwear|formal|special|accessory",\n'
         '      "description": "中文穿着描写",\n'
         '      "visual_tags": "english clothing tags",\n'
@@ -2448,10 +2485,16 @@ async def process_chat_outfit_turn(
                 snap_updated_at, snap_fp = outfit_snapshot_map.get(cid, ("", EMPTY_OUTFIT_FINGERPRINT))
 
                 if action == "wear_item":
+                    base_for_wear = current_outfit_map.get(cid) or {}
+                    if base_for_wear.get("free_layers") and not ai_dressing_map.get(cid):
+                        logger.info(
+                            "Skipped legacy wear_item for char=%s: manual free outfit protected while AI dressing disabled",
+                            cid,
+                        )
+                        continue
                     wid = str(chg.get("wardrobe_item_id") or "").strip() or None
                     item_rec = await get_wardrobe_item(db, wid) if wid else None
                     if item_rec is not None and item_rec.get("character_id") == cid:
-                        base_for_wear = current_outfit_map.get(cid) or {}
                         same_base_item = bool(wid and wid == base_for_wear.get("wardrobe_item_id"))
                         wear_res = await wear_outfit_if_unchanged(
                             db,
@@ -2519,11 +2562,24 @@ async def process_chat_outfit_turn(
                     keep_base = bool(base) and (same_wid or (same_name and same_desc))
                     state_note_changed = ("state_note" in chg) and (state_note != base_state_note)
                     base_locked = bool(base.get("locked_by_user", False))
+                    preserve_manual_free = bool(base.get("free_layers")) and not ai_dressing_map.get(cid)
 
-                    if keep_base or base_locked:
+                    if preserve_manual_free and not keep_base and not (state_note_changed or has_explicit_state_clear):
+                        logger.info(
+                            "Skipped legacy custom_change for char=%s: manual free outfit protected while AI dressing disabled",
+                            cid,
+                        )
+                        continue
+
+                    if keep_base or base_locked or preserve_manual_free:
                         if base_locked and not keep_base:
                             logger.info(
                                 "Respecting locked_by_user on custom_change for char=%s: preserving base outfit and applying state_note update",
+                                cid,
+                            )
+                        elif preserve_manual_free and not keep_base:
+                            logger.info(
+                                "Preserving manual free outfit on custom_change for char=%s while AI dressing disabled; applying state_note update only",
                                 cid,
                             )
                         preserved_wid = base.get("wardrobe_item_id")
@@ -2537,8 +2593,12 @@ async def process_chat_outfit_turn(
                             base.get("category") or chg.get("category"),
                             default="outdoor",
                         )
-                        preserved_vtags = chg_vtags or str(base.get("visual_tags") or "")
-                        if acc_text:
+                        preserved_vtags = str(base.get("visual_tags") or "")
+                        if not base.get("free_layers"):
+                            preserved_vtags = chg_vtags or preserved_vtags
+                        if preserve_manual_free and not keep_base:
+                            preserved_acc = str(base.get("accessories_text") or "")
+                        elif acc_text:
                             preserved_acc = acc_text
                         elif state_note_changed or (base_locked and not keep_base):
                             preserved_acc = str(base.get("accessories_text") or "")
@@ -2552,6 +2612,7 @@ async def process_chat_outfit_turn(
                             increment_wear_count=False,
                             forbid_override_if_locked=False,
                             skip_if_dressed_for_message=True,
+                            preserve_free_layers=True,
                             wardrobe_item_id=preserved_wid,
                             name=preserved_name,
                             category=preserved_cat,
@@ -2586,6 +2647,64 @@ async def process_chat_outfit_turn(
                             source="chat_change",
                             trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
                         )
+                elif action == "free_change":
+                    if not ai_dressing_map.get(cid):
+                        logger.info("Skipped free_change for char=%s: AI dressing disabled", cid)
+                        continue
+                    cur_for_free = current_outfit_map.get(cid)
+                    if cur_for_free and cur_for_free.get("locked_by_user"):
+                        logger.info("Skipped free_change for char=%s: outfit locked by user", cid)
+                        continue
+                    next_layers = await _free_dressing.resolve_ai_layers(
+                        db,
+                        cid,
+                        cur_for_free,
+                        remove_slots=chg.get("remove_slots") if isinstance(chg.get("remove_slots"), list) else None,
+                        restore_slots=chg.get("restore_slots") if isinstance(chg.get("restore_slots"), list) else None,
+                        equip_piece_ids=(
+                            chg.get("equip_piece_ids") if isinstance(chg.get("equip_piece_ids"), list) else None
+                        ),
+                        equip_pieces=chg.get("equip_pieces") if isinstance(chg.get("equip_pieces"), list) else None,
+                    )
+                    if next_layers is None:
+                        logger.debug("Skipped no-op/invalid free_change for char=%s", cid)
+                        continue
+                    active_pieces = next_layers.active()
+                    composed = _free_dressing.compose_fields(active_pieces)
+                    base_free = cur_for_free or {}
+                    next_name = (
+                        _clean_text(chg.get("name"), 32)
+                        or ("自由搭配" if active_pieces else str(base_free.get("name") or "自由搭配")[:32])
+                    )
+                    next_desc = (composed["description"] if composed else _free_dressing.EMPTY_NOTE)
+                    next_vtags = (composed["visual_tags"] if composed else "")
+                    next_cat = _normalize_category(
+                        chg.get("category") or base_free.get("category") or "outdoor",
+                        default="outdoor",
+                    )
+                    next_state_note = state_note if active_pieces else _free_dressing.EMPTY_NOTE
+                    wear_res = await wear_outfit_if_unchanged(
+                        db,
+                        cid,
+                        expected_updated_at=snap_updated_at,
+                        expected_fingerprint=snap_fp,
+                        increment_wear_count=False,
+                        forbid_override_if_locked=True,
+                        skip_if_dressed_for_message=True,
+                        free_layers=next_layers.model_dump(),
+                        wardrobe_item_id=None,
+                        name=next_name,
+                        category=next_cat,
+                        description=next_desc,
+                        visual_tags=next_vtags,
+                        accessories_text=acc_text if "accessories_text" in chg else str(base_free.get("accessories_text") or ""),
+                        state_note=next_state_note,
+                        image_asset_id=None,
+                        image_etag=None,
+                        image_style="",
+                        source="chat_change",
+                        trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
+                    )
                 else:
                     logger.warning("Ignored unknown outfit change action=%r for char=%s", action, cid)
                     continue

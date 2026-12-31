@@ -31,6 +31,9 @@ def visual_outfit(outfit: dict[str, Any] | None) -> dict[str, Any] | None:
     """Keep an explicit override without leaking historical tags or asset IDs."""
     if wear_state(outfit) == 'empty':
         return {'state_note': EMPTY_NOTE}
+    if outfit and 'free_layers' in outfit:
+        # Recovery data must never enter a visual prompt or reference selection.
+        return {key: value for key, value in outfit.items() if key != 'free_layers'}
     return outfit
 
 

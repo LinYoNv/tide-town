@@ -506,6 +506,89 @@ def test_wardrobe_assets_auth_magic_etag_304_and_disk_gc(tmp_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
+def test_free_dressing_wear_restore_and_reject_stale_changes(tmp_path: Path) -> None:
+    from app.world.wardrobe_state import EMPTY_NOTE, visual_outfit
+
+    app, _, _ = _build_wardrobe_test_app(tmp_path)
+    url = '/api/wardrobe/free/char_a'
+    shirt = dict(slot='top', name='衬衫', description='白色', visual_tags='white shirt')
+    coat = dict(slot='outerwear', name='风衣', description='蓝色', visual_tags='blue coat')
+
+    def persisted():
+        with sqlite3.connect(app.state.container.db.db_path) as conn:
+            return json.loads(conn.execute(
+                "SELECT current_outfit_json FROM character_states WHERE character_id = 'char_a'"
+            ).fetchone()[0])
+
+    with TestClient(app) as c:
+        def current():
+            response = c.get(url + '/current')
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def wear(snapshot, expected=200, **changes):
+            response = c.post(url + '/wear', json={'version': snapshot['version'], **changes})
+            assert response.status_code == expected, response.text
+            if expected == 200:
+                assert response.json() == current()
+            return response.json()
+
+        assert c.get(url + '/current').status_code == 401
+        _login(c)
+        _seed_character(c, 'char_a', '林晚')
+        _seed_character(c, 'char_b', '苏晴')
+        assert c.get(url + '/current').status_code == 409
+        assert c.put(url, json={'free_dressing': True}).status_code == 200
+        initial = current()
+        assert initial['pieces'] == initial['removed'] == []
+        wear(initial, 422, pieces=[shirt, shirt])
+        full = wear(initial, pieces=[shirt, coat], category='outdoor')
+        assert full['pieces'] == [shirt, coat]
+        assert c.get(url).json()['pieces'] == []
+        assert c.get('/api/wardrobe/free/char_b/current').status_code == 409
+        partial = wear(full, slot='outerwear', worn=False)
+        assert partial['pieces'] == [shirt] and partial['removed'] == [coat]
+        assert partial['set_fields']['visual_tags'] == 'white shirt'
+        saved = persisted()
+        assert saved['free_layers']['pieces'] == [shirt, coat]
+        visual = visual_outfit(saved)
+        assert 'free_layers' not in visual and 'blue coat' not in str(visual)
+        assert '风衣' not in str(visual) and visual['visual_tags'] == 'white shirt'
+        wear(full, 409, slot='top', worn=False)
+        wear(partial, 409, slot='outerwear', worn=False)
+        assert current() == partial
+        empty = wear(current(), slot='top', worn=False)
+        assert empty['pieces'] == [] and empty['set_fields'] is None
+        assert visual_outfit(persisted()) == {'state_note': EMPTY_NOTE}
+        restored = wear(current(), slot='outerwear', worn=True)
+        assert restored['pieces'] == [coat] and restored['removed'] == [shirt]
+        restored = wear(restored, slot='top', worn=True)
+        assert restored['pieces'] == full['pieces'] and restored['removed'] == []
+        assert restored['set_fields'] == full['set_fields']
+
+        for locked in (True, False):
+            resp = c.patch('/api/wardrobe/outfit/lock', json={'character_id': 'char_a', 'locked': locked})
+            assert resp.status_code == 200, resp.text
+            state = current()
+            assert state['locked'] is locked and state['pieces'] == [shirt, coat]
+            if locked:
+                wear(state, 409, slot='outerwear', worn=False)
+                wear(state, 409, pieces=[shirt])
+                assert current() == state
+        partial = wear(current(), slot='outerwear', worn=False)
+        assert c.put(url, json={'free_dressing': False}).status_code == 200
+        wear(partial, 409, slot='outerwear', worn=True)
+        assert c.put(url, json={'free_dressing': True}).status_code == 200
+        assert current() == partial
+        item = c.post('/api/wardrobe/items', json=dict(character_id='char_a', name='旧套装',
+                      description='红裙', visual_tags='red dress')).json()['item']
+        regular = c.post('/api/wardrobe/outfit/wear', json={'character_id': 'char_a', 'wardrobe_item_id': item['id']})
+        assert regular.status_code == 200, regular.text
+        assert current()['removed'] == current()['pieces'] == []
+        wear(partial, 409, slot='outerwear', worn=True)
+        assert persisted()['wardrobe_item_id'] == item['id'] and 'free_layers' not in persisted()
+
+
 def test_free_dressing_isolated_preview_and_collection(tmp_path: Path) -> None:
     app, _, _ = _build_wardrobe_test_app(tmp_path)
     url = '/api/wardrobe/free/char_a'
@@ -515,10 +598,14 @@ def test_free_dressing_isolated_preview_and_collection(tmp_path: Path) -> None:
         _login(c)
         _seed_character(c, 'char_a', '林晚')
         _seed_character(c, 'char_b', '苏晴')
-        empty = {'free_dressing': False, 'pieces': []}
+        empty = {'free_dressing': False, 'ai_dressing': False, 'pieces': []}
         assert c.get(url).json() == empty
+        assert c.put(url + '/ai', json={'ai_dressing': True}).status_code == 409
         assert c.post(url + '/preview', json={'base': []}).status_code == 409
         assert c.put(url, json={'free_dressing': True}).status_code == 200
+        assert c.get(url).json() == {'free_dressing': True, 'ai_dressing': False, 'pieces': []}
+        assert c.put(url + '/ai', json={'ai_dressing': True}).status_code == 200
+        assert c.get(url).json()['ai_dressing'] is True
         shirt = dict(slot='top', name='衬衫', description='白色', visual_tags='white shirt')
         coat = dict(slot='outerwear', name='风衣', description='蓝色', visual_tags='blue coat')
         old = dict(coat, description='红色', visual_tags='red coat')
@@ -545,7 +632,7 @@ def test_free_dressing_isolated_preview_and_collection(tmp_path: Path) -> None:
         assert c.get(other).json() == empty
         assert c.put(url, json={'free_dressing': False}).status_code == 200
         assert c.post(url + '/pieces', json=shirt).status_code == 409
-        assert c.get(url).json() == {'free_dressing': False, 'pieces': [saved]}
+        assert c.get(url).json() == {'free_dressing': False, 'ai_dressing': False, 'pieces': [saved]}
 
 
 def test_wardrobe_crud_isolation_filters_and_cross_char_wear_rejected(tmp_path: Path) -> None:

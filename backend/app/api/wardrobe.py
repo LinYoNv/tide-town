@@ -244,7 +244,7 @@ def _parse_bool_flag(value: Any, default: bool = True) -> bool:
 @router.get('/free/{character_id}')
 async def get_free_dressing(request: Request, character_id: str, _: AuthSessionInfo = Depends(require_auth)):
     db = _get_wardrobe_service(request).db
-    return {'free_dressing': await free.enabled(db, character_id), 'pieces': await free.collection(db, character_id)}
+    return {**await free.preferences(db, character_id), 'pieces': await free.collection(db, character_id)}
 
 
 @router.put('/free/{character_id}')
@@ -254,17 +254,30 @@ async def set_free_dressing(request: Request, character_id: str, body: free.Dres
     return body
 
 
+@router.put('/free/{character_id}/ai')
+async def set_ai_dressing(request: Request, character_id: str, body: free.AiPreference,
+                          _: AuthSessionInfo = Depends(require_auth)):
+    await free.set_ai_enabled(_get_wardrobe_service(request).db, character_id, body.ai_dressing)
+    return body
+
+
 @router.post('/free/{character_id}/preview')
 async def preview_free_dressing(request: Request, character_id: str, body: free.Draft,
                                 _: AuthSessionInfo = Depends(require_auth)):
     await free.require_enabled(_get_wardrobe_service(request).db, character_id)
     pieces = body.compose()
-    # Only static garment data belongs in a new set; no old image or wear notes.
-    fields = {
-        'description': '；'.join(f'{p.name}：{p.description}' for p in pieces),
-        'visual_tags': ', '.join(p.visual_tags for p in pieces if p.visual_tags),
-    } if pieces else None
-    return {'pieces': pieces, 'set_fields': fields}
+    return {'pieces': pieces, 'set_fields': free.compose_fields(pieces)}
+
+
+@router.get('/free/{character_id}/current')
+async def current_free_dressing(request: Request, character_id: str, _: AuthSessionInfo = Depends(require_auth)):
+    return free.snapshot(await free.read_current(_get_wardrobe_service(request).db, character_id))
+
+
+@router.post('/free/{character_id}/wear')
+async def wear_free_dressing(request: Request, character_id: str, body: free.ApplyDraft | free.ChangeSlot,
+                            _: AuthSessionInfo = Depends(require_auth)):
+    return await _get_wardrobe_service(request).wear_free_dressing(character_id, body)
 
 
 @router.post('/free/{character_id}/pieces')

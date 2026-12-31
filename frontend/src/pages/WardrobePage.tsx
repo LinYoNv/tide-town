@@ -70,6 +70,7 @@ import {
   wardrobeApi,
   wearOutfit,
 } from '../lib/wardrobeApi';
+import { FreeDressingPanel } from './FreeDressingPanel';
 import { townWs } from '../lib/ws';
 import { useAppStore } from '../stores/appStore';
 
@@ -1968,6 +1969,12 @@ export function WardrobePage({
           {/* Reference Image Backend Selector Bar (Standalone mode only) */}
           {refBackendSelectorBar}
         </>
+      )}
+
+      {selectedCharId && (
+        <FreeDressingPanel key={selectedCharId} characterId={selectedCharId} outfit={currentOutfit} onSaved={() => {
+          if (selectedCharIdRef.current === selectedCharId) void loadWardrobeData(selectedCharId, true);
+        }} />
       )}
 
       {/* Hero Card: Current Outfit */}
