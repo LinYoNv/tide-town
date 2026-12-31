@@ -147,6 +147,8 @@ interface ItemFormState {
   image_style: WardrobeImageStyle;
 }
 
+import { wearState, changeLabel } from '../lib/wearState';
+
 interface CustomOutfitFormState {
   name: string;
   category: WardrobeCategory;
@@ -1482,7 +1484,8 @@ export function WardrobePage({
     });
   }, [items, activeCategory, favoriteOnly, searchQuery]);
 
-  const currentOutfitImageUrl = resolveWardrobeImageUrl(currentOutfit);
+  const wear = wearState(currentOutfit);
+  const currentOutfitImageUrl = wear === 'worn' ? resolveWardrobeImageUrl(currentOutfit) : null;
   const currentOutfitCatMeta = getWardrobeCategoryMeta(currentOutfit?.category);
   const currentOutfitSourceMeta =
     OUTFIT_SOURCE_META[currentOutfit?.source ?? 'daily_gen'] ?? OUTFIT_SOURCE_META.daily_gen;
@@ -2010,6 +2013,19 @@ export function WardrobePage({
           </div>
         )}
 
+        {!loading && <div className="rounded-2xl border border-[#EADCCC] bg-[#FAF7F2] px-4 py-3 text-xs leading-5 text-[#725543] [overflow-wrap:anywhere]">
+          <strong className="rounded-full bg-white px-2.5 py-1 text-[#995437]">
+            {wear === 'empty' ? '已卸下' : wear === 'worn' ? '穿戴中' : '穿戴未知'}
+          </strong>
+          {wear === 'empty' && <p className="mt-2">上一套 · {currentOutfit?.name || '未命名'}（仅作记录）</p>}
+          {wear === 'empty' && <p>状态 · {currentOutfit?.state_note}</p>}
+          <details className="mt-2">
+            <summary className="cursor-pointer font-semibold">穿搭解析 · 生图前预览</summary>
+            <p className="mt-2">{wear === 'unknown' ? '暂无穿搭记录，可能采用默认设置。' : wear === 'empty' ? '不传入上一套服装的名称、描述、配饰及试穿图。' : '当前穿搭提供的服装标签'}</p>
+            {currentOutfit && <p>{wear === 'empty' ? '排除' : '保留'} · {currentOutfit.visual_tags?.trim() || '无标签'}</p>}
+            <p className="mt-2 text-[#816D5C]">仅根据当前穿搭记录推算，不是最终提示词。</p>
+          </details>
+        </div>}
         {/* Hero Main Outfit Body */}
         {loading && !currentOutfit && items.length === 0 ? (
           <div className="flex items-center gap-3.5 motion-safe:animate-pulse">
@@ -2026,7 +2042,7 @@ export function WardrobePage({
               <div className="h-3.5 w-2/3 rounded-lg bg-[#F2ECE3]" />
             </div>
           </div>
-        ) : currentOutfit ? (
+        ) : wear === 'empty' ? null : currentOutfit ? (
           <div
             className={
               embedded
@@ -2407,7 +2423,7 @@ export function WardrobePage({
               <div className="text-xs text-[#9C8F84] py-2">暂无换装记录</div>
             ) : (
               <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                {outfitLogs.map((log) => {
+                {outfitLogs.map((log, index) => {
                   const srcMeta =
                     OUTFIT_SOURCE_META[log.source] ?? OUTFIT_SOURCE_META.daily_gen;
                   const logImgUrl = resolveWardrobeImageUrl(log);
@@ -2444,7 +2460,7 @@ export function WardrobePage({
                       <div className="flex-1 min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-xs font-semibold text-[#2C2520]">
-                            {log.outfit_name || '换装记录'}
+                            {changeLabel(log, outfitLogs[index + 1])} · {log.outfit_name || '未命名'}
                           </span>
                           <span
                             className={`px-2 py-0.5 rounded-full border text-[10px] font-medium ${srcMeta.badgeCls}`}
