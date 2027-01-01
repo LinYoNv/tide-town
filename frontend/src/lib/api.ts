@@ -133,6 +133,16 @@ import type {
   WakeInPersonRoomPayload,
   WakeInPersonRoomResponse,
   WardrobeImageStyle,
+  WeatherDigestFields,
+  WeatherEffectiveView as BaseWeatherEffectiveView,
+  WeatherLocation,
+  WeatherMode,
+  WeatherOverride,
+  WeatherTodayCurve,
+  LocalWeatherConfig,
+  LocalWeatherConfigUpdatePayload,
+  LocalWeatherOverridePayload,
+  LocalWeatherResponse as BaseLocalWeatherResponse,
   WardrobeItem,
   WorldbookDroppedItem,
   WorldbookEntry,
@@ -3153,6 +3163,12 @@ export async function getTownDigest(date?: string): Promise<TownDigestResponse> 
     important_events: asStringArray(raw.important_events),
     upcoming_dates: upcomingDates,
     weather: typeof raw.weather === 'string' ? raw.weather : '',
+    weather_code: asOptionalNumber(raw.weather_code) ?? null,
+    weather_is_day: asOptionalNullableBoolean(raw.weather_is_day) ?? null,
+    weather_condition: asOptionalNullableString(raw.weather_condition) ?? null,
+    weather_temp_c: asOptionalNumber(raw.weather_temp_c) ?? null,
+    weather_feels_like_c: asOptionalNumber(raw.weather_feels_like_c) ?? null,
+    weather_mode: asWeatherMode(raw.weather_mode),
     diary_count_today: asOptionalNumber(raw.diary_count_today) ?? 0,
     latest_diary_at:
       typeof raw.latest_diary_at === 'string' && raw.latest_diary_at ? raw.latest_diary_at : null,
@@ -3164,6 +3180,206 @@ export async function getTownDigest(date?: string): Promise<TownDigestResponse> 
         : null,
     characters,
   };
+}
+
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
+function asWeatherMode(val: unknown): WeatherMode | null {
+  return val === 'real' || val === 'override' || val === 'virtual' ? val : null;
+}
+
+function normalizeWeatherLocation(raw: unknown): WeatherLocation | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const latitude = asOptionalNumber(obj.latitude);
+  const longitude = asOptionalNumber(obj.longitude);
+  const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+  if (!name || latitude === undefined || longitude === undefined) return null;
+  const admin1 = typeof obj.admin1 === 'string' ? obj.admin1.trim() : '';
+  const country = typeof obj.country === 'string' ? obj.country.trim() : '';
+  const timezone = typeof obj.timezone === 'string' ? obj.timezone.trim() : '';
+  const displayName =
+    typeof obj.display_name === 'string' && obj.display_name.trim()
+      ? obj.display_name.trim()
+      : [name, admin1, country].filter(Boolean).join(' · ');
+  return { name, admin1, country, latitude, longitude, timezone, display_name: displayName };
+}
+
+function normalizeWeatherOverride(raw: unknown): WeatherOverride | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const condition = typeof obj.condition === 'string' ? obj.condition.trim() : '';
+  const temperatureC = asOptionalNumber(obj.temperature_c);
+  // The backend represents "no override" as an empty object.
+  if (!condition || temperatureC === undefined) return null;
+  const weatherCode = asOptionalNumber(obj.weather_code) ?? 0;
+  const feelsLikeC = asOptionalNumber(obj.feels_like_c) ?? temperatureC;
+  return {
+    condition,
+    weather_code: weatherCode,
+    temperature_c: temperatureC,
+    feels_like_c: feelsLikeC,
+    label: typeof obj.label === 'string' ? obj.label.trim() : condition,
+    expires_at: typeof obj.expires_at === 'string' ? obj.expires_at : '',
+    preset: typeof obj.preset === 'string' ? obj.preset : '',
+  };
+}
+
+function normalizeLocalWeatherConfig(raw: unknown): LocalWeatherConfig {
+  const obj = asRecord(raw) ?? {};
+  return {
+    enabled: Boolean(obj.enabled),
+    provider: typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : 'open_meteo',
+    location: normalizeWeatherLocation(obj.location),
+    override: normalizeWeatherOverride(obj.override),
+  };
+}
+
+function normalizeWeatherTodayCurve(raw: unknown): WeatherTodayCurve | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const minC = asOptionalNumber(obj.min_c);
+  const maxC = asOptionalNumber(obj.max_c);
+  if (minC === undefined || maxC === undefined) return null;
+  const pick = (key: keyof WeatherTodayCurve, fallback: number): number =>
+    asOptionalNumber(obj[key]) ?? fallback;
+  return {
+    min_c: minC,
+    max_c: maxC,
+    range_c: pick('range_c', Math.max(0, maxC - minC)),
+    morning_feels_c: pick('morning_feels_c', minC),
+    noon_feels_c: pick('noon_feels_c', maxC),
+    evening_feels_c: pick('evening_feels_c', minC),
+    night_feels_c: pick('night_feels_c', minC),
+    peak_rain_probability_pct: pick('peak_rain_probability_pct', 0),
+    next_2h_rain_probability_pct: pick('next_2h_rain_probability_pct', 0),
+  };
+}
+
+// The provider can omit daylight information; unknown is distinct from night.
+export type WeatherEffectiveView = Omit<BaseWeatherEffectiveView, 'is_day'> & {
+  is_day: boolean | null;
+};
+
+export type LocalWeatherResponse = Omit<BaseLocalWeatherResponse, 'effective' | 'snapshot'> & {
+  effective: WeatherEffectiveView | null;
+  snapshot: WeatherEffectiveView | null;
+};
+
+function normalizeWeatherEffectiveView(raw: unknown): WeatherEffectiveView | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const text = typeof obj.text === 'string' ? obj.text.trim() : '';
+  const condition = typeof obj.condition === 'string' ? obj.condition.trim() : '';
+  const temperatureC = asOptionalNumber(obj.temperature_c);
+  if (!text && !condition && temperatureC === undefined) return null;
+  return {
+    mode: asWeatherMode(obj.mode) ?? 'real',
+    text,
+    weather_code: asOptionalNumber(obj.weather_code) ?? null,
+    is_day: typeof obj.is_day === 'boolean' ? obj.is_day : null,
+    condition,
+    temperature_c: temperatureC ?? null,
+    feels_like_c: asOptionalNumber(obj.feels_like_c) ?? temperatureC ?? null,
+    today: normalizeWeatherTodayCurve(obj.today),
+    is_fresh: Boolean(obj.is_fresh),
+    override: normalizeWeatherOverride(obj.override),
+    fetched_at: asOptionalNullableString(obj.fetched_at) ?? null,
+    observed_at: asOptionalNullableString(obj.observed_at) ?? null,
+    location: normalizeWeatherLocation(obj.location),
+    last_error: asOptionalNullableString(obj.last_error) ?? null,
+  };
+}
+
+function normalizeLocalWeatherResponse(raw: unknown): LocalWeatherResponse {
+  const obj = asRecord(raw) ?? {};
+  const view = normalizeWeatherEffectiveView(obj.view) ?? normalizeWeatherEffectiveView(obj.effective);
+  return {
+    config: normalizeLocalWeatherConfig(obj.config),
+    effective: view,
+    snapshot: normalizeWeatherEffectiveView(obj.snapshot) ?? view,
+  };
+}
+
+/** Search cities for the town-wide local weather provider (Open-Meteo geocoding, key-free). */
+export async function searchWeatherCities(
+  q: string,
+): Promise<{ results: WeatherLocation[]; query: string }> {
+  const query = q.trim();
+  if (!query) return { results: [], query: '' };
+  const raw = await apiRequest<unknown>(
+    `/api/weather/cities?q=${encodeURIComponent(query)}`,
+  );
+  const obj = asRecord(raw);
+  const listRaw = Array.isArray(raw)
+    ? raw
+    : Array.isArray(obj?.cities)
+      ? (obj?.cities as unknown[])
+      : Array.isArray(obj?.results)
+        ? (obj?.results as unknown[])
+        : [];
+  const results = listRaw
+    .map((item) => normalizeWeatherLocation(item))
+    .filter((item): item is WeatherLocation => item !== null);
+  return { results, query };
+}
+
+export async function getLocalWeather(): Promise<LocalWeatherResponse> {
+  const raw = await apiRequest<unknown>('/api/weather');
+  return normalizeLocalWeatherResponse(raw);
+}
+
+export async function updateLocalWeatherConfig(
+  body: LocalWeatherConfigUpdatePayload,
+): Promise<LocalWeatherResponse> {
+  const raw = await apiRequest<unknown>('/api/weather/config', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+  return normalizeLocalWeatherResponse(raw);
+}
+
+export async function refreshLocalWeather(): Promise<LocalWeatherResponse> {
+  const raw = await apiRequest<unknown>('/api/weather/refresh', { method: 'POST' });
+  return normalizeLocalWeatherResponse(raw);
+}
+
+/** Map the UI duration choice onto the backend's `ttl_minutes` field. */
+function overrideTtlMinutes(duration: LocalWeatherOverridePayload['duration']): number {
+  if (duration === '1h') return 60;
+  if (duration === '3h') return 180;
+  if (duration === 'end_of_day') {
+    const now = new Date();
+    const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+    return Math.min(1440, Math.max(1, Math.round((endOfDay.getTime() - now.getTime()) / 60000)));
+  }
+  return 180;
+}
+
+export async function setLocalWeatherOverride(
+  body: LocalWeatherOverridePayload,
+): Promise<LocalWeatherResponse> {
+  const raw = await apiRequest<unknown>('/api/weather/override', {
+    method: 'PUT',
+    body: JSON.stringify({
+      condition: body.condition,
+      weather_code: body.weather_code,
+      temperature_c: body.temperature_c,
+      label: body.label,
+      preset: body.preset,
+      ttl_minutes: overrideTtlMinutes(body.duration),
+    }),
+  });
+  return normalizeLocalWeatherResponse(raw);
+}
+
+export async function clearLocalWeatherOverride(): Promise<LocalWeatherResponse> {
+  const raw = await apiRequest<unknown>('/api/weather/override', { method: 'DELETE' });
+  return normalizeLocalWeatherResponse(raw);
 }
 
 function normalizeChatSearchResultItem(raw: Record<string, unknown>): ChatSearchResultItem {
@@ -3840,6 +4056,14 @@ export const api = {
   deleteUserReferenceImage,
 
   getTownDigest,
+
+  // Local weather (town-wide, Open-Meteo, no API key required)
+  getLocalWeather,
+  updateLocalWeatherConfig,
+  searchWeatherCities,
+  refreshLocalWeather,
+  setLocalWeatherOverride,
+  clearLocalWeatherOverride,
 
   getPlaces: async (opts?: {
     include_disabled?: boolean;

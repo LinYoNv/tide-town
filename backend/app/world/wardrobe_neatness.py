@@ -31,6 +31,7 @@ from app.config import DEFAULT_DRESS_CHANGE_SECONDS as _CFG_DEFAULT_DRESS_CHANGE
 from app.config import DEFAULT_DRESS_TIDY_SECONDS as _CFG_DEFAULT_DRESS_TIDY_SECONDS
 from app.config import MAX_DRESS_SECONDS as _CFG_MAX_DRESS_SECONDS
 from app.db.database import Database
+from app.world import weather_codes, weather_service
 from app.world.map_service import get_active_world_id
 from app.world.wardrobe_ai import _broadcast_ws, _unpack_wear_result
 from app.world.wardrobe_assets import (
@@ -840,12 +841,13 @@ def _is_wardrobe_item_usable(item: dict[str, Any], *, for_external: bool) -> boo
     return True
 
 
-def _score_wardrobe_candidate(
+def _score_wardrobe_item_for_context(
     item: dict[str, Any],
     *,
     category_priority: tuple[str, ...],
     season: str,
-    town_weather: str,
+    town_weather: str = "",
+    weather_derived: dict[str, Any] | None = None,
 ) -> tuple[int, int, int, int, int, str]:
     cat = str(item.get("category") or "outdoor").strip().lower()
     cat_rank = category_priority.index(cat) if cat in category_priority else len(category_priority)
@@ -859,7 +861,9 @@ def _score_wardrobe_candidate(
         season_score = 0
 
     weather_score = 0
-    if town_weather:
+    if weather_derived is not None:
+        weather_score = weather_codes.score_weather_tags_structured(item.get("weather_tags") or (), weather_derived)
+    elif town_weather:
         for tag in item.get("weather_tags") or ():
             tok = str(tag or "").strip()
             if tok and tok in town_weather:
@@ -868,7 +872,11 @@ def _score_wardrobe_candidate(
 
     is_fav = 1 if item.get("is_favorite") else 0
     wear_count = int(item.get("wear_count") or 0)
-    return (-cat_rank, season_score, weather_score, is_fav, -wear_count, str(item.get("id") or ""))
+    scores = (weather_score, season_score) if weather_derived is not None else (season_score, weather_score)
+    return (-cat_rank, *scores, is_fav, -wear_count, str(item.get("id") or ""))
+
+
+_score_wardrobe_candidate = _score_wardrobe_item_for_context
 
 
 async def _pick_replacement_outfit(
@@ -897,8 +905,19 @@ async def _pick_replacement_outfit(
                 }
 
     season = await _resolve_current_season(db)
+    weather_derived = None
+    town_weather = ""
     try:
-        town_weather = await get_town_weather(db)
+        view = await weather_service.get_effective_weather_view(db)
+        if view["mode"] in ("real", "override"):
+            snapshot = view.get("snapshot") or {}
+            current = snapshot.get("current") or snapshot
+            weather_derived = weather_codes.derive_weather_tags(
+                current.get("feels_like_c"), current.get("weather_code"), current.get("wind_kmh"),
+                (snapshot.get("today") or {}).get("range_c"),
+            )
+        else:
+            town_weather = await get_town_weather(db)
     except Exception:  # noqa: BLE001
         town_weather = ""
 
@@ -918,6 +937,7 @@ async def _pick_replacement_outfit(
                 category_priority=cat_priority,
                 season=season,
                 town_weather=town_weather,
+                weather_derived=weather_derived,
             ),
         )
         return {

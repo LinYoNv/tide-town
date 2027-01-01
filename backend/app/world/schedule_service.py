@@ -37,7 +37,8 @@ from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID
 from app.memory.classifier import extract_memory_date_tag, extract_planned_target_date
-from app.world import wardrobe_store
+from app.world import free_dressing, wardrobe_store, weather_codes, weather_service
+from app.world.wardrobe_state import free_layers_readiness
 from app.world.calendar_context import build_calendar_summary, get_calendar_context, get_local_now
 from app.world.household_meal_planner import (
     HouseholdGroup,
@@ -2933,6 +2934,21 @@ class _ParsedPlannerPayload:
     daily_outfit: str
     outfit_item_id: str | None
     daily_outfit_name: str
+    daily_layers: dict[str, Any] | None = None
+
+
+async def _resolve_daily_layers(db: Database, character_id: str, payload: dict[str, Any]) -> free_dressing.Layers | None:
+    # Build a new outfit, never inherit yesterday's removed pieces.
+    ids = payload.get("equip_piece_ids", [])
+    pieces = payload.get("equip_pieces", payload.get("pieces", []))
+    if not isinstance(ids, list) or not isinstance(pieces, list) or len(ids) + len(pieces) > 9:
+        return None
+    layers = await free_dressing.resolve_ai_layers(
+        db, character_id, None, equip_piece_ids=ids, equip_pieces=pieces,
+    )
+    if layers and free_layers_readiness({"free_layers": layers.model_dump()}) == "complete":
+        return layers
+    return None
 
 
 def _default_outfit(default_routine: dict[str, Any], dt: datetime, char_idx: int = 0) -> str:
@@ -5682,6 +5698,10 @@ class ScheduleService:
                 completed_slots[h] = [fallback_seg]
                 missing_hours.append(h)
 
+        daily_layers = payload.get("daily_layers")
+        if daily_layers is not None and not isinstance(daily_layers, dict):
+            logger.warning("Ignoring non-object daily_layers")
+            daily_layers = None
         return _ParsedPlannerPayload(
             slots=completed_slots,
             missing_hours=missing_hours,
@@ -5689,6 +5709,7 @@ class ScheduleService:
             daily_outfit=daily_outfit,
             outfit_item_id=outfit_item_id,
             daily_outfit_name=daily_outfit_name,
+            daily_layers=daily_layers,
         )
 
     def _parse_planner_payload(
@@ -6052,9 +6073,18 @@ class ScheduleService:
 
         sampled_peer_refs = _sample_peer_public_anchors(peer_public_refs, target_date, character_id, max_anchors=3)
 
-        # Optional existing town_weather for target_date (shared across characters)
-        weather_map = await self.db.get_config("town_weather_by_date", {})
-        existing_weather = weather_map.get(target_date, "") if isinstance(weather_map, dict) else ""
+        effective = await weather_service.get_effective_weather_view(self.db, local_date=target_date)
+        snapshot = effective.get("snapshot") if effective["mode"] in ("real", "override") else None
+        weather_field = ""
+        if snapshot:
+            existing_weather = effective["text"]
+            brief = weather_codes.format_schedule_weather_brief(snapshot)
+            weather_prompt = f"当地天气（以此为准，不生成天气）：{existing_weather} {brief}\n"
+        else:
+            weather_map = await self.db.get_config("town_weather_by_date", {})
+            existing_weather = weather_map.get(target_date, "") if isinstance(weather_map, dict) else ""
+            weather_field = "town_weather（<=10字今日当地虚拟天气）、"
+            weather_prompt = f"已有今日{world_name}天气（如非空可沿用或保持一致）：{existing_weather or '未定'}\n"
 
         # Check whether target_date outfit is already locked by user, and load planner wardrobe brief
         existing_outfit = await wardrobe_store.get_current_outfit(
@@ -6092,6 +6122,20 @@ class ScheduleService:
             and str(today_outfit_existing.get("local_date") or "") == today_str
             and wardrobe_store.format_outfit_one_line(today_outfit_existing, max_chars=_OUTFIT_MAX_CHARS)
         )
+
+        layers_prompt = ""
+        if snapshot and not outfit_locked:
+            prefs = await free_dressing.preferences(self.db, character_id)
+            if prefs["free_dressing"] and prefs["ai_dressing"]:
+                saved = await free_dressing.collection(self.db, character_id)
+                catalog = "；".join(f"{p['id']}[{p['slot']}]{p['name']}" for p in saved[:20])
+                layers_prompt = (
+                    '可选顶层字段 daily_layers={"equip_piece_ids":[],"equip_pieces":'
+                    '[{"slot":"one_piece","name":"连衣裙","description":"简述","visual_tags":"dress"}]}。'
+                    '优先按ID复用收藏单品，缺少时补充新单品；温差大时加可脱卸 outerwear，'
+                    '脱后须有完整 top+bottom 或 one_piece。使用分层时 outfit_item_id 填 null。'
+                    f"收藏：{catalog or '无'}\n"
+                )
 
         wardrobe_brief_text = ""
         wardrobe_brief_items: list[dict[str, Any]] = []
@@ -6208,7 +6252,7 @@ class ScheduleService:
         system_prompt = (
             f"你是{world_name}的每日日程规划器。请严格只输出一个合法 JSON 对象，不要附加任何解释或多余文字。\n"
             "输出格式要求：\n"
-            "1. 输出字段：town_weather（<=10字今日当地虚拟天气）、daily_outfit（<=80字该角色今日穿搭）、"
+            f"1. 输出字段：{weather_field}daily_outfit（<=80字该角色今日穿搭）、"
             "daily_outfit_name（可选，<=16字简短中文穿搭名称；选中衣橱单品时可留空或填单品名，自由搭配时填简洁穿搭名）、"
             "outfit_item_id（可选字符串或null；若角色衣橱清单中有适合今日天气、季节与行程场合的主体服饰，按近3天不重样优先从中挑选并填写其精确id；严禁把配饰选为全天唯一主穿搭；正式礼服/婚纱仅限有明确匹配的重要纪念日、正式晚宴或庆典活动，常规日常请选日常外出或居家装；无合适条目或衣橱为空时填null）、"
             "slots（数组，必须精确包含 hour 0 到 23 共 24 条）。\n"
@@ -6323,7 +6367,7 @@ class ScheduleService:
                 f"{persona_block}"
                 f"作息偏好：{json.dumps(planner_routine, ensure_ascii=False)}\n"
                 f"日期与历法：{calendar_ctx.get('summary') or target_date}\n"
-                f"已有今日{world_name}天气（如非空可沿用或保持一致）：{existing_weather or '未定'}\n"
+                f"{weather_prompt}{layers_prompt}"
                 f"{wardrobe_block}"
                 f"{flavor_continuity}"
                 f"{flavor_fridge}"
@@ -6375,6 +6419,7 @@ class ScheduleService:
         final_slots: dict[int, list[dict[str, Any]]] = {}
         missing_hours: list[int] = []
         town_weather = existing_weather
+        daily_layers = None
         daily_outfit = ""
         daily_outfit_name = ""
         outfit_item_id: str | None = None
@@ -6422,6 +6467,7 @@ class ScheduleService:
             daily_outfit = parsed_initial.daily_outfit
             daily_outfit_name = parsed_initial.daily_outfit_name
             outfit_item_id = parsed_initial.outfit_item_id
+            daily_layers = parsed_initial.daily_layers
         except Exception as exc:
             initial_error = exc
             if not initial_is_refusal and _is_moderation_refusal(str(exc)):
@@ -6519,6 +6565,7 @@ class ScheduleService:
                 daily_outfit = parsed_tr.daily_outfit
                 daily_outfit_name = parsed_tr.daily_outfit_name
                 outfit_item_id = parsed_tr.outfit_item_id
+                daily_layers = parsed_tr.daily_layers
                 transient_retry_used = True
                 initial_error = None
                 logger.info(
@@ -6581,6 +6628,7 @@ class ScheduleService:
                     daily_outfit = parsed_util.daily_outfit
                     daily_outfit_name = parsed_util.daily_outfit_name
                     outfit_item_id = parsed_util.outfit_item_id
+                    daily_layers = parsed_util.daily_layers
                     utility_fallback_used = True
                     initial_error = None
                     logger.info(
@@ -6662,6 +6710,7 @@ class ScheduleService:
                     daily_outfit = parsed_sfw.daily_outfit
                     daily_outfit_name = parsed_sfw.daily_outfit_name
                     outfit_item_id = parsed_sfw.outfit_item_id
+                    daily_layers = parsed_sfw.daily_layers
                     sfw_retry_used = True
                     active_user_prompt = sfw_user_prompt
                     logger.info(
@@ -6739,6 +6788,7 @@ class ScheduleService:
                             daily_outfit = parsed_min.daily_outfit
                             daily_outfit_name = parsed_min.daily_outfit_name
                             outfit_item_id = parsed_min.outfit_item_id
+                            daily_layers = parsed_min.daily_layers
                             sfw_retry_used = True
                             minimal_safe_retry_used = True
                             active_user_prompt = minimal_user_prompt
@@ -6936,7 +6986,8 @@ class ScheduleService:
                         final_slots = rw_slots
                         missing_hours = rw_missing
                         town_weather = rw_weather or town_weather
-                        if rw_outfit or rw_item_id or rw_outfit_name:
+                        if rw_outfit or rw_item_id or rw_outfit_name or rw_parsed.daily_layers:
+                            daily_layers = rw_parsed.daily_layers
                             daily_outfit = rw_outfit or daily_outfit
                             outfit_item_id = rw_item_id
                             daily_outfit_name = rw_outfit_name
@@ -7043,7 +7094,9 @@ class ScheduleService:
                     target_date,
                 )
 
-        if not town_weather:
+        if snapshot:
+            town_weather = existing_weather
+        elif not town_weather:
             town_weather = _truncate_clean(_default_seasonal_weather(target_dt), 10)
         if not daily_outfit:
             if matched_item is not None:
@@ -7058,6 +7111,20 @@ class ScheduleService:
                 )
 
         should_apply_wear = (not outfit_locked) and (is_today or not has_today_current_outfit)
+        layers = None
+        layer_fields = None
+        if should_apply_wear and layers_prompt and daily_layers and not fallback_used:
+            try:
+                layers = await _resolve_daily_layers(self.db, character_id, daily_layers)
+                layer_fields = free_dressing.compose_fields(layers.active()) if layers else None
+                if not layer_fields:
+                    raise ValueError("Incomplete daily layers")
+            except Exception as exc:
+                logger.warning("Ignoring invalid daily_layers for %s (%s)", character_id, type(exc).__name__)
+                layers = layer_fields = None
+            else:
+                matched_item = matched_item_id = None
+                daily_outfit_name = "自由穿搭"
 
         now_iso = utc_now_iso()
         missing_hours_set = set(missing_hours)
@@ -7276,9 +7343,10 @@ class ScheduleService:
                     woke_up_triggered = True
 
             # Persist town_weather_by_date (and daily_outfit_by_char_date when unlocked & not delegated to wear_outfit)
-            weather_cfg = await self._read_config_dict_in_conn(conn, "town_weather_by_date")
-            weather_cfg[target_date] = town_weather
-            await self._write_config_dict_in_conn(conn, "town_weather_by_date", weather_cfg, now_iso, max_entries=30)
+            if not snapshot:
+                weather_cfg = await self._read_config_dict_in_conn(conn, "town_weather_by_date")
+                weather_cfg[target_date] = town_weather
+                await self._write_config_dict_in_conn(conn, "town_weather_by_date", weather_cfg, now_iso, max_entries=30)
 
             if outfit_locked:
                 logger.info(
@@ -7336,7 +7404,10 @@ class ScheduleService:
                 forbid_override_if_locked=True,
                 wardrobe_item_id=matched_item_id,
                 name=wear_name,
-                description=wear_desc,
+                description=layer_fields["description"] if layer_fields else wear_desc,
+                visual_tags=layer_fields["visual_tags"] if layer_fields else "",
+                free_layers=layers.model_dump() if layers else None,
+                baseline_feels_like_c=(snapshot.get("current") or {}).get("feels_like_c") if layers else None,
                 category=wear_category,
                 source=wear_source,
                 local_date=target_date,
@@ -7501,8 +7572,7 @@ class ScheduleService:
         planner_valid_room_ids: set[str] = set()
         if active_group_units:
             calendar_ctx = await self._resolve_calendar_context(target_dt)
-            weather_map = await self.db.get_config("town_weather_by_date", {})
-            existing_weather = weather_map.get(target_date, "") if isinstance(weather_map, dict) else ""
+            existing_weather = await wardrobe_store.get_town_weather(self.db, local_date=target_date)
             fridge_notes = await self._load_active_fridge_notes(now_utc)
             planner_valid_room_ids = {
                 rid for rid, info in valid_rooms.items() if not is_auto_schedule_excluded_room(info)
@@ -12168,8 +12238,7 @@ class ScheduleService:
                 }
             )
 
-        weather_map = await self.db.get_config("town_weather_by_date", {})
-        town_weather = weather_map.get(target_date, "") if isinstance(weather_map, dict) else ""
+        town_weather = await wardrobe_store.get_town_weather(self.db, local_date=target_date)
 
         current_outfit = await wardrobe_store.get_current_outfit(
             self.db,
@@ -12889,8 +12958,7 @@ class ScheduleService:
                 tl_lines.extend(backstage_notes)
                 on_demand_timeline_text = "\n".join(tl_lines)
 
-        weather_map = await self.db.get_config("town_weather_by_date", {})
-        town_weather = weather_map.get(today_str, "") if isinstance(weather_map, dict) else ""
+        town_weather = await wardrobe_store.get_town_weather(self.db, local_date=today_str)
 
         current_outfit = await wardrobe_store.get_current_outfit(
             self.db,

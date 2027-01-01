@@ -28,6 +28,7 @@ from app.config import APP_VERSION, AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_META, BUILTIN_TIDE_TOWN_WORLD_ID, DEFAULT_SYSTEM_CONFIG
 from app.llm.route_registry import DECISION_PURPOSES, RETRIEVAL_PURPOSES
+from app.world import weather_service
 from app.world.calendar_context import get_calendar_context, get_local_now, solar_to_lunar
 from app.world.map_service import get_active_world_id, resolve_room_bg_url
 from app.world.rest_gate import (
@@ -1375,15 +1376,23 @@ def _extract_weather_text(val: Any) -> str:
     return str(val or "").strip()
 
 
-async def _resolve_digest_weather(db: Database, target_iso: str, *, is_today: bool) -> str:
-    weather_by_date = await db.get_config("town_weather_by_date", {})
-    if isinstance(weather_by_date, dict):
-        text = _extract_weather_text(weather_by_date.get(target_iso))
-        if text:
-            return text
-    if is_today:
-        return _extract_weather_text(await db.get_config("town_weather", ""))
-    return ""
+async def _resolve_digest_weather(db: Database, target_iso: str, *, is_today: bool) -> dict[str, Any]:
+    view = await weather_service.get_effective_weather_view(db, local_date=target_iso) if is_today else {}
+    text = view.get("text")
+    if view.get("mode") not in ("real", "override"):
+        weather_by_date = await db.get_config("town_weather_by_date", {})
+        text = _extract_weather_text(weather_by_date.get(target_iso)) if isinstance(weather_by_date, dict) else ""
+        if not text and is_today:
+            text = _extract_weather_text(await db.get_config("town_weather", ""))
+    return {
+        "weather": text or "",
+        "weather_mode": view.get("mode", "virtual"),
+        "weather_code": view.get("weather_code"),
+        "weather_is_day": view.get("is_day"),
+        "weather_condition": view.get("condition"),
+        "weather_temp_c": view.get("temperature_c"),
+        "weather_feels_like_c": view.get("feels_like_c"),
+    }
 
 
 @router.get("/town/digest")
@@ -1487,7 +1496,7 @@ async def get_town_digest(
         "solar_term": cal_ctx["solar_term"], "festival": cal_ctx["festival"],
         "season": cal_ctx["season"], "brief_tag": cal_ctx["brief_tag"],
         "important_events": cal_ctx["important_events"], "upcoming_dates": upcoming_dates,
-        "weather": weather, "diary_count_today": diary_count, "latest_diary_at": latest_diary_at,
+        **weather, "diary_count_today": diary_count, "latest_diary_at": latest_diary_at,
         "backstage_count_today": backstage_count, "backstage_message_count_today": len(backstage_rows),
         "latest_backstage_at": latest_backstage_at, "characters": characters,
     }

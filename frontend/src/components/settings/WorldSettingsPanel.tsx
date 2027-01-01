@@ -74,6 +74,7 @@ import { townWs } from '../../lib/ws';
 import { useAppStore } from '../../stores/appStore';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { ImageLightbox } from '../ImageLightbox';
+import { LocalWeatherCard } from './LocalWeatherCard';
 import { WorldWizardDialog } from './WorldWizardDialog';
 
 export interface WorldSettingsPanelProps {
@@ -1451,6 +1452,11 @@ export function WorldSettingsPanel({
           </div>
         )}
       </section>
+
+      {/* ================================================================= */}
+      {/* LOCAL WEATHER CARD (TOWN-WIDE, SHARED ACROSS WORLDS)              */}
+      {/* ================================================================= */}
+      <LocalWeatherCard />
 
       {/* ================================================================= */}
       {/* SECTION A: MY WORLDS GRID (MULTI-WORLD SWITCHING)                 */}

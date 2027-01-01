@@ -13,7 +13,7 @@ from app.tv.models import DEFAULT_TV_CONFIG, TV_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 BUILTIN_TIDE_TOWN_WORLD_ID = "tide_town"
 BUILTIN_TIDE_TOWN_META: dict[str, Any] = {
@@ -571,7 +571,7 @@ CREATE TABLE IF NOT EXISTS character_outfit_logs (
   accessories_text    TEXT NOT NULL DEFAULT '',
   state_note          TEXT NOT NULL DEFAULT '',
   image_asset_id      TEXT,
-  source              TEXT NOT NULL DEFAULT 'daily_gen' CHECK (source IN ('daily_gen','manual','chat_change','chat_gift','fallback')),
+  source              TEXT NOT NULL DEFAULT 'daily_gen' CHECK (source IN ('daily_gen','manual','chat_change','chat_gift','fallback','weather_adjust')),
   locked_by_user      INTEGER NOT NULL DEFAULT 0,
   trigger_message_id  INTEGER,
   created_at          TEXT NOT NULL
@@ -684,6 +684,30 @@ CREATE INDEX IF NOT EXISTS idx_tv_message_tags_room ON tv_message_tags(world_id,
 -- 31. 用户委托角色间定向互动表（v16）
 """ + _DIRECTED_SCENES_TABLE_SQL + """;
 """ + ";\n".join(_DIRECTED_SCENES_INDEXES_SQL) + """;
+
+-- 32. 天气实况缓存表（v17，全局单站，不按 world_id 隔离）
+CREATE TABLE IF NOT EXISTS weather_cache (
+    location_key TEXT PRIMARY KEY,
+    provider TEXT NOT NULL DEFAULT 'open_meteo',
+    snapshot_json TEXT NOT NULL DEFAULT '{}',
+    observed_at TEXT NOT NULL DEFAULT '',
+    fetched_at TEXT NOT NULL DEFAULT '',
+    expires_at TEXT NOT NULL DEFAULT '',
+    last_error_at TEXT
+);
+
+-- 33. 角色天气穿脱状态表（v17）
+CREATE TABLE IF NOT EXISTS weather_dressing_state (
+    character_id TEXT PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+    outfit_fingerprint TEXT NOT NULL DEFAULT '',
+    outerwear_removed_by_weather INTEGER NOT NULL DEFAULT 0 CHECK (outerwear_removed_by_weather IN (0,1)),
+    baseline_feels_like_c REAL,
+    last_action TEXT NOT NULL DEFAULT '',
+    last_action_at TEXT,
+    last_weather_sample_at TEXT,
+    manual_hold INTEGER NOT NULL DEFAULT 0 CHECK (manual_hold IN (0,1)),
+    updated_at TEXT NOT NULL
+);
 """
 
 DEFAULT_TIDE_TOWN_DAY_PROMPT: str = (
@@ -2436,8 +2460,179 @@ async def _migrate_v16(conn: Any) -> None:
         await conn.execute(idx_sql)
 
 
+async def _migrate_v17(conn: Any) -> None:
+    """Idempotent v16 -> v17 upgrade: create weather_cache and weather_dressing_state."""
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS weather_cache (
+            location_key TEXT PRIMARY KEY,
+            provider TEXT NOT NULL DEFAULT 'open_meteo',
+            snapshot_json TEXT NOT NULL DEFAULT '{}',
+            observed_at TEXT NOT NULL DEFAULT '',
+            fetched_at TEXT NOT NULL DEFAULT '',
+            expires_at TEXT NOT NULL DEFAULT '',
+            last_error_at TEXT
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS weather_dressing_state (
+            character_id TEXT PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,
+            outfit_fingerprint TEXT NOT NULL DEFAULT '',
+            outerwear_removed_by_weather INTEGER NOT NULL DEFAULT 0
+                CHECK (outerwear_removed_by_weather IN (0,1)),
+            baseline_feels_like_c REAL,
+            last_action TEXT NOT NULL DEFAULT '',
+            last_action_at TEXT,
+            last_weather_sample_at TEXT,
+            manual_hold INTEGER NOT NULL DEFAULT 0 CHECK (manual_hold IN (0,1)),
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+_OUTFIT_CHANGE_LOGS_COLUMNS_DDL = """
+  id                  TEXT PRIMARY KEY,
+  character_id        TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+  local_date          TEXT NOT NULL,
+  hour                INTEGER,
+  wardrobe_item_id    TEXT REFERENCES wardrobe_items(id) ON DELETE SET NULL,
+  outfit_name         TEXT NOT NULL DEFAULT '',
+  outfit_description  TEXT NOT NULL,
+  visual_tags         TEXT NOT NULL DEFAULT '',
+  accessories_text    TEXT NOT NULL DEFAULT '',
+  state_note          TEXT NOT NULL DEFAULT '',
+  image_asset_id      TEXT,
+  source              TEXT NOT NULL DEFAULT 'daily_gen' CHECK (source IN ('daily_gen','manual','chat_change','chat_gift','fallback','weather_adjust')),
+  locked_by_user      INTEGER NOT NULL DEFAULT 0,
+  trigger_message_id  INTEGER,
+  created_at          TEXT NOT NULL
+"""
+
+_OUTFIT_CHANGE_LOGS_COLUMNS: tuple[str, ...] = (
+    "id",
+    "character_id",
+    "local_date",
+    "hour",
+    "wardrobe_item_id",
+    "outfit_name",
+    "outfit_description",
+    "visual_tags",
+    "accessories_text",
+    "state_note",
+    "image_asset_id",
+    "source",
+    "locked_by_user",
+    "trigger_message_id",
+    "created_at",
+)
+
+_OUTFIT_CHANGE_LOGS_INDEX_SQL: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_outfit_logs_char_date "
+    "ON character_outfit_logs(character_id, local_date, created_at DESC)",
+)
+
+
+async def _rebuild_outfit_change_logs_for_v17(conn: Any) -> None:
+    """Idempotent v16 -> v17: widen `character_outfit_logs.source` CHECK to allow 'weather_adjust'.
+
+    Runs OUTSIDE any transaction (SQLite silently ignores `PRAGMA foreign_keys` inside one),
+    rebuilds the table losslessly, and restores `PRAGMA foreign_keys = ON`.
+    """
+    ddl = await _get_table_ddl(conn, "character_outfit_logs")
+    if not ddl or "'weather_adjust'" in ddl:
+        return
+    migration_label = "v17 migration"
+    if _is_in_transaction(conn):
+        raise RuntimeError(f"{migration_label}: table rebuild requires no open transaction")
+
+    logger.info("v17 migration: rebuilding character_outfit_logs to allow source='weather_adjust'")
+    temp_table = "character_outfit_logs__v17_new"
+    columns_csv = ", ".join(_OUTFIT_CHANGE_LOGS_COLUMNS)
+    try:
+        await conn.execute("PRAGMA foreign_keys = OFF")
+        async with conn.execute("PRAGMA foreign_keys") as cur:
+            fk_row = await cur.fetchone()
+        if fk_row is None or int(fk_row[0]) != 0:
+            raise RuntimeError(
+                f"{migration_label}: failed to disable foreign_keys; outfit log rebuild aborted"
+            )
+
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            baseline_violations = await _fetch_foreign_key_violations(conn)
+
+            async with conn.execute("PRAGMA table_info(character_outfit_logs)") as cur:
+                existing_cols = {str(r["name"]) for r in await cur.fetchall()}
+            select_exprs = [
+                col if col in existing_cols else "NULL" for col in _OUTFIT_CHANGE_LOGS_COLUMNS
+            ]
+
+            await conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+            await conn.execute(f"CREATE TABLE {temp_table} ({_OUTFIT_CHANGE_LOGS_COLUMNS_DDL})")
+            await conn.execute(
+                f"INSERT INTO {temp_table} ({columns_csv}) "
+                f"SELECT {', '.join(select_exprs)} FROM character_outfit_logs"
+            )
+            async with conn.execute(
+                "SELECT (SELECT COUNT(*) FROM character_outfit_logs) AS old_cnt, "
+                f"(SELECT COUNT(*) FROM {temp_table}) AS new_cnt"
+            ) as cur:
+                cnt_row = await cur.fetchone()
+            if int(cnt_row["old_cnt"]) != int(cnt_row["new_cnt"]):
+                raise RuntimeError(
+                    f"{migration_label}: character_outfit_logs row count mismatch "
+                    f"(old={cnt_row['old_cnt']}, new={cnt_row['new_cnt']})"
+                )
+            await conn.execute("DROP TABLE character_outfit_logs")
+            await conn.execute(f"ALTER TABLE {temp_table} RENAME TO character_outfit_logs")
+            for idx_sql in _OUTFIT_CHANGE_LOGS_INDEX_SQL:
+                await conn.execute(idx_sql)
+
+            new_violations = await _fetch_foreign_key_violations(conn) - baseline_violations
+            if new_violations:
+                raise RuntimeError(
+                    f"{migration_label}: outfit log rebuild introduced foreign key violations: "
+                    f"{sorted(new_violations, key=repr)[:10]}"
+                )
+            if baseline_violations:
+                logger.warning(
+                    "%s: %d pre-existing foreign key violation(s) left untouched",
+                    migration_label,
+                    len(baseline_violations),
+                )
+            await conn.execute("COMMIT")
+        except BaseException:
+            await _shield_rollback_conn(conn, migration_label=migration_label)
+            raise
+    finally:
+        if _is_in_transaction(conn):
+            await _shield_rollback_conn(conn, migration_label=migration_label)
+
+        async def _restore_and_verify_fk() -> int | None:
+            await conn.execute("PRAGMA foreign_keys = ON")
+            async with conn.execute("PRAGMA foreign_keys") as cur:
+                row = await cur.fetchone()
+            return int(row[0]) if row is not None else None
+
+        fk_after = await _await_shielded(_restore_and_verify_fk())
+        if fk_after != 1:
+            logger.error(
+                "%s: PRAGMA foreign_keys failed to restore to 1 after outfit log rebuild "
+                "(actual=%r, in_transaction=%s)",
+                migration_label,
+                fk_after,
+                _is_in_transaction(conn),
+            )
+            raise RuntimeError(
+                f"{migration_label}: PRAGMA foreign_keys failed to restore to 1 (got {fk_after!r})"
+            )
+
+
 async def run_migrations(db: Database) -> None:
-    """Idempotently initialize all business tables + FTS5 + triggers + v2..v16 upgrades + defaults."""
+    """Idempotently initialize all business tables + FTS5 + triggers + v2..v17 upgrades + defaults."""
     now = utc_now_iso()
     async with db._write_lock:
         await db.conn.executescript(SCHEMA_SQL)
@@ -2449,11 +2644,12 @@ async def run_migrations(db: Database) -> None:
                 "ALTER TABLE wardrobe_preferences ADD COLUMN ai_dressing INTEGER NOT NULL "
                 "DEFAULT 0 CHECK (ai_dressing IN (0,1))"
             )
-        # v10 -> v11, v13 -> v14, and v14 -> v15 table rebuilds run before write_transaction()
+        # v10 -> v11, v13 -> v14, v14 -> v15 and v16 -> v17 table rebuilds run before write_transaction()
         # because SQLite only honors PRAGMA foreign_keys outside an active transaction.
         await _rebuild_providers_for_v11(db.conn)
         await _rebuild_providers_for_v14(db.conn)
         await _rebuild_v15_tables(db.conn)
+        await _rebuild_outfit_change_logs_for_v17(db.conn)
         await db.conn.execute("PRAGMA foreign_keys=ON;")
 
     async with db.write_transaction() as conn:
@@ -2563,6 +2759,9 @@ async def run_migrations(db: Database) -> None:
 
         # Idempotent v15 -> v16 upgrade: user-directed character communication table & indexes
         await _migrate_v16(conn)
+
+        # Idempotent v16 -> v17 upgrade: weather cache & per-character weather dressing state
+        await _migrate_v17(conn)
 
         for version in range(1, SCHEMA_VERSION + 1):
             await conn.execute(

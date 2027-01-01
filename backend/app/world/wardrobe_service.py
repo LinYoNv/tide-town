@@ -24,7 +24,7 @@ from app.image_gen.types import (
     normalize_prompt,
 )
 from app.world.character_assets import resolve_character_asset
-from app.world import free_dressing
+from app.world import free_dressing, wardrobe_store, weather_service
 from app.world import wardrobe_ai as _wardrobe_ai_mod
 from app.world.map_service import get_active_world_id
 from app.world.wardrobe_ai import (
@@ -1840,7 +1840,8 @@ class WardrobeService:
                 detail={"character_id": char_id, "local_date": resolved_date},
             )
 
-        weather_text = await get_town_weather(self.db, local_date=cur_outfit.get("local_date") or resolved_date)
+        weather = await weather_service.get_effective_weather_view(self.db)
+        weather_text = weather.get("text") or await get_town_weather(self.db, local_date=resolved_date)
         row_keys = char_row.keys() if hasattr(char_row, "keys") else ()
         appearance_tags = str(char_row["appearance_tags"] or "").strip() if "appearance_tags" in row_keys else ""
         ref_aid = str(char_row["ref_image_asset_id"] or "").strip() if "ref_image_asset_id" in row_keys else ""
@@ -1883,7 +1884,10 @@ class WardrobeService:
             accessories_text=str(cur_outfit.get("accessories_text") or ""),
             character_id=char_id,
         )
-        weather_mood = _weather_to_english_mood(weather_text)
+        weather_mood = (
+            "nighttime, soft ambient lighting, no sunlight"
+            if weather.get("is_day") is False else _weather_to_english_mood(weather_text)
+        )
 
         if effective_backend == "moss_image":
             persona_text = str(char_row["persona_text"] or "") if "persona_text" in row_keys else ""
@@ -2143,6 +2147,35 @@ class WardrobeService:
         )
         await self._notify_worn(character_id, resolved_date, "manual", current)
         return free_dressing.snapshot(current)
+
+    async def apply_weather_layer_adjustment(
+        self, character_id: str, *, expected_fingerprint: str,
+        expected_world_id: str | None = None,
+        next_layers: free_dressing.Layers | dict[str, Any] | None = None,
+        state_note: str = "", category: str | None = None,
+        weather_dressing_update: dict[str, Any] | None = None,
+        free_layers: dict[str, Any] | None = None, **_composed_fields: Any,
+    ) -> dict[str, Any]:
+        # The scheduler may supply serialized layers. Always derive display fields from active pieces.
+        layers = free_dressing.Layers.model_validate(next_layers or free_layers)
+        fields = free_dressing.compose_fields(layers.active())
+        if not fields:
+            return {"status": "skipped_empty"}
+        world_id = expected_world_id or await get_active_world_id(self.db)
+        current = await wardrobe_store.get_current_outfit_raw_for_cas(self.db, character_id) or {}
+        result = await wardrobe_store.wear_outfit_if_unchanged(
+            self.db, character_id, source="weather_adjust", expected_fingerprint=expected_fingerprint,
+            expected_world_id=world_id, forbid_override_if_locked=True, respect_ai_dressing_guard=True,
+            free_layers=layers.model_dump(), name="自由穿搭", state_note=state_note,
+            weather_dressing_update=weather_dressing_update,
+            increment_wear_count=False,
+            category=category or current.get("category") or "outdoor",
+            accessories_text=current.get("accessories_text") or "", **fields,
+        )
+        if result["status"] == "applied":
+            outfit = result["current_outfit"]
+            await self._notify_worn(character_id, outfit["local_date"], "weather_adjust", outfit)
+        return result
 
     async def _notify_worn(
         self, character_id: str, resolved_date: str, source: str, current_outfit: dict[str, Any],

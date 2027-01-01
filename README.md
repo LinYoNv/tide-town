@@ -4,7 +4,7 @@
 
 **一座角色 24 小时自己生活、会串门换装写日记、你随时可以推门加入群聊的自托管私密 AI 伴侣小镇**
 
-[![Release v1.6.0](https://img.shields.io/badge/Release-v1.6.0-4F46E5?style=flat-square)](CHANGELOG.md)
+[![Release v1.6.1](https://img.shields.io/badge/Release-v1.6.1-4F46E5?style=flat-square)](CHANGELOG.md)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-EA580C?style=flat-square)](LICENSE)
 [![Python 3.12+ / FastAPI](https://img.shields.io/badge/Python%203.12%2B-FastAPI-3776AB?style=flat-square&logo=python&logoColor=white)](backend/pyproject.toml)
 [![React 19 / TypeScript](https://img.shields.io/badge/React%2019-TypeScript%205.8-61DAFB?style=flat-square&logo=react&logoColor=black)](frontend/package.json)
@@ -30,7 +30,7 @@
 
 ## 核心能力全景
 
-| 能力模块 | 核心特性一览（v1.6.0） |
+| 能力模块 | 核心特性一览（v1.6.1） |
 |---|---|
 | **专用决策模型体系 & 多角色读空气** | 新增全局专职决策路由 **`decision_default`**（原生支持 **SystemOne / Jev / Decider** 与 **Gemini Decisions** 双协议，通用供应商亦可自动识别兼容决策模型路由，严格隔离绝不混用普通聊天模型），0 思考 1~2 秒输出结构化判定，并配 **Decision Inspector** 可视化透视；统一驱动多角色读空气与 `A → B → A` 接力拌嘴（`air_judge_a` / `air_judge_b` 双路竞速且留空自动继承 `decision_default`，内置接力防复读与礼貌反问克制）、群聊唤醒词与裸名提及 **Level 4 语义消歧与 `address_all` 广播**、单次前向的**后处理门控批处理**（日程修订、换装/赠衣、自动生图、记忆整理、语义情绪归因，0ms 主聊 TTFT）、电视选片/到场偶遇门控与 **`PersonaJudge`**；新增当面聊/手机聊输入框**「AI 帮写 / 扩写」**（空白一键代写、草稿按风格润色，不自动发送且支持换一条/撤销/随时中止，零主聊 KV-Cache 破坏；「模型供应商与分配」页提供专属路由 `chat_assist`、4 套开箱扩写预设与自定义扩写提示词）；保留主/备双模型回退、30 秒首字超时零双等切换、房间级随时插话打断、`@` 角色联想、草稿防丢与撤回二次确认。 |
 | **手机/QQ 真人打字模式 & QQ 手机桥接（OneBot v11）** | 手机私聊、家庭群与 QQ 频道支持可开关的**「手机真人打字模式」**（零 KV-Cache 破坏）：自动暂停角色卡括号动作与心理演出、允许极短句并克制句尾反问，支持流式 **1~3 条短气泡按自然打字节奏拆条连发**（中途插话自动打断余下气泡，重生成失败原子恢复整组旧气泡）与跨端 **2.2 秒通用攒句防抖**（含 6.5 秒防饿死上限、告别短句即时发送）；内置 **OneBot v11 反向 WebSocket** 服务端（兼容 NapCatQQ 等协议端），无需暴露额外端口即可将手机 QQ 与小镇手机私聊/家庭群实时互通；支持**单小号多角色**（角色专属 2 人小群 + 全员家庭群 + 私聊 `/切` `/列表` `/状态` 快捷指令 + 共享私聊自动跟随、引用精准路由与连发仅首条标名）与**多小号独立绑定**双模式；支持文本、图片（SSRF 安全拉取）与 Fish Audio 语音条双向同步、主动消息直达 QQ（可选抑制重复 `ntfy` 并自动兜底），采用 AES-256-GCM 加密 Access Token 与主人 QQ 白名单强鉴权。 |
@@ -42,6 +42,7 @@
 | **角色生态、衣橱换装与多引擎双轨生图** | 支持 **SillyTavern PNG v2/v3 角色卡一键入镇**与**潮汐带图完整角色包（`.zip`）脱敏导入导出**；支持角色一键停用封存与随时唤醒（休眠期间立即中止后台活动与约定、零删除封存记忆/聊天记录/日记与衣橱，手机页可折叠只读回顾旧聊天）；支持衣橱管理、对话赠衣自动入柜、NAI V5 上身图一致参考闭环与随日程自动换装，以及**自由穿搭（每角色独立开关、9 部位单件分层搭配/临时脱下与原样穿回/单品收藏复用/一键存为套装）与可选 AI 自主单件换装（`free_change`，默认双开关关闭、带 CAS 与出门穿衣规整联动）**；对话内自拍/场景生图（`auto` / `scene` / `selfie`）支持**角色参考图 + 主角形象参考图**双轨联动及房间固定场景锚点，完整兼容 **NovelAI 原生**、**NovelAI 兼容中转**、**OpenAI Image** 与 **MOSS Image（星桥自部署）** 四套独立生图渠道——其中 **MOSS Image** 原生支持免费 `/v1/loras` 特殊 LoRA 目录拉取（含 `X-New-API-Group` 隐藏组支持、分类/搜索/收藏与多 LoRA 权重混用）、人物一致性单/多参考图编辑 LoRA 自动保护、三档质量联动、采样/调度/光学后期微调及算力预算护栏。 |
 | **全链路语音 TTS + 多通道主动推送** | 集成 **Fish Audio** 语音合成（`s2.1-pro` / `s2-pro` / `drama-3` / `speech-1.6`），内置 RP 旁白正则清洗与 500MB 本地 LRU 缓存；主动消息涵盖换房分享、纪念日首醒祝福、低落余韵记挂与准点约定履约，严守同房防撞车与 **Fail-Closed 人设审查（`PersonaJudge`）**，支持优先走 **Android 原生 OkHttp WS**（带 ACK）或 **QQ 手机桥接**，离线/超时自动降级至自托管私有 `ntfy`。 |
 | **Android 16 伴侣 App + 统一「保活与更新」中心** | 基于 **Capacitor 8（`compileSdk=36` / `targetSdk=36`）**，适配 Android 16 Edge-to-Edge 安全区与 `remoteMessaging` 前台保活（内置小米/华为/OPPO/vivo/通用 Android 多品牌保活指南，严格零 `dataSync`）；日常前端更新与原生保活体检统一收口至「保活与更新」页面（`/keepalive#app-update`），支持 2 秒免重装 Web OTA 原子热更与 SHA-256 校验，异常自动回滚防变砖。 |
+| **当地真实天气（全镇共享）与地图 WMO 微效** | 设置 →「世界与地图」新增独立的**当地真实天气**卡片：全镇全局生效、不随世界切换，默认**免 Key 接入 Open-Meteo**（IME 安全城市搜索、当前实况与 4 时段体感温度曲线、立即刷新与缓存回退状态），并提供 2A 方案的可折叠**临时覆盖天气**（晴/多云/阴/雾/雨/雪/雷雨 + 温度 + 1 小时 / 3 小时 / 至今日结束，可一键恢复真实天气）；天气自动联动小镇地图微效（按 WMO 数值码决定雨/雪/萤火虫/花瓣，雨夜绝不误放萤火虫）、聊天语境与角色衣橱增减外套；自由穿搭角色按早晚温差静默脱下/原样穿回外套（手配与锁定优先），普通衣橱角色按真实体感温度与 WMO 评分选衣。 |
 | **安全优先与零锁定开源自托管** | 单用户强口令鉴权 + 单 IP 滑窗防爆破限流 + 在线改密、已登录设备管理（同步断开实时 WS）与默认弱口令告警 + `app.secret` 静态加密 API Key 与桥接 Token；SQLite Schema v16 在线一致备份（含 `user-assets`）与 `68MB` Caddy 世界包支持；仓库零硬编码私有域名、私有 IP、真实 QQ 号或个人数据。 |
 
 ---
@@ -529,7 +530,7 @@ bash mobile/scripts/publish_web_bundle.sh
 
 ## 更新日志
 
-完整版本演进（含 `v1.6.0` 最新正式版及历史版本发布说明）请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
+完整版本演进（含 `v1.6.1` 最新正式版及历史版本发布说明）请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 

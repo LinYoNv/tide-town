@@ -20,6 +20,7 @@ import aiosqlite
 from app.config import AppError, Settings
 from app.db.database import Database, utc_now_iso
 from app.db.migrations import BUILTIN_TIDE_TOWN_WORLD_ID
+from app.world import weather_service
 from app.world.wardrobe_assets import (
     OUTFIT_DESC_MAX_CHARS,
     OUTFIT_LOG_SOURCES,
@@ -60,7 +61,7 @@ WARDROBE_IMAGE_STYLES: tuple[str, ...] = ("", "character_tryon", "item_display")
 # preference instead of silently clobbering the user's arrangement.
 # Only sources that are reachable in ``OUTFIT_LOG_SOURCES`` can ever reach the
 # writer, so unreachable legacy names are deliberately not listed here.
-AI_DRESSING_GUARDED_SOURCES: frozenset[str] = frozenset({"chat_change", "daily_gen"})
+AI_DRESSING_GUARDED_SOURCES: frozenset[str] = frozenset({"chat_change", "daily_gen", "weather_adjust"})
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WS_RE = re.compile(r"\s+")
@@ -1538,6 +1539,8 @@ async def _write_wear_outfit_atomic(
     increment_wear_count: bool = True,
     clear_visual_tags: bool = False,
     cas_check: bool = False,
+    weather_dressing_update: dict[str, Any] | None = None,
+    baseline_feels_like_c: float | None = None,
     free_layers: dict[str, Any] | None = None,
     preserve_free_layers: bool = False,
     respect_ai_dressing_guard: bool | None = None,
@@ -1574,6 +1577,10 @@ async def _write_wear_outfit_atomic(
             f"状态备注不能超过 {OUTFIT_EXTRA_TEXT_MAX_CHARS} 个字符",
             status_code=400,
         )
+    # Layer records remain lossless; their joined display fields share the legacy outfit limits.
+    if free_layers and clean_source in ("daily_gen", "weather_adjust"):
+        description = description[:WARDROBE_ITEM_DESC_MAX_CHARS]
+        visual_tags = visual_tags[:WARDROBE_VISUAL_TAGS_MAX_CHARS]
     raw_visual_tags_input = _validate_visual_tags(visual_tags)
 
     target_date = await _resolve_local_date(db, local_date)
@@ -1711,7 +1718,7 @@ async def _write_wear_outfit_atomic(
 
         # AI free dressing must never be bypassed: recheck the preference under the same
         # write lock as the outfit CAS. Any AI-driven outfit rewrite (`chat_change`,
-        # `daily_gen`) is refused while the user is hand-composing a free outfit and AI
+        # `daily_gen`, `weather_adjust`) is refused while the user is hand-composing a free outfit and AI
         # dressing is off. Two writes stay allowed: explicit user gifts, and pure
         # annotation updates that keep the very same worn garment (only `state_note` /
         # `accessories_text` / `visual_tags` change).
@@ -1756,6 +1763,19 @@ async def _write_wear_outfit_atomic(
                 )
             )
         )
+        if clean_source == "weather_adjust":
+            async with conn.execute(
+                "SELECT manual_hold FROM weather_dressing_state WHERE character_id = ?", (char_id,)
+            ) as cursor:
+                state = await cursor.fetchone()
+            # The source is also authoritative for pre-migration outfits and stale sample writes.
+            if (prev_outfit and prev_outfit.get("source") == "manual") or (state and state["manual_hold"]):
+                return {"status": "skipped_manual_hold", "current_outfit": prev_outfit, "log": None}
+            config = await _read_config_dict_in_conn(conn, "local_weather_config")
+            if not config.get("enabled"):
+                return {"status": "skipped_weather_disabled", "current_outfit": prev_outfit, "log": None}
+        if clean_source == "weather_adjust" or (free_layers is not None and clean_source in AI_DRESSING_GUARDED_SOURCES):
+            needs_ai_guard = True
         if needs_ai_guard or free_layers is not None:
             async with conn.execute(
                 "SELECT free_dressing, ai_dressing FROM wardrobe_preferences WHERE character_id = ?",
@@ -1774,17 +1794,8 @@ async def _write_wear_outfit_atomic(
                     "current_outfit": prev_outfit,
                     "log": None,
                 }
-            if free_layers is not None:
-                if clean_source == "chat_change" and (
-                    not pref or not pref["free_dressing"] or not pref["ai_dressing"]
-                ):
-                    return {
-                        "status": "skipped_ai_disabled",
-                        "current_outfit": prev_outfit,
-                        "log": None,
-                    }
-                if not pref or not pref["free_dressing"]:
-                    raise AppError("ERR_FREE_DRESSING_OFF", "该角色未开启自由穿搭", status_code=409)
+            if free_layers is not None and (not pref or not pref["free_dressing"]):
+                raise AppError("ERR_FREE_DRESSING_OFF", "该角色未开启自由穿搭", status_code=409)
 
         resolved_wear_count: int | None = 1 if (not clean_item_id and clean_source == "chat_gift") else None
         if clean_item_id:
@@ -1958,6 +1969,33 @@ async def _write_wear_outfit_atomic(
         elif preserve_free_layers and prev_outfit and "free_layers" in prev_outfit and not clean_item_id:
             current_outfit["free_layers"] = prev_outfit["free_layers"]
         await _upsert_character_outfit_in_conn(conn, char_id, current_outfit, now_iso)
+        # Ownership, cooldown and baseline belong to this exact committed outfit.
+        if clean_source == "weather_adjust":
+            update = weather_dressing_update or {}
+            removed = "outerwear" in (current_outfit.get("free_layers") or {}).get("removed", [])
+            await conn.execute(
+                """INSERT INTO weather_dressing_state
+                   (character_id, outfit_fingerprint, manual_hold, outerwear_removed_by_weather,
+                    baseline_feels_like_c, last_action, last_action_at, last_weather_sample_at, updated_at)
+                   VALUES (?, ?, 0, ?, ?, ?, ?, '', ?)
+                   ON CONFLICT(character_id) DO UPDATE SET
+                     outfit_fingerprint=excluded.outfit_fingerprint, manual_hold=0,
+                     outerwear_removed_by_weather=excluded.outerwear_removed_by_weather,
+                     baseline_feels_like_c=excluded.baseline_feels_like_c, last_action=excluded.last_action,
+                     last_action_at=excluded.last_action_at, last_weather_sample_at='', updated_at=excluded.updated_at""",
+                (char_id, compute_outfit_fingerprint(current_outfit), int(removed),
+                 update.get("baseline_feels_like_c") if removed else None,
+                 update.get("last_action") or ("remove_outerwear" if removed else "restore_outerwear"),
+                 update.get("last_action_at") or now_iso, now_iso),
+            )
+        elif clean_source in ("manual", "chat_change") or (clean_source == "daily_gen" and free_layers):
+            await conn.execute(
+                """INSERT OR REPLACE INTO weather_dressing_state
+                   (character_id, outfit_fingerprint, manual_hold, outerwear_removed_by_weather,
+                    baseline_feels_like_c, updated_at) VALUES (?, ?, ?, 0, ?, ?)""",
+                (char_id, compute_outfit_fingerprint(current_outfit), int(clean_source == "manual"),
+                 baseline_feels_like_c if clean_source == "daily_gen" else None, now_iso),
+            )
 
         outfit_cfg = await _read_config_dict_in_conn(conn, "daily_outfit_by_char_date")
         outfit_cfg[f"{char_id}:{target_date}"] = format_outfit_one_line(
@@ -2058,6 +2096,8 @@ async def wear_outfit_if_unchanged(
     character_id: str,
     *,
     free_layers: dict[str, Any] | None = None,
+    weather_dressing_update: dict[str, Any] | None = None,
+    baseline_feels_like_c: float | None = None,
     preserve_free_layers: bool = False,
     respect_ai_dressing_guard: bool | None = None,
     expected_updated_at: str | None = None,
@@ -2110,7 +2150,9 @@ async def wear_outfit_if_unchanged(
         increment_wear_count=increment_wear_count,
         clear_visual_tags=clear_visual_tags,
         cas_check=True,
+        weather_dressing_update=weather_dressing_update,
         free_layers=free_layers,
+        baseline_feels_like_c=baseline_feels_like_c,
         preserve_free_layers=preserve_free_layers,
         respect_ai_dressing_guard=respect_ai_dressing_guard,
         expected_updated_at=expected_updated_at,
@@ -2236,14 +2278,18 @@ async def get_town_weather(
     db: Database,
     local_date: str | None = None,
 ) -> str:
-    target_date = await _resolve_local_date(db, local_date)
+    today_str = await _resolve_local_date(db)
+    target_date = await _resolve_local_date(db, local_date) if local_date else today_str
+    if target_date == today_str:
+        view = await weather_service.get_effective_weather_view(db, local_date=local_date)
+        if view["mode"] in ("real", "override") and view.get("text"):
+            return view["text"]
     weather_map = await db.get_config("town_weather_by_date", {})
     if isinstance(weather_map, dict):
         val = weather_map.get(target_date)
         if isinstance(val, str) and val.strip():
             return val
 
-    today_str = await _resolve_local_date(db)
     if target_date == today_str:
         legacy = await db.get_config("town_weather", "")
         if isinstance(legacy, str) and legacy.strip():

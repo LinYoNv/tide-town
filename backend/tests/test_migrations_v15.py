@@ -213,7 +213,7 @@ def test_route_registry_single_source_of_truth() -> None:
 
 @pytest.mark.asyncio
 async def test_v15_cold_start_relaxed_checks_and_defaults(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 16
+    assert SCHEMA_VERSION == 17
     db = Database(tmp_path / "cold_v15.db")
     await db.connect()
     try:

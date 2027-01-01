@@ -38,6 +38,7 @@ OUTFIT_LOG_SOURCES: tuple[str, ...] = (
     "chat_change",
     "chat_gift",
     "fallback",
+    "weather_adjust",
 )
 
 WARDROBE_ASSET_MAX_BYTES: int = 10 * 1024 * 1024

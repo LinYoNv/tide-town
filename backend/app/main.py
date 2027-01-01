@@ -37,6 +37,7 @@ from app.api import system as system_api
 from app.api import tts as tts_api
 from app.api.tv import router as tv_router
 from app.api import wardrobe as wardrobe_api
+from app.api import weather as weather_api
 from app.api import worldbook as worldbook_api
 from app.api import worlds as worlds_api
 from app.auth.service import AuthService
@@ -68,6 +69,7 @@ from app.runtime import AppContainer
 from app.tts.cache import TTSCacheService
 from app.tv.discover import TvDiscoverService
 from app.tv.service import TvService
+from app.world import weather_service
 from app.world.background_life import BackgroundLifeScheduler
 from app.world.calendar_context import CalendarContextService
 from app.world.directed_scene_service import DirectedSceneService
@@ -1132,6 +1134,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         bg_has_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in bg_sig.parameters.values()
         )
+        if "wardrobe_service" in bg_sig.parameters or bg_has_var_kw:
+            bg_kwargs["wardrobe_service"] = wardrobe_service
         if "backstage_service" in bg_sig.parameters or bg_has_var_kw:
             bg_kwargs["backstage_service"] = backstage_service
         if "proactive_engine" in bg_sig.parameters or bg_has_var_kw:
@@ -1257,9 +1261,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             qq_bridge_service is not None,
             window_bridge_summary_service is not None,
         )
+
+        async def warm_weather_cache() -> None:
+            try:
+                db = app.state.container.db
+                if (await weather_service.get_weather_config(db))["enabled"]:
+                    await weather_service.refresh_weather_if_due(db)
+            except Exception:
+                logger.warning("Weather startup refresh failed", exc_info=True)
+
+        weather_task = asyncio.create_task(warm_weather_cache(), name="weather-startup")
         try:
             yield
         finally:
+            weather_task.cancel()
+            await asyncio.gather(weather_task, return_exceptions=True)
             ws_hub.remove_event_listener(qq_bridge_service.on_ws_event)
             await qq_bridge_service.aclose()
             await directed_scene_service.shutdown()
@@ -1380,6 +1396,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(worldbook_api.router)
     app.include_router(memory_api.router)
     app.include_router(system_api.router)
+    app.include_router(weather_api.router)
     app.include_router(providers_api.router)
     app.include_router(characters_api.router)
     app.include_router(prompt_api.router)

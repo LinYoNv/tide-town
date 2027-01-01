@@ -64,6 +64,7 @@ from app.proactive.engine import (
 from app.tv.discover import DEFAULT_DEDUPE_DAYS, sanitize_external_media_text
 from app.tv.models import TV_CONFIG_KEY, TvConfig
 from app.world import schedule_service as _schedule_service
+from app.world import weather_dressing, weather_service
 from app.world.calendar_context import get_calendar_context
 from app.world.map_service import get_active_world_id
 from app.world.promise_service import (
@@ -476,10 +477,13 @@ class BackgroundLifeScheduler:
         wakeup_group_stagger_seconds: float = DEFAULT_WAKEUP_GROUP_STAGGER_SECONDS,
         wakeup_max_retries: int = DEFAULT_WAKEUP_MAX_RETRIES,
         wakeup_max_age_hours: int = DEFAULT_WAKEUP_MAX_AGE_HOURS,
+        wardrobe_service: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
         self.schedule_service = schedule_service
+        self.wardrobe_service = wardrobe_service or getattr(schedule_service, "wardrobe_service", None)
+        self._weather_refresh_task: asyncio.Task[Any] | None = None
         self.state_service = state_service
         self.rest_gate = rest_gate
         self.ws_hub = ws_hub
@@ -713,6 +717,9 @@ class BackgroundLifeScheduler:
             return None
 
     async def _load_today_weather(self, today_str: str) -> str:
+        view = await weather_service.get_effective_weather_view(self.db, local_date=today_str)
+        if view.get("text"):
+            return view["text"]
         weather_map = await self.db.get_config("town_weather_by_date", {})
         if isinstance(weather_map, dict):
             raw_w = weather_map.get(today_str)
@@ -6359,6 +6366,57 @@ class BackgroundLifeScheduler:
             "changed_count": len(schedule_updated_events),
         }
 
+    async def _refresh_weather(self) -> None:
+        try:
+            await weather_service.refresh_weather_if_due(self.db)
+        except Exception:
+            logger.warning("Background weather refresh failed", exc_info=True)
+
+    async def _adjust_weather_layers(
+        self, today_str: str, ref_utc: datetime, valid_rooms: dict[str, dict[str, Any]],
+    ) -> None:
+        view = await weather_service.get_effective_weather_view(self.db, local_date=today_str)
+        snapshot = view.get("snapshot")
+        if not snapshot or not view.get("is_fresh") or view["mode"] not in ("real", "override"):
+            return
+        if view["mode"] == "override":
+            # An active override is a fresh local observation, not a provider cache row.
+            snapshot = {**snapshot, "fetched_at": ref_utc.isoformat(), "observed_at": ref_utc.isoformat()}
+        states = await self.db.fetchall(
+            """SELECT s.character_id, s.room_id, s.activity_text, s.sleep_state, s.busy_until
+               FROM character_states s JOIN characters c ON c.id = s.character_id
+               JOIN wardrobe_preferences p ON p.character_id = c.id
+               WHERE c.enabled = 1 AND p.free_dressing = 1 AND p.ai_dressing = 1"""
+        )
+        for row in states:
+            cid = row["character_id"]
+            try:
+                room_id = row["room_id"]
+                room = valid_rooms.get(room_id, {})
+                activity = row["activity_text"] or ""
+                busy_until = _parse_iso_utc(row["busy_until"])
+                if (
+                    row["sleep_state"] in _PROACTIVE_BLOCKED_SLEEP_STATES
+                    or (busy_until and ref_utc < busy_until)
+                    or room.get("room_role") == "bath"
+                    or any(word in activity for word in ("洗澡", "淋浴", "泡澡", "沐浴", "熟睡", "睡觉", "午睡"))
+                ):
+                    continue
+                held, _ = await has_active_wake_or_hot_chat_hold(
+                    self.db, cid, room_id=room_id or None, reference_utc=ref_utc,
+                )
+                if held:
+                    continue
+                outdoor = room.get("category") == "outdoor" or any(
+                    word in activity for word in ("出门", "外出", "出发", "户外", "赶路")
+                )
+                await weather_dressing.maybe_adjust_character_weather_layers(
+                    self.db, wardrobe_service=self.wardrobe_service, character_id=cid,
+                    snapshot=snapshot, now=ref_utc, is_outdoor_or_departing=outdoor,
+                )
+            except Exception:
+                logger.warning("Weather adjustment failed for %s", cid, exc_info=True)
+
     async def run_minute_sync_tick(self, now: datetime | None = None) -> dict[str, Any]:
         """Run lightweight 60s minute-boundary schedule progression & live state sync (0 LLM calls)."""
         explicit_now = now is not None
@@ -6427,6 +6485,13 @@ class BackgroundLifeScheduler:
             on_arrived_factory=minute_on_arrived_factory,
             reference_utc=ref_utc,
         )
+
+        if not self._stop_event.is_set() and (self._weather_refresh_task is None or self._weather_refresh_task.done()):
+            self._weather_refresh_task = asyncio.create_task(self._refresh_weather(), name="minute-weather-refresh")
+        try:
+            await self._adjust_weather_layers(today_str, ref_utc, valid_rooms)
+        except Exception:
+            logger.warning("Weather layer tick failed", exc_info=True)
 
         # Preserve genuine minute_sync room switches in bounded buffer so heavy run_tick proactive hooks
         # are never starved when minute_sync advances character_states ahead of the 30-min heavy tick.
@@ -8423,7 +8488,7 @@ class BackgroundLifeScheduler:
         self._stop_event.set()
         self._unregister_promise_arrival_listener()
         tasks: list[asyncio.Task[Any]] = [
-            task for task in (self._task, self._minute_sync_task) if task is not None
+            task for task in (self._task, self._minute_sync_task, self._weather_refresh_task) if task is not None
         ]
         tasks.extend(task for task in list(self._wakeup_tasks) if not task.done())
         tasks.extend(task for task in list(self._promise_tasks) if not task.done())

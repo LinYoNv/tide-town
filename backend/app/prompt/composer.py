@@ -4580,9 +4580,18 @@ class PromptComposer:
         if self.calendar_service is not None:
             cal_insert_idx = 1
             try:
-                cal_tag = await self.calendar_service.get_live_tag(now_utc=now_utc)
+                split_tag = getattr(self.calendar_service, "get_live_calendar_and_weather", None)
+                if callable(split_tag):
+                    cal_tag, weather_line = await split_tag(now_utc=now_utc)
+                else:
+                    cal_tag = await self.calendar_service.get_live_tag(now_utc=now_utc)
+                    weather_line = ""
                 if cal_tag:
-                    lines.insert(cal_insert_idx, f"今日历法与天气：{cal_tag}（未被问及时不必刻意报时令）")
+                    label = "今日历法" if weather_line else "今日历法与天气"
+                    lines.insert(cal_insert_idx, f"{label}：{cal_tag}（未被问及时不必刻意报时令）")
+                    cal_insert_idx += 1
+                if weather_line:
+                    lines.insert(cal_insert_idx, f"当地天气：{weather_line}")
                     cal_insert_idx += 1
             except Exception as exc:
                 logger.warning("Calendar live tag failed: %s", exc)

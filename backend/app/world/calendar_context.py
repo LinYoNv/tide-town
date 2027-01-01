@@ -10,6 +10,8 @@ from functools import lru_cache
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from app.world import weather_codes, weather_service
+
 logger = logging.getLogger(__name__)
 
 # Standard 1900-2100 bit-packed Chinese lunar calendar table (201 entries).
@@ -770,6 +772,14 @@ class CalendarContextService:
     ) -> str:
         ctx = await self.get_today_context(now_utc=now_utc)
         return format_live_important_events_line(ctx, max_chars=max_chars)
+
+    async def get_live_calendar_and_weather(self, now_utc: datetime | None = None) -> tuple[str, str]:
+        """Only virtual weather shares the calendar's 35-character budget."""
+        view = await weather_service.get_effective_weather_view(self.db)
+        if view["mode"] in ("real", "override") and view.get("snapshot"):
+            ctx = await self.get_today_context(now_utc=now_utc)
+            return format_live_calendar_tag(ctx), weather_codes.format_live_weather_line(view["snapshot"])
+        return await self.get_live_tag(now_utc=now_utc), ""
 
     async def get_live_tag(self, now_utc: datetime | None = None) -> str:
         ctx = await self.get_today_context(now_utc=now_utc)

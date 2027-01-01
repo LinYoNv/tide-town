@@ -672,15 +672,38 @@ function GenericWorldMapSvg({
   );
 }
 
-type MapAmbientKind = 'none' | 'rain' | 'snow' | 'fireflies' | 'petals';
+export type MapAmbientKind = 'none' | 'rain' | 'snow' | 'fireflies' | 'petals';
 
-function resolveMapAmbientKind(
+/** WMO weather interpretation codes (as returned by Open-Meteo). */
+const WMO_RAIN_CODES = new Set([51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99]);
+const WMO_SNOW_CODES = new Set([71, 73, 75, 77, 85, 86]);
+
+/**
+ * Resolve which ambient overlay the town map should render.
+ *
+ * Prefers the structured WMO `weatherCode` when available (so night rain never spawns
+ * fireflies), and falls back to the legacy Chinese-text weather matcher when the
+ * backend does not provide a code.
+ */
+export function resolveMapAmbientKind(
   tod: TimeOfDay,
   weather?: string | null,
   season?: string | null,
+  weatherCode?: number | null,
+  weatherIsDay?: boolean | null,
 ): MapAmbientKind {
   const w = (weather ?? '').trim();
   const s = (season ?? '').trim();
+  const isNight = tod === 'night' || weatherIsDay === false;
+
+  if (typeof weatherCode === 'number' && Number.isFinite(weatherCode)) {
+    if (WMO_RAIN_CODES.has(weatherCode)) return 'rain';
+    if (WMO_SNOW_CODES.has(weatherCode)) return 'snow';
+    if (isNight) return 'fireflies';
+    if (s.includes('春')) return 'petals';
+    return 'none';
+  }
+
   if (/(暴雪|大雪|中雪|小雪|阵雪|雪)/.test(w)) return 'snow';
   if (/(雷雨|暴雨|大雨|中雨|小雨|阵雨|细雨|毛毛雨|雨)/.test(w)) return 'rain';
   if (tod === 'night') return 'fireflies';
@@ -824,6 +847,8 @@ interface TownMapSvgProps {
   bgImageUrl?: string | null;
   bgNightImageUrl?: string | null;
   weather?: string | null;
+  weatherCode?: number | null;
+  weatherIsDay?: boolean | null;
   season?: string | null;
   ambientEnabled?: boolean;
   adjustMode?: boolean;
@@ -841,6 +866,8 @@ export function TownMapSvg({
   bgImageUrl,
   bgNightImageUrl,
   weather,
+  weatherCode,
+  weatherIsDay,
   season,
   ambientEnabled = true,
   adjustMode = false,
@@ -1040,8 +1067,11 @@ export function TownMapSvg({
   const singleBgSrc = dayImgSrc || nightImgSrc;
   const activeBgAlt = showNightArt ? `${worldName}深夜全景底图` : `${worldName}全景底图`;
   const ambientKind = useMemo(
-    () => (ambientEnabled ? resolveMapAmbientKind(tod, weather, season) : 'none'),
-    [ambientEnabled, tod, weather, season],
+    () =>
+      ambientEnabled
+        ? resolveMapAmbientKind(tod, weather, season, weatherCode, weatherIsDay)
+        : 'none',
+    [ambientEnabled, tod, weather, season, weatherCode, weatherIsDay],
   );
 
   const computePercentCoords = (clientX: number, clientY: number): { x: number; y: number } | null => {

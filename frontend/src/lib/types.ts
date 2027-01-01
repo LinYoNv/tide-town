@@ -1544,12 +1544,112 @@ export interface TownDigestResponse {
   important_events: string[];
   upcoming_dates: UpcomingDateItem[];
   weather: string;
+  /** Structured local-weather fields (optional; older backends omit them). */
+  weather_code?: number | null;
+  weather_is_day?: boolean | null;
+  weather_condition?: string | null;
+  weather_temp_c?: number | null;
+  weather_feels_like_c?: number | null;
+  weather_mode?: WeatherMode | null;
   diary_count_today: number;
   latest_diary_at: string | null;
   backstage_count_today: number;
   backstage_message_count_today: number;
   latest_backstage_at: string | null;
   characters: TownDigestCharacter[];
+}
+
+export type WeatherMode = 'real' | 'override' | 'virtual';
+
+/**
+ * Structured weather fields attached to the town digest payload.
+ * Every field is optional so that backends without local weather support stay compatible.
+ */
+export type WeatherDigestFields = Pick<
+  TownDigestResponse,
+  | 'weather_code'
+  | 'weather_is_day'
+  | 'weather_condition'
+  | 'weather_temp_c'
+  | 'weather_feels_like_c'
+  | 'weather_mode'
+>;
+
+export interface WeatherLocation {
+  name: string;
+  admin1: string;
+  country: string;
+  latitude: number;
+  longitude: number;
+  timezone: string;
+  display_name: string;
+}
+
+export interface WeatherOverride {
+  condition: string;
+  weather_code: number;
+  temperature_c: number;
+  feels_like_c: number;
+  label: string;
+  expires_at: string;
+  preset: string;
+}
+
+export interface LocalWeatherConfig {
+  enabled: boolean;
+  provider: string;
+  location: WeatherLocation | null;
+  override: WeatherOverride | null;
+}
+
+export interface WeatherTodayCurve {
+  min_c: number;
+  max_c: number;
+  range_c: number;
+  morning_feels_c: number;
+  noon_feels_c: number;
+  evening_feels_c: number;
+  night_feels_c: number;
+  peak_rain_probability_pct: number;
+  next_2h_rain_probability_pct: number;
+}
+
+export interface WeatherEffectiveView {
+  mode: WeatherMode;
+  text: string;
+  weather_code: number | null;
+  is_day: boolean;
+  condition: string;
+  temperature_c: number | null;
+  feels_like_c: number | null;
+  today: WeatherTodayCurve | null;
+  is_fresh: boolean;
+  override: WeatherOverride | null;
+  fetched_at: string | null;
+  observed_at: string | null;
+  location: WeatherLocation | null;
+  last_error: string | null;
+}
+
+export interface LocalWeatherResponse {
+  config: LocalWeatherConfig;
+  effective: WeatherEffectiveView | null;
+  snapshot: WeatherEffectiveView | null;
+}
+
+export interface LocalWeatherConfigUpdatePayload {
+  enabled?: boolean;
+  location?: Partial<WeatherLocation> | null;
+}
+
+export interface LocalWeatherOverridePayload {
+  condition: string;
+  weather_code?: number;
+  temperature_c: number;
+  label?: string;
+  preset?: string;
+  /** `1h` / `3h` / `end_of_day` — mapped onto the backend `ttl_minutes` field. */
+  duration?: '1h' | '3h' | 'end_of_day' | string;
 }
 
 export interface ChatSearchResultItem {

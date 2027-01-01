@@ -2825,6 +2825,8 @@ export function TownMapPage() {
               bgImageUrl={mapConfig.bg_image_url}
               bgNightImageUrl={mapConfig.bg_night_image_url}
               weather={digest?.weather}
+              weatherCode={digest?.weather_code}
+              weatherIsDay={digest?.weather_is_day}
               season={digest?.season}
               ambientEnabled={ambientEnabled}
               adjustMode={adjustMode}
