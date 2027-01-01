@@ -70,6 +70,7 @@ from app.image_gen.types import (
     supports_nai_char_reference,
 )
 from app.world import wardrobe_store
+from app.world.wardrobe_state import visual_outfit, wear_state
 
 logger = logging.getLogger(__name__)
 
@@ -1456,6 +1457,8 @@ def _truncate_clean(text: str, max_chars: int) -> str:
 
 
 def _format_outfit_section(outfit: dict[str, Any] | None) -> str:
+    if wear_state(outfit) == 'empty':
+        return '当前穿戴已明确清空，忽略历史服装和人设默认服装，不补服装标签。仅取面部特写，身体保持画外或由被褥完整遮挡。'
     if not outfit:
         return "（未登记今日穿搭，请结合角色人设中的常驻着装风格与当前对话正文合理描绘）"
     parts: list[str] = []
@@ -2312,7 +2315,9 @@ def _normalize_char_captions(
 
 
 def _has_explicit_non_default_outfit(outfit: dict[str, Any] | None) -> bool:
-    """Return True when ``outfit`` describes an explicit non-accessory outfit."""
+    """Whether the current snapshot overrides the default outfit."""
+    if wear_state(outfit) == 'empty':
+        return True
     if not isinstance(outfit, dict):
         return False
     category = str(outfit.get("category") or "").strip().lower()
@@ -2345,6 +2350,8 @@ async def _resolve_primary_outfit_with_item(
     if not outfit:
         return None, None
 
+    if wear_state(outfit) == 'empty':
+        return visual_outfit(outfit), None
     wardrobe_item: dict[str, Any] | None = None
     wardrobe_item_id = str(outfit.get("wardrobe_item_id") or "").strip()
     if wardrobe_item_id and char_id:
@@ -3668,6 +3675,7 @@ async def compose_image_prompt_with_chat_main(
             coutfit = await wardrobe_store.get_current_outfit(db, cid)
         except Exception as exc:
             logger.warning("Chat image prompt companion outfit lookup failed for %s: %s", cid, exc)
+        coutfit = visual_outfit(coutfit)
         companion_outfits[cid] = coutfit
         c_lines = [f"### 同框同伴 {idx}：{cname}"]
         if c_appearance:

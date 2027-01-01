@@ -518,6 +518,22 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 );
 
 -- 22. 角色衣橱服饰表（按 character_id 严格硬隔离）
+CREATE TABLE IF NOT EXISTS wardrobe_preferences (
+  character_id TEXT PRIMARY KEY NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+  free_dressing INTEGER NOT NULL DEFAULT 0 CHECK (free_dressing IN (0,1)),
+  ai_dressing INTEGER NOT NULL DEFAULT 0 CHECK (ai_dressing IN (0,1))
+);
+
+CREATE TABLE IF NOT EXISTS wardrobe_pieces (
+  id TEXT PRIMARY KEY NOT NULL,
+  character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+  slot TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  visual_tags TEXT NOT NULL,
+  UNIQUE(character_id, slot, name, description, visual_tags)
+);
+
 CREATE TABLE IF NOT EXISTS wardrobe_items (
   id                 TEXT PRIMARY KEY,
   character_id       TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
@@ -2425,6 +2441,14 @@ async def run_migrations(db: Database) -> None:
     now = utc_now_iso()
     async with db._write_lock:
         await db.conn.executescript(SCHEMA_SQL)
+        # Trial installs may already have the manual-only preferences table.
+        async with db.conn.execute("PRAGMA table_info(wardrobe_preferences)") as cur:
+            has_ai_dressing = any(row[1] == "ai_dressing" for row in await cur.fetchall())
+        if not has_ai_dressing:
+            await db.conn.execute(
+                "ALTER TABLE wardrobe_preferences ADD COLUMN ai_dressing INTEGER NOT NULL "
+                "DEFAULT 0 CHECK (ai_dressing IN (0,1))"
+            )
         # v10 -> v11, v13 -> v14, and v14 -> v15 table rebuilds run before write_transaction()
         # because SQLite only honors PRAGMA foreign_keys outside an active transaction.
         await _rebuild_providers_for_v11(db.conn)

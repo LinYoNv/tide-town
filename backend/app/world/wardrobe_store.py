@@ -756,7 +756,7 @@ def parse_current_outfit_json(raw: Any) -> dict[str, Any] | None:
     description = str(data.get("description") or data.get("outfit_description") or "")
     if not name.strip() and not description.strip():
         return None
-    return _build_current_outfit_dict(
+    outfit = _build_current_outfit_dict(
         local_date=str(data.get("local_date") or ""),
         wardrobe_item_id=str(data["wardrobe_item_id"]) if data.get("wardrobe_item_id") else None,
         name=name,
@@ -776,6 +776,9 @@ def parse_current_outfit_json(raw: Any) -> dict[str, Any] | None:
         dressed_for_message_id=data.get("dressed_for_message_id"),
         updated_at=str(data.get("updated_at") or ""),
     )
+    if isinstance(data.get("free_layers"), dict) and not outfit.get("wardrobe_item_id"):
+        outfit["free_layers"] = data["free_layers"]
+    return outfit
 
 
 def _outfit_from_log_row(row: aiosqlite.Row, *, updated_at: str | None = None) -> dict[str, Any]:
@@ -1424,6 +1427,8 @@ def compute_outfit_fingerprint(outfit: dict[str, Any] | None) -> str:
         "dressed_for_message_id": _clean_optional_msg_id(outfit.get("dressed_for_message_id")),
         "updated_at": str(outfit.get("updated_at") or ""),
     }
+    if "free_layers" in outfit:
+        canonical["free_layers"] = outfit["free_layers"]
     raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -1451,6 +1456,8 @@ async def _write_wear_outfit_atomic(
     increment_wear_count: bool = True,
     clear_visual_tags: bool = False,
     cas_check: bool = False,
+    free_layers: dict[str, Any] | None = None,
+    preserve_free_layers: bool = False,
     expected_updated_at: str | None = None,
     expected_fingerprint: str | None = None,
     expected_world_id: str | None = None,
@@ -1619,6 +1626,21 @@ async def _write_wear_outfit_atomic(
                     "log": None,
                 }
 
+        if free_layers is not None:
+            # Recheck the preference under the same write lock as the outfit CAS.
+            async with conn.execute(
+                "SELECT free_dressing, ai_dressing FROM wardrobe_preferences WHERE character_id = ?", (char_id,)
+            ) as pref_cur:
+                pref = await pref_cur.fetchone()
+            if clean_source == "chat_change" and (not pref or not pref["free_dressing"] or not pref["ai_dressing"]):
+                return {
+                    "status": "skipped_ai_disabled",
+                    "current_outfit": prev_outfit,
+                    "log": None,
+                }
+            if not pref or not pref["free_dressing"]:
+                raise AppError("ERR_FREE_DRESSING_OFF", "该角色未开启自由穿搭", status_code=409)
+
         resolved_wear_count: int | None = 1 if (not clean_item_id and clean_source == "chat_gift") else None
         if clean_item_id:
             async with conn.execute("SELECT * FROM wardrobe_items WHERE id = ?", (clean_item_id,)) as it_cur:
@@ -1786,6 +1808,10 @@ async def _write_wear_outfit_atomic(
             dressed_for_message_id=effective_dressed_for,
             updated_at=now_iso,
         )
+        if free_layers is not None:
+            current_outfit["free_layers"] = free_layers
+        elif preserve_free_layers and prev_outfit and "free_layers" in prev_outfit and not clean_item_id:
+            current_outfit["free_layers"] = prev_outfit["free_layers"]
         await _upsert_character_outfit_in_conn(conn, char_id, current_outfit, now_iso)
 
         outfit_cfg = await _read_config_dict_in_conn(conn, "daily_outfit_by_char_date")
@@ -1886,6 +1912,8 @@ async def wear_outfit_if_unchanged(
     db: Database,
     character_id: str,
     *,
+    free_layers: dict[str, Any] | None = None,
+    preserve_free_layers: bool = False,
     expected_updated_at: str | None = None,
     expected_fingerprint: str | None = None,
     expected_world_id: str | None = None,
@@ -1936,6 +1964,8 @@ async def wear_outfit_if_unchanged(
         increment_wear_count=increment_wear_count,
         clear_visual_tags=clear_visual_tags,
         cas_check=True,
+        free_layers=free_layers,
+        preserve_free_layers=preserve_free_layers,
         expected_updated_at=expected_updated_at,
         expected_fingerprint=expected_fingerprint,
         expected_world_id=expected_world_id,
