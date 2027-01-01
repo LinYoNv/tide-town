@@ -14,6 +14,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { splitLegacyOutfit } from '../lib/splitLegacyOutfit';
 import { apiRequest } from '../lib/api';
 import { createWardrobeItem, WARDROBE_CATEGORIES, WARDROBE_CATEGORY_META } from '../lib/wardrobeApi';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -26,7 +27,10 @@ type Slot = keyof typeof slots;
 type Piece = { slot: Slot; name: string; description: string; visual_tags: string };
 type Collection = { free_dressing: boolean; ai_dressing: boolean; pieces: (Piece & { id: string })[] };
 type Draft = { pieces: Piece[]; set_fields: Pick<Piece, 'description' | 'visual_tags'> | null };
-type Snapshot = Draft & { version: string; locked: boolean; category: string; removed: Piece[] };
+type Snapshot = Draft & {
+  legacy?: { description: string; visual_tags: string; category: string } | null;
+  weather_status?: string;
+  version: string; locked: boolean; category: string; removed: Piece[] };
 type WearChange = { slot: Slot; worn: boolean } | { pieces: Piece[]; category: string };
 type PendingConfirm = {
   action: 'replace-draft' | 'wear-over-removed';
@@ -89,6 +93,7 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
   const [description, setDescription] = useState('');
   const [tags, setTags] = useState('');
   const [setNameInput, setSetNameInput] = useState('');
+  const [allowWeather, setAllowWeather] = useState(false);
   const [category, setCategory] = useState('outdoor');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -136,10 +141,12 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
           body: JSON.stringify({
             version: expectedVersionOverride ?? current.version,
             ...change,
+            ...('pieces' in change && allowWeather ? { allow_weather: true } : {}),
           }),
         });
         ++readId.current;
         setCurrent(next);
+        setAllowWeather(false);
         setReadError('');
         setMessageTone('ok');
         setMessage('slot' in change ? (change.worn ? '已穿回原单品' : '已脱下，可随时穿回') : '已穿上这套搭配');
@@ -151,6 +158,25 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
       } finally {
         onSaved();
       }
+    });
+  }
+
+  // Consent belongs only to this exact draft and character.
+  useEffect(() => { setAllowWeather(false); }, [draft, characterId, category]);
+
+  function splitCurrent() {
+    const legacy = current?.legacy;
+    if (!legacy || draft.pieces.length) return;
+    const pieces = splitLegacyOutfit(legacy.description, legacy.visual_tags);
+    void run(async () => {
+      if (!pieces.length) throw new Error('未识别到明确单品，请按原文手动添加。');
+      const result = await apiRequest<Draft>(`${url}/preview`, {
+        method: 'POST', body: JSON.stringify({ base: [], equip: pieces, remove: [] }),
+      });
+      setDraft(result);
+      setCategory(legacy.category || 'outdoor');
+      setMessageTone('ok');
+      setMessage('已拆到草稿，请对照原文检查遗漏和部位，确认后再穿上。');
     });
   }
 
@@ -387,6 +413,21 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
                     </p>
                   ) : (
                     <div className="space-y-2">
+                      {current.weather_status && (
+                        <p role="status" className="rounded-lg bg-[#F6F1EA] px-3 py-2 text-xs text-[#725541]">
+                          天气穿搭 · {current.weather_status}
+                        </p>
+                      )}
+                      {current.legacy && (
+                        <div className="space-y-2 text-xs leading-relaxed">
+                          <p className="break-words">原套装：{current.legacy.description || current.legacy.visual_tags}</p>
+                          <button type="button" disabled={busy || !!draft.pieces.length} onClick={splitCurrent}
+                            className="rounded-lg border border-[#E8D0BD] px-3 py-2 text-[#B35B3D] disabled:opacity-50">
+                            {draft.pieces.length ? '请先处理已有草稿' : '拆分到草稿'}
+                          </button>
+                          <p>按文字识别，可能遗漏。请核对后再穿上，不会修改原衣橱套装。</p>
+                        </div>
+                      )}
                       {current.locked && (
                         <div className="flex items-center gap-1.5 rounded-xl border border-[#F3D8CC] bg-[#FCEEE8] px-3 py-2 text-xs text-[#B35B3D]">
                           <Lock className="h-3.5 w-3.5 shrink-0" />
@@ -556,7 +597,12 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
                         ))}
                       </div>
 
-                      {fields && (
+                      <label className="flex items-center gap-2 text-xs leading-relaxed">
+                    <input type="checkbox" checked={allowWeather} disabled={busy}
+                      onChange={e => setAllowWeather(e.target.checked)} />
+                    穿上本次草稿后允许天气调节外套（需开启自主穿搭和真实天气）
+                  </label>
+                  {fields && (
                         <div className="space-y-2.5 rounded-xl border border-[#E8E0D5] bg-white p-3">
                           <div>
                             <div className="mb-1 flex items-center justify-between gap-2">
