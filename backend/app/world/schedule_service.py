@@ -6062,6 +6062,16 @@ class ScheduleService:
             character_id,
             local_date=target_date,
         )
+        # Snapshot captured BEFORE the planner LLM call: the later auto-wear is a
+        # CAS write against it so a concurrent manual change, lock or world switch
+        # during generation can never be clobbered by this stale plan.
+        # `get_current_outfit_raw_for_cas` reads ONLY `character_states.current_outfit_json`
+        # — the exact value wear_outfit_if_unchanged compares against — so the
+        # fingerprint can never disagree with the writer (no legacy-config fallback,
+        # no local_date filter that would abort every cross-day plan).
+        raw_state_outfit = await wardrobe_store.get_current_outfit_raw_for_cas(self.db, character_id)
+        outfit_expected_fp = wardrobe_store.compute_outfit_fingerprint(raw_state_outfit)
+        outfit_expected_wid = await get_active_world_id(self.db)
         outfit_locked = bool(
             isinstance(existing_outfit, dict)
             and existing_outfit.get("locked_by_user")
@@ -7312,9 +7322,18 @@ class ScheduleService:
                 else "outdoor"
             )
             wear_source = "fallback" if fallback_used else "daily_gen"
-            wear_res = await wardrobe_store.wear_outfit(
+            # CAS write: abort when the user changed/locked the outfit or switched
+            # world while the planner LLM was running — never clobber a fresh manual pick.
+            # `respect_ai_dressing_guard=True` is explicit: both "daily_gen" and
+            # "fallback" are AI/auto-driven outfit rewrites, and the fallback source
+            # must not become a hole in the AI-dressing guard.
+            wear_res = await wardrobe_store.wear_outfit_if_unchanged(
                 self.db,
                 character_id,
+                expected_fingerprint=outfit_expected_fp,
+                expected_world_id=outfit_expected_wid,
+                respect_ai_dressing_guard=True,
+                forbid_override_if_locked=True,
                 wardrobe_item_id=matched_item_id,
                 name=wear_name,
                 description=wear_desc,
@@ -7323,18 +7342,35 @@ class ScheduleService:
                 local_date=target_date,
                 hour=current_hour if is_today else None,
             )
-            if isinstance(wear_res, dict) and "current_outfit" in wear_res:
+            wear_status = str((wear_res or {}).get("status") or "")
+            if wear_status != "applied":
+                # The CAS write was refused: the planned outfit was NOT applied, so
+                # `effective_daily_outfit` must not keep advertising it. Report the
+                # confirmed real current outfit instead.
+                raw_current = (wear_res or {}).get("current_outfit")
+                effective_daily_outfit = (
+                    wardrobe_store.format_outfit_one_line(
+                        raw_current if isinstance(raw_current, dict) else None,
+                        max_chars=_OUTFIT_MAX_CHARS,
+                    )
+                    or ""
+                )
+                logger.info(
+                    "schedule_planner skipped auto-wear via CAS: char=%s date=%s status=%s",
+                    character_id,
+                    target_date,
+                    wear_status or "missing_status",
+                )
+            else:
                 raw_cur = wear_res.get("current_outfit")
                 worn_outfit_obj = raw_cur if isinstance(raw_cur, dict) else None
-            elif isinstance(wear_res, dict):
-                worn_outfit_obj = wear_res
-            if worn_outfit_obj is not None:
-                formatted = wardrobe_store.format_outfit_one_line(
-                    worn_outfit_obj,
-                    max_chars=_OUTFIT_MAX_CHARS,
-                )
-                if formatted:
-                    effective_daily_outfit = formatted
+                if worn_outfit_obj is not None:
+                    formatted = wardrobe_store.format_outfit_one_line(
+                        worn_outfit_obj,
+                        max_chars=_OUTFIT_MAX_CHARS,
+                    )
+                    if formatted:
+                        effective_daily_outfit = formatted
 
         await self._broadcast(
             "schedule.updated",
@@ -8325,6 +8361,16 @@ class ScheduleService:
         # Gate 1.5: Post-turn decision model pre-gate (supports pre_decision dataclass/dict or standalone decision_client)
         gate15_info: dict[str, Any] | None = None
         gate15_prior_hint = ""
+        # P1-01: immutable outfit/world CAS snapshot captured BEFORE gate 1.5 — i.e. before
+        # this flow touches any decision / revision LLM at all. Gate 4 (all three wear
+        # branches, incl. the utility fallback path) reuses these two values verbatim —
+        # re-reading at commit time would compare against a state the LLM never saw and
+        # silently accept a concurrent edit.
+        revise_expected_fp = wardrobe_store.compute_outfit_fingerprint(
+            await wardrobe_store.get_current_outfit_raw_for_cas(self.db, character_id)
+        )
+        revise_expected_wid = await get_active_world_id(self.db)
+
         if pre_decision is not None:
             has_sched = self._has_verdict_field(pre_decision, "should_revise_schedule")
             has_timing = self._has_verdict_field(pre_decision, "revision_timing")
@@ -9876,6 +9922,32 @@ class ScheduleService:
 
         # Gate 4: Smart wardrobe match & sync to wardrobe_store (prevents wiping wardrobe metadata on outfit mentions)
         revised_outfit_obj: dict[str, Any] | None = None
+
+        def _outfit_sync_result(wear_res: Any, fallback_label: str) -> tuple[dict[str, Any] | None, str | None]:
+            """Map a CAS wear result to ``(revised_outfit_obj, outfit_updated)``.
+
+            Only an ``applied`` write may be published: any skip
+            (``skipped_locked`` / ``skipped_changed`` / ``skipped_ai_disabled`` /
+            ``skipped_world_changed`` / …) leaves the state untouched, so it must not
+            reach the broadcast, the summary or the returned ``daily_outfit``.
+            """
+            status = str((wear_res or {}).get("status") or "")
+            if status != "applied":
+                logger.info(
+                    "schedule_revisor skipped outfit sync via CAS: char=%s status=%s",
+                    character_id,
+                    status or "missing_status",
+                )
+                return None, None
+            raw_cur = wear_res.get("current_outfit")
+            applied_obj = raw_cur if isinstance(raw_cur, dict) else None
+            applied_text = (
+                wardrobe_store.format_outfit_one_line(applied_obj, max_chars=_OUTFIT_MAX_CHARS)
+                if applied_obj is not None
+                else ""
+            )
+            return applied_obj, applied_text or fallback_label
+
         if pending_outfit_text:
             try:
                 existing_outfit = await wardrobe_store.get_current_outfit(
@@ -9885,7 +9957,6 @@ class ScheduleService:
                 )
                 if existing_outfit is None:
                     existing_outfit = await wardrobe_store.get_current_outfit(self.db, character_id)
-
                 matched_wardrobe_item = await wardrobe_store.match_wardrobe_item_by_text(
                     self.db,
                     character_id,
@@ -9908,9 +9979,12 @@ class ScheduleService:
                         character_id,
                     )
                     if isinstance(existing_outfit, dict) and str(existing_outfit.get("local_date") or "") != today_str:
-                        wear_res = await wardrobe_store.wear_outfit(
+                        wear_res = await wardrobe_store.wear_outfit_if_unchanged(
                             self.db,
                             character_id,
+                            expected_fingerprint=revise_expected_fp,
+                            expected_world_id=revise_expected_wid,
+                            forbid_override_if_locked=True,
                             wardrobe_item_id=matched_wardrobe_item["id"],
                             name=str(matched_wardrobe_item.get("name") or ""),
                             description=str(matched_wardrobe_item.get("description") or ""),
@@ -9926,16 +10000,9 @@ class ScheduleService:
                             local_date=today_str,
                             hour=current_hour,
                         )
-                        if isinstance(wear_res, dict) and "current_outfit" in wear_res:
-                            raw_cur = wear_res.get("current_outfit")
-                            revised_outfit_obj = raw_cur if isinstance(raw_cur, dict) else None
-                        elif isinstance(wear_res, dict):
-                            revised_outfit_obj = wear_res
-                        outfit_updated = (
-                            wardrobe_store.format_outfit_one_line(
-                                revised_outfit_obj, max_chars=_OUTFIT_MAX_CHARS
-                            )
-                            or str(matched_wardrobe_item.get("name") or pending_outfit_text)
+                        revised_outfit_obj, outfit_updated = _outfit_sync_result(
+                            wear_res,
+                            str(matched_wardrobe_item.get("name") or pending_outfit_text),
                         )
                     else:
                         # Already wearing this exact wardrobe item today; keep current_outfit untouched.
@@ -9949,9 +10016,12 @@ class ScheduleService:
                         matched_wardrobe_item["name"],
                         character_id,
                     )
-                    wear_res = await wardrobe_store.wear_outfit(
+                    wear_res = await wardrobe_store.wear_outfit_if_unchanged(
                         self.db,
                         character_id,
+                        expected_fingerprint=revise_expected_fp,
+                        expected_world_id=revise_expected_wid,
+                        forbid_override_if_locked=True,
                         wardrobe_item_id=matched_wardrobe_item["id"],
                         name=str(matched_wardrobe_item.get("name") or ""),
                         description=str(matched_wardrobe_item.get("description") or pending_outfit_text),
@@ -9965,17 +10035,7 @@ class ScheduleService:
                         local_date=today_str,
                         hour=current_hour,
                     )
-                    if isinstance(wear_res, dict) and "current_outfit" in wear_res:
-                        raw_cur = wear_res.get("current_outfit")
-                        revised_outfit_obj = raw_cur if isinstance(raw_cur, dict) else None
-                    elif isinstance(wear_res, dict):
-                        revised_outfit_obj = wear_res
-                    outfit_updated = (
-                        wardrobe_store.format_outfit_one_line(
-                            revised_outfit_obj, max_chars=_OUTFIT_MAX_CHARS
-                        )
-                        or pending_outfit_text
-                    )
+                    revised_outfit_obj, outfit_updated = _outfit_sync_result(wear_res, pending_outfit_text)
                 else:
                     # Genuinely custom non-wardrobe temporary outfit -> populate English visual_tags & log!
                     custom_visual_tags = ""
@@ -10000,9 +10060,12 @@ class ScheduleService:
                         pending_outfit_text,
                         custom_visual_tags,
                     )
-                    wear_res = await wardrobe_store.wear_outfit(
+                    wear_res = await wardrobe_store.wear_outfit_if_unchanged(
                         self.db,
                         character_id,
+                        expected_fingerprint=revise_expected_fp,
+                        expected_world_id=revise_expected_wid,
+                        forbid_override_if_locked=True,
                         name=custom_outfit_name,
                         description=pending_outfit_text,
                         visual_tags=custom_visual_tags,
@@ -10011,38 +10074,16 @@ class ScheduleService:
                         local_date=today_str,
                         hour=current_hour,
                     )
-                    if isinstance(wear_res, dict) and "current_outfit" in wear_res:
-                        raw_cur = wear_res.get("current_outfit")
-                        revised_outfit_obj = raw_cur if isinstance(raw_cur, dict) else None
-                    elif isinstance(wear_res, dict):
-                        revised_outfit_obj = wear_res
-                    outfit_updated = pending_outfit_text
+                    revised_outfit_obj, outfit_updated = _outfit_sync_result(wear_res, pending_outfit_text)
             except Exception as exc:
                 logger.warning(
-                    "schedule_revisor failed syncing revised outfit to wardrobe_store for char=%s: %s",
+                    "schedule_revisor failed syncing revised outfit to wardrobe_store for char=%s: %s; "
+                    "outfit write skipped (no bypass of CAS/lock/world guards)",
                     character_id,
                     exc,
                 )
-                try:
-                    async with self.db.write_transaction() as fallback_conn:
-                        outfit_cfg = await self._read_config_dict_in_conn(
-                            fallback_conn, "daily_outfit_by_char_date"
-                        )
-                        outfit_cfg[f"{character_id}:{today_str}"] = pending_outfit_text
-                        await self._write_config_dict_in_conn(
-                            fallback_conn,
-                            "daily_outfit_by_char_date",
-                            outfit_cfg,
-                            now_iso,
-                            max_entries=60,
-                        )
-                    outfit_updated = pending_outfit_text
-                except Exception as fb_exc:
-                    logger.warning(
-                        "schedule_revisor fallback daily_outfit_by_char_date write failed for char=%s: %s",
-                        character_id,
-                        fb_exc,
-                    )
+                revised_outfit_obj = None
+                outfit_updated = None
 
         # Gate 4b: Normalize, 0ms-fallback extract, and atomically persist user promises (error-isolated)
         saved_promises: list[dict[str, Any]] = []

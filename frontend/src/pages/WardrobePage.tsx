@@ -72,6 +72,7 @@ import {
 } from '../lib/wardrobeApi';
 import { FreeDressingPanel } from './FreeDressingPanel';
 import { townWs } from '../lib/ws';
+import { wearState, changeLabel } from '../lib/wearState';
 import { useAppStore } from '../stores/appStore';
 
 export type WardrobeRefGenBackend = 'nai_native' | 'gpt_image' | 'moss_image';
@@ -147,8 +148,6 @@ interface ItemFormState {
   image_url: string | null;
   image_style: WardrobeImageStyle;
 }
-
-import { wearState, changeLabel } from '../lib/wearState';
 
 interface CustomOutfitFormState {
   name: string;
@@ -1486,6 +1485,11 @@ export function WardrobePage({
   }, [items, activeCategory, favoriteOnly, searchQuery]);
 
   const wear = wearState(currentOutfit);
+  // The backend only persists `free_layers` for free-dressing outfits; keep it
+  // out of the shared type since it is an optional, additive payload field.
+  const hasFreeLayers = Boolean(
+    (currentOutfit as { free_layers?: { pieces?: unknown } } | null | undefined)?.free_layers?.pieces,
+  );
   const currentOutfitImageUrl = wear === 'worn' ? resolveWardrobeImageUrl(currentOutfit) : null;
   const currentOutfitCatMeta = getWardrobeCategoryMeta(currentOutfit?.category);
   const currentOutfitSourceMeta =
@@ -2020,17 +2024,19 @@ export function WardrobePage({
           </div>
         )}
 
-        {!loading && <div className="rounded-2xl border border-[#EADCCC] bg-[#FAF7F2] px-4 py-3 text-xs leading-5 text-[#725543] [overflow-wrap:anywhere]">
-          <strong className="rounded-full bg-white px-2.5 py-1 text-[#995437]">
+        {!loading
+          && (wear === 'empty' || hasFreeLayers)
+          && <div className="rounded-2xl border border-[#E8E0D5] bg-[#FAF7F2] px-4 py-3 text-xs leading-5 text-[#5C5148] [overflow-wrap:anywhere]">
+          <strong className="rounded-full bg-white px-2.5 py-1 text-[#B35B3D]">
             {wear === 'empty' ? '已卸下' : wear === 'worn' ? '穿戴中' : '穿戴未知'}
           </strong>
           {wear === 'empty' && <p className="mt-2">上一套 · {currentOutfit?.name || '未命名'}（仅作记录）</p>}
           {wear === 'empty' && <p>状态 · {currentOutfit?.state_note}</p>}
           <details className="mt-2">
-            <summary className="cursor-pointer font-semibold">穿搭解析 · 生图前预览</summary>
+            <summary className="cursor-pointer list-none font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D] [&::-webkit-details-marker]:hidden">穿搭解析 · 生图前预览</summary>
             <p className="mt-2">{wear === 'unknown' ? '暂无穿搭记录，可能采用默认设置。' : wear === 'empty' ? '不传入上一套服装的名称、描述、配饰及试穿图。' : '当前穿搭提供的服装标签'}</p>
             {currentOutfit && <p>{wear === 'empty' ? '排除' : '保留'} · {currentOutfit.visual_tags?.trim() || '无标签'}</p>}
-            <p className="mt-2 text-[#816D5C]">仅根据当前穿搭记录推算，不是最终提示词。</p>
+            <p className="mt-2 text-[#6E6259]">仅根据当前穿搭记录推算，不是最终提示词。</p>
           </details>
         </div>}
         {/* Hero Main Outfit Body */}

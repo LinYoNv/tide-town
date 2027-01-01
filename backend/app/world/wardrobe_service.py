@@ -26,6 +26,7 @@ from app.image_gen.types import (
 from app.world.character_assets import resolve_character_asset
 from app.world import free_dressing
 from app.world import wardrobe_ai as _wardrobe_ai_mod
+from app.world.map_service import get_active_world_id
 from app.world.wardrobe_ai import (
     _broadcast_ws,
     _unpack_wear_result,
@@ -2123,10 +2124,23 @@ class WardrobeService:
         }
 
     async def wear_free_dressing(
-        self, character_id: str, change: free_dressing.ApplyDraft | free_dressing.ChangeSlot,
+        self,
+        character_id: str,
+        change: free_dressing.ApplyDraft | free_dressing.ChangeSlot,
+        *,
+        expected_world_id: str | None = None,
     ) -> dict[str, Any]:
         resolved_date = await self._resolve_local_date()
-        current = await free_dressing.apply(self.db, character_id, change, resolved_date)
+        # Resolve the world up front so a world switch mid-request cannot land
+        # this manual free outfit into the wrong world's state.
+        world_id = (
+            expected_world_id
+            if isinstance(expected_world_id, str) and expected_world_id.strip()
+            else await get_active_world_id(self.db)
+        )
+        current = await free_dressing.apply(
+            self.db, character_id, change, resolved_date, expected_world_id=world_id,
+        )
         await self._notify_worn(character_id, resolved_date, "manual", current)
         return free_dressing.snapshot(current)
 

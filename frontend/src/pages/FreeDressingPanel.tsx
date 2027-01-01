@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { createWardrobeItem, WARDROBE_CATEGORIES, WARDROBE_CATEGORY_META } from '../lib/wardrobeApi';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 const slots = {
   top: '上衣', bottom: '下装', one_piece: '连体装', outerwear: '外套', footwear: '鞋子',
@@ -27,8 +28,17 @@ type Collection = { free_dressing: boolean; ai_dressing: boolean; pieces: (Piece
 type Draft = { pieces: Piece[]; set_fields: Pick<Piece, 'description' | 'visual_tags'> | null };
 type Snapshot = Draft & { version: string; locked: boolean; category: string; removed: Piece[] };
 type WearChange = { slot: Slot; worn: boolean } | { pieces: Piece[]; category: string };
+type PendingConfirm = {
+  action: 'replace-draft' | 'wear-over-removed';
+  // Version snapshot taken when the dialog opened: a background refresh while it
+  // is open must not silently rebase the wear onto a newer outfit.
+  expectedVersion?: string;
+};
 
 const empty: Draft = { pieces: [], set_fields: null };
+
+const FOCUS_RING_CLS =
+  'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#B35B3D]';
 
 const draftFieldCls =
   'w-full min-w-0 rounded-xl border border-[#E8E0D5] bg-[#FAF7F2] px-2.5 py-2 text-xs text-[#2C2520] placeholder:text-[#8C7F74] outline-none transition-colors focus:border-[#C86D4E] focus:bg-white';
@@ -87,7 +97,14 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
   const [current, setCurrent] = useState<Snapshot>();
   const [readError, setReadError] = useState('');
   const [revision, setRevision] = useState(0);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const readId = useRef(0);
+
+  // A pending confirmation only ever belongs to the character it was raised for.
+  useEffect(() => {
+    setPendingConfirm(null);
+    setCurrent(undefined);
+  }, [characterId]);
 
   // The parent reloads its outfit after manual changes and town events. Never
   // let an older GET replace a successful wear response or edit the draft.
@@ -95,7 +112,8 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
     const id = ++readId.current;
     setReadError('');
     if (!open || !data?.free_dressing) {
-      setCurrent(undefined);
+      // Keep the last good snapshot on screen rather than flashing the reading
+      // placeholder again; only a character switch clears it.
       return;
     }
     const controller = new AbortController();
@@ -103,18 +121,22 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
       .then(value => { if (id === readId.current) setCurrent(value); })
       .catch(err => {
         if (id !== readId.current) return;
-        setCurrent(undefined);
+        // Keep the last good snapshot on screen: only surface the error.
         setReadError(err instanceof Error ? err.message : '读取当前穿戴失败');
       });
     return () => { ++readId.current; controller.abort(); };
   }, [open, data?.free_dressing, url, outfit, revision]);
 
-  function wear(change: WearChange) {
+  function wear(change: WearChange, expectedVersionOverride?: string) {
     if (!current || current.locked) return;
     void run(async () => {
       try {
         const next = await apiRequest<Snapshot>(`${url}/wear`, {
-          method: 'POST', body: JSON.stringify({ version: current.version, ...change }),
+          method: 'POST',
+          body: JSON.stringify({
+            version: expectedVersionOverride ?? current.version,
+            ...change,
+          }),
         });
         ++readId.current;
         setCurrent(next);
@@ -124,7 +146,6 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
       } catch (err) {
         // A stale version or a lost response must not trigger a blind retry.
         ++readId.current;
-        setCurrent(undefined);
         setRevision(n => n + 1);
         throw err;
       } finally {
@@ -135,11 +156,30 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
 
   function copyCurrent() {
     if (!current?.pieces.length) return;
-    if (draft.pieces.length && !window.confirm('用正在穿的单品替换现有草稿？')) return;
+    if (draft.pieces.length) {
+      setPendingConfirm({ action: 'replace-draft', expectedVersion: current.version });
+      return;
+    }
+    applyCurrentDraft();
+  }
+
+  function applyCurrentDraft() {
+    if (!current?.pieces.length) return;
     setDraft({ pieces: current.pieces, set_fields: current.set_fields });
     setCategory(current.category);
     setMessageTone('ok');
     setMessage('已复制正在穿的单品，修改草稿不会影响当前穿戴');
+  }
+
+  function confirmPending() {
+    const pending = pendingConfirm;
+    setPendingConfirm(null);
+    if (!pending) return;
+    if (pending.action === 'replace-draft') {
+      applyCurrentDraft();
+      return;
+    }
+    wear({ pieces: draft.pieces, category }, pending.expectedVersion);
   }
 
   async function run(action: () => Promise<void>) {
@@ -166,7 +206,7 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
       const pref = await apiRequest<{ free_dressing: boolean }>(url, {
         method: 'PUT', body: JSON.stringify({ free_dressing: !data.free_dressing }),
       });
-      setData({ ...data, free_dressing: pref.free_dressing, ai_dressing: false });
+      setData((prev) => (prev ? { ...prev, free_dressing: pref.free_dressing, ai_dressing: false } : prev));
       setMessageTone('ok');
       setMessage(pref.free_dressing ? '已为此角色开启自由穿搭' : '已关闭，收藏的单品仍会保留');
     });
@@ -178,7 +218,7 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
       const pref = await apiRequest<{ ai_dressing: boolean }>(`${url}/ai`, {
         method: 'PUT', body: JSON.stringify({ ai_dressing: !data.ai_dressing }),
       });
-      setData({ ...data, ai_dressing: pref.ai_dressing });
+      setData((prev) => (prev ? { ...prev, ai_dressing: pref.ai_dressing } : prev));
       setMessageTone('ok');
       setMessage(pref.ai_dressing ? '已允许此角色在聊天中调整单品' : '已关闭 AI 自主穿搭，仍可手动搭配');
     });
@@ -202,7 +242,9 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
       const saved = await apiRequest<Collection['pieces'][number]>(`${url}/pieces`, {
         method: 'POST', body: JSON.stringify(piece),
       });
-      setData({ ...data, pieces: [saved, ...data.pieces.filter(p => p.id !== saved.id)] });
+      setData((prev) =>
+        prev ? { ...prev, pieces: [saved, ...prev.pieces.filter(p => p.id !== saved.id)] } : prev,
+      );
       setMessageTone('ok');
       setMessage(`已收藏「${saved.name}」`);
     });
@@ -235,7 +277,7 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
         if (e.currentTarget.open) load();
       }}
     >
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3.5 select-none [&::-webkit-details-marker]:hidden">
+      <summary className={`flex cursor-pointer list-none items-center justify-between gap-3 rounded-2xl px-4 py-3.5 select-none sm:rounded-3xl [&::-webkit-details-marker]:hidden ${FOCUS_RING_CLS}`}>
         <div className="flex min-w-0 items-center gap-2.5">
           <span className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${
             freeOn ? 'border-[#F3D8CC] bg-[#FCEEE8] text-[#B35B3D]' : 'border-[#E8E0D5] bg-[#FAF7F2] text-[#8C7F74]'
@@ -435,7 +477,7 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
                         <button
                           type="button"
                           key={id}
-                          className="inline-flex max-w-full items-center gap-1 rounded-full border border-[#E8E0D5] bg-white px-2.5 py-1 text-xs text-[#2C2520] transition-colors hover:border-[#F3D8CC] hover:bg-[#FCEEE8] hover:text-[#B35B3D]"
+                          className="inline-flex max-w-full items-center gap-1 rounded-full border border-[#E8E0D5] bg-white px-2.5 py-1 text-xs text-[#2C2520] transition-colors hover:border-[#EBC5B3] hover:bg-[#FCEEE8] hover:text-[#B35B3D]"
                           title={d}
                           aria-label={`${slots[s]} · ${n}`}
                           onClick={() => preview([{ slot: s, name: n, description: d, visual_tags }])}
@@ -495,7 +537,7 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
                             <div className="flex shrink-0 items-center gap-1">
                               <button
                                 type="button"
-                                className="inline-flex items-center gap-1 rounded-lg border border-[#E8E0D5] bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#534A43] transition-colors hover:border-[#F3D8CC] hover:bg-[#FCEEE8] hover:text-[#B35B3D]"
+                                className="inline-flex items-center gap-1 rounded-lg border border-[#E8E0D5] bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#534A43] transition-colors hover:border-[#EBC5B3] hover:bg-[#FCEEE8] hover:text-[#B35B3D]"
                                 onClick={() => collect(p)}
                               >
                                 <BookmarkPlus className="h-3 w-3" />
@@ -503,7 +545,7 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
                               </button>
                               <button
                                 type="button"
-                                className="inline-flex items-center gap-1 rounded-lg border border-[#E8E0D5] bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#8C7F74] transition-colors hover:border-[#F3D8CC] hover:bg-[#FCEEE8] hover:text-[#B35B3D]"
+                                className="inline-flex items-center gap-1 rounded-lg border border-[#E8E0D5] bg-[#FAF7F2] px-2 py-1 text-[11px] font-medium text-[#8C7F74] transition-colors hover:border-[#EBC5B3] hover:bg-[#FCEEE8] hover:text-[#B35B3D]"
                                 onClick={() => preview([], [p.slot])}
                               >
                                 <Trash2 className="h-3 w-3" />
@@ -540,7 +582,10 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
                             className={`${primaryBtnCls} w-full py-2.5`}
                             disabled={!current || current.locked || !!tooLong}
                             onClick={() => {
-                              if (current?.removed.length && !window.confirm('穿上草稿后，已脱下的单品将不再能直接穿回。确认替换？')) return;
+                              if (current?.removed.length) {
+                                setPendingConfirm({ action: 'wear-over-removed', expectedVersion: current.version });
+                                return;
+                              }
                               wear({ pieces: draft.pieces, category });
                             }}
                           >
@@ -672,6 +717,20 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
           </p>
         )}
       </fieldset>
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        title={pendingConfirm?.action === 'wear-over-removed' ? '替换当前穿戴' : '替换现有草稿'}
+        description={
+          pendingConfirm?.action === 'wear-over-removed'
+            ? '穿上草稿后，已脱下的单品将不再能直接穿回。确认替换？'
+            : '用正在穿的单品替换现有草稿？'
+        }
+        confirmLabel="确认替换"
+        busy={busy}
+        onConfirm={confirmPending}
+        onCancel={() => setPendingConfirm(null)}
+      />
     </details>
   );
 }

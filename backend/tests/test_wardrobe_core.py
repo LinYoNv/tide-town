@@ -625,6 +625,9 @@ def test_free_dressing_isolated_preview_and_collection(tmp_path: Path) -> None:
         assert c.post(preview, json={'base': base, 'remove': ['outerwear']}).json()['pieces'] == [shirt]
         assert c.post(preview, json={'base': base, 'remove': ['outerwear', 'top']}).json()['pieces'] == []
         assert c.post(preview, json={'base': [old, coat]}).status_code == 422
+        too_long = dict(shirt, description='长' * 301)
+        assert c.post(url + '/pieces', json=too_long).status_code == 422
+        assert c.post(preview, json={'base': [too_long]}).status_code == 422
         assert c.get(url).json()['pieces'] == []
         saved = c.post(url + '/pieces', json=coat).json()
         assert saved['name'] == coat['name']

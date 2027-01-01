@@ -2352,6 +2352,7 @@ async def _resolve_primary_outfit_with_item(
 
     if wear_state(outfit) == 'empty':
         return visual_outfit(outfit), None
+
     wardrobe_item: dict[str, Any] | None = None
     wardrobe_item_id = str(outfit.get("wardrobe_item_id") or "").strip()
     if wardrobe_item_id and char_id:
@@ -2385,7 +2386,8 @@ async def _resolve_primary_outfit_with_item(
         if item_vtags and not str(outfit.get("visual_tags") or "").strip():
             outfit["visual_tags"] = item_vtags
 
-    return outfit, wardrobe_item
+    # Same projection as the companion path: recovery data never reaches a visual prompt.
+    return visual_outfit(outfit), wardrobe_item
 
 
 def _detect_garment_families(canonical_text: str) -> set[str]:

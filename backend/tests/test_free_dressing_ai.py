@@ -19,6 +19,7 @@ from app.world.wardrobe_store import (
     compute_outfit_fingerprint,
     create_wardrobe_item,
     get_current_outfit,
+    get_current_outfit_raw_for_cas,
     set_outfit_lock,
     wear_outfit_if_unchanged,
 )
@@ -660,3 +661,480 @@ async def test_prompt_disambiguation_and_legacy_actions_protect_manual_free_outf
     finally:
         await db.close()
 
+
+@pytest.mark.asyncio
+async def test_direct_switch_blocked_when_manual_free_outfit_and_ai_dressing_off(tmp_path: Path) -> None:
+    """0-LLM `is_plain_switch` fast path must not bypass a disabled AI dressing switch."""
+    settings, db = await _init_db(tmp_path)
+    try:
+        hub = _RecordingWSHub()
+        await free.set_enabled(db, "char_a", True)
+        item_rec = await create_wardrobe_item(
+            db,
+            "char_a",
+            name="普通连衣裙",
+            category="outdoor",
+            description="一条普通连衣裙",
+            visual_tags="simple dress",
+            source="user",
+        )
+        fp = compute_outfit_fingerprint(await get_current_outfit(db, "char_a"))
+        await free.apply(
+            db,
+            "char_a",
+            free.ApplyDraft(
+                version=fp,
+                pieces=[
+                    free.Piece(slot="top", name="白衬衫", description="宽松白衬衫", visual_tags="white shirt"),
+                ],
+            ),
+            local_date="2026-05-01",
+        )
+        before = await get_current_outfit(db, "char_a")
+        assert before is not None and before["free_layers"] is not None
+
+        llm = _StubChatLLM([{"changes": [], "gift": {"is_clothing_gift": False}}])
+        await process_chat_outfit_turn(
+            db,
+            llm,
+            settings,
+            hub,
+            room_key="in_person:home_a",
+            room_char_ids=["char_a"],
+            trigger_message_id=401,
+            user_text="你换上那条普通连衣裙吧",
+            reply_items=[{"character_id": "char_a", "character_name": "角色甲", "content": "好呀"}],
+            pre_decision={
+                "has_outfit_change": True,
+                "has_text_gift": False,
+                "is_plain_switch": True,
+                "matched_item_id": item_rec["id"],
+                "matched_confidence": 0.99,
+                "trace_id": "tr_direct_blocked",
+            },
+        )
+        # Fast path was skipped, so the text-extraction LLM still ran.
+        assert llm.calls, "0-LLM direct switch should have been blocked"
+        after = await get_current_outfit(db, "char_a")
+        assert after is not None
+        assert after["free_layers"] == before["free_layers"]
+        assert after["wardrobe_item_id"] is None
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_atomic_writer_refuses_legacy_wear_item_over_manual_free_outfit(tmp_path: Path) -> None:
+    """Atomic layer: an old-style whole-outfit `chat_change` cannot clobber free layers while AI dressing is off."""
+    _, db = await _init_db(tmp_path)
+    try:
+        await free.set_enabled(db, "char_a", True)
+        await free.set_ai_enabled(db, "char_a", False)
+        item_rec = await create_wardrobe_item(
+            db,
+            "char_a",
+            name="普通连衣裙",
+            category="outdoor",
+            description="一条普通连衣裙",
+            visual_tags="simple dress",
+            source="user",
+        )
+        fp = compute_outfit_fingerprint(await get_current_outfit(db, "char_a"))
+        await free.apply(
+            db,
+            "char_a",
+            free.ApplyDraft(
+                version=fp,
+                pieces=[
+                    free.Piece(slot="top", name="白衬衫", description="宽松白衬衫", visual_tags="white shirt"),
+                ],
+            ),
+            local_date="2026-05-01",
+        )
+        before = await get_current_outfit(db, "char_a")
+        assert before is not None
+
+        res = await wear_outfit_if_unchanged(
+            db,
+            "char_a",
+            expected_fingerprint=compute_outfit_fingerprint(before),
+            forbid_override_if_locked=True,
+            wardrobe_item_id=item_rec["id"],
+            source="chat_change",
+            trigger_message_id=501,
+        )
+        assert res["status"] == "skipped_ai_disabled"
+        assert res["current_outfit"] == before
+        assert res["log"] is None
+
+        after = await get_current_outfit(db, "char_a")
+        assert after is not None
+        assert after["free_layers"] == before["free_layers"]
+        assert after["wardrobe_item_id"] is None
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_set_outfit_lock_preserves_concurrent_free_layers(tmp_path: Path) -> None:
+    """set_outfit_lock reads the snapshot inside its write transaction, so free layers survive."""
+    _, db = await _init_db(tmp_path)
+    try:
+        await free.set_enabled(db, "char_a", True)
+        await free.set_ai_enabled(db, "char_a", True)
+        fp = compute_outfit_fingerprint(await get_current_outfit(db, "char_a"))
+        await free.apply(
+            db,
+            "char_a",
+            free.ApplyDraft(
+                version=fp,
+                pieces=[
+                    free.Piece(slot="top", name="白衬衫", description="宽松白衬衫", visual_tags="white shirt"),
+                    free.Piece(slot="bottom", name="牛仔裤", description="直筒牛仔裤", visual_tags="jeans"),
+                ],
+            ),
+            local_date="2026-05-01",
+        )
+        before = await get_current_outfit(db, "char_a")
+        assert before is not None
+
+        locked = await set_outfit_lock(db, "char_a", True)
+        assert locked["locked_by_user"] is True
+        after = await get_current_outfit(db, "char_a")
+        assert after is not None
+        assert after["free_layers"] == before["free_layers"]
+        assert after["locked_by_user"] is True
+
+        unlocked = await set_outfit_lock(db, "char_a", False)
+        assert unlocked["locked_by_user"] is False
+        after_unlock = await get_current_outfit(db, "char_a")
+        assert after_unlock is not None
+        assert after_unlock["free_layers"] == before["free_layers"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_free_dressing_apply_skips_when_world_switched(tmp_path: Path) -> None:
+    """A stale expected_world_id must abort the free-dressing write without mutating state."""
+    _, db = await _init_db(tmp_path)
+    try:
+        await free.set_enabled(db, "char_a", True)
+        fp = compute_outfit_fingerprint(await get_current_outfit(db, "char_a"))
+        with pytest.raises(AppError) as exc:
+            await free.apply(
+                db,
+                "char_a",
+                free.ApplyDraft(
+                    version=fp,
+                    pieces=[
+                        free.Piece(slot="top", name="白衬衫", description="宽松白衬衫", visual_tags="white shirt"),
+                    ],
+                ),
+                local_date="2026-05-01",
+                expected_world_id="world_that_no_longer_exists",
+            )
+        assert exc.value.code == "ERR_OUTFIT_CHANGED"
+        assert exc.value.status_code == 409
+
+        after = await get_current_outfit(db, "char_a")
+        assert after is None or not after.get("free_layers")
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_piece_description_over_300_chars_is_rejected() -> None:
+    """`Piece.description` is capped at 300 chars, matching the composer limit."""
+    with pytest.raises(ValueError):
+        free.Piece(slot="top", name="白衬衫", description="长" * 301, visual_tags="white shirt")
+    ok = free.Piece(slot="top", name="白衬衫", description="长" * 300, visual_tags="white shirt")
+    assert len(ok.description) == 300
+
+
+@pytest.mark.asyncio
+async def test_fallback_source_with_explicit_ai_guard_preserves_manual_free_layers(tmp_path: Path) -> None:
+    """`fallback` + `respect_ai_dressing_guard=True` must refuse to clobber a manual free outfit.
+
+    `fallback` is not in `AI_DRESSING_GUARDED_SOURCES`, so the daily planner passes the
+    flag explicitly; without it a fallback-driven auto-wear would silently replace the
+    user's hand-composed layers while AI dressing is off.
+    """
+    _, db = await _init_db(tmp_path)
+    try:
+        await free.set_enabled(db, "char_a", True)
+        await free.set_ai_enabled(db, "char_a", False)
+        fp = compute_outfit_fingerprint(await get_current_outfit(db, "char_a"))
+        await free.apply(
+            db,
+            "char_a",
+            free.ApplyDraft(
+                version=fp,
+                pieces=[
+                    free.Piece(slot="top", name="白衬衫", description="宽松白衬衫", visual_tags="white shirt"),
+                    free.Piece(slot="bottom", name="牛仔裤", description="直筒牛仔裤", visual_tags="jeans"),
+                ],
+            ),
+            local_date="2026-05-02",
+        )
+        before = await get_current_outfit(db, "char_a")
+        assert before is not None
+        manual_layers = before["free_layers"]
+        assert manual_layers["pieces"]
+
+        res = await wear_outfit_if_unchanged(
+            db,
+            "char_a",
+            expected_fingerprint=compute_outfit_fingerprint(before),
+            respect_ai_dressing_guard=True,
+            forbid_override_if_locked=True,
+            name="焦糖色毛呢外套",
+            description="焦糖色毛呢外套配羊绒围巾",
+            category="outdoor",
+            source="fallback",
+            local_date="2026-05-03",
+            hour=8,
+        )
+        assert res["status"] == "skipped_ai_disabled"
+        assert res["current_outfit"] == before
+        assert res["log"] is None
+
+        after = await get_current_outfit(db, "char_a")
+        assert after is not None
+        assert after["free_layers"] == manual_layers
+        assert after["name"] == before["name"]
+        assert after["local_date"] == before["local_date"]
+
+        # Explicitly opting out of the guard is the only way `fallback` may overwrite.
+        res_off = await wear_outfit_if_unchanged(
+            db,
+            "char_a",
+            expected_fingerprint=compute_outfit_fingerprint(after),
+            respect_ai_dressing_guard=False,
+            forbid_override_if_locked=True,
+            name="焦糖色毛呢外套",
+            description="焦糖色毛呢外套配羊绒围巾",
+            category="outdoor",
+            source="fallback",
+            local_date="2026-05-03",
+            hour=8,
+        )
+        assert res_off["status"] == "applied"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_get_current_outfit_raw_for_cas_ignores_legacy_config_fallback(tmp_path: Path) -> None:
+    """CAS snapshot helper reads ONLY ``character_states.current_outfit_json``.
+
+    When only the legacy `daily_outfit_by_char_date` config holds an outfit, the helper
+    returns None — matching the writer's empty fingerprint — so the CAS write succeeds
+    instead of being rejected as `skipped_changed`.
+    """
+    _, db = await _init_db(tmp_path)
+    try:
+        today = utc_now_iso()[:10]
+        await db.set_config("daily_outfit_by_char_date", {"char_a:" + today: "米白毛衣配牛仔裤"})
+        async with db.write_transaction() as conn:
+            await conn.execute("DELETE FROM character_states WHERE character_id = ?", ("char_a",))
+
+        # The public reader still surfaces the legacy entry...
+        assert (await get_current_outfit(db, "char_a")) is not None
+        # ...but the CAS snapshot source stays strictly state-based.
+        raw = await get_current_outfit_raw_for_cas(db, "char_a")
+        assert raw is None
+        fp = compute_outfit_fingerprint(raw)
+        assert fp != compute_outfit_fingerprint(await get_current_outfit(db, "char_a"))
+
+        res = await wear_outfit_if_unchanged(
+            db,
+            "char_a",
+            expected_fingerprint=fp,
+            forbid_override_if_locked=True,
+            name="雪白连衣裙",
+            description="雪白色连衣裙",
+            category="outdoor",
+            source="daily_gen",
+            local_date=today,
+            hour=9,
+        )
+        assert res["status"] == "applied"
+        assert res["current_outfit"]["name"] == "雪白连衣裙"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_apply_chat_reply_outfit_signal_skips_when_world_switched(tmp_path: Path) -> None:
+    """A world switch during reply processing aborts the 0ms signal write."""
+    from app.world.map_service import get_active_world_id
+    from app.world.wardrobe_neatness import apply_chat_reply_outfit_signal
+    from app.world.wardrobe_store import wear_outfit
+
+    _, db = await _init_db(tmp_path)
+    try:
+        await wear_outfit(
+            db,
+            "char_a",
+            name="米白针织衫",
+            description="米白色针织衫配牛仔裤",
+            category="outdoor",
+            source="manual",
+            locked_by_user=False,
+        )
+        before = await get_current_outfit(db, "char_a")
+        assert before is not None
+
+        result = await apply_chat_reply_outfit_signal(
+            db,
+            "char_a",
+            "扣子松了，衣衫不整，我去客厅看看",
+            trigger_message_id=901,
+            expected_world_id="world_that_no_longer_exists",
+        )
+        assert result is None
+
+        after = await get_current_outfit(db, "char_a")
+        assert after is not None
+        assert after["state_note"] == before["state_note"]
+        assert after["updated_at"] == before["updated_at"]
+        # Sanity: the active world is the builtin one, not the stale expectation above.
+        assert await get_active_world_id(db) != "world_that_no_longer_exists"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_same_garment_annotation_does_not_wipe_free_layers(tmp_path: Path) -> None:
+    """Re-wearing the *identical* garment name/description must not bypass the AI guard.
+
+    `daily_gen` names the very same garment (same empty ``wardrobe_item_id``, same
+    ``name`` and ``description``) but passes neither ``free_layers`` nor
+    ``preserve_free_layers``, so this write would drop the hand-composed
+    ``free_layers``. The same-garment annotation exemption must therefore NOT apply:
+    with ``ai_dressing=False`` the writer refuses with ``skipped_ai_disabled`` and the
+    stored ``free_layers`` survive untouched.
+
+    The same holds when ``free_layers`` IS passed but differs from the stored one —
+    neither an empty ``{}`` nor an edited layer set may replace the hand-composed
+    layers behind the guard.
+    """
+    _, db = await _init_db(tmp_path)
+    try:
+        await free.set_enabled(db, "char_a", True)
+        await free.set_ai_enabled(db, "char_a", False)
+        fp = compute_outfit_fingerprint(await get_current_outfit(db, "char_a"))
+        await free.apply(
+            db,
+            "char_a",
+            free.ApplyDraft(
+                version=fp,
+                pieces=[
+                    free.Piece(slot="top", name="白衬衫", description="宽松白衬衫", visual_tags="white shirt"),
+                    free.Piece(slot="bottom", name="牛仔裤", description="直筒牛仔裤", visual_tags="jeans"),
+                ],
+            ),
+            local_date="2026-05-04",
+        )
+        before = await get_current_outfit(db, "char_a")
+        assert before is not None
+        manual_layers = before["free_layers"]
+        assert manual_layers["pieces"]
+
+        res = await wear_outfit_if_unchanged(
+            db,
+            "char_a",
+            expected_fingerprint=compute_outfit_fingerprint(before),
+            respect_ai_dressing_guard=True,
+            forbid_override_if_locked=True,
+            name=str(before["name"]),
+            description=str(before["description"]),
+            category="outdoor",
+            source="daily_gen",
+            local_date="2026-05-05",
+            hour=8,
+        )
+        assert res["status"] == "skipped_ai_disabled"
+        assert res["current_outfit"] == before
+        assert res["log"] is None
+
+        after = await get_current_outfit(db, "char_a")
+        assert after is not None
+        assert after["free_layers"] == manual_layers
+        assert after["name"] == before["name"]
+        assert after["description"] == before["description"]
+        assert after["local_date"] == before["local_date"]
+
+        # An explicitly passed *empty* `free_layers` is not equal to the stored one,
+        # so it does not keep the same-garment exemption either.
+        res_empty = await wear_outfit_if_unchanged(
+            db,
+            "char_a",
+            expected_fingerprint=compute_outfit_fingerprint(after),
+            respect_ai_dressing_guard=True,
+            forbid_override_if_locked=True,
+            free_layers={},
+            name=str(after["name"]),
+            description=str(after["description"]),
+            category="outdoor",
+            source="daily_gen",
+            local_date="2026-05-06",
+            hour=8,
+        )
+        assert res_empty["status"] == "skipped_ai_disabled"
+        assert res_empty["current_outfit"] == after
+        assert res_empty["log"] is None
+
+        after_empty = await get_current_outfit(db, "char_a")
+        assert after_empty is not None
+        assert after_empty["free_layers"] == manual_layers
+        assert after_empty["name"] == before["name"]
+        assert after_empty["description"] == before["description"]
+        assert after_empty["local_date"] == before["local_date"]
+
+        # Explicitly passing a *modified* layer set (top taken off, one piece changed)
+        # is likewise refused: it would rewrite the hand-composed layers.
+        modified_layers = {
+            "pieces": [
+                {
+                    "slot": "top",
+                    "name": "白衬衫",
+                    "description": "宽松白衬衫",
+                    "visual_tags": "white shirt",
+                },
+                {
+                    "slot": "bottom",
+                    "name": "黑西裤",
+                    "description": "修身黑西裤",
+                    "visual_tags": "black trousers",
+                },
+            ],
+            "removed": ["top"],
+        }
+        res_modified = await wear_outfit_if_unchanged(
+            db,
+            "char_a",
+            expected_fingerprint=compute_outfit_fingerprint(after_empty),
+            respect_ai_dressing_guard=True,
+            forbid_override_if_locked=True,
+            free_layers=modified_layers,
+            name=str(after_empty["name"]),
+            description=str(after_empty["description"]),
+            category="outdoor",
+            source="daily_gen",
+            local_date="2026-05-07",
+            hour=8,
+        )
+        assert res_modified["status"] == "skipped_ai_disabled"
+        assert res_modified["current_outfit"] == after_empty
+        assert res_modified["log"] is None
+
+        after_modified = await get_current_outfit(db, "char_a")
+        assert after_modified is not None
+        assert after_modified["free_layers"] == manual_layers
+        assert after_modified["name"] == before["name"]
+        assert after_modified["description"] == before["description"]
+        assert after_modified["local_date"] == before["local_date"]
+    finally:
+        await db.close()

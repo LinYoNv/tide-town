@@ -14,6 +14,7 @@ from app.chat.timeline_service import detect_image_magic, resolve_upload_file
 from app.config import AppError, Settings
 from app.db.crypto import atomic_write_bytes
 from app.db.database import Database
+from app.world.wardrobe_state import EMPTY_NOTE, wear_state
 
 logger = logging.getLogger(__name__)
 
@@ -485,6 +486,12 @@ def format_outfit_one_line(
     """Format a CurrentOutfit / OutfitLog dict into a single concise line within max_chars."""
     if not isinstance(outfit, dict) or max_chars <= 0:
         return ""
+
+    if wear_state(outfit) == "empty":
+        # Single source of truth: a cleared outfit never leaks historical garments or accessories.
+        if len(EMPTY_NOTE) <= max_chars:
+            return EMPTY_NOTE
+        return EMPTY_NOTE[: max(1, max_chars - 1)].rstrip("，、；：,. ") + "…"
 
     name = _collapse_ws(outfit.get("name") or outfit.get("outfit_name"))
     desc = _collapse_ws(outfit.get("description") or outfit.get("outfit_description"))

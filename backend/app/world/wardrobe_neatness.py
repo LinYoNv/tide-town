@@ -31,6 +31,7 @@ from app.config import DEFAULT_DRESS_CHANGE_SECONDS as _CFG_DEFAULT_DRESS_CHANGE
 from app.config import DEFAULT_DRESS_TIDY_SECONDS as _CFG_DEFAULT_DRESS_TIDY_SECONDS
 from app.config import MAX_DRESS_SECONDS as _CFG_MAX_DRESS_SECONDS
 from app.db.database import Database
+from app.world.map_service import get_active_world_id
 from app.world.wardrobe_ai import _broadcast_ws, _unpack_wear_result
 from app.world.wardrobe_assets import (
     OUTFIT_LOG_SOURCES,
@@ -45,6 +46,7 @@ from app.world.wardrobe_store import (
     list_wardrobe_items,
     wear_outfit_if_unchanged,
 )
+from app.world.wardrobe_state import free_layers_readiness, wear_state
 
 logger = logging.getLogger(__name__)
 
@@ -669,6 +671,20 @@ def _is_sleepwear_outfit(outfit: dict[str, Any]) -> bool:
     return False
 
 
+def _needs_pre_departure_dressing(outfit: dict[str, Any]) -> bool:
+    """Deterministic gate: bare *or* structurally under-dressed characters never leave as-is.
+
+    Text cues can miss a cleared outfit (``EMPTY_NOTE``) or a layer set that only keeps
+    socks/footwear/accessories, so both signals are checked before any "clean" fallback.
+    """
+    if wear_state(outfit) == "empty":
+        return True
+    readiness = free_layers_readiness(outfit)
+    if readiness in ("empty", "insufficient"):
+        return True
+    return _is_outfit_undressed(outfit)
+
+
 # ---------------------------------------------------------------------------
 # Geography & Home-Place Recognition (Custom-World Safe, Public-Building Safe)
 # ---------------------------------------------------------------------------
@@ -1164,8 +1180,8 @@ async def evaluate_departure_neatness(
         "expected_trigger_message_id": expected_trigger_msg_id,
     }
 
-    # Category A: Undressed / bare / underwear-only / bath-towel-only
-    if _is_outfit_undressed(current_outfit):
+    # Category A: Undressed / bare / underwear-only / bath-towel-only / structurally under-dressed
+    if _needs_pre_departure_dressing(current_outfit):
         if locked_by_user:
             # Never replace a user-locked base outfit or clear locked_by_user;
             # only allow tidying/re-wearing the SAME valid base garment while preserving the lock.
@@ -1593,6 +1609,9 @@ async def apply_outfit_neatness_plan_detailed(
             )
             clear_vtags = (not resolved_vtags.strip()) and (vtags_was_sanitized or item_had_dirty_vtags)
 
+            # `fallback` is not in AI_DRESSING_GUARDED_SOURCES, but this branch only
+            # rewrites state_note/visual_tags of the SAME base outfit (layers preserved),
+            # so it must never be turned into an AI-dressing bypass by that gap.
             wear_res = await wear_outfit_if_unchanged(
                 db,
                 character_id,
@@ -1604,6 +1623,8 @@ async def apply_outfit_neatness_plan_detailed(
                 forbid_override_if_locked=False,
                 allow_same_base_chat_reconcile=has_plan_cas,
                 reconcile_predicate=reconcile_fn,
+                preserve_free_layers=True,
+                respect_ai_dressing_guard=True,
                 wardrobe_item_id=resolved_wid,
                 name=resolved_name,
                 description=resolved_desc,
@@ -1781,6 +1802,7 @@ async def apply_chat_reply_outfit_signal(
     *,
     trigger_message_id: int | None = None,
     ws_hub: Any = None,
+    expected_world_id: str | None = None,
 ) -> dict[str, Any] | None:
     """0ms zero-LLM clothing-state sync for a single character's reply before immediate ``<move>``.
 
@@ -1790,6 +1812,11 @@ async def apply_chat_reply_outfit_signal(
     """
     if not character_id or not isinstance(reply_text, str) or not reply_text.strip():
         return None
+
+    # Capture the active world at entry (never at commit time) so a world switch
+    # during reply processing aborts this CAS write instead of landing in the new world.
+    if expected_world_id is None:
+        expected_world_id = await get_active_world_id(db)
 
     analysis = _analyze_clothing_state(reply_text, include_state_only=True)
     if not analysis.undressed and not analysis.disheveled and not analysis.explicitly_resolved:
@@ -1924,10 +1951,12 @@ async def apply_chat_reply_outfit_signal(
         character_id,
         expected_updated_at=snap_updated_at,
         expected_fingerprint=snap_fp,
+        expected_world_id=expected_world_id,
         increment_wear_count=False,
         clear_visual_tags=clear_vtags,
         forbid_override_if_locked=False,
         skip_if_dressed_for_message=True,
+        preserve_free_layers=True,
         wardrobe_item_id=cur_wid,
         name=sanitized_name or "日常常服",
         description=sanitized_desc or sanitized_name or "整洁得体的日常常服",
@@ -1944,7 +1973,7 @@ async def apply_chat_reply_outfit_signal(
     )
     if str(wear_res.get("status") or "") != "applied":
         logger.info(
-            "apply_chat_reply_outfit_signal skipped by CAS: char=%s signal=%s status=%s",
+            "apply_chat_reply_outfit_signal skipped (no write): char=%s signal=%s status=%s",
             character_id,
             signal_kind,
             wear_res.get("status"),

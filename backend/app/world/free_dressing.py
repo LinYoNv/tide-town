@@ -15,6 +15,11 @@ from app.world.wardrobe_store import (
 Slot = Literal['top', 'bottom', 'one_piece', 'outerwear', 'footwear', 'socks',
                'headwear', 'eyewear', 'accessory']
 
+# Matches the composer limits enforced by frontend/src/pages/FreeDressingPanel.tsx.
+PIECE_TEXT_MAX_CHARS = 300
+# Hard cap on saved piece reads so the collection query can never scan unboundedly.
+COLLECTION_LIMIT = 200
+
 
 class DressingPreference(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -30,8 +35,8 @@ class Piece(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True, frozen=True)
     slot: Slot
     name: str = Field(min_length=1, max_length=100)
-    description: str = Field(min_length=1, max_length=1000)
-    visual_tags: str = Field(default='', max_length=1000)
+    description: str = Field(min_length=1, max_length=PIECE_TEXT_MAX_CHARS)
+    visual_tags: str = Field(default='', max_length=PIECE_TEXT_MAX_CHARS)
 
 
 class Draft(BaseModel):
@@ -113,7 +118,8 @@ async def collect(db: Database, cid: str, piece: Piece) -> dict:
 async def collection(db: Database, cid: str) -> list[dict]:
     await _ensure_character_exists(db, cid)
     return [dict(row) for row in await db.fetchall(
-        'SELECT * FROM wardrobe_pieces WHERE character_id=? ORDER BY rowid DESC', (cid,))]
+        'SELECT * FROM wardrobe_pieces WHERE character_id=? ORDER BY rowid DESC LIMIT ?',
+        (cid, COLLECTION_LIMIT))]
 
 
 def compose_fields(pieces: list[Piece]) -> dict[str, str] | None:
@@ -265,7 +271,9 @@ async def resolve_ai_layers(
         if slot not in valid_slots or not name or not desc:
             continue
         try:
-            to_equip.append(Piece(slot=slot, name=name[:100], description=desc[:1000], visual_tags=vtags[:1000]))
+            to_equip.append(Piece(slot=slot, name=name[:100],
+                                  description=desc[:PIECE_TEXT_MAX_CHARS],
+                                  visual_tags=vtags[:PIECE_TEXT_MAX_CHARS]))
         except Exception:
             continue
 
@@ -300,7 +308,14 @@ async def resolve_ai_layers(
     )
 
 
-async def apply(db: Database, cid: str, change: ApplyDraft | ChangeSlot, local_date: str) -> dict:
+async def apply(
+    db: Database,
+    cid: str,
+    change: ApplyDraft | ChangeSlot,
+    local_date: str,
+    *,
+    expected_world_id: str | None = None,
+) -> dict:
     current = await read_current(db, cid)
     conflict = AppError('ERR_OUTFIT_CHANGED', '穿搭已变化，请刷新后重试', status_code=409)
     if compute_outfit_fingerprint(current) != change.version:
@@ -322,13 +337,16 @@ async def apply(db: Database, cid: str, change: ApplyDraft | ChangeSlot, local_d
 
     fields = compose_fields(layers.active())
     result = await wear_outfit_if_unchanged(
-        db, cid, expected_fingerprint=change.version, forbid_override_if_locked=True,
+        db, cid, expected_fingerprint=change.version, expected_world_id=expected_world_id,
+        forbid_override_if_locked=True,
         free_layers=layers.model_dump(), source='manual', category=category, local_date=local_date,
         name='自由穿搭', state_note='' if fields else EMPTY_NOTE,
         **(fields or {'description': EMPTY_NOTE, 'visual_tags': ''}),
     )
     if result['status'] == 'skipped_locked':
         raise AppError('ERR_OUTFIT_LOCKED', '当前穿搭已锁定，请先解锁', status_code=409)
+    if result['status'] == 'skipped_world_changed':
+        raise AppError('ERR_OUTFIT_CHANGED', '世界已切换，请刷新后重试', status_code=409)
     if result['status'] != 'applied':
         raise conflict
     return result['current_outfit']

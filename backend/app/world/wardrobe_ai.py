@@ -1556,6 +1556,23 @@ def _resolve_pre_turn_outfit_snapshots(
     return merged
 
 
+async def _is_manual_free_outfit_protected(db: Database, character_id: str) -> bool:
+    """True when the character wears hand-composed free layers while AI dressing is off.
+
+    A user-built free outfit must not be replaced by an AI-driven whole-outfit write.
+    Reads ``wardrobe_preferences`` directly to avoid importing ``free_dressing`` (which
+    imports ``wardrobe_store``) from this module.
+    """
+    current = await get_current_outfit(db, character_id)
+    if not current or not current.get("free_layers"):
+        return False
+    row = await db.fetchone(
+        "SELECT free_dressing, ai_dressing FROM wardrobe_preferences WHERE character_id = ?",
+        (character_id,),
+    )
+    return not (row and row["free_dressing"] and row["ai_dressing"])
+
+
 def _parse_wardrobe_pre_decision(pre_decision: Any) -> dict[str, Any] | None:
     if pre_decision is None:
         return None
@@ -1748,6 +1765,9 @@ async def process_chat_outfit_turn(
     clean_room_chars = await _load_room_characters(db, room_char_ids)
     clean_char_ids = [c["id"] for c in clean_room_chars]
     char_name_map = {c["id"]: c["name"] for c in clean_room_chars}
+    # World in effect for this turn; every outfit write below is CAS-guarded on it
+    # so a world switch mid-turn can never land the write into the wrong world.
+    expected_world_id = await get_active_world_id(db)
 
     if not clean_char_ids:
         logger.debug("process_chat_outfit_turn skipped: no valid characters in room_key=%s", room_key)
@@ -1933,18 +1953,31 @@ async def process_chat_outfit_turn(
             v_item_id = wardrobe_verdict.get("matched_item_id")
             v_conf = wardrobe_verdict.get("matched_confidence")
             v_plain = bool(wardrobe_verdict.get("is_plain_switch"))
-            if (
+            direct_switch_allowed = (
                 not explicit_state_cue
                 and len(clean_char_ids) == 1
                 and not ambiguous
                 and v_change
                 and not v_gift
                 and v_plain
-                and v_item_id
+                and bool(v_item_id)
                 and v_conf is not None
                 and v_conf >= WARDROBE_DIRECT_SWITCH_MIN_CONFIDENCE
-            ):
-                solo_cid = clean_char_ids[0]
+            )
+            solo_cid_direct = clean_char_ids[0] if clean_char_ids else ""
+            if direct_switch_allowed and await _is_manual_free_outfit_protected(db, solo_cid_direct):
+                # AI dressing off must not be bypassed by the 0-LLM fast path: a manual
+                # free outfit stays intact and the turn falls through to text extraction.
+                direct_switch_allowed = False
+                logger.info(
+                    "process_chat_outfit_turn direct-switch skipped: manual free outfit protected "
+                    "while AI dressing disabled (char=%s item_id=%s)",
+                    solo_cid_direct,
+                    v_item_id,
+                )
+
+            if direct_switch_allowed:
+                solo_cid = solo_cid_direct
                 snap_updated_at, snap_fp = baseline_snapshots.get(solo_cid, ("", EMPTY_OUTFIT_FINGERPRINT))
                 item_rec = await get_wardrobe_item(db, v_item_id, character_id=solo_cid)
                 item_cat = str(item_rec.get("category") or "").strip().lower() if item_rec else ""
@@ -1959,6 +1992,7 @@ async def process_chat_outfit_turn(
                         solo_cid,
                         expected_updated_at=snap_updated_at,
                         expected_fingerprint=snap_fp,
+                        expected_world_id=expected_world_id,
                         forbid_override_if_locked=True,
                         skip_if_dressed_for_message=True,
                         wardrobe_item_id=v_item_id,
@@ -2382,6 +2416,7 @@ async def process_chat_outfit_turn(
                             cid,
                             expected_updated_at=gift_snap_updated_at,
                             expected_fingerprint=gift_snap_fp,
+                            expected_world_id=expected_world_id,
                             forbid_override_if_locked=True,
                             skip_if_dressed_for_message=True,
                             wardrobe_item_id=created_item["id"],
@@ -2501,6 +2536,7 @@ async def process_chat_outfit_turn(
                             cid,
                             expected_updated_at=snap_updated_at,
                             expected_fingerprint=snap_fp,
+                            expected_world_id=expected_world_id,
                             increment_wear_count=not same_base_item,
                             forbid_override_if_locked=not same_base_item,
                             skip_if_dressed_for_message=True,
@@ -2525,6 +2561,7 @@ async def process_chat_outfit_turn(
                             cid,
                             expected_updated_at=snap_updated_at,
                             expected_fingerprint=snap_fp,
+                            expected_world_id=expected_world_id,
                             forbid_override_if_locked=True,
                             skip_if_dressed_for_message=True,
                             name=fallback_name,
@@ -2609,6 +2646,7 @@ async def process_chat_outfit_turn(
                             cid,
                             expected_updated_at=snap_updated_at,
                             expected_fingerprint=snap_fp,
+                            expected_world_id=expected_world_id,
                             increment_wear_count=False,
                             forbid_override_if_locked=False,
                             skip_if_dressed_for_message=True,
@@ -2628,11 +2666,15 @@ async def process_chat_outfit_turn(
                             trigger_message_id=int(trigger_message_id) if trigger_message_id is not None else None,
                         )
                     else:
+                        # A genuine new garment: the base free layers are replaced, so no
+                        # `preserve_free_layers` here. Pure state_note-only touches are
+                        # handled by the branch above, which does preserve them.
                         wear_res = await wear_outfit_if_unchanged(
                             db,
                             cid,
                             expected_updated_at=snap_updated_at,
                             expected_fingerprint=snap_fp,
+                            expected_world_id=expected_world_id,
                             forbid_override_if_locked=True,
                             skip_if_dressed_for_message=True,
                             wardrobe_item_id=None,
@@ -2688,6 +2730,7 @@ async def process_chat_outfit_turn(
                         cid,
                         expected_updated_at=snap_updated_at,
                         expected_fingerprint=snap_fp,
+                        expected_world_id=expected_world_id,
                         increment_wear_count=False,
                         forbid_override_if_locked=True,
                         skip_if_dressed_for_message=True,

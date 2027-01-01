@@ -54,6 +54,14 @@ DAILY_OUTFIT_CONFIG_MAX_ENTRIES = 60
 
 WARDROBE_IMAGE_STYLES: tuple[str, ...] = ("", "character_tryon", "item_display")
 
+# Outfit sources that rewrite a whole outfit on the user's behalf via AI.
+# While such a source targets a character whose saved outfit still holds
+# hand-composed `free_layers`, the atomic writer rechecks the AI dressing
+# preference instead of silently clobbering the user's arrangement.
+# Only sources that are reachable in ``OUTFIT_LOG_SOURCES`` can ever reach the
+# writer, so unreachable legacy names are deliberately not listed here.
+AI_DRESSING_GUARDED_SOURCES: frozenset[str] = frozenset({"chat_change", "daily_gen"})
+
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WS_RE = re.compile(r"\s+")
 _OUTFIT_MATCH_PUNCT_RE = re.compile(
@@ -281,6 +289,8 @@ __all__ = [
     "UNAVAILABLE_OUTFIT_FINGERPRINT",
     "parse_current_outfit_json",
     "compute_outfit_fingerprint",
+    "get_current_outfit",
+    "get_current_outfit_raw_for_cas",
     "list_wardrobe_items",
     "get_wardrobe_item",
     "create_wardrobe_item",
@@ -1320,6 +1330,64 @@ async def delete_wardrobe_item(
 # ---------------------------------------------------------------------------
 
 
+async def _outfit_for_date_in_conn(
+    conn: aiosqlite.Connection,
+    char_id: str,
+    target_date: str,
+) -> dict[str, Any] | None:
+    """Resolve the outfit for a specific day inside an existing transaction.
+
+    Order: same-day state snapshot, that day's newest outfit log, then the legacy
+    ``daily_outfit_by_char_date`` map. Shared by ``get_current_outfit`` and
+    ``set_outfit_lock`` so both read the identical snapshot under the same lock.
+    """
+    async with conn.execute(
+        "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+        (char_id,),
+    ) as cur:
+        state_row = await cur.fetchone()
+    state_outfit = parse_current_outfit_json(state_row["current_outfit_json"]) if state_row else None
+    if state_outfit is not None and state_outfit.get("local_date") == target_date:
+        return state_outfit
+
+    async with conn.execute(
+        """
+        SELECT l.*, w.image_etag AS joined_image_etag, w.category AS joined_category,
+               w.image_style AS joined_image_style, w.image_asset_id AS joined_image_asset_id,
+               w.source AS joined_item_source, w.wear_count AS joined_wear_count
+        FROM character_outfit_logs l
+        LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
+        WHERE l.character_id = ? AND l.local_date = ?
+        ORDER BY l.created_at DESC, l.rowid DESC
+        LIMIT 1
+        """,
+        (char_id, target_date),
+    ) as log_cur:
+        log_row = await log_cur.fetchone()
+    if log_row is not None:
+        return _outfit_from_log_row(log_row)
+
+    outfit_map = await _read_config_dict_in_conn(conn, "daily_outfit_by_char_date")
+    legacy = outfit_map.get(f"{char_id}:{target_date}", "")
+    if isinstance(legacy, str) and legacy.strip():
+        return _build_current_outfit_dict(
+            local_date=target_date,
+            wardrobe_item_id=None,
+            name="",
+            category="outdoor",
+            description=legacy,
+            visual_tags="",
+            accessories_text="",
+            state_note="",
+            image_asset_id=None,
+            image_etag=None,
+            source="fallback",
+            locked_by_user=False,
+            updated_at="",
+        )
+    return None
+
+
 async def get_current_outfit(
     db: Database,
     character_id: str,
@@ -1361,41 +1429,28 @@ async def get_current_outfit(
     if state_outfit is not None and state_outfit.get("local_date") == target_date:
         return state_outfit
 
-    log_row = await db.fetchone(
-        """
-        SELECT l.*, w.image_etag AS joined_image_etag, w.category AS joined_category,
-               w.image_style AS joined_image_style, w.image_asset_id AS joined_image_asset_id,
-               w.source AS joined_item_source, w.wear_count AS joined_wear_count
-        FROM character_outfit_logs l
-        LEFT JOIN wardrobe_items w ON l.wardrobe_item_id = w.id
-        WHERE l.character_id = ? AND l.local_date = ?
-        ORDER BY l.created_at DESC, l.rowid DESC
-        LIMIT 1
-        """,
-        (char_id, target_date),
-    )
-    if log_row is not None:
-        return _outfit_from_log_row(log_row)
+    return await _outfit_for_date_in_conn(db.conn, char_id, target_date)
 
-    outfit_map = await db.get_config("daily_outfit_by_char_date", {})
-    legacy = outfit_map.get(f"{char_id}:{target_date}", "") if isinstance(outfit_map, dict) else ""
-    if isinstance(legacy, str) and legacy.strip():
-        return _build_current_outfit_dict(
-            local_date=target_date,
-            wardrobe_item_id=None,
-            name="",
-            category="outdoor",
-            description=legacy,
-            visual_tags="",
-            accessories_text="",
-            state_note="",
-            image_asset_id=None,
-            image_etag=None,
-            source="fallback",
-            locked_by_user=False,
-            updated_at="",
-        )
-    return None
+
+async def get_current_outfit_raw_for_cas(
+    db: Database,
+    character_id: str,
+) -> dict[str, Any] | None:
+    """Read the RAW outfit snapshot that outfit CAS compares against.
+
+    Reads only ``character_states.current_outfit_json`` — the exact source
+    ``_write_wear_outfit_atomic`` fingerprints as ``prev_outfit``. It deliberately
+    skips the legacy ``daily_outfit_by_char_date`` fallback that
+    :func:`get_current_outfit` applies, so a caller's pre-flight fingerprint can
+    never disagree with the writer's in-transaction comparison (which would turn
+    a cross-day or cold-start write into a spurious ``skipped_changed``).
+    """
+    char_id = _validate_character_id(character_id)
+    state_row = await db.fetchone(
+        "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+        (char_id,),
+    )
+    return parse_current_outfit_json(state_row["current_outfit_json"]) if state_row else None
 
 
 EMPTY_OUTFIT_FINGERPRINT: str = "__empty_outfit__"
@@ -1433,6 +1488,33 @@ def compute_outfit_fingerprint(outfit: dict[str, Any] | None) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
+def _keeps_same_worn_garment(
+    prev_outfit: dict[str, Any],
+    *,
+    wardrobe_item_id: str | None,
+    name: str,
+    description: str,
+) -> bool:
+    """Whether a wear call only annotates the currently worn garment.
+
+    True when the request names the very same garment: same ``wardrobe_item_id``
+    (both absent, or both equal) AND the incoming ``name`` / ``description`` are
+    either empty (the writer then resolves them from the item row / current outfit)
+    or already equal to the stored ones. Anything else is a garment change.
+    """
+    prev_id = str(prev_outfit.get("wardrobe_item_id") or "").strip() or None
+    if wardrobe_item_id != prev_id:
+        return False
+
+    def _same_or_blank(candidate: str, stored: Any) -> bool:
+        text = str(candidate or "").strip()
+        return not text or text == str(stored or "").strip()
+
+    return _same_or_blank(name, prev_outfit.get("name")) and _same_or_blank(
+        description, prev_outfit.get("description")
+    )
+
+
 async def _write_wear_outfit_atomic(
     db: Database,
     character_id: str,
@@ -1458,6 +1540,7 @@ async def _write_wear_outfit_atomic(
     cas_check: bool = False,
     free_layers: dict[str, Any] | None = None,
     preserve_free_layers: bool = False,
+    respect_ai_dressing_guard: bool | None = None,
     expected_updated_at: str | None = None,
     expected_fingerprint: str | None = None,
     expected_world_id: str | None = None,
@@ -1626,20 +1709,82 @@ async def _write_wear_outfit_atomic(
                     "log": None,
                 }
 
-        if free_layers is not None:
-            # Recheck the preference under the same write lock as the outfit CAS.
+        # AI free dressing must never be bypassed: recheck the preference under the same
+        # write lock as the outfit CAS. Any AI-driven outfit rewrite (`chat_change`,
+        # `daily_gen`) is refused while the user is hand-composing a free outfit and AI
+        # dressing is off. Two writes stay allowed: explicit user gifts, and pure
+        # annotation updates that keep the very same worn garment (only `state_note` /
+        # `accessories_text` / `visual_tags` change).
+        #
+        # `preserve_free_layers` is NOT part of this decision: it only controls whether
+        # the existing `free_layers` field is carried over to the new outfit, and using
+        # it as a guard exemption would let any caller silently disable AI-dressing
+        # protection. The exemption is derived from the payload instead.
+        #
+        # The same-garment annotation exemption additionally requires that this write
+        # will NOT drop the stored `free_layers` (see the writer below: the field
+        # survives only when `free_layers` is passed, or when `preserve_free_layers` is
+        # set and the write keeps no wardrobe item id). A caller that names the very
+        # same garment but omits `free_layers` without `preserve_free_layers` would
+        # wipe the hand-composed layers, so it stays behind the AI-dressing guard.
+        # An explicitly passed `free_layers` only keeps the exemption when it is exactly
+        # equal to the stored `prev_outfit["free_layers"]`: an empty `{}` or an edited
+        # layer set would silently replace the hand-composed layers, so both stay behind
+        # the AI-dressing guard.
+        # This is a property of the payload, NOT an opt-out: neither flag lets a caller
+        # turn the guard off — passing the identical `free_layers` keeps the layers, and
+        # `preserve_free_layers` alone is inert when a wardrobe item id is given.
+        enforce_ai_guard = (
+            clean_source in AI_DRESSING_GUARDED_SOURCES
+            if respect_ai_dressing_guard is None
+            else bool(respect_ai_dressing_guard)
+        )
+        needs_ai_guard = bool(
+            enforce_ai_guard
+            and prev_outfit is not None
+            and prev_outfit.get("free_layers")
+            and not (
+                _keeps_same_worn_garment(
+                    prev_outfit,
+                    wardrobe_item_id=clean_item_id,
+                    name=name,
+                    description=description,
+                )
+                and (
+                    free_layers == prev_outfit.get("free_layers")
+                    or (free_layers is None and preserve_free_layers and not clean_item_id)
+                )
+            )
+        )
+        if needs_ai_guard or free_layers is not None:
             async with conn.execute(
-                "SELECT free_dressing, ai_dressing FROM wardrobe_preferences WHERE character_id = ?", (char_id,)
+                "SELECT free_dressing, ai_dressing FROM wardrobe_preferences WHERE character_id = ?",
+                (char_id,),
             ) as pref_cur:
                 pref = await pref_cur.fetchone()
-            if clean_source == "chat_change" and (not pref or not pref["free_dressing"] or not pref["ai_dressing"]):
+            if needs_ai_guard and (not pref or not pref["free_dressing"] or not pref["ai_dressing"]):
+                logger.info(
+                    "wear_outfit refused by AI dressing guard: char=%s source=%s "
+                    "free_dressing_off_or_ai_off=True",
+                    char_id,
+                    clean_source,
+                )
                 return {
                     "status": "skipped_ai_disabled",
                     "current_outfit": prev_outfit,
                     "log": None,
                 }
-            if not pref or not pref["free_dressing"]:
-                raise AppError("ERR_FREE_DRESSING_OFF", "该角色未开启自由穿搭", status_code=409)
+            if free_layers is not None:
+                if clean_source == "chat_change" and (
+                    not pref or not pref["free_dressing"] or not pref["ai_dressing"]
+                ):
+                    return {
+                        "status": "skipped_ai_disabled",
+                        "current_outfit": prev_outfit,
+                        "log": None,
+                    }
+                if not pref or not pref["free_dressing"]:
+                    raise AppError("ERR_FREE_DRESSING_OFF", "该角色未开启自由穿搭", status_code=409)
 
         resolved_wear_count: int | None = 1 if (not clean_item_id and clean_source == "chat_gift") else None
         if clean_item_id:
@@ -1914,6 +2059,7 @@ async def wear_outfit_if_unchanged(
     *,
     free_layers: dict[str, Any] | None = None,
     preserve_free_layers: bool = False,
+    respect_ai_dressing_guard: bool | None = None,
     expected_updated_at: str | None = None,
     expected_fingerprint: str | None = None,
     expected_world_id: str | None = None,
@@ -1966,6 +2112,7 @@ async def wear_outfit_if_unchanged(
         cas_check=True,
         free_layers=free_layers,
         preserve_free_layers=preserve_free_layers,
+        respect_ai_dressing_guard=respect_ai_dressing_guard,
         expected_updated_at=expected_updated_at,
         expected_fingerprint=expected_fingerprint,
         expected_world_id=expected_world_id,
@@ -1987,31 +2134,40 @@ async def set_outfit_lock(
     await _ensure_character_exists(db, char_id)
     target_date = await _resolve_local_date(db, local_date)
 
-    cur_outfit = await get_current_outfit(db, char_id, local_date=target_date)
-    if cur_outfit is None:
-        state_row = await db.fetchone(
-            "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
-            (char_id,),
-        )
-        cur_outfit = parse_current_outfit_json(state_row["current_outfit_json"]) if state_row else None
-
-    if cur_outfit is None:
-        raise AppError(
-            "ERR_OUTFIT_NOT_FOUND",
-            "当前角色暂无穿搭记录，请先换上一套穿搭后再锁定",
-            status_code=404,
-            detail={"character_id": char_id, "local_date": target_date},
-        )
-
-    now_iso = utc_now_iso()
-    updated_outfit = {
-        **cur_outfit,
-        "local_date": target_date,
-        "locked_by_user": bool(locked),
-        "updated_at": now_iso,
-    }
-
     async with db.write_transaction() as conn:
+        # Stamp the version inside the write lock so two concurrent lock requests
+        # never share an identical `updated_at` (which would defeat CAS checks).
+        now_iso = utc_now_iso()
+        # Read the authoritative snapshot inside the write lock so a concurrently
+        # saved free outfit (or anything else written after we looked) is never
+        # rolled back by a stale read; only the lock flag is touched.
+        cur_outfit = await _outfit_for_date_in_conn(conn, char_id, target_date)
+
+        if cur_outfit is None:
+            # Nothing for this day; the pre-transaction read also accepted the raw
+            # state snapshot regardless of its date, so keep that fallback.
+            async with conn.execute(
+                "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
+                (char_id,),
+            ) as cur:
+                state_row = await cur.fetchone()
+            cur_outfit = parse_current_outfit_json(state_row["current_outfit_json"]) if state_row else None
+
+        if cur_outfit is None:
+            raise AppError(
+                "ERR_OUTFIT_NOT_FOUND",
+                "当前角色暂无穿搭记录，请先换上一套穿搭后再锁定",
+                status_code=404,
+                detail={"character_id": char_id, "local_date": target_date},
+            )
+
+        updated_outfit = {
+            **cur_outfit,
+            "local_date": target_date,
+            "locked_by_user": bool(locked),
+            "updated_at": now_iso,
+        }
+
         await _upsert_character_outfit_in_conn(conn, char_id, updated_outfit, now_iso)
         await conn.execute(
             """
