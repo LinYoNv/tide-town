@@ -82,6 +82,7 @@ export interface AppUpdateCheckResult {
   currentEntryScript: string | null;
   hasNativeUpdate: boolean;
   hasWebUpdate: boolean;
+  checkWarning?: string;
   updateKind: AppUpdateKind;
 }
 
@@ -327,6 +328,7 @@ export async function fetchLatestAndroidRelease(): Promise<{ available: boolean;
   const data = await apiRequest<Record<string, unknown>>(LATEST_ENDPOINT, { method: 'GET', cache: 'no-store' });
   if (!data || data.available !== true) return { available: false, latest: null };
   const latest = normalizeReleaseInfo(data.latest);
+  if (!latest) throw new Error('安装包清单无效');
   return { available: Boolean(latest), latest };
 }
 
@@ -334,6 +336,7 @@ export async function fetchLatestWebBundle(): Promise<{ available: boolean; late
   const data = await apiRequest<Record<string, unknown>>(WEB_LATEST_ENDPOINT, { method: 'GET', cache: 'no-store' });
   if (!data || data.available !== true) return { available: false, latest: null };
   const latest = normalizeWebBundleInfo(data.latest);
+  if (!latest) throw new Error('界面热更新清单无效');
   return { available: Boolean(latest), latest };
 }
 
@@ -375,9 +378,9 @@ export async function checkForAppUpdate(): Promise<AppUpdateCheckResult> {
       latestWeb &&
       nativeInfo &&
       nativeInfo.versionCode >= latestWeb.min_native_version_code &&
-      (currentEntryScript
-        ? latestWeb.entry_script !== currentEntryScript
-        : latestWeb.bundle_id !== (nativeInfo.activeWebBundleId ?? null)),
+      (nativeInfo.activeWebBundleId
+        ? latestWeb.bundle_id !== nativeInfo.activeWebBundleId
+        : latestWeb.entry_script !== currentEntryScript),
   );
   const updateKind: AppUpdateKind = hasNativeUpdate
     ? 'native_apk'
@@ -392,6 +395,11 @@ export async function checkForAppUpdate(): Promise<AppUpdateCheckResult> {
     hasUpdate,
     latest,
     nativeInfo,
+    checkWarning: [
+      androidSettled.status === 'rejected' && '安装包检查失败',
+      webSettled.status === 'rejected' && '界面热更新检查失败',
+      isNative && !nativeInfo && '无法读取客户端版本',
+    ].filter(Boolean).join('；') || undefined,
     checkedAtMs: Date.now(),
     webAvailable,
     latestWeb,

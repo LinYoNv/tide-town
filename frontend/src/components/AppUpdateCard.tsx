@@ -122,7 +122,7 @@ export function resolveNativeUpdateDisplayState(params: {
       !webIncompatibleWithShell,
   );
   const showWebCurrentPanel = Boolean(
-    !hasNativeUpdate && !hasWebUpdate && latestWeb && webCompatibleWithShell,
+    !checkError && !hasNativeUpdate && !hasWebUpdate && latestWeb && webCompatibleWithShell,
   );
 
   if (hasNativeUpdate && latest && latestNativeVer) {
@@ -211,7 +211,8 @@ export function AppUpdateCard({ compact = false, className = '' }: AppUpdateCard
       const next = await checkForAppUpdate();
       if (!mountedRef.current || seq !== checkSeqRef.current) return;
       setResult(next);
-      if (manual) {
+      setCheckError(next.checkWarning ?? null);
+      if (manual && (!next.checkWarning || next.hasUpdate)) {
         const nextWebIncompatible = Boolean(
           next.isNative &&
             !next.hasNativeUpdate &&
