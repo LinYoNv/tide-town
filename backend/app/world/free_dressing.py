@@ -145,6 +145,7 @@ class ApplyDraft(BaseModel):
     version: str = Field(min_length=1, max_length=64)
     pieces: list[Piece] = Field(min_length=1, max_length=9)
     category: str = 'outdoor'
+    allow_weather: StrictBool = False
 
 
 class ChangeSlot(BaseModel):
@@ -175,6 +176,11 @@ def snapshot(current: dict | None) -> dict:
     active = layers.active() if layers else []
     return {
         'version': compute_outfit_fingerprint(current),
+        'legacy': {
+            'description': current.get('description') or '',
+            'visual_tags': current.get('visual_tags') or '',
+            'category': current.get('category') or 'outdoor',
+        } if current and not layers else None,
         'locked': bool(current and current.get('locked_by_user')),
         'category': current.get('category', 'outdoor') if layers else 'outdoor',
         'pieces': active,
@@ -339,6 +345,7 @@ async def apply(
     result = await wear_outfit_if_unchanged(
         db, cid, expected_fingerprint=change.version, expected_world_id=expected_world_id,
         forbid_override_if_locked=True,
+        allow_weather=isinstance(change, ApplyDraft) and change.allow_weather,
         free_layers=layers.model_dump(), source='manual', category=category, local_date=local_date,
         name='自由穿搭', state_note='' if fields else EMPTY_NOTE,
         **(fields or {'description': EMPTY_NOTE, 'visual_tags': ''}),

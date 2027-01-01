@@ -271,13 +271,20 @@ async def preview_free_dressing(request: Request, character_id: str, body: free.
 
 @router.get('/free/{character_id}/current')
 async def current_free_dressing(request: Request, character_id: str, _: AuthSessionInfo = Depends(require_auth)):
-    return free.snapshot(await free.read_current(_get_wardrobe_service(request).db, character_id))
+    from app.world.weather_dressing import describe_weather_status
+    db = _get_wardrobe_service(request).db
+    current = await free.read_current(db, character_id)
+    return {**free.snapshot(current), 'weather_status': await describe_weather_status(db, character_id, current)}
 
 
 @router.post('/free/{character_id}/wear')
 async def wear_free_dressing(request: Request, character_id: str, body: free.ApplyDraft | free.ChangeSlot,
                             _: AuthSessionInfo = Depends(require_auth)):
-    return await _get_wardrobe_service(request).wear_free_dressing(character_id, body)
+    from app.world.weather_dressing import describe_weather_status
+    service = _get_wardrobe_service(request)
+    result = await service.wear_free_dressing(character_id, body)
+    current = await free.read_current(service.db, character_id)
+    return {**result, 'weather_status': await describe_weather_status(service.db, character_id, current)}
 
 
 @router.post('/free/{character_id}/pieces')

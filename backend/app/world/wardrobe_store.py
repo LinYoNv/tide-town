@@ -789,6 +789,8 @@ def parse_current_outfit_json(raw: Any) -> dict[str, Any] | None:
     )
     if isinstance(data.get("free_layers"), dict) and not outfit.get("wardrobe_item_id"):
         outfit["free_layers"] = data["free_layers"]
+        if data.get("allow_weather") is True:
+            outfit["allow_weather"] = True
     return outfit
 
 
@@ -1539,6 +1541,7 @@ async def _write_wear_outfit_atomic(
     increment_wear_count: bool = True,
     clear_visual_tags: bool = False,
     cas_check: bool = False,
+    allow_weather: bool = False,
     weather_dressing_update: dict[str, Any] | None = None,
     baseline_feels_like_c: float | None = None,
     free_layers: dict[str, Any] | None = None,
@@ -1769,8 +1772,20 @@ async def _write_wear_outfit_atomic(
             ) as cursor:
                 state = await cursor.fetchone()
             # The source is also authoritative for pre-migration outfits and stale sample writes.
-            if (prev_outfit and prev_outfit.get("source") == "manual") or (state and state["manual_hold"]):
+            if (prev_outfit and prev_outfit.get("source") == "manual" and not prev_outfit.get("allow_weather")) or (state and state["manual_hold"]):
                 return {"status": "skipped_manual_hold", "current_outfit": prev_outfit, "log": None}
+            # Taking a new piece requires access to the wardrobe at commit time too.
+            pick = (weather_dressing_update or {}).get("wardrobe_pick")
+            if pick:
+                async with conn.execute(
+                    """SELECT 1 FROM wardrobe_pieces p JOIN character_states s ON s.character_id=p.character_id
+                       JOIN rooms r ON r.id=s.room_id JOIN worlds w ON w.home_place_id=r.place_id
+                       WHERE p.id=? AND p.character_id=? AND p.slot='outerwear' AND p.name=?
+                       AND p.description=? AND COALESCE(p.visual_tags,'')=? AND w.id=? AND r.enabled=1""",
+                    (pick["id"], char_id, pick["name"], pick["description"], pick["visual_tags"] or "", expected_world_id),
+                ) as cursor:
+                    if not await cursor.fetchone():
+                        return {"status": "skipped_wardrobe_changed", "current_outfit": prev_outfit, "log": None}
             config = await _read_config_dict_in_conn(conn, "local_weather_config")
             if not config.get("enabled"):
                 return {"status": "skipped_weather_disabled", "current_outfit": prev_outfit, "log": None}
@@ -1966,6 +1981,8 @@ async def _write_wear_outfit_atomic(
         )
         if free_layers is not None:
             current_outfit["free_layers"] = free_layers
+            if clean_source == "manual" and allow_weather:
+                current_outfit["allow_weather"] = True
         elif preserve_free_layers and prev_outfit and "free_layers" in prev_outfit and not clean_item_id:
             current_outfit["free_layers"] = prev_outfit["free_layers"]
         await _upsert_character_outfit_in_conn(conn, char_id, current_outfit, now_iso)
@@ -1993,7 +2010,7 @@ async def _write_wear_outfit_atomic(
                 """INSERT OR REPLACE INTO weather_dressing_state
                    (character_id, outfit_fingerprint, manual_hold, outerwear_removed_by_weather,
                     baseline_feels_like_c, updated_at) VALUES (?, ?, ?, 0, ?, ?)""",
-                (char_id, compute_outfit_fingerprint(current_outfit), int(clean_source == "manual"),
+                (char_id, compute_outfit_fingerprint(current_outfit), int(clean_source == "manual" and not allow_weather),
                  baseline_feels_like_c if clean_source == "daily_gen" else None, now_iso),
             )
 
@@ -2096,6 +2113,7 @@ async def wear_outfit_if_unchanged(
     character_id: str,
     *,
     free_layers: dict[str, Any] | None = None,
+    allow_weather: bool = False,
     weather_dressing_update: dict[str, Any] | None = None,
     baseline_feels_like_c: float | None = None,
     preserve_free_layers: bool = False,
@@ -2150,6 +2168,7 @@ async def wear_outfit_if_unchanged(
         increment_wear_count=increment_wear_count,
         clear_visual_tags=clear_visual_tags,
         cas_check=True,
+        allow_weather=allow_weather,
         weather_dressing_update=weather_dressing_update,
         free_layers=free_layers,
         baseline_feels_like_c=baseline_feels_like_c,

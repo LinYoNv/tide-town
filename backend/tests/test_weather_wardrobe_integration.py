@@ -350,3 +350,39 @@ async def test_refresh_returns_latest_config(client, town, method):
     data = response.json()
     assert data["config"] == await weather_service.get_weather_config(db)
     assert data["view"]["mode"] == "override" and data["config"]["override"] == data["view"]["override"]
+
+
+async def test_weather_pick_saved_coat_with_explicit_consent(town):
+    from app.world.map_service import get_active_world_id
+    cfg, db, _ = town
+    await free_dressing.set_enabled(db, CID, True)
+    await free_dressing.set_ai_enabled(db, CID, True)
+    await weather_service.save_weather_config(db, CONFIG)
+    world = await get_active_world_id(db)
+    async with db.write_transaction() as conn:
+        await conn.execute("UPDATE worlds SET home_place_id=(SELECT place_id FROM rooms WHERE enabled=1 LIMIT 1) WHERE id=?", (world,))
+        await conn.execute("UPDATE character_states SET room_id=(SELECT id FROM rooms WHERE enabled=1 LIMIT 1) WHERE character_id=?", (CID,))
+    await free_dressing.collect(db, CID, free_dressing.Piece(slot='outerwear', name='厚外套', description='保暖'))
+    service = WardrobeService(db=db, settings=cfg)
+    now = datetime.now(timezone.utc)
+    async def try_pick(minutes=0, departing=True):
+        moment = now + timedelta(minutes=minutes)
+        snap = {**_snapshot(feels=5), 'observed_at': moment.isoformat(), 'fetched_at': moment.isoformat()}
+        return await weather_dressing.maybe_adjust_character_weather_layers(
+            db, service, CID, snapshot=snap, is_outdoor_or_departing=departing, now=moment)
+    for allow in (False, True):
+        before = await free_dressing.read_current(db, CID)
+        await service.wear_free_dressing(CID, free_dressing.ApplyDraft(
+            version=free_dressing.snapshot(before)['version'], allow_weather=allow,
+            pieces=[{'slot': 'one_piece', 'name': '裙', 'description': '连衣裙'}]))
+        if not allow:
+            assert (await try_pick())['reason'] == 'manual_hold'
+    assert (await try_pick(departing=False))['reason'] == 'not_departing'
+    assert (await try_pick())['reason'] == 'recording_first_sample'
+    prior = await weather_dressing.get_weather_dressing_state(db, CID)
+    assert await weather_dressing.describe_weather_status(db, CID, await free_dressing.read_current(db, CID))
+    assert prior == await weather_dressing.get_weather_dressing_state(db, CID)
+    result = await try_pick(1)
+    assert result['applied'], result
+    layers = free_dressing.layers_of(await free_dressing.read_current(db, CID))
+    assert {piece.name for piece in layers.active()} == {'厚外套', '裙'}
