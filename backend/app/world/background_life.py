@@ -256,6 +256,28 @@ def _extract_decision_answers_and_trace(raw_result: Any) -> tuple[Mapping[str, A
     return (answers if isinstance(answers, Mapping) else None), trace_id
 
 
+async def weather_activity_flags(
+    db: Database, cid: str, state: Any, room: dict[str, Any], ref_utc: datetime,
+) -> tuple[bool, bool]:
+    """Read-only (busy, outdoors or departing) gates shared with wardrobe previews."""
+    activity = state["activity_text"] or ""
+    busy_until = _parse_iso_utc(state["busy_until"])
+    if (
+        state["sleep_state"] in _PROACTIVE_BLOCKED_SLEEP_STATES
+        or (busy_until and ref_utc < busy_until)
+        or room.get("room_role") == "bath"
+        or any(word in activity for word in ("洗澡", "淋浴", "泡澡", "沐浴", "熟睡", "睡觉", "午睡"))
+    ):
+        return True, False
+    held, _ = await has_active_wake_or_hot_chat_hold(
+        db, cid, room_id=state["room_id"] or None, reference_utc=ref_utc,
+    )
+    outdoor = room.get("category") == "outdoor" or any(
+        word in activity for word in ("出门", "外出", "出发", "户外", "赶路")
+    )
+    return held, outdoor
+
+
 def _parse_iso_utc(raw: Any) -> datetime | None:
     if not raw or not isinstance(raw, str):
         return None
@@ -6393,23 +6415,9 @@ class BackgroundLifeScheduler:
             try:
                 room_id = row["room_id"]
                 room = valid_rooms.get(room_id, {})
-                activity = row["activity_text"] or ""
-                busy_until = _parse_iso_utc(row["busy_until"])
-                if (
-                    row["sleep_state"] in _PROACTIVE_BLOCKED_SLEEP_STATES
-                    or (busy_until and ref_utc < busy_until)
-                    or room.get("room_role") == "bath"
-                    or any(word in activity for word in ("洗澡", "淋浴", "泡澡", "沐浴", "熟睡", "睡觉", "午睡"))
-                ):
+                busy, outdoor = await weather_activity_flags(self.db, cid, row, room, ref_utc)
+                if busy:
                     continue
-                held, _ = await has_active_wake_or_hot_chat_hold(
-                    self.db, cid, room_id=room_id or None, reference_utc=ref_utc,
-                )
-                if held:
-                    continue
-                outdoor = room.get("category") == "outdoor" or any(
-                    word in activity for word in ("出门", "外出", "出发", "户外", "赶路")
-                )
                 await weather_dressing.maybe_adjust_character_weather_layers(
                     self.db, wardrobe_service=self.wardrobe_service, character_id=cid,
                     snapshot=snapshot, now=ref_utc, is_outdoor_or_departing=outdoor,

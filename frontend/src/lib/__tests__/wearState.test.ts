@@ -90,7 +90,7 @@ test('FreeDressingPanel replaces window.confirm with ConfirmDialog and resets on
   );
   assert.ok(src.includes('<ConfirmDialog'), 'FreeDressingPanel.tsx must render a <ConfirmDialog>');
   assert.ok(
-    /useEffect\(\(\) => \{\s*setPendingConfirm\(null\);\s*setCurrent\(undefined\);\s*\}, \[characterId\]\);/.test(src),
+    /useEffect\(\(\) => \{\s*setPendingConfirm\(null\);\s*setCurrent\(undefined\);\s*\+\+splitSeqRef\.current;\s*\}, \[characterId\]\);/.test(src),
     'FreeDressingPanel.tsx must clear pendingConfirm and current when characterId changes',
   );
 });
@@ -128,7 +128,7 @@ test('FreeDressingPanel never clears the current snapshot on failure paths', () 
   const clears = src.match(/setCurrent\(undefined\)/g) ?? [];
   assert.equal(clears.length, 1, 'setCurrent(undefined) must appear exactly once, in the character-switch effect');
   assert.ok(
-    /useEffect\(\(\) => \{\s*setPendingConfirm\(null\);\s*setCurrent\(undefined\);\s*\}, \[characterId\]\);/.test(src),
+    /useEffect\(\(\) => \{\s*setPendingConfirm\(null\);\s*setCurrent\(undefined\);\s*\+\+splitSeqRef\.current;\s*\}, \[characterId\]\);/.test(src),
     'the single setCurrent(undefined) must belong to the characterId switch',
   );
 
@@ -139,7 +139,7 @@ test('FreeDressingPanel never clears the current snapshot on failure paths', () 
   );
   const loadBody = src.slice(
     src.indexOf('apiRequest<Snapshot>(`${url}/current`'),
-    src.indexOf('}, [open, data?.free_dressing, url, outfit, revision])'),
+    src.indexOf('}, [open, data?.free_dressing, data?.ai_dressing, url, outfit, revision])'),
   );
   assert.ok(
     loadBody.length > 0 && !/setCurrent\(undefined\)/.test(loadBody),
@@ -163,4 +163,14 @@ test('WardrobePage keeps the wearState import at the top and avoids unmapped the
       `WardrobePage.tsx must not use the unmapped world-theme color ${unmapped}`,
     );
   }
+});
+
+test('FreeDressingPanel refreshes weather on AI changes and ignores stale previews', () => {
+  const src = readPage('FreeDressingPanel.tsx');
+  assert.doesNotMatch(src, /#(?:F6F1EA|725541|E8D0BD)/i);
+  assert.match(src, /\[open, data\?\.free_dressing, data\?\.ai_dressing, url, outfit, revision\]/);
+  assert.match(src, /const splitSeqRef = useRef\(0\)/);
+  const split = src.slice(src.indexOf('function splitCurrent()'), src.indexOf('function copyCurrent()'));
+  assert.match(split, /const seq = \+\+splitSeqRef\.current;[\s\S]*\/preview[\s\S]*if \(seq !== splitSeqRef\.current .*\) return;\s*setDraft\(result\)/);
+  assert.match(src, /current\.legacy\.description && current\.legacy\.visual_tags/);
 });

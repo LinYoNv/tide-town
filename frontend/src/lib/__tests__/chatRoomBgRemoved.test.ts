@@ -60,6 +60,6 @@ test('README.md documents the official QQ feedback group and links an existing Q
   );
 });
 
-test('APP_WEB_VERSION is bumped to 1.6.1', () => {
-  assert.equal(APP_WEB_VERSION, '1.6.1');
+test('APP_WEB_VERSION is bumped to 1.6.2', () => {
+  assert.equal(APP_WEB_VERSION, '1.6.2');
 });

@@ -1208,3 +1208,75 @@ async def test_httpx_info_log_omits_provider_query(caplog):
         await client.get("https://example.invalid/unrelated")
     assert "unrelated" in caplog.text
     assert "30.2741" not in caplog.text and "120.1551" not in caplog.text
+
+
+def test_weather_consent_fingerprint_is_opt_in_only():
+    from app.world.wardrobe_store import compute_outfit_fingerprint
+
+    outfit = {"source": "manual", "name": "裙"}
+    legacy = compute_outfit_fingerprint(outfit)
+    for value in (False, None, 1, "true"):
+        assert compute_outfit_fingerprint({**outfit, "allow_weather": value}) == legacy
+    assert compute_outfit_fingerprint({**outfit, "allow_weather": True}) != legacy
+
+
+async def test_weather_lock_cycle_resets_samples_but_keeps_ownership(db):
+    from app.world.wardrobe_store import compute_outfit_fingerprint, set_outfit_lock
+
+    cid = "c1"
+    await _seed_character(db, cid)
+    await _enable_free_dressing(db, cid)
+    date = _today_str()
+    now = datetime.now(timezone.utc)
+
+    async def cycle():
+        before = await weather_dressing.get_weather_dressing_state(db, cid)
+        for locked in (True, False):
+            await set_outfit_lock(db, cid, locked, local_date=date)
+            current = await free_dressing.read_current(db, cid)
+            state = await weather_dressing.get_weather_dressing_state(db, cid)
+            assert current["locked_by_user"] is locked
+            assert state["outfit_fingerprint"] == compute_outfit_fingerprint(current)
+            assert not state["last_weather_sample_at"]
+            for key in ("manual_hold", "outerwear_removed_by_weather", "baseline_feels_like_c",
+                        "last_action", "last_action_at"):
+                assert state[key] == before[key]
+
+    for consent in (False, True):
+        await free_dressing.apply(db, cid, free_dressing.ApplyDraft(
+            version=free_dressing.snapshot(await free_dressing.read_current(db, cid))["version"],
+            pieces=[{"slot": slot, "name": slot, "description": slot} for slot in ("one_piece", "outerwear")],
+            allow_weather=consent,
+        ), date)
+        first = await _run_adjust(db, cid, temp=28, feels=28, observed_at=now)
+        assert first["reason"] == ("recording_first_sample" if consent else "manual_hold")
+        await cycle()
+    for minute, expected in ((1, "recording_first_sample"), (2, "warm_enough")):
+        result = await _run_adjust(db, cid, temp=28, feels=28, observed_at=now + timedelta(minutes=minute))
+        assert result["reason"] == expected
+    assert result["action"] == weather_dressing.ACTION_REMOVE_OUTERWEAR
+    await cycle()
+    for minute in (93, 94):
+        result = await _run_adjust(db, cid, temp=8, feels=8, observed_at=now + timedelta(minutes=minute))
+    assert result["action"] == weather_dressing.ACTION_RESTORE_OUTERWEAR
+
+
+@pytest.mark.parametrize("trait", ["puffer", "winter coat", "heavy coat", "overcoat", "parka", "fleece"])
+def test_warm_rain_filters_winter_coats_even_if_waterproof(trait):
+    context = weather_dressing.DressingContext(feels_like_c=18, weather=weather_dressing.WeatherSituation(is_precipitation=True))
+    assert weather_dressing._outerwear_score({"id": "1", "name": trait, "description": "防水"}, context) is None
+
+
+def test_coat_ranking_negations_and_temperature_bands():
+    context = weather_dressing.DressingContext(weather=weather_dressing.WeatherSituation(is_precipitation=True))
+
+    def score(name):
+        return weather_dressing._outerwear_score({"id": "1", "name": name}, context)
+
+    context.feels_like_c = 25
+    assert score("不防水") is None and score("非防水") is None
+    assert score("轻薄 不厚 不保暖 防水") > score("轻薄 不防水")
+    context.feels_like_c = 12
+    assert score("防水夹克") > score("防水厚大衣")
+    context.feels_like_c = 11
+    assert score("防水厚大衣") > score("厚大衣") > score("轻薄雨衣")

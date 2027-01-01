@@ -1485,6 +1485,8 @@ def compute_outfit_fingerprint(outfit: dict[str, Any] | None) -> str:
         "dressed_for_message_id": _clean_optional_msg_id(outfit.get("dressed_for_message_id")),
         "updated_at": str(outfit.get("updated_at") or ""),
     }
+    if outfit.get("allow_weather") is True:
+        canonical["allow_weather"] = True
     if "free_layers" in outfit:
         canonical["free_layers"] = outfit["free_layers"]
     raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -2230,6 +2232,12 @@ async def set_outfit_lock(
         }
 
         await _upsert_character_outfit_in_conn(conn, char_id, updated_outfit, now_iso)
+        await conn.execute(
+            """UPDATE weather_dressing_state
+               SET outfit_fingerprint = ?, last_weather_sample_at = NULL, updated_at = ?
+               WHERE character_id = ?""",
+            (compute_outfit_fingerprint(updated_outfit), now_iso, char_id),
+        )
         await conn.execute(
             """
             UPDATE character_outfit_logs

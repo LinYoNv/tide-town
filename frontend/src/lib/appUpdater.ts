@@ -232,17 +232,16 @@ function normalizeReleaseInfo(raw: unknown): AndroidReleaseInfo | null {
   const code = asNum(o.version_code);
   const name = asStr(o.version_name);
   const sha = asStr(o.sha256)?.toLowerCase();
-  if (!code || code <= 0 || !name || !sha || !SHA256_HEX_RE.test(sha)) {
+  if (code === undefined || !Number.isInteger(code) || code < 1 || !name || !sha || !SHA256_HEX_RE.test(sha)) {
     console.warn('[AppUpdater] Ignored malformed android release payload');
     return null;
   }
-  const intCode = Math.trunc(code);
   return {
     platform: asStr(o.platform) ?? 'android',
     application_id: asStr(o.application_id) ?? 'com.rptown.app',
-    version_code: intCode,
+    version_code: code,
     version_name: name,
-    file_name: asStr(o.file_name) ?? `tide-town-v${name}-b${intCode}.apk`,
+    file_name: asStr(o.file_name) ?? `tide-town-v${name}-b${code}.apk`,
     size_bytes: Math.max(0, Math.trunc(asNum(o.size_bytes) ?? 0)),
     sha256: sha,
     built_at: asStr(o.built_at) ?? '',
@@ -264,7 +263,7 @@ export function normalizeWebBundleInfo(raw: unknown): WebBundleReleaseInfo | nul
     !bundleId || !BUNDLE_ID_RE.test(bundleId) ||
     !entryScript || !ENTRY_SCRIPT_RE.test(entryScript) ||
     !sha || !SHA256_HEX_RE.test(sha) ||
-    minNative === undefined || minNative < 1
+    minNative === undefined || !Number.isInteger(minNative) || minNative < 1
   ) {
     console.warn('[AppUpdater] Ignored malformed web bundle release payload');
     return null;
@@ -279,7 +278,7 @@ export function normalizeWebBundleInfo(raw: unknown): WebBundleReleaseInfo | nul
     file_name: asStr(o.file_name) ?? `tide-town-${bundleId}.zip`,
     size_bytes: Math.max(0, Math.trunc(asNum(o.size_bytes) ?? 0)),
     sha256: sha,
-    min_native_version_code: Math.trunc(minNative),
+    min_native_version_code: minNative,
     built_at: asStr(o.built_at) ?? '',
     changelog: typeof o.changelog === 'string' ? o.changelog.trim() : '',
     download_url: asStr(o.download_url) ?? DEFAULT_WEB_DOWNLOAD_PATH,
@@ -326,18 +325,20 @@ export async function getNativeAppInfo(): Promise<NativeAppInfo | null> {
 
 export async function fetchLatestAndroidRelease(): Promise<{ available: boolean; latest: AndroidReleaseInfo | null }> {
   const data = await apiRequest<Record<string, unknown>>(LATEST_ENDPOINT, { method: 'GET', cache: 'no-store' });
-  if (!data || data.available !== true) return { available: false, latest: null };
+  if (!data || typeof data.available !== 'boolean') throw new Error('安装包检查响应无效：available 必须为布尔值');
+  if (!data.available) return { available: false, latest: null };
   const latest = normalizeReleaseInfo(data.latest);
   if (!latest) throw new Error('安装包清单无效');
-  return { available: Boolean(latest), latest };
+  return { available: true, latest };
 }
 
 export async function fetchLatestWebBundle(): Promise<{ available: boolean; latest: WebBundleReleaseInfo | null }> {
   const data = await apiRequest<Record<string, unknown>>(WEB_LATEST_ENDPOINT, { method: 'GET', cache: 'no-store' });
-  if (!data || data.available !== true) return { available: false, latest: null };
+  if (!data || typeof data.available !== 'boolean') throw new Error('界面热更新检查响应无效：available 必须为布尔值');
+  if (!data.available) return { available: false, latest: null };
   const latest = normalizeWebBundleInfo(data.latest);
   if (!latest) throw new Error('界面热更新清单无效');
-  return { available: Boolean(latest), latest };
+  return { available: true, latest };
 }
 
 export async function checkForAppUpdate(): Promise<AppUpdateCheckResult> {

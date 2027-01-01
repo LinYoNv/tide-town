@@ -53,7 +53,7 @@ async def town(tmp_path, monkeypatch):
 async def client(town):
     cfg, db, _ = town
     app = create_app(cfg)
-    app.state.container = SimpleNamespace(settings=cfg, db=db)
+    app.state.container = SimpleNamespace(settings=cfg, db=db, wardrobe_service=WardrobeService(db=db, settings=cfg))
     app.dependency_overrides[require_auth] = lambda: None
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as session:
         yield session
@@ -368,6 +368,7 @@ async def test_weather_pick_saved_coat_with_explicit_consent(town):
     async def try_pick(minutes=0, departing=True):
         moment = now + timedelta(minutes=minutes)
         snap = {**_snapshot(feels=5), 'observed_at': moment.isoformat(), 'fetched_at': moment.isoformat()}
+        snap["current"]["weather_code"] = 0
         return await weather_dressing.maybe_adjust_character_weather_layers(
             db, service, CID, snapshot=snap, is_outdoor_or_departing=departing, now=moment)
     for allow in (False, True):
@@ -378,11 +379,165 @@ async def test_weather_pick_saved_coat_with_explicit_consent(town):
         if not allow:
             assert (await try_pick())['reason'] == 'manual_hold'
     assert (await try_pick(departing=False))['reason'] == 'not_departing'
-    assert (await try_pick())['reason'] == 'recording_first_sample'
+    assert (await try_pick())['reason'] == 'awaiting_second_sample'
     prior = await weather_dressing.get_weather_dressing_state(db, CID)
     assert await weather_dressing.describe_weather_status(db, CID, await free_dressing.read_current(db, CID))
     assert prior == await weather_dressing.get_weather_dressing_state(db, CID)
-    result = await try_pick(1)
+    # A new provider observation can already be cached before the two-minute departure window.
+    assert (await try_pick(15, departing=False))["reason"] == "not_departing"
+    result = await try_pick(15)
     assert result['applied'], result
     layers = free_dressing.layers_of(await free_dressing.read_current(db, CID))
     assert {piece.name for piece in layers.active()} == {'厚外套', '裙'}
+
+
+@pytest.fixture
+async def dressed(town):
+    cfg, db, _ = town
+    await free_dressing.set_enabled(db, CID, True)
+    await free_dressing.set_ai_enabled(db, CID, True)
+    await weather_service.save_weather_config(db, CONFIG)
+    wardrobe = WardrobeService(db=db, settings=cfg)
+    await wardrobe.wear_free_dressing(CID, free_dressing.ApplyDraft(
+        version=free_dressing.snapshot(await free_dressing.read_current(db, CID))["version"],
+        pieces=[{"slot": "one_piece", "name": "裙", "description": "连衣裙"}], allow_weather=True,
+    ))
+    sched = ScheduleService(db=db, settings=cfg, llm_client=None, calendar_fn=get_calendar_context,
+                            wardrobe_service=wardrobe)
+    background = BackgroundLifeScheduler(db=db, settings=cfg, schedule_service=sched)
+    return db, wardrobe, background, await sched._load_valid_rooms()
+
+
+async def test_preview_override_and_scheduler_gates(dressed, monkeypatch):
+    db, _, background, rooms = dressed
+    await weather_service.set_weather_override(db, weather_code=0, temperature_c=8)
+    current = await free_dressing.read_current(db, CID)
+    before = await weather_dressing.get_weather_dressing_state(db, CID)
+    assert (await weather_dressing.describe_weather_status(db, CID, current)).startswith("体感 8℃")
+    assert await weather_dressing.get_weather_dressing_state(db, CID) == before
+    hold = AsyncMock(return_value=(True, "hot_chat"))
+    monkeypatch.setattr("app.world.background_life.has_active_wake_or_hot_chat_hold", hold)
+    now = datetime.now(timezone.utc)
+    for enabled, expected in ((1, "角色正在休息或忙碌"), (0, "角色已停用")):
+        await db.execute_write("UPDATE characters SET enabled=? WHERE id=?", (enabled, CID))
+        assert await weather_dressing.describe_weather_status(db, CID, current) == expected
+        await background._adjust_weather_layers(now.date().isoformat(), now, rooms)
+        assert await weather_dressing.get_weather_dressing_state(db, CID) == before
+    assert hold.await_count == 2
+
+
+async def test_wear_commits_despite_preview_failure(client, town, monkeypatch, caplog):
+    _, db, _ = town
+    await free_dressing.set_enabled(db, CID, True)
+    monkeypatch.setattr(weather_dressing, "describe_weather_status", AsyncMock(side_effect=RuntimeError("preview")))
+    response = await client.post(f"/api/wardrobe/free/{CID}/wear", json={
+        "version": free_dressing.snapshot(await free_dressing.read_current(db, CID))["version"],
+        "pieces": [{"slot": "one_piece", "name": "裙", "description": "连衣裙"}],
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["weather_status"] is None and "Weather preview failed" in caplog.text
+    assert free_dressing.layers_of(await free_dressing.read_current(db, CID)).active()[0].name == "裙"
+
+
+@pytest.mark.parametrize("legacy_fingerprint", [False, True], ids=["current", "legacy"])
+async def test_warm_samples_remove_puffer_without_restoring_in_summer_rain(dressed, legacy_fingerprint):
+    db, wardrobe, _, _ = dressed
+    await wardrobe.wear_free_dressing(CID, free_dressing.ApplyDraft(
+        version=free_dressing.snapshot(await free_dressing.read_current(db, CID))["version"],
+        pieces=[{"slot": "one_piece", "name": "裙", "description": "连衣裙"},
+                {"slot": "outerwear", "name": "厚羽绒服", "description": "防水加厚"}],
+        allow_weather=True,
+    ))
+    fingerprint = free_dressing.snapshot(await free_dressing.read_current(db, CID))["version"]
+    if legacy_fingerprint:
+        await weather_dressing.upsert_weather_dressing_state(db, CID, outfit_fingerprint="legacy")
+
+    now = datetime.now(timezone.utc)
+
+    async def observe(minutes, *, departing=False):
+        moment = now + timedelta(minutes=minutes)
+        snap = {**_snapshot(feels=25 if departing else 30), "observed_at": moment.isoformat(),
+                "fetched_at": moment.isoformat()}
+        if not departing:
+            snap["current"]["weather_code"] = 0
+        return await weather_dressing.maybe_adjust_character_weather_layers(
+            db, wardrobe, CID, snapshot=snap, now=moment, is_outdoor_or_departing=departing)
+
+    assert (await observe(0))["reason"] == "recording_first_sample"
+    state = await weather_dressing.get_weather_dressing_state(db, CID)
+    assert state["outfit_fingerprint"] == fingerprint and state["last_weather_sample_at"]
+    assert not state["manual_hold"] and not state["outerwear_removed_by_weather"]
+    result = await observe(1)
+    assert result["applied"] and result["action"] == weather_dressing.ACTION_REMOVE_OUTERWEAR
+    rain = await observe(2, departing=True)
+    assert not rain["applied"] and rain["reason"] == "no_suitable_outerwear"
+    assert free_dressing.layers_of(await free_dressing.read_current(db, CID)).removed == ["outerwear"]
+
+
+async def test_summer_rain_rejects_heavy_coat_and_picks_raincoat(dressed):
+    db, wardrobe, _, _ = dressed
+
+    async def depart():
+        return await weather_dressing.maybe_adjust_character_weather_layers(
+            db, wardrobe, CID, snapshot=_snapshot(feels=25), is_outdoor_or_departing=True)
+
+    await free_dressing.collect(db, CID, free_dressing.Piece(slot="outerwear", name="羽绒服", description="防水加厚"))
+    assert (await depart())["reason"] == "no_suitable_outerwear"
+    await free_dressing.collect(db, CID, free_dressing.Piece(slot="outerwear", name="雨衣", description="轻薄防水"))
+    assert (await depart())["action"] == weather_dressing.ACTION_EQUIP_OUTERWEAR
+    layers = free_dressing.layers_of(await free_dressing.read_current(db, CID))
+    assert {p.name for p in layers.active()} == {"裙", "雨衣"}
+
+
+@pytest.mark.parametrize("race", [None, "leave", "delete"])
+async def test_scheduler_samples_at_home_and_rechecks_on_commit(dressed, monkeypatch, race):
+    db, wardrobe, background, rooms = dressed
+    coat = await free_dressing.collect(db, CID, free_dressing.Piece(slot="outerwear", name="大衣", description="厚"))
+    now = datetime.now(timezone.utc)
+
+    async def tick(minute):
+        await background._adjust_weather_layers(now.date().isoformat(), now + timedelta(minutes=minute), rooms)
+
+    await weather_service.set_weather_override(db, weather_code=0, temperature_c=5)
+    await tick(0)
+    state = await weather_dressing.get_weather_dressing_state(db, CID)
+    assert state["last_weather_sample_at"] == now.isoformat() and not state["last_action"]
+    await weather_service.set_weather_override(db, weather_code=0, temperature_c=23)
+    await tick(1)
+    assert not (await weather_dressing.get_weather_dressing_state(db, CID))["last_weather_sample_at"]
+    await weather_service.set_weather_override(db, weather_code=0, temperature_c=5)
+    await tick(2)
+    await db.execute_write("UPDATE character_states SET activity_text='准备出门' WHERE character_id=?", (CID,))
+    commit = wardrobe.apply_weather_layer_adjustment
+    statuses = []
+
+    async def intercept(*args, **kwargs):
+        if race == "leave":
+            await db.execute_write("UPDATE character_states SET room_id='cafe_window' WHERE character_id=?", (CID,))
+        elif race == "delete":
+            await db.execute_write("DELETE FROM wardrobe_pieces WHERE id=?", (coat["id"],))
+        result = await commit(*args, **kwargs)
+        statuses.append(result["status"])
+        return result
+
+    monkeypatch.setattr(wardrobe, "apply_weather_layer_adjustment", intercept)
+    await tick(3)
+    assert statuses == ["skipped_wardrobe_changed" if race else "applied"]
+    layers = free_dressing.layers_of(await free_dressing.read_current(db, CID))
+    assert {p.name for p in layers.active()} == ({"裙"} if race else {"裙", "大衣"})
+    state = await weather_dressing.get_weather_dressing_state(db, CID)
+    assert state["last_action"] == ("" if race else weather_dressing.ACTION_EQUIP_OUTERWEAR)
+
+
+async def test_rain_departure_respects_new_coat_cooldown(dressed):
+    db, wardrobe, _, _ = dressed
+    await free_dressing.collect(db, CID, free_dressing.Piece(slot="outerwear", name="雨衣", description="轻薄"))
+    now = datetime.now(timezone.utc)
+    await weather_dressing.upsert_weather_dressing_state(db, CID, last_action_at=now.isoformat())
+    for minutes, expected in ((89, "cooldown"), (90, "precipitation_outdoors")):
+        moment = now + timedelta(minutes=minutes)
+        snap = {**_snapshot(feels=25), "observed_at": moment.isoformat(), "fetched_at": moment.isoformat()}
+        result = await weather_dressing.maybe_adjust_character_weather_layers(
+            db, wardrobe, CID, snapshot=snap, now=moment, is_outdoor_or_departing=True)
+        assert result["reason"] == expected
+        assert result["applied"] == (minutes == 90)

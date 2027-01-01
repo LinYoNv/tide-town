@@ -779,7 +779,7 @@ export function AppUpdateCard({ compact = false, className = '' }: AppUpdateCard
 
       {(checkError || ui.actionError) && (
         <div role="alert" className="rounded-xl bg-[#FDF0EF] border border-[#F3C4C1] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#A63530]">
-          <div className="flex items-start gap-2 min-w-0 flex-1"><AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" /><span className="break-words">{ui.actionError || checkError}</span></div>
+          <div className="flex items-start gap-2 min-w-0 flex-1"><AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" /><span role="alert" className="break-words">{[ui.actionError, checkError].filter(Boolean).join('；')}</span></div>
           {canRetryError && (
             <button type="button" onClick={handleRetryAction} className={`inline-flex items-center gap-1 min-h-[30px] px-2.5 py-1 rounded-lg bg-white border border-[#F3C4C1] text-xs font-medium text-[#A63530] hover:bg-[#FCE8E6] transition-colors cursor-pointer shrink-0 ${FOCUS_RING}`}><span>重试下载</span></button>
           )}

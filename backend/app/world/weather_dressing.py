@@ -10,7 +10,8 @@ always produce the same action.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
@@ -23,6 +24,7 @@ from app.world.weather_service import snapshot_is_fresh
 logger = logging.getLogger(__name__)
 
 ACTION_NONE = ""
+ACTION_EQUIP_OUTERWEAR = "equip_outerwear"
 ACTION_REMOVE_OUTERWEAR = "remove_outerwear"
 ACTION_RESTORE_OUTERWEAR = "restore_outerwear"
 
@@ -304,9 +306,9 @@ def decide_outerwear_action(
 
     pieces = list(getattr(layers, "pieces", []) or [])
     removed = set(getattr(layers, "removed", []) or [])
-    has_outerwear = any(getattr(piece, "slot", None) == "outerwear" for piece in pieces)
+    outerwear = next((piece for piece in pieces if getattr(piece, "slot", None) == "outerwear"), None)
 
-    if not has_outerwear:
+    if outerwear is None:
         return DressingDecision(reason="no_outerwear_piece")
 
     outerwear_worn = "outerwear" not in removed
@@ -339,6 +341,10 @@ def decide_outerwear_action(
     if not wanted:
         return DressingDecision(reason="still_mild")
 
+    removed_outerwear = outerwear.model_dump()
+    if _outerwear_score(removed_outerwear, context) is None:
+        return DressingDecision(reason="no_suitable_outerwear")
+
     if _precipitating(context) and context.is_outdoor_or_departing:
         return DressingDecision(action=ACTION_RESTORE_OUTERWEAR, reason=why, details={"emergency": True})
     return _confirm_action(context, ACTION_RESTORE_OUTERWEAR, why)
@@ -351,6 +357,9 @@ def _confirm_action(context: DressingContext, action: str, reason: str) -> Dress
     observed = _parse_time(context.observed_at)
     if observed is None:
         return DressingDecision(reason="missing_observation")
+    # Rain on departure waives the second sample, never the cooldown for a new coat.
+    if action == ACTION_EQUIP_OUTERWEAR and context.is_outdoor_or_departing and _precipitating(context):
+        return DressingDecision(action=action, reason="precipitation_outdoors", details={"emergency": True})
     previous = _parse_time(context.last_weather_sample_at)
     if previous is None or context.state_outfit_fingerprint != context.current_outfit_fingerprint:
         return DressingDecision(reason="recording_first_sample")
@@ -423,9 +432,11 @@ async def _record_sample(db: Database, character_id: str, fingerprint: str, samp
     async with db.write_transaction() as conn:
         now = utc_now_iso()
         cursor = await conn.execute(
-            """UPDATE weather_dressing_state SET last_weather_sample_at = ?, updated_at = ?
-               WHERE character_id = ? AND outfit_fingerprint = ? AND manual_hold = 0""",
-            (sample, now, character_id, fingerprint),
+            """UPDATE weather_dressing_state
+               SET outfit_fingerprint = ?, last_weather_sample_at = ?, updated_at = ?
+               WHERE character_id = ? AND manual_hold = 0
+                 AND (outfit_fingerprint = ? OR outerwear_removed_by_weather = 0)""",
+            (fingerprint, sample, now, character_id, fingerprint),
         )
         if sample and not cursor.rowcount:
             await conn.execute(
@@ -434,6 +445,58 @@ async def _record_sample(db: Database, character_id: str, fingerprint: str, samp
                    VALUES (?, ?, ?, ?) ON CONFLICT(character_id) DO NOTHING""",
                 (character_id, fingerprint, sample, now),
             )
+
+
+def _manual_hold(current: dict | None, state: dict) -> bool:
+    return bool(state.get("manual_hold") or (
+        current and current.get("source") == "manual" and current.get("allow_weather") is not True
+    ))
+
+
+async def _evaluate_layers(
+    db: Database, character_id: str, current_outfit: dict | None, state: dict,
+    snapshot: Mapping[str, Any], *, now: datetime, is_outdoor_or_departing: bool,
+    is_sleeping_or_bathing: bool = False, is_hot_chat_or_busy: bool = False,
+) -> tuple[DressingContext, DressingDecision, dict | None]:
+    """Read-only decision shared by preview and scheduler after both dressing switches pass."""
+    from app.world.wardrobe_store import compute_outfit_fingerprint
+
+    layers = free_dressing.layers_of(current_outfit)
+    observed_at = str(snapshot.get("observed_at") or "")
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    fetched = _parse_time(snapshot.get("fetched_at"))
+    age = (now - fetched).total_seconds() if fetched else None
+    fresh = snapshot_is_fresh(snapshot, now=now)
+
+    context = DressingContext(
+        free_dressing_enabled=True,
+        ai_dressing_enabled=True,
+        locked=bool(current_outfit and current_outfit.get("locked_by_user")),
+        manual_hold=_manual_hold(current_outfit, state),
+        is_sleeping_or_bathing=is_sleeping_or_bathing,
+        is_hot_chat_or_busy=is_hot_chat_or_busy,
+        is_outdoor_or_departing=is_outdoor_or_departing,
+        weather=_situation_from_snapshot(snapshot),
+        weather_age_seconds=age,
+        weather_fresh=fresh,
+        observed_at=observed_at,
+        feels_like_c=_feels_like_from_snapshot(snapshot),
+        baseline_feels_like_c=state.get("baseline_feels_like_c"),
+        outerwear_removed_by_weather=bool(state.get("outerwear_removed_by_weather")),
+        state_outfit_fingerprint=str(state.get("outfit_fingerprint") or ""),
+        current_outfit_fingerprint=compute_outfit_fingerprint(current_outfit),
+        last_action=str(state.get("last_action") or ""),
+        last_action_at=str(state.get("last_action_at") or ""),
+        last_weather_sample_at=str(state.get("last_weather_sample_at") or ""),
+        now=now,
+    )
+
+    decision = decide_outerwear_action(layers, context)
+    pick = None
+    if decision.reason == "no_outerwear_piece":
+        decision, pick = await _pick_outerwear(db, character_id, layers, context)
+    return context, decision, pick
 
 
 async def maybe_adjust_character_weather_layers(
@@ -454,10 +517,7 @@ async def maybe_adjust_character_weather_layers(
     conflicts — a concurrent outfit change simply aborts this adjustment.
     """
     from app.world import weather_service
-    from app.world.wardrobe_store import (
-        compute_outfit_fingerprint,
-        parse_current_outfit_json,
-    )
+    from app.world.wardrobe_store import parse_current_outfit_json
 
     result: dict[str, Any] = {"action": ACTION_NONE, "reason": "", "applied": False}
 
@@ -467,7 +527,8 @@ async def maybe_adjust_character_weather_layers(
         return result
 
     if snapshot is None:
-        snapshot = await weather_service.get_weather_snapshot(db, allow_refresh=False)
+        view = await weather_service.get_effective_weather_view(db, allow_refresh=False)
+        snapshot = view.get("snapshot")
     elif not (await weather_service.get_weather_config(db))["enabled"]:
         # The scheduler may have captured its snapshot before the user switched weather off.
         snapshot = None
@@ -475,51 +536,18 @@ async def maybe_adjust_character_weather_layers(
         result["reason"] = "no_weather"
         return result
 
-    observed_at = str(snapshot.get("observed_at") or "")
-    reference_now = now or _utc_now()
-    if reference_now.tzinfo is None:
-        reference_now = reference_now.replace(tzinfo=timezone.utc)
-    fetched = _parse_time(snapshot.get("fetched_at"))
-    age = (reference_now - fetched).total_seconds() if fetched else None
-    fresh = snapshot_is_fresh(snapshot, now=reference_now)
-
     row = await db.fetchone(
         "SELECT current_outfit_json FROM character_states WHERE character_id = ?",
         (character_id,),
     )
     current_outfit = parse_current_outfit_json(row["current_outfit_json"]) if row else None
-    layers = free_dressing.layers_of(current_outfit)
     state = await get_weather_dressing_state(db, character_id) or {}
 
-    context = DressingContext(
-        free_dressing_enabled=bool(prefs.get("free_dressing")),
-        ai_dressing_enabled=bool(prefs.get("ai_dressing")),
-        locked=bool(current_outfit and current_outfit.get("locked_by_user")),
-        manual_hold=bool(state.get("manual_hold") or (
-            current_outfit and current_outfit.get("source") == "manual" and not current_outfit.get("allow_weather")
-        )),
-        is_sleeping_or_bathing=is_sleeping_or_bathing,
-        is_hot_chat_or_busy=is_hot_chat_or_busy,
+    context, decision, pick = await _evaluate_layers(
+        db, character_id, current_outfit, state, snapshot, now=now or _utc_now(),
         is_outdoor_or_departing=is_outdoor_or_departing,
-        weather=_situation_from_snapshot(snapshot),
-        weather_age_seconds=age,
-        weather_fresh=fresh,
-        observed_at=observed_at,
-        feels_like_c=_feels_like_from_snapshot(snapshot),
-        baseline_feels_like_c=state.get("baseline_feels_like_c"),
-        outerwear_removed_by_weather=bool(state.get("outerwear_removed_by_weather")),
-        state_outfit_fingerprint=str(state.get("outfit_fingerprint") or ""),
-        current_outfit_fingerprint=compute_outfit_fingerprint(current_outfit),
-        last_action=str(state.get("last_action") or ""),
-        last_action_at=str(state.get("last_action_at") or ""),
-        last_weather_sample_at=str(state.get("last_weather_sample_at") or ""),
-        now=reference_now,
+        is_sleeping_or_bathing=is_sleeping_or_bathing, is_hot_chat_or_busy=is_hot_chat_or_busy,
     )
-
-    decision = decide_outerwear_action(layers, context)
-    pick = None
-    if decision.reason == "no_outerwear_piece":
-        decision, pick = await _pick_outerwear(db, character_id, layers, context)
     result["reason"] = decision.reason
     if preview:
         result["action"] = decision.action
@@ -527,9 +555,9 @@ async def maybe_adjust_character_weather_layers(
         return result
 
     if not decision.changed:
-        if decision.reason == "recording_first_sample":
-            await _record_sample(db, character_id, context.current_outfit_fingerprint, observed_at)
-        elif context.last_weather_sample_at and decision.reason != "awaiting_second_sample":
+        if decision.reason == "recording_first_sample" or decision.details.get("record_sample"):
+            await _record_sample(db, character_id, context.current_outfit_fingerprint, context.observed_at)
+        elif context.last_weather_sample_at and decision.reason not in ("awaiting_second_sample", "not_departing"):
             await _record_sample(db, character_id, context.current_outfit_fingerprint, "")
         return result
 
@@ -610,6 +638,7 @@ async def maybe_adjust_character_weather_layers(
 
 __all__ = [
     "ACTION_NONE",
+    "ACTION_EQUIP_OUTERWEAR",
     "ACTION_REMOVE_OUTERWEAR",
     "ACTION_RESTORE_OUTERWEAR",
     "COOLDOWN_SECONDS",
@@ -617,6 +646,7 @@ __all__ = [
     "DressingDecision",
     "WeatherSituation",
     "decide_outerwear_action",
+    "describe_weather_status",
     "get_weather_dressing_state",
     "mark_manual_outfit_event",
     "maybe_adjust_character_weather_layers",
@@ -624,16 +654,42 @@ __all__ = [
 ]
 
 
+_NEGATED_TRAIT = re.compile(
+    r"(?:不具备|没有|并不|不|非|无|没)(?:太|很|够|是)?(?:防水|厚重?|保暖|轻薄|薄|轻便)"
+    r"|\b(?:not|non)[ -]+(?:waterproof|heavy|warm|lightweight)\b"
+)
+
+
+def _outerwear_score(piece: Mapping[str, Any], context: DressingContext) -> tuple | None:
+    text = " ".join(str(piece.get(key) or "") for key in ("name", "description", "visual_tags"))
+    text = _NEGATED_TRAIT.sub(" ", text.lower().replace("_", " "))
+    rain = any(word in text for word in ("防水", "雨衣", "冲锋衣", "raincoat", "waterproof", "rain jacket"))
+    light = any(word in text for word in ("薄", "轻便", "lightweight", "light jacket"))
+    heavy_warm = any(word in text for word in (
+        "羽绒", "厚", "棉服", "棉袄", "羊毛", "wool", "down jacket", "puffer", "winter coat",
+        "heavy coat", "overcoat", "parka", "fleece",
+    )) or ("保暖" in text and not light)
+    feels = context.feels_like_c
+    if feels is None or (feels >= 18 and (heavy_warm or not (light or rain))):
+        return None
+    piece_id = piece.get("id", "")  # Removed outfit pieces have no collection ID.
+    if feels < 12:
+        return heavy_warm, rain and _precipitating(context), not light, piece_id
+    if feels < 18:
+        return rain, not heavy_warm and not light, not heavy_warm, piece_id
+    return rain and _precipitating(context), light, piece_id
+
+
 async def _pick_outerwear(db, cid, layers, context):
-    """Only take a saved coat when leaving the active world's home; never fetch one while away."""
+    """Observe cold at home, but only take a saved coat on departure."""
     from app.world.map_service import get_active_world_id
+
     if context.manual_hold:
         return DressingDecision(reason="manual_hold"), None
     if free_layers_readiness(_layers_outfit(layers)) != "complete":
         return DressingDecision(reason="incomplete"), None
-    if not context.is_outdoor_or_departing:
-        return DressingDecision(reason="not_departing"), None
-    if not _wants_restore(context)[0]:
+    # Test the weather as if departing, without relaxing the indoor restore rules.
+    if not _wants_restore(replace(context, is_outdoor_or_departing=True))[0]:
         return DressingDecision(reason="comfortable"), None
     home = await db.fetchone(
         """SELECT 1 FROM character_states s JOIN rooms r ON r.id=s.room_id
@@ -641,23 +697,25 @@ async def _pick_outerwear(db, cid, layers, context):
            WHERE s.character_id=? AND r.enabled=1 AND w.id=?""", (cid, await get_active_world_id(db)))
     if not home:
         return DressingDecision(reason="away"), None
+    confirmation = _confirm_action(context, ACTION_EQUIP_OUTERWEAR, "cold_departure")
+    if not context.is_outdoor_or_departing:
+        # Preserve the first eligible observation: the next one may arrive just before departure.
+        record = confirmation.reason == "recording_first_sample"
+        return DressingDecision(reason="not_departing", details={"record_sample": record}), None
+
     coats = [p for p in await free_dressing.collection(db, cid) if p["slot"] == "outerwear"]
     if not coats:
         return DressingDecision(reason="empty_wardrobe"), None
 
-    def score(p):
-        text = f"{p['name']} {p['description']} {p['visual_tags']}".lower()
-        rain = any(x in text for x in ("防水", "雨衣", "冲锋衣", "raincoat", "waterproof"))
-        warm = any(x in text for x in ("羽绒", "厚", "保暖", "棉服", "羊毛", "wool", "down jacket"))
-        light = any(x in text for x in ("薄", "轻便", "lightweight"))
-        warmth = int(warm) - int(light)
-        return (rain and _precipitating(context), warmth if context.feels_like_c < 12 else -warmth, p['id'])
-
-    pick = max(coats, key=score)
-    return _confirm_action(context, "pick_outerwear", "cold_departure"), pick
+    ranked = [(score, coat) for coat in coats if (score := _outerwear_score(coat, context)) is not None]
+    if not ranked:
+        return DressingDecision(reason="no_suitable_outerwear"), None
+    _, pick = max(ranked, key=lambda item: item[0])
+    return confirmation, pick
 
 
 _STATUS = {
+    "no_suitable_outerwear": "收藏里暂无适合当前温度的外套",
     "ai_dressing_off": "请开启自主穿搭", "outfit_locked": "穿搭已锁定",
     "manual_hold": "手动保护中，可重新穿上草稿时允许天气调节",
     "character_busy": "角色正在休息或忙碌", "weather_not_fresh": "天气观测已过期",
@@ -676,26 +734,51 @@ _STATUS = {
 async def describe_weather_status(db, cid, current):
     """Read-only preview. Never refresh the provider, record samples or write clothes."""
     from app.world import weather_service
+    from app.world.background_life import weather_activity_flags
+    from app.world.map_service import get_active_world_id
+
     if not (await weather_service.get_weather_config(db))["enabled"]:
         return "真实天气未开启，请在设置中启用"
-    if not free_dressing.layers_of(current):
-        return _STATUS["no_free_layers"]
     row = await db.fetchone(
-        """SELECT s.activity_text, s.busy_until, s.sleep_state, r.room_role, p.category
-           FROM character_states s LEFT JOIN rooms r ON r.id=s.room_id
-           LEFT JOIN town_places p ON p.id=r.place_id WHERE s.character_id=?""", (cid,))
-    if not row:
+        """SELECT c.enabled, s.character_id, s.room_id, s.activity_text, s.busy_until, s.sleep_state,
+                  CASE WHEN p.id IS NOT NULL THEN r.room_role END AS room_role, p.category
+           FROM characters c LEFT JOIN character_states s ON s.character_id=c.id
+           LEFT JOIN rooms r ON r.id=s.room_id AND r.enabled=1
+           LEFT JOIN town_places p ON p.id=r.place_id AND p.enabled=1 AND p.world_id=?
+           WHERE c.id=?""", (await get_active_world_id(db), cid))
+    if row and not row["enabled"]:
+        return "角色已停用"
+    if not row or not row["character_id"]:
         return "暂无角色状态"
-    activity = row["activity_text"] or ""
-    busy_until = _parse_time(row["busy_until"])
-    outside = row["category"] == "outdoor" or any(w in activity for w in ("出门", "外出", "出发", "户外", "赶路"))
-    busy = bool((busy_until and busy_until > _utc_now()) or row["room_role"] == "bath"
-                or row["sleep_state"] in ("sleeping", "asleep", "napping")
-                or any(w in activity for w in ("洗澡", "淋浴", "泡澡", "沐浴", "熟睡", "睡觉", "午睡")))
-    info = await maybe_adjust_character_weather_layers(
-        db, None, cid, preview=True, is_outdoor_or_departing=outside, is_hot_chat_or_busy=busy)
-    temp = info.get("feels_like")
+    prefs = await free_dressing.preferences(db, cid)
+    if not prefs["free_dressing"]:
+        return "请开启自由穿搭"
+    if not prefs["ai_dressing"]:
+        return _STATUS["ai_dressing_off"]
+    if current and current.get("locked_by_user"):
+        return _STATUS["outfit_locked"]
+    if not current or not current.get("free_layers"):
+        return _STATUS["no_free_layers"]
+    state = await get_weather_dressing_state(db, cid) or {}
+    if _manual_hold(current, state):
+        return _STATUS["manual_hold"]
+    now = _utc_now()
+    busy, outside = await weather_activity_flags(db, cid, row, dict(row), now)
+    if busy:
+        return _STATUS["character_busy"]
+    view = await weather_service.get_effective_weather_view(db, allow_refresh=False)
+    snapshot = view.get("snapshot")
+    if not snapshot or view["mode"] not in ("real", "override"):
+        return _STATUS["no_weather"]
+    if not view.get("is_fresh"):
+        return _STATUS["weather_not_fresh"]
+    if view["mode"] == "override":
+        snapshot = {**snapshot, "fetched_at": now.isoformat(), "observed_at": now.isoformat()}
+    context, decision, _ = await _evaluate_layers(
+        db, cid, current, state, snapshot, now=now, is_outdoor_or_departing=outside,
+    )
+    temp = context.feels_like_c
     prefix = f"体感 {temp:g}℃ · " if temp is not None else ""
-    if info["action"]:
+    if decision.changed:
         return prefix + "符合调节条件，等待空闲时调度"
-    return prefix + _STATUS.get(info["reason"], "等待下次调度")
+    return prefix + _STATUS.get(decision.reason, "等待下次调度")

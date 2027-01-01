@@ -104,11 +104,13 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
   const [revision, setRevision] = useState(0);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const readId = useRef(0);
+  const splitSeqRef = useRef(0);
 
   // A pending confirmation only ever belongs to the character it was raised for.
   useEffect(() => {
     setPendingConfirm(null);
     setCurrent(undefined);
+    ++splitSeqRef.current;
   }, [characterId]);
 
   // The parent reloads its outfit after manual changes and town events. Never
@@ -130,7 +132,7 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
         setReadError(err instanceof Error ? err.message : '读取当前穿戴失败');
       });
     return () => { ++readId.current; controller.abort(); };
-  }, [open, data?.free_dressing, url, outfit, revision]);
+  }, [open, data?.free_dressing, data?.ai_dressing, url, outfit, revision]);
 
   function wear(change: WearChange, expectedVersionOverride?: string) {
     if (!current || current.locked) return;
@@ -166,13 +168,17 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
 
   function splitCurrent() {
     const legacy = current?.legacy;
-    if (!legacy || draft.pieces.length) return;
+    if (busy || !legacy || draft.pieces.length) return;
+    const seq = ++splitSeqRef.current;
     const pieces = splitLegacyOutfit(legacy.description, legacy.visual_tags);
     void run(async () => {
       if (!pieces.length) throw new Error('未识别到明确单品，请按原文手动添加。');
       const result = await apiRequest<Draft>(`${url}/preview`, {
         method: 'POST', body: JSON.stringify({ base: [], equip: pieces, remove: [] }),
+      }).catch(err => {
+        if (seq === splitSeqRef.current) throw err;
       });
+      if (seq !== splitSeqRef.current || !result) return;
       setDraft(result);
       setCategory(legacy.category || 'outdoor');
       setMessageTone('ok');
@@ -414,15 +420,18 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
                   ) : (
                     <div className="space-y-2">
                       {current.weather_status && (
-                        <p role="status" className="rounded-lg bg-[#F6F1EA] px-3 py-2 text-xs text-[#725541]">
+                        <p role="status" className="rounded-lg border border-[#E8E0D5] bg-[#FAF7F2] px-3 py-2 text-xs text-[#534A43]">
                           天气穿搭 · {current.weather_status}
                         </p>
                       )}
                       {current.legacy && (
                         <div className="space-y-2 text-xs leading-relaxed">
                           <p className="break-words">原套装：{current.legacy.description || current.legacy.visual_tags}</p>
+                          {current.legacy.description && current.legacy.visual_tags && (
+                            <p className="break-words text-[11px] text-[#534A43]">视觉标签：{current.legacy.visual_tags}</p>
+                          )}
                           <button type="button" disabled={busy || !!draft.pieces.length} onClick={splitCurrent}
-                            className="rounded-lg border border-[#E8D0BD] px-3 py-2 text-[#B35B3D] disabled:opacity-50">
+                            className="rounded-lg border border-[#F3D8CC] px-3 py-2 text-[#B35B3D] disabled:opacity-50">
                             {draft.pieces.length ? '请先处理已有草稿' : '拆分到草稿'}
                           </button>
                           <p>按文字识别，可能遗漏。请核对后再穿上，不会修改原衣橱套装。</p>
@@ -597,12 +606,12 @@ export function FreeDressingPanel({ characterId, outfit, onSaved }: {
                         ))}
                       </div>
 
-                      <label className="flex items-center gap-2 text-xs leading-relaxed">
-                    <input type="checkbox" checked={allowWeather} disabled={busy}
-                      onChange={e => setAllowWeather(e.target.checked)} />
-                    穿上本次草稿后允许天气调节外套（需开启自主穿搭和真实天气）
-                  </label>
-                  {fields && (
+                      <label className="flex items-center gap-2 text-xs leading-relaxed text-[#534A43]">
+                        <input type="checkbox" className="accent-[#C86D4E]" checked={allowWeather} disabled={busy}
+                          onChange={e => setAllowWeather(e.target.checked)} />
+                        穿上本次草稿后允许天气调节外套（需开启自主穿搭和真实天气）
+                      </label>
+                      {fields && (
                         <div className="space-y-2.5 rounded-xl border border-[#E8E0D5] bg-white p-3">
                           <div>
                             <div className="mb-1 flex items-center justify-between gap-2">

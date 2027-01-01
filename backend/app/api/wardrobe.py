@@ -283,8 +283,13 @@ async def wear_free_dressing(request: Request, character_id: str, body: free.App
     from app.world.weather_dressing import describe_weather_status
     service = _get_wardrobe_service(request)
     result = await service.wear_free_dressing(character_id, body)
-    current = await free.read_current(service.db, character_id)
-    return {**result, 'weather_status': await describe_weather_status(service.db, character_id, current)}
+    try:
+        current = await free.read_current(service.db, character_id)
+        status = await describe_weather_status(service.db, character_id, current)
+    except Exception:
+        logger.warning("Weather preview failed after dressing %s", character_id, exc_info=True)
+        status = None
+    return {**result, 'weather_status': status}
 
 
 @router.post('/free/{character_id}/pieces')
